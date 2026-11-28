@@ -405,7 +405,7 @@ export const LIVE_PAGE_BLOCK =
  */
 export const PAGES_AND_APPLETS_LINE =
   "A screen over these records lives in this chat (a live page) or in the Parachute app (an applet: one record " +
-  "tagged `applet`, which the person allows there). Before you build or change either: https://parachute.computer/docs/build/page-or-applet/";
+  "tagged `applet`; it runs once allowed there). Before you build or change either: https://parachute.computer/docs/build/page-or-applet/";
 
 export function projectionToMarkdown(args: {
   vaultName: string;

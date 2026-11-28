@@ -7,6 +7,21 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Added
+- **One built-in skill for building a screen over a vault, wherever it lives: `pages-and-applets` (T-476).** Its
+  `SKILL.md` says how to choose between a live page in the chat (an artifact) and an applet in the Parachute app
+  (what the person said; whether this chat can build a page that calls a connector; how they will use it; else one
+  question), and when to offer turning one into the other. Each place has a recipe one link away: `live-page.md`
+  (the `live-page` skill's text, unchanged) and `applet.md` (new: the record, the manifest, the kit's parts, a whole
+  example, and how to change one). The same three texts are the `docs` tool's built-in copies of
+  `build/page-or-applet`, `use/claude-artifacts` and `build/make-an-applet`, for a client that can't read skills
+  (claude.ai); before, the second was refused and the third was one line until the site has the pages.
+- **A write that leaves an applet record the app can't run says so: the `applet_manifest` warning (T-476).**
+  `create-record` and `update-record` (and the note tools) answer a record tagged `applet` with a warning when its
+  extension isn't `tsx`/`jsx`/`html`, its body is empty, or its manifest (`fields.applet`) lacks `contract`, `id`,
+  `name` or `access`, has a key the app doesn't know, or names a verb other than read, create and update. `fields`
+  merge one level deep, so `fields: {applet: {name}}` replaced the whole manifest and the applet left the app with no
+  word; now the reply says what is wrong and to send the whole object. A warning, never a refusal: the app owns the
+  manifest's rules (`core/src/applet-record.ts`).
 - **A vault's approved applets as an MCP App: Parachute applets inside Claude (T-476).** Each applet the person
   approved by code hash in the Parachute app (a signed approval, checked against the keys the hub linked to them) is
   its own tool, `open-<id>`, with its own `ui://parachute/applet/<id>` view and a global entry point: one tile per
@@ -29,6 +44,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `HEAD /api/records/<id>` (and `/api/notes/<id>`) answers like GET without the body: 200 with GET's headers and the length of its body, 404 for a missing record, and 404 for a record a tag-scoped key can't see. It was passed through with no answer. Reading one record (GET or HEAD, on both routes) now also sends `ETag` (a strong hash of the answer, so it moves on any change the caller can see, tags included) and `Last-Modified` (the record's update time), so a client can tell whether a record changed (0.9.3, T-463).
 
 ### Changed
+- **The brief's "Live pages (Claude artifacts)" section is "Pages and applets" (T-476).** One sentence first: a screen
+  over the records lives in the chat (a live page) or in the Parachute app (an applet: one record tagged `applet`,
+  which the person allows there), and `docs {topic: "build/page-or-applet"}` before building or changing either. The
+  live-page line is unchanged. Asked for an applet, an AI used to read the artifact pointer and give up.
+- **The `live-page` skill is now a file of `pages-and-applets` (T-476).** A client that approved `live-page` is
+  asked once for the new skill. `core/src/skill-files.ts` exports `serverSkills()` (the server's own skills, in
+  order) in place of `LIVE_PAGE_SKILL`; a door that built the list by hand calls it instead.
 - **Per-vault discovery lists read and write, not admin (T-476).** `scopes_supported` on `/vault/<name>/.well-known/oauth-protected-resource` (and the forwarding authorization-server document) is `vault:<name>:read vault:<name>:write`: claude.ai requested every listed scope, admin included. Admin stays requestable by name; the hub's consent page offers it unticked.
 - **Live pages default to a Refresh button; the interval is opt-in (T-476).** The brief's "Live pages" line tells a client to read with `watchTool` and give the page a Refresh button, and to add `{ refetchInterval: 30000 }` only if the person agrees; it no longer says "a refusal is `isError`" (a page's call rejects with `tool_error`; the line had room for one or the other inside the brief's 800-token budget). The `live-page` skill carries the rest: show when the page last read beside a Refresh that calls `invalidate`, re-read after its own writes, and offer auto-refresh (one plain sentence, with its cost: a call every 30 seconds while the tab is showing) only for a page left open while other AIs or devices change the same records. It keeps the measured facts (no interval reads once at load; 30 seconds is the fastest allowed; a hidden tab pauses and catches up within about a second; `invalidate` reads every watch again), clears the rows when access is lost and keeps them on any other failed read, and says how a refusal reaches a page (it rejects with `tool_error`, `error.result.structuredContent` carries `error_type` and `message`, `error.message` is the raw JSON text; measured in claude.ai 2026-11-27).
 - **The connect-time brief says which way to store a file where (T-476).** `attachment-url` is "for a client that can reach this host"; "If you can't reach this host (a code sandbox, as in claude.ai), store a file with `add-attachment`". claude.ai's code sandbox can't reach a vault's host, so a ticket URL always failed there. The `attachment-url` and `add-attachment` short descriptions and `request-attachment-upload`'s say the same.
