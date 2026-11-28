@@ -681,7 +681,14 @@ function applyTagScopeWrappers(
       if (scrubbed === undefined) delete n.validation_status;
       else n.validation_status = scrubbed;
     }
-    return scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
+    const out = scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
+    // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
+    // (the co-tag rule above: a reply names only tags in scope).
+    if (out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
+      out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
+      if (out.warnings.length === 0) delete out.warnings;
+    }
+    return out;
   };
 
   /**

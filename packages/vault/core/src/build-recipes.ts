@@ -5,7 +5,7 @@
  *
  *   - the `pages-and-applets` skill (skill-files.ts), for a client with the MCP Skills extension;
  *   - the `docs` tool's built-in copies (docs-tool.ts OFFLINE_PAGES), for every client, until the site has the page;
- *   - one section of the connect-time brief (vault-projection.ts PAGES_AND_APPLETS_BLOCK), which names the docs topics.
+ *   - one section of the connect-time brief (vault-projection.ts PAGES_AND_APPLETS_LINE), which names the docs topics.
  *
  * Pure text: this file imports nothing, so docs-tool.ts (which a Worker takes without the engine) can import it.
  *
@@ -243,7 +243,7 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
   line, 40 characters at most. \`glyph\` (one character) and \`note\` (120 characters at most) are optional.
 - \`access\` is what it may touch: one entry, \`vault\` always \`"here"\`, and up to 8 folders (each ends in \`/\`) with
   any of \`read\`, \`create\`, \`update\`. There is no \`delete\`. Ask for the least that works: every line is on the
-  card the person reads.
+  card the person reads. An applet that uses no folder leaves \`access\` out.
 - The only other keys are \`screens\`, \`search\` and \`reach\` (in the full guide, under "More"). **Any key the app doesn't know
   refuses the whole applet**: no \`description\`, \`version\`, \`permissions\` or \`icon\`.
 
@@ -272,7 +272,7 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | \`<Field label placeholder? action onAction />\` | one line to write on, with its button: \`onAction(text)\` on the button or Enter. It clears itself after |
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
-| \`<Card title>\`, \`<Tabs label tabs current onChange />\`, \`<Drawer open onClose title>\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`); a panel over the page |
+| \`<Card title>\`, \`<Tabs label tabs current onChange />\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`) |
 | \`toast(text, { error? })\` | a short word after an action |
 | \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
 

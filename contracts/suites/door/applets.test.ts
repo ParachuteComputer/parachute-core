@@ -32,9 +32,7 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       const w = said(cut);
       expect(w, JSON.stringify(cut.warnings)).toBeDefined();
       expect(w.message).toMatch(/won't run/);
-      expect(w.problems.join(" ")).toMatch(/`contract`/);
-      expect(w.problems.join(" ")).toMatch(/`id`/);
-      expect(w.problems.join(" ")).toMatch(/`access`/);
+      expect(w.problems.join(" ")).toMatch(/no `contract`, `id`/);
       expect(w.message).toMatch(/whole `applet` object/);
       expect(w.docs).toMatch(/build\/make-an-applet/);
       fp("applets/warning.shape", shape(w));
@@ -64,6 +62,12 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       expect(await problems({ fields: { applet: { ...manifest(id), id: "My Applet" } } })).toMatch(/`id`/);
       expect(await problems({ fields: {} })).toMatch(/`fields\.applet`/);
       expect(await problems({ fields: { applet: { ...manifest(id), access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["read", "delete"] }] }] } } })).toMatch(/`delete`/);
+      expect(await problems({ fields: { applet: { ...manifest(id), access: [{ vault: "here", allow: [] }] } } })).toMatch(/`access` is/);
+      // what the app runs is never warned about: no `access` at all (an applet that reads no folder), an empty one,
+      // a name of 40 characters that are each two code units
+      expect(await problems({ fields: { applet: { contract: 2, id, name: "Seeds" } } })).toBe("");
+      expect(await problems({ fields: { applet: { ...manifest(id), access: [] } } })).toBe("");
+      expect(await problems({ fields: { applet: { ...manifest(id), name: "🌱".repeat(40) } } })).toBe("");
       // a batch says it on the record it is about, and only there
       const batch = await c.call("create-record", { records: [
         { path: `Applets/${runId("b")}`, tags: ["applet"], body: CODE, fields: { applet: manifest(id) } },
@@ -74,6 +78,21 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       expect(said(batch[1])).toBeUndefined();
     } finally {
       if (made.length) await c.call("delete-record", { ids: made }).catch(() => {});
+      await c.close();
+    }
+  });
+
+  test("a record `if_exists: ignore` left as it was gets no warning: this call wrote nothing", async () => {
+    const c = await mcp("write");
+    const path = `Applets/${runId("left")}`;
+    try {
+      const made = await c.call("create-record", { path, tags: ["applet"], body: CODE, fields: { applet: { name: "Half" } } });
+      expect(said(made)).toBeDefined();
+      const again = await c.call("create-record", { path, tags: ["applet"], body: CODE, fields: { applet: { name: "Half" } }, if_exists: "ignore" });
+      expect(again.existed).toBe(true);
+      expect(said(again)).toBeUndefined();
+      await c.call("delete-record", { id: made.id });
+    } finally {
       await c.close();
     }
   });

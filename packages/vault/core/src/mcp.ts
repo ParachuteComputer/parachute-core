@@ -2062,7 +2062,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         const final = refreshed.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
           // An applet record the app can't run says so here (T-476, applet-record.ts): never a silent write.
-          const applet = appletWarning(n);
+          // Not for a record `if_exists: "ignore"` left as it was: this call wrote nothing.
+          const applet = noMutateIds.has(n.id) ? null : appletWarning(n);
           const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           const existed = existedMap.get(n.id);
           let out: Note & { warnings?: QueryWarning[]; existed?: boolean } = validated;

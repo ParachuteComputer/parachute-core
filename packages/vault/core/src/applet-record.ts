@@ -8,8 +8,10 @@
  *
  * {@link appletWarning} is the warning a write's reply carries then (`applet_manifest`). A warning, never a refusal:
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take
- * what this file doesn't know. It checks only what has held since contract 2: the record's shape and the manifest's
- * required keys, its known keys, and the verbs. Pure; no store.
+ * what this file doesn't know. It checks only what has held since contract 2: the record's shape, the manifest's three
+ * required keys (`access` may be left out, or empty: an applet that reads no folder), its known keys, and the shape of
+ * `access`. A manifest the app would run must never get the warning: applet-record.test.ts holds the app's own
+ * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
 
@@ -29,6 +31,10 @@ export interface AppletRecordLike {
   content?: string;
 }
 
+/** One visible line of at most `max` characters, as the app counts them (trimmed, by code point). */
+const line = (x: unknown, max: number): boolean => typeof x === "string" && !/[\n\t]/.test(x) && x.trim().length > 0 && [...x.trim()].length <= max;
+const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+
 /** What keeps the app from running this record as an applet, in words; empty when nothing does, or it isn't one. */
 export function appletProblems(r: AppletRecordLike): string[] {
   if (!(r.tags ?? []).includes(APPLET_TAG)) return [];
@@ -36,36 +42,49 @@ export function appletProblems(r: AppletRecordLike): string[] {
   const ext = r.extension ?? "md";
   if (!CODE_EXTENSIONS.includes(ext)) problems.push(`\`extension\` is "${ext.slice(0, 16)}": an applet's is "tsx" (or "jsx", "html"), else it is a note and never runs`);
   if (!(r.content ?? "").trim()) problems.push("the body is empty: it holds the code");
-  const m = r.metadata?.applet;
-  if (!m || typeof m !== "object" || Array.isArray(m)) {
-    problems.push("`fields.applet` is missing: the manifest, an object with `contract`, `id`, `name` and `access`");
+  const manifest = r.metadata?.applet;
+  if (!plain(manifest)) {
+    problems.push("`fields.applet` is missing: the manifest, an object with `contract`, `id` and `name`, and `access` for the folders it uses");
     return problems;
   }
-  const manifest = m as Record<string, unknown>;
-  const missing = ["contract", "id", "name", "access"].filter((k) => manifest[k] === undefined || manifest[k] === null);
+  // `access` may be left out (an applet that reads no folder); the other three may not.
+  const missing = ["contract", "id", "name"].filter((k) => manifest[k] === undefined || manifest[k] === null);
   if (missing.length) problems.push(`the manifest has no ${missing.map(code).join(", ")}`);
   const unknown = Object.keys(manifest).filter((k) => !MANIFEST_KEYS.includes(k));
   if (unknown.length) problems.push(`the manifest has ${unknown.length === 1 ? "a key" : "keys"} the app doesn't know (${unknown.slice(0, 6).map(code).join(", ")}), and one refuses the whole applet`);
-  if (manifest.contract !== undefined && manifest.contract !== null && typeof manifest.contract !== "number") problems.push("`contract` is the number 2");
-  if (typeof manifest.id === "string" ? !ID.test(manifest.id) || manifest.id.length > 40 : manifest.id != null) problems.push("`id` is short kebab-case: a-z, 0-9 and single dashes");
-  if (typeof manifest.name === "string" ? !manifest.name.trim() || manifest.name.length > 40 : manifest.name != null) problems.push("`name` is one line, 40 characters at most");
-  if (manifest.access != null) {
-    const rules = Array.isArray(manifest.access)
-      ? manifest.access.flatMap((a) => (a && typeof a === "object" && Array.isArray((a as { allow?: unknown }).allow) ? ((a as { allow: unknown[] }).allow) : [null]))
-      : [null];
-    if (!rules.length || rules.some((x) => !x || typeof x !== "object")) problems.push('`access` is `[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }]`');
-    else {
-      const verbs = new Set<string>();
-      let folders = true;
-      for (const rule of rules as { path?: unknown; verbs?: unknown }[]) {
-        if (typeof rule.path !== "string" || !rule.path.endsWith("/")) folders = false;
-        for (const v of Array.isArray(rule.verbs) ? rule.verbs : [undefined]) if (!VERBS.includes(v as string)) verbs.add(String(v));
-      }
-      if (!folders) problems.push("each `access` rule's `path` is a folder, ending in `/`");
-      if (verbs.size) problems.push(`\`verbs\` are any of \`read\`, \`create\`, \`update\`, not ${[...verbs].slice(0, 4).map(code).join(", ")}`);
-    }
+  if (manifest.contract != null && manifest.contract !== 2) problems.push("`contract` is the number 2");
+  if (manifest.id != null && !(typeof manifest.id === "string" && manifest.id.length <= 40 && ID.test(manifest.id))) {
+    problems.push("`id` is short kebab-case: a-z, 0-9 and single dashes");
   }
+  if (manifest.name != null && !line(manifest.name, 40)) problems.push("`name` is one line, 40 characters at most");
+  if (manifest.access != null) problems.push(...accessProblems(manifest.access));
   return problems;
+}
+
+/** `access` as the app reads it: a list (empty is fine) of at most one `{ vault: "here", allow: [{ path, verbs }] }`. */
+function accessProblems(access: unknown): string[] {
+  const shape = '`access` is `[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }]`, or left out';
+  if (!Array.isArray(access)) return [shape];
+  if (access.length > 1) return ['`access` has one entry, for `"vault": "here"`: put every folder in its `allow`'];
+  const out: string[] = [];
+  for (const a of access) {
+    if (!plain(a) || !Array.isArray(a.allow) || a.allow.length === 0 || a.allow.some((x) => !plain(x))) return [shape];
+    if (a.vault !== "here") out.push('`vault` is always `"here"`: an applet reaches only the vault it lives in');
+    if (a.allow.length > 8) out.push("`allow` has at most 8 folders");
+    const bad = new Set<string>();
+    let folders = true;
+    let verbsOk = true;
+    for (const rule of a.allow as { path?: unknown; verbs?: unknown }[]) {
+      if (typeof rule.path !== "string" || !rule.path.endsWith("/")) folders = false;
+      const verbs = Array.isArray(rule.verbs) ? rule.verbs : null;
+      if (!verbs || verbs.length === 0 || new Set(verbs).size !== verbs.length) verbsOk = false;
+      for (const v of verbs ?? []) if (!VERBS.includes(v as string)) bad.add(String(v));
+    }
+    if (!folders) out.push("each `access` rule's `path` is a folder, ending in `/`");
+    if (bad.size) out.push(`\`verbs\` are any of \`read\`, \`create\`, \`update\`, not ${[...bad].slice(0, 4).map(code).join(", ")}`);
+    else if (!verbsOk) out.push("each rule's `verbs` is a list of one or more of `read`, `create`, `update`, each once");
+  }
+  return out;
 }
 
 /** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it. */

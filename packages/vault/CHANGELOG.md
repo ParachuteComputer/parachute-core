@@ -17,11 +17,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   (claude.ai); before, the second was refused and the third was one line until the site has the pages.
 - **A write that leaves an applet record the app can't run says so: the `applet_manifest` warning (T-476).**
   `create-record` and `update-record` (and the note tools) answer a record tagged `applet` with a warning when its
-  extension isn't `tsx`/`jsx`/`html`, its body is empty, or its manifest (`fields.applet`) lacks `contract`, `id`,
-  `name` or `access`, has a key the app doesn't know, or names a verb other than read, create and update. `fields`
+  extension isn't `tsx`/`jsx`/`html`, its body is empty, or its manifest (`fields.applet`) lacks `contract`, `id` or
+  `name`, has a key the app doesn't know, or has an `access` the app can't read (`access` may be left out). `fields`
   merge one level deep, so `fields: {applet: {name}}` replaced the whole manifest and the applet left the app with no
   word; now the reply says what is wrong and to send the whole object. A warning, never a refusal: the app owns the
-  manifest's rules (`core/src/applet-record.ts`).
+  manifest's rules (`core/src/applet-record.ts`), and a manifest the app runs never gets it (held against the app's
+  own parser over its shipped manifests and 6,000 random edits of them). A key limited to some tags isn't told about
+  an `applet` tag it can't see.
 - **A vault's approved applets as an MCP App: Parachute applets inside Claude (T-476).** Each applet the person
   approved by code hash in the Parachute app (a signed approval, checked against the keys the hub linked to them) is
   its own tool, `open-<id>`, with its own `ui://parachute/applet/<id>` view and a global entry point: one tile per
