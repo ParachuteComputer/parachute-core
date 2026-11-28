@@ -251,8 +251,8 @@ viewer's Claude): \`query-records\` to read, \`update-record\` to change, \`crea
 
 ## Read
 
-- \`watchTool(server, "query-records", input, handler, { refetchInterval: 30000 })\` for what is on screen:
-  read-only, cached, read again every 30 seconds.
+- \`watchTool(server, "query-records", input, handler)\` for what is on screen: read-only, cached, and read once
+  when the page opens (no interval; see "Keep it current").
 - Filter by \`type\` (tasks: \`{ type: "task" }\`), \`path_prefix\` or \`fields\`. The \`vault-guide\` skill lists this
   vault's types and fields; use its names and words on the page.
 - The reply's first text block is JSON (the page reads it as \`payload\`): one record for \`id\`, an array, or
@@ -275,22 +275,35 @@ viewer's Claude): \`query-records\` to read, \`update-record\` to change, \`crea
 ## Keep it current
 
 An open page isn't told when a record changes elsewhere (another chat, the Parachute app, another AI). It sees the
-change when it reads again. Build these in every time.
+change when it reads again. By default a page reads when it opens and has no interval; it needs only this:
 
-- The interval is the watch's fifth argument, its options, not part of \`input\`. Thirty seconds is the shortest
-  claude.ai allows; a lower number is raised to it. With no interval the page reads only when it opens and when it
-  calls \`invalidate\`. (Measured in claude.ai, 2026-11-27.)
-- The interval pauses while the page is hidden and reads again in about a second when the person comes back. Don't
-  add a focus or visibility handler. (Measured too.)
-- Show when the page last read ("Updated just now", "Updated 2 min ago"): \`result.cache.storedAt\` when the result
-  has a \`cache\` marker, else the time it arrived. Redraw the line every few seconds so the age stays true.
+- A line that says when it last read ("Updated 4:12 pm", "Updated 2 min ago"): \`result.cache.storedAt\` when the
+  result has a \`cache\` marker, else the time it arrived. Redraw the line every few seconds so the age stays true.
 - Beside it, a Refresh button that calls \`invalidate\`: every watch reads again at once.
-- When a read fails, look at \`error.code\`. Lost access or the viewer's no (\`needs_reauth\`,
-  \`server_not_connected\`, \`approval_required\`, \`blocked_by_policy\`, \`consent_required\`, \`not_in_manifest\`):
-  clear the rows and say what to do. \`tool_error\`: the vault refused; keep the rows and say its reason. Anything
-  else (a timeout, \`server_unavailable\`): keep the last rows and say "Couldn't refresh" beside the time.
-- When a read brings a change made elsewhere, mark that row for a moment so the person sees what moved.
-- Don't redraw a row while the person is typing in it; redraw when they leave it.
+- Its own edits: after a write, \`invalidate\` so the page shows what it just changed.
+
+A page that sits open for a long time may call for auto-refresh instead: one that other AIs or devices keep changing
+(a shared board, or a todo list the person works through in another chat). Don't add it unasked. Ask in one plain
+sentence, with the cost, for example: "This board changes from other places. Want it to refresh by itself every 30
+seconds? It makes one call each time while the tab is showing." If they say yes, pass the interval as the watch's
+fifth argument, its options, not part of \`input\`: \`{ refetchInterval: 30000 }\`. Keep the Refresh button and the
+Updated line.
+
+What was measured in claude.ai (2026-11-27):
+
+- A watch with no interval reads once, at load, and again only on \`invalidate\`. Window focus alone does nothing.
+- Thirty seconds is the fastest interval allowed; a lower number is raised to it.
+- A hidden tab pauses its reads and catches up within about a second when the person comes back. Don't add a focus or
+  visibility handler.
+- \`invalidate(server, tool)\` reads every watch on that tool again.
+
+Whatever the page's reads, handle a failure by \`error.code\`. Lost access or the viewer's no (\`needs_reauth\`,
+\`server_not_connected\`, \`approval_required\`, \`blocked_by_policy\`, \`consent_required\`, \`not_in_manifest\`):
+clear the rows and say what to do. \`tool_error\`: the vault refused; keep the rows and say its reason. Anything
+else (a timeout, \`server_unavailable\`): keep the last rows and say "Couldn't refresh" beside the time.
+
+When a read brings a change made elsewhere, mark that row for a moment so the person sees what moved. Don't redraw a
+row while the person is typing in it; redraw when they leave it.
 
 ## Keep it plain
 
