@@ -219,7 +219,10 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     const list = await modern("read", "skills/list");
     const skills: any[] = list.result.skills;
     const names = skills.map((s) => s.frontmatter.name);
-    expect(names.slice(0, 2)).toEqual(["vault-guide", "live-page"]);
+    // The server's own two (T-476; Aaron, 11-28): the vault's guide, and one skill for building a screen over the
+    // vault, which says where it should live and carries a recipe for each place. `live-page` alone is gone.
+    expect(names.slice(0, 2)).toEqual(["vault-guide", "pages-and-applets"]);
+    expect(names).not.toContain("live-page");
     const mine = skills.find((s) => s.frontmatter.description === "How to write up a site visit.");
     expect(mine, names.join(", ")).toBeDefined();
     expect(mine.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "checklist.md"]);
@@ -231,11 +234,28 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
         expect(`sha256:${createHash("sha256").update(text).digest("hex")}`, r.uri).toBe(r.digest);
       }
     }
-    const live = await modern("read", "resources/read", { uri: skills[1].resources[0].uri });
-    expect(live.result.contents[0].text).toContain("if_updated_at: record.updatedAt");
+    const build = skills[1];
+    // What a client matches a task on: both places, and changing one someone has.
+    expect(build.frontmatter.description).toMatch(/live page/);
+    expect(build.frontmatter.description).toMatch(/applet in the Parachute app/);
+    expect(build.frontmatter.description).toMatch(/change one/);
+    const file = async (name: string) => {
+      const uri = build.resources.find((r: any) => r.uri.endsWith(`/${name}`))?.uri;
+      expect(uri, `${name} in ${build.resources.map((r: any) => r.uri).join(", ")}`).toBeDefined();
+      return (await modern("read", "resources/read", { uri })).result.contents[0].text as string;
+    };
+    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet.md", "live-page.md"]);
+    // The entry: how to choose, the one question to ask, and both recipes one link away.
+    const entry = await file("SKILL.md");
+    expect(entry).toMatch(/can't build a page that calls a connector[\s\S]{0,120}an applet/);
+    expect(entry).toContain("Should this live here in our chat, or in your Parachute app?");
+    expect(entry).toContain("(live-page.md)");
+    expect(entry).toContain("(applet.md)");
+    expect(entry).toMatch(/don't convert\s+unasked/);
+    const recipe = await file("live-page.md");
+    expect(recipe).toContain("if_updated_at: record.updatedAt");
     // A page defaults to a Refresh button and no interval; auto-refresh is offered, with its cost, only when the page
     // needs it (T-476, Aaron 11-28). The measured facts stay in the recipe.
-    const recipe = live.result.contents[0].text as string;
     expect(recipe).toMatch(/Refresh button that calls `invalidate`/);
     expect(recipe).toMatch(/Don't add it unasked\. Ask in one plain\s+sentence/);
     expect(recipe).toMatch(/refetchInterval:\s*30000/);
@@ -243,7 +263,39 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     expect(recipe).toMatch(/Thirty seconds is the fastest interval/);
     expect(recipe).toMatch(/hidden tab pauses/);
     // Lost access clears the rows (the artifact runtime's rule); only other failed reads keep them.
-    expect(live.result.contents[0].text).toMatch(/needs_reauth[\s\S]{0,200}clear the rows/);
+    expect(recipe).toMatch(/needs_reauth[\s\S]{0,200}clear the rows/);
+    // The applet recipe: the record, that the person allows it, and how a change is sent.
+    const applet = await file("applet.md");
+    expect(applet).toMatch(/You can't allow it for them/);
+    expect(applet).toMatch(/send the \*\*whole\*\* `applet` object/);
+    expect(applet).toMatch(/show its card again/);
+  });
+
+  // The recipe is held to what it says: its own example, written as it says by a connection with write, is an applet
+  // record the door takes without a warning, and a change made the way it says lands. (That the Parachute app then
+  // lists it, asks on its card and runs it is the app's end-to-end test, e2e/airecipe.spec.ts there.)
+  test("the applet recipe's own example is a record a write key makes and changes, with no warning", async () => {
+    const list = await modern("read", "skills/list");
+    const build = list.result.skills.find((s: any) => s.frontmatter.name === "pages-and-applets");
+    const uri = build.resources.find((r: any) => r.uri.endsWith("/applet.md")).uri;
+    const recipe = (await modern("read", "resources/read", { uri })).result.contents[0].text as string;
+    const args = JSON.parse(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/.exec(recipe)![1]!);
+    const code = /```tsx\n([\s\S]*?)```/.exec(recipe)![1]!;
+    expect(code).toMatch(/export default function/);
+    const id = runId("tasks").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const writer = await mcp("write");
+    try {
+      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: code, fields: { applet: { ...args.fields.applet, id } } });
+      expect(made.warnings, JSON.stringify(made.warnings)).toBeUndefined();
+      expect(made.tags).toContain("applet");
+      expect(made.extension).toBe("tsx");
+      const changed = await writer.call("update-record", { id: made.id, if_updated_at: made.updatedAt, body_edit: { old_text: "Nothing open.", new_text: "All done." } });
+      expect(changed.body).toContain("All done.");
+      expect(changed.warnings).toBeUndefined();
+      await writer.call("delete-record", { id: made.id });
+    } finally {
+      await writer.close();
+    }
   });
 
   test("vault-guide never carries a writer's free text: a type's description, a field's, or a long allowed value", async () => {

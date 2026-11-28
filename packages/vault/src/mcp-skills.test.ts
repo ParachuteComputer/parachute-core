@@ -118,7 +118,7 @@ describe("skills over MCP (T-476)", () => {
 
     const list = await modern("skills/list");
     const names = list.result.skills.map((s: any) => s.frontmatter.name);
-    expect(names).toEqual(["vault-guide", "live-page", "brand-design"]);
+    expect(names).toEqual(["vault-guide", "pages-and-applets", "brand-design"]);
 
     const brand = list.result.skills.find((s: any) => s.frontmatter.name === "brand-design");
     expect(brand.frontmatter.description).toBe(BRAND.fields.description);
@@ -183,7 +183,7 @@ describe("skills over MCP (T-476)", () => {
     // nothing (core's rule against probing). A `health` key gets the server's skills and no vault skill records.
     const health = auth(["health"]);
     const healthNames = (await modern("skills/list", {}, health)).result.skills.map((s: any) => s.frontmatter.name);
-    expect(healthNames).toEqual(["vault-guide", "live-page"]);
+    expect(healthNames).toEqual(["vault-guide", "pages-and-applets"]);
     const read = await modern("resources/read", { uri: "skill://vault/reorg-plan/SKILL.md" }, health);
     expect(read.error).toBeDefined();
     expect(JSON.stringify(read)).not.toContain("secret");

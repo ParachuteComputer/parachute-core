@@ -5,7 +5,8 @@
  * the skill points at it. Three sources, one list:
  *
  *   - `vault-guide` (generated): how to work with THIS vault, from the same scoped projection the instructions use.
- *   - `live-page` (written in core): how to build a live Claude artifact on this connector.
+ *   - `pages-and-applets` (written in core): how to build a screen over the vault, a live page in the chat or an
+ *     applet in the Parachute app, and how to choose.
  *   - the vault's own: records of type `skill` (core skill-files.ts maps them; core skills.ts holds the write rule).
  *
  * Every read goes through this key's own `query-records`, so a key lists only the skill records it could read anyway
@@ -17,7 +18,7 @@ import { skillEntry, type Skill, type SkillReadResult, type SkillSource } from "
 import type { McpToolDef } from "../core/src/mcp.ts";
 import type { VaultProjection } from "../core/src/vault-projection.ts";
 import { SKILL_TYPE } from "../core/src/skills.ts";
-import { LIVE_PAGE_SKILL, MAX_FILES_PER_SKILL, MAX_VAULT_SKILLS, vaultGuideFiles, vaultSkills, type SkillRecordLike } from "../core/src/skill-files.ts";
+import { MAX_FILES_PER_SKILL, MAX_VAULT_SKILLS, serverSkills, vaultSkills, type SkillRecordLike } from "../core/src/skill-files.ts";
 
 /** URI authority for skills this server writes, and for skills the vault's records hold. */
 const SERVER_PREFIX = "parachute";
@@ -96,8 +97,7 @@ async function buildSkills(input: VaultSkillsInput): Promise<BuiltSkill[]> {
     }
   };
 
-  await add(SERVER_PREFIX, "vault-guide", vaultGuideFiles(input.vaultName, await input.projection()));
-  await add(SERVER_PREFIX, "live-page", { "SKILL.md": LIVE_PAGE_SKILL });
+  for (const skill of serverSkills(input.vaultName, await input.projection())) await add(SERVER_PREFIX, skill.name, skill.files);
 
   for (const skill of vaultSkills(await readSkillRecords(input.queryRecords, warn), warn)) {
     if (taken.has(skill.name)) {

@@ -75,6 +75,23 @@ describe.skipIf(!is09)("the record door over MCP", () => {
     }
   });
 
+  // T-476 (Aaron, 11-28): the brief is the one text every client reads, so it says a screen can also live in the
+  // Parachute app, and names the page that says how to choose and has both recipes. One short section, not two.
+  test("the brief has one section for pages and applets: that a screen can live in the Parachute app, and the page that says how", async () => {
+    const c = await mcp("read");
+    try {
+      const brief = c.client.getInstructions() ?? "";
+      expect(brief).toContain("## Pages and applets");
+      expect(brief).not.toContain("## Live pages");
+      const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
+      expect(section).toMatch(/an applet in the Parachute app: [^.\n]*build\/page-or-applet/);
+      // short: the brief's budget (suites/mcp/budget.test.ts) had five tokens left when applets came into it
+      expect(section.length).toBeLessThanOrEqual(340);
+    } finally {
+      await c.close();
+    }
+  });
+
   // T-476: a live page (a Claude artifact) is written from these words alone, with no model in the loop to recover
   // from a wrong key. So the concurrency token the update-record words and the connect-time brief name must be a key a
   // record read carries, and a write armed with it must land, and a stale one be refused.

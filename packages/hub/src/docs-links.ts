@@ -47,6 +47,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   attachments_not_included: "fix/file-too-large#on-parachute-cloud",
   tag_not_found: "fix/unknown-type#no-type-by-that-name",
   unknown_tag: "fix/unknown-type#no-type-by-that-name",
+  applet_manifest: "build/make-an-applet",
   tag_kind: "fix/unknown-type#a-tag-not-a-type",
   schema_validation: "fix/unknown-type#a-field-doesnt-fit",
   retype_conflict: "fix/unknown-type#a-field-doesnt-fit",
