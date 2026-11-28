@@ -233,8 +233,15 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     }
     const live = await modern("read", "resources/read", { uri: skills[1].resources[0].uri });
     expect(live.result.contents[0].text).toContain("if_updated_at: record.updatedAt");
-    // An open page isn't told of a change made elsewhere: the recipe must make it read again on its own (T-476).
-    expect(live.result.contents[0].text).toMatch(/refetchInterval:\s*30000/);
+    // A page defaults to a Refresh button and no interval; auto-refresh is offered, with its cost, only when the page
+    // needs it (T-476, Aaron 11-28). The measured facts stay in the recipe.
+    const recipe = live.result.contents[0].text as string;
+    expect(recipe).toMatch(/Refresh button that calls `invalidate`/);
+    expect(recipe).toMatch(/Don't add it unasked\. Ask in one plain\s+sentence/);
+    expect(recipe).toMatch(/refetchInterval:\s*30000/);
+    expect(recipe).not.toMatch(/watchTool\([^)]*refetchInterval/);
+    expect(recipe).toMatch(/Thirty seconds is the fastest interval/);
+    expect(recipe).toMatch(/hidden tab pauses/);
     // Lost access clears the rows (the artifact runtime's rule); only other failed reads keep them.
     expect(live.result.contents[0].text).toMatch(/needs_reauth[\s\S]{0,200}clear the rows/);
   });
