@@ -393,7 +393,7 @@ export const SKILLS_LINE =
 export const LIVE_PAGE_BLOCK =
   "A Claude artifact reads with `watchTool` on `query-records` and has a Refresh button; it " +
   "writes with `update-record` (`if_updated_at: record.updatedAt`), then `invalidate`s. Polling " +
-  "(`{ refetchInterval: 30000 }`) only if the person agrees. Guide: https://parachute.computer/docs/use/claude-artifacts/";
+  "(`{ refetchInterval: 30000 }`) only if the user agrees. Guide: https://parachute.computer/docs/use/claude-artifacts/";
 
 export function projectionToMarkdown(args: {
   vaultName: string;
