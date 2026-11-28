@@ -10,7 +10,7 @@
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take
  * what this file doesn't know. It checks only what has held since contract 2: the record's shape, the manifest's three
  * required keys (`access` may be left out, or empty: an applet that reads no folder), its known keys, and the shape of
- * `access`. A manifest the app would run must never get the warning: applet-record.test.ts holds the app's own
+ * `access`. A manifest the app would run must never get the warning: src/applet-warning.test.ts holds the app's own
  * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
@@ -57,7 +57,7 @@ export function appletProblems(r: AppletRecordLike): string[] {
     problems.push("`id` is short kebab-case: a-z, 0-9 and single dashes");
   }
   if (manifest.name != null && !line(manifest.name, 40)) problems.push("`name` is one line, 40 characters at most");
-  if (manifest.access != null) problems.push(...accessProblems(manifest.access));
+  if (manifest.access !== undefined) problems.push(...accessProblems(manifest.access));
   return problems;
 }
 

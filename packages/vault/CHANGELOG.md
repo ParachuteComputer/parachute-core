@@ -13,8 +13,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   question), and when to offer turning one into the other. Each place has a recipe one link away: `live-page.md`
   (the `live-page` skill's text, unchanged) and `applet.md` (new: the record, the manifest, the kit's parts, a whole
   example, and how to change one). The same three texts are the `docs` tool's built-in copies of
-  `build/page-or-applet`, `use/claude-artifacts` and `build/make-an-applet`, for a client that can't read skills
-  (claude.ai); before, the second was refused and the third was one line until the site has the pages.
+  `build/page-or-applet`, `use/claude-artifacts` and `build/make-an-applet`, for a client that can't read skills.
+  The site's own page answers a topic first when it has one (it has the last two since
+  2026-11-28); the built-in copy answers when it doesn't, or can't be reached. Before, a hub that couldn't read the
+  site refused the second topic and answered the third in one line.
 - **A write that leaves an applet record the app can't run says so: the `applet_manifest` warning (T-476).**
   `create-record` and `update-record` (and the note tools) answer a record tagged `applet` with a warning when its
   extension isn't `tsx`/`jsx`/`html`, its body is empty, or its manifest (`fields.applet`) lacks `contract`, `id` or

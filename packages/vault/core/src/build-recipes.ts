@@ -257,7 +257,7 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 - Write with \`vault.createRecord({ path, body, types?, tags?, fields? })\` and
   \`vault.updateRecord(id, { if_updated_at: record.updatedAt, fields?, body? })\`. \`if_updated_at\` is required. A
   rejection with \`status: 409\` means it changed elsewhere: read again.
-- No \`<form>\` submit (use a button's \`onClick\`). A record's name is the last part of its \`path\`.
+- A record's name is the last part of its \`path\`; there is no \`title\`.
 - An applet never deletes, never changes another applet or any code record, and reaches nothing outside its folders.
 
 ## The parts (from \`"parachute"\`)
