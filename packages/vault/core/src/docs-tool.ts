@@ -22,8 +22,10 @@
  * most 64 of them, each read up to 200 KB. When the site can't be read, the last copy answers, else a small offline
  * copy bundled here (the fix pages and the list), marked as such.
  *
- * Pure apart from `fetch` (injected for tests), and imports nothing, so the cloud door builds the same tool.
+ * Pure apart from `fetch` (injected for tests), and imports only text (build-recipes.ts), so the cloud door builds the
+ * same tool.
  */
+import { APPLET_RECIPE, BUILD_TOPICS, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";
 
 /** The tool's shape: `McpToolDef` (mcp.ts) as far as this tool needs it, said here so this file imports nothing and
  *  a Worker that wants only the refusal half (Cloud's account door) doesn't pull the engine's SQLite types with it. */
@@ -143,6 +145,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   attachments_not_included: "fix/file-too-large#on-parachute-cloud",
   tag_not_found: "fix/unknown-type#no-type-by-that-name",
   unknown_tag: "fix/unknown-type#no-type-by-that-name",
+  applet_manifest: "build/make-an-applet",
   tag_kind: "fix/unknown-type#a-tag-not-a-type",
   schema_validation: "fix/unknown-type#a-field-doesnt-fit",
   retype_conflict: "fix/unknown-type#a-field-doesnt-fit",
@@ -378,7 +381,23 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   "build/keys-and-scopes": { title: "Keys and what they reach", summary: "Every connection reaches one vault at one level: read, write or admin. Keys for scripts are made the same way." },
   "build/make-a-type": { title: "Make a type", summary: "A type names a kind of record and its fields. Make one before you write records of a new kind." },
   "build/write-records": { title: "Write records", summary: "Create, find and change records over MCP, without overwriting what someone else changed." },
-  "build/make-an-applet": { title: "Make an applet and get it approved", summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it, and the person allows it on its card." },
+  // How to build a screen over a vault (T-476; Aaron, 11-28): the three texts of the `pages-and-applets` skill, whole,
+  // for a client that can't read skills. The site's own pages answer first when it has them.
+  [BUILD_TOPICS.choose]: {
+    title: "A page or an applet",
+    summary: "Two ways to give someone a screen over their records: a live page in the chat (an artifact) or an applet in the Parachute app. How to choose, and the recipe for each.",
+    body: pageOrApplet({ livePage: `\`docs {topic: "${BUILD_TOPICS.livePage}"}\``, applet: `\`docs {topic: "${BUILD_TOPICS.applet}"}\`` }),
+  },
+  [BUILD_TOPICS.livePage]: {
+    title: "A live page on your vault",
+    summary: "A Claude artifact that reads and changes records through this connector each time someone opens it: a Refresh button by default, auto-refresh only if the person agrees.",
+    body: LIVE_PAGE_RECIPE,
+  },
+  [BUILD_TOPICS.applet]: {
+    title: "Make an applet and get it approved",
+    summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it, and the person allows it on its card.",
+    body: APPLET_RECIPE,
+  },
   "build/scripts": { title: "Scripts and the REST API", summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app." },
   "run/cloud": { title: "Parachute Cloud", summary: "We run the server; your vaults are yours to export. Sign up with an email." },
   "run/self-host": { title: "Run your own", summary: "One program, `parachute`, runs your vaults on a Mac or a Linux box. Install it, make a vault, sign in." },

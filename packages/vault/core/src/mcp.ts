@@ -86,6 +86,7 @@ import {
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { refuseSkillWrite, skillTypeNames } from "./skills.js";
+import { appletWarning } from "./applet-record.js";
 
 /**
  * A single MCP tool-result content block. Mirrors the subset of the MCP SDK's
@@ -2060,7 +2061,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // shape is untouched.
         const final = refreshed.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
-          const warnings = linkWarningsByNote.get(n.id);
+          // An applet record the app can't run says so here (T-476, applet-record.ts): never a silent write.
+          const applet = appletWarning(n);
+          const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           const existed = existedMap.get(n.id);
           let out: Note & { warnings?: QueryWarning[]; existed?: boolean } = validated;
           if (warnings && warnings.length > 0) out = { ...out, warnings };
@@ -2607,7 +2610,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const echoLinks = echoLinkIds.has(n.id);
           // `unresolved_link` warnings (vault#555) — additive, present only
           // when this note's `links.add` had a target that didn't resolve.
-          const warnings = linkWarningsByNote.get(n.id);
+          // An applet record the app can't run says so here too (T-476, applet-record.ts).
+          const applet = appletWarning(n);
+          const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           if (includeContent) {
             const full: any = { ...validated, created };
             if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);

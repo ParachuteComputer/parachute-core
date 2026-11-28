@@ -388,12 +388,24 @@ export const SKILLS_LINE =
  * the one opt-in; the Updated line, the measured facts and how a refusal
  * reaches a page are in the skill. In
  * record words: every door that sends this brief lists the record tools. The reply shapes and a record's keys are in
- * query-records' own description; the long form is the docs page it names and the `live-page` skill.
+ * query-records' own description; the long form is the docs page it names and the `pages-and-applets` skill's
+ * live-page.md (build-recipes.ts).
  */
 export const LIVE_PAGE_BLOCK =
   "A Claude artifact reads with `watchTool` on `query-records` and has a Refresh button; it " +
   "writes with `update-record` (`if_updated_at: record.updatedAt`), then `invalidate`s. Polling " +
   "(`{ refetchInterval: 30000 }`) only if the user agrees. Guide: https://parachute.computer/docs/use/claude-artifacts/";
+
+/**
+ * The first line of the brief's "Pages and applets" section (T-476; Aaron, 11-28: "the right skill for how we build
+ * these things wherever they live"). Every client reads the brief, and many can't read skills (claude.ai speaks MCP
+ * 2025-11-25), so this one sentence says a screen has two places to live, what makes a record an applet, and the page
+ * to read before building either. Without it "make me an applet" was read as "make an artifact". The page is the
+ * `pages-and-applets` skill's own text (build-recipes.ts), which the `docs` tool serves.
+ */
+export const PAGES_AND_APPLETS_LINE =
+  "A screen over these records lives in this chat (a live page) or in the Parachute app (an applet: one record " +
+  "tagged `applet`, which the person allows there). Before you build or change either: https://parachute.computer/docs/build/page-or-applet/";
 
 export function projectionToMarkdown(args: {
   vaultName: string;
@@ -592,10 +604,11 @@ export function projectionToMarkdown(args: {
   // T-476: a live page (a Claude artifact) calls this connector on every view, without the model. These are the
   // words a page needs to be right the first time: the reply's shape and the concurrency token as a record carries it.
   lines.push("");
-  lines.push("## Live pages (Claude artifacts)");
+  lines.push("## Pages and applets");
   lines.push("");
   // With the docs tool listed, a guide is a `docs` topic (T-476: shorter, and for this version); without it, the URL.
   const guide = (topic: string) => (args.docs ? `\`docs {topic: "${topic}"}\`` : `https://parachute.computer/docs/${topic}/`);
+  lines.push(PAGES_AND_APPLETS_LINE.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")));
   lines.push(LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/use/claude-artifacts/", guide("use/claude-artifacts")));
 
   // Scripting pointer block: the connect-time brief used to dead-end on

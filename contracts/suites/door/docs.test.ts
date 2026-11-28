@@ -46,6 +46,39 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
     }
   });
 
+  // T-476 (Aaron, 11-28): "the right skill for how we build these things wherever they live". A client that can't read
+  // MCP skills (claude.ai speaks MCP 2025-11-25) gets the same three texts here: where a screen should live, and the
+  // recipe for each place. Before, the brief's own live-page topic was refused and the applet page was one line.
+  test("how to build a screen over the vault is three pages any client can read: where it lives, a live page, an applet", async () => {
+    const c = await mcp("read");
+    try {
+      const read = async (topic: string) => {
+        const r: any = await c.client.callTool({ name: "docs", arguments: { topic } });
+        expect({ topic, refused: !!r.isError, said: r.isError ? text(r).slice(0, 160) : "" }).toEqual({ topic, refused: false, said: "" });
+        return text(r);
+      };
+      const choose = await read("build/page-or-applet");
+      expect(choose).toMatch(/live page/i);
+      expect(choose).toMatch(/applet/);
+      // the built-in copy names the other two as topics this tool takes
+      if (choose.includes("copy built into Parachute")) {
+        expect(choose).toContain('docs {topic: "use/claude-artifacts"}');
+        expect(choose).toContain('docs {topic: "build/make-an-applet"}');
+        expect(choose).toContain("Should this live here in our chat, or in your Parachute app?");
+      }
+      const page = await read("use/claude-artifacts");
+      expect(page).toMatch(/Refresh/);
+      expect(page).toMatch(/if_updated_at/);
+      const applet = await read("build/make-an-applet");
+      expect(applet).toMatch(/"contract": 2/);
+      expect(applet).toMatch(/create-record/);
+      expect(applet).toMatch(/"applet"/);
+      expect(applet).toMatch(/Allow/);
+    } finally {
+      await c.close();
+    }
+  });
+
   test("a search finds the fix page for each of the three walls", async () => {
     const c = await mcp("write");
     try {
