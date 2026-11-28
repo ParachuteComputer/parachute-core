@@ -388,24 +388,18 @@ export const SKILLS_LINE =
  * the one opt-in; the Updated line, the measured facts and how a refusal
  * reaches a page are in the skill. In
  * record words: every door that sends this brief lists the record tools. The reply shapes and a record's keys are in
- * query-records' own description; the long form is the docs page it names and the `pages-and-applets` skill's
- * live-page.md (build-recipes.ts).
+ * query-records' own description; the long form is the `pages-and-applets` skill's live-page.md (build-recipes.ts).
+ *
+ * Its last sentence is all the brief says of applets (T-476; Aaron, 11-28: "the right skill for how we build these
+ * things wherever they live"): that a screen can also live in the Parachute app, and the page to read, which says how
+ * to choose and has both recipes (the skill's own text, which the `docs` tool serves). Without it "make me an applet"
+ * was read as "make an artifact". It took the place of the pointer to the live-page guide: the budget had five tokens
+ * left, and that guide is one link from the page named here.
  */
 export const LIVE_PAGE_BLOCK =
   "A Claude artifact reads with `watchTool` on `query-records` and has a Refresh button; it " +
   "writes with `update-record` (`if_updated_at: record.updatedAt`), then `invalidate`s. Polling " +
-  "(`{ refetchInterval: 30000 }`) only if the user agrees. Guide: https://parachute.computer/docs/use/claude-artifacts/";
-
-/**
- * The first line of the brief's "Pages and applets" section (T-476; Aaron, 11-28: "the right skill for how we build
- * these things wherever they live"). Every client reads the brief, and many can't read skills (claude.ai speaks MCP
- * 2025-11-25), so this one sentence says a screen has two places to live, what makes a record an applet, and the page
- * to read before building either. Without it "make me an applet" was read as "make an artifact". The page is the
- * `pages-and-applets` skill's own text (build-recipes.ts), which the `docs` tool serves.
- */
-export const PAGES_AND_APPLETS_LINE =
-  "A screen over these records lives in this chat (a live page) or in the Parachute app (an applet: one record " +
-  "tagged `applet`; it runs once allowed there). Before you build or change either: https://parachute.computer/docs/build/page-or-applet/";
+  "(`{ refetchInterval: 30000 }`) only if the user agrees. Or an applet in the Parachute app: https://parachute.computer/docs/build/page-or-applet/";
 
 export function projectionToMarkdown(args: {
   vaultName: string;
@@ -608,8 +602,7 @@ export function projectionToMarkdown(args: {
   lines.push("");
   // With the docs tool listed, a guide is a `docs` topic (T-476: shorter, and for this version); without it, the URL.
   const guide = (topic: string) => (args.docs ? `\`docs {topic: "${topic}"}\`` : `https://parachute.computer/docs/${topic}/`);
-  lines.push(PAGES_AND_APPLETS_LINE.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")));
-  lines.push(LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/use/claude-artifacts/", guide("use/claude-artifacts")));
+  lines.push(LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")));
 
   // Scripting pointer block: the connect-time brief used to dead-end on
   // querying — an agent had no path to "how do I script/automate against this

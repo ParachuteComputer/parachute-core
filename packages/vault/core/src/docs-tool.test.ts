@@ -125,7 +125,7 @@ describe("the server instructions name the docs tool and the version", () => {
     // the scripting guide is the docs page now, not the retired /scripting/
     // with the docs tool listed, the guides are its topics (shorter, and for this version)
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
-    expect(md).toContain('Guide: `docs {topic: "use/claude-artifacts"}`');
+    expect(md).toContain('Or an applet in the Parachute app: `docs {topic: "build/page-or-applet"}`');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {

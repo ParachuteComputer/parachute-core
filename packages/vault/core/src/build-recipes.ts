@@ -5,7 +5,7 @@
  *
  *   - the `pages-and-applets` skill (skill-files.ts), for a client with the MCP Skills extension;
  *   - the `docs` tool's built-in copies (docs-tool.ts OFFLINE_PAGES), for every client, until the site has the page;
- *   - one section of the connect-time brief (vault-projection.ts PAGES_AND_APPLETS_LINE), which names the docs topics.
+ *   - one section of the connect-time brief (vault-projection.ts LIVE_PAGE_BLOCK), which names the docs topics.
  *
  * Pure text: this file imports nothing, so docs-tool.ts (which a Worker takes without the engine) can import it.
  *

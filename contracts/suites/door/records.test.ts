@@ -75,19 +75,18 @@ describe.skipIf(!is09)("the record door over MCP", () => {
     }
   });
 
-  // T-476 (Aaron, 11-28): the brief is the one text every client reads, so it says there are two places a screen can
-  // live, what makes a record an applet, and where both recipes are. One short section, not two.
-  test("the brief has one section for pages and applets: what an applet is, and the page to read before building either", async () => {
+  // T-476 (Aaron, 11-28): the brief is the one text every client reads, so it says a screen can also live in the
+  // Parachute app, and names the page that says how to choose and has both recipes. One short section, not two.
+  test("the brief has one section for pages and applets: that a screen can live in the Parachute app, and the page that says how", async () => {
     const c = await mcp("read");
     try {
       const brief = c.client.getInstructions() ?? "";
       expect(brief).toContain("## Pages and applets");
       expect(brief).not.toContain("## Live pages");
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
-      expect(section).toMatch(/tagged `applet`/);
-      expect(section).toMatch(/Parachute app/);
-      expect(section).toMatch(/build\/page-or-applet/);
-      expect(section.length, "short: it shares the brief's budget").toBeLessThanOrEqual(640);
+      expect(section).toMatch(/an applet in the Parachute app: [^.\n]*build\/page-or-applet/);
+      // short: the brief's budget (suites/mcp/budget.test.ts) had five tokens left when applets came into it
+      expect(section.length).toBeLessThanOrEqual(340);
     } finally {
       await c.close();
     }

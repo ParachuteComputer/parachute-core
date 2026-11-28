@@ -48,10 +48,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `HEAD /api/records/<id>` (and `/api/notes/<id>`) answers like GET without the body: 200 with GET's headers and the length of its body, 404 for a missing record, and 404 for a record a tag-scoped key can't see. It was passed through with no answer. Reading one record (GET or HEAD, on both routes) now also sends `ETag` (a strong hash of the answer, so it moves on any change the caller can see, tags included) and `Last-Modified` (the record's update time), so a client can tell whether a record changed (0.9.3, T-463).
 
 ### Changed
-- **The brief's "Live pages (Claude artifacts)" section is "Pages and applets" (T-476).** One sentence first: a screen
-  over the records lives in the chat (a live page) or in the Parachute app (an applet: one record tagged `applet`,
-  which the person allows there), and `docs {topic: "build/page-or-applet"}` before building or changing either. The
-  live-page line is unchanged. Asked for an applet, an AI used to read the artifact pointer and give up.
+- **The brief's "Live pages (Claude artifacts)" section is "Pages and applets" (T-476).** Its live-page line now ends
+  "Or an applet in the Parachute app: `docs {topic: "build/page-or-applet"}`", in place of the pointer to the
+  live-page guide (which that page links to): the brief's 800-token budget had five tokens left. Asked for an applet,
+  an AI used to read the artifact pointer and give up.
 - **The `live-page` skill is now a file of `pages-and-applets` (T-476).** A client that approved `live-page` is
   asked once for the new skill. `core/src/skill-files.ts` exports `serverSkills()` (the server's own skills, in
   order) in place of `LIVE_PAGE_SKILL`; a door that built the list by hand calls it instead.
