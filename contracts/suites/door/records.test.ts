@@ -69,6 +69,7 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       expect(brief).toMatch(/Refresh button/);
       const interval = /[^.]*refetchInterval:\s*30000[^.]*\./.exec(brief)?.[0] ?? "";
       expect(interval, "the interval is named once, as an opt-in").toMatch(/only if the person agrees/);
+      expect(brief, "the page's read has no interval").not.toMatch(/watchTool[^.]*refetchInterval/);
     } finally {
       await c.close();
     }

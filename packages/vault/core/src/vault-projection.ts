@@ -382,8 +382,8 @@ export const SKILLS_LINE =
   "with a `description`; before a task a description matches, read that skill in full and follow it.";
 
 /**
- * How to build a live page on this vault (T-476, then Aaron 11-28: a Refresh by default, an interval only on request; how a page refreshes was measured in the real claude.ai on
- * 2026-11-27, artifact runtime contract 0.2.99; pull request #172). The brief has an 800-token budget
+ * How to build a live page on this vault (T-476; Aaron 11-28: a Refresh by default, an interval only on request).
+ * How a page refreshes was measured in the real claude.ai on 2026-11-27, artifact runtime contract 0.2.99; pull request #172). The brief has an 800-token budget
  * (contracts/suites/mcp/budget.test.ts) with little room left, so this line names the default (Refresh, no interval) and
  * the one opt-in; the Updated line, the measured facts and how a refusal
  * reaches a page are in the skill. In
