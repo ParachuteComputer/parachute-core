@@ -319,7 +319,7 @@ describe("getting-started pack", () => {
     }
     expect(GETTING_STARTED_CONTENT).toContain("manage-types {");
     expect(GETTING_STARTED_CONTENT).toContain("**make new types**");
-    expect(GETTING_STARTED_CONTENT).toContain("Types = what a record is");
+    expect(GETTING_STARTED_CONTENT).toContain("A type when it is one of several of a kind");
   });
 
   test("default vault-description constants orient + tell the AI to self-replace them", () => {

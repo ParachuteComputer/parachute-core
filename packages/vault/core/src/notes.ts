@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
+import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
 import { nonBlankContentClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
@@ -39,7 +39,7 @@ import {
 import { generateUlid } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { typeNamesAmong } from "./tag-kind.js";
+import { tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
 
 /**
@@ -3762,7 +3762,7 @@ export function getVaultMap(
 
     return {
       total_notes: totalRow.c,
-      tags: tagRows,
+      tags: withKinds(db, tagRows),
       path_buckets: bucketRows,
       unfiled_notes: unfiledRow.c,
     };
@@ -3795,10 +3795,17 @@ export function getVaultMap(
 
   return {
     total_notes: totalRow.c,
-    tags: tagRows,
+    tags: withKinds(db, tagRows),
     path_buckets: bucketRows,
     unfiled_notes: unfiledRow.c,
   };
+}
+
+/** Each counted name with its kind (T-476 structsims): a reader of the map can tell a type from a plain tag. */
+function withKinds(db: Database, rows: { name: string; count: number }[]): VaultMapEntry[] {
+  if (rows.length === 0) return rows;
+  const kinds = tagKinds(db);
+  return rows.map((r) => ({ ...r, kind: kinds.get(r.name) ?? "tag" }));
 }
 
 // ---- Bulk Operations ----

@@ -7,6 +7,14 @@ the wire-level detail.
 
 ## Unreleased
 
+**Jobs on your box: `parachute jobs run`.** An applet can leave a `job` record ("make this word's sound"), and
+`parachute jobs run --kind word-sound --folder Jobs/Languages/ --reach Words/ -- <your command>` takes it as soon as it
+is written. The vault's live query wakes it; there is no timer. It claims the job on the version it read, so two
+runners never both take one. It runs your command with the job on stdin, never handing it the key, and saves the
+files, fields or record the command made, only inside the folders you gave it. A failed try waits and is tried again,
+then the job is marked failed with why. Nothing changes in the vault: a job is an ordinary record. See
+[docs/jobs/](docs/jobs/) (T-476).
+
 **Links into your Parachute app.** After an AI creates or changes a record or an applet, its reply carries `link`, a
 ready address that opens it in your own Parachute app: `<app>/v/<vault>/n/<id>` for a record, `<app>/v/<vault>/a/<id>`
 for an applet, and `open_in` when one of the vault's applets opens that kind of record. The write tools and the
