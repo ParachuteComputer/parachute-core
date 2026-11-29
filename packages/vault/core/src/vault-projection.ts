@@ -404,7 +404,8 @@ export const SKILLS_LINE =
  * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
  * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
  * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
- * "their", never "person": scoped-mcp.test.ts holds the brief clear of an out-of-scope tag of that name.
+ * "their", never "person": vault.test.ts (the tag-scoped allowlist test) holds the brief clear of an out-of-scope tag of
+ * that name.
  */
 export const LIVE_PAGE_BLOCK =
   "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
