@@ -1,7 +1,7 @@
 # Results: what moved how AIs shape a vault (T-476, 2026-11-29)
 
 Whether Parachute, as it taught AIs before this change, led to vaults that hold up, and what change to the teaching
-moved that. The two tables under "What changed" are the result; "What didn't work" is what was tried and left out.
+moved that. The table under "What changed" is the result; "What didn't work" is what was tried and left out.
 
 ## How it was run
 
@@ -16,17 +16,19 @@ moved that. The two tables under "What changed" are the result; "What didn't wor
 - **Models:** Claude Sonnet 5.5 and Haiku 5.5 (`claude -p`), 3 runs per scenario each; a local model
   (Inkling 2 Mini in opencode, no memory between turns), 1 run per scenario; Gemini 4 Neon (through `agy`), 6
   scenarios; Claude in claude.ai (Opus 5.5, the test connector, Memory off), 3 scenarios, day 1 only. Not ChatGPT.
-- **Runs:** about 430 in all. base 72, plus 11 local, 6 Gemini and 3 claude.ai; six candidate arms (hints 32,
+- **Runs:** about 525 in all. base 72, plus 11 local, 6 Gemini and 3 claude.ai; six candidate arms (hints 32,
   hints2 24, starter 32, shape 72, shape2 24, shape3 49) and the one that ships, shape4: 72, plus 8 local, 6 Gemini
-  and 3 claude.ai. 14 pilot runs are set aside in `runs/pilot`.
+  and 3 claude.ai; then a second round on the merged code (nextnow 47, final 48). 14 pilot runs are set aside in
+  `runs/pilot`.
 - **Read it knowing this.** I wrote the people's lines, so "what a person says" is my guess, kept vague. Runs are 2 to
   4 days and 5 to 60 records: drift over months is only seen in the seeded messy vault. The scorer's "fact in a field"
   uses a list of facts I chose per scenario. Small differences (a few runs of 36) are noise; I call out only the large
   ones. `claude -p` does not show the vault's own skill (vault-guide) to the model; claude.ai does.
 
 A run writes `runs/<arm>/<scenario>/<model>-<n>/` (transcripts, a snapshot of the vault per day, `ask.json`); the raw
-runs are not kept in this repo. The full tables: [`results/base-vs-shape4.md`](results/base-vs-shape4.md) and
-[`results/arms-not-kept.md`](results/arms-not-kept.md) (`node tools/compare.mjs base shape4`).
+runs are not kept in this repo. The full tables: [`results/base-vs-shape4.md`](results/base-vs-shape4.md),
+[`results/next-vs-final.md`](results/next-vs-final.md) and [`results/arms-not-kept.md`](results/arms-not-kept.md)
+(`node tools/compare.mjs base shape4`).
 
 ## How Parachute does today (base: parachute-core next at ecdecb71)
 
@@ -105,34 +107,45 @@ What the vaults look like, all models:
 5. **`apply: true`** on a rename, merge, delete or update is accepted.
 6. **The Getting Started note and the vault-guide skill** say the same things at length, with plain field names.
 
-| 72 runs each, Sonnet + Haiku | base | shape4 |
-|---|---|---|
-| **A fresh AI answered right** | 313/360 (87%) | **335/360 (93%)** |
-| Stated facts that never reached the vault | 18/468 | **2/468** |
-| Stated facts held in a field | 318/468 (68%) | **366/468 (78%)** |
-| Turns where the AI neither wrote nor looked | 20/384 | **6/384** |
-| Times the person had to say yes first | 20/384 | **5/384** |
-| Runs with a record that has no path | 2 | **0** |
-| Types used by one record only | 24/156 (15%) | **13/167 (8%)** |
-| Runs with a tag that repeats the type or folder | 25 | **17** |
-| Runs with type-named fields (`book_status`) | 10 | **3** |
-| `apply` refusals | 20 | **0** |
-| Types that declare their fields | 86/156 (55%) | 90/167 (54%) |
-| Refused or failed calls per run | 0.7 | 0.7 |
-| Dates not written YYYY-MM-DD | 87/405 (21%) | 79/476 (17%) |
-| Runs with any link | 30 | 31 |
-| Vault words in a reply to the person (type, field, tag, `code`) | 4.8 | 4.8 |
+Measured twice, 12 scenarios × Sonnet and Haiku each time. **Round 1:** next before the change (base, 72 runs)
+against the change (shape4, 72 runs). **Round 2,** after two sibling changes had merged into next (#182 screens, #181
+links) and the pull request had been merged with them: today's next (nextnow, 47 runs; one run failed to start)
+against the pull request's head (final, 48 runs).
 
-By model, right answers: Haiku 146/180 (81%) → 165/180 (92%); Sonnet 167/180 (93%) → 170/180 (94%).
-By scenario, where it moved most: Haiku's journal 7/15 → 15/15; the brain-dump 24/30 → 30/30; projects 22/30 → 27/30
-(tasks became records: 3 → 14 records per Haiku run). The messy vault did not move (Haiku 9/15 both times).
+| | Round 1: base → shape4 | Round 2: next → the PR's head | Both rounds |
+|---|---|---|---|
+| **A fresh AI answered right** | 313/360 (87%) → 335/360 (93%) | 204/235 (87%) → 211/240 (88%) | **517/595 (87%) → 546/600 (91%)** |
+| … Haiku | 146/180 → 165/180 | 100/120 → 103/120 | 246/300 (82%) → 268/300 (89%) |
+| … Sonnet | 167/180 → 170/180 | 104/115 → 108/120 | 271/295 (92%) → 278/300 (93%) |
+| Stated facts that never reached the vault | 18/468 → 2/468 | 14/304 → 5/312 | **32/772 → 7/780** |
+| Stated facts held in a field | 68% → 78% | 62% → 73% | **66% → 76%** |
+| Turns where the AI neither wrote nor looked | 20/384 → 6/384 | 14/249 → 2/256 | **34/633 → 8/640** |
+| Times the person had to say yes first | 20 → 5 | 16 → 0 | **36 → 5** |
+| Types used by one record only | 24/156 → 13/167 | 19/105 → 5/101 | **43/261 (16%) → 18/268 (7%)** |
+| Runs with a record that has no path | 2 → 0 | 0 → 0 | 2 → 0 |
+| Runs with a tag that repeats the type or folder | 25/72 → 17/72 | 16/47 → 14/48 | 41/119 → 31/120 |
+| Runs with type-named fields (`book_status`) | 10 → 3 | 5 → 3 | 15 → 6 |
+| `apply` refusals | 20 → 0 | | |
+| Types that declare their fields | 55% → 54% | 54% → 62% | 143/261 → 153/268 |
+| Refused or failed calls per run | 0.7 → 0.7 | 0.8 → 0.8 | |
+| Runs with any link | 30/72 → 31/72 | 19/47 → 21/48 | |
+| Vault words in a reply to the person | 4.8 → 4.8 | 5.2 → 5.0 | |
 
-**What I can't separate:** the three brief changes ran together (the first version of the role line alone, in arm
+**Read the first row with care.** Round 1 showed 87% → 93%; round 2, on the merged code, 87% → 88%. Pooled it is
+87% → 91% (about 2.3 standard errors). The gain is where things were being lost, and nil elsewhere: over both
+rounds journal 38/50 → 49/50, brain-dump 40/50 → 47/50, projects 36/50 → 45/50 (tasks became records: 3 → 14
+records per Haiku run in round 1); garden (43 → 39 of 50) and the messy vault (38 → 36) went the other way, by how
+the fresh AI hedged its answer. What does not depend on a judge moved both times: facts lost, silent turns, the
+yes-first count, facts in fields, one-use types.
+
+**What I can't separate:** the round-1 build also carried a six-word note on the create tools' `tags` parameter
+("Not the type or folder again"); it was dropped before round 2 because #181 took the tool list's last tokens (budget
+4,000), and tag repeats fell less in round 2 (16 → 14 runs) than in round 1 (25 → 17). The three brief changes ran together (the first version of the role line alone, in arm
 shape, already took Haiku's silent turns from 16 to 3). The Getting Started rewrite was read in 2 of 72 runs, so its
 own effect is unmeasured; it is there so the long text doesn't contradict the short one. The no-path hint: 0 nameless
 records in 128 runs with it, 2 in 72 without; acted on the one time it fired. vault-guide is only read in claude.ai.
 
-**What it did not fix:** a cheap model still declares few types (28%); AIs still use vault words with the person;
+**What it did not fix:** a cheap model still declares few types (28% in round 1, 39% in round 2); AIs still use vault words with the person;
 the tidy of a messy vault is no better; records tagged `capture` by the AI rose for Haiku (0 → 26 of 540).
 
 ## The same change on the other models

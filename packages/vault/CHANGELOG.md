@@ -30,8 +30,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   of a kind, fields for what gets filtered, reuse what is there). A read-only connection gets none of these. The
   Getting Started note's "How to shape this vault" and the vault-guide skill's filing steps say the same at length,
   with plain field names (`status`, not `book_status`). Measured on throwaway vaults across models
-  (`contracts/evals/shape/RESULTS.md`): a fresh AI's right answers from the resulting vaults went from 313 to 335 of
-  360.
+  (`contracts/evals/shape/RESULTS.md`, two rounds): of what a made-up person told the AI, the facts that never
+  reached the vault went from 32 of 772 to 7 of 780, and a fresh AI's right answers from the resulting vaults from 517
+  of 595 to 546 of 600.
 - **The brief fits its budget on any vault (T-476).** A vault with many types or indexed fields used to send a brief
   over the 800-token budget (the list of declared names alone could run to 1,500 characters). Short of room, the
   brief now gives way in order: declared names that `Kept here` already lists are not said twice and indexed fields

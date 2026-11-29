@@ -415,8 +415,8 @@ export const LIVE_PAGE_BLOCK =
 /**
  * What a writing connection is for, said once at connect (T-476 structsims). In real runs a new chat that was told
  * "today: made up with Sam, sent the grant application" answered kindly and wrote nothing: nothing it had read said
- * this is where such things are kept. With the brief's new lines a cheap model went from 16 such turns in 192 to 2
- * (contracts/evals/shape/RESULTS.md).
+ * this is where such things are kept. With the brief's new lines such turns went from 34 of 633 to 8 of 640 over two
+ * rounds of runs (contracts/evals/shape/RESULTS.md).
  */
 export const ROLE_LINE =
   "This vault is the person's memory, shared by every chat and AI they connect. When they tell you something to keep, " +

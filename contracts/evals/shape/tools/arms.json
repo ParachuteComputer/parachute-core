@@ -103,5 +103,13 @@
  "shape4": {
   "core": "$SCRATCH/cand-shape4",
   "note": "shape3 + the Shape block shows facts going into fields (an example); role line: don't add facts they didn't give"
+ },
+ "final": {
+  "core": "$SCRATCH/cand-final6",
+  "note": "the pull request's head as merged with next (#182 screens, #181 links): shape4's brief, without the tags parameter note"
+ },
+ "nextnow": {
+  "core": "$SCRATCH/cand-next-now",
+  "note": "parachute-core next at ca6eee78 (with #182 screens and #181 links), without this change: the control for the final arm"
  }
 }
