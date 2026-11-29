@@ -511,6 +511,5 @@
 {"key":"types/refusal.unknown-operator","value":{"error":"(text)","hint":null,"keys":["code","error","error_type"],"status":400,"type":"invalid_query"}}
 {"key":"types/rename.shape","value":{"indexed_field_declarers_updated":"number","notes_rewritten":"number","parent_refs_updated":"number","paths_renamed":"number","renamed":"number","sub_tags_renamed":"number","tokens_updated":"number"}}
 {"key":"writers/app.via","value":"key:<client>"}
-{"key":"writers/door","value":true}
 {"key":"writers/list.shape","value":{"writers":[{"kind":"string","name":"string","seen_at":"string","via":"string"}]}}
 {"key":"writers/no-token.status","value":401}

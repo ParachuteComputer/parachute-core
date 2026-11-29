@@ -93,7 +93,3 @@ describe.skipIf(lacks("oauth-approval"))("a write names its writer in words", ()
     fp("writers/no-token.status", r.status);
   });
 });
-
-test("the door says it names writers", () => {
-  fp("writers/door", door().kind === "box" || door().kind === "cloud" || door().kind === "personal");
-});

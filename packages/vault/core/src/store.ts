@@ -1,4 +1,5 @@
-import { listKeyNames, noteKeyName } from "./key-names.js";
+import { listKeyNames, noteKeyName, rememberWriter } from "./key-names.js";
+import type { StampKey } from "./write-stamp.js";
 import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
@@ -1064,6 +1065,7 @@ export class BunSqliteStore implements Store {
 
   async listDeletedNotes(opts?: { limit?: number; offset?: number }) { return listDeletedNotes(this.db, opts); }
   async listKeyNames() { return listKeyNames(this.db); }
+  rememberWriter(key: StampKey, label: string | null) { rememberWriter(this.db, key, label); }
 
   async forgetNote(id: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
     const existing = noteOps.getNote(this.db, id);

@@ -171,22 +171,20 @@ export function kindOfVia(via: string | null | undefined): string | null {
  * runs of space become one, and it is cut to 64 characters.
  */
 export const KEY_LABEL_MAX = 64;
-/** Control, zero-width, line-separator and direction characters: nothing a name should hide or turn. */
-const UNSHOWN = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]", "g");
+/**
+ * What a name may not carry: control, format (zero-width, direction, tag characters), surrogate, private-use and
+ * unassigned characters, line and paragraph separators, variation selectors, the combining grapheme joiner and the
+ * blank-looking fillers (Hangul fillers, the braille blank). What is left can still look like another word ("Сlaude"
+ * with a Cyrillic С): the app shows a name as an app's, never as "You".
+ */
+const UNSHOWN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\u034f\u115f\u1160\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0]|[\u{e0100}-\u{e01ef}]/gu;
+/** More than two combining marks on one letter: kept to two, so a name can't stack over the words around it. */
+const STACKED = /(\p{M}{2})\p{M}+/gu;
 export function parseKeyLabel(payload: Record<string, unknown> | undefined): string | null {
   const raw = payload?.key_label;
   if (typeof raw !== "string") return null;
   // eslint-disable-next-line no-control-regex
-  const s = raw.replace(UNSHOWN, "").replace(/\s+/g, " ").trim();
+  const s = raw.replace(UNSHOWN, "").replace(STACKED, "$1").replace(/\s+/g, " ").trim();
   if (!s) return null;
   return [...s].slice(0, KEY_LABEL_MAX).join("").trim();
-}
-const KEY_LABELS_BY_VIA = new Map<string, string>();
-/** Remember a key's plain name, by its via, for the writes its request makes (key-names.ts keeps it in the vault). */
-export function rememberKeyLabel(key: StampKey, label: string | null): void {
-  if (label) KEY_LABELS_BY_VIA.set(keyVia(key.name), label);
-}
-/** The plain name of the key behind `via`, or null. */
-export function labelOfVia(via: string | null | undefined): string | null {
-  return typeof via === "string" ? (KEY_LABELS_BY_VIA.get(via) ?? null) : null;
 }

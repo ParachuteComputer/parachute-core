@@ -1,21 +1,32 @@
 /**
  * Who wrote, in words (T-476 picks, "changes say who"). A write's stamp says which key made it (`via`, `key:<name>`),
  * and a key is often named for an app's client id, which no person can read. The door that authenticates a request
- * remembers the key's kind and plain name from the signed token (write-stamp.ts `rememberKeyKind`,
- * `rememberKeyLabel`); each write keeps them here, one row per key, so a reader can name the writer later:
- * `GET /api/writers`. A row is the newest name and kind the key's token carried, and when it last wrote.
+ * hands the vault's store the key's kind and plain name from the signed token (`rememberWriter`, per vault: a
+ * door's key names may be unique only per account, so nothing is shared between vaults); each write keeps them here,
+ * one row per key, so a reader can name the writer later: `GET /api/writers`. A row is the newest name and kind the
+ * key's token carried, and the hour it last wrote. Writes of records (create, update, delete) record their key; a key
+ * that only makes tags, links or attachments is not listed.
  *
  * Additive and unnumbered (initSchema's `ensureKeyNames`, checked in `unnumberedStepsDone`): an older engine never
  * reads or writes the table, and a vault rolled back to one keeps its rows for when it comes forward.
  */
 import type { Database } from "bun:sqlite";
-import { kindOfVia, labelOfVia } from "./write-stamp.js";
+import { keyVia, type StampKey } from "./write-stamp.js";
 
 export interface KeyName {
   via: string;
   name: string | null;
   kind: string | null;
   seen_at: string;
+}
+
+/** Each vault's keys as their tokens last named them, by via: set at the request edge, read by the writes. */
+const WRITERS = new WeakMap<Database, Map<string, { name: string | null; kind: string }>>();
+/** The key that is about to write in this vault, as its signed token names it (write-stamp.ts parseKeyLabel). */
+export function rememberWriter(db: Database, key: StampKey, label: string | null): void {
+  let m = WRITERS.get(db);
+  if (!m) WRITERS.set(db, (m = new Map()));
+  m.set(keyVia(key.name), { name: label, kind: key.kind });
 }
 
 export function ensureKeyNames(db: Database): void {
@@ -29,9 +40,9 @@ export function ensureKeyNames(db: Database): void {
  */
 export function noteKeyName(db: Database, via: string | null | undefined): void {
   if (typeof via !== "string" || !via.startsWith("key:")) return;
-  const name = labelOfVia(via);
-  const kind = kindOfVia(via);
-  if (name === null && kind === null) return;
+  const known = WRITERS.get(db)?.get(via);
+  if (!known) return;
+  const { name, kind } = known;
   const now = new Date().toISOString();
   try {
     db.prepare(

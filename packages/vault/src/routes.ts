@@ -5733,8 +5733,9 @@ export async function handleDeletedNotes(req: Request, store: Store, tagScope: T
 
 /**
  * GET /api/writers — who wrote, in words (T-476 picks; core key-names.ts): each key this vault has a plain name or
- * kind for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first. Read scope. A tag-scoped pass
- * gets an empty list: versions strip who wrote for it too (history-visibility.ts).
+ * kind for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first (`seen_at` moves once an hour).
+ * Keys that wrote records (create, update, delete); one that only made tags, links or attachments is not listed.
+ * Read scope. A tag-scoped pass gets an empty list: versions strip who wrote for it too (history-visibility.ts).
  */
 export async function handleWriters(_req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
   if (tagScope.raw !== null) return json({ writers: [] });

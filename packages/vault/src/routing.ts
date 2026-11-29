@@ -244,6 +244,8 @@ async function dispatchScopedMcp(
 ): Promise<Response> {
   const auth = await authenticateVaultRequest(req, vaultConfig);
   if ("error" in auth) return withMcpChallenge(auth.error, req, vaultName);
+  // Who is about to write here, as the token names them (core key-names.ts): kept per vault, never across vaults.
+  if (auth.key) getVaultStore(vaultName).rememberWriter(auth.key, auth.key_label ?? null);
   // The write stamp on MCP rides each write tool's `on_behalf_of` (mcp-tools.ts applyOnBehalf). The REST header is
   // never read here, so it is refused rather than dropped.
   if (req.headers.has(ON_BEHALF_HEADER)) {
@@ -771,6 +773,7 @@ export async function route(
   if ("error" in auth) {
     return auth.error;
   }
+  if (auth.key) store.rememberWriter(auth.key, auth.key_label ?? null);
   // The write stamp, decided once for every authenticated route below (core write-stamp.ts): `by` is the token's
   // subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the owner's
   // on-behalf-of permission. Refused, never ignored, when it doesn't, or when the route records no writer; checked

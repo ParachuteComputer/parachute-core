@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, rememberKeyKind, rememberKeyLabel, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -189,6 +189,8 @@ export interface AuthResult {
    * credential with no named key. Optional so call sites that build an AuthResult by hand needn't name it.
    */
   key?: { name: string; kind: string } | null;
+  /** The key's plain name for a person to read (the token's `key_label`, core key-names.ts): display only. */
+  key_label?: string | null;
   /**
    * The on-behalf-of prefix (`permissions.acts_for`), given only by the vault's owner at mint: a write may then name
    * an id and is stamped `by <prefix>:<id>`. Null without the permission, and then a supplied id is refused.
@@ -816,11 +818,7 @@ async function authenticateHubJwt(
     const payload = decodeJwt(token) as Record<string, unknown>;
     const key = parseKeyClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
-    if (key !== null) {
-      rememberKeyKind(key);
-      // The key's plain name, signed beside it (write-stamp.ts parseKeyLabel): kept with its writes, shown only.
-      rememberKeyLabel(key, parseKeyLabel(payload));
-    }
+    if (key !== null) rememberKeyKind(key);
     return {
       permission,
       scopes: claims.scopes,
@@ -852,6 +850,8 @@ async function authenticateHubJwt(
       // (A box never mints both; this keeps a pubkey asked for at a mint from hiding the key's name.)
       via: key !== null ? keyVia(key.name) : principalPubkey !== null ? nostrVia(principalPubkey) : "api",
       key,
+      // The key's plain name, signed beside it (write-stamp.ts parseKeyLabel): kept with its writes, shown only.
+      key_label: key !== null ? parseKeyLabel(payload) : null,
       acts_for: actsFor,
       grant,
     };

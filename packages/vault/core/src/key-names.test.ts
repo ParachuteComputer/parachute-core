@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { initSchema, unnumberedStepsDone } from "./schema.js";
-import { parseKeyLabel, rememberKeyKind, rememberKeyLabel } from "./write-stamp.js";
+import { parseKeyLabel } from "./write-stamp.js";
 
 describe("parseKeyLabel", () => {
   it("keeps a plain name", () => {
@@ -34,8 +34,7 @@ describe("key_names", () => {
   beforeEach(() => {
     db = new Database(":memory:");
     store = new SqliteStore(db);
-    rememberKeyKind({ name: "kn-app", kind: "app" });
-    rememberKeyLabel({ name: "kn-app", kind: "app" }, "Claude");
+    store.rememberWriter({ name: "kn-app", kind: "app" }, "Claude");
   });
 
   it("a write by a named key keeps its name and kind; a channel write keeps nothing", async () => {
@@ -46,14 +45,22 @@ describe("key_names", () => {
   });
 
   it("an update and a delete name their writer too", async () => {
-    rememberKeyKind({ name: "kn-other", kind: "agent" });
-    rememberKeyLabel({ name: "kn-other", kind: "agent" }, "Helper");
-    rememberKeyKind({ name: "kn-third", kind: "app" });
+    store.rememberWriter({ name: "kn-other", kind: "agent" }, "Helper");
+    store.rememberWriter({ name: "kn-third", kind: "app" }, null);
     const n = await store.createNote("x", { path: "kn/x", actor: "u1", via: "mcp" });
     await store.updateNote(n.id, { content: "y", actor: "u1", via: "key:kn-other" });
     await store.deleteNote(n.id, { actor: "u1", via: "key:kn-third" });
     const vias = (await store.listKeyNames()).map((k) => k.via).sort();
     expect(vias).toEqual(["key:kn-other", "key:kn-third"]);
+  });
+
+  it("a name is kept per vault: another vault's key of the same name never lends it its name", async () => {
+    const other = new SqliteStore(new Database(":memory:"));
+    other.rememberWriter({ name: "kn-app", kind: "app" }, "Someone else's app");
+    await store.createNote("mine", { path: "kn/mine", actor: "u1", via: "key:kn-app" });
+    await other.createNote("theirs", { path: "kn/theirs", actor: "u2", via: "key:kn-app" });
+    expect((await store.listKeyNames()).map((k) => k.name)).toEqual(["Claude"]);
+    expect((await other.listKeyNames()).map((k) => k.name)).toEqual(["Someone else's app"]);
   });
 
   it("a write that rolls back leaves no name behind", async () => {

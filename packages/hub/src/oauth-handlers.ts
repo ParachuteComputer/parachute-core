@@ -4135,5 +4135,6 @@ interface VaultPickerProps {
 function appKeyClaims(db: Database, claim: ReturnType<typeof keyClaim>, clientId: string): Record<string, unknown> {
   if (!("key" in claim)) return claim;
   const name = getClient(db, clientId)?.clientName;
-  return typeof name === "string" && name.trim() ? { ...claim, key_label: name.trim().slice(0, 64) } : claim;
+  // Cut by character, never inside one (the vault cleans and cuts it again: write-stamp.ts parseKeyLabel).
+  return typeof name === "string" && name.trim() ? { ...claim, key_label: [...name.trim()].slice(0, 64).join("") } : claim;
 }
