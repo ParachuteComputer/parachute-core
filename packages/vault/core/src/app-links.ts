@@ -15,7 +15,7 @@
  * A write's reply carries them ready (`link`, `open_in`), so an AI never builds one. With no app address there is
  * no link at all: an address that would not open is worse than none. Pure; no store.
  */
-import { APPLET_TAG, appletProblems, type AppletRecordLike } from "./applet-record.ts";
+import { APPLET_TAG, appletProblems, type AppletRecordLike } from "./applet-record.js";
 
 /** Where the person's Parachute app is, and this vault's name in it. */
 export interface AppAddress {
@@ -118,7 +118,7 @@ export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly 
 export function appBriefLine(a: AppAddress | null): string {
   return a
     ? `- Parachute app: \`${a.origin}\`. A record opens at \`${recordLinkTemplate(a)}\`. A write's reply has its \`link\`: give it to the person.`
-    : "- No web app here: after a write, tell the person its path; it opens in their Parachute app.";
+    : "- No web app here: after a write, say its path; it opens in the Parachute app.";
 }
 
 /** The one sentence the skills and the write tools carry. */

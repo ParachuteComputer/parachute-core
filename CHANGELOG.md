@@ -7,6 +7,13 @@ the wire-level detail.
 
 ## Unreleased
 
+**Links into your Parachute app.** After an AI creates or changes a record or an applet, its reply carries `link`, a
+ready address that opens it in your own Parachute app: `<app>/v/<vault>/n/<id>` for a record, `<app>/v/<vault>/a/<id>`
+for an applet, and `open_in` when one of the vault's applets opens that kind of record. The connect-time words, the
+write tools and the built-in skills tell the AI to give you the link. `<app>` is the hub's own origin when it serves
+the Parachute app at its front page, or `server.app_origin` in `parachute.yaml` (env `PARACHUTE_APP_ORIGIN`; `none`
+turns links off). A box with no web app gives no link and says so (T-476).
+
 **The sign-in screen.**
 - A connected AI gets read and write, not admin, unless you tick admin. claude.ai asks for every scope a vault lists,
   and the consent page had admin ticked, so pressing Approve gave Claude the vault's tag schema, settings, triggers,

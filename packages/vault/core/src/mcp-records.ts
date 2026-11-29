@@ -276,7 +276,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
 const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
 /** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one. */
-const LINK_LINE = "A reply's `link` opens it in the person's Parachute app: give it to them.";
+const LINK_LINE = "Give the person its `link`.";
 
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -291,7 +291,7 @@ Rarer filters (has_links, order_by, …) work too. ${HELP("query-records")}`,
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\` (old_text must occur once).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
-- \`if_missing: "create"\` makes the record if missing. ${HELP("update-record")} ${LINK_LINE}`,
+- \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",
 };

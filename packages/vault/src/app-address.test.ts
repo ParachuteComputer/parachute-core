@@ -70,7 +70,7 @@ describe("a box with no web app falls back honestly", () => {
     expect(made).not.toHaveProperty("link");
     expect(made).not.toHaveProperty("open_in");
     const brief = await getServerInstruction("v", auth("v"));
-    expect(brief).toMatch(/No web app here: after a write, tell the person its path; it opens in their Parachute app\./);
+    expect(brief).toMatch(/No web app here: after a write, say its path; it opens in the Parachute app\./);
     expect(brief).not.toMatch(/^- Parachute app: `/m);
   });
 
