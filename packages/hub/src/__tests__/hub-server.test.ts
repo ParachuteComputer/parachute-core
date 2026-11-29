@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parachuteAppAtRoot, setParachuteAppAtRoot } from "../root-serve.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6863,6 +6864,36 @@ describe("hubFetch — root_mode serve-app", () => {
       // No identity chrome injected on the root-served app HTML.
       expect(body).not.toContain('class="auth-indicator"');
     } finally {
+      db.close();
+      h.cleanup();
+    }
+  });
+
+  // T-476: a vault in this process gives links into the app on the hub's own origin only when the hub serves the
+  // Parachute app (the one that runs applets) at its front page. The build says which it is in `.parachute/info`.
+  test("says whether it serves the Parachute app at its front page: the new app in serve-app mode, and nothing else", async () => {
+    const h = makeHarness();
+    const db = await setupCompleteDb(h);
+    try {
+      const dist = makeAppDist(h.dir);
+      const info = (name: string) => {
+        mkdirSync(join(dist, ".parachute"), { recursive: true });
+        writeFileSync(join(dist, ".parachute", "info"), JSON.stringify({ name, version: "0.1.0", commit: "abc1234" }));
+      };
+      setRootMode(db, "serve-app");
+      hubFetch(h.dir, { getDb: () => db, manifestPath: h.manifestPath, resolveAppDist: () => dist });
+      expect(parachuteAppAtRoot()).toBe(false); // a build that doesn't say what it is: the older app
+      info("parachute-app");
+      expect(parachuteAppAtRoot()).toBe(false);
+      info("parachute");
+      expect(parachuteAppAtRoot()).toBe(true);
+      setRootMode(db, "redirect");
+      expect(parachuteAppAtRoot()).toBe(false); // asked each time: the mode changed while the hub ran
+      setRootMode(db, "serve-app");
+      hubFetch(h.dir, { getDb: () => db, manifestPath: h.manifestPath, resolveAppDist: () => null });
+      expect(parachuteAppAtRoot()).toBe(false); // nothing installed
+    } finally {
+      setParachuteAppAtRoot(null);
       db.close();
       h.cleanup();
     }

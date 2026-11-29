@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { enterSandbox, inSandbox } from "../sandbox.ts";
-import { loadCandidate, prepareInfo } from "../candidate.ts";
+import { BOX_APP_ORIGIN, loadCandidate, prepareInfo } from "../candidate.ts";
 import { safeFetch } from "../guard.ts";
 import type { Door } from "../../suites/door/_door.ts";
 import { linkOwnerKeyOnBox, startBoxDoor } from "./box.ts";
@@ -119,7 +119,7 @@ async function startBox(): Promise<Started> {
     ownerKey = owner.secretKey;
   }
   return {
-    door: { kind: "box", label: `box-${release}`, release, issuer: box.issuer, vaultOrigin: box.vaultOrigin, vault: box.vault, otherVault: other, signIn: { how: "cookie", ...box.session }, ...(ownerKey ? { ownerKey } : {}) },
+    door: { kind: "box", label: `box-${release}`, release, issuer: box.issuer, vaultOrigin: box.vaultOrigin, vault: box.vault, otherVault: other, app: BOX_APP_ORIGIN, signIn: { how: "cookie", ...box.session }, ...(ownerKey ? { ownerKey } : {}) },
     provenance: `box: candidate ${sha256.slice(0, 16)} (${manifest.name}, profile ${manifest.profile}, core ${manifest.core_commit})`,
     stop: async () => {
       await box.running.stop();
@@ -166,7 +166,7 @@ async function startCloud(): Promise<Started> {
       ownerKey = owner.secretKey;
     }
     return {
-      door: { kind: "cloud", label: `cloud-${release}`, release, issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, signIn: { how: "cookie", cookie: me.cookie, csrf: me.csrf }, ...(ownerKey ? { ownerKey } : {}) },
+      door: { kind: "cloud", label: `cloud-${release}`, release, issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: w.issuer, signIn: { how: "cookie", cookie: me.cookie, csrf: me.csrf }, ...(ownerKey ? { ownerKey } : {}) },
       provenance: `cloud: parachute-cloud ${gitHead(repo)}, core pin ${corePin(repo)}, local workerd`,
       stop: w.stop,
       logs: w.logs,
@@ -199,7 +199,7 @@ async function startPersonal(): Promise<Started> {
     await ensureVault(w.issuer, bearer, vault);
     await ensureVault(w.issuer, bearer, other);
     return {
-      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
+      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: null, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
       provenance: `personal: parachute-cloud ${gitHead(repo)} (deploy/personal profile), core pin ${corePin(repo)}, local workerd`,
       stop: w.stop,
       logs: w.logs,

@@ -342,6 +342,10 @@ export async function serveInProcess(args: string[]): Promise<never> {
   const { closeAllStores } = await import("@openparachute/vault/src/vault-store.ts");
   const { selfRegister } = await import("@openparachute/vault/src/self-register.ts");
   const { setHubValues } = await import("@openparachute/vault/src/hub-jwt.ts");
+  // T-476: the vault gives links into the app on the hub's own origin when the hub serves the app at its front page.
+  const { setAppAtRootProbe } = await import("@openparachute/vault/src/app-address.ts");
+  const { parachuteAppAtRoot } = await import("@openparachute/hub/src/root-serve.ts");
+  setAppAtRootProbe(parachuteAppAtRoot);
   const { buildHubOriginsEnvValue } = await import("@openparachute/hub/src/vault-hub-origin-env.ts");
   const vaultRow = () => readManifestLenient(SERVICES_MANIFEST_PATH).services.find((s) => s.name === "parachute-vault");
 

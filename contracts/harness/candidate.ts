@@ -331,7 +331,8 @@ export async function startCandidateBox(info: CandidateInfo, opts: { keep?: bool
     const vaultName = `cand${randomBytes(3).toString("hex")}`;
     const admin = { username: "owner", password: `pw-${randomBytes(12).toString("hex")}` };
     // Meaning search is off unless a suite asks for it (`bun run doors -- --embeddings`): the bundled model loads on first use.
-    const env = { PORT: String(hubPort), PARACHUTE_HUB_ORIGIN: hubOrigin, EMBEDDINGS_ENABLED: opts.embeddings ? "true" : "false" };
+    // T-476: the box is told where its person's Parachute app is, so its links can be checked (suites/door/app-links).
+    const env = { PORT: String(hubPort), PARACHUTE_HUB_ORIGIN: hubOrigin, PARACHUTE_APP_ORIGIN: BOX_APP_ORIGIN, EMBEDDINGS_ENABLED: opts.embeddings ? "true" : "false" };
 
     // 1. A vault, the way `parachute-vault create` makes one (registers it in services.json for the hub).
     const create = await runCli(info, home, ["create", vaultName, "--no-mirror", "--json"], { bin: info.vaultBin, env });
@@ -555,3 +556,6 @@ export function watchAttribution(info: CandidateInfo): { stop(): string[] } {
     },
   };
 }
+
+/** The app address a candidate box is started with: made up, never called. */
+export const BOX_APP_ORIGIN = "https://app.box.test";

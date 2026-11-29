@@ -294,7 +294,8 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
 1. Read the reply. A \`warnings\` entry with code \`applet_manifest\` means the app won't run it as written; it says
    why. Fix it before you tell the person it is ready.
 2. Tell the person: it is in their Parachute app's list of applets; the first time they open it a card says what it
-   asks for (here: *Read, add and change notes in Tasks/*), and it runs once they tap Allow.
+   asks for (here: *Read, add and change notes in Tasks/*), and it runs once they tap Allow. Give them the reply's
+   \`link\`: it opens the applet in their Parachute app. (No \`link\`: this Parachute has no web app; say its name.)
 3. If the code doesn't compile or throws while starting, the app shows them one line saying why. Ask them for it.
 
 ## Changing one
@@ -306,7 +307,8 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
 3. The manifest: \`fields\` merge one level deep, so send the **whole** \`applet\` object every time:
    \`fields: { applet: { …all of it… } }\`. A key you leave out is gone, and the applet with it.
 4. Tell the person what changed, and that the app will show its card again before the new version runs: changed
-   code, or a new ask, always needs their Allow. Say so when a change widens \`access\`.
+   code, or a new ask, always needs their Allow. Say so when a change widens \`access\`. Give them the reply's
+   \`link\` again.
 
 Leave alone what isn't yours to change: the person's approvals (\`Parachute/Approvals/\`), their bundles
 (\`Parachute/Bundles/\`) unless they ask for a pin or a home, and other applets.
