@@ -404,12 +404,13 @@ export const LIVE_PAGE_BLOCK =
 /**
  * What a writing connection is for, said once at connect (T-476 structsims). In real runs a new chat that was told
  * "today: made up with Sam, sent the grant application" answered kindly and wrote nothing: nothing it had read said
- * this is where such things are kept. With this line a cheap model went from 11% of such turns to 3%.
+ * this is where such things are kept. With the brief's new lines a cheap model went from 16 such turns in 192 to 2
+ * (contracts/evals/shape/RESULTS.md).
  */
 export const ROLE_LINE =
   "This vault is the person's memory, shared by every chat and AI they connect. When they tell you something to keep, " +
-  "or something that belongs with what is kept here, write it down in this turn. Keep to what they said: no tasks, " +
-  "dates or details of your own. Before you answer a question about their life or work, look here.";
+  "or something that belongs with what is kept here, write it down in this turn. Don't add facts they didn't give. " +
+  "Before you answer a question about their life or work, look here.";
 
 /**
  * How records are best shaped, in four sentences (T-476 structsims; the long form is the Getting Started note's
@@ -419,8 +420,9 @@ export const ROLE_LINE =
 export const SHAPE_BLOCK =
   "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
   "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
-  "a kind (books, clients, tasks) get a type, with fields for what gets filtered or ticked: a status, dates as " +
-  "YYYY-MM-DD, numbers; a one-off is a plain record. Reuse the types, fields and folders already here.";
+  "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body: " +
+  '`fields: {status: "reading", rating: 4, birthday: "1990-03-14"}`. A one-off is a plain record. Reuse the types, ' +
+  "fields and folders already here.";
 
 /** Names the server itself uses: not what the person keeps. */
 const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
@@ -428,11 +430,11 @@ const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-re
 /**
  * One line on what the vault holds, from the map's counts (already cut to what the connection may see): the types
  * most in use, then the plain tags, then the folders with more than one record. From use, not from declarations: a
- * type made by naming it declares nothing, and a new chat was told "every note is freeform" about a vault with
- * forty journal entries. Null when the vault holds nothing of the person's yet. Names are the vault's data: shown
+ * type made by naming it declares nothing, and of a vault with a journal in it a new chat was told only "2 tags with
+ * schemas: capture, guide". Null when the vault holds nothing of the person's yet. Names are the vault's data: shown
  * short, without backticks or line breaks.
  */
-export function keptHereLine(map: VaultMap | undefined): string | null {
+export function keptHere(map: VaultMap | undefined, typesOnly = false): { line: string; shown: Set<string> } | null {
   const name = (s: string) => s.replace(/[`\r\n\t]+/g, " ").trim().slice(0, 40);
   const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name));
   if (used.length === 0) return null;
@@ -441,16 +443,27 @@ export function keptHereLine(map: VaultMap | undefined): string | null {
   const types = used.filter((t) => t.kind === "type");
   const tags = used.filter((t) => t.kind !== "type");
   const folders = (map?.path_buckets ?? []).filter((b) => b.count > 1).map((b) => ({ name: `${b.name}/`, count: b.count }));
-  const parts = [
-    types.length ? `types ${list(types, 10)}` : "",
-    tags.length ? `tags ${list(tags, 6)}` : "",
-    folders.length ? `folders ${list(folders, 8)}` : "",
-  ].filter(Boolean);
+  // `typesOnly`: a brief short of room keeps the five most used types (or, with no types, tags) and drops the rest.
+  const parts = (typesOnly
+    ? [types.length ? `types ${list(types, 5)}` : `tags ${list(tags, 5)}`]
+    : [
+        types.length ? `types ${list(types, 10)}` : "",
+        tags.length ? `tags ${list(tags, 6)}` : "",
+        folders.length ? `folders ${list(folders, 8)}` : "",
+      ]
+  ).filter(Boolean);
   const first = types[0] ? `type: "${name(types[0].name)}"` : `tag: "${name(tags[0]!.name)}"`;
-  return `- Kept here: ${parts.join("; ")}. Before you add to one of these, read one (\`query-notes { ${first}, limit: 3 }\`) and write yours the same way.`;
+  const shown = new Set([...types.slice(0, typesOnly ? 5 : 10), ...tags.slice(0, typesOnly ? (types.length ? 0 : 5) : 6)].map((t) => t.name));
+  return { line: `- Kept here: ${parts.join("; ")}. Before you add to one of these, read one (\`query-notes { ${first}, limit: 3 }\`) and write yours the same way.`, shown };
 }
 
-export function projectionToMarkdown(args: {
+/** {@link keptHere}'s line alone. */
+export function keptHereLine(map: VaultMap | undefined, typesOnly = false): string | null {
+  return keptHere(map, typesOnly)?.line ?? null;
+}
+
+/** What `projectionToMarkdown` takes. */
+export type BriefArgs = {
   vaultName: string;
   description?: string | null;
   projection: VaultProjection;
@@ -490,7 +503,30 @@ export function projectionToMarkdown(args: {
   /** Where the docs are, the version this door runs and a newer release if the site says so (T-476, docs-tool.ts):
    *  a line under the vault's name naming the `docs` tool. Omitted or `null`: no line (a door that lists no `docs` tool). */
   docs?: { origin: string; version: string; newer?: string | null } | null;
-}): string {
+};
+
+/**
+ * The brief's size, in characters, beyond the vault's own description: about 775 tokens, under the 800 the budget
+ * contract allows (contracts/suites/mcp/budget.test.ts counts characters / 4).
+ */
+export const BRIEF_BUDGET_CHARS = 3100;
+
+/**
+ * The connect-time brief, fitted to its budget (T-476 structsims). On most vaults the first rendering fits. A vault
+ * with many types or indexed fields used to pass the budget only while its lists happened to be short (the names
+ * alone could run to 1,500 characters); now the lists give way, in the order a reader misses them least, and what
+ * the connection is for and how to shape a record always stay: (1) the declared type names "Kept here" already
+ * gives are not said twice, and indexed fields are cut to three, (2) the declared names become a count, (3) "Kept
+ * here" keeps its five most used types, (4) strict fields are cut to three types. Every list that is cut says where the rest is (`list-types`, `vault-info`).
+ */
+export function projectionToMarkdown(args: BriefArgs): string {
+  const own = typeof args.description === "string" ? args.description.trim().length : 0;
+  let out = renderBrief(args, 0);
+  for (let fit = 1; fit <= 4 && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
+  return out;
+}
+
+function renderBrief(args: BriefArgs, fit: number): string {
   const { vaultName, description, projection, coordinates } = args;
   const w = args.words ?? ((s: string) => s);
   const stats = projection.stats;
@@ -580,8 +616,8 @@ export function projectionToMarkdown(args: {
   }
 
   // T-476 structsims: what is kept here, from use (keptHereLine).
-  const kept = keptHereLine(projection.map);
-  if (kept) lines.push(w(kept));
+  const kept = keptHere(projection.map, fit >= 3);
+  if (kept) lines.push(w(kept.line));
 
   if (projection.tags.length === 0) {
     lines.push(w(`- No tag schemas declared yet — every note is freeform.`));
@@ -590,8 +626,10 @@ export function projectionToMarkdown(args: {
     // (a vault with hundreds of types sent them all on every connect).
     // Below the cap the list is as it always was.
     const uses = new Map((projection.map?.tags ?? []).map((t) => [t.name, t.count]));
-    const plain = projection.tags.map((t) => t.name);
-    const all = plain.join(", ").length <= 1500
+    // A brief short of room (fit 1) names only the declared types "Kept here" hasn't just named.
+    const plain = projection.tags.map((t) => t.name).filter((n) => fit < 1 || !kept?.shown.has(n));
+    const cap = fit >= 1 ? 400 : 1500;
+    const all = plain.join(", ").length <= cap
       ? plain
       : [...plain].sort((a, b) => (uses.get(b) ?? 0) - (uses.get(a) ?? 0) || (a < b ? -1 : 1));
     const shown: string[] = [];
@@ -599,21 +637,32 @@ export function projectionToMarkdown(args: {
     for (const n of all) {
       // The joined length: a separator before every name but the first.
       const add = (shown.length > 0 ? 2 : 0) + n.length;
-      if (len + add > 1500) break;
+      if (len + add > cap) break;
       shown.push(n);
       len += add;
     }
     const more = all.length - shown.length;
     const names = shown.join(", ") + (more > 0 ? `, and ${more} more (list-types lists them all)` : "");
-    lines.push(`- ${projection.tags.length} tag${projection.tags.length === 1 ? "" : "s"} with schemas: ${names}`);
+    const count = `- ${projection.tags.length} tag${projection.tags.length === 1 ? "" : "s"} with schemas`;
+    const left = plain.length < projection.tags.length; // some are named in "Kept here"
+    lines.push(
+      fit >= 2 || (left && plain.length === 0)
+        ? `${count} (list-types lists them)`
+        : left
+          ? `${count}; not named above: ${names}`
+          : `${count}: ${names}`,
+    );
   }
 
   if (projection.indexed_fields.length > 0) {
     lines.push(w(`- Indexed metadata fields (queryable with operators):`));
-    for (const f of projection.indexed_fields) {
+    const shownFields = fit >= 1 ? projection.indexed_fields.slice(0, 3) : projection.indexed_fields;
+    for (const f of shownFields) {
       const declarers = f.tags.map((t) => `#${t}`).join(", ");
       lines.push(`  - ${f.name} (${f.type}; from ${declarers})`);
     }
+    const moreFields = projection.indexed_fields.length - shownFields.length;
+    if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
   } else {
     lines.push(w(`- No indexed metadata fields.`));
   }
@@ -634,7 +683,11 @@ export function projectionToMarkdown(args: {
     lines.push(
       `- Strict fields (writes that violate these are REJECTED, not just warned — enum/type/required/cardinality enforced):`,
     );
-    lines.push(...strictLines);
+    if (fit >= 4 && strictLines.length > 3) {
+      lines.push(...strictLines.slice(0, 3), `  - and ${strictLines.length - 3} more types (vault-info lists them all)`);
+    } else {
+      lines.push(...strictLines);
+    }
   }
 
   if (writes) {
