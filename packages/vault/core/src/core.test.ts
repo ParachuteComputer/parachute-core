@@ -1322,9 +1322,9 @@ describe("vault map", async () => {
 
     const map = getVaultMap(db);
     expect(map.tags).toEqual([
-      { name: "popular", count: 3 },
-      { name: "aaa-rare", count: 1 },
-      { name: "zzz-rare", count: 1 },
+      { name: "popular", count: 3, kind: "tag" },
+      { name: "aaa-rare", count: 1, kind: "tag" },
+      { name: "zzz-rare", count: 1, kind: "tag" },
     ]);
   });
 
@@ -1355,8 +1355,8 @@ describe("vault map", async () => {
       const map = getVaultMap(db, { tagFilter: ["work", "urgent"] });
       expect(map.total_notes).toBe(2); // a, b — "personal" notes excluded
       expect(map.tags).toEqual([
-        { name: "work", count: 2 },
-        { name: "urgent", count: 1 },
+        { name: "work", count: 2, kind: "tag" },
+        { name: "urgent", count: 1, kind: "tag" },
       ]);
       expect(map.path_buckets).toEqual([{ name: "Work", count: 2 }]);
       expect(map.unfiled_notes).toBe(0);
@@ -2881,6 +2881,7 @@ describe("MCP tools", async () => {
     const createNote = tools.find((t) => t.name === "create-note")!;
     const source = await createNote.execute({
       content: "links to a note that doesn't exist yet",
+      path: "Links/Source", // a path, so the only warning is the link one
       links: [{ target: "Nonexistent Target", relationship: "knows" }],
     }) as any;
 
@@ -2931,6 +2932,7 @@ describe("MCP tools", async () => {
     const createNote = tools.find((t) => t.name === "create-note")!;
     const source = await createNote.execute({
       content: "See [[Missing Note]] for details.",
+      path: "Links/Source", // a path, so the only warning is the link one
     }) as any;
 
     expect(source.warnings).toBeDefined();
@@ -2961,6 +2963,7 @@ describe("MCP tools", async () => {
     const createNote = tools.find((t) => t.name === "create-note")!;
     const source = await createNote.execute({
       content: "See [[Shared Title]] for details.",
+      path: "Links/Source", // a path, so the only warning is the link one
     }) as any;
 
     expect(source.warnings).toBeDefined();
@@ -3001,6 +3004,7 @@ describe("MCP tools", async () => {
     const createNote = tools.find((t) => t.name === "create-note")!;
     const source = await createNote.execute({
       content: "no wikilinks here",
+      path: "Links/Source", // a path, so the only warning is the link one
       links: [{ target: "Dup", relationship: "knows" }],
     }) as any;
 

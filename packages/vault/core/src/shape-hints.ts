@@ -6,8 +6,8 @@
  * What was tried and left out: a hint that a type declares none of the fields a record carries, with a ready
  * `manage-types` call. Across 75 replies that carried it a cheap model acted on 3 (structsims RESULTS.md).
  */
-import { SKILL_TYPE } from "./skills.ts";
-import { APPLET_TAG } from "./applet-record.ts";
+import { SKILL_TYPE } from "./skills.js";
+import { APPLET_TAG } from "./applet-record.js";
 
 export interface ShapeHint {
   code: "no_path";

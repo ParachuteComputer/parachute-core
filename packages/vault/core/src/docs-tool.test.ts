@@ -121,7 +121,9 @@ describe("the server instructions name the docs tool and the version", () => {
   const projection: VaultProjection = { tags: [], indexed_fields: [], query_hints: [], map: { total: 0, tags: [], paths: [] } } as unknown as VaultProjection;
   test("a line under the vault's name: the version, a newer release when there is one, the tool, and where a refusal's fix is", () => {
     const md = projectionToMarkdown({ vaultName: "home", description: null, projection, docs: { origin: "https://parachute.computer", version: "0.9.0-pre.2", newer: "0.9.1" } });
-    expect(md).toStartWith('You are connected to Parachute Vault "home".\nDocs for Parachute 0.9.0-pre.2 (0.9.1 is out): `docs {search}`, `docs {topic}`; a refusal\'s `docs` is its fix page.\n');
+    expect(md).toStartWith('You are connected to Parachute Vault "home".\n');
+    // a connection that can write gets its role line first (T-476 structsims), then the docs line
+    expect(md).toContain('\nDocs for Parachute 0.9.0-pre.2 (0.9.1 is out): `docs {search}`, `docs {topic}`; a refusal\'s `docs` is its fix page.\n');
     // the scripting guide is the docs page now, not the retired /scripting/
     // with the docs tool listed, the guides are its topics (shorter, and for this version)
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');

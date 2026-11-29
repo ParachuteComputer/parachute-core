@@ -123,7 +123,7 @@ async function restVault(store: any, scoped: string[] | null, query = "") {
 describe("must-fix 1: counts exclude notes hidden by private tags", () => {
   const expectScopedMap = (map: any) => {
     expect(map.total_notes).toBe(1);
-    expect(map.tags).toEqual([{ name: "project", count: 1 }]);
+    expect(map.tags).toEqual([{ name: "project", count: 1, kind: "tag" }]);
     expect(map.path_buckets).toEqual([{ name: "Shared", count: 1 }]);
     expect(map.path_buckets.map((b: any) => b.name)).not.toContain("Mixed");
     expect(map.unfiled_notes).toBe(0);
