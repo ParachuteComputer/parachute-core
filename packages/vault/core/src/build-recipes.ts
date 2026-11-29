@@ -51,6 +51,8 @@ choosing one never locks them in.
    page. Something they will open most days, on their phone, without opening a chat, or beside their other applets:
    an applet.
 4. **Still unsure: ask once**, in one sentence: "Should this live here in our chat, or in your Parachute app?"
+   Recommend the app for anything they will come back to; a page here is for a look right now. Say the question in
+   their words: never "artifact" or "applet" unless they said it.
 
 Then follow the recipe: ${links.livePage} for a live page, ${links.applet} for an applet. Read it before you write
 any code; each has rules a guess gets wrong.
@@ -71,6 +73,8 @@ unasked.
 - Keep state in fields (\`fields: { status: "done" }\`), not in the body, so every screen and every AI reads the same
   value.
 - Changing a screen someone already has: read it first, change only what they asked for, and say what changed.
+- When the same screen is in both places, say so ("It is in your Parachute app and here; I changed both"), and
+  change both or say which one you left.
 `;
 }
 

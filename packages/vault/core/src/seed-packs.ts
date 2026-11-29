@@ -175,8 +175,8 @@ export const YOURS_TO_KEEP_PATH = "Yours to keep";
  */
 export function welcomePack(opts: { consoleOrigin?: string } = {}): SeedPack {
   const consoleLine = opts.consoleOrigin
-    ? `Grab the connection URL from your console at ${opts.consoleOrigin}.`
-    : `Grab the connection URL from your console.`;
+    ? `Copy the address from Connect in your Parachute app at ${opts.consoleOrigin}.`
+    : `Copy the address from Connect in your Parachute app.`;
   const guideNote = { tags: ["guide"] };
   return {
     name: "welcome",
@@ -288,8 +288,8 @@ Next: [[${YOURS_TO_KEEP_PATH}]].
         content: `# ${YOURS_TO_KEEP_PATH}
 
 Everything here — every note, tag, and link — exports as plain markdown files
-with the structure intact. On Parachute Cloud, it's the Export button in your
-console. Self-hosting, it's one command: \`parachute-vault export <dir>\`.
+with the structure intact. On Parachute Cloud, it's Download everything, in Settings ›
+Your account in the Parachute app. Self-hosting, it's one command: \`parachute-vault export <dir>\`.
 
 What you get is a folder any app can open, and another Parachute can import
 losslessly. Move from our cloud to your own machine, or the other way — same
@@ -437,7 +437,7 @@ their existing data in is covered under "Bringing existing notes in" below.
 A vault is **records + types + tags + links** in one graph, reachable over MCP
 (you, now), a REST API (scripts), and the person's Parachute app. It ships
 *nearly blank* — just a small welcome web and the \`capture\` tag the Notes view
-uses; no predefined types. You and the operator design the structure that fits
+uses; no predefined types. You and the person design the structure that fits
 *their* life and work. The vault is the engine; the meaning is yours to bring.
 
 Core moves, grouped by the scope each needs — \`tools/list\` shows exactly the
@@ -619,7 +619,7 @@ start with what's alive for them, not the whole archive. What works today:
 - **Paste and file.** They paste anything — a doc, a list, an export — and you
   \`create-record\` it (batch mode for many at once).
 - **Import a Parachute export.** Moving between Parachute vaults (cloud ⇄
-  self-host) is lossless — on Parachute Cloud, the console's Import button —
+  self-host) is lossless — on Parachute Cloud, Import a vault on their account page —
   ids, tags, links, schemas, and attachments round-trip.
 
 Bringing a whole Obsidian or Markdown library in is getting easier, and a
@@ -632,20 +632,19 @@ After bringing content in, orient: \`vault-info\` for the schema picture,
 \`list-types\` for the vocabulary that arrived, \`query-records { search: "..." }\`
 to spot-check.
 
-## Later: a custom surface
+## Later: a screen of their own
 
-Building a custom UI over the vault (a dashboard, a notes app) is usually **not**
-the starting point — get the notes and structure right first. When the person
-wants one, add the **Surface Starter** guide to this vault — an optional pack
-(not installed by default) that covers building a surface with
-\`@openparachute/surface-client\` + \`@openparachute/surface-render\`. On Parachute
-Cloud it's the console's add-pack affordance.
+A screen over the records (a list to tick, a board, a tracker) is usually **not**
+the starting point — get the notes and structure right first. When they want one,
+it lives in their Parachute app or here in the chat: read the \`pages-and-applets\`
+skill. If it isn't clear which, ask one question, app first for anything they
+come back to: "Should this live here in our chat, or in your Parachute app?"
 
 ## Adapt this note
 
 This guide is a **default starting point, not gospel** — edit it to fit this
-vault. As you and the operator settle on a tag vocabulary, conventions, or a
-surface, you can record that here so a future session inherits the current shape
+vault. As you and the person settle on a tag vocabulary, conventions, or a
+screen, you can record that here so a future session inherits the current shape
 of the vault instead of this blank-slate default. Useful things to capture:
 - the tag vocabulary you've settled on and what each tag means;
 - naming/path conventions for this vault;

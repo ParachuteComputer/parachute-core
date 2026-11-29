@@ -7,6 +7,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **Starter notes: one question, never the words; no console (T-476 picks).** Getting Started no longer offers a
+  "custom surface" (the Surface Starter pack stays, opt-in): a screen lives in the Parachute app or in the chat, and
+  when it isn't clear the AI asks "Should this live here in our chat, or in your Parachute app?", the app first for
+  anything they come back to. The `pages-and-applets` skill says the same, keeps to the person's words, and says when
+  the same screen is in both places. "Connect your AI" and "Yours to keep" point at the Parachute app (Connect;
+  Settings › Your account) instead of "your console"; "the operator" is "the person".
 - **The brief says when to build a screen, and who builds which (T-476 sims).** Four made-up people on Parachute Cloud
   staging asked their AI for "something where I can see my clients" or "a thing that shows what's due". In a chat app
   with no artifacts the AI read the brief's line ("A Claude artifact reads with…") as Claude's only, made a static note
@@ -23,6 +29,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   person saw "Not saved". The recipe's write line now says so.
 
 ### Added
+- **Who wrote it, in words (T-476 picks).** A door may sign a key's plain name into its token (top-level `key_label`:
+  the app's name as the person approved it, "Claude"); the hub does for every approved app. The vault keeps each key's
+  name and kind (`key_names`, additive, no schema number) on the writes it makes, and `GET /api/writers` lists them
+  (read scope; empty for a tag-scoped pass), so an app can say "Claude" where it said "An app (3f2a…)". Display only:
+  no access decision reads it, and a name no person could read is dropped, never refused.
 - **One built-in skill for building a screen over a vault, wherever it lives: `pages-and-applets` (T-476).** Its
   `SKILL.md` says how to choose between a live page in the chat (an artifact) and an applet in the Parachute app
   (what the person said; whether this chat can build a page that calls a connector; how they will use it; else one
