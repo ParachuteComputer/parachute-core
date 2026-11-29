@@ -269,6 +269,11 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     expect(applet).toMatch(/You can't allow it for them/);
     expect(applet).toMatch(/send the \*\*whole\*\* `applet` object/);
     expect(applet).toMatch(/show its card again/);
+    // T-476 (app-links.test.ts): after a write, the person gets its link. Both skills say so.
+    expect(applet).toMatch(/Give them the reply's\s+`link`: it opens the applet in their Parachute app/);
+    const guideUri = skills[0].resources.find((r: any) => r.uri.endsWith("/SKILL.md")).uri;
+    const guide = (await modern("read", "resources/read", { uri: guideUri })).result.contents[0].text as string;
+    expect(guide).toMatch(/After creating or changing an applet or record, give the person its link/);
   });
 
   // The recipe is held to what it says: its own example, written as it says by a connection with write, is an applet

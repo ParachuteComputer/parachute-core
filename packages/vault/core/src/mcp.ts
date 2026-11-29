@@ -87,7 +87,11 @@ import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline
 import { attachShapeHints } from "./shape-hints.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { refuseSkillWrite, skillTypeNames } from "./skills.js";
-import { appletWarning } from "./applet-record.js";
+import { APPLET_TAG, appletWarning } from "./applet-record.js";
+import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
+
+/** Most applet records read to find which open a written record (T-476): a vault with more names the first found. */
+const MAX_APPLETS_READ = 50;
 
 /**
  * A single MCP tool-result content block. Mirrors the subset of the MCP SDK's
@@ -701,6 +705,18 @@ export interface GenerateMcpToolsOpts {
    */
   ambiguityVisible?: (noteId: string) => boolean;
   /**
+   * Where the person's Parachute app is (T-476, app-links.ts). Given, each write's reply carries `link`, the
+   * record's (or applet's) ready address there, and `open_in` when an applet of the vault opens its kind. Omitted
+   * or null (a door with no web app) → no link at all.
+   */
+  app?: AppAddress | null | (() => AppAddress | null);
+  /**
+   * A session limited to some tags: which tags it may see. The link is then made from the record as that session
+   * sees it, so neither `link` (an applet's address) nor `open_in` (an applet opens this type) says a record
+   * carries a tag outside the scope. Omitted → every tag counts.
+   */
+  linkTagVisible?: (tag: string) => boolean;
+  /**
    * Who may pass `erase_history: true` to `delete-note` (T-412). Erasing history is irreversible and admin-only
    * (vault#524), and `delete-note` itself is a write tool, so the door says what this session may do. Omitted →
    * refused with `insufficient_scope` (fail closed). `"visible"`: notes this session can see (a tag-scoped admin).
@@ -805,6 +821,27 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   // writer may link to. A link or [[wikilink]] to a note outside it resolves
   // as one to nothing (queued, `unresolved_link`), never a link into it.
   const linkVisible = ambiguityVisible;
+  // T-476: a write's reply carries the record's address in the person's app. The door's app address is asked for at
+  // the first write, not when the tools are made (a box asks its hub). The vault's applets are read once per call
+  // (a batch shares them), only when a record that isn't an applet was written and this session may see applets,
+  // and only those it may see are named.
+  const appOf = opts?.app;
+  const tagSeen = opts?.linkTagVisible;
+  const linker = (): ((n: Note) => Partial<RecordLinks>) => {
+    const app = typeof appOf === "function" ? appOf() : (appOf ?? null);
+    if (!app) return () => ({});
+    let applets: OpeningApplet[] | null = null;
+    return (n) => {
+      if (!n.id) return {};
+      const seen = tagSeen ? { ...n, tags: (n.tags ?? []).filter(tagSeen) } : n;
+      if (!applets && !(seen.tags ?? []).includes(APPLET_TAG)) {
+        applets = tagSeen && !tagSeen(APPLET_TAG)
+          ? []
+          : openingApplets(noteOps.queryNotes(db, { tags: [APPLET_TAG], expand: "exact", limit: MAX_APPLETS_READ }).filter((a) => !ambiguityVisible || ambiguityVisible(a.id)));
+      }
+      return linksFor(app, seen, applets ?? []);
+    };
+  };
   const linkOpt = linkVisible ? { linkVisible } : {};
   // Write-attribution (vault#298) — captured once at tool-generation time
   // (a fresh tool set is generated per MCP request, so this is request-scoped)
@@ -2060,6 +2097,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // resolve. `existed` (vault#555) is attached ONLY for items whose
         // `if_exists` actually engaged — the default "error" path's response
         // shape is untouched.
+        // a batch that asks only for a summary carries no records, so no links are made for it
+        const links = batch && params.summary === true ? () => ({}) : linker();
         const final = refreshed.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
           // An applet record the app can't run says so here (T-476, applet-record.ts): never a silent write.
@@ -2070,7 +2109,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           let out: Note & { warnings?: QueryWarning[]; existed?: boolean } = validated;
           if (warnings && warnings.length > 0) out = { ...out, warnings };
           if (existed !== undefined) out = { ...out, existed };
-          return out;
+          return { ...out, ...links(n) };
         });
 
         // Batch summary (vault#555) — compact shape instead of N full note
@@ -2602,6 +2641,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // path; `true` only when this call took the create-on-missing
         // branch.
         const includeContent = params.include_content !== false;
+        const links = linker();
         const final = updated.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
           const created = createdIds.has(n.id);
@@ -2619,6 +2659,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const full: any = { ...validated, created };
             if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);
             if (warnings && warnings.length > 0) full.warnings = warnings;
+            Object.assign(full, links(n));
             return full as Note & { created: boolean };
           }
           const lean: any = noteOps.toNoteIndex(validated);
@@ -2629,6 +2670,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // drops unknown fields.
           if (echoLinks) lean.links = linkOps.getLinksHydrated(db, n.id);
           if (warnings && warnings.length > 0) lean.warnings = warnings;
+          Object.assign(lean, links(n));
           return lean;
         });
         return batch ? final : final[0];

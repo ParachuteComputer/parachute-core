@@ -275,6 +275,9 @@ export function errorOut(err: unknown, tool = ""): unknown {
 
 const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
+/** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one. */
+const LINK_LINE = "Give the person any `link`.";
+
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
   "query-records": `Read records: one record, a filtered list, a search, a link neighbourhood or path, counts, or a record's history.
@@ -283,12 +286,12 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Records carry \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record (a missing one is refused), an array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 Rarer filters (has_links, order_by, …) work too. ${HELP("query-records")}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one.`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\` (old_text must occur once).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
-- \`if_missing: "create"\` makes the record if missing. ${HELP("update-record")}`,
+- \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",
 };

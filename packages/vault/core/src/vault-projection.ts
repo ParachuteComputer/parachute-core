@@ -572,9 +572,9 @@ export const BRIEF_BUDGET_CHARS = 3100;
  * of records or types can add makes the brief longer (bar the digits of a count). What is left is the fixed text
  * and the caller's own: the vault's name (said six times), its address, a scoped key's tag list, the docs line.
  * Those are not cut, so a long name, a long address or a scoped key can still take the brief past the budget, as
- * they could before; with a short name and a whole-vault key the last stage is under it (tested: 3,000 strict types
- * with 40-character names, 50 indexed fields, a skill, an admin key). Every list that is cut says where the rest
- * is (`list-types`, `vault-info`).
+ * they could before; with a short name and a whole-vault key the last stage stays under the contract's 3,200
+ * characters, and under this budget in the configuration tested (3,000 strict types with 40-character names, 50
+ * indexed fields, a skill, an admin key). Every list that is cut says where the rest is (`list-types`, `vault-info`).
  */
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? args.description.trim().length : 0;

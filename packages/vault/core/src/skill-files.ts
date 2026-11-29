@@ -8,6 +8,7 @@
  * that starts with frontmatter is a whole pasted `SKILL.md`. Skill records under its path are its files
  * (`Skills/Brand/voice` → `voice.md`), so every file of a skill passed the same write rule.
  */
+import { GIVE_THE_LINK } from "./app-links.ts";
 import type { VaultProjection, ProjectionTag } from "./vault-projection.ts";
 import { byteLength } from "./history.ts";
 import { hasSkillType } from "./skills.ts";
@@ -193,6 +194,7 @@ ${
 4. Always give a path, \`Folder/Title\`: \`People/Maya Ortiz\`, \`Tasks/Order seed packets\`; a dated thing starts with its date (\`Journal/2026-11-02\`). Follow the folders already in use.
 5. Create it with \`create-record\`: \`{ path, types: ["<type>"], fields: { … }, body }\`. Use the fields on the type's page; values outside a field's allowed list are flagged. Fields hold what someone will filter, sort or tick; the body holds what the person said, even where a field says it too.
 6. Link related records (a \`reference\` field set to the other record's path, or \`update-record\` with \`links: { add: [{ target, relationship }] }\`) instead of repeating their content. Tags are marks that cut across types; don't tag a record with its type or folder again.
+7. ${GIVE_THE_LINK} It opens the record in their Parachute app; \`open_in\` lists the applets that open it too. A reply with no \`link\`: this Parachute has no web app, so say its path instead. To link a record you only read: \`vault-info\` gives the app's address (\`coordinates.record_link\`).
 
 ## Finding and changing records
 
