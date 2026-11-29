@@ -19,8 +19,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **The brief fits its budget on any vault (T-476).** A vault with many types or indexed fields used to send a brief
   over the 800-token budget (the list of declared names alone could run to 1,500 characters). Short of room, the
   brief now gives way in order: declared names that `Kept here` already lists are not said twice and indexed fields
-  are cut to three, then the declared names become a count, then `Kept here` keeps its five most used types. Each
-  shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief is as before.
+  are cut to three (each naming three of the types that declare it), then the declared names become a count, then
+  `Kept here` keeps its most used types, and last the indexed and strict fields become counts, after which no list
+  grows with the vault. Each shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief
+  is as before. A type, tag or folder name shown in the brief loses its quotes, pipes and backticks as well as its
+  line breaks.
 - **Each entry of the vault map says whether it is a type or a plain tag (T-476).** `map.tags` in `vault-info` and
   `GET /api/vault` carries `kind: "type" | "tag"`.
 - **A record made without a path says so: the `no_path` warning (T-476).** `create-record` and `create-note` answer a

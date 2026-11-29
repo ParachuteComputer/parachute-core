@@ -43,6 +43,9 @@ runs are not kept in this repo. The full tables: [`results/base-vs-shape4.md`](r
 | Runs that read the Getting Started note | 7 | 0 | 10 |
 | Refused or failed calls per run | 0.9 | 0.6 | 2.1 |
 
+(The local column is the 10 scenarios that had finished when this table was made; the before-and-after further down
+uses the 8 scenarios the local model ran on both builds.)
+
 What the vaults look like, all models:
 
 - **AIs already agree on the skeleton.** 94% of records are in a folder, 88% have a type, a typed record is in its
