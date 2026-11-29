@@ -137,7 +137,9 @@ export function takeableAt(job: Note, c: Pick<JobsConfig, "kind" | "folder" | "l
   if (!job.path.startsWith(c.folder) || m.kind !== c.kind || !(job.tags ?? ["job"]).includes("job")) return null;
   if (m.status === "waiting") return when(m.after) ?? 0;
   // the taker's own lease (`until`, written when it took it), else this runner's from `taken` (a taker that writes none)
-  if (m.status === "working") return when(m.until) ?? (when(m.taken) ?? 0) + c.leaseS * 1000;
+  // (an `until` older than `taken` is a former taker's: the one that took it since wrote none)
+  const until = when(m.until), taken = when(m.taken);
+  if (m.status === "working") return until !== null && (taken === null || until >= taken) ? until : (taken ?? 0) + c.leaseS * 1000;
   return null;
 }
 
@@ -327,7 +329,7 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
   const taken = new Date().toISOString();
   // a job whose takers were lost every time (one that crashes its runner) stops being taken
   const fields = attempt > c.attempts
-    ? { status: "failed", note: `its taker was lost ${attempt - 1} times`, taken: null, until: null }
+    ? { status: "failed", note: m.status === "working" ? `its taker was lost ${attempt - 1} times` : `tried ${attempt - 1} times`, taken: null, until: null }
     : { status: "working", by: c.by, taken, until: lease(), attempts: attempt, after: null };
   try {
     job = await h.patch(id, job.updatedAt, fields);
@@ -387,7 +389,12 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
     // the record it makes first: the write most likely to be refused (its path taken, a field its type refuses), and
     // then nothing else was written for a retry to write twice
     let result: string | null = target?.path ?? null;
-    if (o.create) result = (await h.create(o.create)).path;
+    // made on an earlier try that failed later (an upload): not made twice
+    if (o.create && m.result === o.create.path) result = o.create.path;
+    else if (o.create) {
+      result = (await h.create(o.create)).path;
+      if (!(await write({ result }))) return "taken";
+    }
     const set: Record<string, unknown> = { ...o.fields };
     for (const f of files) {
       const stored = await h.attach(target!.id, f.real, f.type);
@@ -412,35 +419,40 @@ export async function runJobs(c: JobsConfig): Promise<number> {
   const h = client(c);
   const known = new Map<string, Note>();
   const queue: string[] = [];
-  /** --wake: when each job's version was handed over; again only after a lease (the command may have died first). */
-  const woken = new Map<string, number>();
+  /** --wake: a job the command was woken for and left as it was (it died before claiming it, say) waits this long
+   *  before it is woken again (--retry-after, longer each time); a change to the job starts it afresh. */
+  const notBefore = new Map<string, { at: number; tries: number; version: string }>();
+  const due = (n: Note) => { const at = takeableAt(n, c); return at === null ? null : Math.max(at, notBefore.get(n.id)?.at ?? 0); };
   let busy = false, timer: ReturnType<typeof setTimeout> | null = null, stopping = false;
 
   const consider = (n: Note, armNow = true) => {
+    if (notBefore.get(n.id) && notBefore.get(n.id)!.version !== n.updatedAt) notBefore.delete(n.id);
     known.set(n.id, n);
-    const at = takeableAt(n, c);
+    const at = due(n);
     if (at === null) { known.delete(n.id); return; }
     if (at <= Date.now()) { if (!queue.includes(n.id)) queue.push(n.id); } else if (armNow) arm();
   };
   /** One timer, for the soonest job that isn't takeable yet. */
   const arm = () => {
     if (timer) clearTimeout(timer);
-    const soonest = Math.min(...[...known.values()].map((n) => takeableAt(n, c) ?? Infinity).filter((t) => t > Date.now()));
+    const soonest = Math.min(...[...known.values()].map((n) => due(n) ?? Infinity).filter((t) => t > Date.now()));
     if (!Number.isFinite(soonest)) { timer = null; return; }
     timer = setTimeout(() => { timer = null; for (const n of known.values()) consider(n, false); arm(); void drain(); }, Math.min(soonest - Date.now() + 50, 2 ** 31 - 1));
   };
   const wake = async (id: string) => {
     const n = known.get(id);
-    const key = `${id}@${n?.updatedAt}`;
-    const now = Date.now();
-    for (const [k, t] of woken) if (now - t > c.leaseS * 1000) woken.delete(k);
-    if (woken.has(key)) return;
-    woken.set(key, now);
+    if (!n || (due(n) ?? Infinity) > Date.now()) return;
     const out = realpathSync(mkdtempSync(join(tmpdir(), "parachute-job-")));
     try {
       const r = await runCommand(c, c.command.map((a) => a.replaceAll("{id}", id)), "", out, id);
-      log(`${n?.path ?? id}: woke the command: ${r.ok ? "it finished" : r.why}`);
+      log(`${n.path}: woke the command: ${r.ok ? "it finished" : r.why}`);
     } finally { rmSync(out, { recursive: true, force: true }); }
+    // left as it was: woken again later, not at once and not never
+    const now = await h.get(id).catch(() => null);
+    if (now && now.updatedAt === n.updatedAt && takeableAt(now, c) !== null) {
+      const tries = (notBefore.get(id)?.tries ?? 0) + 1;
+      notBefore.set(id, { at: Date.now() + backoffS(tries, c.retryS) * 1000, tries, version: n.updatedAt });
+    }
   };
   const drain = async () => {
     if (busy) return;

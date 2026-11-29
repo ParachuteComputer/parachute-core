@@ -234,6 +234,31 @@ echo '{"create":{"path":"Summaries/El libro","body":"A stub summary.","types":["
     must(still.metadata.status === "waiting", "--wake wrote to the job itself");
   }, 30_000);
 
+  test("--wake: a command that left the job as it was is woken again after --retry-after, not at once and not never", async () => {
+    const log = join(stubs, "rewoke.log");
+    const cmd = stub("rewake.sh", `echo "$1 $(date +%s%N)" >> "${log}"`);
+    runner("import-again", [cmd, "{id}"], ["--wake", "--retry-after", "2"]);
+    await Bun.sleep(1500);
+    const j = await job("again", "import-again", {});
+    const times = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter((l) => l.startsWith(j.id)).map((l) => Number(l.split(" ")[1]) / 1e6) : []);
+    must(await until(() => times().length >= 2, 10_000, 100), `woken ${times().length} times`);
+    const t = times();
+    must(t[1]! - t[0]! >= 1800, `woken again after ${Math.round(t[1]! - t[0]!)} ms: --retry-after is 2 s`);
+  }, 30_000);
+
+  test("a job whose earlier try made its record (then failed on a file) is done on the next try, not made twice", async () => {
+    const cmd = stub("twice.sh", `cat > /dev/null; printf '\\377\\373' > "$JOB_OUT/t.mp3"
+echo '{"create":{"path":"Summaries/Twice","body":"once","types":["summary"]},"files":[{"file":"t.mp3","type":"audio/mpeg","field":"sound"}]}'`);
+    const w = await word("dos");
+    // as a first try leaves it: the record made and named in result, then a failed upload sent the job back
+    await api("POST", "notes", { path: "Summaries/Twice", content: "once", tags: ["summary"] });
+    const j = await job("twice", "make-twice", { target: w.id, attempts: 1, result: "Summaries/Twice", note: "upload: 503" });
+    runner("make-twice", [cmd], ["--retry-after", "1"]);
+    const done = await waitFor(j.id, (m) => m.status === "done" || m.status === "failed", 15_000);
+    must(done.metadata.status === "done" && done.metadata.attempts === 2 && done.metadata.result === "Summaries/Twice", `the job says ${JSON.stringify(done.metadata)}`);
+    must(String((await api("GET", `notes/${w.id}`)).metadata?.sound ?? "").endsWith(".mp3"), "the second try's file wasn't set");
+  }, 30_000);
+
   test("no runner lost its change feed during the run", () => {
     for (const r of runners) must(!/change feed (closed|went quiet)/.test(r.log()), `a runner's feed dropped: ${tail(r.log(), 400)}`);
   });

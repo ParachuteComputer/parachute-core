@@ -60,6 +60,8 @@ describe("takeableAt", () => {
     expect(takeableAt(job({ status: "waiting", after: "2030-01-01T00:00:00Z" }), c)).toBe(Date.parse("2030-01-01T00:00:00Z"));
     expect(takeableAt(job({ status: "working", taken: "2030-01-01T00:00:00Z" }), c)).toBe(Date.parse("2030-01-01T00:00:00Z") + 600_000);
     expect(takeableAt(job({ status: "working", taken: "2030-01-01T00:00:00Z", until: "2030-01-01T02:00:00Z" }), c)).toBe(Date.parse("2030-01-01T02:00:00Z"));
+    // a former taker's until, older than the taken of the one that took it since (and wrote none): from taken
+    expect(takeableAt(job({ status: "working", taken: "2030-01-01T00:00:00Z", until: "2029-12-31T00:00:00Z" }), c)).toBe(Date.parse("2030-01-01T00:00:00Z") + 600_000);
     expect(takeableAt(job({ status: "done" }), c)).toBeNull();
     expect(takeableAt(job({ status: "waiting", kind: "word-picture" }), c)).toBeNull();
     expect(takeableAt(job({ status: "waiting" }, "Jobs/Library/x"), c)).toBeNull();
