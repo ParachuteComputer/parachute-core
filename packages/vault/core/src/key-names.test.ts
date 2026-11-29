@@ -1,0 +1,75 @@
+/**
+ * Who wrote, in words (T-476 picks; key-names.ts, write-stamp.ts parseKeyLabel). The parser is the point of the
+ * first block: a name a token carries is shown to a person, so nothing in it may hide or turn text. The second: the
+ * table follows the write it belongs to, and a vault without it still writes.
+ */
+import { describe, it, expect, beforeEach } from "bun:test";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "./store.js";
+import { initSchema, unnumberedStepsDone } from "./schema.js";
+import { parseKeyLabel, rememberKeyKind, rememberKeyLabel } from "./write-stamp.js";
+
+describe("parseKeyLabel", () => {
+  it("keeps a plain name", () => {
+    expect(parseKeyLabel({ key_label: "Claude" })).toBe("Claude");
+    expect(parseKeyLabel({ key_label: "  Parachute in Chrome  on   Android " })).toBe("Parachute in Chrome on Android");
+  });
+  it("drops what a person can't see or that turns text around", () => {
+    expect(parseKeyLabel({ key_label: "Cla‮ude​\u0007" })).toBe("Claude");
+    expect(parseKeyLabel({ key_label: "a b" })).toBe("ab");
+  });
+  it("is null when there is nothing to show, never a refusal", () => {
+    for (const v of [undefined, null, 42, {}, "", "   ", "​‮"]) expect(parseKeyLabel({ key_label: v })).toBeNull();
+    expect(parseKeyLabel(undefined)).toBeNull();
+  });
+  it("cuts at 64 characters, by character not byte", () => {
+    const long = "é".repeat(100);
+    expect(parseKeyLabel({ key_label: long })).toBe("é".repeat(64));
+  });
+});
+
+describe("key_names", () => {
+  let db: Database;
+  let store: SqliteStore;
+  beforeEach(() => {
+    db = new Database(":memory:");
+    store = new SqliteStore(db);
+    rememberKeyKind({ name: "kn-app", kind: "app" });
+    rememberKeyLabel({ name: "kn-app", kind: "app" }, "Claude");
+  });
+
+  it("a write by a named key keeps its name and kind; a channel write keeps nothing", async () => {
+    await store.createNote("one", { path: "kn/one", actor: "u1", via: "key:kn-app" });
+    await store.createNote("two", { path: "kn/two", actor: "u1", via: "mcp" });
+    const names = await store.listKeyNames();
+    expect(names.map(({ via, name, kind }) => ({ via, name, kind }))).toEqual([{ via: "key:kn-app", name: "Claude", kind: "app" }]);
+  });
+
+  it("an update and a delete name their writer too", async () => {
+    rememberKeyKind({ name: "kn-other", kind: "agent" });
+    rememberKeyLabel({ name: "kn-other", kind: "agent" }, "Helper");
+    rememberKeyKind({ name: "kn-third", kind: "app" });
+    const n = await store.createNote("x", { path: "kn/x", actor: "u1", via: "mcp" });
+    await store.updateNote(n.id, { content: "y", actor: "u1", via: "key:kn-other" });
+    await store.deleteNote(n.id, { actor: "u1", via: "key:kn-third" });
+    const vias = (await store.listKeyNames()).map((k) => k.via).sort();
+    expect(vias).toEqual(["key:kn-other", "key:kn-third"]);
+  });
+
+  it("a write that rolls back leaves no name behind", async () => {
+    await store.createNote("taken", { path: "kn/taken", actor: "u1", via: "mcp" });
+    await expect(store.createNote("again", { path: "kn/taken", actor: "u1", via: "key:kn-app" })).rejects.toThrow();
+    expect(await store.listKeyNames()).toEqual([]);
+  });
+
+  it("a vault opened without the table still takes writes, and the next full open makes it", async () => {
+    db.exec("DROP TABLE key_names");
+    expect(unnumberedStepsDone(db)).toBe(false);
+    await store.createNote("one", { path: "kn/no-table", actor: "u1", via: "key:kn-app" });
+    expect(await store.listKeyNames()).toEqual([]);
+    initSchema(db);
+    expect(unnumberedStepsDone(db)).toBe(true);
+    await store.createNote("two", { path: "kn/with-table", actor: "u1", via: "key:kn-app" });
+    expect((await store.listKeyNames()).map((k) => k.name)).toEqual(["Claude"]);
+  });
+});
