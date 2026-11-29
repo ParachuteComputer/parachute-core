@@ -26,7 +26,6 @@ import {
 } from "./schema-defaults.ts";
 import { listIndexedFields } from "./indexed-fields.ts";
 import { MAX_INLINE_ATTACHMENT_BYTES } from "./attachment/inline.ts";
-import { appBriefLine, type AppAddress } from "./app-links.ts";
 import {
   listTagRecords,
   type TagFieldSchema,
@@ -416,13 +415,7 @@ export function projectionToMarkdown(args: {
    * the origin is whatever the client connected through. The NAME is always
    * known and always surfaced. See `chooseHubOrigin` (src/mcp-install.ts).
    */
-  coordinates?: {
-    hubOrigin: string;
-    hubOriginKnown: boolean;
-    /** Where the person's Parachute app is (T-476, app-links.ts): one line. `null`: this door has no web app, and
-     *  the line says so. Left out: no line (a door that doesn't say). */
-    app?: AppAddress | null;
-  };
+  coordinates?: { hubOrigin: string; hubOriginKnown: boolean };
   /**
    * Attachments orientation (see `attachmentsInstructionBlock`). Omitted
    * defaults to `{ ticketsEnabled: false }` — safe-by-default so a caller
@@ -489,7 +482,6 @@ export function projectionToMarkdown(args: {
       );
       lines.push(`- MCP endpoint: \`<hub-origin>/vault/${vaultName}/mcp\``);
     }
-    if (coordinates.app !== undefined) lines.push(appBriefLine(coordinates.app));
   }
 
   // A2: surface the seeded onboarding guide so a connected AI can discover it

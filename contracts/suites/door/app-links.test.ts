@@ -4,7 +4,7 @@
 // want to make sure that the parachute mcp knows clearly where a parachute lives so it can do links").
 //
 // The rule, for every door that has an app address:
-//   - the connect-time brief names the app's address and the address of a record;
+//   - vault-info names the app's address and the address of any record, beside the vault's other coordinates;
 //   - a write's reply carries `link`, ready: a record at <app>/v/<vault>/n/<id>, an applet at <app>/v/<vault>/a/<id>;
 //   - when one of the vault's applets opens that kind of record (its `opens`), the reply also carries
 //     `open_in: [{applet, link}]`, the record in that applet: <app>/v/<vault>/a/<applet's id>?note=<id>;
@@ -12,7 +12,7 @@
 // These three addresses are the Parachute app's own routes and are stable: a link handed out today opens next year.
 // A door with no web app gives no link and says so (packages/vault/src/app-address.test.ts holds that for a box).
 //
-// Written red first: before the rule no reply had a `link` and the brief named no app.
+// Written red first: before the rule no reply had a `link` and nothing named the app.
 import { describe, expect, test } from "bun:test";
 import { door, fp, mcp, runId, shape } from "./_door.ts";
 
@@ -20,21 +20,21 @@ const is09 = door().release.startsWith("0.9");
 const CODE = 'import { Page } from "parachute";\nexport default function Seeds() { return <Page title="Seeds">Nothing yet.</Page>; }\n';
 const slug = (label: string) => runId(label).toLowerCase().replace(/[^a-z0-9]+/g, "-");
 
-/** The app address the door itself names at connect time. */
-function saidApp(instructions: string): string | null {
-  return /^- Parachute app: `([^`]+)`/m.exec(instructions)?.[1] ?? null;
+/** The app address the door itself names, in vault-info's coordinates. */
+async function saidApp(c: Awaited<ReturnType<typeof mcp>>): Promise<string | null> {
+  return (await c.call("vault-info", {})).coordinates?.app ?? null;
 }
 
 describe.skipIf(!is09)("app links: a write's reply carries a ready link into the person's Parachute app", () => {
-  test("the brief names the app's address, and it is the door's", async () => {
-    const c = await mcp("write");
+  test("vault-info names the app's address, which is the door's, and the address of any record", async () => {
+    const c = await mcp("read");
     try {
-      const said = c.client.getInstructions() ?? "";
-      const app = saidApp(said);
-      expect(app, said.slice(0, 600)).not.toBeNull();
+      const info = await c.call("vault-info", {});
+      const app = info.coordinates?.app;
+      expect(typeof app, JSON.stringify(info.coordinates)).toBe("string");
       if (door().app) expect(app).toBe(door().app!);
-      expect(said).toContain(`${app}/v/${door().vault}/n/<id>`);
-      expect(said).toMatch(/`link`: give it to the person/);
+      expect(info.coordinates.record_link).toBe(`${app}/v/${door().vault}/n/<id>`);
+      fp("app-links/vault-info.coordinates", shape(info.coordinates));
     } finally {
       await c.close();
     }
@@ -42,7 +42,7 @@ describe.skipIf(!is09)("app links: a write's reply carries a ready link into the
 
   test("a record's link is <app>/v/<vault>/n/<id>, on create and on every kind of change", async () => {
     const c = await mcp("write");
-    const app = saidApp(c.client.getInstructions() ?? "");
+    const app = await saidApp(c);
     const made: string[] = [];
     try {
       const r = await c.call("create-record", { path: `${runId("links")}/Buy milk`, body: "Two litres." });
@@ -75,7 +75,7 @@ describe.skipIf(!is09)("app links: a write's reply carries a ready link into the
 
   test("an applet's link opens the applet; a record it opens also says so, with the record's address in that applet", async () => {
     const c = await mcp("write");
-    const app = saidApp(c.client.getInstructions() ?? "");
+    const app = await saidApp(c);
     const id = slug("seeds");
     const folder = `${runId("Seeds")}/`;
     const type = slug("seed");

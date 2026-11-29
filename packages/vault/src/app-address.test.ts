@@ -63,24 +63,28 @@ function auth(vaultName: string, scopedTags: string[] | null = null): AuthResult
 const tool = (vaultName: string, name: string, scopedTags: string[] | null = null) => generateScopedMcpTools(vaultName, auth(vaultName, scopedTags)).find((t) => t.name === name)!;
 
 describe("a box with no web app falls back honestly", () => {
-  test("a write's reply has no link, and the brief says to give the path instead", async () => {
+  test("a write's reply has no link, vault-info says there is no app, and the brief is as it was", async () => {
     writeVaultConfig({ name: "v", api_keys: [], created_at: new Date().toISOString() });
     getVaultStore("v");
     const made: any = await tool("v", "create-note").execute({ path: "Tasks/Buy milk", content: "Two litres." });
     expect(made).not.toHaveProperty("link");
     expect(made).not.toHaveProperty("open_in");
-    const brief = await getServerInstruction("v", auth("v"));
-    expect(brief).toMatch(/No web app here: after a write, say its path; it opens in the Parachute app\./);
-    expect(brief).not.toMatch(/^- Parachute app: `/m);
+    const info: any = await tool("v", "vault-info").execute({});
+    expect(info.coordinates.app).toBeNull();
+    expect(info.coordinates).not.toHaveProperty("record_link");
+    // the connect-time words don't grow with this: the address is in vault-info, the link in a write's reply
+    expect(await getServerInstruction("v", auth("v"))).not.toMatch(/app\.example|No web app/);
   });
 
-  test("the same box, once told where its app is, gives the link and names the address", async () => {
+  test("the same box, once told where its app is, gives the link, and vault-info names the address", async () => {
     process.env[APP_ORIGIN_ENV] = "https://app.example";
     writeVaultConfig({ name: "v", api_keys: [], created_at: new Date().toISOString() });
     getVaultStore("v");
     const made: any = await tool("v", "create-note").execute({ path: "Tasks/Buy milk", content: "Two litres." });
     expect(made.link).toBe(`https://app.example/v/v/n/${made.id}`);
-    expect(await getServerInstruction("v", auth("v"))).toContain("Parachute app: `https://app.example`");
+    const info: any = await tool("v", "vault-info").execute({});
+    expect(info.coordinates.app).toBe("https://app.example");
+    expect(info.coordinates.record_link).toBe("https://app.example/v/v/n/<id>");
   });
 });
 

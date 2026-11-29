@@ -6,7 +6,7 @@
  */
 
 import { resolveAppOrigin } from "./app-address.ts";
-import type { AppAddress } from "../core/src/app-links.ts";
+import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
@@ -130,7 +130,7 @@ export async function getServerInstruction(
     vaultName,
     description: servedDescription(vaultName, config?.description) ?? null,
     projection,
-    coordinates: { ...resolveVaultCoordinates(), app: resolveAppAddress(vaultName) },
+    coordinates: resolveVaultCoordinates(),
     // Bun always wires an in-process AttachmentTicketProvider AND a fresh
     // fs-backed AttachmentBytesProvider per session (see
     // `generateScopedMcpTools` below) — the connect-time brief can
@@ -1362,6 +1362,8 @@ function overrideVaultInfo(
         base_url: coords.hubOriginKnown ? `${coordBase}/vault/${config.name}` : null,
         rest_api: `${coordBase}/vault/${config.name}/api`,
         mcp: `${coordBase}/vault/${config.name}/mcp`,
+        // T-476: where the person's Parachute app is, and the address of any record there (null: no web app).
+        ...appCoordinates(resolveAppAddress(config.name)),
       },
       tags: projection.tags,
       indexed_fields: projection.indexed_fields,

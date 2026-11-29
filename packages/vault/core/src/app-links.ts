@@ -12,8 +12,9 @@
  *   <app>/v/<vault>/a/<applet's id>           an applet
  *   <app>/v/<vault>/a/<applet's id>?note=<id> a record in a named applet (the applet's `opens` must claim it)
  *
- * A write's reply carries them ready (`link`, `open_in`), so an AI never builds one. With no app address there is
- * no link at all: an address that would not open is worse than none. Pure; no store.
+ * A write's reply carries them ready (`link`, `open_in`), so an AI never builds one; `vault-info` names the app's
+ * address beside the vault's other coordinates. With no app address there is no link at all: an address that would
+ * not open is worse than none. Pure; no store.
  */
 import { APPLET_TAG, appletProblems, type AppletRecordLike } from "./applet-record.js";
 
@@ -48,7 +49,7 @@ export function recordInAppletLink(a: AppAddress, appletId: string, id: string, 
   if (screen) q.set("screen", screen);
   return `${appletLink(a, appletId)}?${q}`;
 }
-/** The address of any record, for the brief: an AI that only read a record can still link it. */
+/** The address of any record, for `vault-info`: an AI that only read a record can still link it. */
 export const recordLinkTemplate = (a: AppAddress) => `${base(a)}/n/<id>`;
 
 export interface LinkedRecord extends AppletRecordLike {
@@ -172,11 +173,13 @@ export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly 
   return { link: recordLink(a, record.id), ...(open_in.length ? { open_in } : {}) };
 }
 
-/** The brief's lines about the app (vault-projection.ts), with an address and without. */
-export function appBriefLine(a: AppAddress | null): string {
-  return a
-    ? `- Parachute app: \`${a.origin}\`. A record opens at \`${recordLinkTemplate(a)}\`. A write's reply has its \`link\`: give it to the person.`
-    : "- No web app here: after a write, say its path; it opens in the Parachute app.";
+/**
+ * What `vault-info` says of the app, beside the vault's other coordinates: its address and the address of any record,
+ * so an AI can also link a record it only read. With no web app, `app` is null and nothing else is said. (Not in the
+ * connect-time brief: its budget has no room, and a write's reply already carries the ready link.)
+ */
+export function appCoordinates(a: AppAddress | null): { app: string | null; record_link?: string } {
+  return a ? { app: a.origin, record_link: recordLinkTemplate(a) } : { app: null };
 }
 
 /** The one sentence the skills and the write tools carry. */

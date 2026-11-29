@@ -4,7 +4,7 @@
  * of the claim (the app's own `opens` rule, src/applet/opens.ts there) and of what counts as an app address.
  */
 import { describe, expect, test } from "bun:test";
-import { appBriefLine, appOrigin, linksFor as links, MAX_OPEN_IN, openingApplets, recordLinkTemplate, type AppAddress, type LinkedRecord } from "./app-links.ts";
+import { appCoordinates, appOrigin, linksFor as links, MAX_OPEN_IN, openingApplets, type AppAddress, type LinkedRecord } from "./app-links.ts";
 
 const app = { origin: "https://my.parachute.computer", vault: "home" };
 /** An applet that reads Tasks/ and has one screen, `one`; `manifest` adds to or replaces its manifest's keys. */
@@ -35,11 +35,9 @@ describe("app address", () => {
     }
   });
 
-  test("the brief's line names the address and a record's; with no app it says so and gives no address", () => {
-    expect(appBriefLine(app)).toContain("Parachute app: `https://my.parachute.computer`");
-    expect(appBriefLine(app)).toContain(`\`${recordLinkTemplate(app)}\``);
-    expect(appBriefLine(null)).toMatch(/No web app here/);
-    expect(appBriefLine(null)).not.toMatch(/https?:/);
+  test("vault-info names the address and a record's; with no app it says null and gives no address", () => {
+    expect(appCoordinates(app)).toEqual({ app: "https://my.parachute.computer", record_link: "https://my.parachute.computer/v/home/n/<id>" });
+    expect(appCoordinates(null)).toEqual({ app: null });
   });
 });
 

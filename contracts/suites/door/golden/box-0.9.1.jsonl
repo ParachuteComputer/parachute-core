@@ -31,6 +31,7 @@
 {"key":"annotations/read-only.tools","value":["attachment-url","docs","doctor","find-path","list-tags","list-types","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
 {"key":"app-links/open-in.shape","value":[{"applet":"string","link":"string"}]}
 {"key":"app-links/record.link","value":"<app>/v/<vault>/n/<id>"}
+{"key":"app-links/vault-info.coordinates","value":{"app":"string","base_url":"string","mcp":"string","name":"string","record_link":"string","rest_api":"string"}}
 {"key":"applets/warning.shape","value":{"code":"string","docs":"string","message":"string","problems":["string"]}}
 {"key":"connect/admin-scope","value":{"granted":"admin read write"}}
 {"key":"connect/admin-scope.advertised","value":false}
