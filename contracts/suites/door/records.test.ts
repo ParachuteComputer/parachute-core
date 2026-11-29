@@ -85,14 +85,14 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       expect(brief).not.toContain("## Live pages");
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
       // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
-      // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first)
-      expect(section).toMatch(/^\s*When the person wants a screen over their records[^.\n]*first read [^\n]*build\/page-or-applet/);
+      // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
+      // names the applet for every AI, the artifact for one that can make it
+      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app, or an artifact if you can:/);
       // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
       expect(section).not.toMatch(/\ba list\b/);
-      expect(section).toContain("a live page if this chat app has artifacts, else an applet in the Parachute app");
-      // short: the brief's budget (suites/mcp/budget.test.ts) is what holds it; this is the section's own share, with
-      // room for the guide as a URL (a door with the docs tool off; none today)
-      expect(section.length).toBeLessThanOrEqual(440);
+      // no longer than the line it replaced (311 with the docs tool; a URL in its place is 15 more): the brief's budget
+      // (suites/mcp/budget.test.ts) had under a token left in the full run
+      expect(section.length).toBeLessThanOrEqual(330);
     } finally {
       await c.close();
     }

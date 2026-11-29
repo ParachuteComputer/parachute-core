@@ -399,16 +399,17 @@ export const SKILLS_LINE =
  * It opens with when, not how (T-476 sims, 11-29: four made-up people on Cloud staging each asked for "something where
  * I can see my clients", "a thing that shows what's due"; an AI in a chat app with no artifacts read the old line as
  * Claude-only, built a static note or said it couldn't make a live screen, and built the applet only when asked a
- * second time). It says "a screen", and no "list": a plain question ("who are my clients?") is answered in the chat,
- * and the control ask in the eval stays that way. So the line now says when to read the choosing page, and that an app without artifacts makes an
- * applet. The artifact's own words are shorter for it, and say the same: Refresh by default, the interval only if the
- * user agrees.
+ * second time). So the line says when to read the choosing page, names the applet first and for every AI, and the
+ * artifact for an AI that can make one. It says "a screen", and no "list": a plain question ("who are my clients?")
+ * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
+ * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
+ * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
+ * "their", never "person": scoped-mcp.test.ts holds the brief clear of an out-of-scope tag of that name.
  */
 export const LIVE_PAGE_BLOCK =
-  "When the person wants a screen over their records (something to see or track: a board, a tracker), first read " +
-  "https://parachute.computer/docs/build/page-or-applet/: a live page if this chat app has artifacts, else an applet " +
-  "in the Parachute app. An artifact: `watchTool` on `query-records`, a Refresh button, `update-record` " +
-  "(`if_updated_at: record.updatedAt`) then `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
+  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
+  "Parachute app, or an artifact if you can: `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 export function projectionToMarkdown(args: {
   vaultName: string;
