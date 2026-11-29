@@ -38,9 +38,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   are cut to three (each naming three of the types that declare it), then the declared names become a count, then
   `Kept here` keeps its most used types, and last the indexed and strict fields become one line of counts and
   `Kept here` names its single most used type, after which nothing a writer of records or types adds makes the brief
-  longer. Each shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief is as
-  before. A type, tag or folder name shown in the brief loses its quotes, backslashes, pipes, backticks, control and
-  invisible characters and line breaks, and is cut at 40 whole characters.
+  longer. (The caller's own text is not cut: a long vault name or a scoped key's tag list can still take it past the
+  budget, as before.) Each shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief is as
+  before. A type, tag or folder name shown in the brief loses its quotes, backslashes, pipes, backticks, control,
+  format and blank-looking characters and line breaks, is cut at 40 whole characters, and never takes the door's
+  record words (a type named `note` is shown as `note`).
 - **Each entry of the vault map says whether it is a type or a plain tag (T-476).** `map.tags` in `vault-info` and
   `GET /api/vault` carries `kind: "type" | "tag"`.
 - **A record made without a path says so: the `no_path` warning (T-476).** `create-record` and `create-note` answer a

@@ -447,15 +447,21 @@ const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-re
  */
 /**
  * A type, tag or folder name as the brief shows it. A name is data any writer can set, and it lands inside
- * instructions and inside an example call: no backticks, quotes, backslashes, pipes, control or invisible characters
- * or line breaks of any kind, and at most 40 characters (whole ones: never half of a pair).
+ * instructions and inside an example call: no backticks, quotes, backslashes, pipes, control, format (zero-width,
+ * direction) or blank-looking characters, lone surrogates or line breaks of any kind, and at most 40 characters (whole
+ * ones: never half of a pair).
  */
 export function briefName(s: string): string {
-  const clean = s.replace(/[`"|\\\p{Cc}\u2028\u2029\u200b-\u200f\u2060\ufeff]+/gu, " ").replace(/\s+/g, " ").trim();
+  const clean = s.replace(/[`"|\\\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\u2800\u3164]+/gu, " ").replace(/\s+/g, " ").trim();
   return Array.from(clean).slice(0, 40).join("").trim();
 }
 
-export function keptHere(map: VaultMap | undefined, level: 0 | 1 | 2 = 0): { line: string; shown: Set<string> } | null {
+export function keptHere(
+  map: VaultMap | undefined,
+  level: 0 | 1 | 2 = 0,
+  /** The door's words for the tool name in the example call. Never applied to the vault's own names. */
+  w: (s: string) => string = (s) => s,
+): { line: string; shown: Set<string> } | null {
   const name = briefName;
   // A name that cleans to nothing can't be shown or queried: left out.
   const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name) && name(t.name) !== "");
@@ -490,7 +496,7 @@ export function keptHere(map: VaultMap | undefined, level: 0 | 1 | 2 = 0): { lin
         ? [`${kinds} ${list(top, 5, 130)}`]
         : [types.length ? `types ${list(types, 10)}` : "", tags.length ? `tags ${list(tags, 6)}` : "", folders.length ? `folders ${list(folders, 8)}` : ""].filter(Boolean);
   const first = types[0] ? `type: "${name(types[0].name)}"` : `tag: "${name(tags[0]!.name)}"`;
-  const call = `\`query-notes { ${first}, limit: 3 }\``;
+  const call = `\`${w("query-notes")} { ${first}, limit: 3 }\``;
   const how = level === 2 ? `Read one before you add one: ${call}.` : `Before you add to one of these, read one (${call}) and write yours the same way.`;
   return { line: `- Kept here: ${parts.join("; ")}. ${how}`, shown };
 }
@@ -563,10 +569,12 @@ export const BRIEF_BUDGET_CHARS = 3100;
  * gives are not said twice, and indexed fields are cut to three, (2) the declared names become a count, (3) "Kept
  * here" keeps its five most used types, (4) strict fields are cut to three types, (5) indexed and strict fields
  * become one line of counts and "Kept here" names its single most used type. After the last stage nothing a writer
- * of records or types can add makes the brief longer. What is left is the fixed text and the caller's own (the
- * vault's name and address, a scoped key's tag list, the docs line): with those at their usual size the last stage
- * is under the budget (the worst found in review: 3,000 strict types with 40-character names, 50 indexed fields, a
- * skill, an admin key). Every list that is cut says where the rest is (`list-types`, `vault-info`).
+ * of records or types can add makes the brief longer (bar the digits of a count). What is left is the fixed text
+ * and the caller's own: the vault's name (said six times), its address, a scoped key's tag list, the docs line.
+ * Those are not cut, so a long name, a long address or a scoped key can still take the brief past the budget, as
+ * they could before; with a short name and a whole-vault key the last stage is under it (tested: 3,000 strict types
+ * with 40-character names, 50 indexed fields, a skill, an admin key). Every list that is cut says where the rest
+ * is (`list-types`, `vault-info`).
  */
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? args.description.trim().length : 0;
@@ -668,8 +676,9 @@ function renderBrief(args: BriefArgs, fit: number): string {
   }
 
   // T-476 structsims: what is kept here, from use (keptHereLine).
-  const kept = keptHere(projection.map, fit >= LAST_FIT ? 2 : fit >= 3 ? 1 : 0);
-  if (kept) lines.push(w(kept.line));
+  // The line holds the vault's own names: only its tool name takes the door's words (a type named `note` stays `note`).
+  const kept = keptHere(projection.map, fit >= LAST_FIT ? 2 : fit >= 3 ? 1 : 0, w);
+  if (kept) lines.push(kept.line);
 
   if (projection.tags.length === 0) {
     lines.push(w(`- No tag schemas declared yet — every note is freeform.`));
@@ -743,7 +752,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
       n > 0 ? w(`${n} indexed metadata field${n === 1 ? "" : "s"}`) : "",
       strictLines.length > 0 ? `${strictLines.length} type${strictLines.length === 1 ? "" : "s"} with strict fields (a write that breaks one is REJECTED)` : "",
     ].filter(Boolean);
-    if (counts.length > 0) lines.push(`- ${counts.join("; ")}: vault-info lists them`);
+    if (counts.length > 0) lines.push(`- ${counts.join("; ")}: vault-info lists them, list-types every type`);
   } else if (strictLines.length > 0) {
     lines.push(
       `- Strict fields (writes that violate these are REJECTED, not just warned — enum/type/required/cardinality enforced):`,

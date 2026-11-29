@@ -186,7 +186,7 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
   test("400 types, each with strict fields: within the budget, and the strict rule is still said", () => {
     const md = projectionToMarkdown(args(big(400, true)));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("- 5 indexed metadata fields; 400 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
+    expect(md).toContain("- 5 indexed metadata fields; 400 types with strict fields (a write that breaks one is REJECTED): vault-info lists them, list-types every type");
   });
 
   test("short of room, an indexed field that many types declare names three of them", () => {
@@ -214,7 +214,7 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
     };
     const md = projectionToMarkdown(args(p));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("- 3 indexed metadata fields; 4 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
+    expect(md).toContain("- 3 indexed metadata fields; 4 types with strict fields (a write that breaks one is REJECTED): vault-info lists them, list-types every type");
     expect(md).toContain("- Kept here: types book (20), and 3 more.");
     expect(md).toContain(SHAPE_BLOCK);
   });
@@ -278,7 +278,7 @@ describe("review round 2: the worst fixed configuration, and names (T-476 struct
     expect(md).toContain(`- Kept here: types ${names[0]} (900000), and 2999 more. Read one before you add one: \`query-notes { type: "${names[0]}", limit: 3 }\`.`);
     expect(md).toContain("- 987654 notes, 123456 tags total, 3000 with schemas");
     expect(md).not.toContain("3000 tags with schemas (list-types lists them)");
-    expect(md).toContain("- 50 indexed metadata fields; 3000 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
+    expect(md).toContain("- 50 indexed metadata fields; 3000 types with strict fields (a write that breaks one is REJECTED): vault-info lists them, list-types every type");
   });
 
   test("a name can't carry a backslash, a control or invisible character, or any kind of line break into the brief", () => {
@@ -312,5 +312,21 @@ describe("review round 2: the worst fixed configuration, and names (T-476 struct
     expect(k.shown.has("book")).toBe(true);
     expect(k.shown.has("t8")).toBe(true);
     expect(k.shown.has("t9")).toBe(false); // the eleventh type: not named
+  });
+});
+
+describe("review round 3: the vault's names never take the door's words (T-476 structsims)", () => {
+  test("a type named `note`, a tag named `query-notes` and a folder `notes` are shown as they are; only the call's tool name is translated", () => {
+    const words = (t: string) => t.replace(/\bquery-notes\b/g, "query-records").replace(/\bnotes\b/g, "records").replace(/\bnote\b/g, "record");
+    const projection = { tags: [], indexed_fields: [], query_hints: [], map: map([{ name: "note", count: 3, kind: "type" }, { name: "query-notes", count: 2, kind: "tag" }], [{ name: "notes", count: 3 }]) } as unknown as VaultProjection;
+    const md = projectionToMarkdown({ vaultName: "home", description: null, projection, writes: true, words });
+    expect(md).toContain("- Kept here: types note (3); tags query-notes (2); folders notes/ (3).");
+    expect(md).toContain('(`query-records { type: "note", limit: 3 }`)');
+  });
+
+  test("direction marks, soft hyphens, tag characters, lone surrogates and blank-looking letters are cleaned out of a name", () => {
+    expect(briefName("a\u202eb\u2066c\u061cd\u00ade\u{e0041}f")).toBe("a b c d e f");
+    expect(briefName("x\ud800y")).toBe("x y");
+    expect(briefName("\u3164\u2800")).toBe("");
   });
 });
