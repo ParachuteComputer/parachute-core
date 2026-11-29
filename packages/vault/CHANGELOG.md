@@ -91,8 +91,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Changed
 - **`manage-types` rename, merge, delete and update accept `apply: true` (T-476).** The actions that have no dry run
   no longer refuse it as an unknown parameter (the description's "a dry run unless `apply: true`" is about prune and
-  migrate, and models sent it with every action). `apply: false` on them still refuses. The create tools' `tags` parameter
-  says not to repeat the type or the folder.
+  migrate, and models sent it with every action). `apply: false` on them still refuses.
 - **The brief's "Live pages (Claude artifacts)" section is "Pages and applets" (T-476).** Its live-page line now ends
   "Or an applet in the Parachute app: `docs {topic: "build/page-or-applet"}`", in place of the pointer to the
   live-page guide (which that page links to): the brief's 800-token budget had five tokens left. Asked for an applet,
