@@ -84,6 +84,7 @@ import {
   type AttachmentBytesProvider,
 } from "./attachment/bytes-provider.js";
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
+import { attachShapeHints } from "./shape-hints.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { refuseSkillWrite, skillTypeNames } from "./skills.js";
 import { appletWarning } from "./applet-record.js";
@@ -3497,16 +3498,21 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const execute = tool.execute;
     tool.execute = async (params) => {
       const batchTypes = Array.isArray(params.notes) && (params.notes as Record<string, unknown>[]).some((n) => n?.types !== undefined);
-      if (params.types === undefined && !batchTypes) return execute(params);
+      // T-476: shape hints (no path; fields the type doesn't declare) on a create, and on an update that sets fields
+      // or types. Never on a body-only edit: the hint was said when the fields were written.
+      const items = Array.isArray(params.notes) ? (params.notes as Record<string, unknown>[]) : [params];
+      const hinted = mode === "create" || items.some((n) => n?.metadata !== undefined || n?.types !== undefined || n?.tags !== undefined);
+      const hint = <T,>(out: T): T => (hinted ? attachShapeHints(db, out) : out);
+      if (params.types === undefined && !batchTypes) return hint(await execute(params));
       const prepared = prepareCallTypes(db, params, mode);
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.
       const near = nearTypeWarnings(db, prepared.types);
       const release = holdTypes(db, prepared.types);
       try {
         const out = await execute(prepared.params);
-        if (!prepared.types.length) return out;
+        if (!prepared.types.length) return hint(out);
         markTypes(db, prepared.types);
-        return attachNearTypeWarnings(refreshTypes(db, out), near);
+        return hint(attachNearTypeWarnings(refreshTypes(db, out), near));
       } finally {
         release();
       }
