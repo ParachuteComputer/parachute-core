@@ -8,6 +8,7 @@
  * that starts with frontmatter is a whole pasted `SKILL.md`. Skill records under its path are its files
  * (`Skills/Brand/voice` → `voice.md`), so every file of a skill passed the same write rule.
  */
+import { GIVE_THE_LINK } from "./app-links.ts";
 import type { VaultProjection, ProjectionTag } from "./vault-projection.ts";
 import { byteLength } from "./history.ts";
 import { hasSkillType } from "./skills.ts";
@@ -191,6 +192,7 @@ ${
 2. Name it by its folder and title: \`People/Maya Ortiz\`, \`Tasks/Order seed packets\`. Follow the folders already in use.
 3. Create it with \`create-record\`: \`{ path, types: ["<type>"], fields: { … }, body }\`. Use only the fields on the type's page; values outside a field's allowed list are flagged.
 4. Link related records (\`update-record\` with \`links: { add: [{ target, relationship }] }\`) instead of repeating their content.
+5. ${GIVE_THE_LINK} It opens the record in their Parachute app; \`open_in\` lists the applets that open it too. A reply with no \`link\`: this Parachute has no web app, so say its path instead.
 
 ## Finding and changing records
 

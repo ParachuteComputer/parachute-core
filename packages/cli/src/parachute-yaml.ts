@@ -3,6 +3,7 @@
 // Keys built so far (the rest stay where they are; `parachute changes` lists them as planned):
 //   server.port                 the hub's port                          env PORT
 //   server.bind                 the address the hub binds               env PARACHUTE_BIND_HOST
+//   server.app_origin           where the Parachute app is, for links  env PARACHUTE_APP_ORIGIN
 //   server.origin               the issuer (`iss`) the hub signs with   env PARACHUTE_HUB_ORIGIN
 //   server.accepted_issuers     older issuers that stay valid           env PARACHUTE_HUB_ORIGINS (comma-separated)
 //   vaults.<name>.description   what the vault serves as its description (vault.yaml's `description`)
@@ -31,7 +32,7 @@ export class SettingsError extends Error {
 
 // ── known keys ───────────────────────────────────────────────────────────────────────────────────────────────
 
-type Kind = "port" | "host" | "origin" | "origins" | "text";
+type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text";
 export interface KeyInfo {
   /** `vaults.<name>.description` for every vault. */
   pattern: string;
@@ -46,6 +47,7 @@ const FIXED: Record<string, KeyInfo> = {
   "server.port": { pattern: "server.port", kind: "port", env: "PORT", default: "1939" },
   "server.bind": { pattern: "server.bind", kind: "host", env: "PARACHUTE_BIND_HOST", default: "127.0.0.1" },
   "server.origin": { pattern: "server.origin", kind: "origin", env: "PARACHUTE_HUB_ORIGIN", default: "(not set: the hub uses the exposed or request origin)" },
+  "server.app_origin": { pattern: "server.app_origin", kind: "app-origin", env: "PARACHUTE_APP_ORIGIN", default: "(not set: the hub's own origin when it serves the Parachute app at its front page, else no app links)" },
   "server.accepted_issuers": { pattern: "server.accepted_issuers", kind: "origins", env: "PARACHUTE_HUB_ORIGINS", default: "(not set)" },
 };
 const VAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -98,6 +100,16 @@ export function checkValue(key: string, raw: string | string[]): string | string
     }
     case "origin":
       return originOf(key, one());
+    case "app-origin": {
+      // where the Parachute app is, for links (T-476): https, or http on this machine, as the app itself reads a link
+      const v = one();
+      if (v.toLowerCase() === "none") return "none";
+      const o = originOf(key, v);
+      const u = new URL(o);
+      if (u.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname))
+        throw new SettingsError(`${key} must be https (or http on this machine), or "none": the app opens no other link, not "${v}"`);
+      return o;
+    }
     case "origins": {
       const items = Array.isArray(raw) ? raw : raw.split(",");
       const out = items.map((i) => i.trim()).filter(Boolean).map((i) => originOf(key, i));

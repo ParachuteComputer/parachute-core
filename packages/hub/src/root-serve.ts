@@ -28,7 +28,7 @@
  * responses here directly rather than routing through `decorateWithChrome`.
  */
 
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resolveBundleDistFrom } from "./bundle-serve.ts";
 
@@ -92,6 +92,34 @@ export function makeAppDistResolver(
     );
     return cached;
   };
+}
+
+/**
+ * Is the dist the Parachute app (ParachuteComputer/parachute), which runs applets and opens a record at
+ * `/v/<vault>/n/<id>`? Its build says so in `.parachute/info` (`"name":"parachute"`). The older `@openparachute/app`
+ * build is not: links to applets would not open there (T-476).
+ */
+export function isParachuteApp(dist: string): boolean {
+  try {
+    const info = JSON.parse(readFileSync(join(dist, ".parachute", "info"), "utf8")) as { name?: unknown };
+    return info.name === "parachute";
+  } catch {
+    return false;
+  }
+}
+
+let atRoot: (() => boolean) | null = null;
+/** The running hub says how to ask whether it serves the Parachute app at its front page (hub-server.ts). */
+export function setParachuteAppAtRoot(probe: (() => boolean) | null): void {
+  atRoot = probe;
+}
+/** Does this process's hub serve the Parachute app at its front page, now? False when no hub runs here. */
+export function parachuteAppAtRoot(): boolean {
+  try {
+    return !!atRoot?.();
+  } catch {
+    return false;
+  }
 }
 
 /** MIME overrides Bun.file doesn't infer (mirrors bundle-serve.ts). */

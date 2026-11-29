@@ -5,6 +5,8 @@
  * tools operate on that vault and vault-info picks up its config directly.
  */
 
+import { resolveAppOrigin } from "./app-address.ts";
+import type { AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
@@ -128,7 +130,7 @@ export async function getServerInstruction(
     vaultName,
     description: servedDescription(vaultName, config?.description) ?? null,
     projection,
-    coordinates: resolveVaultCoordinates(),
+    coordinates: { ...resolveVaultCoordinates(), app: resolveAppAddress(vaultName) },
     // Bun always wires an in-process AttachmentTicketProvider AND a fresh
     // fs-backed AttachmentBytesProvider per session (see
     // `generateScopedMcpTools` below) — the connect-time brief can
@@ -221,6 +223,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
 function resolveVaultCoordinates(): { hubOrigin: string; hubOriginKnown: boolean } {
   const { url, source } = resolveHubOrigin();
   return { hubOrigin: url, hubOriginKnown: source !== "loopback" };
+}
+
+/** Where this vault's person opens the Parachute app, or null: this box has no web app (T-476, app-address.ts). */
+function resolveAppAddress(vaultName: string): AppAddress | null {
+  const origin = resolveAppOrigin(resolveVaultCoordinates());
+  return origin ? { origin, vault: vaultName } : null;
 }
 
 /**
@@ -374,6 +382,9 @@ export function generateScopedMcpTools(
     : `${resolveVaultCoordinates().hubOrigin.replace(/\/$/, "")}/vault/${vaultName}`;
 
   const tools = generateMcpTools(store, {
+    // T-476: a write's reply carries the record's address in the person's app, when this box has one.
+    app: resolveAppAddress(vaultName),
+    ...(scoped ? { linkTagVisible: (t: string) => tagVisibleInScope(t, allowedHolder.value, rawTags) } : {}),
     ...(expandVisibility ? { expandVisibility } : {}),
     // 0.9.3: the vault's own `search.auto_hybrid`, read at each search (unset follows the default).
     hybridAuto: () => readVaultConfig(vaultName)?.search?.auto_hybrid,
