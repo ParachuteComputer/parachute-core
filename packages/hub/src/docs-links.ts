@@ -80,9 +80,12 @@ export const refusalTopic = (type: string): string => (Object.hasOwn(REFUSAL_DOC
  *  approval page (admin starts unticked, offered under "Grant additional access", packages/hub/src/oauth-ui.ts); the
  *  page is shown to a newly registered client, and claude.ai registers again when its connector is removed and added
  *  back, while a same-client reconnect the old grant covers skips it (oauth-handlers "second flow with same scopes
- *  skips consent"; ending the connection in the vault's list doesn't clear that grant); and `parachute keys new … --can`. */
+ *  skips consent"; ending the connection in the vault's list doesn't clear that grant); and `parachute keys new … --can`.
+ *  It names no box by its label (T-476 sims, 11-29): Parachute Cloud's approval page shows an admin choice only when the
+ *  app asked for admin, and a vault's own address offers read and write, so "tick admin under Grant additional access"
+ *  sent a person looking for a box that wasn't on her page, twice. */
 export const PERSON_STEPS: Readonly<Record<string, string>> = {
-  insufficient_scope: "Only the person can grant it: they remove this AI in their AI app and add it back, then tick admin on Parachute's approval page (it starts unticked, under \"Grant additional access\"); a reconnect that shows no such page keeps the old level. For a script: a key made with that level.",
+  insufficient_scope: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off); a reconnect that shows no such page keeps the old level. A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and tell them what you were trying and that it needs admin. For a script: a key made with that level.",
 };
 
 type Result = { content: { type: string; [k: string]: unknown }[]; structuredContent?: Record<string, unknown>; isError?: boolean; [k: string]: unknown };

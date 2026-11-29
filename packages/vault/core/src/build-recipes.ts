@@ -257,6 +257,8 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 - Write with \`vault.createRecord({ path, body, types?, tags?, fields? })\` and
   \`vault.updateRecord(id, { if_updated_at: record.updatedAt, fields?, body? })\`. \`if_updated_at\` is required. A
   rejection with \`status: 409\` means it changed elsewhere: read again.
+- A record the applet adds gets its type from \`fields.opens\` (under "More"), not from the write: \`types\` or \`tags\`
+  that \`opens\` doesn't name for that folder are refused (\`status: 403\`), so leave them out or name them there.
 - A record's name is the last part of its \`path\`; there is no \`title\`.
 - An applet never deletes, never changes another applet or any code record, and reaches nothing outside its folders.
 
