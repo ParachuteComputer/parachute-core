@@ -12,7 +12,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   your own), a `- Kept here:` line (the types, plain tags and folders in use, with counts, and a query to read one before
   adding to it) and a `## Shape` section of four sentences (one record per thing at `Folder/Title`, a type for several
   of a kind, fields for what gets filtered, reuse what is there). A read-only connection gets none of these. The
-  Getting Started note's "How to shape this vault" and the vault-guide skill's filing steps say the same at length.
+  Getting Started note's "How to shape this vault" and the vault-guide skill's filing steps say the same at length,
+  with plain field names (`status`, not `book_status`). Measured on throwaway vaults across models
+  (`contracts/evals/shape/RESULTS.md`): a fresh AI's right answers from the resulting vaults went from 313 to 335 of
+  360.
+- **The brief fits its budget on any vault (T-476).** A vault with many types or indexed fields used to send a brief
+  over the 800-token budget (the list of declared names alone could run to 1,500 characters). Short of room, the
+  brief now gives way in order: declared names that `Kept here` already lists are not said twice and indexed fields
+  are cut to three, then the declared names become a count, then `Kept here` keeps its five most used types. Each
+  shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief is as before.
 - **Each entry of the vault map says whether it is a type or a plain tag (T-476).** `map.tags` in `vault-info` and
   `GET /api/vault` carries `kind: "type" | "tag"`.
 - **A record made without a path says so: the `no_path` warning (T-476).** `create-record` and `create-note` answer a
