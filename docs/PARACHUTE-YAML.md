@@ -9,6 +9,7 @@ server:
   port: 1939                      # the hub's port (env PORT)
   bind: 127.0.0.1                 # the address the hub listens on (env PARACHUTE_BIND_HOST)
   origin: https://hub.example.com # the issuer the hub signs tokens with (env PARACHUTE_HUB_ORIGIN)
+  app_origin: https://app.example.com  # where the Parachute app is, for the links an AI hands out (env PARACHUTE_APP_ORIGIN)
   accepted_issuers:               # older issuers that stay valid (env PARACHUTE_HUB_ORIGINS, comma-separated)
     - https://old-hub.example.com
 vaults:
@@ -18,7 +19,7 @@ vaults:
 
 ## Which value wins
 
-1. an environment variable (`PORT`, `PARACHUTE_BIND_HOST`, `PARACHUTE_HUB_ORIGIN`, `PARACHUTE_HUB_ORIGINS`);
+1. an environment variable (`PORT`, `PARACHUTE_BIND_HOST`, `PARACHUTE_HUB_ORIGIN`, `PARACHUTE_APP_ORIGIN`, `PARACHUTE_HUB_ORIGINS`);
 2. `parachute.yaml`;
 3. the old file (`vault.yaml`'s `description`);
 4. the default (port 1939, bind 127.0.0.1, nothing for the others).
@@ -31,6 +32,19 @@ One exception: for the hub's own issuer, an origin set on the admin page (`hub_s
 $ PORT=1939 parachute config get server.port
 server.port = 1939 (env PORT, overrides parachute.yaml 47000)
 ```
+
+## Where the Parachute app is (`server.app_origin`)
+
+After an AI creates or changes a record or an applet, its reply carries a link that opens it in the person's Parachute
+app: `<app>/v/<vault>/n/<id>` for a record, `<app>/v/<vault>/a/<id>` for an applet. `<app>` is this setting.
+
+- Not set: the hub's own origin, when the hub serves the Parachute app at its front page (`parachute serve`, with the
+  vault in the same process; a vault started on its own has only this setting). Otherwise there is no web app,
+  replies carry no link, and the AI gives the record's path instead.
+- An origin (`https://…`, or `http://127.0.0.1:<port>` on the box itself): the app is served there.
+- `none`: no links, whatever the hub serves.
+
+Most boxes never set it. Parachute Cloud needs nothing: its app is at my.parachute.computer.
 
 ## Commands
 

@@ -417,7 +417,7 @@ import { toResponse as proxyErrorToResponse, renderProxyError } from "./proxy-er
 import { DEFAULT_BOOT_WINDOW_MS, classifyUpstream } from "./proxy-state.ts";
 import { type RequestLayer, bindRequestPeer, isLoopbackPeer, layerOf } from "./request-layer.ts";
 import { isHttpsRequest } from "./request-protocol.ts";
-import { makeAppDistResolver, serveAppAtRoot } from "./root-serve.ts";
+import { isParachuteApp, makeAppDistResolver, serveAppAtRoot, setParachuteAppAtRoot } from "./root-serve.ts";
 import {
   FIRST_PARTY_FALLBACKS,
   KNOWN_MODULES,
@@ -2419,6 +2419,12 @@ export function hubFetch(
   // One-shot log guard: when serve-app is set but the app can't be resolved we
   // fall back to the redirect and say so ONCE, not on every `/` hit.
   let warnedAppServeFallback = false;
+  // T-476: a vault in this process asks whether links into the app can stand on this hub's own origin.
+  setParachuteAppAtRoot(() => {
+    if (resolveRootMode(getDb ? getDb() : null, { manifest: readManifestLenient(manifestPath) }) !== "serve-app") return false;
+    const dist = resolveAppDist();
+    return !!dist && isParachuteApp(dist);
+  });
   const loopbackPort = deps?.loopbackPort;
   const loadExposeHubOrigin =
     deps?.loadExposeHubOrigin ??
