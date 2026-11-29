@@ -133,7 +133,7 @@ describe.skipIf(!is09)("app links: a write's reply carries a ready link into the
     try {
       const tools = await c.tools();
       for (const name of ["create-record", "update-record"]) {
-        expect(tools.find((t) => t.name === name)?.description, name).toMatch(/Give the person its `link`\./);
+        expect(tools.find((t) => t.name === name)?.description, name).toMatch(/Give the person any `link`\./);
       }
     } finally {
       await c.close();

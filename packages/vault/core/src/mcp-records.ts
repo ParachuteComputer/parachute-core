@@ -276,7 +276,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
 const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
 /** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one. */
-const LINK_LINE = "Give the person its `link`.";
+const LINK_LINE = "Give the person any `link`.";
 
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {

@@ -99,6 +99,11 @@ describe("links for a record", () => {
     none([ok], { access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["create"] }] }] }); // or can only add to
     none([ok], { access: undefined });
     none(Array.from({ length: 9 }, (_, i) => ({ type: `task${i}`, path: "Tasks/" }))); // more than 8
+    none([{ type: "task", path: "Tasks/S\u200b/" }]); // a hidden character in the folder
+    none([ok], { name: "Tas\u200bks" }); // or in the name the reply would show
+    // an applet that names no screens has one, `home`
+    expect(linksFor(app, task("Tasks/x"), [applet("01APP", "Tasks", [{ ...ok, screen: "home" }], {}, { screens: undefined })]).open_in![0]!.link).toMatch(/&screen=home$/);
+    none([{ ...ok, screen: "home" }]); // not when it names its own, and `home` isn't one of them
     // a folder inside one it reads is fine
     expect(linksFor(app, task("Tasks/Home/x"), [applet("01APP", "Tasks", [{ type: "task", path: "Tasks/Home/" }])]).open_in).toHaveLength(1);
   });

@@ -5,7 +5,8 @@
  *
  * When an operator flips the root mode to `serve-app` (or a fresh hub installs
  * the app during setup), the hub answers its own origin root with the installed
- * `@openparachute/app` bundle instead of 302-ing to `/admin`. This is
+ * `@openparachute/app` bundle instead of 302-ing to `/admin` (the older web app today; links into the app,
+ * T-476, wait for a build that says it is the Parachute app: `isParachuteApp` below). This is
  * the self-hosted mirror of the hosted door: hit your box's URL, land in the
  * app — no redirect hop.
  *

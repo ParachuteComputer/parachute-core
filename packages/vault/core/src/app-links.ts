@@ -63,8 +63,10 @@ interface Opens {
   screen?: string;
 }
 // The app's own rules for `opens` (ParachuteComputer/parachute src/applet/opens.ts `parseOpens`), kept in step with
-// it: anything wrong refuses the whole list there, so it names nothing here. What this can't know is a vault's role
-// tags, which the app drops per vault; a link to such an applet opens it without the record.
+// it: anything wrong refuses the whole list there, so it names nothing here. Two things this doesn't know: a vault's
+// role tags, which the app drops per vault, and the whole of the app's manifest rules (an applet counts here when
+// the vault's own check, applet-record.ts, passes it; the app may still refuse it for a rule that check leaves to
+// the app). A link to such an applet opens it, or its card, without the record: never somewhere else.
 const TYPE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const RESERVED_TYPES = ["applet", "view", "capture", "component", "publish"];
 const RESERVED_FOLDERS = [".parachute/", "applets/"];
@@ -72,9 +74,12 @@ const reservedType = (type: string) => {
   const t = type.toLowerCase();
   return RESERVED_TYPES.some((r) => t === r || t.startsWith(`${r}/`)) || t.startsWith("parachute");
 };
-/** A plain folder ending in `/`: no empty, `.` or `..` part, no control character, backslash or `%`. */
+/** Anything invisible, as the app counts it (its contract.ts `hasHidden`): controls, formats, unassigned and
+ *  ignorable code points, the braille blank, the Unicode line separators. A name or folder holding one is refused. */
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]/u;
+/** A plain folder ending in `/`: no empty, `.` or `..` part, nothing invisible, no backslash or `%`. */
 const folder = (raw: unknown): raw is string =>
-  typeof raw === "string" && raw.length >= 2 && raw.length <= 300 && raw.endsWith("/") && !raw.startsWith("/") && !/[\u0000-\u001f\\%]/.test(raw) && !raw.slice(0, -1).split("/").some((p) => p === "" || p === "." || p === "..");
+  typeof raw === "string" && raw.length >= 2 && raw.length <= 300 && raw.endsWith("/") && !raw.startsWith("/") && !HIDDEN.test(raw) && !/[\\%]/.test(raw) && !raw.slice(0, -1).split("/").some((p) => p === "" || p === "." || p === "..");
 const plainObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
 function opensOf(applet: LinkedRecord): Opens[] {
@@ -84,7 +89,9 @@ function opensOf(applet: LinkedRecord): Opens[] {
   // the folders the manifest may read, and its screens
   const access = Array.isArray(manifest.access) && plainObject(manifest.access[0]) && Array.isArray(manifest.access[0].allow) ? manifest.access[0].allow : [];
   const reads = access.filter((r): r is { path: string; verbs: unknown[] } => plainObject(r) && typeof r.path === "string" && Array.isArray(r.verbs) && r.verbs.includes("read")).map((r) => r.path);
-  const screens = Array.isArray(manifest.screens) ? manifest.screens.filter(plainObject).map((x) => x.id) : [];
+  // an applet that names no screens has one, `home` (the app's manifest.ts)
+  const named = Array.isArray(manifest.screens) ? manifest.screens.filter(plainObject).map((x) => x.id) : [];
+  const screens = named.length ? named : ["home"];
   const out: Opens[] = [];
   for (const e of raw) {
     if (!plainObject(e) || Object.keys(e).some((k) => !["type", "path", "screen"].includes(k))) return [];
@@ -121,8 +128,10 @@ export function openingApplets(records: readonly LinkedRecord[]): OpeningApplet[
   for (const r of records) {
     if (!r.id || !isApplet(r) || appletProblems(r).length) continue;
     const opens = opensOf(r);
-    // the name passed appletProblems: one line, 40 characters at most
-    if (opens.length) out.push({ id: r.id, name: String((r.metadata!.applet as { name: string }).name).trim(), opens });
+    // the name passed appletProblems (one line, 40 characters at most); the reply shows it to an AI, so one with
+    // anything invisible in it is left out, as the app refuses it
+    const name = String((r.metadata!.applet as { name: string }).name).trim();
+    if (opens.length && !HIDDEN.test(name)) out.push({ id: r.id, name, opens });
   }
   return out;
 }
