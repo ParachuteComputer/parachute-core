@@ -2,13 +2,14 @@
 // appears, run the box owner's own command on it, and save what it made on the record the job is for. The design is
 // the app repo's docs/design/JOBS.md; in short:
 //
-//   - A job is an ordinary typed record (`job`): kind, target, input, status, by, taken, attempts, after, result, note.
+//   - A job is an ordinary typed record (`job`): kind, target, input, status, by, taken, until, attempts, after, result,
+//     note.
 //     Nothing in the vault knows about jobs; this command is a client like any other.
 //   - It is woken by the vault's change feed (the live query, a WebSocket at /api/subscribe), never a timer: the
 //     snapshot on each connect is the catch-up, and each upsert after it is a job that appeared or changed.
 //   - It claims a job by writing `status: working` on the version it read (`if_updated_at`): of two runners, one
 //     write lands and the other gets 409 and leaves the job.
-//   - The command never holds the key. It reads the job and the record it is for as JSON on stdin, and prints what it
+//   - The command is never handed the key (it runs as this user, so this is not a sandbox: docs/jobs/README.md). It reads the job and the record it is for as JSON on stdin, and prints what it
 //     made as JSON on stdout: fields to set, files to attach (written in $JOB_OUT), a record to create. This command
 //     writes them, and only onto the record the job names, and only inside the folders it was given (--reach).
 //   - A failed run is tried again later (`after`), up to --attempts; then the job is `failed`, with why. A runner
@@ -38,7 +39,7 @@ saves what the command made on the record the job is for.
   --kind        the job kind it takes, e.g. word-sound
   --folder      the folder the jobs are left in, e.g. Jobs/Languages/
   --reach       a folder the job's record and anything it makes may be in; repeat for more (none: only the job)
-  --by          the name it writes in \`by\` (default: jobs on <host>)
+  --by          the name it writes in \`by\` (default: jobs on <host> (<pid>))
   --attempts    tries before a job is failed for good (default 3)
   --lease       seconds a taken job stays its own before another runner may take it again (default 600)
   --timeout     seconds the command may run (default 300)
@@ -104,7 +105,9 @@ export function jobsConfig(args: string[], env: Record<string, string | undefine
   if (!FOLDER.test(folder)) return { error: "--folder must be a folder ending in /, like Jobs/Languages/" };
   for (const r of reach) if (!FOLDER.test(r)) return { error: `--reach ${r} must be a folder ending in /` };
   // a job may never be the record a job is for, nor what one makes: the jobs' folder stays out of the reach
-  if (reach.some((r) => r.startsWith(folder) || folder.startsWith(r))) return { error: "--reach may not hold --folder: a job never writes jobs" };
+  // (the vault matches folders without regard to case, so neither does this)
+  const lower = folder.toLowerCase();
+  if (reach.some((r) => r.toLowerCase().startsWith(lower) || lower.startsWith(r.toLowerCase()))) return { error: "--reach may not hold --folder: a job never writes jobs" };
   const num = (k: string, d: number, lo: number, hi: number): number | null => {
     if (one[k] === undefined) return d;
     const n = Number(one[k]);
@@ -117,7 +120,7 @@ export function jobsConfig(args: string[], env: Record<string, string | undefine
   const tokenFile = one["--token-file"] ?? null;
   const token = tokenFile ? null : env.PARACHUTE_JOBS_TOKEN?.trim() || null;
   if (!tokenFile && !token) return { error: "give the key in a file (--token-file) or PARACHUTE_JOBS_TOKEN" };
-  return { hub, vault, tokenFile, token, kind, folder, reach, by: one["--by"] ?? `jobs on ${hostname()}`, attempts, leaseS, timeoutS, retryS, once, wake, command };
+  return { hub, vault, tokenFile, token, kind, folder, reach, by: one["--by"] ?? `jobs on ${hostname()} (${process.pid})`, attempts, leaseS, timeoutS, retryS, once, wake, command };
 }
 
 // ── what a job is, and when it may be taken ───────────────────────────────────────────────────────────────────
@@ -133,7 +136,8 @@ export function takeableAt(job: Note, c: Pick<JobsConfig, "kind" | "folder" | "l
   const m = job.metadata ?? {};
   if (!job.path.startsWith(c.folder) || m.kind !== c.kind || !(job.tags ?? ["job"]).includes("job")) return null;
   if (m.status === "waiting") return when(m.after) ?? 0;
-  if (m.status === "working") return (when(m.taken) ?? 0) + c.leaseS * 1000;
+  // the taker's own lease (`until`, written when it took it), else this runner's from `taken` (a taker that writes none)
+  if (m.status === "working") return when(m.until) ?? (when(m.taken) ?? 0) + c.leaseS * 1000;
   return null;
 }
 
@@ -208,13 +212,18 @@ export function readOutput(stdout: string, reach: string[]): Output | { error: s
 class Http extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
+/** A refusal that trying again won't change (a 4xx other than a conflict, a timeout or a rate limit). */
+const refused = (e: unknown) => e instanceof Http && e.status >= 400 && e.status < 500 && ![408, 409, 429].includes(e.status);
+
+/** A request that stalls is cut off: a minute, or ten for an upload. */
+const CALL_MS = 60_000, UPLOAD_MS = 600_000;
 
 function client(c: JobsConfig) {
   const token = () => c.token ?? readFileSync(c.tokenFile!, "utf8").trim();
   const base = `${c.hub}/vault/${encodeURIComponent(c.vault)}/api`;
   async function call(method: string, path: string, body?: unknown): Promise<any> {
     const r = await fetch(`${base}/${path}`, {
-      method, redirect: "manual",
+      method, redirect: "manual", signal: AbortSignal.timeout(CALL_MS),
       headers: { authorization: `Bearer ${token()}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -222,18 +231,28 @@ function client(c: JobsConfig) {
     if (r.status >= 300) throw new Http(r.status, `${method} ${path.split("?")[0]}: ${r.status}`);
     return text ? JSON.parse(text) : null;
   }
+  const query = { tag: "job", path_prefix: c.folder, "meta[kind]": c.kind, "meta[status][in]": "waiting,working" };
   return {
     token,
-    socket: () => `${base.replace(/^http/, "ws")}/subscribe?${new URLSearchParams({ tag: "job", path_prefix: c.folder, "meta[kind]": c.kind, "meta[status][in]": "waiting,working", include_content: "false" })}`,
+    socket: () => `${base.replace(/^http/, "ws")}/subscribe?${new URLSearchParams({ ...query, include_content: "false" })}`,
     get: (id: string): Promise<Note> => call("GET", `notes/${encodeURIComponent(id)}?include_content=true`),
     patch: (id: string, at: string, metadata: Record<string, unknown>): Promise<Note> => call("PATCH", `notes/${encodeURIComponent(id)}`, { if_updated_at: at, metadata }),
     create: (n: { path: string; body: string; types: string[]; fields: Record<string, unknown> }): Promise<Note> =>
       call("POST", "notes", { path: n.path, content: n.body, ...(n.types.length ? { tags: n.types } : {}), ...(Object.keys(n.fields).length ? { metadata: n.fields } : {}) }),
-    waiting: (): Promise<Note[]> => call("GET", `notes?${new URLSearchParams({ tag: "job", path_prefix: c.folder, "meta[kind]": c.kind, "meta[status][in]": "waiting,working", include_metadata: "true", limit: "200" })}`),
+    /** Every waiting or working job of the kind (--once), a page of 200 at a time. */
+    async waiting(): Promise<Note[]> {
+      const all: Note[] = [];
+      for (let offset = 0; offset < 10_000; offset += 200) {
+        const page = (await call("GET", `notes?${new URLSearchParams({ ...query, include_metadata: "true", limit: "200", offset: String(offset) })}`)) as Note[];
+        all.push(...page);
+        if (page.length < 200) break;
+      }
+      return all;
+    },
     async attach(id: string, file: string, type: string): Promise<string> {
       const form = new FormData();
       form.append("file", new File([readFileSync(file)], `${basename(file).replace(/\.[^.]*$/, "")}.${EXT[type]}`, { type }));
-      const up = await fetch(`${base}/storage/upload`, { method: "POST", redirect: "manual", headers: { authorization: `Bearer ${token()}` }, body: form });
+      const up = await fetch(`${base}/storage/upload`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(UPLOAD_MS), headers: { authorization: `Bearer ${token()}` }, body: form });
       if (up.status >= 300) throw new Http(up.status, `upload: ${up.status}`);
       const { path } = (await up.json()) as { path: string };
       // a sound made for a record is that record's sound, not a voice memo to transcribe
@@ -258,21 +277,40 @@ async function setFields(h: Client, id: string, fields: Record<string, unknown>)
 
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 
+/** The command running now, as its own process group: a timeout, or this runner stopping, ends all of it. */
+let running: number | null = null;
+const killGroup = (pid: number) => { try { process.kill(-pid, "SIGKILL"); } catch { /* gone already */ } };
+
 /** Run the command with `stdin`, in a folder of its own; its stdout, or why it failed. */
 function runCommand(c: JobsConfig, argv: string[], stdin: string, out: string, jobId: string): Promise<{ ok: true; stdout: string } | { ok: false; why: string }> {
   return new Promise((resolve) => {
     const env: Record<string, string> = {};
-    // the owner's own environment (a model's key the command needs), never this command's key
-    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("PARACHUTE_JOBS_")) env[k] = v;
+    // the owner's own environment (a model's key the command needs), never this runner's key nor where a Parachute
+    // home is (PARACHUTE_*). Not a sandbox: a command runs as this user (docs/jobs/README.md)
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("PARACHUTE_")) env[k] = v;
     Object.assign(env, { JOB_OUT: out, JOB_ID: jobId, JOB_KIND: c.kind });
-    const p = spawn(argv[0]!, argv.slice(1), { cwd: out, env, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "", done = false;
-    const finish = (r: { ok: true; stdout: string } | { ok: false; why: string }) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
-    const timer = setTimeout(() => { p.kill("SIGKILL"); finish({ ok: false, why: `it ran past ${c.timeoutS} s` }); }, c.timeoutS * 1000);
-    p.stdout.on("data", (d) => { if (stdout.length < 1_000_000) stdout += d; });
-    p.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d; });
+    const p = spawn(argv[0]!, argv.slice(1), { cwd: out, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    if (p.pid) running = p.pid;
+    let stdout = "", stderr = "", done = false, exited: number | null | undefined;
+    const finish = (r: { ok: true; stdout: string } | { ok: false; why: string }) => {
+      if (done) return;
+      done = true; clearTimeout(timer); clearTimeout(grace);
+      // whatever it left running (a child holding its output) ends with it
+      if (p.pid) killGroup(p.pid);
+      running = null;
+      resolve(r);
+    };
+    const ended = (code: number | null) => finish(code === 0 ? { ok: true, stdout } : { ok: false, why: `it exited ${code}${stderr.trim() ? `: ${stderr.trim().split("\n").pop()!.slice(0, 200)}` : ""}` });
+    const timer = setTimeout(() => finish({ ok: false, why: `it ran past ${c.timeoutS} s` }), c.timeoutS * 1000);
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
+    p.stdout.on("data", (d: string) => { if (stdout.length < 1_000_000) stdout += d; });
+    p.stderr.on("data", (d: string) => { if (stderr.length < 4000) stderr += d; });
     p.on("error", (e) => finish({ ok: false, why: `it didn't start: ${e.message}` }));
-    p.on("close", (code) => finish(code === 0 ? { ok: true, stdout } : { ok: false, why: `it exited ${code}${stderr.trim() ? `: ${stderr.trim().split("\n").pop()!.slice(0, 200)}` : ""}` }));
+    // its output closes after it exits; a child it left holding the output gets two seconds, then the group ends
+    p.on("exit", (code) => { exited = code; grace = setTimeout(() => ended(code), 2000); });
+    p.on("close", (code) => ended(exited !== undefined ? exited : code));
     p.stdin.on("error", () => {});
     p.stdin.end(stdin);
   });
@@ -285,36 +323,46 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
   if (at === null || at > Date.now()) return "not-takeable";
   const m = job.metadata ?? {};
   const attempt = (typeof m.attempts === "number" ? m.attempts : 0) + 1;
+  const lease = () => new Date(Date.now() + c.leaseS * 1000).toISOString();
+  const taken = new Date().toISOString();
+  // a job whose takers were lost every time (one that crashes its runner) stops being taken
+  const fields = attempt > c.attempts
+    ? { status: "failed", note: `its taker was lost ${attempt - 1} times`, taken: null, until: null }
+    : { status: "working", by: c.by, taken, until: lease(), attempts: attempt, after: null };
   try {
-    job = await h.patch(id, job.updatedAt, { status: "working", by: c.by, taken: new Date().toISOString(), attempts: attempt, after: null });
+    job = await h.patch(id, job.updatedAt, fields);
   } catch (e) {
     if (e instanceof Http && e.status === 409) { log(`${job.path}: another runner took it`); return "taken"; }
     throw e;
   }
+  if (fields.status === "failed") { log(`${job.path}: failed: ${fields.note}`); return "failed"; }
   log(`${job.path}: taken (try ${attempt} of ${c.attempts})`);
-  /** Close the job on the version we hold; if it changed meanwhile and is no longer ours, leave it. */
-  const close = async (fields: Record<string, unknown>) => {
+  /** Write on the version we hold; if it changed meanwhile, only while it is still ours (our `taken`). */
+  const mine = () => job.metadata?.status === "working" && job.metadata?.taken === taken;
+  const write = async (f: Record<string, unknown>) => {
     for (let i = 0; i < 5; i++) {
-      try { job = await h.patch(id, job.updatedAt, fields); return true; } catch (e) {
+      try { job = await h.patch(id, job.updatedAt, f); return true; } catch (e) {
         if (!(e instanceof Http && e.status === 409)) throw e;
         job = await h.get(id);
-        if (job.metadata?.status !== "working" || job.metadata?.by !== c.by) { log(`${job.path}: changed while it ran; left as it is`); return false; }
+        if (!mine()) { log(`${job.path}: changed while it ran; left as it is`); return false; }
       }
     }
     return false;
   };
   const fail = async (why: string, final = false) => {
     const last = final || attempt >= c.attempts;
-    await close(last ? { status: "failed", note: why, taken: null } : { status: "waiting", note: why, taken: null, after: new Date(Date.now() + backoffS(attempt, c.retryS) * 1000).toISOString() });
+    await write(last ? { status: "failed", note: why, taken: null, until: null } : { status: "waiting", note: why, taken: null, until: null, after: new Date(Date.now() + backoffS(attempt, c.retryS) * 1000).toISOString() });
     log(`${job.path}: ${last ? "failed" : "will be tried again"}: ${why}`);
     return last ? "failed" as const : "again" as const;
   };
   // the record it is for (`target`): named by id or path, inside the reach, never a job
-  const forRef = str(m.target);
+  const ref = str(m.target);
   let target: Note | null = null;
-  if (forRef) {
-    try { target = await h.get(forRef); } catch { return fail("the record it is for isn't there", true); }
-    if (!within(target.path, c.reach)) return fail("the record it is for is outside what this runner may change", true);
+  if (ref) {
+    try { target = await h.get(ref); } catch (e) {
+      return fail(e instanceof Http && e.status === 404 ? "the record it is for isn't there" : `the record it is for couldn't be read (${e instanceof Error ? e.message.slice(0, 100) : "it failed"})`, e instanceof Http && e.status === 404);
+    }
+    if (!within(target.path, c.reach) || (target.tags ?? []).includes("job")) return fail("the record it is for is outside what this runner may change", true);
   }
   const out = realpathSync(mkdtempSync(join(tmpdir(), "parachute-job-")));
   try {
@@ -324,25 +372,33 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
     const o = readOutput(ran.stdout, c.reach);
     if ("error" in o) return fail(o.error);
     if ((o.files.length || Object.keys(o.fields).length) && !target) return fail("it made fields or files, but the job names no target record for them", true);
-    // files: only ones in its own folder, 25 MB at most each; each attached to the record, its address in its field
-    const set: Record<string, unknown> = { ...o.fields };
+    // files: only ones it made in its own folder (no link out, hard or soft), 25 MB at most each
+    const files: { real: string; type: string; field: string | null }[] = [];
     for (const f of o.files) {
-      const p = join(out, f.file);
       let real: string;
-      try { real = realpathSync(p); } catch { return fail(`it named a file it didn't make: ${f.file}`); }
-      if (!real.startsWith(out + sep) || !statSync(real).isFile()) return fail(`it named a file outside its folder: ${f.file}`, true);
-      if (statSync(real).size > 25 * 1024 * 1024) return fail(`${f.file} is over 25 MB`, true);
-      const stored = await h.attach(target!.id, real, f.type);
+      try { real = realpathSync(join(out, f.file)); } catch { return fail(`it named a file it didn't make: ${f.file}`); }
+      const st = statSync(real);
+      if (!real.startsWith(out + sep) || !st.isFile() || st.nlink > 1) return fail(`it named a file outside its folder: ${f.file}`, true);
+      if (st.size > 25 * 1024 * 1024) return fail(`${f.file} is over 25 MB`, true);
+      files.push({ real, type: f.type, field: f.field });
+    }
+    // still ours, for a lease long enough to write it all (and another runner sees that)
+    if (!(await write({ until: lease() }))) return "taken";
+    // the record it makes first: the write most likely to be refused (its path taken, a field its type refuses), and
+    // then nothing else was written for a retry to write twice
+    let result: string | null = target?.path ?? null;
+    if (o.create) result = (await h.create(o.create)).path;
+    const set: Record<string, unknown> = { ...o.fields };
+    for (const f of files) {
+      const stored = await h.attach(target!.id, f.real, f.type);
       if (f.field) set[f.field] = `/api/storage/${stored}`;
     }
     if (Object.keys(set).length) await setFields(h, target!.id, set);
-    let result: string | null = target?.path ?? null;
-    if (o.create) result = (await h.create(o.create)).path;
-    await close({ status: "done", result, note: o.note, taken: null });
+    await write({ status: "done", result, note: o.note, taken: null, until: null });
     log(`${job.path}: done${result ? ` (${result})` : ""}`);
     return "done";
   } catch (e) {
-    return fail(e instanceof Error ? e.message.slice(0, 200) : "it failed");
+    return fail(e instanceof Error ? e.message.slice(0, 200) : "it failed", refused(e));
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
@@ -356,22 +412,35 @@ export async function runJobs(c: JobsConfig): Promise<number> {
   const h = client(c);
   const known = new Map<string, Note>();
   const queue: string[] = [];
-  const woken = new Set<string>(); // --wake: each job's version once
+  /** --wake: when each job's version was handed over; again only after a lease (the command may have died first). */
+  const woken = new Map<string, number>();
   let busy = false, timer: ReturnType<typeof setTimeout> | null = null, stopping = false;
 
-  const consider = (n: Note) => {
+  const consider = (n: Note, armNow = true) => {
     known.set(n.id, n);
     const at = takeableAt(n, c);
     if (at === null) { known.delete(n.id); return; }
-    if (c.wake && n.metadata?.status !== "waiting") return;
-    if (at <= Date.now()) { if (!queue.includes(n.id)) queue.push(n.id); } else arm();
+    if (at <= Date.now()) { if (!queue.includes(n.id)) queue.push(n.id); } else if (armNow) arm();
   };
   /** One timer, for the soonest job that isn't takeable yet. */
   const arm = () => {
     if (timer) clearTimeout(timer);
     const soonest = Math.min(...[...known.values()].map((n) => takeableAt(n, c) ?? Infinity).filter((t) => t > Date.now()));
     if (!Number.isFinite(soonest)) { timer = null; return; }
-    timer = setTimeout(() => { timer = null; for (const n of known.values()) consider(n); drain(); }, Math.min(soonest - Date.now() + 50, 2 ** 31 - 1));
+    timer = setTimeout(() => { timer = null; for (const n of known.values()) consider(n, false); arm(); void drain(); }, Math.min(soonest - Date.now() + 50, 2 ** 31 - 1));
+  };
+  const wake = async (id: string) => {
+    const n = known.get(id);
+    const key = `${id}@${n?.updatedAt}`;
+    const now = Date.now();
+    for (const [k, t] of woken) if (now - t > c.leaseS * 1000) woken.delete(k);
+    if (woken.has(key)) return;
+    woken.set(key, now);
+    const out = realpathSync(mkdtempSync(join(tmpdir(), "parachute-job-")));
+    try {
+      const r = await runCommand(c, c.command.map((a) => a.replaceAll("{id}", id)), "", out, id);
+      log(`${n?.path ?? id}: woke the command: ${r.ok ? "it finished" : r.why}`);
+    } finally { rmSync(out, { recursive: true, force: true }); }
   };
   const drain = async () => {
     if (busy) return;
@@ -379,17 +448,8 @@ export async function runJobs(c: JobsConfig): Promise<number> {
     try {
       for (let id = queue.shift(); id && !stopping; id = queue.shift()) {
         try {
-          if (c.wake) {
-            const n = known.get(id);
-            const key = `${id}@${n?.updatedAt}`;
-            if (woken.has(key)) continue;
-            woken.add(key);
-            const out = realpathSync(mkdtempSync(join(tmpdir(), "parachute-job-")));
-            try {
-              const r = await runCommand(c, c.command.map((a) => a.replaceAll("{id}", id)), "", out, id);
-              log(`${n?.path ?? id}: woke the command: ${r.ok ? "it finished" : r.why}`);
-            } finally { rmSync(out, { recursive: true, force: true }); }
-          } else await takeAndRun(c, h, id);
+          if (c.wake) await wake(id);
+          else await takeAndRun(c, h, id);
         } catch (e) {
           log(`${known.get(id)?.path ?? id}: ${e instanceof Error ? e.message : "it failed"}`);
         }
@@ -399,25 +459,29 @@ export async function runJobs(c: JobsConfig): Promise<number> {
   };
 
   if (c.once) {
-    for (const n of await h.waiting()) consider(n);
-    if (timer) clearTimeout(timer);
+    for (const n of await h.waiting()) consider(n, false);
     await drain();
     if (timer) clearTimeout(timer);
     return 0;
   }
 
-  const stop = () => { stopping = true; if (timer) clearTimeout(timer); };
+  const stop = () => { stopping = true; if (timer) clearTimeout(timer); if (running) killGroup(running); };
   process.on("SIGTERM", () => { stop(); process.exit(0); });
   process.on("SIGINT", () => { stop(); process.exit(0); });
   log(`waiting for ${c.kind} jobs in ${c.folder} on ${c.vault}`);
   let wait = 1000;
   for (;;) {
     const closed = await new Promise<{ code: number; opened: boolean }>((resolve) => {
-      let opened = false, snapshot: Note[] = [];
+      let opened = false, snapshot: Note[] = [], heard = Date.now();
       const ws = new WebSocket(h.socket());
-      const ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 25_000);
+      // a connection that went quiet (a laptop asleep, a dropped route) says nothing: no pong in a minute ends it
+      const ping = setInterval(() => {
+        if (Date.now() - heard > 60_000) { clearInterval(ping); log("the change feed went quiet; connecting again"); try { ws.close(); } catch {} resolve({ code: 1006, opened }); return; }
+        try { ws.send("ping"); } catch {}
+      }, 20_000);
       ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: h.token() }));
       ws.onmessage = (m) => {
+        heard = Date.now();
         if (m.data === "pong") return;
         let e: any;
         try { e = JSON.parse(String(m.data)); } catch { return; }
@@ -427,8 +491,9 @@ export async function runJobs(c: JobsConfig): Promise<number> {
           // each connect: the snapshot is the whole set now, so what was missed while away is in it
           opened = true; wait = 1000;
           known.clear();
-          for (const n of snapshot) consider(n);
+          for (const n of snapshot) consider(n, false);
           snapshot = [];
+          arm();
           void drain();
         } else if (e.type === "upsert" && e.note) { consider(e.note); void drain(); }
         else if (e.type === "remove" && e.id) known.delete(e.id);

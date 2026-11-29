@@ -7,7 +7,9 @@
 //   - a failing command is tried again after `after`, then the job is `failed` with why;
 //   - a job whose record is outside --reach is refused without running the command;
 //   - a job a lost runner left `working` past its lease is taken again;
-//   - the command never sees the key; what it makes as a new record lands inside the reach.
+//   - the command never sees the key; what it makes as a new record lands inside the reach;
+//   - a file it links in from outside its folder (soft or hard) is refused; a job whose takers keep dying is failed;
+//   - --wake hands the job's id to typed code that claims it itself; no runner's feed dropped during the run.
 import { afterAll, beforeAll, describe, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -42,9 +44,10 @@ function stub(name: string, body: string): string {
 }
 
 /** Start a runner for `kind` in Jobs/Languages/, reaching Words/, Books/ and Summaries/. */
-function runner(kind: string, command: string[], more: string[] = []): Served {
-  const r = start(home, ["jobs", "run", "--hub", box.hub, "--vault", VAULT, "--token-file", tokenFile, "--kind", kind,
-    "--folder", "Jobs/Languages/", "--reach", "Words/", "--reach", "Books/", "--reach", "Summaries/", ...more, "--", ...command]);
+function runner(kind: string, command: string[], more: string[] = [], env?: Record<string, string>): Served {
+  const key = env?.PARACHUTE_JOBS_TOKEN ? [] : ["--token-file", tokenFile];
+  const r = start(home, ["jobs", "run", "--hub", box.hub, "--vault", VAULT, ...key, "--kind", kind,
+    "--folder", "Jobs/Languages/", "--reach", "Words/", "--reach", "Books/", "--reach", "Summaries/", ...more, "--", ...command], { env });
   runners.push(r);
   return r;
 }
@@ -118,7 +121,6 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
     const ended = await Promise.all(ids.map((id) => waitFor(id, (m) => m.status === "done", 20_000)));
     const lines = readFileSync(ran, "utf8").trim().split("\n");
     for (const id of ids) must(lines.filter((l) => l === id).length === 1, `${id} ran ${lines.filter((l) => l === id).length} times`);
-    must(new Set(ended.map((e) => e.metadata.by)).size >= 1, "no runner took them");
     console.log(`[jobs] ten jobs: runner-b took ${ended.filter((e) => e.metadata.by === "runner-b").length}, runner-c ${ended.filter((e) => e.metadata.by === "runner-c").length}`);
   }, 40_000);
 
@@ -178,4 +180,61 @@ echo '{"create":{"path":"Summaries/El libro","body":"A stub summary.","types":["
     must(text.includes('"input":"short"') && text.includes("Érase una vez un libro de prueba.") && text.includes('"path":"Books/El libro"'), "the command didn't get the job's input and the book it is for");
     must(!text.includes(readFileSync(tokenFile, "utf8").trim()) && !text.includes(tokenFile), "the command saw the runner's key");
   }, 30_000);
+
+  test("a file linked in from outside the command's folder, soft or hard, is refused and nothing is attached", async () => {
+    const secret = join(stubs, "secret.mp3");
+    writeFileSync(secret, "\xff\xfbnot yours");
+    const soft = stub("soft.sh", `cat > /dev/null; ln -s "${secret}" "$JOB_OUT/x.mp3"; echo '{"files":[{"file":"x.mp3","type":"audio/mpeg","field":"sound"}]}'`);
+    const hard = stub("hard.sh", `cat > /dev/null; ln "${secret}" "$JOB_OUT/x.mp3"; echo '{"files":[{"file":"x.mp3","type":"audio/mpeg","field":"sound"}]}'`);
+    runner("word-soft", [soft]);
+    runner("word-hard", [hard]);
+    await Bun.sleep(1500);
+    for (const kind of ["word-soft", "word-hard"]) {
+      const w = await word(kind);
+      const j = await job(kind, kind, { target: w.id });
+      const failed = await waitFor(j.id, (m) => m.status === "failed", 8_000);
+      must(/outside its folder/.test(String(failed.metadata.note)), `${kind}: ${failed.metadata.note}`);
+      const after = await api("GET", `notes/${w.id}?include_attachments=true`);
+      must(!after.metadata?.sound && !(after.attachments ?? []).length, `${kind}: a file from outside was attached`);
+    }
+  }, 30_000);
+
+  test("the key in the environment reaches the runner, never the command; nor does any PARACHUTE_ setting", async () => {
+    const seen = join(stubs, "env.txt");
+    const cmd = stub("env.sh", `cat > /dev/null; env > "${seen}"; echo '{"fields":{"gloss":"env"}}'`);
+    const token = readFileSync(tokenFile, "utf8").trim();
+    runner("word-env", [cmd], [], { PARACHUTE_JOBS_TOKEN: token });
+    await Bun.sleep(1500);
+    const w = await word("ambiente");
+    const j = await job("env", "word-env", { target: w.id });
+    await waitFor(j.id, (m) => m.status === "done", 8_000);
+    const env = readFileSync(seen, "utf8");
+    must(!env.includes(token), "the command's environment holds the key");
+    must(!/^PARACHUTE_/m.test(env), `the command's environment names Parachute settings: ${env.match(/^PARACHUTE_\w+/gm)?.join(", ")}`);
+  }, 30_000);
+
+  test("a job whose takers were lost as many times as --attempts is failed, not run again", async () => {
+    const marker = join(stubs, "crash.ran");
+    const cmd = stub("crash.sh", `cat > /dev/null; touch "${marker}"; echo '{}'`);
+    const w = await word("caido");
+    const j = await job("crash", "word-crash", { target: w.id, status: "working", by: "a runner that died", taken: new Date(Date.now() - 3600_000).toISOString(), attempts: 3 });
+    runner("word-crash", [cmd]);
+    const failed = await waitFor(j.id, (m) => m.status === "failed", 15_000);
+    must(/lost 3 times/.test(String(failed.metadata.note)), `note: ${failed.metadata.note}`);
+    must(!existsSync(marker), "the command ran a fourth time");
+  }, 30_000);
+
+  test("--wake hands the job's id to the command, which claims it itself", async () => {
+    const cmd = stub("wake.sh", `id="$1"; echo "$id" >> "${join(stubs, "woke.log")}"`);
+    runner("import-thing", [cmd, "{id}"], ["--wake"]);
+    await Bun.sleep(1500);
+    const j = await job("wake", "import-thing", {});
+    must(await until(() => existsSync(join(stubs, "woke.log")) && readFileSync(join(stubs, "woke.log"), "utf8").includes(j.id), 5_000, 50), "the command wasn't woken with the job's id");
+    const still = await api("GET", `notes/${j.id}`);
+    must(still.metadata.status === "waiting", "--wake wrote to the job itself");
+  }, 30_000);
+
+  test("no runner lost its change feed during the run", () => {
+    for (const r of runners) must(!/change feed (closed|went quiet)/.test(r.log()), `a runner's feed dropped: ${tail(r.log(), 400)}`);
+  });
 });

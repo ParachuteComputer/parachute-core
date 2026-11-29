@@ -45,6 +45,7 @@ describe("jobsConfig", () => {
   test("the key is never an argument, and a reach never holds the jobs", () => {
     expect(jobsConfig([...base, "--token", "x", "--", "c"], {})).toHaveProperty("error");
     expect(jobsConfig([...base, "--reach", "Jobs/", "--", "c"], {})).toHaveProperty("error");
+    expect(jobsConfig([...base, "--reach", "jobs/languages/x/", "--", "c"], {})).toHaveProperty("error");
   });
   test("a command must end before its lease does", () => {
     expect(jobsConfig([...base, "--lease", "60", "--timeout", "60", "--", "c"], {})).toHaveProperty("error");
@@ -58,6 +59,7 @@ describe("takeableAt", () => {
     expect(takeableAt(job({ status: "waiting" }), c)).toBe(0);
     expect(takeableAt(job({ status: "waiting", after: "2030-01-01T00:00:00Z" }), c)).toBe(Date.parse("2030-01-01T00:00:00Z"));
     expect(takeableAt(job({ status: "working", taken: "2030-01-01T00:00:00Z" }), c)).toBe(Date.parse("2030-01-01T00:00:00Z") + 600_000);
+    expect(takeableAt(job({ status: "working", taken: "2030-01-01T00:00:00Z", until: "2030-01-01T02:00:00Z" }), c)).toBe(Date.parse("2030-01-01T02:00:00Z"));
     expect(takeableAt(job({ status: "done" }), c)).toBeNull();
     expect(takeableAt(job({ status: "waiting", kind: "word-picture" }), c)).toBeNull();
     expect(takeableAt(job({ status: "waiting" }, "Jobs/Library/x"), c)).toBeNull();
