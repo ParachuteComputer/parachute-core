@@ -26,7 +26,8 @@
 //     outbound webhook or mirror push).
 //
 // `parachute-core probe` checks that one vault on a running box opens and answers, through the hub (probe.ts, audit
-// L6-03). It is a client: it touches no home, so it runs before the checks above.
+// L6-03). It is a client: it touches no home, so it runs before the checks above. So is `parachute-core jobs run`
+// (jobs.ts): it takes one kind of `job` record from a vault as it appears, and runs the box owner's command on it.
 //
 // `parachute-core install` installs this bundle (install.ts, lane D). It is no longer the hub's module installer,
 // which runs `bun add -g` into the old global install; `parachute install` (the hub's name) still is.
@@ -66,6 +67,7 @@ function coreHelp(): string {
     "  parachute-core bootstrap --embedded …     set up a host-managed home in one step (see `bootstrap --help`)",
     "  parachute-core takeover [--dry-run]       move a home the old hub and vault (0.7) keep onto v0.8",
     "  parachute-core probe --url <hub> --vault <name>   check one vault opens and answers (REST and MCP)",
+    "  parachute-core jobs run --kind <kind> … -- <command>   take one kind of job record as it appears, run your command on it (also `parachute jobs`)",
     "  parachute-core <command>          the hub's commands (what `parachute <command>` was): serve, auth, …",
     "",
     "The hub's commands, for reference:",
@@ -77,9 +79,11 @@ function coreHelp(): string {
 export function route(
   role: Role,
   argv: string[],
-): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { install: string[] } | { probe: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
+): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
   if (role === "core" && argv[0] === "install") return { install: argv.slice(1) };
   if (role === "core" && argv[0] === "probe") return { probe: argv.slice(1) };
+  // `parachute jobs run` too: the name a box owner types (the hub's CLI has no `jobs`)
+  if (role !== "vault" && argv[0] === "jobs") return { jobs: argv.slice(1) };
   if (role === "core" && argv[0] === "takeover") return { takeover: argv.slice(1) };
   const cli = role === "vault" || (role === "core" && argv[0] === "vault") ? "vault" : "hub";
   const args = role === "core" && argv[0] === "vault" ? argv.slice(1) : argv;
@@ -168,6 +172,11 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if ("probe" in r) {
     const { probe } = await import("./probe.ts");
     process.exit(await probe(r.probe));
+  }
+  // `jobs run` is a client too (jobs.ts): it takes job records from a running box, and opens no home.
+  if ("jobs" in r) {
+    const { jobs } = await import("./jobs.ts");
+    process.exit(await jobs(r.jobs));
   }
   // `serve --embedded` and `bootstrap` name their home with --home or PARACHUTE_HOME; with neither they exit 2
   // before touching anything (embedded.ts, bootstrap.ts), so there is no home to check.
