@@ -180,11 +180,30 @@ export const KEY_LABEL_MAX = 64;
 const UNSHOWN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\u034f\u115f\u1160\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0]|[\u{e0100}-\u{e01ef}]/gu;
 /** More than two combining marks on one letter: kept to two, so a name can't stack over the words around it. */
 const STACKED = /(\p{M}{2})\p{M}+/gu;
+const PICTO = /\p{Extended_Pictographic}/u;
+const LETTER = /\p{L}/u;
+/**
+ * Strip UNSHOWN, but keep the three joiners a name needs where they do their work: the zero-width joiner between two
+ * emoji (a joined emoji, "👩‍💻"), the emoji-style selector after an emoji or a keycap base ("❤️", "#️⃣"), and the
+ * zero-width non-joiner between two letters (Persian and some Indic words). Anywhere else they go too.
+ */
+function keepJoins(raw: string): string {
+  const cs = [...raw];
+  let out = "";
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i]!, prev = cs[i - 1] ?? "", next = cs[i + 1] ?? "";
+    if (c === "\u200d" && (PICTO.test(prev) || prev === "\ufe0f") && PICTO.test(next)) out += c;
+    else if (c === "\ufe0f" && (PICTO.test(prev) || /^[#*0-9]$/.test(prev))) out += c;
+    else if (c === "\u200c" && LETTER.test(prev) && LETTER.test(next)) out += c;
+    else out += c.replace(UNSHOWN, "");
+  }
+  return out;
+}
 export function parseKeyLabel(payload: Record<string, unknown> | undefined): string | null {
   const raw = payload?.key_label;
   if (typeof raw !== "string") return null;
   // eslint-disable-next-line no-control-regex
-  const s = raw.replace(UNSHOWN, "").replace(STACKED, "$1").replace(/\s+/g, " ").trim();
+  const s = keepJoins(raw).replace(STACKED, "$1").replace(/\s+/g, " ").trim();
   if (!s) return null;
   return [...s].slice(0, KEY_LABEL_MAX).join("").trim();
 }
