@@ -11,10 +11,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   staging asked their AI for "something where I can see my clients" or "a thing that shows what's due". In a chat app
   with no artifacts the AI read the brief's line ("A Claude artifact reads with…") as Claude's only, made a static note
   or said it couldn't make a live screen, and built the applet only on a second ask. The section now opens with the
-  moment and the rule: to show someone their records, read `build/page-or-applet` first; a live page if this chat app
-  has artifacts, else an applet in the Parachute app. In twelve fresh chats per wording (Sonnet and Haiku, three vague
-  asks, a chat app with the connector and nothing else), reading that page before answering went from 0 to 8, naming
-  the screen in the Parachute app from 3 to 8, and a static note written as the "screen" from 2 to 0.
+  moment and the rule: when the person wants a screen over their records, read `build/page-or-applet` first; a live
+  page if this chat app has artifacts, else an applet in the Parachute app. In twelve fresh chats per wording (Sonnet and Haiku, three vague
+  asks, a chat app with the connector and nothing else), reading that page before answering went from 0 to 6, building
+  the applet at once from 0 to 3, and a static note written as the "screen" from 2 to 1. A plain question ("who are my
+  clients and what homework do they have?") was answered in the chat with no docs call, 4 of 4.
 - **A level refusal's step for the person is true on every door (T-476 sims).** It said "tick admin … under Grant
   additional access". Parachute Cloud's approval page for a vault's own address has no admin choice, and an AI sent a
   person looking for that box twice. The step now names no label, and says that a page with no admin choice can't give

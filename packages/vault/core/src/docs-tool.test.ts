@@ -127,7 +127,7 @@ describe("the server instructions name the docs tool and the version", () => {
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
     // T-476 sims: the section opens with when to read the choosing page, and who builds which (a chat app with no
     // artifacts makes an applet): an AI that read "A Claude artifact reads with…" first took the line for Claude's only
-    expect(md).toContain('To show them their records (a list, board, tracker), first read `docs {topic: "build/page-or-applet"}`: a live page if this chat app has artifacts, else an applet in the Parachute app.');
+    expect(md).toContain('When the person wants a screen over their records (something to see or track: a board, a tracker), first read `docs {topic: "build/page-or-applet"}`: a live page if this chat app has artifacts, else an applet in the Parachute app.');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {
@@ -324,13 +324,17 @@ describe("refusals and warnings point at their fix", () => {
     expect(PERSON_STEPS.insufficient_scope).not.toMatch(/\btick\b/);
     expect(PERSON_STEPS.insufficient_scope).toContain("if it offers it");
     expect(PERSON_STEPS.insufficient_scope).toContain("A page with no admin choice can't give this connection admin");
+    // it sends no one round the refusal (the fix page says "Don't try another way round"), and keeps why a reconnect
+    // that skips the page changes nothing
+    expect(PERSON_STEPS.insufficient_scope).not.toMatch(/another way/);
+    expect(PERSON_STEPS.insufficient_scope).toContain("a reconnect that shows no such page keeps the old level");
   });
   test("a level refusal with no next step of its own gains the person's step; one with a hint keeps its own", () => {
     const bare = { content: [{ type: "text", text: "{}" }], structuredContent: { error_type: "insufficient_scope", message: "needs admin" }, isError: true as const };
     expect(withRefusalDocs(bare, ctx).structuredContent).toEqual({
       error_type: "insufficient_scope",
       message: "needs admin",
-      hint: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off). A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and do the task another way if there is one. For a script: a key made with that level.",
+      hint: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off); a reconnect that shows no such page keeps the old level. A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and tell them what you were trying and that it needs admin. For a script: a key made with that level.",
       docs: "https://parachute.computer/docs/v/0.9/fix/needs-admin/#what-the-refusal-says",
     });
     expect(withRefusalDocs(refused("insufficient_scope"), ctx).structuredContent!.hint).toBe("h");

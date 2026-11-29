@@ -186,7 +186,7 @@ const fixFor = (code: unknown): string | undefined => (typeof code === "string" 
  *  app asked for admin, and a vault's own address offers read and write, so "tick admin under Grant additional access"
  *  sent a person looking for a box that wasn't on her page, twice. */
 export const PERSON_STEPS: Readonly<Record<string, string>> = {
-  insufficient_scope: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off). A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and do the task another way if there is one. For a script: a key made with that level.",
+  insufficient_scope: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off); a reconnect that shows no such page keeps the old level. A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and tell them what you were trying and that it needs admin. For a script: a key made with that level.",
 };
 
 type Result = { content: { type: string; [k: string]: unknown }[]; structuredContent?: Record<string, unknown>; isError?: boolean; [k: string]: unknown };
@@ -346,7 +346,7 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     summary: "A connection reaches one vault at one level: read, write or admin. A refusal or a missing tool means this one is below what the act needs.",
     body:
       "Every connection reaches a vault at one level. Read sees records; write also creates, changes and deletes them and may define types; admin also manages keys, the vault's description and skills. A tool above a connection's level isn't listed for it.\n\n" +
-      "The fix is the person's, not the AI's: they remove this AI in their AI app and add it back, then choose the level on the Parachute approval page that opens (admin starts off; on a person's own server it is a tick under \"Grant additional access\"). A reconnect that shows no such page keeps the old level. A page that offers no admin choice (Parachute Cloud's page for a vault's own address, today) can't give that connection admin: say so plainly and don't send the person looking for a setting. On their own server they can also make a key with that level: `parachute keys new <name> --vault <vault> --can admin`. Don't try another way round the refusal; tell the person what you were trying and which level it needs.",
+      "The fix is the person's, not the AI's: they remove this AI in their AI app and add it back, then choose the level on the Parachute approval page that opens (admin starts off, as an unticked box). A reconnect that shows no such page keeps the old level. A page that offers no admin choice (Parachute Cloud's page for a vault's own address, today) can't give that connection admin: say so plainly and don't send the person looking for a setting. On their own server they can also make a key with that level: `parachute keys new <name> --vault <vault> --can admin`. Don't try another way round the refusal; tell the person what you were trying and which level it needs.",
   },
   "fix/unknown-type": {
     title: "A type that isn't there",
