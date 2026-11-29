@@ -84,9 +84,12 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       expect(brief).toContain("## Pages and applets");
       expect(brief).not.toContain("## Live pages");
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
-      expect(section).toMatch(/an applet in the Parachute app: [^.\n]*build\/page-or-applet/);
-      // short: the brief's budget (suites/mcp/budget.test.ts) had five tokens left when applets came into it
-      expect(section.length).toBeLessThanOrEqual(340);
+      // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
+      // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first)
+      expect(section).toMatch(/^\s*To show them their records[^.\n]*first read [^\n]*build\/page-or-applet/);
+      expect(section).toContain("a live page if this chat app has artifacts, else an applet in the Parachute app");
+      // short: the brief's budget (suites/mcp/budget.test.ts) is what holds it; this is the section's own share
+      expect(section.length).toBeLessThanOrEqual(380);
     } finally {
       await c.close();
     }
