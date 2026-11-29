@@ -81,11 +81,12 @@ describe("seedOnboardingNotes — default packs (welcome + getting-started)", ()
     const gs = await store.getNoteByPath(GETTING_STARTED_PATH);
     expect(gs).not.toBeNull();
     expect(gs!.content).toContain("# Getting Started");
-    // A1 doctrine markers: tags-as-types, the three-axis design vocab, import,
-    // and the living-note instruction.
-    expect(gs!.content).toContain("Types = what a record is");
-    expect(gs!.content).toContain("Paths = organization");
-    expect(gs!.content).toContain("Tags = plain labels");
+    // Doctrine markers: how to shape the vault (a path, a type for one of several, tags that cut across),
+    // import, and the living-note instruction.
+    expect(gs!.content).toContain("How to shape this vault");
+    expect(gs!.content).toContain("A path, always");
+    expect(gs!.content).toContain("A type when it is one of several of a kind");
+    expect(gs!.content).toContain("Tags are marks that cut across kinds");
     // Data-in leads with the import UI + MCP bridge; the old `parachute-vault
     // import` CLI line (a live bug on cloud) is gone (2026-07-06 rewrite).
     expect(gs!.content).not.toContain("parachute-vault import");

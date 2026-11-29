@@ -10,7 +10,7 @@ import { tmpdir } from "os";
 import { BunStore } from "./vault-store.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 import { getLinksHydrated } from "../core/src/links.ts";
-import { buildVaultProjection } from "../core/src/vault-projection.ts";
+import { buildVaultProjection, ROLE_LINE } from "../core/src/vault-projection.ts";
 import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES } from "./routes.ts";
 import { expandTokenTagScope } from "./tag-scope.ts";
 import type { TagScopeCtx } from "./routes.ts";
@@ -870,7 +870,7 @@ describe("scoped MCP wrapper", async () => {
     expect(result.stats).toBeUndefined();
     expect(result.map).toBeTruthy();
     expect(result.map.total_notes).toBe(2);
-    expect(result.map.tags).toEqual([{ name: "person", count: 2 }]);
+    expect(result.map.tags).toEqual([{ name: "person", count: 2, kind: "tag" }]);
     expect(result.map.path_buckets).toEqual([{ name: "People", count: 1 }]);
     expect(result.map.unfiled_notes).toBe(1);
 
@@ -1033,7 +1033,8 @@ describe("scoped MCP wrapper", async () => {
     // which contains the substring "project".
     expect(md).toMatch(/\btask\b/);
     expect(md).not.toMatch(/\bproject\b/);
-    expect(md).not.toMatch(/\bperson\b/);
+    // (the role line says "the person's memory"; the out-of-scope tag is what must not appear)
+    expect(md.replace(ROLE_LINE, "")).not.toMatch(/\bperson\b/);
 
     // Indexed-field catalog: `status` survives (declared by `task`);
     // `email` (person-only) is filtered out entirely.
@@ -1494,7 +1495,7 @@ describe("scoped MCP wrapper", async () => {
     const result = await tools.find((t) => t.name === "vault-info")!.execute({}) as any;
 
     expect(result.map.total_notes).toBe(2); // a, b — "c" (personal) excluded
-    expect(result.map.tags).toEqual([{ name: "work", count: 2 }]);
+    expect(result.map.tags).toEqual([{ name: "work", count: 2, kind: "tag" }]);
     expect(result.map.path_buckets).toEqual([{ name: "Work", count: 1 }]);
     expect(result.map.unfiled_notes).toBe(1);
 
@@ -9441,7 +9442,7 @@ describe("handleVault: front-door structural map", async () => {
     expect(body.stats).toBeUndefined();
     expect(body.map).toBeTruthy();
     expect(body.map.total_notes).toBe(2);
-    expect(body.map.tags).toEqual([{ name: "person", count: 2 }]);
+    expect(body.map.tags).toEqual([{ name: "person", count: 2, kind: "tag" }]);
     expect(body.map.path_buckets).toEqual([{ name: "People", count: 1 }]);
     expect(body.map.unfiled_notes).toBe(1);
   });
@@ -9466,7 +9467,7 @@ describe("handleVault: front-door structural map", async () => {
     const body = await res.json() as any;
 
     expect(body.map.total_notes).toBe(2); // a, b — "c" (personal) excluded
-    expect(body.map.tags).toEqual([{ name: "work", count: 2 }]);
+    expect(body.map.tags).toEqual([{ name: "work", count: 2, kind: "tag" }]);
     expect(body.map.path_buckets).toEqual([{ name: "Work", count: 1 }]);
     expect(body.map.unfiled_notes).toBe(1);
   });

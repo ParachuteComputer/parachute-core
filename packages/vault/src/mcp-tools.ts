@@ -138,6 +138,8 @@ export async function getServerInstruction(
     // this door.
     // add-attachment is a write tool: a reader's brief doesn't point at it.
     attachments: { ticketsEnabled: true, readEnabled: true, ticketTool: "attachment-url", addEnabled: !auth || hasScopeForVault(auth.scopes, vaultName, "write") },
+    // T-476 structsims: the role line and the Shape section are for a connection that can write.
+    writes: !auth || hasScopeForVault(auth.scopes, vaultName, "write"),
     // T-407: this door lists the record tools first, so its brief speaks their words.
     words: recordWords,
     // T-476: the docs for this version; "X is out" from the site's /latest.json as last read (never waited on).

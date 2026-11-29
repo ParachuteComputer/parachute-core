@@ -23,6 +23,32 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   person saw "Not saved". The recipe's write line now says so.
 
 ### Added
+- **The connect-time brief says what the vault is for and how to shape records (T-476).** A connection that can write
+  gets one sentence on the vault being the person's memory (write down what they tell you, this turn, and nothing of
+  your own), a `- Kept here:` line (the types, plain tags and folders in use, with counts, and a query to read one before
+  adding to it) and a `## Shape` section of four sentences (one record per thing at `Folder/Title`, a type for several
+  of a kind, fields for what gets filtered, reuse what is there). A read-only connection gets none of these. The
+  Getting Started note's "How to shape this vault" and the vault-guide skill's filing steps say the same at length,
+  with plain field names (`status`, not `book_status`). Measured on throwaway vaults across models
+  (`contracts/evals/shape/RESULTS.md`, two rounds): of what a made-up person told the AI, the facts that never
+  reached the vault went from 32 of 772 to 7 of 780, and a fresh AI's right answers from the resulting vaults from 517
+  of 595 to 546 of 600.
+- **The brief fits its budget on any vault (T-476).** A vault with many types or indexed fields used to send a brief
+  over the 800-token budget (the list of declared names alone could run to 1,500 characters). Short of room, the
+  brief now gives way in order: declared names that `Kept here` already lists are not said twice and indexed fields
+  are cut to three (each naming three of the types that declare it), then the declared names become a count, then
+  `Kept here` keeps its most used types, and last the indexed and strict fields become one line of counts and
+  `Kept here` names its single most used type, after which nothing a writer of records or types adds makes the brief
+  longer. (The caller's own text is not cut: a long vault name or a scoped key's tag list can still take it past the
+  budget, as before.) Each shortened list says where the rest is (`list-types`, `vault-info`). A small vault's brief is as
+  before. A type, tag or folder name shown in the brief loses its quotes, backslashes, pipes, backticks, control,
+  format and blank-looking characters and line breaks, is cut at 40 whole characters, and never takes the door's
+  record words (a type named `note` is shown as `note`).
+- **Each entry of the vault map says whether it is a type or a plain tag (T-476).** `map.tags` in `vault-info` and
+  `GET /api/vault` carries `kind: "type" | "tag"`.
+- **A record made without a path says so: the `no_path` warning (T-476).** `create-record` and `create-note` answer a
+  new record with no path with a warning naming the `update-record` call that gives it one. Not on an
+  `if_exists: "ignore"` hit, and not on skill, applet or template records.
 - **One built-in skill for building a screen over a vault, wherever it lives: `pages-and-applets` (T-476).** Its
   `SKILL.md` says how to choose between a live page in the chat (an artifact) and an applet in the Parachute app
   (what the person said; whether this chat can build a page that calls a connector; how they will use it; else one
@@ -64,6 +90,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `HEAD /api/records/<id>` (and `/api/notes/<id>`) answers like GET without the body: 200 with GET's headers and the length of its body, 404 for a missing record, and 404 for a record a tag-scoped key can't see. It was passed through with no answer. Reading one record (GET or HEAD, on both routes) now also sends `ETag` (a strong hash of the answer, so it moves on any change the caller can see, tags included) and `Last-Modified` (the record's update time), so a client can tell whether a record changed (0.9.3, T-463).
 
 ### Changed
+- **`manage-types` rename, merge, delete and update accept `apply: true` (T-476).** The actions that have no dry run
+  no longer refuse it as an unknown parameter (the description's "a dry run unless `apply: true`" is about prune and
+  migrate, and models sent it with every action). `apply: false` on them still refuses.
 - **The brief's "Live pages (Claude artifacts)" section is "Pages and applets" (T-476).** Its live-page line now ends
   "Or an applet in the Parachute app: `docs {topic: "build/page-or-applet"}`", in place of the pointer to the
   live-page guide (which that page links to): the brief's 800-token budget had five tokens left. Asked for an applet,

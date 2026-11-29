@@ -138,6 +138,8 @@ export interface VaultStats {
 export interface VaultMapEntry {
   name: string;
   count: number;
+  /** `map.tags` only (T-476 structsims): whether the name is a type or a plain tag. */
+  kind?: "type" | "tag";
 }
 
 /**
