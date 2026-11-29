@@ -21,6 +21,7 @@
  */
 
 /** A record's text on the record tools. "content" puts the old wire word back. */
+import { shapeNotice } from "./shape-hints.ts";
 import { HYBRID_TEXT } from "./hybrid.js";
 
 export const BODY = "body";
@@ -351,6 +352,16 @@ export function addRecordTools<T extends RecordToolDef>(tools: T[], onUse?: OnUs
       name,
       description: RECORD_DESCRIPTIONS[name]!,
       inputSchema: recordSchema(t.name, t.inputSchema),
+      // T-476: a write's shape hints (shape-hints.ts) are said again after the JSON, as one closing line.
+      ...(name === "create-record" || name === "update-record"
+        ? {
+            resultContent: (result: unknown) => {
+              const notice = shapeNotice(result);
+              const json = { type: "text" as const, text: JSON.stringify(result, null, 2) };
+              return notice ? [json, { type: "text" as const, text: notice }] : [json];
+            },
+          }
+        : {}),
       execute: async (params: Record<string, unknown>) => {
         onUse?.(name, "new");
         const translated = paramsIn(name, params ?? {}, onUse); // its own refusals are already in record words

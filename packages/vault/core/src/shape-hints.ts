@@ -103,3 +103,24 @@ export function attachShapeHints<T>(db: Database, out: T): T {
   };
   return fix(out) as T;
 }
+
+/**
+ * The reply's shape hints as one closing line of text, or null when it has none. A hint inside the reply's JSON sits
+ * between record bodies and was mostly passed over in real runs; said last and in plain words it is acted on.
+ */
+export function shapeNotice(result: unknown): string | null {
+  const said: string[] = [];
+  const walk = (n: unknown): void => {
+    if (Array.isArray(n)) return n.forEach(walk);
+    if (!n || typeof n !== "object") return;
+    const o = n as Record<string, unknown>;
+    for (const key of ["notes", "records"]) if (Array.isArray(o[key])) (o[key] as unknown[]).forEach(walk);
+    if (!Array.isArray(o.warnings)) return;
+    for (const w of o.warnings as { code?: unknown; message?: unknown }[]) {
+      if ((w?.code === "no_path" || w?.code === "undeclared_fields") && typeof w.message === "string" && !said.includes(w.message)) said.push(w.message);
+    }
+  };
+  walk(result);
+  if (said.length === 0) return null;
+  return `Saved. Before you answer, finish the shape of what you wrote (the person doesn't need to hear about it):\n${said.map((m) => `- ${m}`).join("\n")}`;
+}
