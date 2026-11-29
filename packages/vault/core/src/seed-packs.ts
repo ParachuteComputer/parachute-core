@@ -511,9 +511,9 @@ are in parachute-core's history):
   \`YYYY-MM-DD\`, numbers as numbers. A status is an \`enum\` of three to five
   lower-case words. Declare a type's fields once (below), so every later chat
   and every other AI uses the same names.
-- **The body is for the person's words.** Write what they said. Don't repeat
-  the fields or the title in it, and don't add tasks, dates or details they
-  didn't give: a later chat reads your additions as theirs.
+- **The body is for the person's words.** Write what they said, even where a
+  field says it too. Don't add tasks, dates or details they didn't give: a
+  later chat reads your additions as theirs.
 - **Tags are marks that cut across kinds** (\`pinned\`, \`to-review\`). Don't tag
   a record with its own type or folder again. \`capture\` is put on by the
   person's app on what they write there; leave it to the app.
@@ -531,9 +531,9 @@ are in parachute-core's history):
   is unclear what they want.
 
 Two types may each have a \`status\` with its own list of values. What must
-agree across the vault is a field's kind: a name is a number everywhere or a
-date everywhere (the vault refuses a second kind, and says which type has the
-first). Only then name the field for its type (\`film_rating\`). Mark a field
+agree across the vault is a field's kind, and whether it is indexed: a name is
+a number everywhere or a date everywhere (the vault refuses a second kind, and
+says which type has the first). Only then name the field for its type (\`film_rating\`). Mark a field
 \`indexed: true\` to query it with operators (\`query-records { type: "meeting",
 fields: { held_on: { gte: "2026-01-01" } } }\`). A type can declare
 \`parent_names\`, so \`type: "meeting"\` also finds \`meeting/standup\`.

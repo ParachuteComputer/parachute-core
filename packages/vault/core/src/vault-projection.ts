@@ -435,25 +435,40 @@ const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-re
  * short, without backticks or line breaks.
  */
 export function keptHere(map: VaultMap | undefined, typesOnly = false): { line: string; shown: Set<string> } | null {
-  const name = (s: string) => s.replace(/[`\r\n\t]+/g, " ").trim().slice(0, 40);
+  // A name is data any writer can set, and it lands inside instructions and inside an example call: no backticks,
+  // quotes, pipes or line breaks, and at most 40 characters.
+  const name = (s: string) => s.replace(/[`"|\r\n\t]+/g, " ").trim().slice(0, 40);
   const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name));
   if (used.length === 0) return null;
-  const list = (entries: { name: string; count: number }[], cap: number) =>
-    entries.slice(0, cap).map((t) => `${name(t.name)} (${t.count})`).join(", ") + (entries.length > cap ? `, and ${entries.length - cap} more` : "");
+  const shown = new Set<string>();
+  // Up to `cap` entries; with `room`, only as many as fit in that many characters (always the first).
+  const list = (entries: { name: string; count: number }[], cap: number, room = Infinity) => {
+    const out: string[] = [];
+    let len = 0;
+    for (const t of entries.slice(0, cap)) {
+      const item = `${name(t.name)} (${t.count})`;
+      if (out.length > 0 && len + item.length + 2 > room) break;
+      out.push(item);
+      len += item.length + 2;
+      // What the line names in full: a name it had to cut or clean is not "named above" (a reader can't query by it).
+      if (name(t.name) === t.name) shown.add(t.name);
+    }
+    return out.join(", ") + (entries.length > out.length ? `, and ${entries.length - out.length} more` : "");
+  };
   const types = used.filter((t) => t.kind === "type");
   const tags = used.filter((t) => t.kind !== "type");
   const folders = (map?.path_buckets ?? []).filter((b) => b.count > 1).map((b) => ({ name: `${b.name}/`, count: b.count }));
-  // `typesOnly`: a brief short of room keeps the five most used types (or, with no types, tags) and drops the rest.
-  const parts = (typesOnly
-    ? [types.length ? `types ${list(types, 5)}` : `tags ${list(tags, 5)}`]
-    : [
-        types.length ? `types ${list(types, 10)}` : "",
-        tags.length ? `tags ${list(tags, 6)}` : "",
-        folders.length ? `folders ${list(folders, 8)}` : "",
-      ]
-  ).filter(Boolean);
+  // `typesOnly`: a brief short of room keeps its most used types (or, with no types, tags): five, or as many as fit
+  // in 130 characters. Folders are not "named above" for the declared list, so they are listed apart.
+  const parts = typesOnly
+    ? [types.length ? `types ${list(types, 5, 130)}` : `tags ${list(tags, 5, 130)}`]
+    : [types.length ? `types ${list(types, 10)}` : "", tags.length ? `tags ${list(tags, 6)}` : ""].filter(Boolean);
+  if (!typesOnly && folders.length) {
+    const named = new Set(shown);
+    parts.push(`folders ${list(folders, 8)}`);
+    for (const n of [...shown]) if (!named.has(n)) shown.delete(n);
+  }
   const first = types[0] ? `type: "${name(types[0].name)}"` : `tag: "${name(tags[0]!.name)}"`;
-  const shown = new Set([...types.slice(0, typesOnly ? 5 : 10), ...tags.slice(0, typesOnly ? (types.length ? 0 : 5) : 6)].map((t) => t.name));
   return { line: `- Kept here: ${parts.join("; ")}. Before you add to one of these, read one (\`query-notes { ${first}, limit: 3 }\`) and write yours the same way.`, shown };
 }
 
@@ -464,6 +479,12 @@ export function keptHereLine(map: VaultMap | undefined, typesOnly = false): stri
 
 /** What `projectionToMarkdown` takes. */
 export type BriefArgs = {
+  /**
+   * Whether this connection can write: it then gets the role line and the Shape section (T-476 structsims). Omitted:
+   * read off `reach` (a read-only reach line says it can't change anything); a brief with no reach line is the
+   * owner's own process, which can.
+   */
+  writes?: boolean;
   vaultName: string;
   description?: string | null;
   projection: VaultProjection;
@@ -517,14 +538,19 @@ export const BRIEF_BUDGET_CHARS = 3100;
  * alone could run to 1,500 characters); now the lists give way, in the order a reader misses them least, and what
  * the connection is for and how to shape a record always stay: (1) the declared type names "Kept here" already
  * gives are not said twice, and indexed fields are cut to three, (2) the declared names become a count, (3) "Kept
- * here" keeps its five most used types, (4) strict fields are cut to three types. Every list that is cut says where the rest is (`list-types`, `vault-info`).
+ * here" keeps its five most used types, (4) strict fields are cut to three types, (5) indexed and strict fields
+ * become counts. After the last stage no list grows with the vault. Every list that is cut says where the rest is
+ * (`list-types`, `vault-info`).
  */
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? args.description.trim().length : 0;
   let out = renderBrief(args, 0);
-  for (let fit = 1; fit <= 4 && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
+  for (let fit = 1; fit <= LAST_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
   return out;
 }
+
+/** The last stage: every list is a count or a fixed few short names, so the brief's size no longer depends on the vault. */
+const LAST_FIT = 5;
 
 function renderBrief(args: BriefArgs, fit: number): string {
   const { vaultName, description, projection, coordinates } = args;
@@ -535,7 +561,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push(`You are connected to Parachute Vault "${vaultName}".`);
   if (args.reach) lines.push(args.reach);
   // T-476 structsims: what the connection is for (ROLE_LINE). Only for a connection that can write.
-  const writes = args.reach === undefined || !/can't change anything/.test(args.reach);
+  const writes = args.writes ?? (args.reach === undefined || !/can't change anything/.test(args.reach));
   if (writes) lines.push(ROLE_LINE);
   // T-476: the docs for this version, and where a refusal's fix is: one line (docs-tool.ts docsBriefLine).
   if (args.docs) lines.push(docsBriefLine(args.docs));
@@ -655,14 +681,19 @@ function renderBrief(args: BriefArgs, fit: number): string {
   }
 
   if (projection.indexed_fields.length > 0) {
-    lines.push(w(`- Indexed metadata fields (queryable with operators):`));
-    const shownFields = fit >= 1 ? projection.indexed_fields.slice(0, 3) : projection.indexed_fields;
-    for (const f of shownFields) {
-      const declarers = f.tags.map((t) => `#${t}`).join(", ");
-      lines.push(`  - ${f.name} (${f.type}; from ${declarers})`);
+    if (fit >= LAST_FIT) {
+      lines.push(w(`- ${projection.indexed_fields.length} indexed metadata field${projection.indexed_fields.length === 1 ? "" : "s"} (vault-info lists them)`));
+    } else {
+      lines.push(w(`- Indexed metadata fields (queryable with operators):`));
+      const shownFields = fit >= 1 ? projection.indexed_fields.slice(0, 3) : projection.indexed_fields;
+      for (const f of shownFields) {
+        // Short of room, a field many types declare names three of them.
+        const from = fit >= 1 && f.tags.length > 3 ? [...f.tags.slice(0, 3).map((t) => `#${t}`), `${f.tags.length - 3} more`] : f.tags.map((t) => `#${t}`);
+        lines.push(`  - ${f.name} (${f.type}; from ${from.join(", ")})`);
+      }
+      const moreFields = projection.indexed_fields.length - shownFields.length;
+      if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
     }
-    const moreFields = projection.indexed_fields.length - shownFields.length;
-    if (moreFields > 0) lines.push(`  - and ${moreFields} more (vault-info lists them all)`);
   } else {
     lines.push(w(`- No indexed metadata fields.`));
   }
@@ -679,7 +710,9 @@ function renderBrief(args: BriefArgs, fit: number): string {
       strictLines.push(`  - #${t.name}: ${strictNames.join(", ")}`);
     }
   }
-  if (strictLines.length > 0) {
+  if (strictLines.length > 0 && fit >= LAST_FIT) {
+    lines.push(`- ${strictLines.length} type${strictLines.length === 1 ? " has" : "s have"} strict fields: a write that breaks one is REJECTED (vault-info lists them)`);
+  } else if (strictLines.length > 0) {
     lines.push(
       `- Strict fields (writes that violate these are REJECTED, not just warned — enum/type/required/cardinality enforced):`,
     );

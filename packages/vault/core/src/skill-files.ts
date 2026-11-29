@@ -191,7 +191,7 @@ ${
 2. One record per thing. Something that happens at a time (a session, a visit, a workout) is its own record that points at who or what it is about, not a paragraph added to them.
 3. Pick the type from the table. If none fits and there will be several of the kind, make a type for it rather than using the nearest one: \`manage-types { tag: "<new>", fields: { … } }\` declares its fields once, with plain lower-case names (\`author\`, \`status\`, \`due\`), a status as an \`enum\`, dates as \`YYYY-MM-DD\`. A one-off (a password, an idea) is a plain record with no type.
 4. Always give a path, \`Folder/Title\`: \`People/Maya Ortiz\`, \`Tasks/Order seed packets\`; a dated thing starts with its date (\`Journal/2026-11-02\`). Follow the folders already in use.
-5. Create it with \`create-record\`: \`{ path, types: ["<type>"], fields: { … }, body }\`. Use the fields on the type's page; values outside a field's allowed list are flagged. Fields hold what someone will filter, sort or tick; the body holds the rest, without repeating them.
+5. Create it with \`create-record\`: \`{ path, types: ["<type>"], fields: { … }, body }\`. Use the fields on the type's page; values outside a field's allowed list are flagged. Fields hold what someone will filter, sort or tick; the body holds what the person said, even where a field says it too.
 6. Link related records (a \`reference\` field set to the other record's path, or \`update-record\` with \`links: { add: [{ target, relationship }] }\`) instead of repeating their content. Tags are marks that cut across types; don't tag a record with its type or folder again.
 
 ## Finding and changing records
