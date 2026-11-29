@@ -38,8 +38,9 @@ server.port = 1939 (env PORT, overrides parachute.yaml 47000)
 After an AI creates or changes a record or an applet, its reply carries a link that opens it in the person's Parachute
 app: `<app>/v/<vault>/n/<id>` for a record, `<app>/v/<vault>/a/<id>` for an applet. `<app>` is this setting.
 
-- Not set: the hub's own origin, when the hub serves the Parachute app at its front page. Otherwise there is no web
-  app, replies carry no link, and the AI is told to give the record's path instead.
+- Not set: the hub's own origin, when the hub serves the Parachute app at its front page (`parachute serve`, with the
+  vault in the same process; a vault started on its own has only this setting). Otherwise there is no web app,
+  replies carry no link, and the AI is told to give the record's path instead.
 - An origin (`https://…`, or `http://127.0.0.1:<port>` on the box itself): the app is served there.
 - `none`: no links, whatever the hub serves.
 

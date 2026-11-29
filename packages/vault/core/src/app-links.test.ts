@@ -4,18 +4,24 @@
  * of the claim (the app's own `opens` rule, src/applet/opens.ts there) and of what counts as an app address.
  */
 import { describe, expect, test } from "bun:test";
-import { appBriefLine, appOrigin, linksFor, MAX_OPEN_IN, recordLinkTemplate, type LinkedRecord } from "./app-links.ts";
+import { appBriefLine, appOrigin, linksFor as links, MAX_OPEN_IN, openingApplets, recordLinkTemplate, type AppAddress, type LinkedRecord } from "./app-links.ts";
 
 const app = { origin: "https://my.parachute.computer", vault: "home" };
-const applet = (id: string, name: string, opens: unknown, more: Partial<LinkedRecord> = {}): LinkedRecord => ({
+/** An applet that reads Tasks/ and has one screen, `one`; `manifest` adds to or replaces its manifest's keys. */
+const applet = (id: string, name: string, opens: unknown, more: Partial<LinkedRecord> = {}, manifest: Record<string, unknown> = {}): LinkedRecord => ({
   id,
   path: `Applets/${name}`,
   tags: ["applet"],
   extension: "tsx",
   content: "export default () => null;",
-  metadata: { applet: { contract: 2, id: name.toLowerCase().replace(/ /g, "-"), name }, opens },
+  metadata: {
+    applet: { contract: 2, id: name.toLowerCase().replace(/ /g, "-"), name, access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["read", "update"] }] }], screens: [{ id: "one", name: "One" }], ...manifest },
+    opens,
+  },
   ...more,
 });
+/** As a write's reply makes them: the vault's applet records read, then the record's links. */
+const linksFor = (a: AppAddress, record: LinkedRecord, applets: LinkedRecord[] = []) => links(a, record, openingApplets(applets));
 const task = (path: string, tags: string[] = ["task"]): LinkedRecord => ({ id: "01TASK", path, tags });
 
 describe("app address", () => {
@@ -62,24 +68,45 @@ describe("links for a record", () => {
     }
   });
 
-  test("the screen an entry names rides along; an applet the app can't run, or a broken opens list, opens nothing", () => {
+  test("the screen an entry names rides along; an applet the app can't run opens nothing", () => {
     expect(linksFor(app, task("Tasks/x"), [applet("01APP", "Tasks", [{ type: "task", path: "Tasks/", screen: "one" }])]).open_in![0]!.link).toBe(
       "https://my.parachute.computer/v/home/a/01APP?note=01TASK&screen=one",
     );
     const none = (a: LinkedRecord) => expect(linksFor(app, task("Tasks/x"), [a]).open_in).toBeUndefined();
     none(applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }], { extension: "md" })); // a note, never runs
     none(applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }], { metadata: { applet: { name: "Tasks" }, opens: [{ type: "task", path: "Tasks/" }] } }));
-    none(applet("01APP", "Tasks", [{ type: "*", path: "Tasks/" }]));
-    none(applet("01APP", "Tasks", [{ type: "task", path: "Tasks" }]));
-    none(applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }, "junk"])); // one bad entry refuses the list, as in the app
-    none(applet("01APP", "Tasks", "task"));
     none({ ...applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }]), tags: ["note"] }); // not an applet
+  });
+
+  // The app refuses the whole `opens` list for any of these (its parseOpens), so the applet opens nothing by itself
+  // there, and a link naming it would open the applet without the record.
+  test("an opens list the app refuses names nothing: each of the app's own rules", () => {
+    const ok = { type: "task", path: "Tasks/" };
+    const none = (opens: unknown, manifest: Record<string, unknown> = {}) => expect(linksFor(app, task("Tasks/x"), [applet("01APP", "Tasks", opens, {}, manifest)]).open_in, JSON.stringify(opens)).toBeUndefined();
+    none("task");
+    none([ok, "junk"]); // one bad entry refuses the list
+    none([{ ...ok, extra: 1 }]); // a key the app doesn't know
+    none([{ type: "*", path: "Tasks/" }]);
+    none([{ type: "Task", path: "Tasks/" }]); // a type is a lower-case tag
+    none([ok, { type: "publish", path: "Tasks/" }]); // the app's own types
+    none([ok, { type: "parachute-x", path: "Tasks/" }]);
+    none([{ type: "task", path: "Tasks" }]); // a folder ends in /
+    none([{ type: "task", path: "Tasks/../" }]);
+    none([ok, { type: "task", path: "Applets/" }]); // the app's own folders
+    none([ok, ok]); // the same type and folder twice
+    none([{ ...ok, screen: "two" }]); // not one of its screens
+    none([ok], { access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["read"] }] }] }); // a folder it can't read
+    none([ok], { access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["create"] }] }] }); // or can only add to
+    none([ok], { access: undefined });
+    none(Array.from({ length: 9 }, (_, i) => ({ type: `task${i}`, path: "Tasks/" }))); // more than 8
+    // a folder inside one it reads is fine
+    expect(linksFor(app, task("Tasks/Home/x"), [applet("01APP", "Tasks", [{ type: "task", path: "Tasks/Home/" }])]).open_in).toHaveLength(1);
   });
 
   test(`at most ${MAX_OPEN_IN} applets are named, and an applet record never names applets`, () => {
     const many = Array.from({ length: 6 }, (_, i) => applet(`01APP${i}`, `Tasks ${i}`, [{ type: "task", path: "Tasks/" }]));
     expect(linksFor(app, task("Tasks/x"), many).open_in!.map((o) => o.applet)).toEqual(["Tasks 0", "Tasks 1", "Tasks 2"]);
-    const self = applet("01APP", "Tasks", [{ type: "applet", path: "Applets/" }]);
+    const self = applet("01APP", "Tasks", [{ type: "task", path: "Tasks/" }], { tags: ["applet", "task"], path: "Tasks/Self" });
     expect(linksFor(app, self, [self, ...many])).toEqual({ link: "https://my.parachute.computer/v/home/a/01APP" });
   });
 });

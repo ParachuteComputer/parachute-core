@@ -56,37 +56,76 @@ export interface LinkedRecord extends AppletRecordLike {
   path?: string | null;
 }
 
-/** One entry of an applet's `opens` (the app's src/applet/opens.ts): notes with the type, under the folder. */
+/** One entry of an applet's `opens`: notes with the type, under the folder. */
 interface Opens {
   type: string;
   path: string;
   screen?: string;
 }
-const SCREEN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+// The app's own rules for `opens` (ParachuteComputer/parachute src/applet/opens.ts `parseOpens`), kept in step with
+// it: anything wrong refuses the whole list there, so it names nothing here. What this can't know is a vault's role
+// tags, which the app drops per vault; a link to such an applet opens it without the record.
+const TYPE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
+const RESERVED_TYPES = ["applet", "view", "capture", "component", "publish"];
+const RESERVED_FOLDERS = [".parachute/", "applets/"];
+const reservedType = (type: string) => {
+  const t = type.toLowerCase();
+  return RESERVED_TYPES.some((r) => t === r || t.startsWith(`${r}/`)) || t.startsWith("parachute");
+};
+/** A plain folder ending in `/`: no empty, `.` or `..` part, no control character, backslash or `%`. */
+const folder = (raw: unknown): raw is string =>
+  typeof raw === "string" && raw.length >= 2 && raw.length <= 300 && raw.endsWith("/") && !raw.startsWith("/") && !/[\u0000-\u001f\\%]/.test(raw) && !raw.slice(0, -1).split("/").some((p) => p === "" || p === "." || p === "..");
+const plainObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+
 function opensOf(applet: LinkedRecord): Opens[] {
   const raw = applet.metadata?.opens;
-  if (!Array.isArray(raw) || raw.length > 8) return [];
+  const manifest = applet.metadata?.applet;
+  if (!Array.isArray(raw) || raw.length > 8 || !plainObject(manifest)) return [];
+  // the folders the manifest may read, and its screens
+  const access = Array.isArray(manifest.access) && plainObject(manifest.access[0]) && Array.isArray(manifest.access[0].allow) ? manifest.access[0].allow : [];
+  const reads = access.filter((r): r is { path: string; verbs: unknown[] } => plainObject(r) && typeof r.path === "string" && Array.isArray(r.verbs) && r.verbs.includes("read")).map((r) => r.path);
+  const screens = Array.isArray(manifest.screens) ? manifest.screens.filter(plainObject).map((x) => x.id) : [];
   const out: Opens[] = [];
   for (const e of raw) {
-    if (!e || typeof e !== "object" || typeof (e as Opens).type !== "string" || typeof (e as Opens).path !== "string") return [];
-    const { type, path, screen } = e as Opens;
-    if (!type || type === "*" || !path.endsWith("/") || path.startsWith("/")) return [];
-    out.push({ type, path, ...(typeof screen === "string" && SCREEN.test(screen) ? { screen } : {}) });
+    if (!plainObject(e) || Object.keys(e).some((k) => !["type", "path", "screen"].includes(k))) return [];
+    const { type, path, screen } = e;
+    if (typeof type !== "string" || type.length > 64 || !TYPE.test(type) || reservedType(type)) return [];
+    if (!folder(path) || RESERVED_FOLDERS.some((f) => path.toLowerCase().startsWith(f))) return [];
+    if (!reads.some((r) => path.startsWith(r))) return [];
+    if (screen !== undefined && (typeof screen !== "string" || !screens.includes(screen))) return [];
+    if (out.some((o) => o.type === type && o.path === path)) return [];
+    out.push({ type, path, ...(typeof screen === "string" ? { screen } : {}) });
   }
   return out;
 }
-/** The app's claim rule: the record carries the type (or a tag beneath it) and sits strictly inside the folder. */
-function claim(opens: Opens[], r: LinkedRecord): Opens | null {
+/** The app's claim rule: the record carries the type (or a tag beneath it) and sits strictly inside the folder
+ *  (its extension is no part of its path here: a record's `path` has none). */
+function claim(opens: readonly Opens[], r: LinkedRecord): Opens | null {
   const path = r.path ?? "";
-  const plain = !!path && !path.includes("//") && !path.split("/").some((p) => p === "." || p === ".." || p === "");
+  const plain = !!path && !/[\u0000-\u001f\\]/.test(path) && !path.split("/").some((p) => p === "." || p === ".." || p === "");
   return opens.find((o) => plain && path.startsWith(o.path) && path.length > o.path.length && (r.tags ?? []).some((t) => t === o.type || t.startsWith(`${o.type}/`))) ?? null;
 }
 
 const isApplet = (r: AppletRecordLike) => (r.tags ?? []).includes(APPLET_TAG);
-const nameOf = (applet: LinkedRecord): string => {
-  const name = (applet.metadata?.applet as { name?: unknown } | undefined)?.name;
-  return typeof name === "string" && name.trim() ? name.trim().slice(0, 40) : (applet.path ?? applet.id);
-};
+
+/** An applet of the vault that opens records: its id, its name and what it opens. */
+export interface OpeningApplet {
+  id: string;
+  name: string;
+  opens: Opens[];
+}
+/** The applets among `records` that the app would run and that open something: read once per call, for every record
+ *  the call wrote. */
+export function openingApplets(records: readonly LinkedRecord[]): OpeningApplet[] {
+  const out: OpeningApplet[] = [];
+  for (const r of records) {
+    if (!r.id || !isApplet(r) || appletProblems(r).length) continue;
+    const opens = opensOf(r);
+    // the name passed appletProblems: one line, 40 characters at most
+    if (opens.length) out.push({ id: r.id, name: String((r.metadata!.applet as { name: string }).name).trim(), opens });
+  }
+  return out;
+}
 
 export interface RecordLinks {
   /** The record in the app; for an applet record, the applet itself. */
@@ -99,17 +138,17 @@ export interface RecordLinks {
 export const MAX_OPEN_IN = 3;
 
 /**
- * The links a write's reply carries for `record`. `applets` are the vault's applet records the caller may see; only
- * one the app would run (no {@link appletProblems}) and whose `opens` claims the record is named.
+ * The links a write's reply carries for `record`. `applets` are the vault's applets the caller may see
+ * ({@link openingApplets}); one is named only when its `opens` claims the record.
  */
-export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly LinkedRecord[] = []): RecordLinks {
+export function linksFor(a: AppAddress, record: LinkedRecord, applets: readonly OpeningApplet[] = []): RecordLinks {
   if (isApplet(record)) return { link: appletLink(a, record.id) };
   const open_in: { applet: string; link: string }[] = [];
   for (const applet of applets) {
     if (open_in.length >= MAX_OPEN_IN) break;
-    if (applet.id === record.id || !isApplet(applet) || appletProblems(applet).length) continue;
-    const c = claim(opensOf(applet), record);
-    if (c) open_in.push({ applet: nameOf(applet), link: recordInAppletLink(a, applet.id, record.id, c.screen) });
+    if (applet.id === record.id) continue;
+    const c = claim(applet.opens, record);
+    if (c) open_in.push({ applet: applet.name, link: recordInAppletLink(a, applet.id, record.id, c.screen) });
   }
   return { link: recordLink(a, record.id), ...(open_in.length ? { open_in } : {}) };
 }

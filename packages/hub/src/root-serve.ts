@@ -32,7 +32,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resolveBundleDistFrom } from "./bundle-serve.ts";
 
-/** The npm package whose built `dist/` is the app front door. */
+/** The npm package whose built `dist/` is the app front door. Today that is the older web app; the Parachute app
+ *  (ParachuteComputer/parachute) is told apart by its build's `.parachute/info` ({@link isParachuteApp}). */
 export const APP_PACKAGE = "@openparachute/app";
 
 /**

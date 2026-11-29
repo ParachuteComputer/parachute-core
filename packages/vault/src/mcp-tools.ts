@@ -383,7 +383,7 @@ export function generateScopedMcpTools(
 
   const tools = generateMcpTools(store, {
     // T-476: a write's reply carries the record's address in the person's app, when this box has one.
-    app: resolveAppAddress(vaultName),
+    app: () => resolveAppAddress(vaultName),
     ...(scoped ? { linkTagVisible: (t: string) => tagVisibleInScope(t, allowedHolder.value, rawTags) } : {}),
     ...(expandVisibility ? { expandVisibility } : {}),
     // 0.9.3: the vault's own `search.auto_hybrid`, read at each search (unset follows the default).
