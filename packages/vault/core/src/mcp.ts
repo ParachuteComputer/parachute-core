@@ -3498,11 +3498,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const execute = tool.execute;
     tool.execute = async (params) => {
       const batchTypes = Array.isArray(params.notes) && (params.notes as Record<string, unknown>[]).some((n) => n?.types !== undefined);
-      // T-476: shape hints (no path; fields the type doesn't declare) on a create, and on an update that sets fields
-      // or types. Never on a body-only edit: the hint was said when the fields were written.
-      const items = Array.isArray(params.notes) ? (params.notes as Record<string, unknown>[]) : [params];
-      const hinted = mode === "create" || items.some((n) => n?.metadata !== undefined || n?.types !== undefined || n?.tags !== undefined);
-      const hint = <T,>(out: T): T => (hinted ? attachShapeHints(db, out) : out);
+      // T-476 structsims: a record made without a path is told so, with the call that names it (shape-hints.ts).
+      const hint = <T,>(out: T): T => (mode === "create" ? attachShapeHints(out) : out);
       if (params.types === undefined && !batchTypes) return hint(await execute(params));
       const prepared = prepareCallTypes(db, params, mode);
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.

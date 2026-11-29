@@ -345,6 +345,14 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
     };
     const execute = tool.execute;
     tool.execute = async (params) => {
+      // T-476 structsims: `apply: true` on an action that has no dry run (rename, merge, delete, update) says only
+      // "do it", which the action does anyway. It was the most refused call in the simulations (the description says
+      // "a dry run unless apply: true" of prune and migrate, and models send it with every action). `apply: false`
+      // still refuses below: those actions have no dry run to give.
+      if (tool.name === "manage-types" && params?.apply === true && !acceptedFor(params).includes("apply")) {
+        const { apply: _said, ...rest } = params;
+        params = rest;
+      }
       const nested = nestedParamProblem(tool.name, params ?? {});
       if (nested) throw Object.assign(new Error(nested.message), nested);
       const refuses = REFUSES_UNKNOWN_PARAMS.has(tool.name);

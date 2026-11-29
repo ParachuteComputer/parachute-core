@@ -484,39 +484,59 @@ what you'd do with more access ("I can add records and new types, but
 reorganizing your existing types needs admin — want to grant it?") and let them
 decide.
 
-## Types vs tags vs paths — the design vocabulary
+## How to shape this vault
 
-These three axes are the heart of vault design. Use the right one for the job:
+What worked when many AIs and people shaped vaults (the simulations behind this
+are in parachute-core's history):
 
-- **Types = what a record is.** A type answers *"what kind of thing is this?"*
-  (\`person\`, \`meeting\`, \`book\`) and carries the record's **fields**: a
-  \`book\` has a \`book_status\` and a \`book_rating\`. Queries **expand over
-  types**: a type can declare \`parent_names\` so \`type: "meeting"\` also finds
-  \`meeting/standup\`. Types are how you ask *"show me all my people"*, and
-  fields are how the person's apps read and change a record's state: a box
-  ticked in their app sets \`book_status: "read"\`, which you then read back.
-  Keep state in fields, not in the body's text. Reach for a type first.
+- **One record per thing.** A book, a person, a session, a day of the journal:
+  each is one record. Something that happens at a time (a session, a visit, a
+  workout) is its own record that points at who or what it is about, not a
+  paragraph added to them. Keep one list per kind of thing: never a checklist
+  note beside records of the same things.
+- **A path, always: \`Folder/Title\`.** The folder is the kind in the plural
+  (\`Books/\`, \`People/\`, \`Sessions/\`); the title is what the person would call
+  it (\`Books/Piranesi\`). A dated thing starts with its date
+  (\`Journal/2026-11-02\`, \`Sessions/2026-11-02 Dana Whitlock\`). A record
+  without a path has no name in the person's app.
+- **A type when it is one of several of a kind** (\`book\`, \`person\`,
+  \`session\`): the second book, not the wifi password. One type per record.
+  A one-off (a password, a paint colour, an idea) is a plain record with a
+  clear path and no type. Before you make a type, \`list-types\`: reuse the one
+  that is there, and never make a second for the same kind (\`task\` beside
+  \`todo\`).
+- **Fields for the facts someone will filter, sort, count or tick**: a status,
+  a date, a number, who. Plain lower-case names (\`author\`, \`status\`,
+  \`rating\`, \`due\`); the person's app shows them as column headings. Dates as
+  \`YYYY-MM-DD\`, numbers as numbers. A status is an \`enum\` of three to five
+  lower-case words. Declare a type's fields once (below), so every later chat
+  and every other AI uses the same names.
+- **The body is for the person's words.** Write what they said. Don't repeat
+  the fields or the title in it, and don't add tasks, dates or details they
+  didn't give: a later chat reads your additions as theirs.
+- **Tags are marks that cut across kinds** (\`pinned\`, \`to-review\`). Don't tag
+  a record with its own type or folder again. \`capture\` is put on by the
+  person's app on what they write there; leave it to the app.
+- **Link what belongs together.** A session names its client, a task its
+  project: give the type a \`reference\` field and set it to the other record's
+  path. Mention other records in the body as \`[[People/Noor Haddad]]\`. A
+  person or thing gets its own record once it has facts of its own or comes up
+  a second time.
+- **When the person changes their mind, change what is there** (rename the
+  type or the field, move the records) rather than start a parallel one.
+  Renames and merges need admin: say so plainly.
+- **Talk like a person.** "I'll keep each book as its own note, with author,
+  status and rating", not "I created a \`book\` type". Never ask before writing
+  down what they just told you; ask before a new *kind* of structure only if it
+  is unclear what they want.
 
-- **Tags = plain labels.** A tag is a flat word on a record (\`pinned\`,
-  \`capture\`, \`to-review\`): no fields, no parents. Use tags for marks that cut
-  across types.
-
-- **Paths = organization / filing.** A path (\`Projects/Acme/Kickoff\`) is *where*
-  a record lives — a human-browsable address, unique per record. Paths are for
-  folders and named docs (like this one). They do **not** drive type queries;
-  don't encode meaning in a path that a type should carry.
-
-Each field can **optionally** be marked \`indexed: true\` to make it **queryable
-with operators** (\`query-records { type: "meeting", fields: { held_on: { gte:
-"2026-01-01" } } }\`); indexing is opt-in per field. **Field names are global
-across the vault, not scoped per type** — two types that declare the same field
-name must agree on its type. So prefer a type-specific name (\`price_tier\` on
-\`restaurant\`, \`book_rating\` on \`book\`) over a generic shared one; when in
-doubt, name the field for the type it belongs to.
-
-Rule of thumb: **say what it is with a type, mark it with tags, file it with
-paths.** Start minimal — make a type when real records need one. Over-designing
-an empty vault is the common mistake.
+Two types may each have a \`status\` with its own list of values. What must
+agree across the vault is a field's kind: a name is a number everywhere or a
+date everywhere (the vault refuses a second kind, and says which type has the
+first). Only then name the field for its type (\`film_rating\`). Mark a field
+\`indexed: true\` to query it with operators (\`query-records { type: "meeting",
+fields: { held_on: { gte: "2026-01-01" } } }\`). A type can declare
+\`parent_names\`, so \`type: "meeting"\` also finds \`meeting/standup\`.
 
 Making a type is one \`manage-types\` call, and write access is enough for a new
 one. The \`fields\` object maps each field name to \`{ type, enum?, indexed?,
@@ -530,7 +550,7 @@ manage-types {
   fields: {
     held_on: { type: "date", indexed: true },                                          // queryable with operators
     status:  { type: "string", enum: ["scheduled", "done"], default: "scheduled" },      // explicit default — declare one to auto-fill
-    meeting_rating: { type: "integer" }                                                 // no default — stays unset until written; type-specific name, not a bare rating
+    rating:  { type: "integer" }                                                        // no default — stays unset until written
   }
 }
 \`\`\`
@@ -589,8 +609,8 @@ A few behaviors worth knowing before you write at scale:
 - **A field only back-fills when you declare an explicit \`default\`.**
   When a record gets a type that declares a field with a \`default\`, an
   unset field is filled with THAT value. A field with no \`default\` stays
-  genuinely absent — \`query-records { fields: { meeting_rating: { exists: false } } }\`
-  reliably finds records that never set \`meeting_rating\`. Declare \`default\` on a field
+  genuinely absent — \`query-records { fields: { rating: { exists: false } } }\`
+  reliably finds records that never set \`rating\`. Declare \`default\` on a field
   only when "unset" and "explicitly set to X" should read the same; leave it
   off when you need to tell them apart.
 - **Validation is advisory, never blocking — EXCEPT an \`indexed: true\`

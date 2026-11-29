@@ -401,6 +401,30 @@ export const LIVE_PAGE_BLOCK =
   "writes with `update-record` (`if_updated_at: record.updatedAt`), then `invalidate`s. Polling " +
   "(`{ refetchInterval: 30000 }`) only if the user agrees. Or an applet in the Parachute app: https://parachute.computer/docs/build/page-or-applet/";
 
+/** What a writing connection is for, said once at connect (T-476 structsims). */
+export const ROLE_LINE =
+  "This vault is the person's memory, shared by every chat and AI they connect. When they tell you something to keep, " +
+  "or something that belongs with what is kept here, write it in this turn, in their words, adding nothing they didn't " +
+  "say. Before you answer a question about their life or work, look here.";
+
+/** Names the server itself uses: not what the person keeps. */
+const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
+
+/**
+ * One line on what the vault holds, from the map's counts (already cut to what the connection may see): the types and
+ * tags most in use, and the folders with more than one record. Null when it holds nothing of the person's yet.
+ * Names are the vault's data: shown short, without backticks or line breaks.
+ */
+export function keptHereLine(map: VaultMap | undefined): string | null {
+  const name = (s: string) => s.replace(/[`\r\n\t]+/g, " ").trim().slice(0, 40);
+  const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name));
+  if (used.length === 0) return null;
+  const shown = used.slice(0, 12).map((t) => `${name(t.name)} (${t.count})`).join(", ");
+  const more = used.length > 12 ? `, and ${used.length - 12} more` : "";
+  const folders = (map?.path_buckets ?? []).filter((b) => b.count > 1).slice(0, 8).map((b) => `${name(b.name)}/ (${b.count})`).join(", ");
+  return `- Kept here, by type or tag: ${shown}${more}.${folders ? ` Folders: ${folders}.` : ""} Before you add a note of one of these, read one (\`query-notes { type: "X", limit: 3 }\`) and write yours the same way.`;
+}
+
 export function projectionToMarkdown(args: {
   vaultName: string;
   description?: string | null;
@@ -449,6 +473,10 @@ export function projectionToMarkdown(args: {
   const lines: string[] = [];
   lines.push(`You are connected to Parachute Vault "${vaultName}".`);
   if (args.reach) lines.push(args.reach);
+  // T-476 structsims: what the connection is for. In real runs a new chat that was told "today: made up with Sam,
+  // sent the grant application" answered kindly and wrote nothing, because nothing it had read said this is where
+  // such things are kept. Only for a connection that can write.
+  if (args.reach === undefined || !/can't change anything/.test(args.reach)) lines.push(ROLE_LINE);
   // T-476: the docs for this version, and where a refusal's fix is: one line (docs-tool.ts docsBriefLine).
   if (args.docs) lines.push(docsBriefLine(args.docs));
   // vault#669 / cloud#87 recovery: a non-string description (poisoned
@@ -526,6 +554,11 @@ export function projectionToMarkdown(args: {
   } else {
     lines.push(w(`- (call \`vault-info { include_stats: true }\` for note/tag counts)`));
   }
+
+  // T-476 structsims: what is kept here, from use, not from declarations: a type made by naming it declares nothing,
+  // and a new chat was told "every note is freeform" about a vault with forty journal entries.
+  const kept = keptHereLine(projection.map);
+  if (kept) lines.push(w(kept));
 
   if (projection.tags.length === 0) {
     lines.push(w(`- No tag schemas declared yet — every note is freeform.`));
