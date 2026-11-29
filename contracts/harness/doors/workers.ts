@@ -167,7 +167,9 @@ export async function startWorkersDoor(opts: {
     rmSync(state, { recursive: true, force: true });
   };
   try {
-    dev(vaultDir, vp, "vault", { ISSUER_ORIGIN: issuer, CONSOLE_PUBLIC_ORIGIN: issuer, VAULT_BASE_DOMAIN: host, EMBEDDINGS_ENABLED: "false", ...opts.vaultVars });
+    // T-476: Parachute Cloud's identity worker serves the Parachute app, so links into the app stand on its origin
+    // (the vault worker's APP_ORIGIN). The personal profile serves no web app and sets none: it gives no links.
+    dev(vaultDir, vp, "vault", { ISSUER_ORIGIN: issuer, CONSOLE_PUBLIC_ORIGIN: issuer, VAULT_BASE_DOMAIN: host, EMBEDDINGS_ENABLED: "false", ...(profile.kind === "cloud" ? { APP_ORIGIN: issuer } : {}), ...opts.vaultVars });
     await waitFor(`${vaultOrigin}/health`, "the vault worker", logs);
     dev(identityDir, ip, "identity", {
       ISSUER: issuer,

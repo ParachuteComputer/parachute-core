@@ -27,9 +27,10 @@ export interface Door {
   /** The origin that serves /vault/<name>. The same as `issuer` on a box. */
   vaultOrigin: string;
   /** Where this door's person opens the Parachute app (T-476): the origin its links stand on. A box is started
-   *  with a made-up one; a cloud-style door serves the app at its issuer. Left out (a door file written by hand):
-   *  the contracts read it from what the door itself says at connect time. */
-  app?: string;
+   *  with a made-up one; Parachute Cloud serves the app at its issuer. `null`: a door with no web app (a personal
+   *  Cloudflare door serves none), which gives no links and says so. Left out (a door file written by hand): the
+   *  contracts read it from what the door itself says in vault-info. */
+  app?: string | null;
   /** A vault this run owns and may fill and empty. */
   vault: string;
   /** A second vault of the same owner: a credential for `vault` must not open it. */

@@ -199,7 +199,7 @@ async function startPersonal(): Promise<Started> {
     await ensureVault(w.issuer, bearer, vault);
     await ensureVault(w.issuer, bearer, other);
     return {
-      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: w.issuer, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
+      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: null, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
       provenance: `personal: parachute-cloud ${gitHead(repo)} (deploy/personal profile), core pin ${corePin(repo)}, local workerd`,
       stop: w.stop,
       logs: w.logs,

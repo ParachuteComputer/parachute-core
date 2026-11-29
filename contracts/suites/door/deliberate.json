@@ -385,6 +385,26 @@
       "owner": "T-476 (applets as an MCP App on Cloud's door: core #170's door half)",
       "why": "Since core #170 a box serves a vault's approved applets as MCP App resources (`ui://parachute/applet/<id>`) on both MCP eras, so its initialize advertises `resources`. Cloud's vault door and the personal door don't serve applets yet, so they advertise `tools` only. Their tools and refusals are the box's.",
       "note": "Delete this entry when Cloud's door serves the applet resources; until then the capability lists differ by exactly `resources`."
+    },
+    {
+      "id": "app-links-no-web-app",
+      "keys": [
+        "app-links/*",
+        "mcp/create-note.result.shape",
+        "mcp/update-note.result.shape",
+        "records/mcp.create-record.shape",
+        "records/mcp.update-record.shape"
+      ],
+      "between": [
+        "box",
+        "personal"
+      ],
+      "lacks": [
+        "personal"
+      ],
+      "status": "deliberate",
+      "owner": "T-476 links",
+      "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
     }
   ]
 }

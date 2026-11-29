@@ -10,7 +10,9 @@
 //     `open_in: [{applet, link}]`, the record in that applet: <app>/v/<vault>/a/<applet's id>?note=<id>;
 //   - the write tools and the skills say to give the person the link.
 // These three addresses are the Parachute app's own routes and are stable: a link handed out today opens next year.
-// A door with no web app gives no link and says so (packages/vault/src/app-address.test.ts holds that for a box).
+// A door with no web app (`app: null` in the door file: a personal Cloudflare door; a box nobody told where its app
+// is, held by packages/vault/src/app-address.test.ts) gives no link at all and vault-info says `app: null`: an address
+// that would not open is worse than none.
 //
 // Written red first: before the rule no reply had a `link` and nothing named the app.
 import { describe, expect, test } from "bun:test";
@@ -25,7 +27,31 @@ async function saidApp(c: Awaited<ReturnType<typeof mcp>>): Promise<string | nul
   return (await c.call("vault-info", {})).coordinates?.app ?? null;
 }
 
-describe.skipIf(!is09)("app links: a write's reply carries a ready link into the person's Parachute app", () => {
+const noApp = door().app === null;
+
+describe.skipIf(!is09 || !noApp)("app links: a door with no web app gives no link, and says so", () => {
+  test("vault-info says app: null and names no address; a write's reply has no link", async () => {
+    const c = await mcp("write");
+    const made: string[] = [];
+    try {
+      const info = await c.call("vault-info", {});
+      expect(info.coordinates.app).toBeNull();
+      expect(info.coordinates).not.toHaveProperty("record_link");
+      const r = await c.call("create-record", { path: `${runId("links")}/Buy milk`, body: "Two litres." });
+      made.push(r.id);
+      expect(r).not.toHaveProperty("link");
+      expect(r).not.toHaveProperty("open_in");
+      const changed = await c.call("update-record", { id: r.id, append: "\nAnd bread." });
+      expect(changed).not.toHaveProperty("link");
+      fp("app-links/vault-info.coordinates", shape(info.coordinates));
+    } finally {
+      for (const id of made) await c.call("delete-record", { id }).catch(() => {});
+      await c.close();
+    }
+  });
+});
+
+describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link into the person's Parachute app", () => {
   test("vault-info names the app's address, which is the door's, and the address of any record", async () => {
     const c = await mcp("read");
     try {
