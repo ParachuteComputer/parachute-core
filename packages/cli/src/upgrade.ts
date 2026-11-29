@@ -502,7 +502,7 @@ export async function check(asked: string, opts: { json: boolean }): Promise<num
         const look = v.look_like_types ?? [];
         if (look.length) {
           const shown = look.slice(0, 10).map((t) => `${t.name} (${t.notes} notes)`).join(", ");
-          say(`    plain tags used like a type: ${shown}${look.length > 10 ? `, and ${look.length - 10} more (\`doctor\` lists them)` : ""}.`);
+          say(`    plain tags used like a type: ${shown}${look.length > 10 ? `, and ${look.length - 10} more (the vault's \`doctor\` tool lists them)` : ""}.`);
           say(`    0.9 keeps them as tags (a type has fields; these have none), and every query by tag still finds them. If one is a`);
           say(`    kind of thing, make it a type after upgrading: manage-types {tag: "${look[0]!.name}", kind: "type"} (admin).`);
         }
