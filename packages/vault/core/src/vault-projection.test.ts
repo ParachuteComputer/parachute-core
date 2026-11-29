@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { generateMcpTools } from "./mcp.js";
 import { getVaultMap } from "./notes.js";
-import { keptHereLine, projectionToMarkdown, connectionReach, ROLE_LINE, SHAPE_BLOCK, BRIEF_BUDGET_CHARS, type VaultProjection } from "./vault-projection.ts";
+import { briefName, keptHere, keptHereLine, projectionToMarkdown, connectionReach, ROLE_LINE, SHAPE_BLOCK, BRIEF_BUDGET_CHARS, type VaultProjection } from "./vault-projection.ts";
 import type { VaultMap } from "./types.ts";
 
 // Made-up vaults only.
@@ -180,14 +180,13 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
     expect(md).toContain(ROLE_LINE);
     expect(md).toContain(SHAPE_BLOCK);
-    expect(md).toContain("- Kept here: types a-type-with-quite-a-long-name-000 (1000), a-type-with-quite-a-long-name-001 (999), a-type-with-quite-a-long-name-002 (998), and 77 more.");
+    expect(md).toContain("- Kept here: types a-type-with-quite-a-long-name-000 (1000), ");
   });
 
   test("400 types, each with strict fields: within the budget, and the strict rule is still said", () => {
     const md = projectionToMarkdown(args(big(400, true)));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("400 types have strict fields: a write that breaks one is REJECTED (vault-info lists them)");
-    expect(md).toContain("5 indexed");
+    expect(md).toContain("- 5 indexed metadata fields; 400 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
   });
 
   test("short of room, an indexed field that many types declare names three of them", () => {
@@ -215,9 +214,8 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
     };
     const md = projectionToMarkdown(args(p));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("- 3 indexed");
-    expect(md).toContain("4 types have strict fields: a write that breaks one is REJECTED (vault-info lists them)");
-    expect(md).toContain("- Kept here: types book (20), person (19), task (18), trip (17).");
+    expect(md).toContain("- 3 indexed metadata fields; 4 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
+    expect(md).toContain("- Kept here: types book (20), and 3 more.");
     expect(md).toContain(SHAPE_BLOCK);
   });
 
@@ -249,5 +247,70 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
     expect(ro).not.toContain("## Shape");
     const rw = projectionToMarkdown({ ...args(p), writes: true, reach: connectionReach("read", null) });
     expect(rw).toContain(ROLE_LINE);
+  });
+});
+
+describe("review round 2: the worst fixed configuration, and names (T-476 structsims)", () => {
+  test("3,000 strict types with 40-character names, 50 indexed fields, a skill, Getting Started, an admin key: within the budget", () => {
+    const names = Array.from({ length: 3000 }, (_, i) => `t${String(i).padStart(4, "0")}${"n".repeat(35)}`);
+    const projection: VaultProjection = {
+      tags: names.map((name) => ({ name, description: "x", parents: [], effective_parents: [], fields: null, effective_fields: { status: { type: "string", strict: true } } as never, relationships: null })),
+      indexed_fields: Array.from({ length: 50 }, (_, i) => ({ name: `indexed_field_${i}`, type: "string", tags: names })),
+      query_hints: [],
+      getting_started: "Getting Started",
+      stats: { totalNotes: 987654, tagCount: 123456 } as never,
+      map: { total_notes: 987654, tags: [{ name: "skill", count: 1, kind: "type" }, ...names.map((name, i) => ({ name, count: 900000 - i, kind: "type" as const }))], path_buckets: names.slice(0, 300).map((name, i) => ({ name, count: 800000 - i })), unfiled_notes: 0 },
+    };
+    const md = projectionToMarkdown({
+      vaultName: "home",
+      description: null,
+      projection,
+      writes: true,
+      reach: connectionReach("admin", null),
+      coordinates: { hubOrigin: "https://vault.example", hubOriginKnown: true },
+      attachments: { ticketsEnabled: true, readEnabled: true, addEnabled: true, ticketTool: "attachment-url" },
+      docs: { origin: "https://parachute.computer", version: "0.9.0" },
+    });
+    expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
+    expect(md).toContain("## Skills");
+    expect(md).toContain(ROLE_LINE);
+    expect(md).toContain(SHAPE_BLOCK);
+    expect(md).toContain(`- Kept here: types ${names[0]} (900000), and 2999 more. Read one before you add one: \`query-notes { type: "${names[0]}", limit: 3 }\`.`);
+    expect(md).toContain("- 987654 notes, 123456 tags total, 3000 with schemas");
+    expect(md).not.toContain("3000 tags with schemas (list-types lists them)");
+    expect(md).toContain("- 50 indexed metadata fields; 3000 types with strict fields (a write that breaks one is REJECTED): vault-info lists them");
+  });
+
+  test("a name can't carry a backslash, a control or invisible character, or any kind of line break into the brief", () => {
+    expect(briefName("foo\\")).toBe("foo");
+    expect(briefName("a\u2028b\u2029c\u0085d\u000be\u200bf\ufeffg")).toBe("a b c d e f g");
+    expect(briefName('  "quoted" | `ticks`  ')).toBe("quoted ticks");
+    const line = keptHereLine(map([{ name: "foo\\", count: 2, kind: "type" }]))!;
+    expect(line).toContain('query-notes { type: "foo", limit: 3 }');
+  });
+
+  test("a name is cut at 40 whole characters, never half of a pair, and no space is left at the cut", () => {
+    const cut = briefName("x".repeat(39) + "😀" + "tail");
+    expect(Array.from(cut)).toHaveLength(40);
+    expect(cut.endsWith("😀")).toBe(true);
+    expect(briefName("y".repeat(39) + "   and more")).toBe("y".repeat(39));
+  });
+
+  test("a name that cleans to nothing is left out: no empty entry, no empty example", () => {
+    expect(keptHereLine(map([{ name: '"""', count: 5, kind: "type" }]))).toBeNull();
+    const line = keptHereLine(map([{ name: '"""', count: 5, kind: "type" }, { name: "book", count: 2, kind: "type" }], [{ name: "``", count: 4 }]))!;
+    expect(line).toContain("types book (2).");
+    expect(line).toContain('type: "book"');
+    expect(line).not.toContain("folders");
+  });
+
+  test("a folder is never counted as a type named above, even with a type's name", () => {
+    const m = map([{ name: "book", count: 9, kind: "type" }, ...Array.from({ length: 12 }, (_, i) => ({ name: `t${i}`, count: 20 + i, kind: "type" as const })), { name: "shelf", count: 1, kind: "type" }], [{ name: "shelf", count: 7 }, { name: "book", count: 5 }]);
+    const k = keptHere(m)!;
+    expect(k.line).toContain("folders shelf/ (7), book/ (5)");
+    expect(k.shown.has("shelf")).toBe(false); // listed only as a folder: the type `shelf` is beyond the ten shown
+    expect(k.shown.has("book")).toBe(true);
+    expect(k.shown.has("t8")).toBe(true);
+    expect(k.shown.has("t9")).toBe(false); // the eleventh type: not named
   });
 });
