@@ -96,6 +96,7 @@ import {
   handleDoctor,
   handleHistoryCompact,
   handleDeletedNotes,
+  handleWriters,
   type TagScopeCtx,
   type WriteCtx,
 } from "./routes.ts";
@@ -1414,6 +1415,7 @@ export async function route(
   if (apiPath.startsWith("/tags")) return handleTags(req, store, apiPath.slice(5), tagScope, writeCtx);
   if (isHistoryCompact) return handleHistoryCompact(req, store, tagScope);
   if (isDeletedList) return handleDeletedNotes(req, store, tagScope);
+  if (req.method === "GET" && apiSubpath === "/writers") return handleWriters(req, store, tagScope);
   if (apiPath === "/find-path") return handleFindPath(req, store, tagScope);
   if (apiPath === "/vault") {
     // PATCH /api/vault (T-419, audit L3-01). The description is the text every

@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, rememberKeyKind, rememberKeyLabel, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -813,9 +813,14 @@ async function authenticateHubJwt(
     // The write stamp (core write-stamp.ts): the named key (a top-level claim, which scope-guard doesn't pass on, so
     // read from the payload whose signature validateHubJwt just checked) and the on-behalf-of prefix. Fail closed on
     // a present-but-malformed claim: a stamp the vault can't read must not become a generic one.
-    const key = parseKeyClaim(decodeJwt(token) as Record<string, unknown>);
+    const payload = decodeJwt(token) as Record<string, unknown>;
+    const key = parseKeyClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
-    if (key !== null) rememberKeyKind(key);
+    if (key !== null) {
+      rememberKeyKind(key);
+      // The key's plain name, signed beside it (write-stamp.ts parseKeyLabel): kept with its writes, shown only.
+      rememberKeyLabel(key, parseKeyLabel(payload));
+    }
     return {
       permission,
       scopes: claims.scopes,

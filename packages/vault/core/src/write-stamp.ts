@@ -162,3 +162,31 @@ export function rememberKeyKind(key: StampKey): void {
 export function kindOfVia(via: string | null | undefined): string | null {
   return typeof via === "string" ? (KEY_KINDS_BY_VIA.get(via) ?? null) : null;
 }
+
+/**
+ * The plain name of a key, for a person to read (T-476 picks, "changes say who"): the name the person approved for
+ * the app on the door's consent page ("Claude"), which the door signs into the token as a top-level `key_label`.
+ * Top-level, beside `key`, for the reason `key` is: a vault that doesn't know it ignores it. Display only: nothing
+ * may decide access by it, so a bad one is dropped (null), never refused. Control and direction characters go,
+ * runs of space become one, and it is cut to 64 characters.
+ */
+export const KEY_LABEL_MAX = 64;
+/** Control, zero-width, line-separator and direction characters: nothing a name should hide or turn. */
+const UNSHOWN = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]", "g");
+export function parseKeyLabel(payload: Record<string, unknown> | undefined): string | null {
+  const raw = payload?.key_label;
+  if (typeof raw !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const s = raw.replace(UNSHOWN, "").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  return [...s].slice(0, KEY_LABEL_MAX).join("").trim();
+}
+const KEY_LABELS_BY_VIA = new Map<string, string>();
+/** Remember a key's plain name, by its via, for the writes its request makes (key-names.ts keeps it in the vault). */
+export function rememberKeyLabel(key: StampKey, label: string | null): void {
+  if (label) KEY_LABELS_BY_VIA.set(keyVia(key.name), label);
+}
+/** The plain name of the key behind `via`, or null. */
+export function labelOfVia(via: string | null | undefined): string | null {
+  return typeof via === "string" ? (KEY_LABELS_BY_VIA.get(via) ?? null) : null;
+}

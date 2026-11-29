@@ -5731,6 +5731,16 @@ export async function handleDeletedNotes(req: Request, store: Store, tagScope: T
   return json(await store.listDeletedNotes({ limit, offset }));
 }
 
+/**
+ * GET /api/writers — who wrote, in words (T-476 picks; core key-names.ts): each key this vault has a plain name or
+ * kind for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first. Read scope. A tag-scoped pass
+ * gets an empty list: versions strip who wrote for it too (history-visibility.ts).
+ */
+export async function handleWriters(_req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
+  if (tagScope.raw !== null) return json({ writers: [] });
+  return json({ writers: await store.listKeyNames() });
+}
+
 /** POST /api/history/compact — unscoped administrators; absent bounds are unbounded. */
 export async function handleHistoryCompact(req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
   if (tagScope.raw !== null)
