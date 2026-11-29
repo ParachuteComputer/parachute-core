@@ -133,14 +133,25 @@ describe("near_name on the type's own fields (0.9.2 follow-up)", () => {
 });
 
 describe("the connect-time type list", () => {
-  test("a list that joins to exactly the cap is shown whole", async () => {
+  // T-476 structsims: the brief now fits its budget (BRIEF_BUDGET_CHARS), so a list of names is whole only when the
+  // brief has room for it. Short of room, the list's cap is 400 characters, and the same boundary holds there.
+  test("a list the brief has room for is shown whole", async () => {
     const { projectionToMarkdown } = await import("../core/src/vault-projection.ts");
+    const names = Array.from({ length: 40 }, (_, i) => `type${String(i).padStart(9, "0")}`);
+    const md = projectionToMarkdown({ vaultName: "v", projection: { tags: names.map((name) => ({ name, description: null, parents: [], effective_parents: [], fields: {}, effective_fields: {}, relationships: null })), indexed_fields: [], query_hints: [], map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 } } as any });
+    expect(md).not.toContain("more (list-types");
+    for (const n of names) expect(md).toContain(n);
+  });
+
+  test("a 1,500-character list no longer fits: the brief stays in its budget and says where the rest are", async () => {
+    const { projectionToMarkdown, BRIEF_BUDGET_CHARS } = await import("../core/src/vault-projection.ts");
     // 99 names of 13 characters joined by ", " = 99*13 + 98*2 = 1483; then ", " and one of 15 = 1500.
     const names = Array.from({ length: 99 }, (_, i) => `type${String(i).padStart(9, "0")}`).concat(["zzzzzzzzzzzzzzz"]);
     expect(names.join(", ").length).toBe(1500);
     const md = projectionToMarkdown({ vaultName: "v", projection: { tags: names.map((name) => ({ name, description: null, parents: [], effective_parents: [], fields: {}, effective_fields: {}, relationships: null })), indexed_fields: [], query_hints: [], map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 } } as any });
-    expect(md).not.toContain("more (list-types");
-    expect(md).toContain("zzzzzzzzzzzzzzz");
+    expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
+    expect(md).toContain("100 tags with schemas");
+    expect(md).toContain("list-types lists them");
   });
 });
 
