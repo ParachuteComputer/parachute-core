@@ -6,6 +6,22 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed
+- **The brief says when to build a screen, and who builds which (T-476 sims).** Four made-up people on Parachute Cloud
+  staging asked their AI for "something where I can see my clients" or "a thing that shows what's due". In a chat app
+  with no artifacts the AI read the brief's line ("A Claude artifact reads with…") as Claude's only, made a static note
+  or said it couldn't make a live screen, and built the applet only on a second ask. The section now opens with the
+  moment and the rule, in no more room than before (the brief's 800 tokens were full): "A screen for their records?
+  First read `build/page-or-applet`: an applet in the Parachute app, or an artifact if you can", then the artifact's
+  words, shorter. How it measured is in the pull request.
+- **A level refusal's step for the person is true on every door (T-476 sims).** It said "tick admin … under Grant
+  additional access". Parachute Cloud's approval page for a vault's own address has no admin choice, and an AI sent a
+  person looking for that box twice. The step now names no label, and says that a page with no admin choice can't give
+  the connection admin; the built-in `fix/needs-admin` page says the same.
+- **The applet recipe says where an added record's type comes from (T-476 sims).** An AI-written applet called
+  `createRecord({ types: [...] })` for a type its `fields.opens` didn't name; the app refuses that (403), and the
+  person saw "Not saved". The recipe's write line now says so.
+
 ### Added
 - **The connect-time brief says what the vault is for and how to shape records (T-476).** A connection that can write
   gets one sentence on the vault being the person's memory (write down what they tell you, this turn, and nothing of

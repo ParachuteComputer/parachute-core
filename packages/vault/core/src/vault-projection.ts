@@ -395,11 +395,22 @@ export const SKILLS_LINE =
  * to choose and has both recipes (the skill's own text, which the `docs` tool serves). Without it "make me an applet"
  * was read as "make an artifact". It took the place of the pointer to the live-page guide: the budget had five tokens
  * left, and that guide is one link from the page named here.
+ *
+ * It opens with when, not how (T-476 sims, 11-29: four made-up people on Cloud staging each asked for "something where
+ * I can see my clients", "a thing that shows what's due"; an AI in a chat app with no artifacts read the old line as
+ * Claude-only, built a static note or said it couldn't make a live screen, and built the applet only when asked a
+ * second time). So the line says when to read the choosing page, names the applet first and for every AI, and the
+ * artifact for an AI that can make one. It says "a screen", and no "list": a plain question ("who are my clients?")
+ * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
+ * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
+ * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
+ * "their", never "person": vault.test.ts (the tag-scoped allowlist test) holds the brief clear of an out-of-scope tag of
+ * that name.
  */
 export const LIVE_PAGE_BLOCK =
-  "A Claude artifact reads with `watchTool` on `query-records` and has a Refresh button; it " +
-  "writes with `update-record` (`if_updated_at: record.updatedAt`), then `invalidate`s. Polling " +
-  "(`{ refetchInterval: 30000 }`) only if the user agrees. Or an applet in the Parachute app: https://parachute.computer/docs/build/page-or-applet/";
+  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
+  "Parachute app, or an artifact if you can: `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 /**
  * What a writing connection is for, said once at connect (T-476 structsims). In real runs a new chat that was told

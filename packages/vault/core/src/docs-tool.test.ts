@@ -1,7 +1,7 @@
 // `docs` (T-476): the docs site's pages, handed to an agent as markdown. The network is faked (the site is outside
 // this repo); everything else runs as the doors run it.
 import { describe, expect, test } from "bun:test";
-import { buildDocsTool, compareVersions, docsBriefLine, docsMinor, docsOrigin, docsOriginFromEnv, docsPageUrl, forgetLatestRelease, latestRelease, newerRelease, OFFLINE_PAGES, REFUSAL_DOCS, withRefusalDocs, withWarningDocs } from "./docs-tool.ts";
+import { PERSON_STEPS, buildDocsTool, compareVersions, docsBriefLine, docsMinor, docsOrigin, docsOriginFromEnv, docsPageUrl, forgetLatestRelease, latestRelease, newerRelease, OFFLINE_PAGES, REFUSAL_DOCS, withRefusalDocs, withWarningDocs } from "./docs-tool.ts";
 import { projectionToMarkdown, type VaultProjection } from "./vault-projection.ts";
 
 const SITE: Record<string, string> = {
@@ -127,7 +127,9 @@ describe("the server instructions name the docs tool and the version", () => {
     // the scripting guide is the docs page now, not the retired /scripting/
     // with the docs tool listed, the guides are its topics (shorter, and for this version)
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
-    expect(md).toContain('Or an applet in the Parachute app: `docs {topic: "build/page-or-applet"}`');
+    // T-476 sims: the section opens with when to read the choosing page, and who builds which (a chat app with no
+    // artifacts makes an applet): an AI that read "A Claude artifact reads with…" first took the line for Claude's only
+    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: an applet in the Parachute app, or an artifact if you can: `watchTool` on `query-records`');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {
@@ -156,7 +158,9 @@ describe("when the site is down", () => {
     const tool = buildDocsTool({ origin: "https://docs.example", version: "0.9.0-pre.2", fetch: down, cache: new Map() });
     const r = (await tool.execute({ topic: "fix/needs-admin" })) as { markdown: string; note: string; page: string };
     expect(r.markdown).toStartWith("# Needs admin");
-    expect(r.markdown).toContain("remove this AI in their AI app and add it back, then tick the level");
+    expect(r.markdown).toContain("remove this AI in their AI app and add it back, then choose the level");
+    // T-476 sims: Cloud's page for a vault's own address has no admin box; the page says what to do then
+    expect(r.markdown).toContain("A page that offers no admin choice");
     expect(r.note).toBe("Offline copy: https://docs.example/docs/v/0.9/fix/needs-admin/ couldn't be read (getaddrinfo ENOTFOUND).");
     const [block] = tool.resultContent!(r) as { text: string }[];
     expect(block.text).toStartWith("(Offline copy: ");
@@ -313,12 +317,26 @@ describe("refusals and warnings point at their fix", () => {
     // one the map doesn't name goes to the page that lists them all
     expect(withRefusalDocs(refused("history_unrecoverable"), ctx).structuredContent!.docs).toBe("https://parachute.computer/docs/v/0.9/fix/refusals/");
   });
+  // T-476 sims (11-29): the step named a box by its label ("tick admin … under Grant additional access"). Parachute
+  // Cloud's approval page has no such box for a vault's own address, and an AI relayed the words twice to a person who
+  // then went looking for it. The step is true on every door: it names no label, and says what a page without the
+  // choice means.
+  test("the person's step for a level refusal names no box a door may not have, and says what a page without the choice means", () => {
+    expect(PERSON_STEPS.insufficient_scope).not.toContain("Grant additional access");
+    expect(PERSON_STEPS.insufficient_scope).not.toMatch(/\btick\b/);
+    expect(PERSON_STEPS.insufficient_scope).toContain("if it offers it");
+    expect(PERSON_STEPS.insufficient_scope).toContain("A page with no admin choice can't give this connection admin");
+    // it sends no one round the refusal (the fix page says "Don't try another way round"), and keeps why a reconnect
+    // that skips the page changes nothing
+    expect(PERSON_STEPS.insufficient_scope).not.toMatch(/another way/);
+    expect(PERSON_STEPS.insufficient_scope).toContain("a reconnect that shows no such page keeps the old level");
+  });
   test("a level refusal with no next step of its own gains the person's step; one with a hint keeps its own", () => {
     const bare = { content: [{ type: "text", text: "{}" }], structuredContent: { error_type: "insufficient_scope", message: "needs admin" }, isError: true as const };
     expect(withRefusalDocs(bare, ctx).structuredContent).toEqual({
       error_type: "insufficient_scope",
       message: "needs admin",
-      hint: "Only the person can grant it: they remove this AI in their AI app and add it back, then tick admin on Parachute's approval page (it starts unticked, under \"Grant additional access\"); a reconnect that shows no such page keeps the old level. For a script: a key made with that level.",
+      hint: "Only the person can grant it, when they connect: they remove this AI in their AI app, add it back, and choose admin on Parachute's approval page if it offers it (it starts off); a reconnect that shows no such page keeps the old level. A page with no admin choice can't give this connection admin: say so, don't send them looking for one, and tell them what you were trying and that it needs admin. For a script: a key made with that level.",
       docs: "https://parachute.computer/docs/v/0.9/fix/needs-admin/#what-the-refusal-says",
     });
     expect(withRefusalDocs(refused("insufficient_scope"), ctx).structuredContent!.hint).toBe("h");
