@@ -16,7 +16,7 @@ parachute jobs run --hub http://127.0.0.1:1939 --vault languages --token-file ~/
   whatever it missed.
 - **One taker.** It claims a job by writing `status: working` on the version it read (`if_updated_at`). Run two
   runners on one folder and each job still runs once: the second write gets 409 and that runner leaves the job.
-- **The command never holds the key.** It gets `{"job": {...}, "for": {...}}` on stdin and a folder of its own in
+- **The command never holds the key.** It gets `{"job": {...}, "target": {...}}` on stdin and a folder of its own in
   `$JOB_OUT`, and prints one JSON object:
 
   ```json
@@ -25,7 +25,7 @@ parachute jobs run --hub http://127.0.0.1:1939 --vault languages --token-file ~/
    "note": "what happened"}
   ```
 
-  Every key is optional. The runner attaches the files to the record the job names (`for`) and sets each `field` to
+  Every key is optional. The runner attaches the files to the record the job names (`target`) and sets each `field` to
   the file's address. It merges `fields` onto that record and creates the `create` record. The record must be inside
   a `--reach` folder, and so must a created one. A sound is attached with `transcribe: false`.
 - **Failures.** A nonzero exit, a timeout (`--timeout`, default 300 s) or output it refuses is a failed try. The job
@@ -42,7 +42,7 @@ parachute auth mint-token --scope vault:languages:write --permissions '{"scoped_
 ```
 
 Keep the token in a 0600 file and name it with `--token-file`, never as an argument. `--folder` and `--reach` are the
-runner's own bound inside the key: a job whose `for` names a record outside `--reach` is failed without running the
+runner's own bound inside the key: a job whose `target` names a record outside `--reach` is failed without running the
 command.
 
 ## Run it as a service

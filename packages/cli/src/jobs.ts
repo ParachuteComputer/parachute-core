@@ -2,7 +2,7 @@
 // appears, run the box owner's own command on it, and save what it made on the record the job is for. The design is
 // the app repo's docs/design/JOBS.md; in short:
 //
-//   - A job is an ordinary typed record (`job`): kind, for, input, status, by, taken, attempts, after, result, note.
+//   - A job is an ordinary typed record (`job`): kind, target, input, status, by, taken, attempts, after, result, note.
 //     Nothing in the vault knows about jobs; this command is a client like any other.
 //   - It is woken by the vault's change feed (the live query, a WebSocket at /api/subscribe), never a timer: the
 //     snapshot on each connect is the catch-up, and each upsert after it is a job that appeared or changed.
@@ -47,7 +47,7 @@ saves what the command made on the record the job is for.
   --wake        only wake the command, once per waiting job, {id} in its arguments replaced by the job's id; the
                 command claims and writes itself, with a key of its own
 
-The command reads {"job": {...}, "for": {...} | null} on stdin and prints one JSON object on stdout:
+The command reads {"job": {...}, "target": {...} | null} on stdin and prints one JSON object on stdout:
   {"fields": {...}, "files": [{"file": "<name in $JOB_OUT>", "type": "audio/mpeg", "field": "sound"}],
    "create": {"path": "...", "body": "...", "types": ["summary"], "fields": {...}}, "note": "..."}
 every key optional. Exit 0 is done; anything else, or a timeout, is a failed try.`;
@@ -309,8 +309,8 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
     log(`${job.path}: ${last ? "failed" : "will be tried again"}: ${why}`);
     return last ? "failed" as const : "again" as const;
   };
-  // the record it is for: named by id or path, inside the reach, never a job
-  const forRef = str(m.for);
+  // the record it is for (`target`): named by id or path, inside the reach, never a job
+  const forRef = str(m.target);
   let target: Note | null = null;
   if (forRef) {
     try { target = await h.get(forRef); } catch { return fail("the record it is for isn't there", true); }
@@ -318,12 +318,12 @@ export async function takeAndRun(c: JobsConfig, h: Client, id: string): Promise<
   }
   const out = realpathSync(mkdtempSync(join(tmpdir(), "parachute-job-")));
   try {
-    const input = { job: { id: job.id, path: job.path, kind: m.kind, input: m.input ?? null, attempt }, for: target && { id: target.id, path: target.path, body: target.content ?? "", tags: target.tags ?? [], fields: target.metadata ?? {} } };
+    const input = { job: { id: job.id, path: job.path, kind: m.kind, input: m.input ?? null, attempt }, target: target && { id: target.id, path: target.path, body: target.content ?? "", tags: target.tags ?? [], fields: target.metadata ?? {} } };
     const ran = await runCommand(c, c.command, JSON.stringify(input), out, job.id);
     if (!ran.ok) return fail(ran.why);
     const o = readOutput(ran.stdout, c.reach);
     if ("error" in o) return fail(o.error);
-    if ((o.files.length || Object.keys(o.fields).length) && !target) return fail("it made fields or files, but the job names no record they are for", true);
+    if ((o.files.length || Object.keys(o.fields).length) && !target) return fail("it made fields or files, but the job names no target record for them", true);
     // files: only ones in its own folder, 25 MB at most each; each attached to the record, its address in its field
     const set: Record<string, unknown> = { ...o.fields };
     for (const f of o.files) {

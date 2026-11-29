@@ -41,10 +41,10 @@ function stub(name: string, body: string): string {
   return p;
 }
 
-/** Start a runner for `kind` in Jobs/Languages/, reaching Words/ and Summaries/. */
+/** Start a runner for `kind` in Jobs/Languages/, reaching Words/, Books/ and Summaries/. */
 function runner(kind: string, command: string[], more: string[] = []): Served {
   const r = start(home, ["jobs", "run", "--hub", box.hub, "--vault", VAULT, "--token-file", tokenFile, "--kind", kind,
-    "--folder", "Jobs/Languages/", "--reach", "Words/", "--reach", "Summaries/", ...more, "--", ...command]);
+    "--folder", "Jobs/Languages/", "--reach", "Words/", "--reach", "Books/", "--reach", "Summaries/", ...more, "--", ...command]);
   runners.push(r);
   return r;
 }
@@ -66,8 +66,8 @@ beforeAll(async () => {
   must(b.code === 0, `bootstrap: ${tail(b.stderr || b.stdout)}`);
   box = await serveEmbedded(home);
   owner = (await mint(home, `vault:${VAULT}:write`)).token;
-  // the runner's key: write, but only on records typed job, word or summary (the hub's bound)
-  const worker = (await mint(home, `vault:${VAULT}:write`, ["--permissions", JSON.stringify({ scoped_tags: ["job", "word", "summary"] })])).token;
+  // the runner's key: write, but only on records typed job, word, book or summary (the hub's bound)
+  const worker = (await mint(home, `vault:${VAULT}:write`, ["--permissions", JSON.stringify({ scoped_tags: ["job", "word", "book", "summary"] })])).token;
   stubs = join(dirname(home), "stubs");
   mkdirSync(stubs, { recursive: true });
   tokenFile = join(stubs, "worker.token");
@@ -90,7 +90,7 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
     await Bun.sleep(500);
     const w = await word("perro");
     const t0 = Date.now();
-    const j = await job("perro sound", "word-sound", { for: w.id });
+    const j = await job("perro sound", "word-sound", { target: w.id });
     const done = await waitFor(j.id, (m) => m.status === "done", 5_000);
     const took = Date.now() - t0;
     must(took < 5_000, `took ${took} ms`);
@@ -113,7 +113,7 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
     const ids: string[] = [];
     for (let i = 0; i < 10; i++) {
       const w = await word(`w${i}`);
-      ids.push((await job(`count ${i}`, "word-count", { for: w.id })).id);
+      ids.push((await job(`count ${i}`, "word-count", { target: w.id })).id);
     }
     const ended = await Promise.all(ids.map((id) => waitFor(id, (m) => m.status === "done", 20_000)));
     const lines = readFileSync(ran, "utf8").trim().split("\n");
@@ -128,7 +128,7 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
     runner("word-fail", [cmd], ["--attempts", "2", "--retry-after", "2"]);
     await Bun.sleep(1500);
     const w = await word("roto");
-    const j = await job("roto", "word-fail", { for: w.id });
+    const j = await job("roto", "word-fail", { target: w.id });
     const between = await waitFor(j.id, (m) => m.status === "waiting" && m.attempts === 1, 8_000);
     must(typeof between.metadata.after === "string" && Date.parse(between.metadata.after) > Date.now() - 500, `no after: ${JSON.stringify(between.metadata)}`);
     must(String(between.metadata.note).includes("no model here"), `the note doesn't say why: ${between.metadata.note}`);
@@ -138,13 +138,13 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
     must(t.length === 2 && t[1]! - t[0]! >= 1800, `tries at ${t.map((x) => Math.round(x - t[0]!)).join(", ")} ms: the second must wait out --retry-after`);
   }, 40_000);
 
-  test("a job naming a record outside --reach is refused, and its command never runs", async () => {
+  test("a job whose target is outside --reach is refused, and its command never runs", async () => {
     const marker = join(stubs, "outside.ran");
     const cmd = stub("outside.sh", `cat > /dev/null; touch "${marker}"; echo '{"fields":{"gloss":"x"}}'`);
     runner("word-outside", [cmd]);
     await Bun.sleep(1500);
     const diary = await api("POST", "notes", { path: "Diary/today", content: "made-up diary", tags: ["word"], metadata: { word: "x" } });
-    const j = await job("outside", "word-outside", { for: diary.id });
+    const j = await job("outside", "word-outside", { target: diary.id });
     const failed = await waitFor(j.id, (m) => m.status === "failed", 8_000);
     must(/outside/.test(String(failed.metadata.note)), `note: ${failed.metadata.note}`);
     must(!existsSync(marker), "the command ran on a record outside the reach");
@@ -155,7 +155,7 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
   test("a job left working by a lost runner, past its lease, is taken again", async () => {
     const cmd = stub("again.sh", `cat > /dev/null; echo '{"fields":{"gloss":"again"}}'`);
     const w = await word("perdido");
-    const j = await job("lost", "word-again", { for: w.id, status: "working", by: "a runner that died", taken: new Date(Date.now() - 3600_000).toISOString(), attempts: 1 });
+    const j = await job("lost", "word-again", { target: w.id, status: "working", by: "a runner that died", taken: new Date(Date.now() - 3600_000).toISOString(), attempts: 1 });
     runner("word-again", [cmd], ["--by", "runner-d"]);
     const done = await waitFor(j.id, (m) => m.status === "done", 15_000);
     must(done.metadata.by === "runner-d" && done.metadata.attempts === 2, `the job says ${JSON.stringify(done.metadata)}`);
@@ -167,13 +167,15 @@ echo "{\\"files\\":[{\\"file\\":\\"$w.mp3\\",\\"type\\":\\"audio/mpeg\\",\\"fiel
 echo '{"create":{"path":"Summaries/El libro","body":"A stub summary.","types":["summary"],"fields":{"by":"stub"}},"note":"one summary"}'`);
     runner("summarize-book", [cmd]);
     await Bun.sleep(1500);
-    const j = await job("El libro", "summarize-book", { input: { book: "Books/El libro" } });
+    const book = await api("POST", "notes", { path: "Books/El libro", content: "Érase una vez un libro de prueba.", tags: ["book"], metadata: { author: "Nadie" } });
+    const j = await job("El libro", "summarize-book", { target: book.id, input: "short" });
     const done = await waitFor(j.id, (m) => m.status === "done", 8_000);
     must(done.metadata.result === "Summaries/El libro", `result ${done.metadata.result}`);
+    must((await api("GET", `notes/${book.id}`)).updatedAt === book.updatedAt, "the book was changed: the command only made a summary");
     const s = await api("GET", `notes/${encodeURIComponent("Summaries/El libro")}`);
     must(s.content === "A stub summary." && (s.tags ?? []).includes("summary"), `summary ${JSON.stringify(s).slice(0, 200)}`);
     const text = readFileSync(seen, "utf8");
-    must(text.includes('"book":"Books/El libro"'), "the command didn't get the job's input");
+    must(text.includes('"input":"short"') && text.includes("Érase una vez un libro de prueba.") && text.includes('"path":"Books/El libro"'), "the command didn't get the job's input and the book it is for");
     must(!text.includes(readFileSync(tokenFile, "utf8").trim()) && !text.includes(tokenFile), "the command saw the runner's key");
   }, 30_000);
 });
