@@ -80,6 +80,7 @@ const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\
 /** A plain folder ending in `/`: no empty, `.` or `..` part, nothing invisible, no backslash or `%`. */
 const folder = (raw: unknown): raw is string =>
   typeof raw === "string" && raw.length >= 2 && raw.length <= 300 && raw.endsWith("/") && !raw.startsWith("/") && !HIDDEN.test(raw) && !/[\\%]/.test(raw) && !raw.slice(0, -1).split("/").some((p) => p === "" || p === "." || p === "..");
+const SCREEN_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const plainObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
 function opensOf(applet: LinkedRecord): Opens[] {
@@ -90,7 +91,16 @@ function opensOf(applet: LinkedRecord): Opens[] {
   const access = Array.isArray(manifest.access) && plainObject(manifest.access[0]) && Array.isArray(manifest.access[0].allow) ? manifest.access[0].allow : [];
   const reads = access.filter((r): r is { path: string; verbs: unknown[] } => plainObject(r) && typeof r.path === "string" && Array.isArray(r.verbs) && r.verbs.includes("read")).map((r) => r.path);
   // an applet that names no screens has one, `home` (the app's manifest.ts)
-  const named = Array.isArray(manifest.screens) ? manifest.screens.filter(plainObject).map((x) => x.id) : [];
+  // (and one whose `screens` the app refuses, it refuses whole: a short list of {id, name}, each id once)
+  const listed = manifest.screens === undefined ? [] : manifest.screens;
+  if (!Array.isArray(listed) || listed.length > 8) return [];
+  const named: string[] = [];
+  for (const x of listed) {
+    if (!plainObject(x) || Object.keys(x).some((k) => k !== "id" && k !== "name")) return [];
+    if (typeof x.id !== "string" || x.id.length > 40 || !SCREEN_ID.test(x.id) || named.includes(x.id)) return [];
+    if (typeof x.name !== "string" || !x.name.trim() || /[\n\t]/.test(x.name) || HIDDEN.test(x.name)) return [];
+    named.push(x.id);
+  }
   const screens = named.length ? named : ["home"];
   const out: Opens[] = [];
   for (const e of raw) {
@@ -130,8 +140,8 @@ export function openingApplets(records: readonly LinkedRecord[]): OpeningApplet[
     const opens = opensOf(r);
     // the name passed appletProblems (one line, 40 characters at most); the reply shows it to an AI, so one with
     // anything invisible in it is left out, as the app refuses it
-    const name = String((r.metadata!.applet as { name: string }).name).trim();
-    if (opens.length && !HIDDEN.test(name)) out.push({ id: r.id, name, opens });
+    const name = String((r.metadata!.applet as { name: string }).name);
+    if (opens.length && !HIDDEN.test(name)) out.push({ id: r.id, name: name.trim(), opens });
   }
   return out;
 }

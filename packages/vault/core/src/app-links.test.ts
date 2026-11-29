@@ -99,8 +99,12 @@ describe("links for a record", () => {
     none([ok], { access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["create"] }] }] }); // or can only add to
     none([ok], { access: undefined });
     none(Array.from({ length: 9 }, (_, i) => ({ type: `task${i}`, path: "Tasks/" }))); // more than 8
-    none([{ type: "task", path: "Tasks/S\u200b/" }]); // a hidden character in the folder
-    none([ok], { name: "Tas\u200bks" }); // or in the name the reply would show
+    // a hidden character in the folder (the record sits inside it), or in the name the reply would show, at its edge too
+    expect(linksFor(app, task("Tasks/S\u200b/x"), [applet("01APP", "Tasks", [{ type: "task", path: "Tasks/S\u200b/" }])]).open_in).toBeUndefined();
+    none([ok], { name: "Tas\u200bks" });
+    none([ok], { name: "Tasks\u2028" });
+    // a screens list the app refuses, which refuses the applet there
+    for (const screens of [null, "x", ["junk"], [{ id: "Bad ID", name: "x" }], [{ id: "one", name: "One" }, { id: "one", name: "Again" }], [{ id: "one", name: "One", extra: 1 }]]) none([ok], { screens });
     // an applet that names no screens has one, `home`
     expect(linksFor(app, task("Tasks/x"), [applet("01APP", "Tasks", [{ ...ok, screen: "home" }], {}, { screens: undefined })]).open_in![0]!.link).toMatch(/&screen=home$/);
     none([{ ...ok, screen: "home" }]); // not when it names its own, and `home` isn't one of them
