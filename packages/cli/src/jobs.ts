@@ -448,8 +448,9 @@ export async function runJobs(c: JobsConfig): Promise<number> {
       log(`${n.path}: woke the command: ${r.ok ? "it finished" : r.why}`);
     } finally { rmSync(out, { recursive: true, force: true }); }
     // left as it was: woken again later, not at once and not never
-    const now = await h.get(id).catch(() => null);
-    if (now && now.updatedAt === n.updatedAt && takeableAt(now, c) !== null) {
+    // (a read that failed counts as left: woken again later rather than only on the next change)
+    const now = await h.get(id).catch(() => n);
+    if (now.updatedAt === n.updatedAt && takeableAt(now, c) !== null) {
       const tries = (notBefore.get(id)?.tries ?? 0) + 1;
       notBefore.set(id, { at: Date.now() + backoffS(tries, c.retryS) * 1000, tries, version: n.updatedAt });
     }
@@ -508,7 +509,7 @@ export async function runJobs(c: JobsConfig): Promise<number> {
           arm();
           void drain();
         } else if (e.type === "upsert" && e.note) { consider(e.note); void drain(); }
-        else if (e.type === "remove" && e.id) known.delete(e.id);
+        else if (e.type === "remove" && e.id) { known.delete(e.id); notBefore.delete(e.id); }
       };
       ws.onclose = (ev) => { clearInterval(ping); resolve({ code: ev.code, opened }); };
       ws.onerror = () => {};

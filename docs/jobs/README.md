@@ -33,6 +33,8 @@ parachute jobs run --hub http://127.0.0.1:1939 --vault languages --token-file ~/
   (the key file among it). The runner keeps the key and every `PARACHUTE_*` setting out of its environment and
   checks everything it prints. That bounds what a model's answer can do. For a command you don't trust, run it as
   another user (`sudo -u`, a container) inside your command. A timeout ends the command's whole process group.
+- **Running one again.** To have a finished job run again, set it back to `waiting` and clear `result`: a job
+  whose `result` already names the record its command makes is taken as having made it.
 - **Failures.** A nonzero exit, a timeout (`--timeout`, default 300 s) or output it refuses is a failed try. The job
   goes back to `waiting` with `after` set (`--retry-after`, 30 s, then four times longer each try) and the reason in
   `note`. After `--attempts` tries (default 3) it is `failed`. A refusal that trying again won't change (a 4xx) fails it at
