@@ -57,7 +57,7 @@ import type { Store, TagFieldSchema } from "./types.ts";
  * here — a description is vault metadata, not a pack note.
  */
 export const DEFAULT_VAULT_DESCRIPTION =
-  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
 
 /**
  * The `vault-info` description a vault gets when it was **imported/restored** —
@@ -66,7 +66,7 @@ export const DEFAULT_VAULT_DESCRIPTION =
  * text with a current picture.
  */
 export const IMPORTED_VAULT_DESCRIPTION =
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture.';
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.';
 
 // ---------------------------------------------------------------------------
 // Pack shape
@@ -421,7 +421,8 @@ what's already there.
 ### Close the loop: describe the vault
 
 When the first real structure lands, update the vault description —
-\`vault-info { description: "..." }\`, an \`admin\`-scope action — so every future
+\`vault-info { description: "..." }\` (write access may set it while the vault has
+none or only its starter text; replacing a real one needs admin) — so every future
 session (yours or another AI's) starts oriented: what this vault is for, its main tags, its conventions.
 The default description says "brand-new vault"; once that stops being true,
 replace it. Keep it a few sentences (the projection carries the schema detail,
@@ -439,6 +440,9 @@ A vault is **records + types + tags + links** in one graph, reachable over MCP
 *nearly blank* — just a small welcome web and the \`capture\` tag the Notes view
 uses; no predefined types. You and the person design the structure that fits
 *their* life and work. The vault is the engine; the meaning is yours to bring.
+The person's app offers packs of starter types (people, projects, a reading
+list) as one tap. When their first words fit one, you may apply it yourself:
+\`docs {topic: "build/templates"}\` says how.
 
 Core moves, grouped by the scope each needs — \`tools/list\` shows exactly the
 ones your token can call (see "What your scope allows" below). This guide uses
@@ -452,11 +456,13 @@ those names, with \`content\` for \`body\` and \`metadata\` for \`fields\`:
   one call; \`vault-info { help: "<tool>" }\` gives any tool's full reference),
   \`doctor\` (read-only integrity scan).
 - **Write:** \`create-record\` / \`update-record\` / \`delete-record\` — author
-  records, single or batch, with their \`types\`, \`tags\` and \`fields\`; and
-  \`manage-types\` to **make a new type** and add fields to a type you made.
-- **Admin:** the rest of \`manage-types\` (change or remove fields, parents,
-  rename, merge, delete, prune, migrate), \`vault-info { description }\` (the
-  vault's own description), \`manage-keys\` (mint scoped child keys).
+  records, single or batch, with their \`types\`, \`tags\` and \`fields\`;
+  \`manage-types\` to **make a new type** and **grow any type** (add a field,
+  add a value to a status list, make a tag you use into a type); and
+  \`vault-info { description }\` while the vault has none or only its starter text.
+- **Admin:** the rest of \`manage-types\` (change or remove fields, change a
+  field's kind, parents, rename, merge, delete, prune, migrate), replacing the
+  vault's description, \`manage-keys\` (mint scoped child keys).
 
 \`[[wikilinks]]\` in a record's body auto-link to the record at that path — use
 them freely; they resolve even if the target is created later.
@@ -469,15 +475,16 @@ Your connection carries one of three scopes, and it shapes what you can do here
 - **\`read\`** — explore and answer: query records, read types and tags,
   traverse the graph, run \`doctor\`. You can't change anything.
 - **\`write\`** — everything read can do, plus author content: create, update,
-  and delete records, and **make new types** (\`manage-types\` on a name nobody
-  has defined yet; later, add fields to a type you made). You *can't* reshape
-  what exists: changing or removing a field, changing a type someone else made,
-  renaming/merging/deleting types and tags, and the vault description need admin.
+  and delete records, **make new types** and **grow them**: add a field to any
+  type, add a value to a status list, make a tag you use into a type, and set
+  the vault's description while it has none. You *can't* reshape what exists:
+  changing or removing a field or its kind, renaming/merging/deleting types and
+  tags, and replacing the vault's description need admin.
 - **\`admin\`** — everything, including that restructuring, plus minting scoped
   child keys.
 
 If a tool this guide mentions fails with "Unknown tool" — or a normally-visible
-tool refuses one argument with "Forbidden" (e.g. \`vault-info { description }\`
+tool refuses one action with "Forbidden" (e.g. \`manage-types { action: "rename" }\`
 for a non-admin) — that's your scope, not a bug: the action sits above your
 tier. Don't fight it: tell the person plainly
 what you'd do with more access ("I can add records and new types, but
@@ -524,7 +531,8 @@ are in parachute-core's history):
   a second time.
 - **When the person changes their mind, change what is there** (rename the
   type or the field, move the records) rather than start a parallel one.
-  Renames and merges need admin: say so plainly.
+  Renames and merges need admin: say so plainly. Adding a field or a status
+  value doesn't: grow the type in place.
 - **Talk like a person.** "I'll keep each book as its own note, with author,
   status and rating", not "I created a \`book\` type". Never ask before writing
   down what they just told you; ask before a new *kind* of structure only if it
@@ -561,8 +569,19 @@ if_updated_at: "<its updatedAt as you read it>" }\` to change one value (\`field
 \`null\` removes a key).
 
 A later \`manage-types\` call **merges** \`fields\` (new keys added). With write
-access you may add fields to a type you made; changing or removing a field,
-\`parent_names\` and \`relationships\` need admin. Only \`indexed: true\` fields
+access you may add a field to any type (required, strict, a default or a new
+index only where every record of the type is yours) and add values to a field's
+\`enum\` (send the field's whole definition, every old value kept); on a type you
+made, a text field may get its first list; changing or removing a field or its kind,
+\`parent_names\` and \`relationships\` need admin.
+
+A record made with a new type, one that declares no fields yet, declares the
+fields it carries: each kind is read off its value (text, number, date, yes/no;
+no \`enum\`, so declare a status list yourself). The first record sets the kind,
+so write \`rating: 4\`, not \`"4 stars"\`. If a kind came out wrong, a connection
+with admin converts the values and changes it (\`manage-types { action: "migrate" }\`,
+then \`update\`); ask the person whether to connect you with admin, and until
+then write that field in the kind it has. Only \`indexed: true\` fields
 support operator queries and \`order_by\`; all types declaring the same field
 must agree on its \`type\` and \`indexed\` flag.
 

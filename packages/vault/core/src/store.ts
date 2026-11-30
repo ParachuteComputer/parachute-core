@@ -70,6 +70,8 @@ import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js"
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
 import { isSkillTags, skillTypeNames } from "./skills.js";
+import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
+import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
 
 /**
  * Normalize a `type: "reference"` field value (scalar OR array — see
@@ -1638,6 +1640,35 @@ export class BunSqliteStore implements Store {
 
   async recordedTypeNames() {
     return recordedTypeNames(this.db);
+  }
+
+  /**
+   * After a write that named `types` (T-476 call 4, type-declare.ts): each of `names` that is a type declaring no
+   * fields yet declares the fields its records carry, kinds read off their values, and `writer` (the write's stamp)
+   * becomes its maker when nobody had defined it. Returns what it declared, per
+   * type. Never fails the write that called it: a declaration the vault refuses is skipped.
+   */
+  async declareFieldsOfNewTypes(names: readonly string[], writer?: { by: string | null; via: string | null } | null): Promise<DeclaredFields[]> {
+    const done: DeclaredFields[] = [];
+    for (const raw of new Set(names)) {
+      const name = stripTagHash(raw);
+      if (!declaresFromRecords(this.db, name)) continue;
+      const fields = fieldsFromRecords(this.db, name);
+      if (Object.keys(fields).length === 0) continue;
+      // The writer whose record defines the type is its maker, as if it had called manage-types (type-write.ts): it
+      // may then give a field its status list. Only when nobody had defined it.
+      const wasUndefined = typeIsUndefined(this.db, name);
+      try {
+        await this.upsertTagRecord(name, { fields });
+        stampTypeCreator(this.db, name, writer ?? null, wasUndefined);
+        done.push({ type: name, fields: Object.fromEntries(Object.entries(fields).map(([f, spec]) => [f, spec.type])) });
+      } catch (err) {
+        // e.g. an index the vault has no room for: the type stays as it was, and the write stands. Said in the log by the
+        // error's kind only: a type's name can be personal, and a door's logs may be collected.
+        console.warn(`[vault] a new type's fields were not declared: ${(err as { error_type?: string; name?: string })?.error_type ?? (err as Error)?.name ?? "error"}`);
+      }
+    }
+    return done;
   }
 
   /**

@@ -1,0 +1,143 @@
+/**
+ * A new type takes the fields its records carry (T-476 call 4, Aaron 11-30).
+ *
+ * A type made by naming it (`create-record {types: ["book"], fields: {author: "…", rating: 5}}`) used to declare no
+ * fields: a cheap model made 87 types and declared 25, and nothing said to it changed that (structsims RESULTS.md).
+ * A declared field is a column and a control in the person's app and a name the next AI sees. So when a write names a
+ * type that declares no fields yet, the vault declares the fields its records carry, each field's kind read off its
+ * values: text, number, date (`YYYY-MM-DD`, or an ISO time) or yes/no. Nothing else is guessed: no list of values
+ * (`enum`: the AI or the person declares a status list), no required, strict or index, no lists or objects.
+ *
+ * The first record sets a field's kind ("4 stars" makes `rating` text). A write connection may add fields but not
+ * change a kind (type-write.ts `KIND_FIX` says how to correct one). A field whose records disagree (5 and "4 stars")
+ * is left undeclared, as is one another type declares with a kind these values don't fit; where another type
+ * declares the field and the values fit, its kind (and index) is followed, since one field name is one kind of value
+ * across the vault.
+ *
+ * Callers: every write that names `types`, after the write (and markTypes): core mcp.ts (create-note/update-note
+ * and so create-record/update-record), the box's REST notes and records, Cloud's REST notes. Not for a tag-scoped
+ * writer: types sit above every tag scope, so a scoped writer's types stay the admin's to define.
+ */
+import type { Database } from "bun:sqlite";
+import { getTagRecord, listTagSchemas, type TagFieldSchema } from "./tag-schemas.js";
+import { hasSkillType } from "./skills.js";
+import { reservedType } from "./app-links.js";
+
+/** How many of the type's records are read (newest first). A new type has one or a few. */
+const SAMPLE = 50;
+
+const PLAIN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+const DATE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+type Kind = "string" | "number" | "date" | "boolean";
+
+/** The kind a single value reads as, or null when it says nothing (null) or isn't one of the four (a list, an object). */
+export function kindOfValue(v: unknown): Kind | null {
+  if (typeof v === "boolean") return "boolean";
+  if (typeof v === "number") return Number.isFinite(v) ? "number" : null;
+  if (typeof v === "string") return DATE.test(v.trim()) && !Number.isNaN(Date.parse(v.trim().slice(0, 10))) ? "date" : "string";
+  return null;
+}
+
+/** Does a value of kind `k` fit a field another type declared as `type`? */
+function fits(k: Kind, type: string, values: unknown[]): boolean {
+  if (type === k) return true;
+  if (type === "integer") return k === "number" && values.every((v) => Number.isInteger(v));
+  if (type === "string") return k === "date"; // a date is text too; the other type's kind wins
+  return false;
+}
+
+/** Is `name` a type whose fields the vault may declare from its records? */
+export function declaresFromRecords(db: Database, name: string): boolean {
+  if (!name || name.startsWith("_") || hasSkillType([name]) || reservedType(name) || name.toLowerCase() === "guide") return false;
+  const t = getTagRecord(db, name);
+  return !!t && t.kind === "type" && Object.keys(t.fields ?? {}).length === 0;
+}
+
+/**
+ * The fields to declare on `name`, read off its newest records. Empty when its records carry none, or every field
+ * is left out (see the module comment).
+ */
+export function fieldsFromRecords(db: Database, name: string): Record<string, TagFieldSchema> {
+  const rows = db
+    .prepare(
+      "SELECT n.metadata AS metadata FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ? ORDER BY n.created_at DESC LIMIT ?",
+    )
+    .all(name, SAMPLE) as { metadata: string | null }[];
+  const seen = new Map<string, { kinds: Set<Kind>; values: unknown[]; other: boolean }>();
+  for (const r of rows) {
+    let m: unknown;
+    try {
+      m = JSON.parse(r.metadata ?? "{}");
+    } catch {
+      continue;
+    }
+    if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+    for (const [field, value] of Object.entries(m as Record<string, unknown>)) {
+      // Plain names only (`status`, `due_date`): a name with spaces or punctuation stays an undeclared field.
+      if (!PLAIN.test(field) || field.startsWith("_") || field === "published") continue;
+      if (value === null || value === undefined) continue;
+      const s = seen.get(field) ?? { kinds: new Set<Kind>(), values: [], other: false };
+      const k = kindOfValue(value);
+      if (k) s.kinds.add(k);
+      else s.other = true;
+      s.values.push(value);
+      seen.set(field, s);
+    }
+  }
+  const others = new Map<string, TagFieldSchema>();
+  for (const s of listTagSchemas(db)) {
+    if (s.tag === name) continue;
+    for (const [f, spec] of Object.entries(s.fields ?? {})) if (!others.has(f)) others.set(f, spec);
+  }
+  const out: Record<string, TagFieldSchema> = {};
+  for (const [field, s] of seen) {
+    if (s.other || s.kinds.size === 0) continue;
+    // A date and plain text in one field is text; any other mix is left for the AI or the person.
+    const kinds = s.kinds.size === 2 && s.kinds.has("date") && s.kinds.has("string") ? new Set<Kind>(["string"]) : s.kinds;
+    if (kinds.size !== 1) continue;
+    const k = [...kinds][0]!;
+    const theirs = others.get(field);
+    if (theirs) {
+      if (!fits(k, theirs.type, s.values)) continue;
+      out[field] = { type: theirs.type, ...(theirs.indexed === true ? { indexed: true } : {}) };
+    } else {
+      out[field] = { type: k };
+    }
+  }
+  return out;
+}
+
+/** What a write declared on one type: field name → kind. */
+export interface DeclaredFields {
+  type: string;
+  fields: Record<string, string>;
+}
+
+const WORD: Record<string, string> = { string: "text", number: "number", integer: "whole number", date: "date", boolean: "yes/no" };
+
+/**
+ * Say on the write's reply what the vault declared (MCP): each written note carrying a type that just took fields gets
+ * a `fields_declared` warning, with how to correct a kind the first record set wrong.
+ */
+export function attachDeclaredFields<T>(out: T, declared: DeclaredFields[]): T {
+  if (declared.length === 0) return out;
+  const say = (d: DeclaredFields) => ({
+    code: "fields_declared",
+    type: d.type,
+    fields: d.fields,
+    message: `The type "${d.type}" now declares ${Object.entries(d.fields).map(([f, k]) => `${f} (${WORD[k] ?? k})`).join(", ")}, read off its records. Check each kind now: with write access you can add fields later, not change a kind.`,
+  });
+  const fix = (n: unknown): unknown => {
+    if (Array.isArray(n)) return n.map(fix);
+    if (!n || typeof n !== "object") return n;
+    const o = n as Record<string, unknown>;
+    if (Array.isArray(o.notes)) return { ...o, notes: o.notes.map(fix) };
+    if (typeof o.id !== "string" || !Array.isArray(o.tags)) return n;
+    const mine = declared.filter((d) => (o.tags as unknown[]).includes(d.type));
+    if (mine.length === 0) return n;
+    return { ...o, warnings: [...(Array.isArray(o.warnings) ? o.warnings : []), ...mine.map(say)] };
+  };
+  return fix(out) as T;
+}

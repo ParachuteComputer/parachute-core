@@ -748,6 +748,8 @@ export interface Store {
    * portable export uses it to keep a promoted type that is also a parent.
    */
   recordedTypeNames(): Promise<Set<string>>;
+  /** T-476 call 4 (type-declare.ts): a type that declares no fields yet declares the fields its records carry. */
+  declareFieldsOfNewTypes(names: readonly string[], writer?: { by: string | null; via: string | null } | null): Promise<{ type: string; fields: Record<string, string> }[]>;
   /**
    * Partial upsert. Any patch field left undefined is preserved; pass
    * null to clear. Touching `parent_names` invalidates the tag-hierarchy

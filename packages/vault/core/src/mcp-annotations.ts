@@ -7,8 +7,8 @@
  * rather than generous: a client may skip asking for a read-only tool, so a tool is read-only only if no call this
  * connection may make can change the vault. `create-*` can overwrite (`if_exists: "replace"`), so it counts as
  * destructive. Two tools reach further with the connection's level, so their hints depend on it (`BY_LEVEL`):
- * `vault-info` sets the vault's description for an admin (text every AI connection's instructions carry), and
- * `attachment-url` uploads for a writer; below that, each only reads.
+ * `vault-info` sets the vault's description (text every AI connection's instructions carry): a writer one the vault
+ * lacks (T-476, 11-30), an admin any; and `attachment-url` uploads for a writer; below that, each only reads.
  *
  *   readOnlyHint     no call changes the vault
  *   destructiveHint  (changes only) a call can overwrite or remove what was there
@@ -74,16 +74,23 @@ export type McpLevel = "read" | "write" | "admin";
 
 /** Where a tool's reach depends on the level, the hints at the levels that differ from its entry above. */
 export const BY_LEVEL: Readonly<Record<string, Partial<Record<McpLevel, McpToolAnnotations>>>> = {
-  // `description` (admin only) replaces the vault's description; the same call again changes nothing more.
-  "vault-info": { admin: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
+  // `description`: a writer may set one the vault lacks (it overwrites nothing); an admin replaces it. The same call
+  // again changes nothing more.
+  "vault-info": {
+    write: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    admin: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
   // A reader is refused the upload, so it can only download.
   "attachment-url": { read: READ },
 };
 
 /**
  * A tool's annotations for a connection at `level`, or the cautious default for a name the table doesn't know (a
- * change that can overwrite).
+ * change that can overwrite). `describes`: may this connection set the vault's description now? A tag-scoped key never
+ * may, and a writer only while the vault has none (type-write.ts writeMaySetVaultDescription); when it may not,
+ * vault-info only reads for it, so a client needn't ask before each call (T-456).
  */
-export function toolAnnotations(name: string, level: McpLevel): McpToolAnnotations {
+export function toolAnnotations(name: string, level: McpLevel, describes = level !== "read"): McpToolAnnotations {
+  if (!describes && name === "vault-info") return TOOL_ANNOTATIONS[name]!;
   return BY_LEVEL[name]?.[level] ?? TOOL_ANNOTATIONS[name] ?? CHANGE;
 }

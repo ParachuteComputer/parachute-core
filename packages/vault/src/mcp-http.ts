@@ -18,6 +18,8 @@
 import { NOTE_TOOL_NAMES } from "../core/src/mcp-records.ts";
 import { recordErrorData } from "../core/src/mcp-surface.ts";
 import { toolAnnotations } from "../core/src/mcp-annotations.ts";
+import { writeMaySetVaultDescription } from "../core/src/type-write.ts";
+import { readVaultConfig } from "./config.ts";
 import { mcpCallResult } from "../core/src/mcp-result.ts";
 import { internalRefusal, refusalOfError, refusalResult, unknownToolRefusal, type McpRefusal } from "../core/src/mcp-refusal.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -205,10 +207,11 @@ export function toolSurface(
     hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t)),
   );
 
-  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). A tag-scoped admin
-  // can't set the vault-wide description, so for the hints it counts as a writer.
+  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). Whether it may set
+  // the vault's description now (toolAnnotations' `describes`): never with a tag scope; a writer while there is none.
   const tagScoped = (auth.scoped_tags?.length ?? 0) > 0;
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") && !tagScoped ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
+  const describes = !tagScoped && (level === "admin" || (level === "write" && writeMaySetVaultDescription(readVaultConfig(vaultName)?.description, "a description")));
   // The level that decides what is listed (a tag-scoped admin sees manage-keys): what an unknown tool's refusal says
   // the caller has (T-476), so it never tells an admin to ask for admin.
   const listed = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
@@ -229,7 +232,7 @@ export function toolSurface(
         name: t.name,
         description: t.description,
         inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
-        annotations: toolAnnotations(t.name, level), // T-456: a client can tell a read from a change (mcp-annotations.ts)
+        annotations: toolAnnotations(t.name, level, describes), // T-456: a client can tell a read from a change (mcp-annotations.ts)
       })),
       ...(await approved()).map((a) => {
         const t = openTool(a, vaultName);

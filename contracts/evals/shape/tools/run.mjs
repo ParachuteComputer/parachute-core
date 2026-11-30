@@ -16,6 +16,7 @@ try { hub(slot, 'stop'); } catch {}
 hub(slot, 'start', core);
 if (A.empty) { const all = await call(slot, 'query-records', { limit: 100 }); for (const r of (Array.isArray(all) ? all : all.records ?? [])) await call(slot, 'delete-record', { id: r.id }); }
 let seeded = 0; if (S.seed === 'messy') seeded = await seedMessy(slot);
+if (A.describe) await call(slot, 'vault-info', { description: A.describe });
 if (A.starter) for (const [tag, def] of Object.entries(A.starter)) await call(slot, 'manage-types', { tag, ...def });
 fs.writeFileSync(`${dir}/snap-d0.json`, JSON.stringify(await snapshot(slot)));
 const work = `${SCRATCH}/work/${arm}-${sid}-${model}-${rep}`; fs.mkdirSync(work, { recursive: true }); const cfg = `${work}/mcp.json`; mcpConfig(slot, level, cfg);

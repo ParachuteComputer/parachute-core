@@ -278,9 +278,10 @@ describe("tools/list annotations follow the caller's level", () => {
     return res.result.tools.find((t: { name: string }) => t.name === "vault-info")?.annotations;
   }
 
-  test("an admin's vault-info is a change; a tag-scoped admin's, like a writer's, is read-only", async () => {
+  test("an admin's vault-info is a change, and a writer's (it may set a missing description, T-476); a tag-scoped key's is read-only", async () => {
     expect((await vaultInfoHints(fullAuth()))?.readOnlyHint).toBe(false);
     expect((await vaultInfoHints({ ...fullAuth(), scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
-    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] }))?.readOnlyHint).toBe(true);
+    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] }))?.readOnlyHint).toBe(false);
+    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"], scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
   });
 });

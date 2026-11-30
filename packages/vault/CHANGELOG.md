@@ -7,6 +7,23 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **Write access widens types; it never narrows them (T-476, Aaron 11-30).** Over MCP `manage-types` and REST
+  `PUT /api/types/:name`, a write credential with no tag scope may now, on any type: add a field (on a type it didn't
+  make, nothing that binds the person's records: `required`, `strict`, a `default` or a new index only where every
+  record of the type is the caller's; never `published` or a `_` name), add values to a field's `enum` (every old value kept), give a type a
+  description it lacks, and make a plain tag some record carries into a type (`kind: "type"`, no fields in that call).
+  It may set the vault's description (MCP `vault-info {description}`, REST `PATCH /api/vault`) while the vault has
+  none or only its starter text. Removing or changing a field, changing its kind, dropping an `enum` value, replacing
+  a description, parents, relationships, rename, merge, delete, prune and migrate stay admin; a refused kind change says
+  how to correct one. `PUT /api/tags/:name` stays admin. `vault-info` is no longer read-only for a writer in its MCP
+  annotations (a tag-scoped key's still is). Contract: `docs/contracts/write-defines-types.md`; pinned by
+  `contracts/suites/door/grow.test.ts` on both doors.
+- **The brief's Shape block says a new type's first record sets each field's kind, and that `manage-types` adds a
+  field or a status value (T-476).** Paid for in the 800-token budget by the coordinates block no longer repeating the
+  vault's name (it is in the first line) and the Quick orientation heading losing its parenthesis. Getting Started and
+  the vault-guide skill say the same at length, with how to correct a kind, and Getting Started says the person's app
+  offers packs of starter types that the AI may apply when the person's first words fit one.
+
 - **Starter notes: one question, never the words; no console (T-476 picks).** Getting Started no longer offers a
   "custom surface" (the Surface Starter pack stays, opt-in): a screen lives in the Parachute app or in the chat, and
   when it isn't clear the AI asks "Should this live here in our chat, or in your Parachute app?", the app first for
@@ -29,6 +46,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   person saw "Not saved". The recipe's write line now says so.
 
 ### Added
+- **A new type declares the fields its records carry (T-476 call 4).** When a write names a type that declares no
+  fields yet, the vault declares the fields its records carry, each kind read off the values: text, number, date or
+  yes/no (`core/src/type-declare.ts`). No `enum`, required, strict or index is guessed; a field whose values disagree
+  is left out; where another type declares the field, its kind is followed if the values fit. The MCP reply says what
+  was declared (`fields_declared` on the record's `warnings`). Not for a tag-scoped writer.
 - **Who wrote it, in words (T-476 picks).** A door may sign a key's plain name into its token (top-level `key_label`:
   the app's name as the person approved it, "Claude"); the hub does for every approved app. The vault keeps each key's
   name and kind (`key_names`, additive, no schema number) on the writes it makes, and `GET /api/writers` lists them

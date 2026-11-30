@@ -40,7 +40,9 @@ describe("the vault over MCP", () => {
           fp(`mcp/${level}.tool.${t.name}.present`, true);
           fp(`mcp/${level}.tool.${t.name}.schema`, sha(t.inputSchema));
           fp(`mcp/${level}.tool.${t.name}.words`, sha(String(neutral(t.description ?? ""))));
-          fp(`mcp/${level}.tool.${t.name}.hints`, t.annotations ?? null);
+          // A writer's vault-info hint follows the vault's state (may it set the description now?), which other files
+          // change: door/annotations.test.ts pins both states, so it is no fact here.
+          if (!(level === "write" && t.name === "vault-info")) fp(`mcp/${level}.tool.${t.name}.hints`, t.annotations ?? null);
         }
         const init: any = (c.client as any).getServerVersion?.() ?? null;
         fp(`mcp/${level}.server.name`, init?.name ?? null);

@@ -208,7 +208,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "vault-info": {
-    description: "The vault's description, types and their fields, indexed fields, and counts (`include_stats`). `help: \"<tool>\"` returns a tool's full reference. Admins may set `description`.",
+    description: "The vault's description, types and their fields, indexed fields, and counts (`include_stats`). `help: \"<tool>\"` returns a tool's full reference. `description` sets it.",
     inputSchema: obj({ include_stats: bool(), help: str("A tool name"), description: str() }),
   },
 

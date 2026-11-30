@@ -724,7 +724,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_audio_retention` | 400 | `field`, `got`, `hint` | `config.audio_retention` isn't one of `keep`, `until_transcribed`, `never`. |
 | `invalid_auto_transcribe` | 400 | `field`, `got`, `hint` | `config.auto_transcribe.enabled` isn't a boolean. |
 | `invalid_search_auto_hybrid` | 400 | `field`, `got`, `hint` | `config.search.auto_hybrid` isn't `true`, `false` or `null`. A `PATCH` body carrying `config.search` from a non-admin is `403 insufficient_scope`. |
-| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` (any value, `null` included) and the token lacks admin for this vault. |
+| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault, unless it sets a description the vault lacks (or replaces only its starter text) with write (T-476). |
 | `tag_scope_violation` | 403 | `scoped_tags` | The token is tag-scoped. Description and config are vault-wide, so a tag-scoped token can't PATCH here at any verb. |
 
 ### Storage upload/serve
@@ -963,9 +963,9 @@ A person's own field names are never renamed (a field called `content` stays `co
   MCP `list-types`; `?include_schema=true` adds each one's fields and parents. **`GET /api/types/{name}`** (or
   `?name=`) — one in full, as `list-types {name}`. **`PUT` / `DELETE /api/types/{name}`**, `POST /api/types/merge`
   and `POST /api/types/{name}/rename` are `/api/tags`' writes under the new name, and need `vault:admin`, with one
-  exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and add fields to a
-  type the same credential made, as MCP `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}`
-  stays admin.
+  exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and widen any type
+  (a field, values added to a field's list, a description it lacks, a plain tag in use made a type), as MCP
+  `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}` stays admin.
   `/api/tags` keeps its 0.8 shape (no `kind`) through 0.9.
 
 **`/api/notes` is leaving.** It answers as before through 0.9, and every answer (success or error) carries
@@ -2704,15 +2704,17 @@ stayed vault-wide and named hidden tags and note ids). The same holds for the
 bare vault root, `/.parachute/usage` counts, MCP `vault-info`
 `include_stats` and the counts line of the MCP connect-time instructions.
 
-#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config`, `vault:admin` for `description` and `config.search`
+#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config` and a first `description`, `vault:admin` to replace one and for `config.search`
 Update the description and/or nested `config` fields. Only the fields you
 pass are changed; omitted fields are left alone.
 
-- A body carrying `description` (any value, `null` included) needs
-  `vault:admin`, the same rule as MCP `vault-info`: the description is the
-  text every MCP `initialize` hands every AI connection, so editing it is
-  curation. A write token gets `403 insufficient_scope` with
-  `required_scope: "vault:admin"` and nothing in the body is applied.
+- A body carrying `description` needs `vault:admin`, the same rule as MCP
+  `vault-info`: the description is the text every MCP `initialize` hands every
+  AI connection, so editing it is curation. One exception (T-476, 11-30): a
+  write token may set a non-empty description while the vault has none, or has
+  only the starter text a new or imported vault is given. Otherwise a write
+  token gets `403 insufficient_scope` with `required_scope: "vault:admin"` and
+  nothing in the body is applied.
 - A body with only `config` needs `vault:write` (the Notes app sets
   `config.audio_retention` with a read+write token).
 - A body carrying `config.search` needs `vault:admin` too (a write token gets
@@ -3066,7 +3068,7 @@ enforced inside the MCP layer; the same `vault:read` / `vault:write` /
 |---|---|
 | `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `request-attachment-download`¹ |
 | `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹, `add-attachment`² |
-| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update) |
+| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update; write may set one the vault lacks, T-476) |
 
 ¹ Conditionally appended (vault#611) — present only when the door wires an
 attachment-ticket provider. Always true on bun's server and on cloud. See

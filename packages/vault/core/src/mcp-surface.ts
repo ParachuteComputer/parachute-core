@@ -34,7 +34,7 @@ import {
 } from "./mcp-short.js";
 import { refuseTypesInTags } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeWriter } from "./type-write.js";
+import { stampTypeCreator, typeIsUndefined, writeTypeProblem, WRITE_MAY, type TypeWriter } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
@@ -155,8 +155,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
       name,
       description: spec.description,
       inputSchema: spec.inputSchema,
-      // The least any action needs; each action re-checks its own verb below. manage-types: write may define a new
-      // type (T-476, type-write.ts), so a write session lists it; every other action stays admin.
+      // The least any action needs; each action re-checks its own verb below. manage-types: write may widen types
+      // (T-476, type-write.ts), so a write session lists it; every other action stays admin.
       requiredVerb: name === "manage-types"
         ? "write"
         : folded.map((t) => (t!.requiredVerb ?? "write") as Verb).sort((a, b) => VERB_RANK[a] - VERB_RANK[b])[0]!,
@@ -174,14 +174,14 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
         const { action: _drop, ...rest } = params;
         const typeName = name === "manage-types" && action === "update" && typeof rest.tag === "string" ? stripTagHash(rest.tag) : null;
         if (opts.hasVerb && !opts.hasVerb(verb)) {
-          // Write access may define a new type, and add fields to its own (docs/contracts/write-defines-types.md).
+          // Write access may widen types: a new type, a new field, more values in a list (docs/contracts/write-defines-types.md).
           const writeMay = typeName !== null && verb === "admin" && opts.hasVerb("write");
           const problem = writeMay ? writeTypeProblem(opts.db, typeName, rest, opts.writer ?? null, opts.tagVisible !== undefined) : null;
           if (problem && !problem.needsAdmin) {
             throw Object.assign(new Error(`${name}: ${problem.message}`), { error_type: "invalid_query", field: "tag" });
           }
           if (!writeMay || problem) {
-            const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? " With write access you can make a new type, and add fields to a type you made (action update)." : "";
+            const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY.replace(/\.$/, "")} (action update).` : "";
             // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.
             throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`), {
               error_type: "insufficient_scope",
