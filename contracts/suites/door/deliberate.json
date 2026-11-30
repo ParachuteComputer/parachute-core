@@ -338,8 +338,29 @@
         "personal"
       ],
       "status": "drift",
-      "owner": "T-476 sharing (cloud twin needs key sign-in at identity, SPEC-1.0-grants §8)",
-      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend read the invite (`POST /account/invites/look`) and accept it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Cloud and the personal door have no key sign-in for a second person yet, so they have neither (app docs/design/SHARING.md)."
+      "owner": "T-476 sharing: Cloud shares by email (share-by-email); key invites at the account door are the box's",
+      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): a person who links a key to their Cloud account accepts as that account. A personal door has no second person yet: its gate (invited addresses only) comes before any guest."
+    },
+    {
+      "id": "share-by-email",
+      "keys": [
+        "has/share-by-email",
+        "share-by-email/*"
+      ],
+      "between": [
+        "box",
+        "cloud"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
+      "lacks": [
+        "box",
+        "personal"
+      ],
+      "status": "deliberate",
+      "owner": "T-476 sharing (Aaron's five calls, 11-30): Cloud first, then the personal door after its gate",
+      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door is closed to strangers only because it sends no mail, so it refuses these routes until its gate (invited addresses only) is built."
     },
     {
       "id": "add-attachment",

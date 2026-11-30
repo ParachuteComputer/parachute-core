@@ -110,6 +110,7 @@
 {"key":"has/records-over-rest","value":true}
 {"key":"has/revision-key-kind","value":true}
 {"key":"has/share-a-vault","value":true}
+{"key":"has/share-by-email","value":false}
 {"key":"has/sign-in-keys-on-the-account-door","value":false}
 {"key":"has/skill-guard","value":true}
 {"key":"has/skills-extension","value":true}
