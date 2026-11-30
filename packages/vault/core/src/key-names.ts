@@ -11,7 +11,7 @@
  * reads or writes the table, and a vault rolled back to one keeps its rows for when it comes forward.
  */
 import type { Database } from "bun:sqlite";
-import { keyVia, type StampKey } from "./write-stamp.js";
+import { keyVia, kindOfVia, type StampKey } from "./write-stamp.js";
 
 export interface KeyName {
   via: string;
@@ -27,6 +27,17 @@ export function rememberWriter(db: Database, key: StampKey, label: string | null
   let m = WRITERS.get(db);
   if (!m) WRITERS.set(db, (m = new Map()));
   m.set(keyVia(key.name), { name: label, kind: key.kind });
+}
+
+/**
+ * The kind of the key behind `via` for a revision this vault writes (`note_versions.via_kind`): the kind its own
+ * request's token named in this vault, else the process-wide one a door remembered (write-stamp.ts kindOfVia; on a door
+ * whose key names are unique only per account that map can hold another account's key of the same name, so the vault's
+ * own comes first).
+ */
+export function kindForWrite(db: Database, via: string | null | undefined): string | null {
+  if (typeof via !== "string") return null;
+  return WRITERS.get(db)?.get(via)?.kind ?? kindOfVia(via);
 }
 
 export function ensureKeyNames(db: Database): void {

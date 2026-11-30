@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { initSchema, unnumberedStepsDone } from "./schema.js";
-import { parseKeyLabel } from "./write-stamp.js";
+import { parseKeyLabel, rememberKeyKind } from "./write-stamp.js";
 
 describe("parseKeyLabel", () => {
   it("keeps a plain name", () => {
@@ -61,6 +61,15 @@ describe("key_names", () => {
     await other.createNote("theirs", { path: "kn/theirs", actor: "u2", via: "key:kn-app" });
     expect((await store.listKeyNames()).map((k) => k.name)).toEqual(["Claude"]);
     expect((await other.listKeyNames()).map((k) => k.name)).toEqual(["Someone else's app"]);
+  });
+
+  it("a revision's kind is its own vault's key's, not another vault's key of the same name", async () => {
+    // another account's key of the same name authenticated last, in the same process (the door's process-wide map)
+    rememberKeyKind({ name: "kn-app", kind: "agent" });
+    const n = await store.createNote("v1", { path: "kn/kind", actor: "u1", via: "key:kn-app" });
+    await store.updateNote(n.id, { content: "v2", actor: "u1", via: "key:kn-app" });
+    const v = db.prepare("SELECT via_kind FROM note_versions WHERE note_id = ?").all(n.id) as { via_kind: string | null }[];
+    expect(v.map((r) => r.via_kind)).toEqual(["app"]);
   });
 
   it("a write that rolls back leaves no name behind", async () => {

@@ -14,7 +14,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { encodeDelta, applyDeltaBytes } from "./delta.js";
 import { isWhole, isDelta, wholeText, deltaBytes, wholeSql, BlobDecodeError, type StoredContent } from "./blob-codec.js";
-import { kindOfVia } from "./write-stamp.js";
+import { kindForWrite } from "./key-names.js";
 import { transaction } from "./txn.js";
 import { refreshCompactState } from "./history-compact-state.js";
 
@@ -227,7 +227,7 @@ export function captureVersion(
       new Date().toISOString(),
       opts.actor,
       opts.via,
-      kindOfVia(opts.via),
+      kindForWrite(db, opts.via),
       size,
       prior.created_at,
     );
@@ -254,7 +254,7 @@ export function captureVersion(
     new Date().toISOString(),
     opts.actor,
     opts.via,
-    kindOfVia(opts.via),
+    kindForWrite(db, opts.via),
     opts.op,
     size,
     prior.created_at,
@@ -315,7 +315,7 @@ export function appendRestoreMarker(
     new Date().toISOString(),
     attr.actor,
     attr.via,
-    kindOfVia(attr.via),
+    kindForWrite(db, attr.via),
     noteId,
     tombstone.version_ix,
   );
