@@ -7,6 +7,12 @@ the wire-level detail.
 
 ## Unreleased
 
+**`upgrade --check` names the tags you used as types.** A 0.8 tag with fields becomes a type; one you used as a type
+but never gave fields (say `meeting` or `idea`) stays a plain tag, and every query by tag still finds it. The check now
+lists each vault's plain tags on 20 or more notes (`look_like_types` in `--json`), the rule `doctor` already uses, with
+the call that makes one a type after upgrading: `manage-types {tag: "meeting", kind: "type"}` (admin). Found by
+simulating the upgrade on vaults shaped like real ones (T-476).
+
 **Jobs on your box: `parachute jobs run`.** An applet can leave a `job` record ("make this word's sound"), and
 `parachute jobs run --kind word-sound --folder Jobs/Languages/ --reach Words/ -- <your command>` takes it as soon as it
 is written. The vault's live query wakes it; there is no timer. It claims the job on the version it read, so two
