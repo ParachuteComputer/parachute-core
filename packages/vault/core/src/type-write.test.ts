@@ -6,7 +6,7 @@
 import { describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
-import { writeTypeProblem, writeMaySetVaultDescription } from "./type-write.js";
+import { writeTypeProblem, writeMaySetVaultDescription, stampTypeCreator, typeCreator } from "./type-write.js";
 import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
 
 const me = { by: "u1", via: "mcp" };
@@ -101,6 +101,19 @@ describe("review round 1: nothing write adds may bind or expose the person's rec
   it("a field named like an Object property is a new field, and a #-name is the same name", () => {
     expect(may({ fields: { constructor: { type: "string" } } })).toBeNull();
     expect(may({ fields: { a: { type: "string" } } }, "#_default")?.needsAdmin).toBe(true);
+  });
+});
+
+describe("review round 2: a write key never becomes the maker of a type the person's records carry", () => {
+  it("stamps only when every record carrying it is the writer's", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('diary', 'type')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'diary')").run(); // n1: the person's
+    stampTypeCreator(db, "diary", me, true);
+    expect(typeCreator(db, "diary")).toBeNull();
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('fresh', 'type')").run();
+    stampTypeCreator(db, "fresh", me, true);
+    expect(typeCreator(db, "fresh")).toEqual(me);
   });
 });
 

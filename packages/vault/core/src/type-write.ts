@@ -136,7 +136,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     for (const [field, spec] of Object.entries(fields)) {
       const sp = (spec ?? {}) as Record<string, unknown>;
       if (sp.required === true || sp.strict === true || sp.default !== undefined || (sp.indexed === true && !indexedElsewhere(db, name, field))) {
-        return needs(`Adding "${field}" to "${name}" as required, strict, indexed or with a default`, ` Records you didn't write carry it: add the field without them.`);
+        return needs(`Adding "${field}" to "${name}" as required, strict, indexed or with a default`, ` That would bind records that aren't all yours (or another type's): add the field without them.`);
       }
     }
     return null;
@@ -222,11 +222,13 @@ function madeBeforeKeysWereNamed(creatorVia: string | null, writerVia: string): 
 }
 
 /**
- * Record who defined a type, once: when it had no creator stamp and no definition before this call. `wasUndefined` is
- * typeIsUndefined read before the write. Never overwrites a stamp.
+ * Record who defined a type, once: when it had no creator stamp and no definition before this call, and no one else's
+ * records carry it. `wasUndefined` is typeIsUndefined read before the write. Never overwrites a stamp.
  */
 export function stampTypeCreator(db: Database, name: string, writer: TypeWriter | null, wasUndefined: boolean): void {
   if (!wasUndefined || !writer || (writer.by === null && writer.via === null)) return;
+  // Not the maker of a type others' records already carry (review round 2): its maker may replace the description.
+  if (othersRecords(db, name, writer)) return;
   db.prepare("UPDATE tags SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
     .run(writer.by, writer.via, name);
 }
