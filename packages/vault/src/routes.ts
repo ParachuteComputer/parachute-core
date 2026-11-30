@@ -1300,7 +1300,7 @@ function parseAggregateParam(url: URL): { aggregate?: AggregateSpec; error?: Res
           code: "INVALID_QUERY",
           error_type: "invalid_query",
           field: "aggregate",
-          hint: `pass ?aggregate[op]=count or ?aggregate[group_by]=<field|tag|folder>&aggregate[op]=<count|sum>[&aggregate[field]=<numeric field>]`,
+          hint: `pass ?aggregate[op]=count or ?aggregate[group_by]=<field|tag>&aggregate[op]=<count|sum>[&aggregate[field]=<numeric field>]`,
         },
         400,
       ),
