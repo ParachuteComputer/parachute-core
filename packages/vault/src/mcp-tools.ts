@@ -8,6 +8,7 @@
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
+import { writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
@@ -398,6 +399,8 @@ export function generateScopedMcpTools(
     // T-476: only an admin key (or the owner's own local session, no auth) adds or changes a skill (core skills.ts).
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
     maySkills: !auth || (hasScopeForVault(auth.scopes, vaultName, "admin") && !scoped),
+    // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
+    declareTypeFields: !scoped,
     ...(ambiguityVisible ? { ambiguityVisible } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
@@ -1307,9 +1310,13 @@ function overrideVaultInfo(
       // as update-tag et al, not content authorship). Without this, a
       // vault:read OR vault:write token could bypass the outer gate by
       // passing `description` to a tool the outer gate considers read-only.
-      if (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+      // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
+      const writeMay = !!auth && auth.scoped_tags === null && hasScopeForVault(auth.scopes, vaultName, "write") &&
+        writeMaySetVaultDescription(config.description, params.description);
+      if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
+        const tail = auth && hasScopeForVault(auth.scopes, vaultName, "write") ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
         throw Object.assign(new Error(
-          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.`,
+          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.${tail}`,
         ), { error_type: "insufficient_scope" });
       }
       // T-419 (audit L3-01): the description is vault-wide (every AI

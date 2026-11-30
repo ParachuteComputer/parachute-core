@@ -1,16 +1,23 @@
 /**
- * Write access may add a new type (T-476; docs/contracts/write-defines-types.md).
+ * What write access may do with types (T-476; docs/contracts/write-defines-types.md).
  *
- * A caller with `write` and not `admin`, and no tag scope, may define a type nobody has defined yet, and add fields to
- * a type it made itself (its creator stamp, `created_by` + `created_via` on the `tags` row, equals the caller's write
- * stamp). Everything else on types stays admin. One rule for both doors: MCP `manage-types {action: "update"}`
- * (mcp-surface.ts) and REST `PUT /api/types/:name`, the record door's (src/routing.ts, src/routes.ts). REST's
- * `PUT /api/tags/:name` stays admin (Prism's compat suite pins it).
+ * A caller with `write` and not `admin`, and no tag scope, may widen the vault's types, never narrow them (Aaron,
+ * 11-30: "a normal connection may grow a type"):
+ *   - define a type nobody has defined yet;
+ *   - add a field to any type (a new name; on a type it didn't make, not required, strict or indexed);
+ *   - add values to a field's list (`enum`), keeping every value it had;
+ *   - give a type a description when it has none (or change its own type's);
+ *   - make a plain tag the vault already uses into a type, with no fields in the same call.
+ * Renames, merges, removals, changing a field's kind or anything else about a field stay admin: those can lose
+ * something. One rule for both doors: MCP `manage-types {action: "update"}` (mcp-surface.ts) and REST
+ * `PUT /api/types/:name`, the record door's (src/routing.ts, src/routes.ts). REST's `PUT /api/tags/:name` stays admin
+ * (Prism's compat suite pins it). The vault's own description: `descriptionWriteProblem` below.
  */
 import type { Database } from "bun:sqlite";
 import { getTagRecord } from "./tag-schemas.js";
 import { DEFAULT_TAG_NAME } from "./tag-hierarchy.js";
 import { hasSkillType } from "./skills.js";
+import { reservedType } from "./app-links.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
 export interface TypeWriter {
@@ -33,7 +40,13 @@ export interface TypeChange {
 export type TypeRefusal = { message: string; needsAdmin: boolean };
 
 /** What write access may do with types, for the refusal's words. */
-export const WRITE_MAY = "With write access you can make a new type, and add fields to a type you made.";
+export const WRITE_MAY = "With write access you can make a new type, add a field to a type, add values to a field's list, give a type a description it lacks, and make a tag you use into a type.";
+
+/**
+ * How to correct a field whose kind is wrong (often set by the first record: "4 stars" made `rating` text), said
+ * where a write caller is refused for changing it.
+ */
+export const KIND_FIX = "To correct a field's kind, the person changes it under Types in their Parachute app, or connects you with admin; until then write the field in the kind it has, or use a new field name.";
 
 function stable(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
@@ -81,7 +94,7 @@ export function typeIsUndefined(db: Database, name: string): boolean {
  * tag-scoped (it may not). Read-only: changes nothing.
  */
 export function writeTypeProblem(db: Database, name: string, change: TypeChange, writer: TypeWriter | null, scoped: boolean): TypeRefusal | null {
-  const needs = (what: string): TypeRefusal => ({ message: `${what} needs admin. ${WRITE_MAY}`, needsAdmin: true });
+  const needs = (what: string, tail = ` ${WRITE_MAY}`): TypeRefusal => ({ message: `${what} needs admin.${tail}`, needsAdmin: true });
   const malformed = (message: string): TypeRefusal => ({ message, needsAdmin: false });
   if (!name) return malformed("A type needs a name: `tag`.");
   if (scoped) return needs("Defining a type with a tag-scoped key");
@@ -98,17 +111,70 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (name === DEFAULT_TAG_NAME || name.startsWith("_")) return needs(`Changing "${name}", which every record inherits from,`);
   // T-476: the skill type's fields and defaults land on every skill (instructions every connected AI may follow).
   if (hasSkillType([name])) return needs(`Defining "${name}", the skill type,`);
-  if (namedAsParent(db, name)) return needs(`Changing "${name}", another type's parent,`);
-  if (typeIsUndefined(db, name)) return null;
+  // A parent's fields reach its children's records: write may widen it like any type, but nothing that binds them.
+  if (typeIsUndefined(db, name) && !namedAsParent(db, name)) return null;
+  const record = getTagRecord(db, name);
   const creator = typeCreator(db, name);
   const own = creator !== null && writer !== null && writer.by !== null && writer.via !== null &&
     creator.by === writer.by && (creator.via === writer.via || madeBeforeKeysWereNamed(creator.via, writer.via));
-  if (!own) return needs(`Changing "${name}", which you didn't make,`);
-  const existing = (getTagRecord(db, name)?.fields ?? {}) as Record<string, unknown>;
+  // A plain tag: write may make it a type when the vault already uses it, with nothing else in the call but a
+  // description (which it may set only if the tag has none). Names the app or the vault keep for themselves don't.
+  if (record && record.kind !== "type") {
+    if (change.kind !== "type") return needs(`Changing "${name}", a plain tag,`);
+    if (reservedType(name) || name.toLowerCase() === "guide") return needs(`Making "${name}", a name the vault keeps for itself, a type`);
+    if (change.fields !== undefined && !empty(change.fields)) {
+      return needs(`Adding fields while making "${name}" a type`, ` Make it a type first (kind: "type" alone), then add the fields in a second call.`);
+    }
+    if (!tagInUse(db, name)) return needs(`Making "${name}", a tag no record carries, a type`);
+    if (change.description !== undefined && !empty(record.description) && stable(change.description) !== stable(record.description)) {
+      return needs(`Changing the description of "${name}"`);
+    }
+    return null;
+  }
+  if (!own && change.description !== undefined && !empty(record?.description) && stable(change.description) !== stable(record?.description)) {
+    return needs(`Changing the description of "${name}", which you didn't make,`);
+  }
+  const existing = (record?.fields ?? {}) as unknown as Record<string, Record<string, unknown>>;
   for (const [field, spec] of Object.entries((change.fields ?? {}) as Record<string, unknown>)) {
-    if (field in existing && stable(existing[field]) !== stable(spec)) return needs(`Changing the field "${field}" of "${name}"`);
+    if (field in existing) {
+      if (stable(existing[field]) === stable(spec)) continue;
+      const widening = enumWidening(existing[field]!, spec);
+      if (widening === true) continue;
+      if (widening === "kind") return needs(`Changing the kind of the field "${field}" of "${name}"`, ` ${KIND_FIX}`);
+      if (widening === "drops") return needs(`Removing a value from the list of "${field}" on "${name}"`, ` To add a value, send the field's whole definition with every value it has and the new one.`);
+      return needs(`Changing the field "${field}" of "${name}"`, ` To add values to its list, send the field's whole definition with every value it has and the new ones.`);
+    }
+    // A new field on a type the caller didn't make (or one whose fields reach another type's records) may not bind
+    // records already there: no `required` or `strict` (their next edit could be refused) and no index (the vault's
+    // index room is the admin's).
+    const s = (spec ?? {}) as Record<string, unknown>;
+    const binds = s.required === true || s.strict === true || s.indexed === true;
+    if (binds && (!own || namedAsParent(db, name))) {
+      return needs(`Adding "${field}" to "${name}" as required, strict or indexed`, ` Add it without them.`);
+    }
   }
   return null;
+}
+
+/** Does any record carry the tag? */
+function tagInUse(db: Database, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM note_tags WHERE tag_name = ? LIMIT 1").get(name);
+}
+
+/**
+ * Is `next` the same field definition as `prev` with values added to its list? true; "drops": a value it had is
+ * missing; "kind": the field's kind changes; false: anything else differs.
+ */
+function enumWidening(prev: Record<string, unknown>, nextRaw: unknown): true | "drops" | "kind" | false {
+  if (!nextRaw || typeof nextRaw !== "object" || Array.isArray(nextRaw)) return false;
+  const next = nextRaw as Record<string, unknown>;
+  if (next.type !== undefined && next.type !== prev.type) return "kind";
+  const { enum: pe, ...prest } = prev;
+  const { enum: ne, ...nrest } = next;
+  if (stable(prest) !== stable(nrest)) return false;
+  if (!Array.isArray(pe) || !Array.isArray(ne)) return false;
+  if (!pe.every((v) => ne.includes(v))) return "drops";
+  return true;
 }
 
 /**
@@ -130,3 +196,16 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
   db.prepare("UPDATE tags SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
     .run(writer.by, writer.via, name);
 }
+
+/**
+ * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none.
+ * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
+ * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
+ */
+export function writeMaySetVaultDescription(current: unknown, next: unknown): boolean {
+  const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
+  return blank(current) && typeof next === "string" && !blank(next);
+}
+
+/** What a write caller is told when it may not change the vault's description. */
+export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none.";

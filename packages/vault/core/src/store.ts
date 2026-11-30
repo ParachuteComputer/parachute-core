@@ -70,6 +70,7 @@ import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js"
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
 import { isSkillTags, skillTypeNames } from "./skills.js";
+import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
 
 /**
  * Normalize a `type: "reference"` field value (scalar OR array — see
@@ -1638,6 +1639,28 @@ export class BunSqliteStore implements Store {
 
   async recordedTypeNames() {
     return recordedTypeNames(this.db);
+  }
+
+  /**
+   * After a write that named `types` (T-476 call 4, type-declare.ts): each of `names` that is a type declaring no
+   * fields yet declares the fields its records carry, kinds read off their values. Returns what it declared, per
+   * type. Never fails the write that called it: a declaration the vault refuses is skipped.
+   */
+  async declareFieldsOfNewTypes(names: readonly string[]): Promise<DeclaredFields[]> {
+    const done: DeclaredFields[] = [];
+    for (const raw of new Set(names)) {
+      const name = stripTagHash(raw);
+      if (!declaresFromRecords(this.db, name)) continue;
+      const fields = fieldsFromRecords(this.db, name);
+      if (Object.keys(fields).length === 0) continue;
+      try {
+        await this.upsertTagRecord(name, { fields });
+        done.push({ type: name, fields: Object.fromEntries(Object.entries(fields).map(([f, spec]) => [f, spec.type])) });
+      } catch {
+        // e.g. an index the vault has no room for: the type stays as it was, and the write stands.
+      }
+    }
+    return done;
   }
 
   /**

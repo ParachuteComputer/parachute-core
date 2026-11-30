@@ -71,7 +71,7 @@ interface Opens {
 const TYPE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const RESERVED_TYPES = ["applet", "view", "capture", "component", "publish"];
 const RESERVED_FOLDERS = [".parachute/", "applets/"];
-const reservedType = (type: string) => {
+export const reservedType = (type: string) => {
   const t = type.toLowerCase();
   return RESERVED_TYPES.some((r) => t === r || t.startsWith(`${r}/`)) || t.startsWith("parachute");
 };

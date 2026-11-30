@@ -85,6 +85,7 @@ import {
 } from "./attachment/bytes-provider.js";
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
 import { attachShapeHints } from "./shape-hints.js";
+import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { refuseSkillWrite, skillTypeNames } from "./skills.js";
 import { APPLET_TAG, appletWarning } from "./applet-record.js";
@@ -593,6 +594,12 @@ export interface GenerateMcpToolsOpts {
    * Omitted (internal / unattributed callers) → writes leave attribution NULL.
    */
   writeContext?: { actor?: string | null; via?: string | null };
+  /**
+   * T-476 call 4 (type-declare.ts): after a write names `types`, a type that declares no fields yet declares the
+   * fields its records carry. Off unless the door says so: a door sets it for a session with no tag scope (types sit
+   * above every tag scope, so a scoped writer's types stay the admin's to define).
+   */
+  declareTypeFields?: boolean;
   /**
    * Strict-schema enforcement controls (vault#299 Part A). By default every
    * write through these tools enforces `strict:true` field constraints — a
@@ -3551,7 +3558,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         const out = await execute(prepared.params);
         if (!prepared.types.length) return hint(out);
         markTypes(db, prepared.types);
-        return hint(attachNearTypeWarnings(refreshTypes(db, out), near));
+        const declared = opts?.declareTypeFields === true ? await store.declareFieldsOfNewTypes(prepared.types) : [];
+        return hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared));
       } finally {
         release();
       }

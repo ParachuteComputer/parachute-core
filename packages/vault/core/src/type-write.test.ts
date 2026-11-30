@@ -1,0 +1,81 @@
+/**
+ * What write access may do with types (T-476, 11-30; type-write.ts): widen, never narrow. A permission rule, so it is
+ * pinned here case by case; the doors' contracts (contracts/suites/mcp/write-types.test.ts, compat/types-write-rest)
+ * pin it end to end.
+ */
+import { describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "./store.js";
+import { writeTypeProblem, writeMaySetVaultDescription } from "./type-write.js";
+
+const me = { by: "u1", via: "mcp" };
+
+function vault() {
+  const db = new Database(":memory:");
+  new SqliteStore(db);
+  // `book`: someone else's type, with a status list and a description.
+  db.prepare("INSERT INTO tags (name, description, fields, kind, created_by, created_via) VALUES ('book', 'A book', ?, 'type', 'u2', 'api')")
+    .run(JSON.stringify({ status: { type: "string", enum: ["to-read", "reading", "read"] }, rating: { type: "string" } }));
+  // `topic`: a plain tag one record carries; `idle`: a plain tag none does; `capture`: the app's own.
+  for (const t of ["topic", "idle", "capture"]) db.prepare("INSERT INTO tags (name, kind) VALUES (?, 'tag')").run(t);
+  db.prepare("INSERT INTO notes (id, content, created_at) VALUES ('n1', 'x', '2026-11-30')").run();
+  db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'topic')").run();
+  db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'capture')").run();
+  return db;
+}
+const may = (change: Record<string, unknown>, name = "book") => writeTypeProblem(vault(), name, change, me, false);
+
+describe("write may widen a type it didn't make", () => {
+  it("add a field", () => expect(may({ fields: { pages: { type: "number" } } })).toBeNull());
+  it("add values to a list, keeping every value", () =>
+    expect(may({ fields: { status: { type: "string", enum: ["to-read", "reading", "read", "abandoned"] } } })).toBeNull());
+  it("give a description only when there is none", () => {
+    expect(may({ description: "A book" })).toBeNull();
+    expect(may({ description: "Something else" })?.needsAdmin).toBe(true);
+  });
+  it("make a plain tag in use a type, with no fields", () => {
+    expect(may({ kind: "type" }, "topic")).toBeNull();
+    expect(may({ kind: "type", fields: {} }, "topic")).toBeNull();
+  });
+});
+
+describe("narrowing stays admin", () => {
+  it("drop a value from a list", () =>
+    expect(may({ fields: { status: { type: "string", enum: ["to-read", "read", "abandoned"] } } })?.message).toMatch(/Removing a value/));
+  it("change a field's kind, and the refusal says how to correct it", () => {
+    const r = may({ fields: { rating: { type: "number" } } });
+    expect(r?.needsAdmin).toBe(true);
+    expect(r?.message).toMatch(/kind of the field "rating"/);
+    expect(r?.message).toMatch(/under Types in their Parachute app/);
+  });
+  it("change anything else about a field (a partial definition included)", () => {
+    expect(may({ fields: { status: { enum: ["to-read", "reading", "read", "x"] } } })?.needsAdmin).toBe(true);
+    expect(may({ fields: { rating: { type: "string", description: "stars" } } })?.needsAdmin).toBe(true);
+  });
+  it("add a field that binds records already there", () => {
+    for (const extra of [{ required: true }, { strict: true }, { indexed: true }]) {
+      expect(may({ fields: { pages: { type: "number", ...extra } } })?.needsAdmin).toBe(true);
+    }
+  });
+  it("a plain tag: with fields, unused, or the app's own", () => {
+    expect(may({ kind: "type", fields: { a: { type: "string" } } }, "topic")?.message).toMatch(/second call/);
+    expect(may({ kind: "type" }, "idle")?.needsAdmin).toBe(true);
+    expect(may({ kind: "type" }, "capture")?.needsAdmin).toBe(true);
+    expect(may({ fields: { a: { type: "string" } } }, "topic")?.needsAdmin).toBe(true);
+  });
+  it("a tag-scoped writer gets none of it", () =>
+    expect(writeTypeProblem(vault(), "book", { fields: { pages: { type: "number" } } }, me, true)?.needsAdmin).toBe(true));
+});
+
+describe("the vault's description", () => {
+  it("write may set one while there is none", () => {
+    expect(writeMaySetVaultDescription(null, "A reading list and projects")).toBe(true);
+    expect(writeMaySetVaultDescription("  ", "x")).toBe(true);
+  });
+  it("changing or clearing one stays admin", () => {
+    expect(writeMaySetVaultDescription("Mine", "Yours")).toBe(false);
+    expect(writeMaySetVaultDescription(null, null)).toBe(false);
+    expect(writeMaySetVaultDescription(null, "  ")).toBe(false);
+    expect(writeMaySetVaultDescription(null, 5)).toBe(false);
+  });
+});

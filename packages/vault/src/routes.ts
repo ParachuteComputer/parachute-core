@@ -215,7 +215,7 @@ import {
 // usage.ts imports `assetsDir` from config.ts (neutral ground), so this import
 // of invalidateUsageCache does NOT form a cycle — routes.ts → usage.ts only.
 import { invalidateUsageCache } from "./usage.ts";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeChange } from "../core/src/type-write.ts";
+import { stampTypeCreator, typeIsUndefined, writeTypeProblem, writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY, type TypeChange } from "../core/src/type-write.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
 // that import it from this module — mirror-deps, mirror-routes, server,
@@ -1550,6 +1550,8 @@ async function handleNotesBase(
     pending.release();
     if (res.status >= 300) return res;
     markTypes(store.db, pending.names);
+    // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
+    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(pending.names);
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
@@ -4629,7 +4631,7 @@ export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[]
     {
       error: "Forbidden",
       error_type: "insufficient_scope",
-      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').`,
+      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').${what === "the vault description" ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : ""}`,
       required_scope: SCOPE_ADMIN,
       granted_scopes: grantedScopes,
     },
@@ -4719,7 +4721,11 @@ export async function handleVault(
     };
     let dirty = false;
 
-    if (body.description !== undefined && descriptionForbidden) return descriptionForbidden();
+    // T-476 (11-30): PATCH needs write, so a caller here without admin holds write; it may set a description the vault
+    // lacks (type-write.ts). Changing or clearing one stays admin.
+    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description)) {
+      return descriptionForbidden();
+    }
 
     if (body.description !== undefined) {
       // vault#669: runtime type guard mirroring the audio_retention /
