@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { writeTypeProblem, writeMaySetVaultDescription } from "./type-write.js";
+import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
 
 const me = { by: "u1", via: "mcp" };
 
@@ -46,7 +47,7 @@ describe("narrowing stays admin", () => {
     const r = may({ fields: { rating: { type: "number" } } });
     expect(r?.needsAdmin).toBe(true);
     expect(r?.message).toMatch(/kind of the field "rating"/);
-    expect(r?.message).toMatch(/under Types in their Parachute app/);
+    expect(r?.message).toMatch(/connection with admin converts the values/);
   });
   it("change anything else about a field (a partial definition included)", () => {
     expect(may({ fields: { status: { enum: ["to-read", "reading", "read", "x"] } } })?.needsAdmin).toBe(true);
@@ -71,6 +72,10 @@ describe("the vault's description", () => {
   it("write may set one while there is none", () => {
     expect(writeMaySetVaultDescription(null, "A reading list and projects")).toBe(true);
     expect(writeMaySetVaultDescription("  ", "x")).toBe(true);
+  });
+  it("the starter text a new or imported vault is given counts as none", () => {
+    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "A reading list")).toBe(true);
+    expect(writeMaySetVaultDescription(IMPORTED_VAULT_DESCRIPTION, "A reading list")).toBe(true);
   });
   it("changing or clearing one stays admin", () => {
     expect(writeMaySetVaultDescription("Mine", "Yours")).toBe(false);

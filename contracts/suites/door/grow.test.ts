@@ -1,0 +1,104 @@
+// Growing a vault's types with write access (T-476, Aaron 11-30; packages/vault/docs/contracts/write-defines-types.md).
+// An AI on a normal (write) connection keeps a vault's types growing; anything that can lose something stays admin.
+// Over MCP and REST on a vault of its own (its description starts unset), five things:
+//   1. write may set the vault's description while it has none; replacing it is refused, with what write may do;
+//   2. write may add a field to a type someone else made, and add values to a field's list;
+//   3. changing a field's kind is refused, and the refusal says how to correct it;
+//   4. write may make a plain tag it already uses into a type, with no fields;
+//   5. a record written with a new type declares the fields it carries, kinds read off the values, and the reply says so.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { accountToken, door, fp, mcp, mcpUrl, refusal, rest, runId, safeFetch, token } from "./_door.ts";
+
+const d = door();
+const is09 = d.release.startsWith("0.9");
+const name = `grw${runId("v")}`.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 30);
+const owner = async () => ({ authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" });
+const open = async (level: "read" | "write" | "admin") => mcp(level, { url: mcpUrl(name), bearer: await token(level, name) });
+const typeOf = async (c: Awaited<ReturnType<typeof mcp>>, t: string) => c.call("list-types", { name: t });
+const kinds = (fields: Record<string, { type: string }>) => Object.fromEntries(Object.entries(fields ?? {}).map(([k, v]) => [k, v.type]));
+
+describe.skipIf(!is09)("grow: write access widens types and sets a missing description; a new type declares its fields", () => {
+  beforeAll(async () => {
+    const made = await safeFetch(`${d.issuer}/account/vaults`, { method: "POST", headers: await owner(), body: JSON.stringify({ name }) });
+    expect(made.status).toBe(201);
+  });
+  afterAll(async () => {
+    await safeFetch(`${d.issuer}/account/vaults/${name}`, { method: "DELETE", headers: await owner(), body: JSON.stringify({ confirm: name }) });
+  });
+
+  test("the vault's description: write sets it while it has none, and may not replace it (MCP and REST)", async () => {
+    const w = await open("write");
+    try {
+      await w.call("vault-info", { description: "A reading list and a garden." });
+      expect((await w.call("vault-info", {})).description).toBe("A reading list and a garden.");
+      const again = await w.refused("vault-info", { description: "Something else." });
+      expect(again?.error_type).toBe("insufficient_scope");
+      expect(String(again?.message)).toContain("set the vault's description while it has none");
+      fp("grow/refusal.mcp-description-replace", { type: again?.error_type, keys: Object.keys(again ?? {}).sort() });
+    } finally {
+      await w.close();
+    }
+    const r = await rest("write", name).patch("/vault", { description: "Replaced over REST." });
+    expect(r.status).toBe(403);
+    fp("grow/refusal.rest-description-replace", refusal(r));
+  });
+
+  test("a type someone else made: write adds a field and a value to its list; a kind change is refused with the fix", async () => {
+    const admin = await open("admin");
+    const w = await open("write");
+    try {
+      await admin.call("manage-types", { tag: "book", fields: { status: { type: "string", enum: ["to-read", "reading", "read"] }, rating: { type: "string" } } });
+      await w.call("manage-types", { tag: "book", fields: { pages: { type: "number" } } });
+      await w.call("manage-types", { tag: "book", fields: { status: { type: "string", enum: ["to-read", "reading", "read", "abandoned"] } } });
+      const t = await typeOf(w, "book");
+      expect(t.fields.pages.type).toBe("number");
+      expect(t.fields.status.enum).toEqual(["to-read", "reading", "read", "abandoned"]);
+      const narrow = await w.refused("manage-types", { tag: "book", fields: { status: { type: "string", enum: ["read"] } } });
+      expect(narrow?.error_type).toBe("insufficient_scope");
+      const kind = await w.refused("manage-types", { tag: "book", fields: { rating: { type: "number" } } });
+      expect(kind?.error_type).toBe("insufficient_scope");
+      expect(String(kind?.message)).toContain("connection with admin converts the values");
+      fp("grow/refusal.kind-change", { type: kind?.error_type, keys: Object.keys(kind ?? {}).sort() });
+      expect((await typeOf(w, "book")).fields.rating.type).toBe("string");
+    } finally {
+      await admin.close();
+      await w.close();
+    }
+  });
+
+  test("a plain tag the vault uses becomes a type, with no fields; then it takes fields like any type", async () => {
+    const w = await open("write");
+    try {
+      await w.call("create-record", { path: "Meetings/Kickoff", tags: ["meeting"], body: "we met" });
+      const withFields = await w.refused("manage-types", { tag: "meeting", kind: "type", fields: { date: { type: "date" } } });
+      expect(withFields?.error_type).toBe("insufficient_scope");
+      await w.call("manage-types", { tag: "meeting", kind: "type" });
+      expect((await typeOf(w, "meeting")).kind).toBe("type");
+      await w.call("manage-types", { tag: "meeting", fields: { date: { type: "date" } } });
+      expect((await typeOf(w, "meeting")).fields.date.type).toBe("date");
+    } finally {
+      await w.close();
+    }
+  });
+
+  test("a record written with a new type declares the fields it carries, kinds read off the values; the reply says so", async () => {
+    const w = await open("write");
+    try {
+      const made = await w.call("create-record", {
+        path: "Plants/Tomato",
+        types: ["plant"],
+        fields: { variety: "Sungold", planted: "2026-04-12", height_cm: 120, staked: true, notes_list: ["a", "b"] },
+      });
+      expect(kinds((await typeOf(w, "plant")).fields)).toEqual({ variety: "string", planted: "date", height_cm: "number", staked: "boolean" });
+      const said = (made.warnings ?? []).filter((x: { code: string }) => x.code === "fields_declared");
+      expect(said, JSON.stringify(made)).toHaveLength(1);
+      expect(said[0].type).toBe("plant");
+      fp("grow/reply.fields-declared", { keys: Object.keys(said[0]).sort() });
+      // The type now declares fields: a later record's new field is not declared by itself (write may add it).
+      await w.call("create-record", { path: "Plants/Basil", types: ["plant"], fields: { variety: "Genovese", smell: "strong" } });
+      expect(Object.keys((await typeOf(w, "plant")).fields)).not.toContain("smell");
+    } finally {
+      await w.close();
+    }
+  });
+});

@@ -432,8 +432,9 @@ export const SHAPE_BLOCK =
   "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
   "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
   "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body: " +
-  '`fields: {status: "reading", rating: 4, birthday: "1990-03-14"}`. A one-off is a plain record. Reuse the types, ' +
-  "fields and folders already here.";
+  '`fields: {status: "reading", rating: 4, birthday: "1990-03-14"}`; a new type\'s first record sets each field\'s ' +
+  "kind. A one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` adds a field " +
+  "or a status value.";
 
 /** Names the server itself uses: not what the person keeps. */
 const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
@@ -619,7 +620,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
     lines.push("");
     lines.push("## This vault's coordinates");
     lines.push("");
-    lines.push(`- Name: \`${vaultName}\``);
+    // The name is in the brief's first line (T-476, 11-30: the brief's budget).
     if (coordinates.hubOriginKnown) {
       const base = coordinates.hubOrigin.replace(/\/$/, "");
       lines.push(`- REST API base: \`${base}/vault/${vaultName}/api/...\``);
@@ -653,7 +654,8 @@ function renderBrief(args: BriefArgs, fit: number): string {
   }
 
   lines.push("");
-  lines.push("## Quick orientation (call `vault-info` for full schema)");
+  // `vault-info` is named under Querying (T-476, 11-30: the brief's budget).
+  lines.push("## Quick orientation");
   lines.push("");
 
   if (stats) {
@@ -804,7 +806,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push("");
   lines.push(
     args.scripting ??
-      `A script or cron job uses a key (\`parachute keys new <name> --vault ${vaultName} --can read\`) and the REST API (\`<hub-origin>/vault/${vaultName}/api/...\`); guide: ${guide("build/scripts")}`,
+      `A script or cron job uses a key (\`parachute keys new <name> --vault ${vaultName} --can read\`) and the REST API${coordinates ? " above" : ` (\`<hub-origin>/vault/${vaultName}/api/...\`)`}; guide: ${guide("build/scripts")}`,
   );
 
   return lines.join("\n");

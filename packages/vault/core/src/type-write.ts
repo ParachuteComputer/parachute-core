@@ -46,7 +46,7 @@ export const WRITE_MAY = "With write access you can make a new type, add a field
  * How to correct a field whose kind is wrong (often set by the first record: "4 stars" made `rating` text), said
  * where a write caller is refused for changing it.
  */
-export const KIND_FIX = "To correct a field's kind, the person changes it under Types in their Parachute app, or connects you with admin; until then write the field in the kind it has, or use a new field name.";
+export const KIND_FIX = "To correct a field's kind (a first record's \"4 stars\" made `rating` text), a connection with admin converts the values and changes it: `manage-types {action: \"migrate\"}`, then `update`. Ask the person whether to connect you with admin; until then write the field in the kind it has.";
 
 function stable(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
@@ -198,14 +198,25 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
 }
 
 /**
- * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none.
+ * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none, or
+ * only the starter text a new or imported vault is given.
  * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
  * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
  */
 export function writeMaySetVaultDescription(current: unknown, next: unknown): boolean {
   const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
-  return blank(current) && typeof next === "string" && !blank(next);
+  return (blank(current) || isStarterDescription(current)) && typeof next === "string" && !blank(next);
+}
+
+/**
+ * The text a vault starts with (seed-packs.ts DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION, in any of their
+ * wordings so far) counts as no description: it asks to be replaced with a picture of the vault.
+ */
+export function isStarterDescription(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  const t = v.trim();
+  return t.startsWith("This is a brand-new personal vault") || t.startsWith("This vault was imported —");
 }
 
 /** What a write caller is told when it may not change the vault's description. */
-export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none.";
+export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none, or only its starter text.";

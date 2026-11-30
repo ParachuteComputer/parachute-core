@@ -476,7 +476,7 @@ describe("vault coordinates in the projection (GAP 3)", () => {
     });
 
     expect(md).toContain("## This vault's coordinates");
-    expect(md).toContain("Name: `research`");
+    expect(md).toContain('Parachute Vault "research"');
     expect(md).toContain("https://hub.example.com/vault/research/api/...");
     expect(md).toContain("https://hub.example.com/vault/research/mcp");
   });
@@ -491,7 +491,7 @@ describe("vault coordinates in the projection (GAP 3)", () => {
     });
 
     expect(md).toContain("## This vault's coordinates");
-    expect(md).toContain("Name: `research`");
+    expect(md).toContain('Parachute Vault "research"');
     // The loopback URL is NOT leaked; relative templates carry a placeholder.
     expect(md).not.toContain("127.0.0.1");
     expect(md).toContain("<hub-origin>/vault/research/api/...");

@@ -205,8 +205,8 @@ export function toolSurface(
     hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t)),
   );
 
-  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). A tag-scoped admin
-  // can't set the vault-wide description, so for the hints it counts as a writer.
+  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). A tag-scoped key
+  // can't set the vault-wide description at any level (toolAnnotations' `tagScoped`).
   const tagScoped = (auth.scoped_tags?.length ?? 0) > 0;
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") && !tagScoped ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
   // The level that decides what is listed (a tag-scoped admin sees manage-keys): what an unknown tool's refusal says
@@ -229,7 +229,7 @@ export function toolSurface(
         name: t.name,
         description: t.description,
         inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
-        annotations: toolAnnotations(t.name, level), // T-456: a client can tell a read from a change (mcp-annotations.ts)
+        annotations: toolAnnotations(t.name, level, tagScoped), // T-456: a client can tell a read from a change (mcp-annotations.ts)
       })),
       ...(await approved()).map((a) => {
         const t = openTool(a, vaultName);
