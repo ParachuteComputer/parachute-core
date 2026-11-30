@@ -26,6 +26,8 @@ import { reservedType } from "./app-links.js";
 /** How many of the type's records are read (newest first). A new type has one or a few. */
 const SAMPLE = 50;
 
+const PLAIN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
 const DATE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
 type Kind = "string" | "number" | "date" | "boolean";
@@ -73,7 +75,8 @@ export function fieldsFromRecords(db: Database, name: string): Record<string, Ta
     }
     if (!m || typeof m !== "object" || Array.isArray(m)) continue;
     for (const [field, value] of Object.entries(m as Record<string, unknown>)) {
-      if (!field || field.startsWith("_") || field === "published") continue;
+      // Plain names only (`status`, `due_date`): a name with spaces or punctuation stays an undeclared field.
+      if (!PLAIN.test(field) || field.startsWith("_") || field === "published") continue;
       if (value === null || value === undefined) continue;
       const s = seen.get(field) ?? { kinds: new Set<Kind>(), values: [], other: false };
       const k = kindOfValue(value);
@@ -124,7 +127,7 @@ export function attachDeclaredFields<T>(out: T, declared: DeclaredFields[]): T {
     code: "fields_declared",
     type: d.type,
     fields: d.fields,
-    message: `The type "${d.type}" now declares ${Object.entries(d.fields).map(([f, k]) => `${f} (${WORD[k] ?? k})`).join(", ")}, read off this record. Check each kind now: with write access you can add fields later, not change a kind.`,
+    message: `The type "${d.type}" now declares ${Object.entries(d.fields).map(([f, k]) => `${f} (${WORD[k] ?? k})`).join(", ")}, read off its records. Check each kind now: with write access you can add fields later, not change a kind.`,
   });
   const fix = (n: unknown): unknown => {
     if (Array.isArray(n)) return n.map(fix);

@@ -569,9 +569,10 @@ if_updated_at: "<its updatedAt as you read it>" }\` to change one value (\`field
 \`null\` removes a key).
 
 A later \`manage-types\` call **merges** \`fields\` (new keys added). With write
-access you may add a field to any type (not required, strict or indexed on a type
-you didn't make) and add values to a field's \`enum\` (send the field's whole
-definition, every old value kept); changing or removing a field or its kind,
+access you may add a field to any type (required, strict, a default or a new
+index only where every record of the type is yours) and add values to a field's
+\`enum\` (send the field's whole definition, every old value kept); on a type you
+made, a text field may get its first list; changing or removing a field or its kind,
 \`parent_names\` and \`relationships\` need admin.
 
 A record made with a new type, one that declares no fields yet, declares the

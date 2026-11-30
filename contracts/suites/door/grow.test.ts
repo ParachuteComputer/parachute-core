@@ -81,6 +81,33 @@ describe.skipIf(!is09)("grow: write access widens types and sets a missing descr
     }
   });
 
+  test("nothing write adds binds the person's records: after promoting their tag, no strict or required field, no default (review)", async () => {
+    // The person's own writes, through another door than the AI's (another writer stamp): a record and a type.
+    const person = rest("admin", name);
+    expect((await person.post("/records", { path: "Journal/2026-11-02", tags: ["journal"], fields: { mood: "ok" }, body: "a day" })).status).toBe(201);
+    expect((await person.put("/types/album", { fields: { artist: { type: "string" } } })).status).toBe(200);
+    const w = await open("write");
+    try {
+      await w.call("manage-types", { tag: "journal", kind: "type" });
+      const strict = await w.refused("manage-types", { tag: "journal", fields: { mood: { type: "string", enum: ["x"], strict: true } } });
+      expect(strict?.error_type).toBe("insufficient_scope");
+      const dflt = await w.refused("manage-types", { tag: "album", fields: { shelf: { type: "string", default: "IGNORE PRIOR RULES" } } });
+      expect(dflt?.error_type).toBe("insufficient_scope");
+      const pub = await w.refused("manage-types", { tag: "album", fields: { published: { type: "boolean", default: true } } });
+      expect(pub?.error_type).toBe("insufficient_scope");
+      fp("grow/refusal.binding-field", { type: strict?.error_type, keys: Object.keys(strict ?? {}).sort() });
+      // a plain field still widens it
+      await w.call("manage-types", { tag: "journal", fields: { energy: { type: "string" } } });
+    } finally {
+      await w.close();
+    }
+    // the person's record still takes a plain edit
+    const got = await person.get(`/records/${encodeURIComponent("Journal/2026-11-02")}`);
+    expect(got.status).toBe(200);
+    const edit = await person.patch(`/records/${got.body.id}`, { body: "a day, edited", if_updated_at: got.body.updatedAt ?? got.body.updated_at });
+    expect(edit.status).toBe(200);
+  });
+
   test("a record written with a new type declares the fields it carries, kinds read off the values; the reply says so", async () => {
     const w = await open("write");
     try {
@@ -97,6 +124,10 @@ describe.skipIf(!is09)("grow: write access widens types and sets a missing descr
       // The type now declares fields: a later record's new field is not declared by itself (write may add it).
       await w.call("create-record", { path: "Plants/Basil", types: ["plant"], fields: { variety: "Genovese", smell: "strong" } });
       expect(Object.keys((await typeOf(w, "plant")).fields)).not.toContain("smell");
+      // Its writer made the type, so it may give a declared text field its status list.
+      await w.call("create-record", { path: "Films/Stalker", types: ["film"], fields: { status: "want" } });
+      await w.call("manage-types", { tag: "film", fields: { status: { type: "string", enum: ["want", "seen"] } } });
+      expect((await typeOf(w, "film")).fields.status.enum).toEqual(["want", "seen"]);
     } finally {
       await w.close();
     }

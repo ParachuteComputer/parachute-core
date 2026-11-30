@@ -3558,7 +3558,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         const out = await execute(prepared.params);
         if (!prepared.types.length) return hint(out);
         markTypes(db, prepared.types);
-        const declared = opts?.declareTypeFields === true ? await store.declareFieldsOfNewTypes(prepared.types) : [];
+        const declared = opts?.declareTypeFields === true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
         return hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared));
       } finally {
         release();

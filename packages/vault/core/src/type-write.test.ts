@@ -68,6 +68,42 @@ describe("narrowing stays admin", () => {
     expect(writeTypeProblem(vault(), "book", { fields: { pages: { type: "number" } } }, me, true)?.needsAdmin).toBe(true));
 });
 
+describe("review round 1: nothing write adds may bind or expose the person's records", () => {
+  it("promote a tag, then define it: the person's records carry it, so no strict, required, default or new index", () => {
+    const db = vault();
+    expect(writeTypeProblem(db, "topic", { kind: "type" }, me, false)).toBeNull();
+    db.prepare("UPDATE tags SET kind = 'type' WHERE name = 'topic'").run(); // as the promotion leaves it
+    for (const extra of [{ strict: true, enum: ["x"] }, { required: true }, { default: "x" }, { indexed: true }]) {
+      expect(writeTypeProblem(db, "topic", { fields: { mood: { type: "string", ...extra } } }, me, false)?.needsAdmin).toBe(true);
+    }
+    expect(writeTypeProblem(db, "topic", { fields: { mood: { type: "string" } } }, me, false)).toBeNull();
+  });
+  it("a default on a type it didn't make, and the field published or a _ name anywhere, need admin", () => {
+    expect(may({ fields: { pages: { type: "number", default: 1 } } })?.needsAdmin).toBe(true);
+    expect(may({ fields: { published: { type: "boolean" } } })?.needsAdmin).toBe(true);
+    expect(may({ fields: { published: { type: "boolean", default: true } } }, "brandnew")?.needsAdmin).toBe(true);
+    expect(may({ fields: { _hidden: { type: "string" } } }, "brandnew")?.needsAdmin).toBe(true);
+  });
+  it("a brand-new type with no records may still be defined with binding fields", () =>
+    expect(may({ fields: { status: { type: "string", enum: ["a"], strict: true, default: "a", indexed: true } } }, "brandnew")).toBeNull());
+  it("a field another type already indexes may be added indexed (no new index room)", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, fields, kind) VALUES ('task', ?, 'type')").run(JSON.stringify({ due: { type: "date", indexed: true } }));
+    expect(writeTypeProblem(db, "book", { fields: { due: { type: "date", indexed: true } } }, me, false)).toBeNull();
+    expect(writeTypeProblem(db, "book", { fields: { other: { type: "date", indexed: true } } }, me, false)?.needsAdmin).toBe(true);
+  });
+  it("its own type: it may give a text field a first list; on another's type it may not", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, fields, kind, created_by, created_via) VALUES ('film', ?, 'type', 'u1', 'mcp')").run(JSON.stringify({ status: { type: "string" } }));
+    expect(writeTypeProblem(db, "film", { fields: { status: { type: "string", enum: ["want", "seen"] } } }, me, false)).toBeNull();
+    expect(may({ fields: { rating: { type: "string", enum: ["1", "2"] } } })?.needsAdmin).toBe(true);
+  });
+  it("a field named like an Object property is a new field, and a #-name is the same name", () => {
+    expect(may({ fields: { constructor: { type: "string" } } })).toBeNull();
+    expect(may({ fields: { a: { type: "string" } } }, "#_default")?.needsAdmin).toBe(true);
+  });
+});
+
 describe("the vault's description", () => {
   it("write may set one while there is none", () => {
     expect(writeMaySetVaultDescription(null, "A reading list and projects")).toBe(true);
@@ -76,6 +112,12 @@ describe("the vault's description", () => {
   it("the starter text a new or imported vault is given counts as none", () => {
     expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "A reading list")).toBe(true);
     expect(writeMaySetVaultDescription(IMPORTED_VAULT_DESCRIPTION, "A reading list")).toBe(true);
+    // next's wording (before this change), which vaults made then still carry
+    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION.replace('(vault-info { description: "..." }; write access may replace this starter text, admin any later one)', '(vault-info { description: "..." } — an admin-scope action)'), "x")).toBe(true);
+  });
+  it("a description that only starts like the starter text is the person's (review round 1)", () => {
+    expect(writeMaySetVaultDescription("This is a brand-new personal vault for my family. Never share the Health folder.", "x")).toBe(false);
+    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION + " And my own note.", "x")).toBe(false);
   });
   it("changing or clearing one stays admin", () => {
     expect(writeMaySetVaultDescription("Mine", "Yours")).toBe(false);

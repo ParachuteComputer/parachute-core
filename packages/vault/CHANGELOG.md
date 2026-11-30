@@ -9,7 +9,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Changed
 - **Write access widens types; it never narrows them (T-476, Aaron 11-30).** Over MCP `manage-types` and REST
   `PUT /api/types/:name`, a write credential with no tag scope may now, on any type: add a field (on a type it didn't
-  make, not `required`, `strict` or `indexed`), add values to a field's `enum` (every old value kept), give a type a
+  make, nothing that binds the person's records: `required`, `strict`, a `default` or a new index only where every
+  record of the type is the caller's; never `published` or a `_` name), add values to a field's `enum` (every old value kept), give a type a
   description it lacks, and make a plain tag some record carries into a type (`kind: "type"`, no fields in that call).
   It may set the vault's description (MCP `vault-info {description}`, REST `PATCH /api/vault`) while the vault has
   none or only its starter text. Removing or changing a field, changing its kind, dropping an `enum` value, replacing

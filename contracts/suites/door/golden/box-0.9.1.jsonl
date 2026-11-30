@@ -96,6 +96,7 @@
 {"key":"files/upload.pdf","value":{"status":201}}
 {"key":"files/upload.reply.shape","value":{"mimeType":"string","path":"string","size":"number"}}
 {"key":"files/upload.txt","value":{"status":201}}
+{"key":"grow/refusal.binding-field","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
 {"key":"grow/refusal.kind-change","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
 {"key":"grow/refusal.mcp-description-replace","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
 {"key":"grow/refusal.rest-description-replace","value":{"error":"Forbidden","hint":null,"keys":["error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}

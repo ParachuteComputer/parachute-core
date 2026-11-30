@@ -31,11 +31,16 @@ types, never narrow them:
    `description` and `kind: "type"`. "Not defined yet" means no row, or a row records already made by naming it
    (`create-record {types: ["book"]}`) that has no fields, description, parents or relationships and is no other
    type's parent.
-2. **Add a field to any type**: a field name the type doesn't have. On a type it didn't make (its creator stamp, below,
-   isn't the caller's), or one another type names as a parent, the new field may not be `required`, `strict` or
-   `indexed`: those bind records already there (their next edit could be refused) or spend the vault's index room.
+2. **Add a field to any type**: a field name the type doesn't have. A field that **binds** (`required`, `strict`, a
+   `default`, or `indexed` where no other type already indexes that field) only on a type nobody defined yet or the
+   caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
+   names as a parent. Bound, the person's records could be refused on their next edit, filled with text they didn't
+   write, or spend the vault's index room; a tag the caller has just made a type carries the person's records, so it
+   binds nothing. The fields `published` (a default of true would publish what the person writes) and `_` names are
+   never write's to declare.
 3. **Add values to a field's list**: the field's whole definition again, with every value its `enum` had and the new
-   ones, nothing else changed.
+   ones, nothing else changed. On a type it made, a first list on a text field with none (not strict): flagged,
+   never refused.
 4. **Give a type a description** when it has none (on a type it made, any description).
 5. **Make a plain tag a type**: `kind: "type"` on a tag at least one record carries, with no fields in the same call
    (they come in a second call, under 2). Not a name the vault or the app keeps for itself (`capture`, `guide`,

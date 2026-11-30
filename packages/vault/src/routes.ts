@@ -1551,7 +1551,7 @@ async function handleNotesBase(
     if (res.status >= 300) return res;
     markTypes(store.db, pending.names);
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
-    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(pending.names);
+    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
