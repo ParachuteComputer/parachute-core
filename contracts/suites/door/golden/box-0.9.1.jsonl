@@ -252,7 +252,7 @@
 {"key":"mcp/admin.tool.vault-info.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.vault-info.present","value":true}
 {"key":"mcp/admin.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/admin.tool.vault-info.words","value":"dee3e40876423132"}
+{"key":"mcp/admin.tool.vault-info.words","value":"57e59abe0d6c7f04"}
 {"key":"mcp/cold.challenge","value":"Bearer resource_metadata=\"<door>/vault/<v>/.well-known/oauth-protected-resource\""}
 {"key":"mcp/create-note.result.shape","value":{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","link":"string","metadata":{"n":"number"},"path":"string","tags":["string"],"types":[],"updatedAt":"string"}}
 {"key":"mcp/list-tags.item.shape","value":{"count":"number","expanded_count":"number","kind":"string","name":"string"}}
@@ -330,7 +330,7 @@
 {"key":"mcp/read.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/read.tool.vault-info.present","value":true}
 {"key":"mcp/read.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/read.tool.vault-info.words","value":"dee3e40876423132"}
+{"key":"mcp/read.tool.vault-info.words","value":"57e59abe0d6c7f04"}
 {"key":"mcp/refusal.blind-update","value":{"hint":"4173c86cffc0aa4a","isError":true,"keys":["docs","error_type","hint","message","note_id","path"],"type":"precondition_required"}}
 {"key":"mcp/refusal.message-is-plain","value":true}
 {"key":"mcp/refusal.path-taken","value":{"isError":true,"keys":["docs","error_type","message","path"],"type":"path_conflict"}}
@@ -429,7 +429,7 @@
 {"key":"mcp/write.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/write.tool.vault-info.present","value":true}
 {"key":"mcp/write.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/write.tool.vault-info.words","value":"dee3e40876423132"}
+{"key":"mcp/write.tool.vault-info.words","value":"57e59abe0d6c7f04"}
 {"key":"multivault/consent.scope","value":["account:self:vaults:<A>:read","account:self:vaults:<B>:write"]}
 {"key":"multivault/key.mint.keys","value":["created_at","expires_at","last_used_at","name","revoked_at","scopes","status","token","vaults"]}
 {"key":"multivault/query.fan-out.keys","value":["results","vaults_queried"]}
