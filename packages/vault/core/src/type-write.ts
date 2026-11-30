@@ -15,13 +15,11 @@
  * (Prism's compat suite pins it). The vault's own description: `descriptionWriteProblem` below.
  */
 import type { Database } from "bun:sqlite";
-import { getTagRecord } from "./tag-schemas.js";
-import { DEFAULT_TAG_NAME } from "./tag-hierarchy.js";
+import { getTagRecord, listTagSchemas } from "./tag-schemas.js";
+import { DEFAULT_TAG_NAME, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType } from "./skills.js";
 import { reservedType } from "./app-links.js";
-import { listTagSchemas } from "./tag-schemas.js";
 import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
-import { stripTagHash } from "./tag-hierarchy.js";
 
 /** The caller's write stamp: the same two facts its record writes carry. */
 export interface TypeWriter {
@@ -111,8 +109,8 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (change.fields !== undefined && (typeof change.fields !== "object" || Array.isArray(change.fields))) {
     return malformed("fields is an object: {field_name: {type, enum?, indexed?, default?}}.");
   }
-  // Names whose fields reach other types' records: `_default` (every record's implicit parent), any `_` name the
-  // vault keeps, and a name some type lists as its parent (its fields flow to that type's records).
+  // Names whose fields reach every record: `_default` (every record's implicit parent) and any `_` name the vault
+  // keeps. (A name some type lists as its parent is widened like any type, but binds nothing: below.)
   if (name === DEFAULT_TAG_NAME || name.startsWith("_")) return needs(`Changing "${name}", which every record inherits from,`);
   // T-476: the skill type's fields and defaults land on every skill (instructions every connected AI may follow).
   if (hasSkillType([name])) return needs(`Defining "${name}", the skill type,`);
@@ -228,7 +226,8 @@ function madeBeforeKeysWereNamed(creatorVia: string | null, writerVia: string): 
 export function stampTypeCreator(db: Database, name: string, writer: TypeWriter | null, wasUndefined: boolean): void {
   if (!wasUndefined || !writer || (writer.by === null && writer.via === null)) return;
   // Not the maker of a type others' records already carry (review round 2): its maker may replace the description.
-  if (othersRecords(db, name, writer)) return;
+  // Nor of another type's parent, whose fields reach records it didn't type.
+  if (othersRecords(db, name, writer) || namedAsParent(db, name)) return;
   db.prepare("UPDATE tags SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
     .run(writer.by, writer.via, name);
 }

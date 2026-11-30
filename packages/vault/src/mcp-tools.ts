@@ -1311,10 +1311,11 @@ function overrideVaultInfo(
       // vault:read OR vault:write token could bypass the outer gate by
       // passing `description` to a tool the outer gate considers read-only.
       // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
-      const writeMay = !!auth && auth.scoped_tags === null && hasScopeForVault(auth.scopes, vaultName, "write") &&
-        writeMaySetVaultDescription(config.description, params.description);
+      const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+      const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
+      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description);
       if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
-        const tail = auth && hasScopeForVault(auth.scopes, vaultName, "write") ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
+        const tail = writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
         throw Object.assign(new Error(
           `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.${tail}`,
         ), { error_type: "insufficient_scope" });

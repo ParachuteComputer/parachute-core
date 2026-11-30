@@ -1662,8 +1662,10 @@ export class BunSqliteStore implements Store {
         await this.upsertTagRecord(name, { fields });
         stampTypeCreator(this.db, name, writer ?? null, wasUndefined);
         done.push({ type: name, fields: Object.fromEntries(Object.entries(fields).map(([f, spec]) => [f, spec.type])) });
-      } catch {
-        // e.g. an index the vault has no room for: the type stays as it was, and the write stands.
+      } catch (err) {
+        // e.g. an index the vault has no room for: the type stays as it was, and the write stands. Said in the log (the
+        // type's name and the error's kind, never a value).
+        console.warn(`[vault] fields of the new type "${name}" not declared: ${(err as { error_type?: string; name?: string })?.error_type ?? (err as Error)?.name ?? "error"}`);
       }
     }
     return done;

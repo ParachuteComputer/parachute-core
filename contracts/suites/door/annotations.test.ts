@@ -66,6 +66,8 @@ describe.skipIf(!is091)("tools say what they do", () => {
     try {
       await a.call("vault-info", { description: "set by an admin" });
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
+      // Now a writer can't change it, so for a writer listing tools now vault-info only reads (T-456: no ask per call).
+      expect(hint(await listed("write"), "vault-info")).toBe(true);
       // A writer may set it only while there is none (T-476, 11-30): replacing it is refused.
       const w = await mcp("write");
       try {
@@ -80,8 +82,11 @@ describe.skipIf(!is091)("tools say what they do", () => {
       await a.close();
     }
     expect((await rest("read").get("/vault")).body.description).toBe(before);
-    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: false, read: true });
-    expect(write.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+    // Listed before: a writer may set the description while the vault has none, so then it is a change for a writer.
+    // (A new vault's starter text counts as none: Cloud gives one; it starts with one of these two phrases.)
+    const own = typeof before === "string" && before.trim() !== "" && !/^(This is a brand-new personal vault|This vault was imported —)/.test(before);
+    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: own, read: true });
+    if (!own) expect(write.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
     expect(admin.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
     // A reader is refused an upload ticket, so attachment-url only downloads for it; a writer's adds a file.
     const r = await mcp("read");

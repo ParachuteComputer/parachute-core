@@ -85,11 +85,12 @@ export const BY_LEVEL: Readonly<Record<string, Partial<Record<McpLevel, McpToolA
 };
 
 /**
- * A tool's annotations for a connection at `level` (`tagScoped`: its key is limited to some tags), or the cautious
- * default for a name the table doesn't know (a change that can overwrite).
+ * A tool's annotations for a connection at `level`, or the cautious default for a name the table doesn't know (a
+ * change that can overwrite). `describes`: may this connection set the vault's description now? A tag-scoped key never
+ * may, and a writer only while the vault has none (type-write.ts writeMaySetVaultDescription); when it may not,
+ * vault-info only reads for it, so a client needn't ask before each call (T-456).
  */
-export function toolAnnotations(name: string, level: McpLevel, tagScoped = false): McpToolAnnotations {
-  // A tag-scoped key can't set the vault-wide description at any level: vault-info only reads for it.
-  if (tagScoped && name === "vault-info") return TOOL_ANNOTATIONS[name]!;
+export function toolAnnotations(name: string, level: McpLevel, describes = level !== "read"): McpToolAnnotations {
+  if (!describes && name === "vault-info") return TOOL_ANNOTATIONS[name]!;
   return BY_LEVEL[name]?.[level] ?? TOOL_ANNOTATIONS[name] ?? CHANGE;
 }
