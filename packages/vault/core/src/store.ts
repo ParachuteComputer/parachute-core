@@ -1663,9 +1663,9 @@ export class BunSqliteStore implements Store {
         stampTypeCreator(this.db, name, writer ?? null, wasUndefined);
         done.push({ type: name, fields: Object.fromEntries(Object.entries(fields).map(([f, spec]) => [f, spec.type])) });
       } catch (err) {
-        // e.g. an index the vault has no room for: the type stays as it was, and the write stands. Said in the log (the
-        // type's name and the error's kind, never a value).
-        console.warn(`[vault] fields of the new type "${name}" not declared: ${(err as { error_type?: string; name?: string })?.error_type ?? (err as Error)?.name ?? "error"}`);
+        // e.g. an index the vault has no room for: the type stays as it was, and the write stands. Said in the log by the
+        // error's kind only: a type's name can be personal, and a door's logs may be collected.
+        console.warn(`[vault] a new type's fields were not declared: ${(err as { error_type?: string; name?: string })?.error_type ?? (err as Error)?.name ?? "error"}`);
       }
     }
     return done;
