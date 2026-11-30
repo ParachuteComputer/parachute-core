@@ -326,3 +326,35 @@ describe("aggregateNotes — errors", () => {
     }
   });
 });
+
+describe("aggregateNotes — group_by folder (T-476: a folder list that does not page)", () => {
+  it("counts notes by the first part of their path; a note outside any folder is the null group", async () => {
+    await store.createNote("a", { path: "House/Paint/Kitchen" });
+    await store.createNote("b", { path: "House/Wifi" });
+    await store.createNote("c", { path: "Trips/Lisbon" });
+    await store.createNote("d", { path: "Loose note" });
+    await store.createNote("e");
+    expect(aggregateNotes(db, { aggregate: { group_by: "folder", op: "count" } })).toEqual([
+      { group: null, value: 2 },
+      { group: "House", value: 2 },
+      { group: "Trips", value: 1 },
+    ]);
+  });
+
+  it("folders that differ only in case are one group", async () => {
+    await store.createNote("a", { path: "House/Wifi" });
+    await store.createNote("b", { path: "house/Paint" });
+    const rows = aggregateNotes(db, { aggregate: { group_by: "folder", op: "count" } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].value).toBe(2);
+    expect(rows[0].group?.toLowerCase()).toBe("house");
+  });
+
+  it("composes with the other filters (here: notes that carry no tag of a list)", async () => {
+    await store.createNote("a", { path: "House/Wifi" });
+    await store.createNote("b", { path: "Books/Dune", tags: ["book"] });
+    expect(aggregateNotes(db, { excludeTags: ["book"], aggregate: { group_by: "folder", op: "count" } })).toEqual([
+      { group: "House", value: 1 },
+    ]);
+  });
+});

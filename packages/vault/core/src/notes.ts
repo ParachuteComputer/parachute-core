@@ -1747,7 +1747,9 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
  * a JOIN against `note_tags`, so a note carrying N of the tags present in
  * the filtered result set contributes to N separate group rows (the
  * existing filter conditions, which reference `n.*`, compose unchanged
- * against the join). Any other `group_by` value must be a declared
+ * against the join). `group_by: "folder"` groups by the first part of the
+ * note's path (a note outside any folder is the null group; "House" and
+ * "house" are one group). Any other `group_by` value must be a declared
  * `indexed: true` metadata field — reuses `requireIndexedField`, the same
  * FIELD_NOT_INDEXED contract `metadata` operator queries and `order_by`
  * use — and groups by its generated `meta_<field>` column.
@@ -1828,11 +1830,21 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const groupByTag = spec.group_by === "tag";
+  const groupByFolder = spec.group_by === "folder";
   let groupExpr: string;
+  let keyExpr: string | null = null;
   let fromClause: string;
   if (groupByTag) {
     groupExpr = "nt.tag_name";
     fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+  } else if (groupByFolder) {
+    // The first part of a note's path ("House/Paint/Kitchen" → "House"). A note with no folder (no "/" past its first
+    // character, or no path) collects into the null group. Folders match without regard to case, as `path_prefix`
+    // does: "house" and "House" are one group, named as one of its notes spells it.
+    const top = "CASE WHEN instr(n.path, '/') > 1 THEN substr(n.path, 1, instr(n.path, '/') - 1) END";
+    groupExpr = `lower(${top})`;
+    keyExpr = `MIN(${top})`;
+    fromClause = "FROM notes n";
   } else {
     // `group_by` came from indexed_fields (validated via FIELD_NAME_RE at
     // declaration time), so interpolating the column name is safe — same
@@ -1863,7 +1875,7 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const sql = `
-    SELECT ${groupExpr} AS group_key, ${valueExpr} AS value
+    SELECT ${keyExpr ?? groupExpr} AS group_key, ${valueExpr} AS value
     ${fromClause}
     ${whereClause}
     GROUP BY ${groupExpr}

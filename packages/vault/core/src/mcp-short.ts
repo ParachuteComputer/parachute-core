@@ -93,7 +93,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         ...obj(
           {
             op: { type: "string", enum: ["count", "sum"] },
-            group_by: str('"tag" or an indexed metadata field; omit for one total'),
+            group_by: str('"tag", "folder" (first part of the path) or an indexed metadata field; omit for one total'),
             field: str("Indexed numeric field, for sum"),
           },
           ["op"],
