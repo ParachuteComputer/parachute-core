@@ -7,6 +7,15 @@ the wire-level detail.
 
 ## Unreleased
 
+**Your AI can grow your vault's types on a normal connection.** With the write access you give it, an AI may now add a
+field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
+vault already uses into a type, and set the vault's description while it has none (or only its starter text).
+Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
+record written with a new type now declares the fields it carries, each kind read off its value (text, number, date,
+yes/no), so the app shows them as columns and the next chat sees them. On throwaway vaults (T-476), types an AI used
+that declare their fields went from 25 of 52 to 55 of 61 (the cheaper model: 5 of 26 to 29 of 33). `upgrade --check`
+now says write access is enough to make a listed tag a type.
+
 **`upgrade --check` names the tags you used as types.** A 0.8 tag with fields becomes a type; one you used as a type
 but never gave fields (say `meeting` or `idea`) stays a plain tag, and every query by tag still finds it. The check now
 lists each vault's plain tags on 20 or more notes (`look_like_types` in `--json`), the rule `doctor` already uses, with
