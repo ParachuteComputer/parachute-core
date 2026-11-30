@@ -339,7 +339,7 @@
       ],
       "status": "drift",
       "owner": "T-476 sharing: Cloud shares by email (share-by-email); key invites at the account door are the box's",
-      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): a person who links a key to their Cloud account accepts as that account. A personal door has no second person yet: its gate (invited addresses only) comes before any guest."
+      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): its `/account/invites/look` and `/accept` take the mailed link's code with the 6-digit code mailed to the address (`join: \"email\"`), not a NIP-98 signature; a person who links a key to their Cloud account accepts as that account. A personal door has no second person yet: its gate (invited addresses only) comes before any guest."
     },
     {
       "id": "share-by-email",
