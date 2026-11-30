@@ -3241,7 +3241,7 @@ async function handleTokenAuthorizationCode(
     let refresh!: ReturnType<typeof signRefreshToken>;
     for (let attempt = 1; ; attempt++) {
       const appKeyName = nextKeyName(db, { subject: null, user_id: redeemed.userId, client_id: redeemed.clientId, created_via: "oauth_refresh" });
-      const appKey = keyClaim(appKeyName, "app");
+      const appKey = appKeyClaims(db, keyClaim(appKeyName, "app"), redeemed.clientId);
       access = await signAccessToken(db, {
         sub: redeemed.userId,
         scopes: redeemed.scopes,
@@ -3483,7 +3483,7 @@ async function rotateAndRespond(
   try {
     // The write stamp: the grant keeps its one key through rotation, so its writes keep its name.
     const familyKey = row.familyId ? familyKeyName(db, row.familyId) : null;
-    const appKey = familyKey ? keyClaim(familyKey, "app") : {};
+    const appKey = familyKey ? appKeyClaims(db, keyClaim(familyKey, "app"), row.clientId) : {};
     const access = await signAccessToken(db, {
       sub: refreshUserId,
       scopes: row.scopes,
@@ -4125,4 +4125,16 @@ interface VaultPickerProps {
   availableVaults: string[];
   lockedVault?: string;
   emptyReason?: "no-assignments" | "no-vaults-on-hub";
+}
+
+/**
+ * An approved app's key claim and its plain name (T-476 picks, "changes say who"): the name the person approved on
+ * the consent page (the client's registered `client_name`), signed top-level as `key_label` beside `key`, so the
+ * vault can say "Claude" where it said the client id (vault core write-stamp.ts parseKeyLabel). Display only.
+ */
+function appKeyClaims(db: Database, claim: ReturnType<typeof keyClaim>, clientId: string): Record<string, unknown> {
+  if (!("key" in claim)) return claim;
+  const name = getClient(db, clientId)?.clientName;
+  // Cut by character, never inside one (the vault cleans and cuts it again: write-stamp.ts parseKeyLabel).
+  return typeof name === "string" && name.trim() ? { ...claim, key_label: [...name.trim()].slice(0, 64).join("") } : claim;
 }

@@ -40,6 +40,7 @@ import { generateUlid } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import { tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { noteKeyName } from "./key-names.js";
 
 /**
  * Write-attribution context (vault#298) — the two axes of provenance threaded
@@ -142,6 +143,7 @@ export function createNote(
     db.prepare(
       `INSERT INTO notes (id, content, path, metadata, created_at, updated_at, updated_at_ms, extension, created_by, created_via, last_updated_by, last_updated_via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(id, content, path, metadata, createdAt, createdAt, updatedAtMs, extension, actor, via, actor, via);
+    noteKeyName(db, via);
   } catch (err) {
     if (path !== null && isPathUniqueError(err)) {
       throw new PathConflictError(path);
@@ -829,6 +831,7 @@ export function updateNote(
     values.push(attrValue(updates.actor));
     sets.push("last_updated_via = ?");
     values.push(attrValue(updates.via));
+    noteKeyName(db, attrValue(updates.via));
   }
 
   if (updates.content !== undefined) {

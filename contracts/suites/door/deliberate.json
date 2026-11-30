@@ -195,7 +195,8 @@
         "connect/refresh.*",
         "connect/admin-scope",
         "connect/admin-scope.as-drawn",
-        "connect/revoke.*"
+        "connect/revoke.*",
+        "writers/*"
       ],
       "between": [
         "box",
@@ -268,8 +269,6 @@
     {
       "id": "oauth-app-is-a-key",
       "keys": [
-        "connect/token.claims",
-        "connect/written-by.stamp",
         "connect/revoke.access-still-works"
       ],
       "between": [
@@ -281,7 +280,7 @@
       ],
       "status": "drift",
       "owner": "parachute-cloud 0.9.1 keys by name (ROADMAP 0.9.1 \"Keys by name; the write stamp\": an approved OAuth app is a key)",
-      "why": "On a 0.9.1 box an app approved over OAuth is a named key: its token carries a `key` claim, its writes are stamped `via: \"key:<client>\"`, and revoking it stops its token at once. On cloud the approval is still an OAuth grant: no `key` claim, writes say `via: \"mcp\"`, and a revoked app's access token works until it expires (15 minutes). Read `via` as a label, and treat a revoked app as gone within 15 minutes."
+      "why": "On a 0.9.1 box an app approved over OAuth is a named key, and revoking it stops its token at once. On cloud (since parachute-cloud's T-476 writers PR) its token carries a `key` claim too and its writes are stamped `via: \"key:<client>\"`, but the approval is still an OAuth grant: a revoked app's access token works until it expires (15 minutes). Treat a revoked app as gone within 15 minutes."
     },
     {
       "id": "changes-map",

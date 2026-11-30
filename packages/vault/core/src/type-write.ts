@@ -102,13 +102,23 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (typeIsUndefined(db, name)) return null;
   const creator = typeCreator(db, name);
   const own = creator !== null && writer !== null && writer.by !== null && writer.via !== null &&
-    creator.by === writer.by && creator.via === writer.via;
+    creator.by === writer.by && (creator.via === writer.via || madeBeforeKeysWereNamed(creator.via, writer.via));
   if (!own) return needs(`Changing "${name}", which you didn't make,`);
   const existing = (getTagRecord(db, name)?.fields ?? {}) as Record<string, unknown>;
   for (const [field, spec] of Object.entries((change.fields ?? {}) as Record<string, unknown>)) {
     if (field in existing && stable(existing[field]) !== stable(spec)) return needs(`Changing the field "${field}" of "${name}"`);
   }
   return null;
+}
+
+/**
+ * A type the same person's AI made over MCP before its door named the key (T-476 picks): Parachute Cloud stamped every
+ * OAuth app's writes `mcp` until its tokens carried a key, so the type says `mcp` and the same AI now writes as
+ * `key:<id>`. For the same account (checked by the caller) a named key may still add fields to it. Only `mcp`: a type
+ * made through REST (`api`) or by another key stays the other writer's.
+ */
+function madeBeforeKeysWereNamed(creatorVia: string | null, writerVia: string): boolean {
+  return creatorVia === "mcp" && writerVia.startsWith("key:");
 }
 
 /**

@@ -209,7 +209,10 @@ describe("seedOnboardingNotes — default packs (welcome + getting-started)", ()
     // Getting Started mentions the surface-starter PACK — not a wikilink to a
     // note that the default seed no longer creates.
     expect(gs!.content).not.toContain("[[Surface Starter]]");
-    expect(gs!.content).toContain("add-pack");
+    // T-476 picks: no third way to build a screen; the person meets one question, never the words.
+    expect(gs!.content).not.toMatch(/surface/i);
+    expect(gs!.content).not.toMatch(/console/i);
+    expect(gs!.content).toContain("Should this live here in our chat, or in your Parachute app?");
   });
 
   test("idempotent: a second seed run skips all notes (does not duplicate)", async () => {

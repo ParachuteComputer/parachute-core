@@ -544,6 +544,10 @@ export interface Store {
   forgetNote(id: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }>;
   /** Deleted notes that still have history, newest deletion first (T-412). */
   listDeletedNotes(opts?: { limit?: number; offset?: number }): Promise<{ notes: DeletedNoteRow[]; total: number }>;
+  /** Every key the vault has a plain name or kind for (key-names.ts), the most recent writer first. */
+  listKeyNames(): Promise<import("./key-names.js").KeyName[]>;
+  /** The key about to write in this vault, its kind and plain name from the signed token (key-names.ts). */
+  rememberWriter(key: import("./write-stamp.js").StampKey, label: string | null): void;
   sweepDeletedHistory(): { notesSwept: number; versionsDeleted: number; blobsDeleted: number };
   countNoteVersions(id: string): Promise<number>;
   compactNote(id: string): CompactResult;

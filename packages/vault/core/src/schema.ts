@@ -7,6 +7,7 @@ import { timestampToMs } from "./cursor.js";
 import { ensureRelationshipColumn } from "./wikilinks.js";
 import { rebuildCompactState } from "./history-compact-state.js";
 import { recordTagKinds } from "./tag-kind.js";
+import { ensureKeyNames } from "./key-names.js";
 
 export const SCHEMA_VERSION = 32;
 /**
@@ -763,7 +764,8 @@ export function unnumberedStepsDone(db: Database): boolean {
     hasColumn(db, "tags", "created_via") && // ensureTagCreators (T-476)
     (!hasTable(db, "note_versions") || hasColumn(db, "note_versions", "via_kind")) && // ensureRevisionKeyKind (0.9.1)
     (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "fields")) && // ensureFtsFields (0.9.3)
-    (!hasTable(db, "notes") || ftsInsertTriggerIsCurrent(db)) // ensureFtsInsertTrigger (0.9.3)
+    (!hasTable(db, "notes") || ftsInsertTriggerIsCurrent(db)) && // ensureFtsInsertTrigger (0.9.3)
+    hasTable(db, "key_names") // ensureKeyNames (T-476 picks)
   );
 }
 
@@ -791,6 +793,7 @@ export function initSchema(db: Database): void {
       ensureTagCreators(db);
       ensureFtsFields(db);
       ensureFtsInsertTrigger(db);
+      ensureKeyNames(db);
     }
     rebuildIndexes(db);
     return;
@@ -951,6 +954,8 @@ export function initSchema(db: Database): void {
   ensureFtsFields(db);
   // The insert trigger clears a leftover field-text row first (0.9.3).
   ensureFtsInsertTrigger(db);
+  // Each key's plain name and kind, for "who wrote it" (T-476 picks, key-names.ts).
+  ensureKeyNames(db);
 
   // Rebuild any generated columns + indexes declared in indexed_fields.
   // No-op for a fresh vault; idempotent on existing vaults.
