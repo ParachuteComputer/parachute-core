@@ -58,13 +58,18 @@ export function declaresFromRecords(db: Database, name: string): boolean {
 /**
  * The fields to declare on `name`, read off its newest records. Empty when its records carry none, or every field
  * is left out (see the module comment).
+ *
+ * `writer`: whose write this is. Only records that are the writer's own, or nobody's (imported, or written before
+ * writes were stamped), are read: on a shared vault a member's records carry field names of the member's choosing, and
+ * the owner's next write must not declare them (T-476, the fresh-eyes review's finding 2). Omitted: every record.
  */
-export function fieldsFromRecords(db: Database, name: string): Record<string, TagFieldSchema> {
+export function fieldsFromRecords(db: Database, name: string, writer?: { by: string | null } | null): Record<string, TagFieldSchema> {
+  const own = writer ? " AND (n.created_by IS NULL OR n.created_by IS ?2) AND (n.last_updated_by IS NULL OR n.last_updated_by IS ?2)" : "";
   const rows = db
     .prepare(
-      "SELECT n.metadata AS metadata FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ? ORDER BY n.created_at DESC LIMIT ?",
+      `SELECT n.metadata AS metadata FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ?1${own} ORDER BY n.created_at DESC LIMIT ?3`,
     )
-    .all(name, SAMPLE) as { metadata: string | null }[];
+    .all(name, writer?.by ?? null, SAMPLE) as { metadata: string | null }[];
   const seen = new Map<string, { kinds: Set<Kind>; values: unknown[]; other: boolean }>();
   for (const r of rows) {
     let m: unknown;

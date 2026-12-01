@@ -53,7 +53,7 @@ export const WRITE_MAY = "With write access you can make a new type, add a field
 
 /** What a member is told when a change to the vault's shape is refused. */
 export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
-/** The member's next step, in place of the needs-admin one (a member is never given admin). */
+/** The member's next step, in place of the needs-admin one (no door gives a member admin). */
 export const MEMBER_HINT = "Ask the vault's owner to make this change in their own Parachute; it can't be granted to a connection of yours. Until then use the types and fields the vault has.";
 
 /**
@@ -245,32 +245,21 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
     .run(writer.by, writer.via, name);
 }
 
-/** Who asks to set the vault's description, and what the vault knows about the one it has. */
-export interface DescriptionWrite {
-  /** The caller is a member of a vault someone else owns: never. */
-  member?: boolean;
-  /** The vault has had a member (a door marks it the first time a member's token arrives, or a membership ends). */
-  shared?: boolean;
-  /** The description on file was set under this rule (a door stamps who set it, `description_by`). */
-  stamped?: boolean;
-}
-
 /**
  * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none, or
  * only the starter text a new or imported vault is given.
  * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
  * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
  *
- * On a shared vault (T-476, fresh-eyes finding 2) it is the owner's: a member never sets it. And the owner's own write
- * connection may replace, once, a description from before this rule on a vault that has had a member: nobody recorded
- * who set that one, and until this rule a member could (the first writer won, and the owner's AI was then refused).
- * The replacement is stamped as set under the rule, so from then on changing it is admin's again.
+ * A member of a shared vault never sets it (`member`; T-476, the fresh-eyes review's finding 2): it is the owner's.
+ * So the first writer to set a blank one is always the owner's own connection. A description a member set before
+ * this rule is changed like any other, with admin: write is given no way around that, because record text a guest
+ * planted could then talk the owner's own AI into replacing the description (the review's confused deputy).
  */
-export function writeMaySetVaultDescription(current: unknown, next: unknown, who: DescriptionWrite = {}): boolean {
+export function writeMaySetVaultDescription(current: unknown, next: unknown, who: { member?: boolean } = {}): boolean {
   const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
   if (who.member === true) return false;
-  if (typeof next !== "string" || blank(next)) return false;
-  return blank(current) || isStarterDescription(current) || (who.shared === true && who.stamped !== true);
+  return (blank(current) || isStarterDescription(current)) && typeof next === "string" && !blank(next);
 }
 
 /**

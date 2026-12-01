@@ -2717,9 +2717,8 @@ pass are changed; omitted fields are left alone.
   nothing in the body is applied.
 - A member of a shared vault (a token carrying `member`, T-476) never sets the
   description: `403 insufficient_scope` whose `message` and `hint` name the
-  vault's owner. On a vault that has had a member, the owner's own write token
-  may replace once a description that carries no setter stamp
-  (`docs/contracts/write-defines-types.md`, "A member of a shared vault").
+  vault's owner (`docs/contracts/write-defines-types.md`, "A member of a
+  shared vault").
 - A body with only `config` needs `vault:write` (the Notes app sets
   `config.audio_retention` with a read+write token).
 - A body carrying `config.search` needs `vault:admin` too (a write token gets

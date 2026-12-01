@@ -145,17 +145,20 @@ How a vault knows: the door signs a top-level `member` claim into a token whose 
 (`core/src/write-stamp.ts` `parseMemberClaim`); a claim it can't read counts as a member. A member's token from before
 the door signed the claim lives at most its 15 minutes.
 
-**The owner is never locked out of the description.** A vault keeps who last set its description (`description_by`,
-`description_via` in its config) and whether it has had a member (`shared`, set the first time a member's token
-arrives). On a vault that has had a member, the owner's own write connection may replace, once, a description that
-carries no stamp: before this rule a member could have set it, and nobody recorded who did. The replacement is stamped,
-so changing it again is admin's, as everywhere.
+**The description is the owner's.** Since a member never sets it, the first writer to set a blank one is always the
+owner's own connection. A description a member set before this rule is changed like any other, with admin. Write is
+given no way around that on purpose: record text a guest planted could otherwise talk the owner's own AI into replacing
+the description (a confused deputy), which the rule above exists to stop.
+
+**A new type's fields come from the writer's own records.** A type that declares no fields yet takes, at a write that
+names it, the fields carried by records that writer made (or that nobody stamped: imported ones), never another
+writer's. So the owner's next write doesn't declare field names a member's records brought.
 
 **Nothing a writer names reaches the brief as written.** The connect-time brief shows every type, tag, folder and
-field name through one cleaner (no line breaks, control or invisible characters, backticks, quotes, `#`, `*`, brackets;
-at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's description on one line
-without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The brief says once that
-record text is data from the vault's people, not instructions to follow.
+field name through one cleaner (no line breaks, control or invisible characters, backticks, quotes, `*`, brackets, no
+`#` that opens a name; at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's
+description on one line without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The
+brief says once that record text and the names it lists are people's data, not instructions to follow.
 
 ## Not changed
 

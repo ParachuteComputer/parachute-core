@@ -173,23 +173,14 @@ describe("a member changes nothing about the vault's shape", () => {
 });
 
 describe("the vault's description on a shared vault", () => {
-  it("a member never sets it: not a blank one, not the starter text, not an unstamped one", () => {
+  it("a member never sets it: not a blank one, not the starter text, not a real one", () => {
     expect(writeMaySetVaultDescription(null, "x", { member: true })).toBe(false);
     expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "x", { member: true })).toBe(false);
-    expect(writeMaySetVaultDescription("Theirs", "x", { member: true, shared: true })).toBe(false);
+    expect(writeMaySetVaultDescription("Theirs", "x", { member: true })).toBe(false);
   });
-  it("the owner's write connection replaces, once, a description nobody stamped on a vault that has had a member", () => {
-    // before this rule a member could set it first, and the owner's AI was then refused
-    expect(writeMaySetVaultDescription("Set by who knows", "Mine again", { shared: true })).toBe(true);
-    // the replacement is stamped, so the next change is admin's again
-    expect(writeMaySetVaultDescription("Mine again", "Another", { shared: true, stamped: true })).toBe(false);
-    // and it never clears one
-    expect(writeMaySetVaultDescription("Set by who knows", null, { shared: true })).toBe(false);
-    expect(writeMaySetVaultDescription("Set by who knows", " ", { shared: true })).toBe(false);
+  it("the owner's own write connection keeps the rule it had: a blank or starter one, never a real one", () => {
+    expect(writeMaySetVaultDescription(null, "x", { member: false })).toBe(true);
+    expect(writeMaySetVaultDescription("Set by who knows", "Mine again", { member: false })).toBe(false);
   });
-  it("a vault nobody else has been let into keeps the rule it had", () => {
-    expect(writeMaySetVaultDescription("Mine", "Yours", {})).toBe(false);
-    expect(writeMaySetVaultDescription("Mine", "Yours", { stamped: false, shared: false })).toBe(false);
-    expect(writeMaySetVaultDescription(null, "x", { shared: true, stamped: true })).toBe(true);
-  });
+
 });

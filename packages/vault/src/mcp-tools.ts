@@ -1315,11 +1315,7 @@ function overrideVaultInfo(
       // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
       const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
       const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
-      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, {
-        member: auth?.member === true,
-        shared: config.shared === true,
-        stamped: config.description_by !== undefined,
-      });
+      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, { member: auth?.member === true });
       if (!writeMay && auth?.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
         throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
       }
@@ -1357,8 +1353,6 @@ function overrideVaultInfo(
         });
       }
       config.description = params.description as string | null;
-      config.description_by = auth?.actor || "-";
-      config.description_via = (auth ? refineMcpVia(auth.via) : null) || "-";
       writeVaultConfig(config);
     }
 

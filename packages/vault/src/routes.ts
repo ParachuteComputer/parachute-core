@@ -4588,9 +4588,6 @@ export async function handleFindPath(
 type VaultConfigLike = {
   name: string;
   description?: string | null;
-  shared?: boolean;
-  description_by?: string;
-  description_via?: string;
   audio_retention?: "keep" | "until_transcribed" | "never";
   auto_transcribe?: { enabled?: boolean };
   search?: { auto_hybrid?: boolean };
@@ -4691,8 +4688,8 @@ export async function handleVault(
   descriptionForbidden: ((what?: string) => Response) | null = (what) => descriptionNeedsAdmin(vaultConfig.name, [], what),
   /** When the last full export went out and to which key (export-stamp.ts). Passed for an admin only. */
   lastExport: { last_export_at: string | null; last_export_by: string | null } | null = null,
-  /** Who asks, for the description's rule and its stamp (T-476, core type-write.ts): a member never sets it. */
-  who: { member?: boolean; by?: string | null; via?: string | null } = {},
+  /** Who asks, for the description's rule (T-476, core type-write.ts): a member never sets it. */
+  who: { member?: boolean } = {},
 ): Promise<Response> {
   const url = new URL(req.url);
 
@@ -4736,11 +4733,7 @@ export async function handleVault(
 
     // T-476 (11-30): PATCH needs write, so a caller here without admin holds write; it may set a description the vault
     // lacks (type-write.ts). Changing or clearing one stays admin.
-    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description, {
-      member: who.member === true,
-      shared: vaultConfig.shared === true,
-      stamped: vaultConfig.description_by !== undefined,
-    })) {
+    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description, { member: who.member === true })) {
       return descriptionForbidden();
     }
 
@@ -4767,9 +4760,6 @@ export async function handleVault(
         );
       }
       vaultConfig.description = body.description;
-      // Who set it, as their writes are stamped: a description set under this rule is the owner's or an admin's.
-      vaultConfig.description_by = who.by || "-";
-      vaultConfig.description_via = who.via || "-";
       dirty = true;
     }
 

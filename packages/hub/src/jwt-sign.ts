@@ -131,9 +131,11 @@ function memberVaults(db: Database, sub: string, scopes: readonly string[], pinn
       .all(sub);
     const member = new Set(rows.map((r) => r.vault_name));
     return names.filter((n) => member.has(n));
-  } catch {
-    // A hub database from before user_vaults has no members.
-    return [];
+  } catch (err) {
+    // A hub database from before user_vaults has no members. Any other failure stops the mint: a token signed
+    // without the claim would make an owner of a guest.
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return [];
+    throw err;
   }
 }
 

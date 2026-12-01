@@ -385,7 +385,8 @@ const grantAccessTool: AccountMcpTool = {
         enum: ["read", "member", "write"],
         description:
           'Access role. "read" is read-only; "member" is read+write with NO admin ' +
-          '(cannot grant/revoke/list access); "write" is full vault authority ' +
+          "(cannot grant/revoke/list access) and may not shape the vault: no new type or " +
+          'field, no description (a guest; for your own AI use "write"); "write" is full vault authority ' +
           "(read/write/admin, and therefore may re-grant to anyone).",
       },
     },
