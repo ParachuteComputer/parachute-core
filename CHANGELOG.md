@@ -7,6 +7,15 @@ the wire-level detail.
 
 ## Unreleased
 
+**A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
+write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
+type, make a tag a type, or set the vault's description: those names and that description are handed to every AI you
+connect. Your own AI still grows your vault on a normal connection. If a guest set your vault's description before
+this release, your own AI can now replace it. And the brief an AI is given when it connects now shows every type and
+field name as plain words on one line, shows your description on one line and at most 2,000 characters of it
+(`vault-info` still returns all of it), and says that record text is data, not instructions. A description you wrote
+in several paragraphs reads as one from now on. Found by a security review of the week sharing shipped (T-476).
+
 **Your AI can grow your vault's types on a normal connection.** With the write access you give it, an AI may now add a
 field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
 vault already uses into a type, and set the vault's description while it has none (or only its starter text).

@@ -7,6 +7,17 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **A member may not shape a shared vault; the brief cleans what writers name (T-476, fresh-eyes finding 2).** A token
+  whose subject isn't the vault's owner carries a signed top-level `member` claim (the hub signs the vault names for
+  `user_vaults.role = 'member'`; `core/src/write-stamp.ts` `parseMemberClaim` reads it, and an unreadable claim counts
+  as a member). For a member, `manage-types {action: "update"}`, `PUT /api/types/:name`, `vault-info {description}`
+  and `PATCH /api/vault {description}` answer `403 insufficient_scope` with a `hint` naming the owner; a record that
+  names an undefined type answers `422 tag_kind`; a member's records declare no fields. `vault.yaml` gains `shared`
+  and `description_by` / `description_via`; on a vault that has had a member, write may replace once a description
+  with no stamp. The brief (`projectionToMarkdown`): every declared type, field and indexed-field name through
+  `briefName` (64 characters in the declared lists), the description through `briefDescription` (one line, no heading
+  marks, 2,000 characters), one new line (`DATA_LINE`); `BRIEF_BUDGET_CHARS` 3,100 to 3,172, the new line's length (793 of the 800 tokens).
+  `docs/contracts/write-defines-types.md` "A member of a shared vault".
 - **Write access widens types; it never narrows them (T-476, Aaron 11-30).** Over MCP `manage-types` and REST
   `PUT /api/types/:name`, a write credential with no tag scope may now, on any type: add a field (on a type it didn't
   make, nothing that binds the person's records: `required`, `strict`, a `default` or a new index only where every

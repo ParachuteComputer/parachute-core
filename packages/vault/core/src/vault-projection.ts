@@ -587,11 +587,12 @@ export type BriefArgs = {
 };
 
 /**
- * The brief's size, in characters, beyond the vault's own description: 790 tokens, under the 800 the budget
+ * The brief's size, in characters, beyond the vault's own description: 793 tokens, under the 800 the budget
  * contract allows (contracts/suites/mcp/budget.test.ts counts characters / 4). It was 3,100 until the brief said what
- * record text is (DATA_LINE, T-476): the worst fixed configuration (vault-projection.test.ts) is now 3,152.
+ * record text is (DATA_LINE, T-476), and grew by exactly that line, so no vault's lists give way sooner than they
+ * did. The worst fixed configuration (vault-projection.test.ts) is 3,152.
  */
-export const BRIEF_BUDGET_CHARS = 3160;
+export const BRIEF_BUDGET_CHARS = 3100 + DATA_LINE.length + 1;
 
 /**
  * The connect-time brief, fitted to its budget (T-476 structsims). On most vaults the first rendering fits. A vault
@@ -629,9 +630,11 @@ function renderBrief(args: BriefArgs, fit: number): string {
   // T-476 structsims: what the connection is for (ROLE_LINE). Only for a connection that can write.
   const writes = args.writes ?? (args.reach === undefined || !/can't change anything/.test(args.reach));
   if (writes) lines.push(ROLE_LINE);
-  lines.push(DATA_LINE);
   // T-476: the docs for this version, and where a refusal's fix is: one line (docs-tool.ts docsBriefLine).
   if (args.docs) lines.push(docsBriefLine(args.docs));
+  // T-476: what record text is, before anything a writer set (the description, names). After the docs line, which the
+  // docs contract holds in the brief's first three lines.
+  lines.push(DATA_LINE);
   // vault#669 / cloud#87 recovery: a non-string description (poisoned
   // via an unguarded write door) used to throw here (`description.trim
   // is not a function`) and take down MCP `initialize` — the first
