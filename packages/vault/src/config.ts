@@ -199,6 +199,15 @@ export interface VaultConfig {
   /** Tag name that marks a note as publicly viewable. Default: "published". */
   published_tag?: string;
   /**
+   * The vault has had a member, someone its owner let in (T-476): set the first time a member's token arrives. With
+   * it, the owner's own write connection may replace, once, a description nobody stamped (core type-write.ts
+   * `writeMaySetVaultDescription`).
+   */
+  shared?: boolean;
+  /** Who last set the description, as their writes are stamped (`by`, `via`; `-` where the caller had none). */
+  description_by?: string;
+  description_via?: string;
+  /**
    * Private tags (vault#766). A note carrying any of these tags (or a
    * descendant) is invisible to every tag-SCOPED token that does not name
    * the tag, or an ancestor, in its own `scoped_tags`. Deny wins over allow:
@@ -590,6 +599,10 @@ function serializeVaultConfig(config: VaultConfig): string {
   if (config.published_tag) {
     lines.push(`published_tag: ${config.published_tag}`);
   }
+  if (config.shared === true) lines.push("shared: true");
+  // A stamp is one token (a user id, `key:<name>`): anything with whitespace would not read back, so it is left out.
+  if (config.description_by && /^\S+$/.test(config.description_by)) lines.push(`description_by: ${config.description_by}`);
+  if (config.description_via && /^\S+$/.test(config.description_via)) lines.push(`description_via: ${config.description_via}`);
   if (config.audio_retention) {
     lines.push(`audio_retention: ${config.audio_retention}`);
   }
@@ -834,6 +847,11 @@ function parseVaultConfig(yaml: string, name: string): VaultConfig {
 
   const pubTagMatch = yaml.match(/^published_tag:\s*(\S+)/m);
   if (pubTagMatch) config.published_tag = pubTagMatch[1]!;
+  if (/^shared:\s*true\s*$/m.test(yaml)) config.shared = true;
+  const descBy = yaml.match(/^description_by:\s*(\S+)\s*$/m);
+  if (descBy) config.description_by = descBy[1]!;
+  const descVia = yaml.match(/^description_via:\s*(\S+)\s*$/m);
+  if (descVia) config.description_via = descVia[1]!;
 
   // private_tags (vault#766) — see parsePrivateTags for the grammar and the
   // fail-closed contract.

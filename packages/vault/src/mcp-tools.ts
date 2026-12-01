@@ -8,7 +8,7 @@
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
-import { writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
+import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
@@ -401,6 +401,8 @@ export function generateScopedMcpTools(
     maySkills: !auth || (hasScopeForVault(auth.scopes, vaultName, "admin") && !scoped),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
+    // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
+    ...(auth?.member ? { member: true } : {}),
     ...(ambiguityVisible ? { ambiguityVisible } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
@@ -443,7 +445,7 @@ export function generateScopedMcpTools(
     db: store.db,
     vaultName,
     // T-476: a type this session defines records its stamp; write access may add fields to its own types.
-    ...(writeContext ? { writer: { by: writeContext.actor, via: writeContext.via } } : {}),
+    ...(writeContext ? { writer: { by: writeContext.actor ?? null, via: writeContext.via ?? null, ...(auth?.member ? { member: true } : {}) } } : auth?.member ? { writer: { by: null, via: null, member: true } } : {}),
     ...(auth ? { hasVerb: (verb: "read" | "write" | "admin") => hasScopeForVault(auth.scopes, vaultName, verb) } : {}),
     onUse: (name, kind) => countName(`mcp ${name}`, kind),
     onUnknownParam: countUnknownParam,
@@ -1313,7 +1315,14 @@ function overrideVaultInfo(
       // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
       const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
       const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
-      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description);
+      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, {
+        member: auth?.member === true,
+        shared: config.shared === true,
+        stamped: config.description_by !== undefined,
+      });
+      if (!writeMay && auth?.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+      }
       if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
         const tail = writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
         throw Object.assign(new Error(
@@ -1348,6 +1357,8 @@ function overrideVaultInfo(
         });
       }
       config.description = params.description as string | null;
+      config.description_by = auth?.actor || "-";
+      config.description_via = (auth ? refineMcpVia(auth.via) : null) || "-";
       writeVaultConfig(config);
     }
 

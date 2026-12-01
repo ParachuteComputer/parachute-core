@@ -246,6 +246,7 @@ async function dispatchScopedMcp(
   if ("error" in auth) return withMcpChallenge(auth.error, req, vaultName);
   // Who is about to write here, as the token names them (core key-names.ts): kept per vault, never across vaults.
   if (auth.key) getVaultStore(vaultName).rememberWriter(auth.key, auth.key_label ?? null);
+  if (auth.member) markVaultShared(vaultConfig);
   // The write stamp on MCP rides each write tool's `on_behalf_of` (mcp-tools.ts applyOnBehalf). The REST header is
   // never read here, so it is refused rather than dropped.
   if (req.headers.has(ON_BEHALF_HEADER)) {
@@ -774,6 +775,7 @@ export async function route(
     return auth.error;
   }
   if (auth.key) store.rememberWriter(auth.key, auth.key_label ?? null);
+  if (auth.member) markVaultShared(vaultConfig);
   // The write stamp, decided once for every authenticated route below (core write-stamp.ts): `by` is the token's
   // subject unless the request names who the write is for (Parachute-On-Behalf-Of) and the token holds the owner's
   // on-behalf-of permission. Refused, never ignored, when it doesn't, or when the route records no writer; checked
@@ -1374,6 +1376,7 @@ export async function route(
     via: auth.via,
     bypassStrict: hasMigrateScopeForVault(auth.scopes, vaultName),
     ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
+    ...(auth.member ? { member: true } : {}),
     // T-476: only an admin key adds or changes a skill (core skills.ts).
     maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
   };
@@ -1435,7 +1438,7 @@ export async function route(
     // description edit unless this is null (admin).
     const descriptionForbidden = hasScopeForVault(auth.scopes, vaultName, "admin")
       ? null
-      : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what);
+      : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true);
     return handleVault(
       req,
       store,
@@ -1449,6 +1452,7 @@ export async function route(
       descriptionForbidden,
       // When the last full export went out and to which key: an admin's view, and not a tag-scoped one.
       hasScopeForVault(auth.scopes, vaultName, "admin") && tagScope.raw === null ? readLastExport(vaultName) : null,
+      { member: auth.member === true, by: stamp.by, via: auth.via },
     );
   }
   if (apiPath === "/unresolved-wikilinks") return handleUnresolvedWikilinks(req, store, tagScope);
@@ -1456,4 +1460,11 @@ export async function route(
   if (apiPath === "/health") return Response.json({ status: "ok", vault: vaultName, embeddings: await resolveEmbeddingCapability(getSharedEmbeddingProvider()) });
 
   return Response.json({ error: "Not found" }, { status: 404 });
+}
+
+/** A member's token arrived (T-476): the vault has someone besides its owner, kept in its config from then on. */
+function markVaultShared(vaultConfig: VaultConfig): void {
+  if (vaultConfig.shared === true) return;
+  vaultConfig.shared = true;
+  writeVaultConfig(vaultConfig);
 }

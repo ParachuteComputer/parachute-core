@@ -211,7 +211,8 @@ export function toolSurface(
   // the vault's description now (toolAnnotations' `describes`): never with a tag scope; a writer while there is none.
   const tagScoped = (auth.scoped_tags?.length ?? 0) > 0;
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") && !tagScoped ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  const describes = !tagScoped && (level === "admin" || (level === "write" && writeMaySetVaultDescription(readVaultConfig(vaultName)?.description, "a description")));
+  const described = readVaultConfig(vaultName);
+  const describes = !tagScoped && (level === "admin" || (level === "write" && writeMaySetVaultDescription(described?.description, "a description", { member: auth.member === true, shared: described?.shared === true, stamped: described?.description_by !== undefined })));
   // The level that decides what is listed (a tag-scoped admin sees manage-keys): what an unknown tool's refusal says
   // the caller has (T-476), so it never tells an admin to ask for admin.
   const listed = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";

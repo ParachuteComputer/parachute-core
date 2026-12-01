@@ -139,3 +139,57 @@ describe("the vault's description", () => {
     expect(writeMaySetVaultDescription(null, 5)).toBe(false);
   });
 });
+
+// T-476, the fresh-eyes review's finding 2: a member (someone the owner let in to write) may not shape the vault. A
+// permission rule, pinned case by case; the door contract (contracts/suites/door/guest-shape.test.ts) pins it end to end.
+describe("a member changes nothing about the vault's shape", () => {
+  const bo = { by: "u9", via: "key:parachute", member: true };
+  const asBo = (change: Record<string, unknown>, name = "book") => writeTypeProblem(vault(), name, change, bo, false);
+  it("no new type, no field on a type, no description, no tag made a type: everything write may do is refused", () => {
+    for (const [change, name] of [
+      [{ fields: { x: { type: "string" } } }, "film"],
+      [{}, "film"],
+      [{ fields: { pages: { type: "number" } } }, "book"],
+      [{ fields: { status: { type: "string", enum: ["to-read", "reading", "read", "abandoned"] } } }, "book"],
+      [{ description: "A book" }, "book"],
+      [{ kind: "type" }, "topic"],
+      [{ fields: { x: { type: "string", required: true, strict: true } } }, "applet"],
+    ] as const) {
+      const p = asBo(change, name);
+      expect(p, `${name} ${JSON.stringify(change)}`).toMatchObject({ needsAdmin: true, member: true });
+      expect(p!.message).toMatch(/shared with you/);
+      // and the same change by the owner's own connection passes (so the refusal is the member's, not the change's)
+      if (name !== "applet") expect(writeTypeProblem(vault(), name, change, me, false)).toBeNull();
+    }
+  });
+  it("a type the member's own stamp made before this rule is no longer theirs to extend", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind, created_by, created_via) VALUES ('mine', 'type', 'u9', 'key:parachute')").run();
+    expect(writeTypeProblem(db, "mine", { fields: { y: { type: "string" } } }, bo, false)?.member).toBe(true);
+  });
+  it("a malformed call is still told it is malformed", () => {
+    expect(asBo({}, "")).toMatchObject({ needsAdmin: false });
+  });
+});
+
+describe("the vault's description on a shared vault", () => {
+  it("a member never sets it: not a blank one, not the starter text, not an unstamped one", () => {
+    expect(writeMaySetVaultDescription(null, "x", { member: true })).toBe(false);
+    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "x", { member: true })).toBe(false);
+    expect(writeMaySetVaultDescription("Theirs", "x", { member: true, shared: true })).toBe(false);
+  });
+  it("the owner's write connection replaces, once, a description nobody stamped on a vault that has had a member", () => {
+    // before this rule a member could set it first, and the owner's AI was then refused
+    expect(writeMaySetVaultDescription("Set by who knows", "Mine again", { shared: true })).toBe(true);
+    // the replacement is stamped, so the next change is admin's again
+    expect(writeMaySetVaultDescription("Mine again", "Another", { shared: true, stamped: true })).toBe(false);
+    // and it never clears one
+    expect(writeMaySetVaultDescription("Set by who knows", null, { shared: true })).toBe(false);
+    expect(writeMaySetVaultDescription("Set by who knows", " ", { shared: true })).toBe(false);
+  });
+  it("a vault nobody else has been let into keeps the rule it had", () => {
+    expect(writeMaySetVaultDescription("Mine", "Yours", {})).toBe(false);
+    expect(writeMaySetVaultDescription("Mine", "Yours", { stamped: false, shared: false })).toBe(false);
+    expect(writeMaySetVaultDescription(null, "x", { shared: true, stamped: true })).toBe(true);
+  });
+});

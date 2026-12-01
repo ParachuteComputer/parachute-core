@@ -776,3 +776,32 @@ describe("rotation grace primitives (hub#685)", () => {
     }
   });
 });
+
+// T-476: a member's token says so, for the vault it is a member of (the vault reads it: core parseMemberClaim). A
+// permission fact, so it is pinned at the one place tokens are signed.
+describe("signAccessToken: the member claim", () => {
+  const base = { audience: "vault.shared", clientId: "notes", issuer: "https://hub.example" };
+  test("a member of a named vault is marked; its owner and a vault the member owns are not", async () => {
+    const { db, cleanup } = makeDb();
+    try {
+      const owner = await createUser(db, "ada", "correct horse battery staple");
+      const now = () => new Date();
+      db.prepare("INSERT INTO users (id, username, password_hash, created_at, updated_at) SELECT 'bo-id', 'bo', password_hash, created_at, updated_at FROM users WHERE id = ?").run(owner.id);
+      db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES ('bo-id', 'shared', 'member', ?)").run(now().toISOString());
+      db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES ('bo-id', 'bos-own', 'write', ?)").run(now().toISOString());
+      const mint = async (sub: string, scopes: string[], extra: Record<string, unknown> = {}, vaultScope?: string[]) =>
+        decodeJwt((await signAccessToken(db, { ...base, sub, scopes, extraClaims: extra, ...(vaultScope ? { vaultScope } : {}) })).token);
+      expect((await mint("bo-id", ["vault:shared:read", "vault:shared:write"])).member).toEqual(["shared"]);
+      expect((await mint("bo-id", ["vault:shared:write", "vault:bos-own:write"])).member).toEqual(["shared"]);
+      expect((await mint("bo-id", ["vault:bos-own:write"])).member).toBeUndefined();
+      expect((await mint(owner.id, ["vault:shared:write"])).member).toBeUndefined();
+      // a bare scope with the vault pinned
+      expect((await mint("bo-id", ["vault:write"], {}, ["shared"])).member).toEqual(["shared"]);
+      // a caller can neither set the claim nor clear it
+      expect((await mint(owner.id, ["vault:shared:write"], { member: ["shared"] })).member).toBeUndefined();
+      expect((await mint("bo-id", ["vault:shared:write"], { member: false })).member).toEqual(["shared"]);
+    } finally {
+      cleanup();
+    }
+  });
+});
