@@ -19,8 +19,17 @@
 #              `bun add -g`, and his suite on the npm install; keeps the linux-x64 tarball and the .tgz as artifacts
 # The signed macOS bundle has its own workflow (bundle-macos.yml).
 #   mutants    the contracts must catch each mutant, on the pinned vault and on rebuilt core candidates; each
-#              flip must turn its red contracts green
+#              flip must turn its red contracts green. The candidate sweep runs in 8 shards (mutants-candidate) and
+#              one check gathers them under the old name (mutants-candidate-all)
 # Everything is local to the runner: throwaway homes, random ports, no live service.
+#
+# Which runs when (PROCESS.md §3 says the same; change both together):
+#   fast   every pull request and every push to next: packages, today, doors, prism, npm, mutants (a few minutes)
+#   full   the fast jobs plus candidate and the candidate mutant sweep, on a pull request into main (a release), on
+#          a push to main (release.yml publishes a commit only once all of them passed on it), on workflow_dispatch,
+#          and nightly on next (nightly.yml dispatches this workflow on next)
+# The contracts are the same in both; the full run adds the two long jobs. A skipped full job counts as passed for a
+# required check, so a pull request into next merges on the fast jobs.
 name: contracts
 
 # Every job here is meant to be a required check on main and next (branch protection, T-420; release.yml's
@@ -33,10 +42,12 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A newer push cancels a stale run on the same PR or on next. On main each commit gets its own group, so nothing
-  # cancels it: release.yml publishes a commit only after that commit's contracts checks have passed.
-  group: contracts-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: true
+  # A newer push cancels a stale fast run on the same PR or on next. A release's full run is never cancelled: on a
+  # pull request into main a newer push waits for the running one (only a waiting run is replaced); on main each
+  # commit and each manual run gets its own group. release.yml publishes a commit only after that commit's contracts
+  # checks have passed.
+  group: contracts-${{ github.event_name == 'workflow_dispatch' && format('run-{0}', github.run_id) || github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.base_ref != 'main' }}
 
 env:
   BUN_VERSION: "1.4"
@@ -109,6 +120,8 @@ jobs:
 
   candidate:
     name: every suite on the candidate build
+    # full runs only (see "Which runs when" above); keep in step with mutants-candidate and mutants-candidate-all
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
@@ -302,10 +315,15 @@ jobs:
         run: bun run mutants
 
   mutants-candidate:
-    name: mutants and flips on rebuilt core candidates
+    name: mutants and flips on rebuilt core candidates, shard ${{ matrix.shard }}/8
+    # full runs only; the candidate is built once per shard and each mutant derived from it (harness/mutate-candidate.ts)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
-    needs: [candidate]
-    timeout-minutes: 120
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     defaults:
       run:
         working-directory: contracts
@@ -320,7 +338,24 @@ jobs:
       - *stock
       - name: build the previous release (0.8) where the suites look for it; lifecycle/upgrade's mutants run on it
         run: bun run build:previous
-      - name: each mutant caught, each flip flipped
+      - name: each mutant caught, each flip flipped (this shard's share)
         env:
           OLD_STOCK_SHA256: ${{ steps.stock.outputs.sha256 }}
-        run: bun run mutants:candidate
+        run: bun run mutants:candidate --shard ${{ matrix.shard }}/8
+
+  mutants-candidate-all:
+    # The required check (ruleset T-420, release.yml's REQUIRED) keeps this name: it passes only if every shard did,
+    # on a build whose suites all passed (candidate): a contract already red can't count as catching a mutant.
+    name: mutants and flips on rebuilt core candidates
+    needs: [candidate, mutants-candidate]
+    if: always() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every shard passed
+        env:
+          SHARDS: ${{ needs.mutants-candidate.result }}
+          CANDIDATE: ${{ needs.candidate.result }}
+        run: |
+          echo "shards: $SHARDS; every suite on the unmutated candidate: $CANDIDATE"
+          test "$SHARDS" = success && test "$CANDIDATE" = success

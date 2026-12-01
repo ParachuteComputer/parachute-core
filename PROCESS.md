@@ -39,9 +39,18 @@ of them pass, then moving it to `today/`.
    contract that fails.
 3. **Pull request against `next`** with what changed, why, the suite's summary lines, and, for a new test, how you
    made it fail.
-4. **CI must be green**: every job in `.github/workflows/contracts.yml` (the moved code's typecheck and tests,
-   `today` and `v1`, the harness self-tests, every suite on the candidate build, the door contracts on the box,
-   Benjamin's suite, the npm package, and both mutant jobs).
+4. **CI must be green**: every job in `.github/workflows/contracts.yml` that runs. Two sets, the same contracts:
+   - **Fast, on every pull request and every push to `next`** (a few minutes): the moved code's typecheck and
+     tests, `today` and `v1`, the harness self-tests, the door contracts on the box, Benjamin's suite, the npm
+     package, and the mutants on the pinned vault.
+   - **Full, on a pull request into `main` (a release), on the merge to `main`, nightly on `next`, and by hand**
+     (Actions → contracts → Run workflow): the fast jobs plus every suite on the candidate build and the mutant
+     sweep on rebuilt candidates (in 8 shards). A release proves every contract and every mutant before it
+     publishes; a pull request into `next` merges on the fast set, and the nightly run catches anything the fast
+     set can't see before the next release. Run the full set by hand on a pull request that changes the
+     candidate's build or a long suite, and read that run itself: its checks land on the pull request's commit,
+     where the skipped long jobs also count as passed.
+   The workflow's header says the same; change both together.
 5. **Review by someone who didn't write it.** Today that is a fresh Claude reviewer, recorded in a `## Review`
    section of the pull request body (who reviewed, the rounds, the verdict; round cap 3). GitHub approvals aren't
    used: Uni opens pull requests and merges them into `next` as `unforcedagi`, so the review section is the record. Changes to what
