@@ -25,15 +25,6 @@ description before this release, change it with an admin connection. On a box, t
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
 week sharing shipped (#193).
 
-**An AI reads and edits a record the way it does a file.** `query-records` with an `id` takes `lines: {from, to}`
-and returns those lines numbered, with the total, and `find: "text"` returns the lines that hold it. `update-record`'s
-`body_edit` takes a list of edits applied all or none: exact text (`replace_all` for every occurrence) or a line range
-`{from, to, text}`, which needs `if_updated_at`. Every edit, append and prepend answers with the lines it changed
-(`changed`), and over MCP `update-record` no longer sends the whole body back after an edit (`include_body: true`
-does). REST has the same on `GET ?lines=`/`?find=` and `PATCH`, and keeps the body in its reply. In `tools/list` the byte
-window (`body_offset`, `body_length`) made room for `lines` and `find`; it still works and `vault-info {help}` still
-lists it. Measured on ten editing tasks with three models (PRNUM).
-
 **Folders inside folders.** `aggregate` grouped by `folder` under a folder (`path_prefix` ending in `/`) now lists the
 folders one step below it, so the app can show an import's Meetings, Journal and People as folders, not one long list (#194).
 
