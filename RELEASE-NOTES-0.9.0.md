@@ -48,10 +48,12 @@ No schema number moves from 0.8 to 0.9, so the way back keeps every write.
 
 ## Going back to 0.8
 
-`parachute stop`, then `parachute upgrade --rollback`. It changes nothing on disk, records the way back, and says
-what to put back: on an npm or bun install, `bun add -g @openparachute/core@0.8`, then `parachute start`. Every
-record, key and tag written under 0.9 is kept; 0.8 serves them. Use `--restore` only if 0.9 damaged data: it puts
-the step's backup in place and exports what changed since. Details: `docs/UPGRADE-0.9.md`.
+`parachute stop`, then `parachute upgrade --rollback`. It changes no database: it records the way back in
+`run/release.json` and says what to put back. On an npm or bun install that is
+`bun add -g @openparachute/core@0.8`, then `parachute start`. Records, tags and keys written under 0.9 are kept and
+0.8 serves them, with one exception: a key held to some types stops working on 0.8 (0.8 can't enforce that limit,
+so it refuses the key rather than open the whole vault). Use `--restore` only if 0.9 damaged data: it puts the
+step's backup in place and exports what changed since. Details: `docs/UPGRADE-0.9.md`.
 
 ## A box on 0.7
 
