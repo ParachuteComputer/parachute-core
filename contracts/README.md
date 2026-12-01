@@ -19,7 +19,7 @@ bun run typecheck
 bun run build:stock      # build today's code as a candidate (.cache/candidate-stock)
 bun run candidate        # every suite against that candidate, in a sandbox (below)
 bun run prism-compat     # Benjamin's compatibility suite against the candidate
-bun run mutants:candidate  # mutants and flips on rebuilt candidates
+bun run mutants:candidate  # mutants and flips on rebuilt candidates (--shard k/n: CI's share k of n)
 ```
 
 `bun run today -- suites/today/notes.test.ts` runs one file. `--keep` keeps the temp home afterwards. The first
@@ -119,8 +119,11 @@ one that now passes.
 
 ### Mutants and flips on the candidate
 
-`bun run mutants:candidate` copies the workspace once, applies each mutant to `packages/vault`, `packages/hub` or
-`packages/cli` in a copy, rebuilds the core candidate, and requires the named contracts to go red
+`bun run mutants:candidate` copies and installs the workspace once and builds the core candidate from it once. Each
+mutant's candidate is that build with one file of `packages/vault`, `packages/hub` or `packages/cli` changed: a
+hard-linked copy with only the changed file rewritten and the tree hashed afresh, which is byte for byte what a full
+rebuild gives (every run checks one mutant against a full rebuild, and that the shared build is unchanged at the
+end). It requires the named contracts to go red
 (`harness/mutants.ts`). A mutant whose suite is a door contract (`suites/door/…`) runs through `bun run doors` on
 that candidate as a box. **Flips** go the other way: a small fix to today's code that must turn
 named `red()` contracts "now green". A contract that is red today and green under the fix has a red/green proof
