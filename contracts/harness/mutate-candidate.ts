@@ -1,5 +1,6 @@
 // `bun run mutants:candidate`: mutants and flips applied to the candidate's source, then the candidate rebuilt
-// (PLAN §7.2: "mutants are applied to the candidate's source, then the candidate is rebuilt").
+// (PLAN §7.2: "mutants are applied to the candidate's source, then the candidate is rebuilt"); since T-476 the rebuild
+// is derived from one build (below), with the same bytes.
 //
 // For each entry: the core candidate (harness/build-core-candidate.ts) from this repo's working tree with the one
 // change applied to packages/<repo>/ (vault, hub or cli), run the named suite against that candidate with
@@ -104,8 +105,9 @@ for (const m of chosen) {
     };
     const pkgRel = (f: string) => `packages/${which}/${f}`;
     const touches = m.patch
-      ? [...readFileSync(join(import.meta.dir, m.patch), "utf8").matchAll(/^(?:---|\+\+\+) [ab]\/(\S+)/gm)].map((x) => pkgRel(x[1]!))
+      ? [...readFileSync(join(import.meta.dir, m.patch), "utf8").matchAll(/^(?:---|\+\+\+) [^/\s]+\/(\S+)/gm)].map((x) => pkgRel(x[1]!))
       : [pkgRel(m.file!)];
+    if (touches.length === 0) throw new Error(`${m.name}: ${m.patch} names no file`);
     const edit = { label: `${m.kind} ${m.name}`, apply };
     const pm = m.processModel ? { processModel: m.processModel } : {};
     const t0 = Date.now();

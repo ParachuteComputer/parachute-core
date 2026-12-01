@@ -20,8 +20,9 @@
 // --source builds from another checkout's working tree, edits included. The default is this repo's working tree;
 // CI builds from a clean checkout, so that is the commit. --sign (macOS) signs the tree ad hoc with the hardened
 // runtime before it is hashed (release/sign.ts). It then writes <name>.tar.gz and SHA256SUMS into --pack <dir>
-// (default <out>/../dist; release/pack.ts). The candidate mutants pass `edit`, which changes the copied source in lib/ before it is
-// installed (harness/mutate-candidate.ts).
+// (default <out>/../dist; release/pack.ts). `edit` changes the copied source in lib/ before it is installed; the
+// candidate mutants use it once per run, to check deriveCandidate (below), which they build every mutant with
+// (harness/mutate-candidate.ts).
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { treeHash, MANIFEST } from "./candidate.ts";

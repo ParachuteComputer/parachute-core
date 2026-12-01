@@ -112,7 +112,7 @@ jobs:
           retention-days: 30
 
   # Nothing publishes until every contracts.yml job has passed on this exact commit. The same push to main starts
-  # contracts, so this waits for it (about 80 minutes, most of it mutants-candidate) and fails at the first red job.
+  # contracts, so this waits for it (about 30 minutes since T-476; the candidate job is the longest) and fails at the first red job.
   # A red or cancelled job: re-run it in contracts, then re-run this workflow's failed jobs.
   contracts-green:
     name: the commit's contracts checks passed
