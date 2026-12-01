@@ -19,20 +19,29 @@ description before this release, change it with an admin connection. On a box, t
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
 week sharing shipped (T-476).
 
-**Your AI can grow your vault's types on a normal connection.** With the write access you give it, an AI may now add a
-field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
+## 0.9.0-pre.3
+
+No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
+back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers lose their plain names in Changes
+(the rows stay, unread), an applet's `job` records wait until a runner of this version takes them, and skill records
+are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
+inline `add-attachment` go away with it.
+
+**Your AI can grow your vault's types on a normal connection.** With the write access you give it (a key not held to
+some tags), an AI may now add a field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
 vault already uses into a type, and set the vault's description while it has none (or only its starter text).
-Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
+A field that binds your records (required, strict, a default, an index) goes only onto a type whose records are all
+the AI's own. Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
 record written with a new type now declares the fields it carries, each kind read off its value (text, number, date,
-yes/no), so the app shows them as columns and the next chat sees them. On throwaway vaults (T-476), types an AI used
+yes/no), so the app shows them as columns and the next chat sees them. On throwaway vaults, types an AI used
 that declare their fields went from 25 of 52 to 55 of 61 (the cheaper model: 5 of 26 to 29 of 33). `upgrade --check`
-now says write access is enough to make a listed tag a type.
+now says write access is enough to make a listed tag a type (#187).
 
 **`upgrade --check` names the tags you used as types.** A 0.8 tag with fields becomes a type; one you used as a type
 but never gave fields (say `meeting` or `idea`) stays a plain tag, and every query by tag still finds it. The check now
 lists each vault's plain tags on 20 or more notes (`look_like_types` in `--json`), the rule `doctor` already uses, with
-the call that makes one a type after upgrading: `manage-types {tag: "meeting", kind: "type"}` (admin). Found by
-simulating the upgrade on vaults shaped like real ones (T-476).
+the call that makes one a type after upgrading: `manage-types {tag: "meeting", kind: "type"}` (write access is enough, #187). Found by
+simulating the upgrade on vaults shaped like real ones (#186).
 
 **Jobs on your box: `parachute jobs run`.** An applet can leave a `job` record ("make this word's sound"), and
 `parachute jobs run --kind word-sound --folder Jobs/Languages/ --reach Words/ -- <your command>` takes it as soon as it
@@ -40,14 +49,14 @@ is written. The vault's live query wakes it; there is no timer. It claims the jo
 runners never both take one. It runs your command with the job on stdin, never handing it the key, and saves the
 files, fields or record the command made, only inside the folders you gave it. A failed try waits and is tried again,
 then the job is marked failed with why. Nothing changes in the vault: a job is an ordinary record. See
-[docs/jobs/](docs/jobs/) (T-476).
+[docs/jobs/](docs/jobs/) (#184).
 
 **Links into your Parachute app.** After an AI creates or changes a record or an applet, its reply carries `link`, a
 ready address that opens it in your own Parachute app: `<app>/v/<vault>/n/<id>` for a record, `<app>/v/<vault>/a/<id>`
 for an applet, and `open_in` when one of the vault's applets opens that kind of record. The write tools and the
 built-in skills tell the AI to give you the link, and `vault-info` names your app's address. `<app>` is the hub's own origin when it serves
 the Parachute app at its front page, or `server.app_origin` in `parachute.yaml` (env `PARACHUTE_APP_ORIGIN`; `none`
-turns links off). A box with no web app gives no link and says so (T-476).
+turns links off). A box with no web app gives no link and says so (#181).
 
 **The sign-in screen.**
 - A connected AI gets read and write, not admin, unless you tick admin. claude.ai asks for every scope a vault lists,
@@ -57,27 +66,68 @@ turns links off). A box with no web app gives no link and says so (T-476).
   Manage now takes one tick). If you ticked admin for an AI, a Reconnect shows the page again rather than silently
   dropping it. An app that registered itself is labelled "Self-registered" in plain words, not "External, a
   third-party app" in red. Connections approved before this keep what they were given: to take admin back from one,
-  end it in the vault's list and connect again (T-476).
+  end it in the vault's list and connect again (#166).
 
 **The connect-time words.** The brief and the attachment tools tell an AI that `attachment-url` is for a client that
 can reach the vault's host, and that from a code sandbox (as in claude.ai, whose sandbox can't reach it) a file is
-stored with `add-attachment` (T-476).
+stored with `add-attachment` (#166).
 
 **Parachute applets inside Claude.** The applets you approved in the Parachute app show in Claude as their own tiles
 (an MCP App): each opens full screen and can be pinned. It runs in the app's sealed frame and reaches only the folders
-its manifest names. An applet you didn't approve, or one whose code changed since, isn't offered (T-476).
+its manifest names. An applet you didn't approve, or one whose code changed since, isn't offered. An applet's name
+and note, which any writer can change, stay out of the words Claude reads (#170, #178).
 
 **One way to refuse.** Every MCP refusal, on every door and both MCP versions, is a normal tool result marked
 `isError` with `structuredContent {error_type, message, …}`. Hosts such as Claude's artifacts now see the vault's own
-words instead of a generic error. Clients that read the old JSON-RPC error should read the result (T-476).
+words instead of a generic error. Clients that read the old JSON-RPC error should read the result (#161).
 
-**Live pages refresh on a button, and by themselves only if you want.** The `live-page` skill now tells an AI to build a
+**Live pages refresh on a button, and by themselves only if you want.** The live-page recipe (now part of
+`pages-and-applets`, below) tells an AI to build a
 page that reads when it opens, shows "Updated <time>" with a Refresh button, and re-reads after its own edits. It
 suggests a 30-second auto-refresh (`refetchInterval: 30000`, claude.ai's shortest) only for a page left open while
 other AIs or devices change the same records, asks you in one sentence, and says what it costs: a call every 30
 seconds while the tab is showing. The brief's live-pages line is shorter to match. Measured in claude.ai: a page with
 no interval reads only when it opens and when it calls `invalidate`; one with an interval pauses while hidden and
-catches up in about a second on return. Before, Claude chose 60 seconds on its own (T-476).
+catches up in about a second on return. Before, Claude chose 60 seconds on its own (#172, #179).
+
+**One skill for building a screen.** `pages-and-applets` replaces `live-page`: how to choose where a screen lives (a
+page in the chat, or an applet in your Parachute app), then how to build either. Asked for "something where I can see
+my clients", an AI in a chat app with no artifacts used to make a static note or say it couldn't; the brief now says
+when to build a screen and who builds which, and when it isn't clear the AI asks one question: "Should this live here
+in our chat, or in your Parachute app?" A write that leaves an applet unusable says so (#180, #182, #185).
+
+**The brief (the words an AI reads when it connects) knows what your vault is for.** A writing connection is told that the vault is the person's memory, what is
+already kept in it (types, plain tags and folders, with counts) and how to shape a record, in the same 800-token budget
+(#183).
+
+**Skills live in your vault.** A record of type `skill` is instructions every connected AI may follow, so only an admin
+key, or a pack you install, may add or change one (`skill_needs_admin`) (#160). On connections that use the newest MCP version (2026-07-28) the vault
+serves the Skills extension, with two built-in skills (`vault-guide`, made from your types, and `pages-and-applets`)
+(#162, #180).
+
+**Changes say who.** The hub signs the approved app's plain name into its token, the vault keeps each key's name and
+kind beside its writes, and `GET /api/writers` lists them, so the app can say "Claude" where it said "An app (3f2a…)".
+Display only: nothing decides access by it (#185).
+
+**An AI can store a small file (up to 80 KiB) in the call itself.** `add-attachment` takes the file inline (MCP's file-transfer
+shape), checked by size and SHA-256, for AIs whose code sandbox can't reach the vault's address (#164).
+
+**Agents find the docs for the version they talk to.** A `docs` tool reads or searches the pages for this vault's
+version, with a built-in copy of the fix pages when the site can't be read, and every refusal carries `docs`, the
+address of its fix. Turn it off with `docs.base_url: off` in the vault's config (#167).
+
+**Fewer crashes, plainer words.**
+- `create-record` refuses a wrong argument shape before writing. A link with no relationship to an existing record
+  crashed after the record was written, so the retry hit `path_conflict`. A link must now name its relationship; one
+  without is refused (`invalid_query`), on `create-record` and on `update-record`'s `links.add` (#173).
+- The tool words say records carry `updatedAt` (not `updated_at`) and no `title`, and what `query-records` returns,
+  so a live page built from them works on the first try (#159).
+
+**Folders in one read.** `aggregate` groups by `folder` (the first part of a record's path), so a client lists a
+vault's folders without paging every note (#188).
+
+**For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
+Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
 
 ## 0.9.0-pre.2
 
