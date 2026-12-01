@@ -13,6 +13,12 @@ back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers
 are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
 inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
 
+**What an AI building an applet is told grows with the kit (#204).** The recipe names the four new parts for what
+it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
+things, the app's level 10); says how a part of the person's own is shared, as a component record that applets in the
+same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
+path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
+
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
 type, make a tag a type, or set the vault's description: those names and that description are handed to every AI you

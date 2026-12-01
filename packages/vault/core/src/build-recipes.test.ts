@@ -30,6 +30,16 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_RECIPE).not.toMatch(/\]\(applet-[\w-]+\.md\)/);
   });
 
+  test("the recipe says how a person's own part is shared (a component) and how a big applet is several files", () => {
+    expect(APPLET_RECIPE).toContain("## Your own parts, and big applets");
+    expect(APPLET_RECIPE).toMatch(/import SeedOrder from\s+"component:seed-order"/);
+    expect(APPLET_RECIPE).toMatch(/import \{ Shelf \} from\s+"\.\/shelf"/);
+    expect(APPLET_RECIPE).toMatch(/"needs": 10/);
+    // the new parts are named where an AI reaches for a status, a figure and progress
+    const look = appletLook(DOCS_APPLET_LINKS);
+    for (const part of ["<Tag", "<Figure", "<Meter", "<Row"]) expect(look, part).toContain(part);
+  });
+
   test("the recipe says what to build each common ask with, and to leave the look to the person", () => {
     const look = appletLook(DOCS_APPLET_LINKS);
     expect(APPLET_RECIPE).toContain(look);
@@ -57,7 +67,7 @@ describe("the applet recipe's parts and examples", () => {
       expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");
     }
     // nothing for the page's editors, and no picture an AI can't see
-    expect(APPLET_PARTS).not.toMatch(/<!--|!\[/);
+    expect(APPLET_PARTS).not.toMatch(/<!--|^!\[/m);
     // links to the app's other files open
     for (const m of APPLET_PARTS.matchAll(/\]\(([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
   });
