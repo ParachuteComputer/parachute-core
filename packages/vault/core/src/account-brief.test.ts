@@ -90,6 +90,8 @@ describe("a label", () => {
   test("drops what a person can't see and a model can: bidi overrides, zero-width marks, tag letters, NEL", () => {
     const hidden = "Lists\u0085\u202e\u2066\u200b" + String.fromCodePoint(0xe0049, 0xe0067, 0xe006e) + "end";
     expect(cleanLabel(hidden)).toBe("Lists end");
+    // joiners stay: a family emoji is one sign, and Persian keeps its half-space
+    expect(cleanLabel("👨‍👩‍👧 می‌خواهم")).toBe("👨‍👩‍👧 می‌خواهم");
     // cut by code point: an emoji at the cap is whole or gone, never half
     const cut = cleanLabel("😀".repeat(400))!;
     expect([...cut].length).toBe(LABEL_MAX);

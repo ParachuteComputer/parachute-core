@@ -4,9 +4,11 @@
  * door in its connect brief and in `list-vaults` (account-mcp.ts `briefRows`).
  *
  * `GET|PUT /account/vaults/<v>/brief` is how Parachute tells the hub. Who may say the words ({@link personFor}): the
- * owner's own account token, or a sign-in for that vault at write, whole-vault. Refused: any credential that opens
- * the account door (what an AI holds on the one address), a key made for an app or an agent (`POST /account/keys`,
- * an agent's grant), a narrowed token, and a read-only sign-in. What this hub can't tell apart is the
+ * owner's own account token, or a whole-vault sign-in for that vault at the level the person holds there (write,
+ * unless they were only given read). Refused: any credential that opens the account door (what an AI holds on the
+ * one address), a key made for an app or an agent (`POST /account/keys`, an agent's grant, a connection's), a
+ * narrowed token, and a read-only sign-in of someone who may write. A token the owner mints by hand at write
+ * (`parachute auth mint-token`) counts as theirs: give a script read, or a key. What this hub can't tell apart is the
  * person's Parachute from another app they signed in to one vault with write by OAuth: a box has no first-party
  * client (Parachute Cloud does, and holds its route to it). Such an app can already write every note in that vault;
  * here it can also set that one vault's line. So the line is cleaned hard (account-brief.ts cleanLabel), and the
@@ -90,13 +92,13 @@ const err = (status: number, error: string, message: string) => json(status, { e
 
 /** How a token was made (`tokens.created_via`) when it was made on purpose for something other than the person:
  *  an app key (`POST /account/keys`), an agent's grant, a connection's credential. */
-const MADE_FOR_ANOTHER = new Set(["app_key", "agent_grant", "connection_credential"]);
+const MADE_FOR_ANOTHER = new Set(["app_key", "agent_grant", "connection_credential", "connection_provision"]);
 
 /** Token fields that narrow nothing (vault-grants.ts keeps the same two). */
 const NOT_NARROWING = new Set(["acts_for", "principal_pubkey"]);
 
 /** The person a request is from, when it carries a credential that may say their words for `vault`; else the refusal. */
-async function personFor(req: Request, db: Database, vault: string, issuers: readonly string[]): Promise<{ sub: string } | Response> {
+async function personFor(req: Request, db: Database, vault: string, issuers: readonly string[], saying: boolean): Promise<{ sub: string } | Response> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return err(401, "unauthorized", "send your sign-in for this vault, or the owner's account token, as a Bearer");
   let payload: Record<string, unknown>;
@@ -125,8 +127,10 @@ async function personFor(req: Request, db: Database, vault: string, issuers: rea
         ? "this is a key made for an app or an agent"
         : narrowed
           ? "this credential is held to part of the vault"
-          : !writes || person === "read"
-            ? "this needs write in the vault"
+          : // reading the words back takes any sign-in for the vault; saying them takes all the person may do there
+            // (write, unless they were only given read)
+            !(writes || scopes.includes(`vault:${vault}:read`)) || (saying && !writes && person !== "read")
+            ? "this needs your own sign-in for the vault, at the level you hold there"
             : null;
   if (why) return err(403, "insufficient_scope", `${why}: what an AI is told about your vaults is said by you, in Parachute, with your own sign-in for ${vault}`);
   return { sub };
@@ -143,7 +147,7 @@ export async function routeVaultWords(req: Request, pathname: string, deps: { db
     return err(400, "invalid_request", "the path is not valid percent-encoding");
   }
   if (req.method !== "GET" && req.method !== "PUT") return new Response(JSON.stringify({ error: "method_not_allowed", message: "use GET or PUT" }), { status: 405, headers: { allow: "GET, PUT", "content-type": "application/json" } });
-  const who = await personFor(req, deps.db, vault, deps.knownIssuers ?? [deps.issuer]);
+  const who = await personFor(req, deps.db, vault, deps.knownIssuers ?? [deps.issuer], req.method === "PUT");
   if (who instanceof Response) return who;
   if (!deps.vaultExists(vault)) return err(404, "vault_not_found", `you have no vault named "${vault}"`);
   const now = deps.now?.() ?? new Date();

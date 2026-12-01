@@ -119,6 +119,7 @@ describe.skipIf(!is091 || lacks("multi-vault-door"))("several vaults: what an AI
       expect((await words(await token("write", main), main, { for: "Lists\u202e\u200b for the house" })).body.for).toBe("Lists for the house");
       // a read-only sign-in for the vault (what a read-only connector holds) says nothing
       expect((await words(await token("read", main), main, { for: "x" })).status).toBe(403);
+      expect((await words(await token("read", main), main)).status).toBe(200);
       const long = await words(await token("write", main), main, { for: "x".repeat(5000) });
       expect(long.status).toBe(400);
       const none = await words(await token("write", main), main, {});

@@ -32,8 +32,9 @@ export const ACCOUNT_BRIEF_BUDGET_CHARS = 3200;
 export function cleanLabel(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const s = raw
-    // every control and format character: newlines, bidi overrides, zero-width marks, the invisible "tag" letters
-    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]+/gu, " ")
+    // every control and format character: newlines, bidi overrides, zero-width marks, the invisible "tag" letters;
+    // the two joiners stay (emoji and Persian or Indic text need them, and they carry no text of their own)
+    .replace(/[^\P{Cf}\u200c\u200d]+|[\p{Cc}\p{Zl}\p{Zp}\p{Co}\p{Cs}]+/gu, " ")
     .replace(/[`<>]/g, "")
     .replace(/\s+/g, " ")
     .trim();
