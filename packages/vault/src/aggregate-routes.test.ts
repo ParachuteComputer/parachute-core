@@ -384,5 +384,9 @@ describe("REST GET /notes — aggregate group_by=folder (T-476)", () => {
     expect(await rows("?aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 1, House: 2, Books: 1 });
     expect(await rows("?exclude_tag=book&aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 1, House: 2 });
     expect(await rows("?aggregate[group_by]=folder&aggregate[op]=count", { allowed: new Set(["health"]), raw: ["health"] })).toEqual({ House: 1 });
+    // under a folder: the folders in it (T-476 demo snag 6)
+    await store.createNote("e", { path: "House/Paint/Kitchen" });
+    expect(await rows("?path_prefix=House%2F&aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 2, "House/Paint": 1 });
+    expect(await rows("?path_prefix=House%2F&aggregate[group_by]=folder&aggregate[op]=count", { allowed: new Set(["health"]), raw: ["health"] })).toEqual({ null: 1 });
   });
 });
