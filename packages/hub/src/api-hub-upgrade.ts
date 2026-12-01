@@ -262,7 +262,7 @@ export async function handleHubUpgrade(req: Request, deps: ApiHubUpgradeDeps): P
     return jsonError(
       409,
       "part_of_core",
-      "the hub is part of @openparachute/core: upgrade core itself (re-run the installer, or `bun add -g @openparachute/core@next`), then `parachute restart`",
+      "the hub is part of @openparachute/core: upgrade core itself (re-run the installer, which keeps a 0.8 box on 0.8, or `bun add -g @openparachute/core@~0.8.0`; moving to 0.9 is parachute.computer/docs/run/self-host/#from-08-to-09), then `parachute restart`",
     );
   }
 

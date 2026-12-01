@@ -35,6 +35,17 @@ gh api -X PUT repos/ParachuteComputer/parachute-core/rulesets/26847383 --input -
 JSON
 ```
 
+## After next moved to 0.9 (2026-12-01)
+
+`next` serves 0.9 from `main` (main's `NEXT_SERVES`, T-476), so 0.9.0 can ship to `latest`. On this branch
+`PUBLISHES_NEXT` is false: a 0.8.x prerelease merged here is not published (the plan says why). A 0.8.x stable still
+goes to `latest` while `latest` is 0.8, but it needs its prerelease on npm first, so in practice 0.8.x ships nothing
+new. How a 0.8 fix ships once 0.9.0 is `latest` (a dist-tag of its own, or none) is Aaron's call.
+
+The one-liner keeps a 0.8 box on 0.8 (`@openparachute/core@~0.8.0`), and the hub's "upgrade core itself" hint says
+so and points at parachute.computer/docs/run/self-host/#from-08-to-09 for moving to 0.9. That hint reaches 0.8 boxes
+only with a 0.8.x release.
+
 ## Channels
 
 | Version | npm dist-tag | Published |
