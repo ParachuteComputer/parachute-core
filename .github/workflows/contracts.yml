@@ -47,7 +47,7 @@ concurrency:
   # commit and each manual run gets its own group. release.yml publishes a commit only after that commit's contracts
   # checks have passed.
   group: contracts-${{ github.event_name == 'workflow_dispatch' && format('run-{0}', github.run_id) || github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.base_ref != 'main' }}
+  cancel-in-progress: ${{ github.base_ref != 'main' && github.base_ref != 'scratch/t476-release' }}
 
 env:
   BUN_VERSION: "1.4"
@@ -121,7 +121,7 @@ jobs:
   candidate:
     name: every suite on the candidate build
     # full runs only (see "Which runs when" above); keep in step with mutants-candidate and mutants-candidate-all
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.base_ref == 'main' || github.base_ref == 'scratch/t476-release')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
@@ -317,7 +317,7 @@ jobs:
   mutants-candidate:
     name: mutants and flips on rebuilt core candidates, shard ${{ matrix.shard }}/8
     # full runs only; the candidate is built once per shard and each mutant derived from it (harness/mutate-candidate.ts)
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.base_ref == 'main' || github.base_ref == 'scratch/t476-release')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -347,7 +347,7 @@ jobs:
     # The required check (ruleset T-420, release.yml's REQUIRED) keeps this name: it passes only if every shard did.
     name: mutants and flips on rebuilt core candidates
     needs: [mutants-candidate]
-    if: always() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main')
+    if: always() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.base_ref == 'main' || github.base_ref == 'scratch/t476-release'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
