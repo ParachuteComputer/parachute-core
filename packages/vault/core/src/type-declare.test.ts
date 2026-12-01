@@ -39,6 +39,32 @@ describe("fields from a type's records", () => {
       finished: { type: "date" },
     });
   });
+  // T-476, fresh-eyes finding 2 (security review): on a shared vault a member's records carry field names of the
+  // member's choosing, and the owner's next write naming the type must not declare them.
+  it("reads only the writer's own records and nobody's: never fields another writer's records carry", async () => {
+    const store = await vault();
+    await store.createNote("mine", { tags: ["book"], metadata: { author: "A" }, actor: "ada", via: "mcp" });
+    await store.createNote("old", { tags: ["book"], metadata: { imported: "yes" } });
+    await store.createNote("theirs", { tags: ["book"], metadata: { owner_must_run: "x" }, actor: "bo", via: "key:parachute" });
+    const touched = await store.createNote("mine too", { tags: ["book"], metadata: { pages: 272 }, actor: "ada", via: "mcp" });
+    await store.updateNote(touched.id, { metadata: { edited_by_bo: true }, actor: "bo", via: "key:parachute" });
+    expect(fieldsFromRecords(store.db, "book", { by: "ada" })).toEqual({ author: { type: "string" }, imported: { type: "string" } });
+    // a record another writer edited stays theirs too after its owner, or nobody (a rename's cascade), writes it again
+    const edited = await store.createNote("ada's, then bo's field", { tags: ["book"], metadata: {}, actor: "ada", via: "mcp" });
+    await store.updateNote(edited.id, { metadata: { owner_must_run: "x" }, actor: "bo", via: "key:parachute" });
+    await store.updateNote(edited.id, { content: "ada again", actor: "ada", via: "mcp" });
+    const cascaded = await store.createNote("ada's, bo's field, then nobody", { tags: ["book"], metadata: {}, actor: "ada", via: "mcp" });
+    await store.updateNote(cascaded.id, { metadata: { also_bos: "x" }, actor: "bo", via: "key:parachute" });
+    await store.updateNote(cascaded.id, { content: "rewritten with no stamp" });
+    expect(fieldsFromRecords(store.db, "book", { by: "ada" })).toEqual({ author: { type: "string" }, imported: { type: "string" } });
+    // an unstamped caller (a box's own local session) reads only what nobody stamped
+    expect(fieldsFromRecords(store.db, "book", { by: null })).toEqual({ imported: { type: "string" } });
+    // and declareFieldsOfNewTypes passes the writer through
+    await store.upsertTagRecord("book", {});
+    store.db.prepare("UPDATE tags SET kind = 'type' WHERE name = 'book'").run();
+    const declared = await store.declareFieldsOfNewTypes(["book"], { by: "ada", via: "mcp" });
+    expect(declared).toEqual([{ type: "book", fields: { author: "string", imported: "string" } }]);
+  });
   it("follows another type's kind where the values fit it, and skips the field where they don't", async () => {
     const store = await vault();
     await store.createNote("a", { tags: ["visit"], metadata: { due: "2026-11-02", rank: 3 } });

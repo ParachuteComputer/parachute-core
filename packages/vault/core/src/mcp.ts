@@ -601,6 +601,11 @@ export interface GenerateMcpToolsOpts {
    */
   declareTypeFields?: boolean;
   /**
+   * The caller is a member of a vault someone else owns (T-476, write-stamp.ts `parseMemberClaim`): a record of
+   * theirs may name only types the vault has, and declares no fields (type-write.ts). A door sets it from the token.
+   */
+  member?: boolean;
+  /**
    * Strict-schema enforcement controls (vault#299 Part A). By default every
    * write through these tools enforces `strict:true` field constraints — a
    * violation throws `SchemaValidationError` and the note is NOT written.
@@ -3550,7 +3555,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       // T-476 structsims: a record made without a path is told so, with the call that names it (shape-hints.ts).
       const hint = <T,>(out: T): T => (mode === "create" ? attachShapeHints(out) : out);
       if (params.types === undefined && !batchTypes) return hint(await execute(params));
-      const prepared = prepareCallTypes(db, params, mode);
+      const prepared = prepareCallTypes(db, params, mode, { member: opts?.member === true });
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.
       const near = nearTypeWarnings(db, prepared.types);
       const release = holdTypes(db, prepared.types);
@@ -3558,7 +3563,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         const out = await execute(prepared.params);
         if (!prepared.types.length) return hint(out);
         markTypes(db, prepared.types);
-        const declared = opts?.declareTypeFields === true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
+        const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
         return hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared));
       } finally {
         release();

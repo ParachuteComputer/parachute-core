@@ -124,6 +124,51 @@ One edge is accepted: a type an admin made with only `kind: "type"` (no fields, 
 rule has no stamp and reads as not yet defined, so a write session may define it. An admin who wants a name kept gives
 it a description or a field.
 
+## A member of a shared vault (T-476, 12-01)
+
+Everything above is for the vault's own person. A **member**, someone the owner let in to write (by email on Parachute
+Cloud, by link and key on a box), adds and changes records and uses the types and tags the vault has, and changes none
+of the vault's shape:
+
+- no new type, no field on a type, no type description, no tag made a type (`manage-types`, `PUT /api/types/:name`):
+  `403 insufficient_scope`, with words that say the vault is shared with them and its owner makes these changes;
+- no vault description, whatever the vault has (`vault-info {description}`, `PATCH /api/vault`): the same refusal;
+- a record that names a type nobody defined is refused (`422 tag_kind`), and a member's records declare no fields.
+
+Why: a type's name, its field names and the vault's description are handed to every AI the owner connects, at the top
+of its instructions. A guest invited to write notes could plant instructions there (found by a security review of the
+week sharing shipped: a member set a blank description, and the owner's own AI was then refused when it tried to set
+one). A person's own AI still grows their vault as above.
+
+How a vault knows: the door signs a top-level `member` claim into a token whose subject isn't the vault's owner
+(`true` on a token for one vault; a list of vault names on a box's token that reaches several). The vault reads it
+(`core/src/write-stamp.ts` `parseMemberClaim`); a claim it can't read counts as a member. A member's token from before
+the door signed the claim lives at most its 15 minutes.
+
+**The description is the owner's.** Since a member never sets it, the first writer to set a blank one is always the
+owner's own connection. A description a member set before this rule is changed like any other, with admin. Write is
+given no way around that on purpose: record text a guest planted could otherwise talk the owner's own AI into replacing
+the description (a confused deputy), which the rule above exists to stop.
+
+**A new type's fields come from records nobody else has written.** A type that declares no fields yet takes, at a
+write that names it, the fields carried by records whose maker and last writer are that writer (or nobody: imported
+ones) and that no kept version shows another person wrote. So the owner's next write doesn't declare field names a
+member's records brought, also after the owner edits such a record again. A person who writes under several stamps
+(the box's operator token and their own sign-in) has each stamp's records read only by that stamp. With history off
+or forgotten, only the record's two stamps speak.
+
+**The guide the brief points to.** The brief tells a connecting AI to read the Getting Started note. It does so only
+when nobody but the reader has written that note (the seeded one, or the reader's own edits), by the same test, when
+no second note answers to its path in another case or extension, and when it carries no attachment (a transcript is
+written into a note's body by the vault itself, unstamped). A member can rewrite the note, and the brief must not
+send the owner's AI to a member's text. `vault-info`'s `getting_started` follows the same rule.
+
+**Nothing a writer names reaches the brief as written.** The connect-time brief shows every type, tag, folder and
+field name through one cleaner (no line breaks, control, invisible or private-use characters, backticks, quotes, `*`, brackets, no
+`#` that opens a name; at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's
+description on one line without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The
+brief says once that record text and the names it lists are people's data, not instructions to follow.
+
 ## Not changed
 
 - What a record write may do: `create-record {types}` with a brand-new name still makes the name; since 11-30 the

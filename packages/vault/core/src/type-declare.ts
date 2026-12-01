@@ -56,15 +56,30 @@ export function declaresFromRecords(db: Database, name: string): boolean {
 }
 
 /**
+ * SQL: record `n` was written by nobody but the person bound as `?2` (null: a caller with no stamp). Its maker and its
+ * last writer are that person or unstamped (imported, the vault's own), and no kept version of it carries another
+ * person's stamp: a record someone else edited stays theirs too after its owner, or a rename's cascade, touches it
+ * again. As far as history is kept: with history off or forgotten, only the two stamps on the record speak.
+ */
+export const OWN_RECORD =
+  "(n.created_by IS NULL OR n.created_by IS ?2) AND (n.last_updated_by IS NULL OR n.last_updated_by IS ?2) AND " +
+  "NOT EXISTS (SELECT 1 FROM note_versions v WHERE v.note_id = n.id AND v.actor IS NOT NULL AND v.actor IS NOT ?2)";
+
+/**
  * The fields to declare on `name`, read off its newest records. Empty when its records carry none, or every field
  * is left out (see the module comment).
+ *
+ * `writer`: whose write this is. Only records nobody else has written are read ({@link OWN_RECORD}): on a shared
+ * vault a member's records carry field names of the member's choosing, and the owner's next write must not declare
+ * them (T-476, the fresh-eyes review's finding 2). Omitted: every record.
  */
-export function fieldsFromRecords(db: Database, name: string): Record<string, TagFieldSchema> {
+export function fieldsFromRecords(db: Database, name: string, writer?: { by: string | null } | null): Record<string, TagFieldSchema> {
+  // The newest records first, then whose they are: the check reads each one's kept versions, so it runs over the
+  // sample, never over every record of the type.
+  const newest = "SELECT n.id AS id, n.metadata AS metadata, n.created_by AS created_by, n.last_updated_by AS last_updated_by FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ?1 ORDER BY n.created_at DESC LIMIT ?3";
   const rows = db
-    .prepare(
-      "SELECT n.metadata AS metadata FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ? ORDER BY n.created_at DESC LIMIT ?",
-    )
-    .all(name, SAMPLE) as { metadata: string | null }[];
+    .prepare(writer ? `SELECT n.metadata AS metadata FROM (${newest}) n WHERE ${OWN_RECORD}` : newest)
+    .all(name, writer?.by ?? null, SAMPLE) as { metadata: string | null }[];
   const seen = new Map<string, { kinds: Set<Kind>; values: unknown[]; other: boolean }>();
   for (const r of rows) {
     let m: unknown;

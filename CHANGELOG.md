@@ -7,6 +7,18 @@ the wire-level detail.
 
 ## Unreleased
 
+**A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
+write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
+type, make a tag a type, or set the vault's description: those names and that description are handed to every AI you
+connect. Your own AI still grows your vault on a normal connection. The brief an AI is given when it connects now
+shows every type and field name as plain words on one line, shows your description on one line and at most 2,000
+characters of it (`vault-info` still returns all of it), and says that record text and names are data, not
+instructions. It points an AI at your Getting Started note only while nobody but you has written it. A description
+you wrote in several paragraphs reads as one from now on. If a guest set your vault's
+description before this release, change it with an admin connection. On a box, the `member` role now means this for
+everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
+week sharing shipped (T-476).
+
 **Your AI is told which vault is yours.** On the one address that reaches every vault (`/account/mcp`), an AI was told
 how the tools work and nothing about your vaults. Now it is told which vault is your main one, which ones other people
 read, what each is for in your own words, and where a thing goes when you don't say: your main vault, never a shared

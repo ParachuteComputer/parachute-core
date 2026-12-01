@@ -1374,6 +1374,7 @@ export async function route(
     via: auth.via,
     bypassStrict: hasMigrateScopeForVault(auth.scopes, vaultName),
     ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
+    ...(auth.member ? { member: true } : {}),
     // T-476: only an admin key adds or changes a skill (core skills.ts).
     maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
   };
@@ -1435,7 +1436,7 @@ export async function route(
     // description edit unless this is null (admin).
     const descriptionForbidden = hasScopeForVault(auth.scopes, vaultName, "admin")
       ? null
-      : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what);
+      : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true);
     return handleVault(
       req,
       store,
@@ -1449,6 +1450,7 @@ export async function route(
       descriptionForbidden,
       // When the last full export went out and to which key: an admin's view, and not a tag-scoped one.
       hasScopeForVault(auth.scopes, vaultName, "admin") && tagScope.raw === null ? readLastExport(vaultName) : null,
+      { member: auth.member === true },
     );
   }
   if (apiPath === "/unresolved-wikilinks") return handleUnresolvedWikilinks(req, store, tagScope);

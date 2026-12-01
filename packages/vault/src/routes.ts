@@ -152,6 +152,8 @@ export type WriteCtx = {
   typeWriteOnly?: boolean;
   /** T-476: the caller may add, change or unmake a skill (an admin key; core skills.ts). Omitted: it may not. */
   maySkills?: boolean;
+  /** T-476: the caller is a member of this vault, which someone else owns: it may not shape it (core type-write.ts). */
+  member?: boolean;
 };
 
 const vis = (t: TagScopeCtx) => { const v = buildExpandVisibility(t.allowed, t.raw); return v ? { isVisible: v } : undefined; };
@@ -215,7 +217,7 @@ import {
 // usage.ts imports `assetsDir` from config.ts (neutral ground), so this import
 // of invalidateUsageCache does NOT form a cycle — routes.ts → usage.ts only.
 import { invalidateUsageCache } from "./usage.ts";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, writeMaySetVaultDescription, VAULT_DESCRIPTION_WRITE_MAY, type TypeChange } from "../core/src/type-write.ts";
+import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY, type TypeChange } from "../core/src/type-write.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
 // that import it from this module — mirror-deps, mirror-routes, server,
@@ -1551,7 +1553,8 @@ async function handleNotesBase(
     if (res.status >= 300) return res;
     markTypes(store.db, pending.names);
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
-    if (tagScope.raw === null) await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
+    // Nor for a member (type-write.ts): the fields a type declares are its owner's.
+    if (tagScope.raw === null && writeCtx.member !== true) await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
@@ -2209,7 +2212,8 @@ async function handleNotesInner(
             );
             // Always run the rollup, even on an empty visible set: ungrouped
             // count (vault#626) must return `[{group:null,value:0}]`, not `[]`.
-            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), aggregate: aggregateParsed.aggregate });
+            // (the prefix again: under a folder, group_by "folder" groups one step below it)
+            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), pathPrefix: queryOpts.pathPrefix, aggregate: aggregateParsed.aggregate });
             // That note-level narrowing isn't sufficient on its own under
             // `group_by: "tag"`: a note can be in scope via one tag while
             // ALSO carrying an out-of-scope co-tag, and a tag rollup's
@@ -2529,7 +2533,7 @@ async function handleNotesInner(
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
       // T-318 §8a: `types` land in the one membership store with the tags.
-      const folded = foldRestTypes(store.db, req, parsedBody.body, "create", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw));
+      const folded = foldRestTypes(store.db, req, parsedBody.body, "create", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), false, writeCtx.member === true);
       if (folded instanceof Response) return folded;
       const body = folded as any;
       // `notes` (when present) must actually be an array — otherwise
@@ -3342,7 +3346,7 @@ async function handleNotesInner(
         return Response.json({ error: "send types with tags: {add, remove}, or alone", error_type: "tag_kind", field: "types", hint: "tags: {add: [...]}, types: {add: [...]}" }, { status: 400 });
       }
       // The URL names the note.
-      const folded = foldRestTypes(store.db, req, parsedBody.body, "update", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), true);
+      const folded = foldRestTypes(store.db, req, parsedBody.body, "update", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), true, writeCtx.member === true);
       if (folded instanceof Response) return folded;
       const body = folded as any;
       if (body.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
@@ -4209,7 +4213,7 @@ export async function handleTags(
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
     // credential without admin reaches this only on `/api/types/:name` (routing.ts), and may make only what write may:
     // a new type, or new fields on a type it made. `/api/tags/:name` stays admin (Prism's compat suite pins it).
-    const typeWriter = { by: writeCtx.actor, via: writeCtx.via };
+    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
     if (writeCtx.typeWriteOnly) {
       const change: TypeChange = {};
       for (const k of ["description", "fields", "relationships", "parent_names", "kind", "replace_fields"] as const) {
@@ -4217,6 +4221,7 @@ export async function handleTags(
       }
       const problem = writeTypeProblem(store.db, putTagName, change, typeWriter, tagScope.allowed !== null);
       if (problem) {
+        if (problem.member) return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
         return problem.needsAdmin
           ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
           : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
@@ -4626,7 +4631,11 @@ function vaultResponse(vaultConfig: VaultConfigLike, isAdmin = false): Record<st
  * The 403 for a vault-description edit without admin (T-419, audit L3-01).
  * Same envelope as routing.ts's other insufficient_scope refusals.
  */
-export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[], what = "the vault description"): Response {
+export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[], what = "the vault description", member = false): Response {
+  // A member (T-476): the description is the owner's, and no level a member can hold changes that.
+  if (member && what === "the vault description") {
+    return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: grantedScopes }, 403);
+  }
   return json(
     {
       error: "Forbidden",
@@ -4680,6 +4689,8 @@ export async function handleVault(
   descriptionForbidden: ((what?: string) => Response) | null = (what) => descriptionNeedsAdmin(vaultConfig.name, [], what),
   /** When the last full export went out and to which key (export-stamp.ts). Passed for an admin only. */
   lastExport: { last_export_at: string | null; last_export_by: string | null } | null = null,
+  /** Who asks, for the description's rule (T-476, core type-write.ts): a member never sets it. */
+  who: { member?: boolean } = {},
 ): Promise<Response> {
   const url = new URL(req.url);
 
@@ -4723,7 +4734,7 @@ export async function handleVault(
 
     // T-476 (11-30): PATCH needs write, so a caller here without admin holds write; it may set a description the vault
     // lacks (type-write.ts). Changing or clearing one stays admin.
-    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description)) {
+    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description, { member: who.member === true })) {
       return descriptionForbidden();
     }
 
@@ -5794,6 +5805,8 @@ function foldRestTypes(
   mode: "create" | "update",
   visible: ((tag: string) => boolean) | null,
   named = false,
+  /** The caller is a member (T-476): its records name only types the vault has (core tag-kind.ts validateTypes). */
+  member = false,
 ): unknown | Response {
   if (!body || typeof body !== "object") return body;
   try {
@@ -5807,7 +5820,7 @@ function foldRestTypes(
       return Array.isArray(t) ? t : (t?.add ?? []);
     });
     if (visible && !added.every(visible)) return notes ? { ...merged, notes } : merged;
-    const prepared = prepareCallTypes(db, body as Record<string, unknown>, mode, { named });
+    const prepared = prepareCallTypes(db, body as Record<string, unknown>, mode, { named, member });
     if (prepared.types.length) {
       // 0.9.2: computed before the write (afterwards the new name exists); a scoped caller is named only types it may see.
       const near = nearTypeWarnings(db, prepared.types, visible ?? undefined);

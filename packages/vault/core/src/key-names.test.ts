@@ -89,3 +89,21 @@ describe("key_names", () => {
     expect((await store.listKeyNames()).map((k) => k.name)).toEqual(["Claude"]);
   });
 });
+
+// T-476: who is a member, as the door signed it. A security check: anything it can't read counts as a member.
+describe("parseMemberClaim", () => {
+  const { parseMemberClaim } = require("./write-stamp.js") as typeof import("./write-stamp.js");
+  it("absent, null or false: the vault's own person", () => {
+    for (const p of [undefined, {}, { member: null }, { member: false }]) expect(parseMemberClaim(p as never, "v")).toBe(false);
+  });
+  it("true: a member of the token's one vault", () => expect(parseMemberClaim({ member: true }, "v")).toBe(true));
+  it("a list names the vaults: a member there, not elsewhere", () => {
+    expect(parseMemberClaim({ member: ["v", "w"] }, "v")).toBe(true);
+    expect(parseMemberClaim({ member: ["w"] }, "v")).toBe(false);
+    expect(parseMemberClaim({ member: [] }, "v")).toBe(false);
+  });
+  it("anything else is read as a member, never as the owner", () => {
+    for (const m of ["true", "false", 1, 0, {}, ["v", 5], [null]]) expect(parseMemberClaim({ member: m }, "x")).toBe(true);
+    expect(parseMemberClaim({ member: ["v"] }, undefined)).toBe(true);
+  });
+});
