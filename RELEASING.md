@@ -22,7 +22,8 @@ moved to 0.9 (T-476: `NEXT_SERVES = "0.9"`, `SERVED_FROM = "main"`), so 0.9.0 ca
   RELEASING.md). `next` is 0.9's now, so that branch no longer publishes prereleases to it.
 - A fix both lines need lands on each branch in its own PR (a cherry-pick).
 - **A box on `beta`** (one a 0.9.0-pre.1–pre.3 install made) follows its line onto `next`: from the release after
-  this move, `parachute upgrade` on `beta` also looks at `next` (`pickVersion`). A box still on pre.3 or older runs
+  this move, `parachute upgrade` on `beta` also looks at `next` (`pickVersion`), and a home a prerelease makes
+  follows `next` (`defaultChannel`). A box still on pre.3 or older runs
   the older rule: `parachute upgrade --channel next` once, or it reaches 0.9.0 through `latest`.
 - **The one-liner** (parachute.computer `install/parachute.sh`) gives a new box the newest 0.9 or later: `latest` once
   it is 0.9.0, before that the newer of `next` and `beta`. A box on 0.8 stays on 0.8 (`~0.8.0`).

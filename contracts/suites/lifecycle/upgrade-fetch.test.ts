@@ -4,7 +4,7 @@
 // home it made. The npm registry and the release downloads are outside systems, so the contract stands in for
 // both on loopback (npm_config_registry, PARACHUTE_RELEASES_URL): dist-tags, a SHA256SUMS and a bundle. The "newer
 // release" is the candidate's own bundle with a higher version written in.
-//   - the home's channel is in run/release.json (a prerelease made the home: beta); `--channel` changes it;
+//   - the home's channel is in run/release.json (a prerelease made the home: next); `--channel` changes it;
 //   - nothing newer on the channel: nothing to do; an older version on a tag is never installed;
 //   - a download whose sha256 is not the one in SHA256SUMS is not installed: the prefix is as it was;
 //   - a newer one is checked, installed beside the old copy (kept: the way back) and linked; the home's data is not
@@ -86,20 +86,20 @@ afterAll(() => {
 
 describe("lifecycle/upgrade from the home's channel", () => {
   test("the home's channel is recorded; nothing newer there is nothing to do, and an older version is never installed", async () => {
-    expect(release()).toMatchObject({ version: here, state: "current", channel: "beta" }); // a prerelease made this home
-    Object.assign(tags, { beta: here, latest: "0.8.0", next: "0.8.1-pre.1" });
+    expect(release()).toMatchObject({ version: here, state: "current", channel: "next" }); // a prerelease made this home
+    Object.assign(tags, { next: here, latest: "0.8.0", beta: "0.8.1-pre.1" });
     const before = Object.fromEntries(fileHashes(home));
     const none = await upgrade(["--json"]);
     must(none.code === 0, `upgrade exited ${none.code}: ${none.stderr.slice(-600)}`);
-    expect(JSON.parse(none.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: false, from: here, to: here, channel: "beta" });
+    expect(JSON.parse(none.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: false, from: here, to: here, channel: "next" });
     expect(none.stderr).toContain("Nothing to do");
     expect(asked).toContain("/registry/@openparachute/core");
     expect(Object.fromEntries(fileHashes(home))).toEqual(before);
     // Another channel, by name: recorded for next time; what it names is older, so nothing is installed.
-    const next = await upgrade(["--channel", "next", "--json"]);
-    expect(next.code).toBe(0);
-    expect(JSON.parse(next.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: false, channel: "next" });
-    expect(release().channel).toBe("next");
+    const latest = await upgrade(["--channel", "latest", "--json"]);
+    expect(latest.code).toBe(0);
+    expect(JSON.parse(latest.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: false, channel: "latest" });
+    expect(release().channel).toBe("latest");
     expect(link()).toBe(`../${here}/bin/parachute-core`);
     expect((await upgrade(["--channel", "beta"])).code).toBe(0);
     expect(release().channel).toBe("beta");
