@@ -135,7 +135,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 
   "update-note": {
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
-- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (need \`if_updated_at\`).
+- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_updated_at\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,

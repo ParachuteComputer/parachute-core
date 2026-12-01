@@ -14,7 +14,8 @@
  *
  * Every edit of one call is located in the text as it was BEFORE the call (line numbers are the ones just read, and
  * `old_text` is looked for in the stored text, never in another edit's result). Edits that touch the same text are
- * refused. So the order of `edits` never matters and a half-applied list can't happen.
+ * refused. So the order of the list doesn't matter and a half-applied list can't happen. (One exception to order:
+ * two edits that add lines before the same line land in list order.)
  *
  * Pure: no imports, so the manifest's import graph and the cloud runtime can use it.
  */
@@ -44,7 +45,11 @@ export const MAX_SHOWN_LINE = 400;
 
 const shown = (line: string, clip: boolean): string => {
   const l = line.endsWith("\r") ? line.slice(0, -1) : line;
-  return clip && l.length > MAX_SHOWN_LINE ? `${l.slice(0, MAX_SHOWN_LINE)} … (${l.length - MAX_SHOWN_LINE} more characters)` : l;
+  if (!clip || l.length <= MAX_SHOWN_LINE) return l;
+  // never through a surrogate pair: half an emoji is not valid text
+  const code = l.charCodeAt(MAX_SHOWN_LINE - 1);
+  const cut = code >= 0xd800 && code <= 0xdbff ? MAX_SHOWN_LINE - 1 : MAX_SHOWN_LINE;
+  return `${l.slice(0, cut)} … (${l.length - cut} more characters)`;
 };
 const numbered = (lines: string[], first: number, clip = false): string => lines.map((l, i) => `${first + i}\t${shown(l, clip)}`).join("\n");
 
@@ -66,6 +71,12 @@ export interface LineRange {
 /** `lines` as a caller passes it: `{from, to?}`, `[from, to]` or `"from-to"`. Null when absent. */
 export function parseLineRange(raw: unknown, field = "lines"): LineRange | null {
   if (raw === undefined || raw === null) return null;
+  // The object sent as a JSON string (small models do this) is the object it spells.
+  if (typeof raw === "string" && /^\s*[{[]/.test(raw)) {
+    try {
+      raw = JSON.parse(raw);
+    } catch {}
+  }
   let from: unknown;
   let to: unknown;
   if (Array.isArray(raw)) [from, to] = raw;
@@ -201,6 +212,8 @@ export interface EditOutcome {
   replaced: number;
   /** Set when more places changed than `changed` shows. */
   changed_more?: true;
+  /** How many lines the text grew (+) or shrank (-) by; absent when its line count is the same. */
+  lines_shifted?: number;
 }
 
 interface Span {
@@ -243,7 +256,7 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
   const total = content.length === 0 ? 0 : starts.length;
   const spans: Span[] = [];
   list.forEach((raw, ix) => {
-    const e = raw as Record<string, unknown> | null;
+    let e = raw as Record<string, unknown> | null;
     const byText = !!e && typeof e === "object" && ("old_text" in e || "new_text" in e);
     const byLine = !!e && typeof e === "object" && ("from" in e || "to" in e || "text" in e);
     if (!e || typeof e !== "object" || byText === byLine) {
@@ -261,7 +274,13 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
           hint: "pass { old_text: string, new_text: string }",
         });
       }
-      const first = content.indexOf(e.old_text);
+      // A text kept with "\r\n" is shown without the "\r": words copied from those lines still find it.
+      if (content.indexOf(e.old_text) < 0 && content.includes("\r\n") && e.old_text.includes("\n")) {
+        const asKept = e.old_text.replace(/\r?\n/g, "\r\n");
+        if (content.includes(asKept)) e = { ...e, old_text: asKept, new_text: (e.new_text as string).replace(/\r?\n/g, "\r\n") };
+      }
+      const oldText = e.old_text as string;
+      const first = content.indexOf(oldText);
       if (first < 0) {
         const inList = list.length > 1 ? " Each edit is found in the text as it was before this call, not after the other edits: fold an edit of another edit's result into that one." : "";
         throw refuse(`${at(ix)}: \`old_text\` not found. It must match the text exactly (spaces, line breaks); line numbers from a read are not part of it.${inList} Re-read and retry.`, {
@@ -271,7 +290,7 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
         });
       }
       // The same test 0.8 refused on: any second occurrence, overlapping or not.
-      const second = content.indexOf(e.old_text, first + 1);
+      const second = content.indexOf(oldText, first + 1);
       if (second >= 0 && e.replace_all !== true) {
         throw refuse(`${at(ix)}: \`old_text\` matches more than once (lines ${lineOf(starts, first)} and ${lineOf(starts, second)}). Add surrounding text so it matches once, pass replace_all: true to change every one, or edit by line: {from, to, text}.`, {
           error_type: "content_edit_ambiguous",
@@ -280,8 +299,8 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
         });
       }
       const found: number[] = [];
-      for (let i = first; i >= 0; i = content.indexOf(e.old_text, i + e.old_text.length)) found.push(i);
-      for (const i of found) spans.push({ start: i, end: i + e.old_text.length, text: e.new_text, ix });
+      for (let i = first; i >= 0; i = content.indexOf(oldText, i + oldText.length)) found.push(i);
+      for (const i of found) spans.push({ start: i, end: i + oldText.length, text: e.new_text as string, ix });
       return;
     }
     const from = positiveInt(e.from);
@@ -345,7 +364,9 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
   }
   out += content.slice(cursor);
   const { blocks, more } = changedBlocksOf(out, marks);
-  return { content: out, changed: blocks, total_lines: countLines(out), replaced: spans.length, ...(more ? { changed_more: true as const } : {}) };
+  // Line numbers read before this call are stale below the first change once the count moves: the reply says so.
+  const shift = countLines(out) - total;
+  return { content: out, changed: blocks, total_lines: countLines(out), replaced: spans.length, ...(more ? { changed_more: true as const } : {}), ...(shift !== 0 ? { lines_shifted: shift } : {}) };
 }
 
 function lineOf(starts: number[], offset: number): number {
@@ -371,12 +392,16 @@ function changedBlocksOf(content: string, marks: { start: number; end: number }[
   const all = splitLines(content);
   const ranges: { from: number; to: number }[] = [];
   for (const m of marks) {
-    const from = Math.min(lineOf(starts, m.start), Math.max(all.length, 1));
+    // A span at the very end, after a line break, is on the line past the last (lines were removed there).
+    const atEnd = m.start === content.length && content.length > 0 && (content.endsWith("\n") || m.end === m.start);
+    // Lines added after a last line that had no line break start with one: they begin on the next line.
+    const lead = m.end > m.start + 1 && content[m.start] === "\n" ? 1 : m.end > m.start + 2 && content.startsWith("\r\n", m.start) ? 2 : 0;
+    const from = atEnd && content.endsWith("\n") ? all.length + 1 : Math.min(lineOf(starts, m.start + lead), Math.max(all.length, 1));
     // An empty span where a line starts is whole lines removed: nothing is left, so `to` is the line before `from`.
     // An empty span inside a line (words removed) leaves that line. A span ending on a line break ends on the line
     // before it.
     const lastChar = m.end > m.start ? m.end - 1 : m.start;
-    const wholeLinesGone = m.end === m.start && (m.start === content.length || starts[from - 1] === m.start);
+    const wholeLinesGone = m.end === m.start && (m.start === content.length ? content.endsWith("\n") || content === "" : starts[from - 1] === m.start);
     const to = m.end > m.start ? lineOf(starts, content[lastChar] === "\n" && lastChar > m.start ? lastChar - 1 : lastChar) : wholeLinesGone ? from - 1 : from;
     const prev = ranges[ranges.length - 1];
     if (prev && from <= Math.max(prev.to, prev.from) + 2) prev.to = Math.max(prev.to, to);
@@ -399,9 +424,13 @@ function changedBlocksOf(content: string, marks: { start: number; end: number }[
 /** The lines an append or prepend added, for the reply. */
 export function addedBlocks(content: string, prepend: string | undefined, append: string | undefined): ChangedBlock[] {
   const marks: { start: number; end: number }[] = [];
-  // A prepend goes in after a frontmatter block, so it is looked for, not assumed at the top.
-  const at = prepend ? (content.startsWith(prepend) ? 0 : content.indexOf(prepend)) : -1;
-  if (prepend && at >= 0) marks.push({ start: at, end: at + prepend.length });
+  // A prepend goes in after a frontmatter block (notes.ts: after the first "\n---\n" of a text that opens with
+  // "---\n"), else at the top. The same rule here, checked against what is there.
+  if (prepend) {
+    const fence = content.startsWith("---\n") ? content.indexOf("\n---\n") : -1;
+    const at = fence >= 0 && content.startsWith(prepend, fence + 5) ? fence + 5 : content.startsWith(prepend) ? 0 : -1;
+    if (at >= 0) marks.push({ start: at, end: at + prepend.length });
+  }
   if (append) marks.push({ start: content.length - append.length, end: content.length });
   return changedBlocks(content, marks);
 }

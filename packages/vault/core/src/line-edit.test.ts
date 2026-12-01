@@ -28,6 +28,7 @@ describe("lines", () => {
     expect(parseLineRange("7")).toEqual({ from: 7, to: 7 });
     expect(parseLineRange({ to: 4 })).toEqual({ from: 1, to: 4 });
     expect(parseLineRange(undefined)).toBeNull();
+    expect(parseLineRange('{"from": 3, "to": 9}')).toEqual({ from: 3, to: 9 }); // the object sent as a JSON string
     // a file tool's {offset, limit}, or {}, must not read as "every line"
     for (const bad of [{ from: 0 }, { from: 5, to: 2 }, { from: 1.5 }, "abc", { from: "x" }, true, { offset: 5, limit: 3 }, {}, { from: 2, limit: 3 }]) {
       expect(() => parseLineRange(bad)).toThrow(/lines/);
@@ -72,6 +73,8 @@ describe("edits", () => {
     ]);
     expect(r.content).toBe("one\n2\nthree\nlast\n");
     expect(r.total_lines).toBe(4);
+    expect(r.lines_shifted).toBe(-1); // numbers read before are stale below the first change
+    expect(applyEdits(TEXT, { old_text: "two", new_text: "2" }).lines_shifted).toBeUndefined();
     // lines 2 and 4 of the new text, each with its neighbours; blocks that touch are one
     expect(r.changed).toEqual([{ from: 2, to: 4, text: "1\tone\n2\t2\n3\tthree\n4\tlast" }]);
   });
@@ -128,6 +131,7 @@ describe("edits", () => {
     expect(applyEdits(TEXT, { from: 1, to: 0, text: "top" }).content).toBe("top\none\ntwo\nthree\nfour\nfive\n");
     expect(applyEdits(TEXT, { from: 6, to: 5, text: "six" }).content).toBe("one\ntwo\nthree\nfour\nfive\nsix\n");
     expect(applyEdits("one\ntwo", { from: 3, to: 2, text: "three" }).content).toBe("one\ntwo\nthree");
+    expect(applyEdits("one\ntwo", { from: 3, to: 2, text: "three" }).changed).toEqual([{ from: 3, to: 3, text: "2\ttwo\n3\tthree" }]);
     expect(applyEdits("", { from: 1, to: 0, text: "first" }).content).toBe("first\n");
     const r = applyEdits(TEXT, { from: 3, to: 2, text: "new" });
     expect(r.changed).toEqual([{ from: 3, to: 3, text: "2\ttwo\n3\tnew\n4\tthree" }]);
@@ -142,11 +146,18 @@ describe("edits", () => {
     expect(applyEdits(crlf, { from: 2, text: "B" }).content).toBe("a\r\nB\r\nc\r\n");
     expect(applyEdits(crlf, { from: 2, text: "B\nB2" }).content).toBe("a\r\nB\r\nB2\r\nc\r\n");
     expect(applyEdits(crlf, { from: 2, text: "B" }).changed[0]!.text).toBe("1\ta\n2\tB\n3\tc");
+    // words copied from the shown lines (no \r) find two lines of it, and what replaces them keeps the ending
+    expect(applyEdits(crlf, { old_text: "b\nc", new_text: "B\nC" }).content).toBe("a\r\nB\r\nC\r\n");
   });
 
   test("words removed inside a line leave that line; whole lines removed leave none", () => {
     expect(applyEdits("a\nb x y\nc\n", { old_text: " x", new_text: "" }).changed).toEqual([{ from: 2, to: 2, text: "1\ta\n2\tb y\n3\tc" }]);
     expect(applyEdits("a\nb\nc\n", { old_text: "b\n", new_text: "" }).changed).toEqual([{ from: 2, to: 1, text: "1\ta\n2\tc" }]);
+    // the last line removed: the report is at the end, not on the line before it
+    expect(applyEdits("a\nb\nc\n", { from: 3, text: "" }).changed).toEqual([{ from: 3, to: 2, text: "2\tb" }]);
+    expect(applyEdits("a\nb\nc", { from: 3, text: "" }).changed).toEqual([{ from: 3, to: 2, text: "2\tb" }]);
+    expect(applyEdits("a\nb x", { old_text: " x", new_text: "" }).changed).toEqual([{ from: 2, to: 2, text: "1\ta\n2\tb" }]);
+    expect(applyEdits("a\n", { from: 1, text: "" })).toMatchObject({ content: "", total_lines: 0, changed: [{ from: 1, to: 0, text: "" }] });
   });
 
   test("more places than the reply shows, and a very long line, are cut and say so", () => {
@@ -160,6 +171,10 @@ describe("edits", () => {
     const w = applyEdits(wide, { old_text: "short", new_text: "brief" });
     expect(w.changed[0]!.text).toMatch(/^1\tbrief\n2\tword .* … \(\d+ more characters\)$/);
     expect(readLines(wide, { from: 2, to: 2 }).text.length).toBeGreaterThan(10000);
+    // the cut never goes through an emoji
+    const e = applyEdits(`x\n${"a".repeat(399)}😀${"b".repeat(50)}\n`, { old_text: "x", new_text: "y" });
+    expect(e.changed[0]!.text.isWellFormed()).toBe(true);
+    expect(e.changed[0]!.text).toContain(`${"a".repeat(399)} … (52 more characters)`);
   });
 
   test("in a list, an edit that looks for another edit's result is told the rule", () => {
@@ -182,5 +197,7 @@ describe("edits", () => {
     expect(addedBlocks("zero\none\ntwo\n", "zero\n", undefined)).toEqual([{ from: 1, to: 1, text: "1\tzero\n2\tone" }]);
     // a prepend lands after a frontmatter block: the reply shows where it is, not line 1
     expect(addedBlocks("---\na: 1\n---\nPRE\nbody\n", "PRE\n", undefined)).toEqual([{ from: 4, to: 4, text: "3\t---\n4\tPRE\n5\tbody" }]);
+    // also when the frontmatter holds the same words
+    expect(addedBlocks("---\nPRE\n---\nPRE\nbody\n", "PRE\n", undefined)[0]).toMatchObject({ from: 4, to: 4 });
   });
 });

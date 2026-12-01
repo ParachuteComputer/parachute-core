@@ -180,6 +180,11 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       const w = await c.call("update-record", { id: wide, force: true, body_edit: [{ old_text: "short", new_text: "brief" }] });
       expect(w.changed[0].text.length).toBeLessThan(800);
       expect(w.changed[0].text).toMatch(/more characters/);
+      const emoji = `line-edit/${runId("emoji")}`;
+      await c.call("create-record", { path: emoji, body: `x\n${"a".repeat(399)}😀${"b".repeat(50)}\n` });
+      const e = await c.call("update-record", { id: emoji, force: true, body_edit: [{ old_text: "x\n", new_text: "y\n" }] });
+      // cut beside the emoji, never through it
+      expect(e.changed[0].text.isWellFormed()).toBe(true);
       expect(one(await c.call("query-records", { id: wide, find: "end" })).found.text.length).toBeLessThan(800);
       expect(one(await c.call("query-records", { id: wide, lines: { from: 2, to: 2 } })).lines.text.length).toBeGreaterThan(10000);
       // 0.8's shape, one {old_text, new_text}: still an edit, and it answers with its changed line too
@@ -202,6 +207,11 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       const forced = await c.refused("update-record", { id: path, force: true, body_edit: [{ from: 3, to: 3, text: "three" }] });
       expect(forced?.error_type).toBe("precondition_required");
       expect(forced?.message).toMatch(/line number.*if_updated_at/);
+      // with neither, it is told the same, not offered the force that would then be refused
+      const bare = await c.refused("update-record", { id: path, body_edit: [{ from: 3, to: 3, text: "three" }] });
+      expect(bare?.error_type).toBe("precondition_required");
+      expect(bare?.message).toMatch(/line number.*if_updated_at/);
+      expect(JSON.stringify(bare)).not.toMatch(/pass force: true/);
       // someone else adds a line at the top: every line number moves
       await c.call("update-record", { id: path, prepend: "a new first line\n" });
       const stale = await c.refused("update-record", { id: path, if_updated_at: updatedAt, body_edit: [{ from: 3, to: 3, text: "three" }] });
@@ -220,6 +230,15 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       const r = await c.call("update-record", { id: path, if_updated_at: updatedAt, body_edit: [{ from: 3, to: 2, text: "a new line" }] });
       expect(r.total_lines).toBe(41);
       expect(r.changed).toEqual([{ from: 3, to: 3, text: "2\tline 2\n3\ta new line\n4\tline 3" }]);
+      // the reply says the lines below moved, so a number from the earlier read isn't used again
+      expect(r.lines_shifted).toBe(1);
+      const same = await c.call("update-record", { id: path, force: true, body_edit: [{ old_text: "line 40", new_text: "line forty" }] });
+      expect(same.lines_shifted).toBeUndefined();
+      // removing the last line reports the end, not the line before it
+      const last = await c.call("update-record", { id: path, if_updated_at: same.updatedAt, body_edit: [{ from: 41, to: 41, text: "" }] });
+      expect(last.changed).toEqual([{ from: 41, to: 40, text: "40\tline 39" }]);
+      expect(last.lines_shifted).toBe(-1);
+      expect(one(await c.call("query-records", { id: path, lines: JSON.stringify({ from: 1, to: 1 }) })).lines.text).toBe("1\tline 1");
       // a client that sends the list as a JSON string (small models do) is read, not refused for its shape
       const s = await c.call("update-record", { id: path, force: true, body_edit: JSON.stringify([{ old_text: "a new line", new_text: "a newer line" }]) });
       expect(s.changed[0].text).toContain("a newer line");
@@ -229,6 +248,9 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       expect(one(await c.call("query-records", { id: crlf, lines: { from: 1, to: 2 } })).lines.text).toBe("1\ta\n2\tb");
       await c.call("update-record", { id: crlf, if_updated_at: made.updatedAt, body_edit: [{ from: 2, text: "B" }] });
       expect(one(await c.call("query-records", { id: crlf })).body).toBe("a\r\nB\r\nc\r\n");
+      // text copied from the shown lines (no \r) still finds two lines of it
+      await c.call("update-record", { id: crlf, force: true, body_edit: [{ old_text: "B\nc", new_text: "B\nC" }] });
+      expect(one(await c.call("query-records", { id: crlf })).body).toBe("a\r\nB\r\nC\r\n");
     } finally {
       await c.close();
     }
@@ -244,10 +266,11 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       expect(r.changed).toEqual([{ from: 41, to: 42, text: "40\tline 40\n41\tline 41\n42\tline 42" }]);
       // a prepend goes in after a frontmatter block; the reply shows where it landed
       const fm = `line-edit/${runId("fm")}`;
-      await c.call("create-record", { path: fm, body: "---\na: 1\n---\nfirst\n" });
+      await c.call("create-record", { path: fm, body: "---\nPRE\n---\nfirst\n" });
       const pre = await c.call("update-record", { id: fm, prepend: "PRE\n" });
       const stored = one(await c.call("query-records", { id: fm })).body as string;
-      const at = stored.split("\n").indexOf("PRE") + 1;
+      // the same words are already in the frontmatter: the reply points at the added line, wherever this door put it
+      const at = stored.startsWith("PRE\n") ? 1 : stored.split("\n").lastIndexOf("PRE") + 1;
       expect(at).toBeGreaterThan(0);
       expect(pre.changed[0].from).toBe(at);
       expect(pre.changed[0].text).toContain(`${at}\tPRE`);

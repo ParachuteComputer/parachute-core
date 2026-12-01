@@ -138,7 +138,7 @@
 {"key":"keys/write-stamp.revision.kind","value":"app"}
 {"key":"keys/write-stamp.revision.via","value":"key:<name>"}
 {"key":"keys/write-stamp.via","value":[{"createdVia":"key:<name>","door":"notes","lastUpdatedVia":"key:<name>"},{"createdVia":"key:<name>","door":"records","lastUpdatedVia":"key:<name>"},{"createdVia":"key:<name>","door":"mcp","lastUpdatedVia":"key:<name>"}]}
-{"key":"line-edit/mcp.edit.shape","value":{"byteSize":"number","changed":[{"from":"number","text":"string","to":"number"}],"created":"boolean","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","fields":{},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","link":"string","path":"string","preview":"string","replaced":"number","tags":[],"total_lines":"number","types":[],"updatedAt":"string"}}
+{"key":"line-edit/mcp.edit.shape","value":{"byteSize":"number","changed":[{"from":"number","text":"string","to":"number"}],"created":"boolean","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","fields":{},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","lines_shifted":"number","link":"string","path":"string","preview":"string","replaced":"number","tags":[],"total_lines":"number","types":[],"updatedAt":"string"}}
 {"key":"line-edit/mcp.find.shape","value":{"createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{},"found":{"count":"number","lines":["number"],"text":"string","total":"number"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"line-edit/mcp.lines.shape","value":{"createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","lines":{"from":"number","text":"string","to":"number","total":"number"},"path":"string","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"line-edit/rest.edit.refused","value":{"forced":428,"half":422,"over":409}}
@@ -252,7 +252,7 @@
 {"key":"mcp/admin.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.update-record.present","value":true}
 {"key":"mcp/admin.tool.update-record.schema","value":"502a1770b3ca47e4"}
-{"key":"mcp/admin.tool.update-record.words","value":"f4ced4792e065fe3"}
+{"key":"mcp/admin.tool.update-record.words","value":"d8f4f82e51fca9a7"}
 {"key":"mcp/admin.tool.update-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.update-tag.present","value":true}
 {"key":"mcp/admin.tool.update-tag.schema","value":"ca7b0b3fc10294db"}
@@ -433,7 +433,7 @@
 {"key":"mcp/write.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/write.tool.update-record.present","value":true}
 {"key":"mcp/write.tool.update-record.schema","value":"502a1770b3ca47e4"}
-{"key":"mcp/write.tool.update-record.words","value":"f4ced4792e065fe3"}
+{"key":"mcp/write.tool.update-record.words","value":"d8f4f82e51fca9a7"}
 {"key":"mcp/write.tool.vault-info.present","value":true}
 {"key":"mcp/write.tool.vault-info.schema","value":"530ff43b9f863786"}
 {"key":"mcp/write.tool.vault-info.words","value":"57e59abe0d6c7f04"}

@@ -3548,6 +3548,20 @@ async function handleNotesInner(
         && body.links === undefined;
       // A state_transition is itself a compare-and-set precondition (vault#299
       // Part B) — a transition-only PATCH needs no if_updated_at/force.
+      // An edit by line number (T-476) needs the read's own `if_updated_at`: `force` can't stand in for a line number.
+      // Checked before the general rule, which would offer `force` and then see it refused.
+      if (hasContentEdit && isLineEdit(body.content_edit) && usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
+        return json(
+          {
+            error: "precondition_required",
+            error_type: "precondition_required",
+            field: "if_updated_at",
+            message: "content_edit: an edit by line number needs `if_updated_at` (the `updatedAt` that came with the lines you read), so a line that moved since is never overwritten. `force` doesn't cover it.",
+            hint: "pass if_updated_at, or edit by old_text/new_text",
+          },
+          428,
+        );
+      }
       const isTransitionOnly = body.state_transition !== undefined
         && !hasContent
         && !hasAppendPrepend
@@ -3577,26 +3591,14 @@ async function handleNotesInner(
       let contentOverride = body.content as string | undefined;
       // The lines an edit, append or prepend left, for the reply's `changed` (T-476, core/src/line-edit.ts).
       let changedLines: ChangedBlock[] | undefined;
-      let editCount: { replaced: number; changed_more?: true } | undefined;
+      let editCount: { replaced: number; changed_more?: true; lines_shifted?: number } | undefined;
       if (hasContentEdit && isLineEdit(body.content_edit)) {
         // A list of edits, a line range or replace_all: the twin of update-note's. All or none.
-        if (usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
-          return json(
-            {
-              error: "precondition_required",
-              error_type: "precondition_required",
-              field: "if_updated_at",
-              message: "content_edit: an edit by line number needs `if_updated_at` (the `updatedAt` that came with the lines you read), so a line that moved since is never overwritten. `force` doesn't cover it.",
-              hint: "pass if_updated_at, or edit by old_text/new_text",
-            },
-            428,
-          );
-        }
         try {
-          const outcome = applyEdits(note.content, body.content_edit);
-          contentOverride = outcome.content;
-          changedLines = outcome.changed;
-          editCount = { replaced: outcome.replaced, ...(outcome.changed_more ? { changed_more: true as const } : {}) };
+          const { content: editedContent, changed, total_lines: _n, ...counts } = applyEdits(note.content, body.content_edit);
+          contentOverride = editedContent;
+          changedLines = changed;
+          editCount = counts;
         } catch (e: any) {
           if (typeof e?.error_type !== "string") throw e;
           const status = e.error_type === "invalid_content_edit" ? 400 : e.error_type === "content_edit_not_found" ? 422 : 409;
@@ -3649,8 +3651,9 @@ async function handleNotesInner(
         }
         contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
         if (ce.old_text.length > 0) {
-          changedLines = applyEdits(note.content, ce).changed;
-          editCount = { replaced: 1 };
+          const { content: _c, changed, total_lines: _n, ...counts } = applyEdits(note.content, ce);
+          changedLines = changed;
+          editCount = counts;
         }
       }
 

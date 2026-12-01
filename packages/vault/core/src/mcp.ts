@@ -2241,7 +2241,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // late, can register correctly.
         const echoLinkIds = new Set<string>();
         // The lines each note's edit, append or prepend left (T-476): the reply's `changed`.
-        const changedByNote = new Map<string, { changed: ChangedBlock[]; total_lines: number; replaced?: number; changed_more?: true }>();
+        const changedByNote = new Map<string, { changed: ChangedBlock[]; total_lines: number; replaced?: number; changed_more?: true; lines_shifted?: number }>();
         // Structured `links.add` entries, deferred to a second pass AFTER
         // every item in this batch has been created/updated (vault#555) —
         // resolving inline would silently drop a link from item 0 to a note
@@ -2425,6 +2425,22 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               && item.created_at === undefined
               && item.tags === undefined
               && item.links === undefined;
+            // A list sent as a JSON string (small models do this) is the list it spells.
+            if (typeof item.content_edit === "string") {
+              try {
+                const parsed = JSON.parse(item.content_edit);
+                if (parsed && typeof parsed === "object") item.content_edit = parsed;
+              } catch {}
+            }
+            // An edit by line number (T-476) needs the read's own `if_updated_at`: a line number is only as good as the
+            // read it came from, so `force` can't stand in for it. Checked before the general rule, which would offer
+            // `force` and then see it refused.
+            if (hasContentEdit && isLineEdit(item.content_edit) && usesLineNumbers(item.content_edit) && item.if_updated_at === undefined) {
+              throw structuredError(
+                `update-note content_edit: an edit by line number needs \`if_updated_at\` (the \`updatedAt\` that came with the lines you read), so a line that moved since is never overwritten. \`force\` doesn't cover it.`,
+                { error_type: "precondition_required", field: "if_updated_at", hint: "pass if_updated_at, or edit by old_text/new_text" },
+              );
+            }
             if (!isAppendOnly && !isTransitionOnly && item.if_updated_at === undefined && item.force !== true) {
               throw new PreconditionRequiredError(note.id, note.path ?? null);
             }
@@ -2439,27 +2455,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             let contentOverride = item.content as string | undefined;
             // The lines an edit, append or prepend left, for the reply (T-476, line-edit.ts).
             let changedLines: ChangedBlock[] | undefined;
-            let editCount: { replaced: number; changed_more?: true } | undefined;
-            // A list sent as a JSON string (small models do this) is the list it spells.
-            if (typeof item.content_edit === "string") {
-              try {
-                const parsed = JSON.parse(item.content_edit);
-                if (parsed && typeof parsed === "object") item.content_edit = parsed;
-              } catch {}
-            }
+            let editCount: { replaced: number; changed_more?: true; lines_shifted?: number } | undefined;
             if (hasContentEdit && isLineEdit(item.content_edit)) {
               // A list of edits, a line range, or replace_all (T-476): found in the text as stored, all or none.
-              // A line number is only as good as the read it came from, so `force` can't stand in for it.
-              if (usesLineNumbers(item.content_edit) && item.if_updated_at === undefined) {
-                throw structuredError(
-                  `update-note content_edit: an edit by line number needs \`if_updated_at\` (the \`updatedAt\` that came with the lines you read), so a line that moved since is never overwritten. \`force\` doesn't cover it.`,
-                  { error_type: "precondition_required", field: "if_updated_at", hint: "pass if_updated_at, or edit by old_text/new_text" },
-                );
-              }
-              const outcome = applyEdits(note.content, item.content_edit);
-              contentOverride = outcome.content;
-              changedLines = outcome.changed;
-              editCount = { replaced: outcome.replaced, ...(outcome.changed_more ? { changed_more: true as const } : {}) };
+              const { content: edited, changed, total_lines: _n, ...counts } = applyEdits(note.content, item.content_edit);
+              contentOverride = edited;
+              changedLines = changed;
+              editCount = counts;
             } else if (hasContentEdit) {
               const ce = item.content_edit as { old_text: string; new_text: string };
               if (typeof ce?.old_text !== "string" || typeof ce?.new_text !== "string") {
@@ -2484,8 +2486,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               }
               contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
               if (ce.old_text.length > 0) {
-                changedLines = applyEdits(note.content, ce).changed;
-                editCount = { replaced: 1 };
+                const { content: _c, changed, total_lines: _n, ...counts } = applyEdits(note.content, ce);
+                changedLines = changed;
+                editCount = counts;
               }
             }
 
