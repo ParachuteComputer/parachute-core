@@ -54,7 +54,7 @@ import {
   narrowLinkWarningsForVisibility,
 } from "../core/src/wikilinks.ts";
 import { transactionAsync } from "../core/src/txn.ts";
-import { addedBlocks, applyEdits, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
+import { addedBlocks, applyEdits, asKept, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
 import { getNote, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
@@ -3619,7 +3619,9 @@ async function handleNotesInner(
             400,
           );
         }
-        const idx = note.content.indexOf(ce.old_text);
+        // A note kept with "\r\n" is shown without the "\r": words copied from its lines still find it.
+        Object.assign(ce, asKept(note.content, ce.old_text, ce.new_text));
+        const idx = note.content.indexOf(ce.old_text as string);
         if (idx < 0) {
           // 422 Unprocessable Entity, not 404: the note exists, the request is
           // syntactically valid, but the search string can't be applied to the

@@ -61,7 +61,7 @@ import {
   parseAttachmentContentRange,
   alignByteWindow,
 } from "./content-range.js";
-import { addedBlocks, applyEdits, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock } from "./line-edit.js";
+import { addedBlocks, applyEdits, asKept, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock } from "./line-edit.js";
 import { MCP_TOOL_MANIFEST } from "./mcp-manifest.js";
 import { findRetypeConflicts, retypeHint } from "./conformance.js";
 import { MigrateRequestError, runMigrateRequest } from "./migrate-tag-field.js";
@@ -2470,6 +2470,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   { error_type: "invalid_content_edit", field: "content_edit", hint: "pass { old_text: string, new_text: string }" },
                 );
               }
+              // A record kept with "\r\n" is shown without the "\r": words copied from its lines still find it.
+              Object.assign(ce, asKept(note.content, ce.old_text, ce.new_text));
               const idx = note.content.indexOf(ce.old_text);
               if (idx < 0) {
                 throw structuredError(

@@ -224,6 +224,19 @@ interface Span {
   ix: number;
 }
 
+/**
+ * A text kept with "\r\n" is shown without the "\r". So when `old_text` has line breaks, isn't in the text as given,
+ * and is there with "\r\n" breaks, that is what was meant: both texts are returned with the text's own line ending.
+ * Otherwise they come back as they were.
+ */
+export function asKept(content: string, old_text: string, new_text: string): { old_text: string; new_text: string } {
+  if (content.indexOf(old_text) < 0 && content.includes("\r\n") && old_text.includes("\n")) {
+    const kept = old_text.replace(/\r?\n/g, "\r\n");
+    if (content.includes(kept)) return { old_text: kept, new_text: new_text.replace(/\r?\n/g, "\r\n") };
+  }
+  return { old_text, new_text };
+}
+
 /** True when `content_edit` (in either word) is the list form or names a line range: the edits this file adds. */
 export function isLineEdit(raw: unknown): boolean {
   if (Array.isArray(raw)) return true;
@@ -274,11 +287,7 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
           hint: "pass { old_text: string, new_text: string }",
         });
       }
-      // A text kept with "\r\n" is shown without the "\r": words copied from those lines still find it.
-      if (content.indexOf(e.old_text) < 0 && content.includes("\r\n") && e.old_text.includes("\n")) {
-        const asKept = e.old_text.replace(/\r?\n/g, "\r\n");
-        if (content.includes(asKept)) e = { ...e, old_text: asKept, new_text: (e.new_text as string).replace(/\r?\n/g, "\r\n") };
-      }
+      e = { ...e, ...asKept(content, e.old_text, e.new_text) };
       const oldText = e.old_text as string;
       const first = content.indexOf(oldText);
       if (first < 0) {

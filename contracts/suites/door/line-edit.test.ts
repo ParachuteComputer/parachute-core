@@ -251,6 +251,13 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       // text copied from the shown lines (no \r) still finds two lines of it
       await c.call("update-record", { id: crlf, force: true, body_edit: [{ old_text: "B\nc", new_text: "B\nC" }] });
       expect(one(await c.call("query-records", { id: crlf })).body).toBe("a\r\nB\r\nC\r\n");
+      // and so does one edit sent as a bare object, on the note-named tool too
+      await c.call("update-record", { id: crlf, force: true, body_edit: { old_text: "a\nB", new_text: "A\nB" } });
+      await c.call("update-note", { id: crlf, force: true, content_edit: { old_text: "B\nC", new_text: "B\nc" } });
+      expect(one(await c.call("query-records", { id: crlf })).body).toBe("A\r\nB\r\nc\r\n");
+      const viaRest = await rest("write").patch(`/records/${enc(crlf)}`, { force: true, body_edit: { old_text: "A\nB", new_text: "a\nB" } });
+      expect(viaRest.status, JSON.stringify(viaRest.body).slice(0, 200)).toBe(200);
+      expect(viaRest.body.body).toBe("a\r\nB\r\nc\r\n");
     } finally {
       await c.close();
     }
