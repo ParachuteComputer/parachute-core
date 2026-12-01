@@ -562,11 +562,13 @@ async function distTags(registry: string): Promise<Record<string, string>> {
 /**
  * The version to move to on `channel`, or null when this one is the newest: the channel's own, and on a prerelease
  * channel also `latest`'s, whichever is higher. (A box on `beta` must reach the stable release when it ships;
- * `latest` is never moved to a prerelease.) Never an older version, and never one that isn't a version.
+ * `latest` is never moved to a prerelease.) `beta` also looks at `next`: a line's prereleases start on `beta` and
+ * move to `next` when next serves that line (RELEASING.md), so a box a `beta` prerelease made keeps up with its line.
+ * Never an older version, and never one that isn't a version.
  */
 export function pickVersion(tags: Record<string, string>, channel: string, installed: string): { version: string; tag: string } | null {
   let best: { version: string; tag: string } | null = null;
-  for (const tag of channel === "latest" ? ["latest"] : [channel, "latest"]) {
+  for (const tag of channel === "latest" ? ["latest"] : channel === "beta" ? ["beta", "next", "latest"] : [channel, "latest"]) {
     const v = tags[tag];
     if (typeof v !== "string" || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(v)) continue;
     if (Bun.semver.order(v, installed) <= 0) continue;

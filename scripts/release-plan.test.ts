@@ -9,17 +9,21 @@ const npm = (versions: string[], distTags: Record<string, string> = {}): Registr
 const published = npm(["0.8.0-pre.1"], { next: "0.8.0-pre.1", latest: "0.8.0-pre.1" });
 
 const S = SERVED_FROM;
+// While next served 0.8 (to 2026-12-01): the served line shipped from release/0.8, main carried 0.9 on beta.
+const WAS = ["0.8", "release/0.8"] as const;
 
 describe("release plan", () => {
   test("channels: X.Y.Z-pre.N of the line next serves is next, of a later line beta; X.Y.Z is latest; anything else is not a release", () => {
-    expect(NEXT_SERVES).toBe("0.8");
-    expect(channelFor("0.8.0-pre.1")).toBe("next");
-    expect(channelFor("0.8.1-pre.1")).toBe("next");
-    // 0.9 is tried on beta first: the one-liner and every 0.8 box install `next` (ROADMAP "Channel first", L6-04).
-    expect(channelFor("0.9.0-pre.1")).toBe("beta");
+    // next serves 0.9 (T-476): 0.9's prereleases go to next; a later line is tried on beta first
+    expect(NEXT_SERVES).toBe("0.9");
+    expect(channelFor("0.9.0-pre.4")).toBe("next");
+    expect(channelFor("0.9.1-pre.1")).toBe("next");
+    expect(channelFor("0.10.0-pre.1")).toBe("beta");
     expect(channelFor("1.0.0-pre.1")).toBe("beta");
-    // The PR that moves next to 0.9 moves NEXT_SERVES with it.
-    expect(channelFor("0.9.0-pre.4", "0.9")).toBe("next");
+    expect(channelFor("0.9.0")).toBe("latest");
+    // while next served 0.8, 0.9 was tried on beta (ROADMAP "Channel first", L6-04)
+    expect(channelFor("0.8.1-pre.1", "0.8")).toBe("next");
+    expect(channelFor("0.9.0-pre.1", "0.8")).toBe("beta");
     expect(channelFor("0.9.0", "0.8")).toBe("latest");
     expect(channelFor("0.8.0")).toBe("latest");
     for (const v of ["0.8.0-dev.0", "0.8.0-rc.1", "0.8.0-pre", "v0.8.0", "0.8"]) expect({ v, c: channelFor(v) }).toEqual({ v, c: null });
@@ -51,32 +55,45 @@ describe("release plan", () => {
 
   test("0.9's prerelease (PR #21) publishes to beta and leaves next, which every 0.8 box follows, alone", () => {
     const today = npm(["0.8.0-pre.1", "0.8.0-pre.2", "0.8.0-pre.3"], { latest: "0.8.0-pre.1", next: "0.8.0-pre.3" });
-    expect(decidePublish("0.9.0-pre.1", today, "main")).toEqual({ publish: true, reason: expect.stringContaining("goes to beta") });
+    expect(decidePublish("0.9.0-pre.1", today, "main", ...WAS)).toEqual({ publish: true, reason: expect.stringContaining("goes to beta") });
     // beta never moves backwards either, and a 0.8 prerelease still goes to next beside it
     const tried = npm([...today.versions, "0.9.0-pre.2"], { ...today.distTags, beta: "0.9.0-pre.2" });
-    expect(decidePublish("0.9.0-pre.1", tried, "main")).toMatchObject({ refuse: true, reason: expect.stringContaining("older than beta") });
-    expect(decidePublish("0.8.0-pre.4", tried, S)).toEqual({ publish: true, reason: expect.stringContaining("goes to next") });
+    expect(decidePublish("0.9.0-pre.1", tried, "main", ...WAS)).toMatchObject({ refuse: true, reason: expect.stringContaining("older than beta") });
+    expect(decidePublish("0.8.0-pre.4", tried, "release/0.8", ...WAS)).toEqual({ publish: true, reason: expect.stringContaining("goes to next") });
   });
 
   test("a stable of a line next doesn't serve yet refuses: moving next is its own decision", () => {
     const tried = npm(["0.8.0-pre.3", "0.8.0", "0.9.0-pre.2"], { latest: "0.8.0", next: "0.8.0-pre.3", beta: "0.9.0-pre.2" });
-    expect(decidePublish("0.9.0", tried, "main")).toMatchObject({ refuse: true, reason: expect.stringContaining("SERVED_FROM") });
-    expect(decidePublish("0.9.0", tried, S)).toMatchObject({ refuse: true, reason: expect.stringContaining("NEXT_SERVES") });
+    expect(decidePublish("0.9.0", tried, "main", ...WAS)).toMatchObject({ refuse: true, reason: expect.stringContaining("SERVED_FROM") });
+    expect(decidePublish("0.9.0", tried, "release/0.8", ...WAS)).toMatchObject({ refuse: true, reason: expect.stringContaining("NEXT_SERVES") });
+    // and today, a stable of the line after the one next serves still refuses
+    expect(decidePublish("0.10.0", npm(["0.10.0-pre.1"], { beta: "0.10.0-pre.1" }), S)).toMatchObject({ refuse: true, reason: expect.stringContaining("NEXT_SERVES") });
     // its prerelease shipped on beta counts as the one it drops the suffix of, once next serves 0.9 from main again
     expect(decidePublish("0.9.0", tried, "main", "0.9", "main")).toEqual({ publish: true, reason: expect.stringContaining("latest") });
   });
 
-  test("no 0.9 commit reaches next or latest: main publishes beta only, the served line ships from release/0.8", () => {
+  test("while next served 0.8, no 0.9 commit reached next or latest: main published beta only, 0.8 shipped from release/0.8", () => {
     const tried = npm(["0.8.0-pre.3", "0.9.0-pre.1"], { latest: "0.8.0-pre.1", next: "0.8.0-pre.3", beta: "0.9.0-pre.1" });
-    expect(SERVED_FROM).toBe("release/0.8");
     // a served-line version on main (0.9 code) refuses loudly; the same version from release/0.8 publishes to next
-    expect(decidePublish("0.8.0-pre.4", tried, "main")).toMatchObject({ refuse: true, reason: expect.stringContaining("release/0.8") });
-    expect(decidePublish("0.8.0", tried, "main")).toMatchObject({ refuse: true });
-    expect(decidePublish("0.8.0-pre.4", tried, S)).toEqual({ publish: true, reason: expect.stringContaining("goes to next") });
+    expect(decidePublish("0.8.0-pre.4", tried, "main", ...WAS)).toMatchObject({ refuse: true, reason: expect.stringContaining("release/0.8") });
+    expect(decidePublish("0.8.0", tried, "main", ...WAS)).toMatchObject({ refuse: true });
+    expect(decidePublish("0.8.0-pre.4", tried, "release/0.8", ...WAS)).toEqual({ publish: true, reason: expect.stringContaining("goes to next") });
     // beta never goes out from release/0.8 or next
-    expect(decidePublish("0.9.0-pre.2", tried, S)).toMatchObject({ publish: false });
-    expect(decidePublish("0.9.0-pre.2", tried, "next")).toMatchObject({ publish: false });
-    expect(decidePublish("0.9.0-pre.2", tried, "main")).toEqual({ publish: true, reason: expect.stringContaining("goes to beta") });
+    expect(decidePublish("0.9.0-pre.2", tried, "release/0.8", ...WAS)).toMatchObject({ publish: false });
+    expect(decidePublish("0.9.0-pre.2", tried, "next", ...WAS)).toMatchObject({ publish: false });
+    expect(decidePublish("0.9.0-pre.2", tried, "main", ...WAS)).toEqual({ publish: true, reason: expect.stringContaining("goes to beta") });
+  });
+
+  test("next serves 0.9 from main: 0.9.0-pre.4 goes to next, then 0.9.0 to latest; nothing publishes off main", () => {
+    expect(SERVED_FROM).toBe("main");
+    const now = npm(["0.8.0-pre.4", "0.8.0", "0.9.0-pre.1", "0.9.0-pre.2", "0.9.0-pre.3"], { latest: "0.8.0", next: "0.8.0-pre.4", beta: "0.9.0-pre.3" });
+    expect(decidePublish("0.9.0-pre.4", now, "main")).toEqual({ publish: true, reason: expect.stringContaining("goes to next") });
+    expect(decidePublish("0.9.0-pre.4", now, "release/0.8")).toMatchObject({ publish: false });
+    expect(decidePublish("0.9.0-pre.4", now, "next")).toMatchObject({ publish: false });
+    const tried = npm([...now.versions, "0.9.0-pre.4"], { ...now.distTags, next: "0.9.0-pre.4" });
+    expect(decidePublish("0.9.0", tried, "main")).toEqual({ publish: true, reason: expect.stringContaining("goes to latest") });
+    // an older 0.9 prerelease can't go to next behind pre.4
+    expect(decidePublish("0.9.0-pre.3", tried, "main")).toMatchObject({ publish: false, reason: expect.stringContaining("already on npm") });
   });
 
   test("a dev version never publishes, and nothing publishes off its branch", () => {
@@ -170,6 +187,7 @@ describe("release plan, run on a repository: a stable's diff since its prereleas
     const r = repo();
     drop(r);
     r.write("CHANGELOG.md", "0.8.0\n");
+    r.write("RELEASE-NOTES-0.8.0.md", "# 0.8.0\n");
     r.git("add", "-A");
     r.git("commit", "-qm", "0.8.0");
     const p = r.plan();
