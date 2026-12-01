@@ -507,7 +507,9 @@
 {"key":"several/words.put.keys","value":["for","main","shared","vault"]}
 {"key":"several/words.refusals","value":{"ai":true,"empty":400,"long":400}}
 {"key":"skills/ext.server-skills","value":["vault-guide","pages-and-applets"]}
+{"key":"skills/mcp.relabel","value":{"refused":true,"type":"skill_relabel"}}
 {"key":"skills/mcp.write-make","value":{"refused":true,"type":"skill_needs_admin"}}
+{"key":"skills/rest.relabel","value":{"error":"Conflict","hint":"98e466d2ba8d6b26","keys":["error","error_type","hint","message","records","tag"],"status":409,"type":"skill_relabel"}}
 {"key":"skills/rest.write-make","value":{"error":"Forbidden","hint":"b8cd56fb8b35e441","keys":["error","error_type","hint","message"],"status":403,"type":"skill_needs_admin"}}
 {"key":"types/declare.shape","value":{"created_at":"string","description":"string","fields":{"door_rank":{"indexed":"boolean","type":"string"},"due":{"type":"string"},"estimate":{"type":"string"},"status":{"enum":["string"],"strict":"boolean","type":"string"}},"kind":"string","tag":"string","updated_at":"string"}}
 {"key":"types/delete.shape","value":{"deleted":"boolean","notes_untagged":"number"}}

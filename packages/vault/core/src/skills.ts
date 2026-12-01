@@ -3,6 +3,12 @@
  * when a task matches its `description`. Every AI connected to the vault may read and follow it, so a skill planted by
  * anyone who can write would be a prompt injection that stays. The rule: only an admin key, or a pack the person
  * installs (the box's `add-pack`, which writes below the door), may add or change one.
+ * Never a member of a shared vault, whatever its token says it may do (both doors leave `maySkills` false for a token
+ * with the `member` claim, write-stamp.ts): the connect-time brief tells every AI that the vault's skills are its
+ * owner's instructions (vault-projection.ts OWNER_WORDS_LINE), so a skill must always be the owner's. For the same
+ * reason a type change never relabels records that exist as skills (`skillRelabel`, below): each record becomes a
+ * skill by a write of its own that passes this rule. "The owner's" means written through the owner's own
+ * connections: admin, which the owner may have given to someone who runs the vault with them.
  *
  * Pure: no door imports, so a box and the cloud door hold the same rule. The write check runs in the engine's one
  * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. The tag ops that
@@ -38,6 +44,15 @@ export class SkillWriteError extends Error {
 }
 
 /**
+ * May this caller add, change or unmake a skill? The one rule both doors read (a box's mcp-tools.ts and routing.ts; the
+ * cloud door's own): admin for the whole vault (a tag-scoped admin is not vault-wide), and never a member of a shared
+ * vault, whatever its token carries. No door gives a member admin today; this holds if one ever does, or a token says both.
+ */
+export function mayWriteSkills(who: { admin: boolean; scoped: boolean; member?: boolean }): boolean {
+  return who.admin === true && who.scoped !== true && who.member !== true;
+}
+
+/**
  * The types whose records `query-records { type: "skill" }` returns: `skill` and every type declared under it, however
  * far down (lower-cased; a parent named in any case, with or without a row of its own). Setting a parent needs admin,
  * but an admin-made subtype's records reach an AI that lists skills, so the write rule counts them as skills too.
@@ -50,6 +65,93 @@ export function skillTypeNames(db: Database): Set<string> {
   for (const root of roots) for (const d of getTagDescendants(h, root)) names.add(d.toLowerCase());
   return names;
 }
+
+/**
+ * Refused: a change to a type that would turn the records it already has into skills (T-476 review, 12-01). Putting
+ * a type under `skill`, or renaming or merging a tag into a skill type, needs admin, but it relabels every record of
+ * that type at once, whoever wrote them: a member's records, or a write key's, would be listed as the owner's
+ * instructions without any of them passing the write rule. A record becomes a skill one at a time, by a write that
+ * passes `refuseSkillWrite`.
+ */
+export class SkillRelabelError extends Error {
+  readonly code = "SKILL_RELABEL";
+  readonly error_type = "skill_relabel";
+  readonly hint =
+    "Make a type a kind of skill while it has no records. For records that exist, add the skill type to each one that should be a skill (update-record, with an admin key).";
+  constructor(readonly tag: string, readonly records: number) {
+    super(`"${tag}" has ${records} record${records === 1 ? "" : "s"}: this would turn ${records === 1 ? "it" : "every one"} into a skill, instructions every AI connected to this vault may follow, whoever wrote ${records === 1 ? "it" : "them"}.`);
+    this.name = "SkillRelabelError";
+  }
+}
+
+/**
+ * Throws {@link SkillRelabelError} when making `tags` kinds of skill (a parent that is a skill type, a rename or a
+ * merge into one) would turn existing records into skills. `tags` are the names about to come under a skill type;
+ * their own subtypes come with them. Names that are skill types already change nothing and are skipped.
+ */
+export function refuseSkillRelabel(db: Database, tags: readonly string[]): void {
+  const already = skillTypeNames(db);
+  const h = loadTagHierarchy(db);
+  for (const raw of tags) {
+    const tag = stripTagHash(raw);
+    if (!tag || already.has(tag.toLowerCase())) continue;
+    const coming = new Set<string>([tag.toLowerCase()]);
+    for (const n of [...h.allTags, ...h.childrenOf.keys()]) {
+      if (n.toLowerCase() !== tag.toLowerCase()) continue;
+      for (const d of getTagDescendants(h, n)) if (!already.has(d.toLowerCase())) coming.add(d.toLowerCase());
+    }
+    const names = [...coming];
+    const row = db
+      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM note_tags WHERE lower(tag_name) IN (SELECT lower(value) FROM json_each(?))`)
+      .get(JSON.stringify(names)) as { n: number } | null;
+    if (row && row.n > 0) throw new SkillRelabelError(tag, row.n);
+  }
+}
+
+/** Is this name `skill` or a type under it? (case and a leading `#` aside) */
+export function isSkillTypeName(db: Database, name: string): boolean {
+  return skillTypeNames(db).has(stripTagHash(name).toLowerCase());
+}
+
+/**
+ * The three type changes that can relabel records as skills, each checked before it is made, at every door (MCP
+ * `manage-types`, `rename-tag`, `merge-tags`; REST `PUT /api/types|tags/:name`, `/tags/:name/rename`, `/tags/merge`).
+ * Below the door (an import, a pack the person installs, the CLI) nothing is checked: those are the owner's.
+ */
+export const skillRelabel = {
+  /** `tag` is given parents: refused when one is a skill type and `tag` (or a subtype) has records. */
+  parents(db: Database, tag: string, parents: readonly unknown[] | null | undefined): void {
+    if (Array.isArray(parents) && parents.some((p) => typeof p === "string" && isSkillTypeName(db, p))) refuseSkillRelabel(db, [tag]);
+  },
+  /**
+   * Both ways round: records of `from` come under a skill type named `to`; and when `from` is a skill type, the types
+   * that already name `to` as a parent (a name needs no row to be named as one) come under skill with it, and their
+   * records. A rename takes the names under `from/` along, so each of those pairs is checked too.
+   */
+  rename(db: Database, from: string, to: string): void {
+    const [a, b] = [stripTagHash(from), stripTagHash(to)];
+    if (isSkillTypeName(db, b)) refuseSkillRelabel(db, [a]);
+    const skills = skillTypeNames(db);
+    const h = loadTagHierarchy(db);
+    for (const n of new Set([a, ...h.allTags, ...h.childrenOf.keys()])) {
+      const under = n.toLowerCase() === a.toLowerCase() ? "" : n.toLowerCase().startsWith(`${a.toLowerCase()}/`) ? n.slice(a.length) : null;
+      if (under !== null && skills.has(n.toLowerCase())) refuseSkillRelabel(db, [`${b}${under}`]);
+    }
+  },
+  merge(db: Database, sources: readonly string[], target: string): void {
+    if (isSkillTypeName(db, target)) refuseSkillRelabel(db, sources);
+  },
+  /** The same checks for a REST route: the refusal's JSON body (409), or null. */
+  refusal(check: () => void): { error: string; error_type: string; message: string; hint: string; tag: string; records: number } | null {
+    try {
+      check();
+      return null;
+    } catch (e) {
+      if (!(e instanceof SkillRelabelError)) throw e;
+      return { error: "Conflict", error_type: e.error_type, message: e.message, hint: e.hint, tag: e.tag, records: e.records };
+    }
+  },
+};
 
 /** Do these tags make a record a skill? `skillTypes` (skillTypeNames) counts subtypes; without it only `skill`. */
 export function isSkillTags(tags: readonly unknown[] | null | undefined, skillTypes?: ReadonlySet<string>): boolean {

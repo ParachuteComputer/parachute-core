@@ -108,6 +108,7 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
+import { skillRelabel } from "../core/src/skills.ts";
 import { findTokensReferencingTag } from "./token-store.ts";
 
 /**
@@ -3992,6 +3993,9 @@ export async function handleTags(
     // Scope gap 6: merging moves notes out of the sources' reach and into the target's.
     const mergeRefusal = tagChangeGuard(store, url, { kind: "merge", sources: sources as string[], target }, tagScope);
     if (mergeRefusal) return mergeRefusal;
+    // T-476: never a type's records into skills (core skills.ts).
+    const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
+    if (mergeRelabel) return json(mergeRelabel, 409);
     const result = await store.mergeTags(sources, target);
     return json(result);
   }
@@ -4019,6 +4023,8 @@ export async function handleTags(
     // other surface). The old fail-closed token-reference check has been
     // removed; the cascade rewrites the JSON allowlist atomically. See
     // notes.ts:renameTag for the surfaces touched.
+    const renameRelabel = skillRelabel.refusal(() => skillRelabel.rename(store.db, oldName, newName)); // T-476 (core skills.ts)
+    if (renameRelabel) return json(renameRelabel, 409);
     const result = await store.renameTag(oldName, newName, { actor: writeCtx.actor ?? undefined, via: writeCtx.via ?? undefined });
     if ("error" in result) {
       if (result.error === "not_found") {
@@ -4381,6 +4387,9 @@ export async function handleTags(
       body.fields && typeof body.fields === "object" && !Array.isArray(body.fields) ? (body.fields as Record<string, unknown>) : null,
       tagScope.allowed ? (t) => tagScope.allowed!.has(t) : undefined,
     );
+    // T-476: a parent that is a skill type would turn this type's records into skills (core skills.ts).
+    const parentRelabel = skillRelabel.refusal(() => skillRelabel.parents(store.db, putTagName, parentNamesPatch));
+    if (parentRelabel) return json(parentRelabel, 409);
     let result;
     try {
       result = await store.upsertTagRecord(putTagName, {

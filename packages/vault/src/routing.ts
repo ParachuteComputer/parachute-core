@@ -140,6 +140,7 @@ import { buildUsageReport } from "./usage.ts";
 import { collectExportEntries, tarSize, tarStream, tryAcquireExport } from "./export-tar.ts";
 import { readLastExport, recordExport } from "./export-stamp.ts";
 import { handleTicketSpend } from "./attachment-tickets.ts";
+import { mayWriteSkills } from "../core/src/skills.ts";
 import { ON_BEHALF_HEADER, resolveBy } from "../core/src/write-stamp.ts";
 
 /**
@@ -1375,8 +1376,8 @@ export async function route(
     bypassStrict: hasMigrateScopeForVault(auth.scopes, vaultName),
     ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
     ...(auth.member ? { member: true } : {}),
-    // T-476: only an admin key adds or changes a skill (core skills.ts).
-    maySkills: hasScopeForVault(auth.scopes, vaultName, "admin") && !(auth.scoped_tags && auth.scoped_tags.length > 0),
+    // T-476: only an admin key adds or changes a skill (core skills.ts), and never a member's.
+    maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member }),
   };
 
   if (apiPath.startsWith("/notes") && recordsDoor) {
