@@ -48,7 +48,8 @@ of them pass, then moving it to `today/`.
      sweep on rebuilt candidates (in 8 shards). A release proves every contract and every mutant before it
      publishes; a pull request into `next` merges on the fast set, and the nightly run catches anything the fast
      set can't see before the next release. Run the full set by hand on a pull request that changes the
-     candidate's build or a long suite.
+     candidate's build or a long suite, and read that run itself: its checks land on the pull request's commit,
+     where the skipped long jobs also count as passed.
    The workflow's header says the same; change both together.
 5. **Review by someone who didn't write it.** Today that is a fresh Claude reviewer, recorded in a `## Review`
    section of the pull request body (who reviewed, the rounds, the verdict; round cap 3). GitHub approvals aren't
