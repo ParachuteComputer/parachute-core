@@ -25,6 +25,7 @@ import {
   type SchemaField,
 } from "./schema-defaults.ts";
 import { listIndexedFields } from "./indexed-fields.ts";
+import { OWN_RECORD } from "./type-declare.js";
 import { MAX_INLINE_ATTACHMENT_BYTES } from "./attachment/inline.ts";
 import {
   listTagRecords,
@@ -43,11 +44,13 @@ import { SKILL_TYPE } from "./skills.ts";
  * pointer so it only fires when the guide actually exists (fresh vaults seed it;
  * pre-existing vaults that never seeded one shouldn't dangle a dead pointer).
  */
-function hasGettingStartedNote(db: Database): boolean {
+function hasGettingStartedNote(db: Database, reader?: { by: string | null } | null): boolean {
   try {
-    const row = db
-      .query("SELECT 1 FROM notes WHERE path = ? LIMIT 1")
-      .get(GETTING_STARTED_PATH);
+    // For a known reader (the brief's): only a guide nobody but the reader has written (the seeded one, or theirs).
+    // The brief tells an AI to read it, so on a shared vault it must not be a member's text (T-476).
+    const row = reader
+      ? db.prepare(`SELECT 1 FROM notes n WHERE n.path = ?1 AND ${OWN_RECORD} LIMIT 1`).get(GETTING_STARTED_PATH, reader.by ?? null)
+      : db.query("SELECT 1 FROM notes WHERE path = ? LIMIT 1").get(GETTING_STARTED_PATH);
     return row != null;
   } catch {
     return false;
@@ -216,6 +219,12 @@ export function buildVaultProjection(
     countScope?: { tagFilter: string[]; excludeTags: string[] };
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
     statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
+    /**
+     * Who the projection is for, as their writes are stamped (the connect-time brief passes it). With it, the guide
+     * pointer is given only for a Getting Started note nobody else has written: the brief sends an AI to read that
+     * note, and on a shared vault a member can rewrite it (T-476, the fresh-eyes review's finding 2). Omitted: any.
+     */
+    reader?: { by: string | null } | null;
   },
 ): VaultProjection {
   const resolved = loadSchemaConfig(db);
@@ -269,7 +278,7 @@ export function buildVaultProjection(
 
   // A2: point any connected AI at the seeded onboarding guide (a path pointer,
   // never the body). Only when the note actually exists.
-  if (hasGettingStartedNote(db)) {
+  if (hasGettingStartedNote(db, opts?.reader)) {
     projection.getting_started = GETTING_STARTED_PATH;
   }
 
@@ -465,10 +474,11 @@ export function briefName(s: string, max = 40): string {
 
 /**
  * Characters no name or description brings into the brief: control, format (zero-width, direction, tag characters),
- * lone surrogates, line and paragraph separators, and the ones that look blank or change how a neighbour looks
- * (braille blank, the Hangul fillers, the grapheme joiner, variation selectors).
+ * lone surrogates, private-use and unassigned ones, everything Unicode says a reader may show as nothing (variation
+ * selectors, the grapheme joiner, the Mongolian and Khmer ones), line and paragraph separators, and the blank-looking
+ * braille blank and Hangul fillers.
  */
-const BRIEF_STRIP = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\u2800\u3164\u115F\u1160\uFFA0\u034F\uFE00-\uFE0F]+/gu;
+const BRIEF_STRIP = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\u3164\u115F\u1160\uFFA0]+/gu;
 
 /** A declared type's or field's name in the brief's own lists: cleaned as {@link briefName}, and whole up to the 64
  *  characters a field name may have, so a reader can still query by it. */

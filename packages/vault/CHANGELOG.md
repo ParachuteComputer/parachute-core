@@ -13,7 +13,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   as a member). For a member, `manage-types {action: "update"}`, `PUT /api/types/:name`, `vault-info {description}`
   and `PATCH /api/vault {description}` answer `403 insufficient_scope` with a `hint` naming the owner; a record that
   names an undefined type answers `422 tag_kind`; a member's records declare no fields, and a new type's fields are
-  read only off the writer's own records (`type-declare.ts` `fieldsFromRecords`). The brief
+  read only off records nobody but the writer has written (`type-declare.ts` `fieldsFromRecords`, `OWN_RECORD`: the
+  two stamps and the kept versions; a tag promoted by one stamp no longer declares fields from records another stamp
+  of the same person wrote, e.g. the operator token's). `buildVaultProjection` takes `reader`, and the brief's
+  "Start here" pointer is given only for a Getting Started note nobody but the reader has written. The brief
   (`projectionToMarkdown`): every declared type, field and indexed-field name through `briefName` (64 characters in
   the declared lists), the description through `briefDescription` (one line, no heading marks, 2,000 characters),
   one new line (`DATA_LINE`); `BRIEF_BUDGET_CHARS` grows by that line, 3,100 to 3,179 (795 of the 800 tokens).

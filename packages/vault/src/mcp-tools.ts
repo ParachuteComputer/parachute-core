@@ -207,10 +207,13 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
       includeStats: true,
       countScope,
       statsScope: countScope,
+      ...(auth ? { reader: { by: auth.actor ?? null } } : {}),
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
-    projection = buildVaultProjection(store.db, { includeStats: true });
+    // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476). The
+    // box's own local session (no auth) reads any.
+    projection = buildVaultProjection(store.db, { includeStats: true, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
   }
   return projection;
 }

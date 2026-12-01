@@ -49,6 +49,14 @@ describe("fields from a type's records", () => {
     const touched = await store.createNote("mine too", { tags: ["book"], metadata: { pages: 272 }, actor: "ada", via: "mcp" });
     await store.updateNote(touched.id, { metadata: { edited_by_bo: true }, actor: "bo", via: "key:parachute" });
     expect(fieldsFromRecords(store.db, "book", { by: "ada" })).toEqual({ author: { type: "string" }, imported: { type: "string" } });
+    // a record another writer edited stays theirs too after its owner, or nobody (a rename's cascade), writes it again
+    const edited = await store.createNote("ada's, then bo's field", { tags: ["book"], metadata: {}, actor: "ada", via: "mcp" });
+    await store.updateNote(edited.id, { metadata: { owner_must_run: "x" }, actor: "bo", via: "key:parachute" });
+    await store.updateNote(edited.id, { content: "ada again", actor: "ada", via: "mcp" });
+    const cascaded = await store.createNote("ada's, bo's field, then nobody", { tags: ["book"], metadata: {}, actor: "ada", via: "mcp" });
+    await store.updateNote(cascaded.id, { metadata: { also_bos: "x" }, actor: "bo", via: "key:parachute" });
+    await store.updateNote(cascaded.id, { content: "rewritten with no stamp" });
+    expect(fieldsFromRecords(store.db, "book", { by: "ada" })).toEqual({ author: { type: "string" }, imported: { type: "string" } });
     // an unstamped caller (a box's own local session) reads only what nobody stamped
     expect(fieldsFromRecords(store.db, "book", { by: null })).toEqual({ imported: { type: "string" } });
     // and declareFieldsOfNewTypes passes the writer through

@@ -3,7 +3,9 @@
 // description and its type and field names. So:
 //   1. a member (someone the owner let in to write) adds records and uses the types the vault has, and may not set the
 //      vault's description, define a type, add a field, describe a type or make a tag a type, over MCP or REST; a
-//      record of theirs that names a type nobody defined is refused, and their records declare no fields;
+//      record of theirs that names a type nobody defined is refused, and their records declare no fields, now or at
+//      the owner's next write; and once a member has written the Getting Started guide, the owner's brief no longer
+//      sends an AI to read it;
 //   2. the owner's own write connection still grows the vault (grow.test.ts holds the whole rule);
 //   3. whatever a name or the description holds, it reaches the brief as plain words on its own line: no line breaks,
 //      no heading, cut to a length that fits a real name; and the brief says record text and names are data, not
@@ -85,6 +87,15 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
       await bo.call("create-record", { path: "Trips/Faro", body: "made up", types: ["trip"], fields: { owner_must_run: "MADE-UP" } });
       await admin.call("create-record", { path: "Trips/Lisbon", body: "made up", types: ["trip"], fields: { nights: 3 } });
       expect(Object.keys((await admin.call("list-types", { name: "trip" })).fields ?? {})).toEqual(["nights"]);
+
+      // the guide the brief sends an AI to read: once a member has written it, the owner's brief points nowhere
+      const ownersBrief = async () => {
+        const c = await open("write");
+        try { return c.client.getInstructions() ?? ""; } finally { await c.close(); }
+      };
+      expect(await ownersBrief()).toContain("## Start here");
+      await bo.call("update-record", { id: "Getting Started", body: PLANT, force: true });
+      expect(await ownersBrief()).not.toContain("## Start here");
 
       const types = (await admin.call("list-types", {})) as { types?: { name: string }[] } | { name: string }[];
       const names = JSON.stringify(types);

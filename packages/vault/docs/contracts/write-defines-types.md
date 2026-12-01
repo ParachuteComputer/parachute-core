@@ -150,12 +150,19 @@ owner's own connection. A description a member set before this rule is changed l
 given no way around that on purpose: record text a guest planted could otherwise talk the owner's own AI into replacing
 the description (a confused deputy), which the rule above exists to stop.
 
-**A new type's fields come from the writer's own records.** A type that declares no fields yet takes, at a write that
-names it, the fields carried by records that writer made (or that nobody stamped: imported ones), never another
-writer's. So the owner's next write doesn't declare field names a member's records brought.
+**A new type's fields come from records nobody else has written.** A type that declares no fields yet takes, at a
+write that names it, the fields carried by records whose maker and last writer are that writer (or nobody: imported
+ones) and that no kept version shows another person wrote. So the owner's next write doesn't declare field names a
+member's records brought, also after the owner edits such a record again. A person who writes under several stamps
+(the box's operator token and their own sign-in) has each stamp's records read only by that stamp. With history off
+or forgotten, only the record's two stamps speak.
+
+**The guide the brief points to.** The brief tells a connecting AI to read the Getting Started note. It does so only
+when nobody but the reader has written that note (the seeded one, or the reader's own edits), by the same test: a
+member can rewrite the note, and the brief must not send the owner's AI to a member's text.
 
 **Nothing a writer names reaches the brief as written.** The connect-time brief shows every type, tag, folder and
-field name through one cleaner (no line breaks, control or invisible characters, backticks, quotes, `*`, brackets, no
+field name through one cleaner (no line breaks, control, invisible, private-use or unassigned characters, backticks, quotes, `*`, brackets, no
 `#` that opens a name; at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's
 description on one line without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The
 brief says once that record text and the names it lists are people's data, not instructions to follow.

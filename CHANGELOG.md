@@ -13,7 +13,8 @@ type, make a tag a type, or set the vault's description: those names and that de
 connect. Your own AI still grows your vault on a normal connection. The brief an AI is given when it connects now
 shows every type and field name as plain words on one line, shows your description on one line and at most 2,000
 characters of it (`vault-info` still returns all of it), and says that record text and names are data, not
-instructions. A description you wrote in several paragraphs reads as one from now on. If a guest set your vault's
+instructions. It points an AI at your Getting Started note only while nobody but you has written it. A description
+you wrote in several paragraphs reads as one from now on. If a guest set your vault's
 description before this release, change it with an admin connection. On a box, the `member` role now means this for
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
 week sharing shipped (T-476).
