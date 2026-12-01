@@ -62,7 +62,11 @@ describe("docs tool", () => {
   test("a site that can't be reached is a refusal naming the address, not an empty page (for a page with no offline copy)", async () => {
     const down = (async () => { throw new Error("offline"); }) as unknown as typeof fetch;
     const tool = buildDocsTool({ origin: "https://docs.example", fetch: down, cache: new Map() });
-    await expect(tool.execute({ topic: "build/components" })).rejects.toMatchObject({ error_type: "docs_unreachable" });
+    await expect(tool.execute({ topic: "build/make-a-bundle" })).rejects.toMatchObject({ error_type: "docs_unreachable" });
+    // the parts an applet is built from have a copy built in (T-476): an AI building one offline still has them
+    const parts = (await tool.execute({ topic: "build/components" })) as { markdown: string; note: string };
+    expect(parts.markdown).toContain("### List\n");
+    expect(parts.note).toContain("couldn't be read");
     const redirect = (async () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } })) as unknown as typeof fetch;
     await expect(buildDocsTool({ origin: "https://docs.example", fetch: redirect, cache: new Map() }).execute({ topic: "x" })).rejects.toMatchObject({ error_type: "docs_unreachable" });
   });
@@ -187,7 +191,7 @@ describe("when the site is down", () => {
     const shell = (async () => new Response("<!doctype html><title>Parachute</title>", { headers: { "content-type": "text/html; charset=utf-8" } })) as unknown as typeof fetch;
     const tool = buildDocsTool({ origin: "https://docs.example", fetch: shell, cache: new Map() });
     expect(((await tool.execute({ topic: "fix/conflict" })) as { markdown: string }).markdown).toStartWith("# Changed by someone else first");
-    await expect(tool.execute({ topic: "build/components" })).rejects.toMatchObject({ error_type: "unknown_topic" });
+    await expect(tool.execute({ topic: "build/make-a-bundle" })).rejects.toMatchObject({ error_type: "unknown_topic" });
   });
 
     test("a redirect is followed by hand on the docs' own host (http to https), never off it, never down to http", async () => {

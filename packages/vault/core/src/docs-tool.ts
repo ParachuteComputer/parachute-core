@@ -22,10 +22,11 @@
  * most 64 of them, each read up to 200 KB. When the site can't be read, the last copy answers, else a small offline
  * copy bundled here (the fix pages and the list), marked as such.
  *
- * Pure apart from `fetch` (injected for tests), and imports only text (build-recipes.ts), so the cloud door builds the
- * same tool.
+ * Pure apart from `fetch` (injected for tests), and imports only text (build-recipes.ts, and applet-parts.generated.ts,
+ * the app's parts catalogue as one string), so the cloud door builds the same tool.
  */
-import { APPLET_RECIPE, BUILD_TOPICS, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";
+import { APPLET_PARTS } from "./applet-parts.generated.ts";
+import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";
 
 /** The tool's shape: `McpToolDef` (mcp.ts) as far as this tool needs it, said here so this file imports nothing and
  *  a Worker that wants only the refusal half (Cloud's account door) doesn't pull the engine's SQLite types with it. */
@@ -400,6 +401,18 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     title: "Make an applet and get it approved",
     summary: "An applet is one record: a manifest in its fields, TSX in its body. Write it, and the person allows it on its card.",
     body: APPLET_RECIPE,
+  },
+  // The applet recipe's companions (T-476; Aaron, 12-01): the kit's parts, copied from the app's own catalogue, and
+  // three whole applets. The site's Components page answers first when it can be read.
+  [BUILD_TOPICS.parts]: {
+    title: "Components: the parts an applet is built from",
+    summary: "Every part of the applet kit: what it is, when to use it, what to use instead, its props and an example.",
+    body: APPLET_PARTS,
+  },
+  [BUILD_TOPICS.examples]: {
+    title: "Three applets to copy from",
+    summary: "Whole applets the Parachute app runs as written: a list you add to and tick, a dashboard with a drawer, a form that logs records.",
+    body: appletExamples(DOCS_APPLET_LINKS),
   },
   "build/scripts": { title: "Scripts and the REST API", summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app." },
   "run/cloud": { title: "Parachute Cloud", summary: "We run the server; your vaults are yours to export. Sign up with an email." },

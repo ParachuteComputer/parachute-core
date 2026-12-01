@@ -299,7 +299,7 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
       expect(uri, `${name} in ${build.resources.map((r: any) => r.uri).join(", ")}`).toBeDefined();
       return (await modern("read", "resources/read", { uri })).result.contents[0].text as string;
     };
-    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet.md", "live-page.md"]);
+    expect(build.resources.map((r: any) => r.uri.split("/").pop()).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "live-page.md"]);
     // The entry: how to choose, the one question to ask, and both recipes one link away.
     const entry = await file("SKILL.md");
     expect(entry).toMatch(/can't build a page that calls a connector[\s\S]{0,120}an applet/);
@@ -326,9 +326,40 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     expect(applet).toMatch(/show its card again/);
     // T-476 (app-links.test.ts): after a write, the person gets its link. Both skills say so.
     expect(applet).toMatch(/Give them the reply's\s+`link`: it opens the applet in their Parachute app/);
+    // T-476 (Aaron, 12-01): one place to look for every part, the part for each common ask, and whole applets to copy.
+    expect(applet).toMatch(/## Make it look like Parachute/);
+    expect(applet).toContain("(applet-parts.md)");
+    expect(applet).toContain("(applet-examples.md)");
+    const parts = await file("applet-parts.md");
+    for (const part of ["Page", "List", "Drawer", "Fields", "when"]) expect(parts, part).toContain(`### ${part}\n`);
+    expect(parts).toContain("**When.**");
+    expect(await file("applet-examples.md")).toMatch(/## 3\. /);
     const guideUri = skills[0].resources.find((r: any) => r.uri.endsWith("/SKILL.md")).uri;
     const guide = (await modern("read", "resources/read", { uri: guideUri })).result.contents[0].text as string;
     expect(guide).toMatch(/After creating or changing an applet or record, give the person its link/);
+  });
+
+  // The worked examples are held to the same: each, written as its page says, is an applet record the door takes
+  // without a warning. (That the app runs each with no design-rule finding is checked there: scripts/check-applet.ts.)
+  test("each worked example is a record a write key makes, with no warning", async () => {
+    const list = await modern("read", "skills/list");
+    const build = list.result.skills.find((s: any) => s.frontmatter.name === "pages-and-applets");
+    const uri = build.resources.find((r: any) => r.uri.endsWith("/applet-examples.md")).uri;
+    const page = (await modern("read", "resources/read", { uri })).result.contents[0].text as string;
+    const records = [...page.matchAll(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/g)].map((m) => JSON.parse(m[1]!));
+    const codes = [...page.matchAll(/```tsx\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    expect(records.length).toBe(3);
+    expect(codes.length).toBe(3);
+    const writer = await mcp("write");
+    for (const [i, args] of records.entries()) {
+      const id = runId(args.fields.applet.id).toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: codes[i], fields: { ...args.fields, applet: { ...args.fields.applet, id } } });
+      try {
+        expect(made.warnings, `${args.path}: ${JSON.stringify(made.warnings)}`).toBeUndefined();
+        expect(made.tags).toContain("applet");
+        expect(made.extension).toBe("tsx");
+      } finally { await writer.call("delete-record", { id: made.id }); }
+    }
   });
 
   // The recipe is held to what it says: its own example, written as it says by a connection with write, is an applet
