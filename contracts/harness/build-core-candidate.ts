@@ -141,7 +141,7 @@ async function writeManifest(out: string, m: { rev: string; label: string; model
 /** A hard-linked copy of a tree: directories made, files linked (same inode, so same bytes and mode), symlinks
  *  copied as written. Portable, unlike `cp -al`. */
 function linkTree(from: string, to: string): void {
-  mkdirSync(to, { mode: statSync(from).mode });
+  mkdirSync(to);
   for (const e of readdirSync(from, { withFileTypes: true })) {
     const a = join(from, e.name);
     const b = join(to, e.name);
@@ -149,6 +149,7 @@ function linkTree(from: string, to: string): void {
     else if (e.isDirectory()) linkTree(a, b);
     else linkSync(a, b);
   }
+  chmodSync(to, statSync(from).mode); // after filling it (a read-only folder), and unmasked by the umask, as cp -a does
 }
 
 /**
