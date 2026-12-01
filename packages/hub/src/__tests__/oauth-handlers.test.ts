@@ -12929,7 +12929,7 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
     untick: string[],
     resource?: string,
     opts: { tick?: string[]; pick?: string; app?: { name: string; redirect: string }; seen?: (html: string) => void } = {},
-  ): Promise<{ scope: string } | { denied: string }> {
+  ): Promise<{ scope: string } | { denied: string } | { redrawn: string }> {
     const { db, cleanup } = await makeDb();
     const redirect = opts.app?.redirect ?? "https://app.example/cb";
     try {
@@ -12954,6 +12954,8 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
         new Request(`${ISSUER}/oauth/authorize`, { method: "POST", body: form, headers: { "content-type": "application/x-www-form-urlencoded", cookie: cookie(session.id) } }),
         deps,
       );
+      // the hub's own page again (nothing ticked on a page that drew nothing ticked): where it sends the browser
+      if (res.status === 303) return { redrawn: res.headers.get("location")! };
       expect(res.status).toBe(302);
       const back = new URL(res.headers.get("location")!);
       if (back.searchParams.get("error")) return { denied: back.searchParams.get("error")! };
@@ -12988,8 +12990,60 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
       scope: "vault:work:admin vault:work:read vault:work:write",
     });
   });
-  test("SECURITY: an ask for admin alone, approved as drawn, is a denial, never admin", async () => {
-    expect(await consent("vault:work:admin", [], MCP)).toEqual({ denied: "access_denied" });
+  // T-476 pre.3: Parachute's app asks for one vault's admin alone when the person presses Manage. The page draws it
+  // unticked, so Approve as drawn sent the app away denied ("every requested scope was declined") and Manage never
+  // worked. Never admin without the tick still; the page comes back saying nothing was ticked, so the person can.
+  test("SECURITY: an ask for admin alone, approved as drawn, is never admin: the page comes back, not a denial", async () => {
+    const r = await consent("vault:work:admin", [], MCP);
+    expect(r).toHaveProperty("redrawn");
+    const back = new URL((r as { redrawn: string }).redrawn, ISSUER);
+    expect(back.origin + back.pathname).toBe(`${ISSUER}/oauth/authorize`);
+    expect(back.searchParams.get("scope")).toBe("vault:work:admin");
+    expect(back.searchParams.get("nothing_ticked")).toBe("1");
+  });
+  test("Manage: admin alone, Approve as drawn, the page again says nothing was ticked; ticked, it grants admin", async () => {
+    const { db, cleanup } = await makeDb();
+    try {
+      const owner = await createUser(db, "owner", "pw");
+      const session = createSession(db, { userId: owner.id });
+      const redirect = "http://127.0.0.1:47219/oauth/callback";
+      const reg = registerClient(db, { redirectUris: [redirect], status: "approved", clientName: "Parachute" });
+      const pk = makePkce();
+      const ask = authorizeUrl({ client_id: reg.client.clientId, redirect_uri: redirect, response_type: "code", scope: "vault:work:admin", code_challenge: pk.challenge, code_challenge_method: "S256", state: "s1" });
+      const post = (html: string, tick: string[]) => {
+        const form = new URLSearchParams(browserFields(html, [], tick));
+        form.append("approve", "yes");
+        return handleAuthorizePost(db, new Request(`${ISSUER}/oauth/authorize`, { method: "POST", body: form, headers: { "content-type": "application/x-www-form-urlencoded", cookie: cookie(session.id) } }), deps);
+      };
+      const first = await handleAuthorizeGet(db, new Request(ask, { headers: { cookie: cookie(session.id) } }), deps).text();
+      expect(first).toContain('<input type="checkbox" name="granted_scope" value="vault:work:admin" />');
+      expect(first).not.toContain("Nothing was ticked");
+      const asDrawn = await post(first, []);
+      expect(asDrawn.status).toBe(303);
+      expect(asDrawn.headers.get("location")).not.toContain("access_denied");
+      const again = handleAuthorizeGet(db, new Request(new URL(asDrawn.headers.get("location")!, ISSUER).toString(), { headers: { cookie: cookie(session.id) } }), deps);
+      expect(again.status).toBe(200);
+      const html = await again.text();
+      expect(html).toContain("Nothing was ticked, so nothing was granted.");
+      expect(html).toContain('<input type="checkbox" name="granted_scope" value="vault:work:admin" />');
+      expect(findGrant(db, owner.id, reg.client.clientId)).toBeNull();
+      const ticked = await post(html, ["vault:work:admin"]);
+      expect(ticked.status).toBe(302);
+      const back = new URL(ticked.headers.get("location")!);
+      expect(back.searchParams.get("state")).toBe("s1");
+      const token = await handleToken(
+        db,
+        new Request(`${ISSUER}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: back.searchParams.get("code")!, client_id: reg.client.clientId, redirect_uri: redirect, code_verifier: pk.verifier }), headers: { "content-type": "application/x-www-form-urlencoded" } }),
+        deps,
+      );
+      expect(token.status).toBe(200);
+      expect(((await token.json()) as { scope: string }).scope).toBe("vault:work:admin");
+    } finally {
+      cleanup();
+    }
+  });
+  test("a page that drew something ticked, all of it unticked: still a denial", async () => {
+    expect(await consent("vault:work:read vault:work:admin", ["vault:work:read"], MCP)).toEqual({ denied: "access_denied" });
   });
   test("admin offered as additional access starts unticked and is granted only when ticked", async () => {
     let html = "";
@@ -13144,8 +13198,10 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
       cleanup();
     }
   });
-  test("SECURITY: account-wide admin starts unticked; Approve without ticking it is a denial, not a grant", async () => {
-    expect(await consent("account:self:admin", [])).toEqual({ denied: "access_denied" });
+  test("SECURITY: account-wide admin starts unticked; Approve without ticking it grants nothing: the page comes back", async () => {
+    const r = await consent("account:self:admin", []);
+    expect(r).toHaveProperty("redrawn");
+    expect(new URL((r as { redrawn: string }).redrawn, ISSUER).searchParams.get("scope")).toBe("account:self:admin");
   });
   /** As a friend pinned to `work`: the page for this ask, posted as a browser posts it with these boxes unticked. */
   async function asFriend(scope: string, untick: string[]): Promise<{ html: string; result: { scope: string } | { denied: string } }> {
