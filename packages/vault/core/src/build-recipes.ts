@@ -261,7 +261,7 @@ too.
 
 \`\`\`css
 body { --primary: #2f5470; --accent: #2f5470; }
-@supports (color: light-dark(#000, #fff)) {
+@supports (color: light-dark(CanvasText, Canvas)) {
   body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }
 }
 \`\`\`

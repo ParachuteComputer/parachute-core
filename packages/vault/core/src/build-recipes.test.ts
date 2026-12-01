@@ -37,6 +37,11 @@ describe("the applet recipe's parts and examples", () => {
     expect(look).toMatch(/no CSS at all/);
     expect(look).toMatch(/The look is the person's/);
     expect(look).toMatch(/when\.stamp\(Date\.now\(\)\)\.slice\(0, 10\)/);
+    // one applet's own colour: only ever as a theme variable's value (the app's colour rule reads `color: … #000`
+    // in a condition as a colour of the applet's own, so the condition names system colours)
+    const css = /```css\n([\s\S]*?)```/.exec(look)![1]!;
+    expect(css).toContain("body { --primary: #2f5470; --accent: #2f5470; }");
+    for (const line of css.split("\n").filter((l) => /#[0-9a-f]{3,8}\b/i.test(l))) expect(line, line).toMatch(/^\s*body \{ --primary: [^;]+; --accent: [^;]+; \}$/);
     // its first code fences stay the whole example's (the door's contract test reads them)
     for (const fence of ["```tsx", "```json\ncreate-record"]) expect(APPLET_RECIPE.indexOf(fence), fence).toBeGreaterThan(APPLET_RECIPE.indexOf("## A whole one"));
   });
