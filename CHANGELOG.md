@@ -26,7 +26,7 @@ everyone who holds it, an agent you gave it to as well: give your own AI `write`
 week sharing shipped (#193).
 
 **Folders inside folders.** `aggregate` grouped by `folder` under a folder (`path_prefix` ending in `/`) now lists the
-folders one step below it, so an import's Meetings, Journal and People show as folders, not one long list (#194).
+folders one step below it, so the app can show an import's Meetings, Journal and People as folders, not one long list (#194).
 
 **Your AI can grow your vault's types on a normal connection.** With the write access you give it (a key not held to
 some tags, and not a guest's: above), an AI may now add a field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
