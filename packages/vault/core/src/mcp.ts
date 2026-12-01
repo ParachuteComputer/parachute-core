@@ -2734,12 +2734,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // when triggered — mirrors the GET / query-notes shape exactly via
           // the shared `linkOps.getLinksHydrated` call. vault feedback #8.
           const echoLinks = echoLinkIds.has(n.id);
+          // The lines this note's edit, append or prepend left (T-476, line-edit.ts).
+          const edited = changedByNote.get(n.id);
           // `unresolved_link` warnings (vault#555) — additive, present only
           // when this note's `links.add` had a target that didn't resolve.
           // An applet record the app can't run says so here too (T-476, applet-record.ts).
           const applet = appletWarning(n);
           const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
-          const edited = changedByNote.get(n.id);
           if (includeContent) {
             const full: any = { ...validated, created };
             if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);
