@@ -85,6 +85,8 @@
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
  *   /account/vaults/<name>/statements[/<id>] (GET/DELETE) → who reaches a vault (grant rows) / end one (vault-grants.ts)
+ *   /account/vaults/<name>/brief  (GET/PUT)    → what the person says of a vault for their AI: one line and
+ *                                                whether it is their main vault (vault-words.ts, T-476)
  *   /account/vaults               (GET/POST)   → list / create vault (create returns vault_token;
  *                                                {bare: true} → no welcome notes, T-414)
  *   /account/vaults/<name>/rename (POST)       → rename (host-admin)

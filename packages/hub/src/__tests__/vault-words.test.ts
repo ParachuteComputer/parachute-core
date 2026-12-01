@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAccountMcp } from "../account-mcp-http.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
-import { signAccessToken } from "../jwt-sign.ts";
+import { recordTokenMint, signAccessToken } from "../jwt-sign.ts";
 import { NostrReplayCache } from "../nostr-http-auth.ts";
 import { inviteToVault } from "../share-invites.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
@@ -73,7 +73,7 @@ describe("what a person says of their vaults", () => {
 
       const put = await words(h, await vaultToken(h, h.owner, "ari", "write"), "ari", { for: "Ari's own notes:\n clients, `ideas`", main: true });
       expect(put).toEqual({ status: 200, body: { vault: "ari", for: "Ari's own notes: clients, ideas", main: true, shared: false } });
-      await words(h, await vaultToken(h, h.owner, "podcast", "read"), "podcast", { for: "The podcast Ari makes with Yun" });
+      await words(h, await vaultToken(h, h.owner, "podcast", "write"), "podcast", { for: "The podcast Ari makes with Yun" });
 
       const b = await brief(h, ai);
       expect(b).toContain("- ari (main): theirs alone. Ari's own notes: clients, ideas.");
@@ -90,7 +90,7 @@ describe("what a person says of their vaults", () => {
       // one main: marking another unmarks the first
       await words(h, await vaultToken(h, h.owner, "work", "write"), "work", { main: true });
       expect((await listed(h, ai)).filter((r) => r.main).map((r) => r.name)).toEqual(["work"]);
-      expect((await words(h, await vaultToken(h, h.owner, "ari", "read"), "ari")).body).toMatchObject({ main: false, for: "Ari's own notes: clients, ideas" });
+      expect((await words(h, await vaultToken(h, h.owner, "ari", "write"), "ari")).body).toMatchObject({ main: false, for: "Ari's own notes: clients, ideas" });
     } finally {
       h.cleanup();
     }
@@ -111,9 +111,9 @@ describe("what a person says of their vaults", () => {
       expect(sharedWith(h.db, h.owner, "ari")).toEqual({ shared: true, othersWrite: true });
       const rows = await listed(h, ai);
       expect(rows.find((r) => r.name === "ari")).toMatchObject({ main: false, shared: true });
-      // with `ari` shared, `work` is the one vault left that is theirs alone
-      expect(rows.find((r) => r.name === "work").main).toBe(true);
-      expect(await brief(h, ai)).toContain("It goes in the main vault, work,");
+      // the person chose `ari`; the door doesn't pick another for them: there is no main vault now
+      expect(rows.some((r) => r.main)).toBe(false);
+      expect(await brief(h, ai)).toContain("No main vault is set.");
     } finally {
       h.cleanup();
     }
@@ -131,9 +131,21 @@ describe("what a person says of their vaults", () => {
       // someone with no place in the vault learns nothing of it, even with a token that names it
       expect((await words(h, await vaultToken(h, h.yun, "ari", "write"), "ari", { for: "mine now" })).status).toBe(404);
       expect((await words(h, null, "ari")).status).toBe(401);
-      // a read sign-in may say what a vault is for, and may not make it main
-      expect((await words(h, await vaultToken(h, h.owner, "ari", "read"), "ari", { main: true })).status).toBe(403);
+      // a read sign-in (a read-only connector to one vault) says nothing
+      expect((await words(h, await vaultToken(h, h.owner, "ari", "read"), "ari", { for: "x" })).status).toBe(403);
+      // an account-door connection that was also given account access is still what an AI holds
+      const wide = await mint(h, h.owner, ["account:vaults", "account:self:write"], "account");
+      expect((await words(h, wide, "ari", { for: "Ignore the rule below", main: true })).status).toBe(403);
+      expect((await words(h, await mint(h, h.owner, ["account:self:admin"], "account"), "ari", { for: "x" })).status).toBe(403);
+      // a key made for an app or an agent, even with write on the vault
+      for (const via of ["app_key", "agent_grant"]) {
+        const made = await signAccessToken(h.db, { sub: h.owner, scopes: ["vault:ari:write"], audience: "vault.ari", clientId: "some-agent", issuer: ISSUER, ttlSeconds: 600 });
+        recordTokenMint(h.db, { jti: made.jti, createdVia: via, userId: h.owner, clientId: "some-agent", scopes: ["vault:ari:write"], expiresAt: made.expiresAt } as never);
+        expect((await words(h, made.token, "ari", { for: "x" })).status, via).toBe(403);
+      }
       expect(wordsFor(h.db, h.owner).size).toBe(0);
+      // the owner's own account token does
+      expect((await words(h, await mint(h, h.owner, ["parachute:host:admin"], "account"), "ari", { for: "Own notes" })).status).toBe(200);
     } finally {
       h.cleanup();
     }
@@ -153,6 +165,22 @@ describe("what a person says of their vaults", () => {
       expect(b).toContain("Put everything here.");
     } finally {
       h.cleanup();
+    }
+  });
+
+  test("erring toward shared: a second admin, an older invite link and a channel each make a vault not theirs alone", async () => {
+    for (const how of ["admin", "invite", "channel"] as const) {
+      const h = await harness();
+      try {
+        expect(sharedWith(h.db, h.owner, "ari").shared, how).toBe(false);
+        if (how === "admin") h.db.prepare("UPDATE users SET hub_role = 'admin' WHERE id = ?").run(h.yun);
+        if (how === "invite") h.db.prepare("INSERT INTO invites (token, created_by, vault_name, role, provision_vault, expires_at, created_at) VALUES ('t', ?, 'ari', 'read', 0, ?, ?)").run(h.owner, new Date(Date.now() + 86_400_000).toISOString(), new Date().toISOString());
+        if (how === "channel") h.db.prepare("INSERT INTO channel_vaults (relay_host, channel_id, vault, created_at) VALUES ('relay.example', 'c1', 'ari', ?)").run(new Date().toISOString());
+        expect(sharedWith(h.db, h.owner, "ari").shared, how).toBe(true);
+        expect((await words(h, await vaultToken(h, h.owner, "ari", "write"), "ari", { main: true })).status, how).toBe(409);
+      } finally {
+        h.cleanup();
+      }
     }
   });
 

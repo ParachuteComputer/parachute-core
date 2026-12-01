@@ -897,7 +897,8 @@ const MIGRATIONS: readonly Migration[] = [
       -- \`label\` is one line in their own words on what the vault is for, \`main\` marks the one vault where a
       -- thing of theirs goes when nobody said where. The account door's connect brief and list-vaults repeat both
       -- (vault-words.ts). A hint, never authority: the door calls a vault main only when nobody else is in it, and
-      -- nothing here opens or closes a vault. Additive; an older hub never reads it.
+      -- nothing here opens or closes a vault. One new table; like every migration, a hub from before it won't open
+      -- a hub.db stamped with it.
       CREATE TABLE vault_words (
         user_id TEXT NOT NULL,
         vault_name TEXT NOT NULL,

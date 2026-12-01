@@ -32,22 +32,25 @@ export const ACCOUNT_BRIEF_BUDGET_CHARS = 3200;
 export function cleanLabel(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const s = raw
-    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ")
+    // every control and format character: newlines, bidi overrides, zero-width marks, the invisible "tag" letters
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]+/gu, " ")
     .replace(/[`<>]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!s) return null;
-  return s.length > LABEL_MAX ? `${s.slice(0, LABEL_MAX - 1).trimEnd()}…` : s;
+  const points = [...s]; // by code point, so a cut never splits a pair
+  return points.length > LABEL_MAX ? `${points.slice(0, LABEL_MAX - 1).join("").trimEnd()}…` : s;
 }
 
 /**
- * Which row is main, given the person's hint: the hinted vault when this connection reaches it and nobody else is in
- * it; with no usable hint, the one vault that is theirs alone when there is exactly one. Otherwise none. So a wrong
- * hint can misfile a note among the person's own vaults and can never send one to a shared vault.
+ * Which row is main, given the person's hint. With a hint: that vault, when this connection reaches it and nobody
+ * else is in it; otherwise none (a door that can't use the person's choice says there is no main vault, it doesn't
+ * pick another). With no hint at all: the one vault that is theirs alone, when there is exactly one. So a wrong hint
+ * can misfile a note among the person's own vaults and can never send one to a shared vault.
  */
 export function mainOf(rows: readonly { name: string; shared: boolean }[], hint: string | null | undefined): string | null {
   const own = rows.filter((r) => !r.shared);
-  if (hint && own.some((r) => r.name === hint)) return hint;
+  if (hint) return own.some((r) => r.name === hint) ? hint : null;
   return own.length === 1 ? own[0]!.name : null;
 }
 
@@ -102,12 +105,18 @@ function render(all: readonly BriefVault[], fit: number): string {
 
   const main = vaults.find((v) => v.main) ?? null;
   const own = vaults.filter((v) => !v.shared);
+  const ownWritable = own.filter(writes);
   const shared = vaults.filter((v) => v.shared);
+  // "a thought about podcast is theirs": the first shared vault's own name, the wording the runs were made with
+  const eg = shared[0]?.name.split("@")[0] ?? "";
+  const TOPIC = ` A shared vault is never chosen by topic alone: a thought about ${eg} is theirs until they say to put it with ${eg}'s notes.`;
+  const CANT = "say you can't write it there and that they can allow it in Parachute; do not put it somewhere else instead.";
   const shown = fit >= 2 ? vaults.slice(0, 6) : vaults;
   const labelMax = fit >= 4 ? 0 : fit >= 1 ? 60 : LABEL_MAX;
 
   out.push(
-    `This person keeps their notes in Parachute, in ${vaults.length} vault${vaults.length === 1 ? "" : "s"}. A vault is a notebook with its own set of people.` +
+    (vaults.length === 1 ? "This person keeps notes in Parachute, in a vault other people read too." : `This person keeps their notes in Parachute, in ${vaults.length} vaults.`) +
+      " A vault is a notebook with its own set of people." +
       (shared.length ? ' Everyone in a vault reads all of it; a tag like "private" hides nothing from them.' : ""),
   );
   for (const v of shown) out.push(line(v, labelMax));
@@ -118,26 +127,30 @@ function render(all: readonly BriefVault[], fit: number): string {
   }
 
   if (anyWrite) {
-    if (main) {
+    const first = KEEP.split(". ")[0];
+    if (main && !writes(main)) {
+      // the main vault is read-only for this connection: the only vaults it can write are others, so say stop
+      out.push(`${first}. Their main vault is ${main.name}, which you may only read: a thing of theirs with no vault named, ${CANT}${shared.length ? TOPIC : ""}`);
+    } else if (main) {
       out.push(
-        `${KEEP.split(". ")[0]}. It goes in the main vault, ${main.name}, unless they name another vault` +
-          (vaults.length > 1 ? ", or it adds to a record that already lives in another (a list, a project's notes)" : "") +
+        `${first}. It goes in the main vault, ${main.name}, unless they name another vault` +
+          (vaults.length > 1 ? ", or it adds to a record that already lives in another (their shopping list, an episode's notes)" : "") +
           (shared.length ? ", or they say it is for the people there" : "") +
           "." +
-          (shared.length
-            ? " A shared vault is never chosen by topic alone: a thought about a shared project is theirs until they say to put it with the shared notes."
-            : "") +
+          (shared.length ? TOPIC : "") +
           " If you can't tell, use the main vault; it can be moved later.",
       );
-    } else if (own.length) {
+    } else if (ownWritable.length) {
       out.push(
-        `${KEEP.split(". ")[0]}. No main vault is set. A thing of theirs goes in one of the vaults that is theirs alone (${own.map((v) => v.name).slice(0, 6).join(", ")}), whichever it fits, unless they name another vault` +
-          (shared.length ? ", or it adds to a record that already lives in another, or they say it is for the people there. A shared vault is never chosen by topic alone: a thought about a shared project is theirs until they say to put it with the shared notes." : "."),
+        `${first}. No main vault is set. A thing of theirs goes in one of the vaults that is theirs alone (${ownWritable.map((v) => v.name).slice(0, 6).join(", ")}), whichever it fits, unless they name another vault` +
+          (shared.length ? `, or it adds to a record that already lives in another, or they say it is for the people there.${TOPIC}` : "."),
       );
+    } else if (own.length) {
+      out.push(`${first}. You may only read the vaults that are theirs alone: a thing of theirs with no vault named, ${CANT}${shared.length ? TOPIC : ""}`);
     } else {
       out.push(
-        `${KEEP.split(". ")[0]}. None of these vaults is theirs alone, so there is no main vault: ` +
-          (vaults.length === 1 ? "what you write here, others read." : "write where they name the vault, or where it adds to a record already there; otherwise ask which vault first.") +
+        `${first}. None of these vaults is theirs alone, so there is no main vault: ` +
+          (vaults.length === 1 ? "what you write here, others read." : "write where they name the vault, or where it adds to a record already there; otherwise ask which vault, or with nobody to ask use the one it fits and say which.") +
           " If it reads as private, say that others will see it before you write.",
       );
     }

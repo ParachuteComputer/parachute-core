@@ -3,15 +3,20 @@
  * each is for. Kept with the person's account on this hub (`vault_words`, migration 25) and repeated by the account
  * door in its connect brief and in `list-vaults` (account-mcp.ts `briefRows`).
  *
- * `GET|PUT /account/vaults/<v>/brief` is how Parachute tells the hub. It takes a credential of the person's for that
- * vault: a whole-vault token (their Parachute's sign-in), or the owner's account token. An account-door connection
- * (a key or token for `/account/mcp`, which is what an AI holds there) is not one, so an AI on the one address can't
- * rewrite what it is told. The words are a hint and never authority: the door calls a vault main only when nobody
- * else is in it (`mainOf`), so a wrong hint can misfile a note among the person's own vaults and nowhere else.
+ * `GET|PUT /account/vaults/<v>/brief` is how Parachute tells the hub. Who may say the words ({@link personFor}): the
+ * owner's own account token, or a sign-in for that vault at write, whole-vault. Refused: any credential that opens
+ * the account door (what an AI holds on the one address), a key made for an app or an agent (`POST /account/keys`,
+ * an agent's grant), a narrowed token, and a read-only sign-in. What this hub can't tell apart is the
+ * person's Parachute from another app they signed in to one vault with write by OAuth: a box has no first-party
+ * client (Parachute Cloud does, and holds its route to it). Such an app can already write every note in that vault;
+ * here it can also set that one vault's line. So the line is cleaned hard (account-brief.ts cleanLabel), and the
+ * words stay a hint and never authority: the door calls a vault main only when nobody else is in it (`mainOf`,
+ * {@link sharedWith}), so a wrong hint can misfile a note among the person's own vaults and nowhere else.
  */
 import type { Database } from "bun:sqlite";
 import { LABEL_MAX, cleanLabel } from "./account-brief.ts";
 import { ACCOUNT_SELF_ADMIN_SCOPE, ACCOUNT_SELF_WRITE_SCOPE } from "@openparachute/door-contract";
+import { buildAccountConnectionGrant } from "./account-mcp.ts";
 import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { personLevelOnVault } from "./key-level.ts";
@@ -37,7 +42,7 @@ export function setWords(db: Database, userId: string, vault: string, change: { 
     if (change.for !== undefined) db.prepare("UPDATE vault_words SET label = ?, updated_at = ? WHERE user_id = ? AND vault_name = ?").run(change.for, at, userId, vault);
     if (change.main === true) db.prepare("UPDATE vault_words SET main = 0, updated_at = ? WHERE user_id = ? AND vault_name <> ? AND main = 1").run(at, userId, vault);
     if (change.main !== undefined) db.prepare("UPDATE vault_words SET main = ?, updated_at = ? WHERE user_id = ? AND vault_name = ?").run(change.main ? 1 : 0, at, userId, vault);
-    db.prepare("DELETE FROM vault_words WHERE user_id = ? AND label IS NULL AND main = 0").run(userId);
+    db.prepare("DELETE FROM vault_words WHERE user_id = ? AND vault_name = ? AND label IS NULL AND main = 0").run(userId, vault);
   })();
   return wordsFor(db, userId).get(vault) ?? { for: null, main: false };
 }
@@ -53,28 +58,45 @@ export function renameWordsForVault(db: Database, oldName: string, newName: stri
 }
 
 /**
- * Who else is in `vault`, from `userId`'s side. The hub's owner reaches every vault on the box, so for anyone else
- * every vault is shared (the owner reads it and may write it). For the owner, a vault is shared once another person
- * has a role there, or an invite to it is open (someone may join at any moment; a private note must not be waiting).
+ * Who else is in `vault`, from `userId`'s side. Erring toward "shared": calling a vault theirs alone when someone else
+ * reads it is the one mistake that puts a private note in front of a person.
+ *   - Anyone but a hub admin: every vault is shared (the box's owner reads it and may write it).
+ *   - Another hub admin exists: every vault is shared, for the same reason.
+ *   - Another person has a role there (`user_vaults`).
+ *   - An invite to it is open, of either kind (`share_invites`, or an older `invites` row that names the vault and
+ *     makes no new one): someone may join at any moment, and a private note must not be waiting.
+ *   - It is bound to a channel (`channel_vaults`): the room's roster becomes its members.
+ * A key or an app acts as its owner, so it is not "someone else" here; a key handed to another person is one the hub
+ * can't see.
  */
 export function sharedWith(db: Database, userId: string, vault: string, now: Date = new Date()): { shared: boolean; othersWrite: boolean } {
-  if (!isHubAdmin(db, userId)) return { shared: true, othersWrite: true };
-  const others = db
-    .query<{ user_id: string; role: string }, [string, string]>("SELECT user_id, role FROM user_vaults WHERE vault_name = ? AND user_id <> ?")
-    .all(vault, userId)
-    .filter((r) => !isHubAdmin(db, r.user_id));
-  const invited = openInvites(db, vault, now).length > 0;
-  return { shared: others.length > 0 || invited, othersWrite: invited || others.some((r) => r.role !== "read") };
+  const all = { shared: true, othersWrite: true };
+  if (!isHubAdmin(db, userId)) return all;
+  if (db.query("SELECT 1 FROM users WHERE hub_role = 'admin' AND id <> ? LIMIT 1").get(userId)) return all;
+  if (db.query("SELECT 1 FROM channel_vaults WHERE vault = ? LIMIT 1").get(vault)) return all;
+  if (openInvites(db, vault, now).length > 0) return all;
+  const legacy = db
+    .query<{ role: string }, [string, string]>(
+      "SELECT role FROM invites WHERE vault_name = ? AND provision_vault = 0 AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses",
+    )
+    .all(vault, now.toISOString());
+  const others = db.query<{ role: string }, [string, string]>("SELECT role FROM user_vaults WHERE vault_name = ? AND user_id <> ?").all(vault, userId);
+  const rows = [...legacy, ...others];
+  return { shared: rows.length > 0, othersWrite: rows.some((r) => r.role !== "read") };
 }
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const err = (status: number, error: string, message: string) => json(status, { error, message });
 
+/** How a token was made (`tokens.created_via`) when it was made on purpose for something other than the person:
+ *  an app key (`POST /account/keys`), an agent's grant, a connection's credential. */
+const MADE_FOR_ANOTHER = new Set(["app_key", "agent_grant", "connection_credential"]);
+
 /** Token fields that narrow nothing (vault-grants.ts keeps the same two). */
 const NOT_NARROWING = new Set(["acts_for", "principal_pubkey"]);
 
-/** The person a request is from, when it carries a credential of theirs for `vault`; else the refusal. */
-async function personFor(req: Request, db: Database, vault: string, issuers: readonly string[]): Promise<{ sub: string; level: "read" | "write" } | Response> {
+/** The person a request is from, when it carries a credential that may say their words for `vault`; else the refusal. */
+async function personFor(req: Request, db: Database, vault: string, issuers: readonly string[]): Promise<{ sub: string } | Response> {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
   if (!m) return err(401, "unauthorized", "send your sign-in for this vault, or the owner's account token, as a Bearer");
   let payload: Record<string, unknown>;
@@ -88,14 +110,26 @@ async function personFor(req: Request, db: Database, vault: string, issuers: rea
   const scopes = typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [];
   const person = personLevelOnVault(db, { userId: sub, isHubAdmin: false, authKind: "nostr", grant: null }, vault);
   if (person === null) return err(404, "vault_not_found", `you have no vault named "${vault}"`);
-  if ([HOST_ADMIN_SCOPE, ACCOUNT_SELF_ADMIN_SCOPE, ACCOUNT_SELF_WRITE_SCOPE].some((s) => scopes.includes(s))) return { sub, level: person === "read" ? "read" : "write" };
+  // the owner's own account token (POST /account/token: a browser session or the owner's key)
+  if (scopes.includes(HOST_ADMIN_SCOPE)) return { sub };
+  const via = typeof payload.jti === "string" ? (db.query<{ created_via: string | null }, [string]>("SELECT created_via FROM tokens WHERE jti = ?").get(payload.jti)?.created_via ?? null) : null;
   const perms = payload.permissions;
   const narrowed = perms !== undefined && perms !== null && (typeof perms !== "object" || Array.isArray(perms) || Object.keys(perms as object).some((k) => !NOT_NARROWING.has(k)));
-  const has = (v: string) => scopes.includes(`vault:${vault}:${v}`);
-  if (narrowed || !(has("read") || has("write") || has("admin"))) {
-    return err(403, "insufficient_scope", `this needs your own sign-in for ${vault}, whole-vault, or the owner's account token; a connection to the account door can't change what it is told`);
-  }
-  return { sub, level: (has("write") || has("admin")) && person !== "read" ? "write" : "read" };
+  const writes = scopes.includes(`vault:${vault}:write`) || scopes.includes(`vault:${vault}:admin`);
+  const why =
+    // anything that opens the account door is what an AI holds on the one address, whatever else it carries
+    buildAccountConnectionGrant(scopes) !== null || scopes.some((s) => s.startsWith("account:"))
+      ? "this is a connection to the account door"
+      : // an OAuth sign-in is a key row too, the person's Parachute among them, so the test is how the token was made
+        via !== null && MADE_FOR_ANOTHER.has(via)
+        ? "this is a key made for an app or an agent"
+        : narrowed
+          ? "this credential is held to part of the vault"
+          : !writes || person === "read"
+            ? "this needs write in the vault"
+            : null;
+  if (why) return err(403, "insufficient_scope", `${why}: what an AI is told about your vaults is said by you, in Parachute, with your own sign-in for ${vault}`);
+  return { sub };
 }
 
 /** Route `GET|PUT /account/vaults/<v>/brief`; null for any other path. */
@@ -138,10 +172,7 @@ export async function routeVaultWords(req: Request, pathname: string, deps: { db
     change.main = b.main;
   }
   if (change.for === undefined && change.main === undefined) return err(400, "invalid_request", "nothing to change: send `for`, `main` or both");
-  if (change.main === true) {
-    if (who.level !== "write") return err(403, "insufficient_scope", `marking ${vault} as your main vault needs write there`);
-    // a main vault is where a thing goes when nobody said where, so nobody else may be in it
-    if (sharedWith(deps.db, who.sub, vault, now).shared) return err(409, "shared_vault", `${vault} is shared: a main vault is one that is yours alone`);
-  }
+  // a main vault is where a thing goes when nobody said where, so nobody else may be in it
+  if (change.main === true && sharedWith(deps.db, who.sub, vault, now).shared) return err(409, "shared_vault", `${vault} is shared: a main vault is one that is yours alone`);
   return reply(setWords(deps.db, who.sub, vault, change, now));
 }
