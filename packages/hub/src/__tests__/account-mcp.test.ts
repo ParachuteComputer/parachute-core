@@ -613,7 +613,8 @@ describe("account MCP — initialize + tools", () => {
       };
       expect(initBody.result.serverInfo.name).toBe("parachute-account");
       expect(initBody.result.protocolVersion).toBe("2025-11-25");
-      expect(initBody.result.instructions).toMatch(/union of what SOME covered vault/);
+      // the connect brief is about the person's vaults, not tool plumbing (T-476; vault-words.test.ts has the rest)
+      expect(initBody.result.instructions).toMatch(/It goes in the main vault, personal,/);
 
       const listed = await handleAccountMcp(bearerReq(token, rpc("tools/list")), mcpDeps(h));
       const listBody = (await listed.json()) as {
