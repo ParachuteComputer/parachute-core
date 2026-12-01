@@ -252,7 +252,19 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 | a table | \`Table\`. |
 | a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
 | tabs, filters | \`Tabs\`. |
-| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variables on \`body\` in your one \`<style>\`, for light and dark: \`body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }\`. \`--primary\` is the main button and what wants the person; \`--accent\` is links, the focus ring and a ticked box. Every part drawn on them follows, a \`Drawer\` and a \`toast\` too, and nothing is restyled by hand. |
+| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variables on \`body\` (under this table), and restyle nothing by hand. |
+
+One applet's own colour, when the person asks for it: the theme's variables on \`body\`, in your one \`<style>\`, a
+plain value first and then one each for light and dark. \`--primary\` is the main button and what wants the person;
+\`--accent\` is links, the focus ring and a ticked box. Every part drawn on them follows, a \`Drawer\` and a \`toast\`
+too.
+
+\`\`\`css
+body { --primary: #2f5470; --accent: #2f5470; }
+@supports (color: light-dark(#000, #fff)) {
+  body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }
+}
+\`\`\`
 
 Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field holds it is
 \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,

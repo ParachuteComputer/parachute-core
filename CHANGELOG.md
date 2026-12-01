@@ -137,11 +137,10 @@ from the app, which makes it from the kit) and three whole applets to copy from 
 in 14 of 20 applets before, and in 2 of 20 with this and the docs site's matching pages (a `docs` call reads the
 site first, so the site's pages carry the same text). One applet in each run didn't compile: its code had
 arrived escaped twice (one line, its line breaks the two characters `\n`). A write like that now answers with the
-`applet_manifest` warning, which says so. [#201]
+`applet_manifest` warning, which says so (#201).
 
 **For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
 Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
-
 
 ## 0.9.0-pre.2
 
