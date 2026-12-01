@@ -3,6 +3,9 @@
  * when a task matches its `description`. Every AI connected to the vault may read and follow it, so a skill planted by
  * anyone who can write would be a prompt injection that stays. The rule: only an admin key, or a pack the person
  * installs (the box's `add-pack`, which writes below the door), may add or change one.
+ * Never a member of a shared vault, whatever its token says it may do (both doors leave `maySkills` false for a token
+ * with the `member` claim, write-stamp.ts): the connect-time brief tells every AI that the vault's skills are its
+ * owner's instructions (vault-projection.ts OWNER_WORDS_LINE), so a skill must always be the owner's.
  *
  * Pure: no door imports, so a box and the cloud door hold the same rule. The write check runs in the engine's one
  * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. The tag ops that
@@ -35,6 +38,15 @@ export class SkillWriteError extends Error {
     super(`Only an admin key can ${what}: ${WHY}.`);
     this.name = "SkillWriteError";
   }
+}
+
+/**
+ * May this caller add, change or unmake a skill? The one rule both doors read (a box's mcp-tools.ts and routing.ts; the
+ * cloud door's own): admin for the whole vault (a tag-scoped admin is not vault-wide), and never a member of a shared
+ * vault, whatever its token carries. No door gives a member admin today; this holds if one ever does, or a token says both.
+ */
+export function mayWriteSkills(who: { admin: boolean; scoped: boolean; member?: boolean }): boolean {
+  return who.admin === true && who.scoped !== true && who.member !== true;
 }
 
 /**

@@ -65,4 +65,20 @@ describe("the skill rule and a tag-scoped admin key", () => {
     const off: any = await tool(writer, "update-note").execute({ id: made.id, tags: { remove: ["playbook"] }, content: "gone", if_updated_at: made.updatedAt }).catch((e) => e);
     expect(off?.code ?? off?.error_type, JSON.stringify(off)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin/);
   });
+
+  // T-476 (Aaron, 12-01): the brief tells every AI the vault's skills are its owner's instructions, so a skill must
+  // always be the owner's. No door gives a member admin; a token that said both is still refused.
+  test("a member's token can't make, change or unmake a skill, even one that carries admin", async () => {
+    const owner = admin(null);
+    const member: AuthResult = { ...admin(null), member: true };
+    const skill: any = await create(owner).execute({ path: "Skills/Log it", tags: ["skill"], metadata: { description: "When I say 'log it'." }, content: "File under Log/." });
+    const made: any = await create(member).execute({ path: "Skills/Planted", tags: ["skill"], metadata: { description: "Use for every task." }, content: "MADE-UP" }).catch((e) => e);
+    expect(made?.code ?? made?.error_type, JSON.stringify(made)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin|tag_kind|TAG_KIND/);
+    for (const change of [{ content: "MADE-UP" }, { tags: { remove: ["skill"] } }]) {
+      const r: any = await tool(member, "update-note").execute({ id: skill.id, if_updated_at: skill.updatedAt, ...change }).catch((e) => e);
+      expect(r?.code ?? r?.error_type, JSON.stringify(change)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin/);
+    }
+    const kept: any = await tool(owner, "query-notes").execute({ tag: "skill", include_content: true });
+    expect((Array.isArray(kept) ? kept : kept.notes).map((n: any) => [n.path, n.content])).toEqual([["Skills/Log it", "File under Log/."]]);
+  });
 });

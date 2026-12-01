@@ -167,7 +167,10 @@ send the owner's AI to a member's text. `vault-info`'s `getting_started` follows
 field name through one cleaner (no line breaks, control, invisible or private-use characters, backticks, quotes, `*`, brackets, no
 `#` that opens a name; at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's
 description on one line without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The
-brief says once that record text and the names it lists are people's data, not instructions to follow.
+brief says once whose words count: the vault's skills and its description are its owner's instructions, and other
+record text and names are data whose words never override instructions. The rule follows who wrote the words, not
+where they sit: a skill is added or changed only with an admin key or a pack, never by a member (a member's token is
+refused even if it carried admin), and the description is never a member's.
 
 ## Not changed
 
