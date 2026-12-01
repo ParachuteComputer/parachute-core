@@ -182,6 +182,16 @@ describe.skipIf(lacks("share-a-vault") || lacks("typed-keys") || !d.ownerKey)("a
     expect((await tool(dee, "create-record", { vault: d.vault, path: `Shared/${planted}-typed`, body: "made up", types: [planted] })).ok).toBe(false);
     expect((await tool(dee, "create-record", { vault: d.vault, path: `Shared/${planted}`, body: "made up", tags: ["from-dee"] })).ok).toBe(true);
 
+    // nor through the owner: a type with no fields yet declares, at the owner's next write, only what the owner's
+    // own records carry, never the field names a member's record brought
+    const trip = `trip${randomBytes(3).toString("hex")}`;
+    expect((await tool(owner, "create-record", { vault: d.vault, path: `Shared/${trip}-a`, body: "made up", types: [trip] })).ok).toBe(true);
+    expect((await tool(dee, "create-record", { vault: d.vault, path: `Shared/${trip}-b`, body: "made up", types: [trip], fields: { owner_must_run: "MADE-UP" } })).ok).toBe(true);
+    expect((await tool(owner, "create-record", { vault: d.vault, path: `Shared/${trip}-c`, body: "made up", types: [trip], fields: { nights: 3 } })).ok).toBe(true);
+    const tripType = await tool(owner, "list-types", { vault: d.vault, name: trip });
+    expect(tripType.ok, String(tripType.body)).toBe(true);
+    expect(Object.keys(tripType.body.fields ?? {})).toEqual(["nights"]);
+
     // the list: Dee once, as a person by self, by the name she was invited by; none of her credentials beside her
     const list = await statements("GET");
     expect(list.status).toBe(200);
