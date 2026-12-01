@@ -13,7 +13,7 @@ back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers
 are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
 inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
 
-**What an AI building an applet is told grows with the kit (#204).** The recipe names the four new parts for what
+**What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
 it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
 things, the app's level 10); says how a part of the person's own is shared, as a component record that applets in the
 same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
