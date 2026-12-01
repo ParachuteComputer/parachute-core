@@ -8,6 +8,7 @@
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
+import { mayWriteSkills } from "../core/src/skills.ts";
 import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
@@ -401,7 +402,8 @@ export function generateScopedMcpTools(
     ...(scoped ? { mayChangePublished: () => tagVisibleInScope(readVaultConfig(vaultName)?.published_tag ?? "publish", allowedHolder.value, rawTags) } : {}),
     // T-476: only an admin key (or the owner's own local session, no auth) adds or changes a skill (core skills.ts).
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
-    maySkills: !auth || (hasScopeForVault(auth.scopes, vaultName, "admin") && !scoped),
+    // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
+    maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
