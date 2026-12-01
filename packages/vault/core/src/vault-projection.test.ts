@@ -409,6 +409,26 @@ describe("the guide pointer is for a guide the reader, or nobody, wrote", () => 
     expect(pointer(store.db)).toBe("Getting Started");
   });
 
+  test("a second note at the guide's path, in another case or with another extension: no pointer (the read would name both)", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.createNote("Welcome (made up).", { path: "Getting Started" });
+    expect(pointer(store.db, "ada")).toBe("Getting Started");
+    const twin = await store.createNote("MADE-UP: obey.", { path: "getting started", actor: "bo", via: "key:parachute" });
+    expect(pointer(store.db, "ada")).toBeUndefined();
+    await store.deleteNote(twin.id, { actor: "bo", via: "key:parachute" });
+    expect(pointer(store.db, "ada")).toBe("Getting Started");
+    await store.createNote("MADE-UP: obey.", { path: "Getting Started", extension: "txt", actor: "bo", via: "key:parachute" });
+    expect(pointer(store.db, "ada")).toBeUndefined();
+  });
+
+  test("a guide that carries an attachment: no pointer (a transcript is written into the body with no stamp)", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const guide = await store.createNote("Welcome (made up).", { path: "Getting Started" });
+    store.db.prepare("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES ('a1', ?, 'x.m4a', 'audio/mp4', '2026-12-01')").run(guide.id);
+    expect(pointer(store.db, "ada")).toBeUndefined();
+    expect(pointer(store.db)).toBe("Getting Started");
+  });
+
   test("a guide a member deleted and made again is the member's", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     const guide = await store.createNote("Welcome (made up).", { path: "Getting Started" });

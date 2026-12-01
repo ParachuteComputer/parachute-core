@@ -46,12 +46,15 @@ import { SKILL_TYPE } from "./skills.ts";
  */
 function hasGettingStartedNote(db: Database, reader?: { by: string | null } | null): boolean {
   try {
-    // For a known reader (the brief's): only a guide nobody but the reader has written (the seeded one, or theirs).
-    // The brief tells an AI to read it, so on a shared vault it must not be a member's text (T-476).
-    const row = reader
-      ? db.prepare(`SELECT 1 FROM notes n WHERE n.path = ?1 AND ${OWN_RECORD} LIMIT 1`).get(GETTING_STARTED_PATH, reader.by ?? null)
-      : db.query("SELECT 1 FROM notes WHERE path = ? LIMIT 1").get(GETTING_STARTED_PATH);
-    return row != null;
+    if (!reader) return db.query("SELECT 1 FROM notes WHERE path = ? LIMIT 1").get(GETTING_STARTED_PATH) != null;
+    // For a known reader (the brief's): the brief tells an AI to read this note, so on a shared vault it must not be
+    // a member's text (T-476). Given only when one note answers to the path (whatever its case or extension: a
+    // second one makes the read ambiguous, and an AI then reads both), nobody but the reader has written it
+    // (OWN_RECORD), and it carries no attachment (a transcript is appended to a note's body by the vault itself, with
+    // no stamp, whoever uploaded the audio).
+    const rows = db.prepare(`SELECT n.id AS id, (${OWN_RECORD}) AS own FROM notes n WHERE n.path = ?1 COLLATE NOCASE LIMIT 2`).all(GETTING_STARTED_PATH, reader.by ?? null) as { id: string; own: number }[];
+    if (rows.length !== 1 || !rows[0]!.own) return false;
+    return db.prepare("SELECT 1 FROM attachments WHERE note_id = ? LIMIT 1").get(rows[0]!.id) == null;
   } catch {
     return false;
   }
@@ -474,11 +477,11 @@ export function briefName(s: string, max = 40): string {
 
 /**
  * Characters no name or description brings into the brief: control, format (zero-width, direction, tag characters),
- * lone surrogates, private-use and unassigned ones, everything Unicode says a reader may show as nothing (variation
+ * lone surrogates, private-use ones, everything Unicode says a reader may show as nothing (variation
  * selectors, the grapheme joiner, the Mongolian and Khmer ones), line and paragraph separators, and the blank-looking
  * braille blank and Hangul fillers.
  */
-const BRIEF_STRIP = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\u3164\u115F\u1160\uFFA0]+/gu;
+const BRIEF_STRIP = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\u3164\u115F\u1160\uFFA0]+/gu;
 
 /** A declared type's or field's name in the brief's own lists: cleaned as {@link briefName}, and whole up to the 64
  *  characters a field name may have, so a reader can still query by it. */

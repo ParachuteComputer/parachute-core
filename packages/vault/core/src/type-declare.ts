@@ -74,11 +74,11 @@ export const OWN_RECORD =
  * them (T-476, the fresh-eyes review's finding 2). Omitted: every record.
  */
 export function fieldsFromRecords(db: Database, name: string, writer?: { by: string | null } | null): Record<string, TagFieldSchema> {
-  const own = writer ? ` AND ${OWN_RECORD}` : "";
+  // The newest records first, then whose they are: the check reads each one's kept versions, so it runs over the
+  // sample, never over every record of the type.
+  const newest = "SELECT n.id AS id, n.metadata AS metadata, n.created_by AS created_by, n.last_updated_by AS last_updated_by FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ?1 ORDER BY n.created_at DESC LIMIT ?3";
   const rows = db
-    .prepare(
-      `SELECT n.metadata AS metadata FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ?1${own} ORDER BY n.created_at DESC LIMIT ?3`,
-    )
+    .prepare(writer ? `SELECT n.metadata AS metadata FROM (${newest}) n WHERE ${OWN_RECORD}` : newest)
     .all(name, writer?.by ?? null, SAMPLE) as { metadata: string | null }[];
   const seen = new Map<string, { kinds: Set<Kind>; values: unknown[]; other: boolean }>();
   for (const r of rows) {

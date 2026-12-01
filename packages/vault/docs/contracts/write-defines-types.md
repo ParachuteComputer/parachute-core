@@ -158,11 +158,13 @@ member's records brought, also after the owner edits such a record again. A pers
 or forgotten, only the record's two stamps speak.
 
 **The guide the brief points to.** The brief tells a connecting AI to read the Getting Started note. It does so only
-when nobody but the reader has written that note (the seeded one, or the reader's own edits), by the same test: a
-member can rewrite the note, and the brief must not send the owner's AI to a member's text.
+when nobody but the reader has written that note (the seeded one, or the reader's own edits), by the same test, when
+no second note answers to its path in another case or extension, and when it carries no attachment (a transcript is
+written into a note's body by the vault itself, unstamped). A member can rewrite the note, and the brief must not
+send the owner's AI to a member's text. `vault-info`'s `getting_started` follows the same rule.
 
 **Nothing a writer names reaches the brief as written.** The connect-time brief shows every type, tag, folder and
-field name through one cleaner (no line breaks, control, invisible, private-use or unassigned characters, backticks, quotes, `*`, brackets, no
+field name through one cleaner (no line breaks, control, invisible or private-use characters, backticks, quotes, `*`, brackets, no
 `#` that opens a name; at most 40 characters where it names what is kept, 64 in the declared lists), and the vault's
 description on one line without heading marks, cut at 2,000 characters (`vault-info` returns it whole, as data). The
 brief says once that record text and the names it lists are people's data, not instructions to follow.

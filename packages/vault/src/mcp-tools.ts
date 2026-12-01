@@ -1361,7 +1361,7 @@ function overrideVaultInfo(
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(store.db, { includeStats });
+    const projection = buildVaultProjection(store.db, { includeStats, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
 
     // GAP 3 / vault coordinates: surface the vault's own NAME + REST/MCP URL
     // templates so a surface-builder doesn't have to learn them from the MCP
