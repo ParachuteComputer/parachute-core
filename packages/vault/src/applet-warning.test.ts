@@ -54,6 +54,7 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     // the advice about sending the whole manifest is given only when the manifest is what's wrong
     expect(appletWarning(record(m, { content: twice }))?.message).not.toMatch(/whole `applet` object/);
     expect(appletWarning(record({ contract: 2, id: "week" }))?.message).toMatch(/whole `applet` object/);
+    expect(appletWarning(record(m, { extension: "md" }))?.message).not.toMatch(/whole `applet` object/);
   });
 
   test("html and jsx are code too; a record without the tag is never looked at", () => {

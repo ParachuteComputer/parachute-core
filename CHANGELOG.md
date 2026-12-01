@@ -127,9 +127,6 @@ address of its fix. Turn it off with `docs.base_url: off` in the vault's config 
 **Folders in one read.** `aggregate` groups by `folder` (the first part of a record's path), so a client lists a
 vault's folders without paging every note (#188).
 
-**For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
-Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
-
 **An AI building an applet is handed the parts, and what to build each ask with.** The applet recipe (the
 `pages-and-applets` skill, and `docs {topic: "build/make-an-applet"}`) gains "Make it look like Parachute": for each
 thing people ask for (a status tag, big numbers, a progress bar, a board, a form, "make it blue"), the part of the
@@ -140,7 +137,11 @@ from the app, which makes it from the kit) and three whole applets to copy from 
 in 14 of 20 applets before, and in 2 of 20 with this and the docs site's matching pages (a `docs` call reads the
 site first, so the site's pages carry the same text). One applet in each run didn't compile: its code had
 arrived escaped twice (one line, its line breaks the two characters `\n`). A write like that now answers with the
-`applet_manifest` warning, which says so.
+`applet_manifest` warning, which says so. [#201]
+
+**For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
+Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
+
 
 ## 0.9.0-pre.2
 

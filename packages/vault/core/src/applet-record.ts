@@ -105,8 +105,8 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
     code: "applet_manifest",
     message:
       `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record` +
-      // the advice about the manifest only when something of the manifest is wrong
-      (problems.some((p) => !p.startsWith("the body")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
+      // the advice about the manifest only when something of the manifest is wrong (not the body, not the extension)
+      (problems.some((p) => !p.startsWith("the body") && !p.startsWith("`extension`")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
     problems,
   };
 }
