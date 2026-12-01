@@ -5,7 +5,13 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
-## Unreleased
+## 0.9.0-pre.3
+
+No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
+back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers lose their plain names in Changes
+(the rows stay, unread), an applet's `job` records wait until a runner of this version takes them, and skill records
+are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
+inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
 
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
@@ -17,18 +23,13 @@ instructions. It points an AI at your Getting Started note only while nobody but
 you wrote in several paragraphs reads as one from now on. If a guest set your vault's
 description before this release, change it with an admin connection. On a box, the `member` role now means this for
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
-week sharing shipped (T-476).
+week sharing shipped (#193).
 
-## 0.9.0-pre.3
-
-No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
-back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers lose their plain names in Changes
-(the rows stay, unread), an applet's `job` records wait until a runner of this version takes them, and skill records
-are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
-inline `add-attachment` go away with it.
+**Folders inside folders.** `aggregate` grouped by `folder` under a folder (`path_prefix` ending in `/`) now lists the
+folders one step below it, so an import's Meetings, Journal and People show as folders, not one long list (#194).
 
 **Your AI can grow your vault's types on a normal connection.** With the write access you give it (a key not held to
-some tags), an AI may now add a field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
+some tags, and not a guest's: above), an AI may now add a field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
 vault already uses into a type, and set the vault's description while it has none (or only its starter text).
 A field that binds your records (required, strict, a default, an index) goes only onto a type whose records are all
 the AI's own. Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
