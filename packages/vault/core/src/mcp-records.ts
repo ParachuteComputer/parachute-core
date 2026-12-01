@@ -53,7 +53,7 @@ const BODYISH = pairs({
 const PARAMS: Record<string, Record<string, string>> = {
   "query-records": pairs({ ...BODYISH, [FIELDS]: "metadata" }),
   "create-record": pairs({ [BODY]: "content", [FIELDS]: "metadata", records: "notes" }),
-  "update-record": pairs({ [BODY]: "content", [`${BODY}_edit`]: "content_edit", [FIELDS]: "metadata", records: "notes" }),
+  "update-record": pairs({ [BODY]: "content", [`${BODY}_edit`]: "content_edit", [`include_${BODY}`]: "include_content", [FIELDS]: "metadata", records: "notes" }),
   "delete-record": {},
   "list-types": { name: "tag" },
 };
@@ -209,6 +209,18 @@ export function paramsIn(tool: string, params: Record<string, unknown>, onUse?: 
   return out;
 }
 
+/**
+ * T-476: over MCP, a record edited in place (`body_edit`, `append`, `prepend`) answers with the lines that changed
+ * (`changed`), not the whole body again: an agent that fixed one line of a long record got every line back.
+ * `include_body: true` sends it. The note tools and REST (programs, which may read the body back) keep their reply.
+ */
+export function leanEditReply(translated: Record<string, unknown>): Record<string, unknown> {
+  if (translated.include_content !== undefined) return translated;
+  const items = Array.isArray(translated.notes) ? [translated, ...(translated.notes as unknown[])] : [translated];
+  const edits = (i: unknown) => !!i && typeof i === "object" && ["content_edit", "append", "prepend"].some((k) => (i as Record<string, unknown>)[k] !== undefined);
+  return items.some(edits) ? { ...translated, include_content: false } : translated;
+}
+
 /** Plain labels: the names on a record that aren't its types. */
 function labels(tags: unknown, types: unknown): unknown {
   if (!Array.isArray(tags) || !Array.isArray(types)) return tags;
@@ -244,9 +256,11 @@ function walkOut(tool: string, v: unknown): unknown {
 function fieldOut(tool: string, f: string): string {
   const back: Record<string, string> = { note_id: "id" };
   for (const [a, b] of Object.entries(PARAMS[tool] ?? {})) back[b] = a;
-  const [head, ...rest] = f.split(".");
+  const [first, ...rest] = f.split(".");
+  // `content_edit[2]`: the name is renamed, the index kept.
+  const [, head, index = ""] = /^([^[]*)(\[\d+\])?$/.exec(first!) ?? [, first, ""];
   const anchor = ANCHORS.includes(head!);
-  return [back[head!] ?? head, ...rest.map((p) => (anchor && p === "note_id" ? "id" : p))].join(".");
+  return [(back[head!] ?? head) + index, ...rest.map((p) => (anchor && p === "note_id" ? "id" : p))].join(".");
 }
 
 /** A note-door answer → the record door's. Only the server's keys and words move; vault data stays as it is. */
@@ -263,7 +277,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "invalid_content_edit"].includes(String(e.error_type));
+    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required"].includes(String(e.error_type));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;
@@ -281,14 +295,14 @@ const LINK_LINE = "Give the person any `link`.";
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
   "query-records": `Read records: one record, a filtered list, a search, a link neighbourhood or path, counts, or a record's history.
-- One record: \`id\` (id, path or title). Lists leave the ${BODY} out unless \`include_${BODY}: true\`.
+- One record: \`id\` (id, path or title); with it, \`lines: {from, to}\` reads numbered lines and \`find\` the lines holding a text. Lists leave the ${BODY} out unless \`include_${BODY}: true\`.
 - Filters combine (AND). \`type\` matches a type and its subtypes (\`event\` finds \`event/meeting\`); \`tag\` matches a label. \`${FIELDS}\` operators work on any field: an indexed one (vault-info lists them) is fastest, any other is read in full and the reply warns \`scan\`.
 - Records carry \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record (a missing one is refused), an array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 Rarer filters (has_links, order_by, …) work too. ${HELP("query-records")}`,
   "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
-- ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\` (old_text must occur once).
+- ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (need \`if_updated_at\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,
@@ -356,7 +370,8 @@ export function addRecordTools<T extends RecordToolDef>(tools: T[], onUse?: OnUs
       inputSchema: recordSchema(t.name, t.inputSchema),
       execute: async (params: Record<string, unknown>) => {
         onUse?.(name, "new");
-        const translated = paramsIn(name, params ?? {}, onUse); // its own refusals are already in record words
+        const renamed = paramsIn(name, params ?? {}, onUse); // its own refusals are already in record words
+        const translated = name === "update-record" ? leanEditReply(renamed) : renamed;
         let result: unknown;
         try {
           await check?.(name, translated);

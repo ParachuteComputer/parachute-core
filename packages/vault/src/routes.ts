@@ -54,6 +54,7 @@ import {
   narrowLinkWarningsForVisibility,
 } from "../core/src/wikilinks.ts";
 import { transactionAsync } from "../core/src/txn.ts";
+import { addedBlocks, applyEdits, countLines, findInLines, isLineEdit, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
 import { getNote, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
@@ -3283,6 +3284,19 @@ async function handleNotesInner(
     const includeContent = parseBool(parseQuery(url, "include_content"), true);
     const contentRange = parseContentRangeQuery(url, includeContent);
     if (contentRange.error) return contentRange.error;
+    // T-476: `?lines=120-160` reads those lines numbered; `?find=text` (with `&context=1`) the lines holding it.
+    // The twin of query-notes {id, lines | find} (core/src/line-edit.ts).
+    const findQ = parseQuery(url, "find");
+    let lineRange: LineRange | null;
+    try {
+      lineRange = parseLineRange(parseQuery(url, "lines") ?? undefined);
+    } catch (e: any) {
+      return json({ error: "bad_request", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, 400);
+    }
+    if ((lineRange || findQ !== null) && (contentRange.range || !includeContent)) {
+      const field = lineRange ? "lines" : "find";
+      return json({ error: "bad_request", error_type: "invalid_query", field, message: `\`${field}\` can't be combined with content_offset/content_length or include_content=false.`, hint: `pass \`${field}\` alone` }, 400);
+    }
     let result: any = includeContent ? { ...note } : toNoteIndex(note);
     // Tag-scope (vault#568): filter `.tags` to the in-scope subset. Placed
     // before the validation_status block on purpose — that block reads
@@ -3314,6 +3328,16 @@ async function handleNotesInner(
     }
     // Content range applies to the FINAL returned content (post-expansion).
     if (contentRange.range && includeContent) applyContentRange(result, contentRange.range);
+    if ((lineRange || findQ !== null) && typeof result.content === "string") {
+      const text = result.content as string;
+      delete result.content;
+      try {
+        if (findQ !== null) result.found = findInLines(text, findQ, parseQuery(url, "context") ?? undefined, lineRange);
+        else result.lines = readLines(text, lineRange!);
+      } catch (e: any) {
+        return json({ error: "bad_request", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, 400);
+      }
+    }
     result = filterMetadata(result, parseIncludeMetadata(url));
     if (parseBool(parseQuery(url, "include_links"), false)) {
       // Tag-scope: drop out-of-scope-neighbor links (no-op unscoped).
@@ -3549,7 +3573,32 @@ async function handleNotesInner(
 
       // --- Resolve content_edit into a full content string ---
       let contentOverride = body.content as string | undefined;
-      if (hasContentEdit) {
+      // The lines an edit, append or prepend left, for the reply's `changed` (T-476, core/src/line-edit.ts).
+      let changedLines: ChangedBlock[] | undefined;
+      if (hasContentEdit && isLineEdit(body.content_edit)) {
+        // A list of edits, a line range or replace_all: the twin of update-note's. All or none.
+        if (usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
+          return json(
+            {
+              error: "precondition_required",
+              error_type: "precondition_required",
+              field: "if_updated_at",
+              message: "content_edit: an edit by line number needs `if_updated_at` (the `updatedAt` that came with the lines you read), so a line that moved since is never overwritten. `force` doesn't cover it.",
+              hint: "pass if_updated_at, or edit by old_text/new_text",
+            },
+            428,
+          );
+        }
+        try {
+          const outcome = applyEdits(note.content, body.content_edit);
+          contentOverride = outcome.content;
+          changedLines = outcome.changed;
+        } catch (e: any) {
+          if (typeof e?.error_type !== "string") throw e;
+          const status = e.error_type === "invalid_content_edit" ? 400 : e.error_type === "content_edit_not_found" ? 422 : 409;
+          return json({ error: status === 400 ? "bad_request" : status === 422 ? "unprocessable_content" : "ambiguous", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, status);
+        }
+      } else if (hasContentEdit) {
         const ce = body.content_edit as { old_text?: unknown; new_text?: unknown };
         if (typeof ce?.old_text !== "string" || typeof ce?.new_text !== "string") {
           return json(
@@ -3587,13 +3636,14 @@ async function handleNotesInner(
               error: "ambiguous",
               error_type: "content_edit_ambiguous",
               field: "content_edit.old_text",
-              message: `content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context.`,
-              hint: "add surrounding context to old_text so it matches exactly once",
+              message: `content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context, or pass replace_all: true to change every one.`,
+              hint: "add surrounding context to old_text so it matches exactly once, or pass replace_all: true",
             },
             409,
           );
         }
         contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
+        if (ce.old_text.length > 0) changedLines = applyEdits(note.content, ce).changed;
       }
 
       // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
@@ -3798,11 +3848,16 @@ async function handleNotesInner(
       const scopedLinkWarnings = narrowWriteWarnings(db, linkWarnings, tagScope);
       if (scopedLinkWarnings.length > 0) validated.warnings = scopedLinkWarnings;
       const includeContentResp = body.include_content !== false;
+      // T-476: an edit, append or prepend answers with the lines it left, so the caller needn't read again.
+      if (changedLines === undefined && contentOverride === undefined && hasAppendPrepend) {
+        changedLines = addedBlocks(updatedNote.content, typeof body.prepend === "string" ? body.prepend : undefined, typeof body.append === "string" ? body.append : undefined);
+      }
+      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content) } : {};
       // `created: false` is appended to every update-path response so
       // sync-loop callers using `if_missing: "create"` can distinguish
       // the two branches without a separate query (vault#309). The
       // create-branch response above carries `created: true`.
-      if (includeContentResp) return json({ ...validated, created: false });
+      if (includeContentResp) return json({ ...validated, created: false, ...edited });
       const lean: any = toNoteIndex(validated);
       const vs = (validated as any).validation_status;
       if (vs !== undefined) lean.validation_status = vs;
@@ -3811,6 +3866,7 @@ async function handleNotesInner(
       if (validated.links !== undefined) lean.links = validated.links;
       if (scopedLinkWarnings.length > 0) lean.warnings = scopedLinkWarnings;
       lean.created = false;
+      Object.assign(lean, edited);
       return json(lean);
     } catch (e: any) {
       const r = conflictResponse(e);

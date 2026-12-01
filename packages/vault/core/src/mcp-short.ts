@@ -112,8 +112,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       include_metadata: bool(),
       include_links: bool(),
       include_attachments: bool(),
-      content_offset: num("Byte offset, for long notes"),
-      content_length: num("Bytes to return"),
+      lines: { type: "object" },
+      find: str(),
       path_between: PATH_BETWEEN_REF,
     }),
   },
@@ -135,7 +135,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 
   "update-note": {
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
-- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\` (old_text must occur once).
+- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (need \`if_updated_at\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
@@ -145,10 +145,12 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         content: str(),
         append: str(),
         prepend: str(),
-        content_edit: obj({ old_text: str(), new_text: str() }, ["old_text", "new_text"]),
+        // A list of edits (one edit as a bare object is still taken, as 0.8 sent it). The description names an
+        // edit's keys (line-edit.ts); the reference types them.
+        content_edit: { type: "array", items: { type: "object" } },
         metadata: { type: "object" },
         tags: obj({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
-        types: { type: "object", description: "{add, remove}, as tags" },
+        types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
         links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
         path: str("Rename to"),
         if_updated_at: str(),
@@ -312,6 +314,10 @@ const NESTED: [string, string, string, string][] = [
   ["update-record", "content_edit", "new", "new_text"],
   ["update-record", "content_edit", "find", "old_text"],
   ["update-record", "content_edit", "replace", "new_text"],
+  ["query-notes", "lines", "start", "from"],
+  ["query-notes", "lines", "end", "to"],
+  ["query-records", "lines", "start", "from"],
+  ["query-records", "lines", "end", "to"],
 ];
 
 function distance(a: string, b: string): number {
