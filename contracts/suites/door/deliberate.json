@@ -414,7 +414,8 @@
         "mcp/create-note.result.shape",
         "mcp/update-note.result.shape",
         "records/mcp.create-record.shape",
-        "records/mcp.update-record.shape"
+        "records/mcp.update-record.shape",
+        "line-edit/mcp.edit.shape"
       ],
       "between": [
         "box",

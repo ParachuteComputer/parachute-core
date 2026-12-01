@@ -671,9 +671,12 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
 | `mutually_exclusive` | 400 | `hint` | More than one of `content`, `append`/`prepend`, `content_edit` was passed — pick exactly one content-update mode. |
-| `invalid_content_edit` | 400 | `field: "content_edit"` | `content_edit` isn't `{old_text: string, new_text: string}`. |
-| `content_edit_not_found` | 422 | `field: "content_edit.old_text"` | `old_text` doesn't occur in the note's current content — it may have been edited since you last read it. |
-| `content_edit_ambiguous` | 409 | `field: "content_edit.old_text"` | `old_text` matches more than once — add surrounding context so it matches exactly once. |
+| `invalid_content_edit` | 400 | `field: "content_edit"` (`content_edit[n]` in a list) | `content_edit` isn't `{old_text: string, new_text: string, replace_all?}`, a line range `{from, to, text}`, or a list of 1 to 100 of them. |
+| `content_edit_not_found` | 422 | `field: "content_edit.old_text"` | `old_text` doesn't occur in the note's current content — it may have been edited since you last read it. Also a line range past the last line. |
+| `content_edit_ambiguous` | 409 | `field: "content_edit.old_text"` | `old_text` matches more than once — add surrounding context so it matches exactly once, or pass `replace_all: true`. |
+| `content_edit_overlap` | 409 | `field: "content_edit[n]"` | Two edits of one list touch the same text. Each is found in the content as it was before the call; merge them. Nothing was applied. |
+| `precondition_required` | 428 | `field: "if_updated_at"` | An edit by line number (`{from, to, text}`) came without `if_updated_at`. `force` doesn't cover it: a line number is only as good as the read it came from. |
+| `invalid_lines` | 400 | `field: "lines"` | A read's `lines` isn't `from-to` (REST) / `{from, to}` (MCP) with line numbers from 1. |
 | `invalid_state_transition` | 400 | `field: "state_transition.field"` | `state_transition.field` must be a non-empty string. |
 
 ### Tag schema (`update-tag` / `PUT /api/tags/{name}`)
@@ -746,6 +749,34 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `attachment_missing` | 404 | The original audio attachment row no longer exists. |
 | `audio_missing` | 404 | The original audio file no longer exists on disk (already unlinked, e.g. by retention policy). |
 | `no_failed_attachment` | 400 | (legacy in-body memo) The note has no audio attachment with a failed transcription to retry. |
+
+## Lines and find — a note read as a file
+
+```
+GET /vault/{name}/api/notes/{id}?lines=120-160
+→ { ...note fields (no "content"),
+    "lines": { "from": 120, "to": 160, "total": 391,
+               "text": "120\tfunction weekTotals(…\n121\t  const keys = …" } }
+
+GET /vault/{name}/api/notes/{id}?find=timeout&context=1
+→ { ...note fields (no "content"),
+    "found": { "count": 3, "lines": [9, 15, 21], "total": 391,
+               "text": "8\t  retries: 2,\n9\t  timeout: 3000,\n10\t  backoff: 250,\n--\n…" } }
+```
+
+- `lines=from-to` (also `from-` to the end, or one number): lines are numbered from 1 and split on line breaks.
+  `text` is `<n>\t<line>` per line; the number and tab are not part of the note. A range past the end returns the
+  lines there are. `400 invalid_lines` for anything else.
+- `find=text`: plain text, letter case ignored. `lines` lists the matching line numbers (the first 50; `more: true`
+  when there are more; `count` counts them all). `text` shows them with `context` lines each side (default 1, at
+  most 5), `--` between blocks. `lines=` beside it narrows the search.
+- One note only (`/notes/{id}`, `/records/{id}`); not combinable with `content_offset`/`content_length` or
+  `include_content=false`.
+- The MCP face is the same: `query-records { id, lines: {from, to} }`, `{ id, find, context }`.
+- Use the lines with `PATCH` `content_edit` (a line range `{from, to, text}`, or text edits) and pass the read's
+  `updatedAt` as `if_updated_at`.
+
+For a note with no line breaks (one very long line), use the byte window below.
 
 ## Content range — bounded reads for large notes
 
@@ -1928,8 +1959,15 @@ Error shapes (`error_type` — see the "Error taxonomy" section above for the fu
   `current_updated_at`, `your_updated_at`, `path`, `note_id`, `hint`.
 - `409 path_conflict` — UNIQUE(path) tripped on a rename.
 - `409 ambiguous_path` — `{idOrPath}` matched multiple notes.
-- `409 content_edit_ambiguous` — `content_edit.old_text` matched twice.
-- `422 content_edit_not_found` — `content_edit.old_text` not found.
+- `409 content_edit_ambiguous` — `content_edit.old_text` matched twice (and no `replace_all`).
+- `409 content_edit_overlap` — two edits of a `content_edit` list touch the same text.
+- `422 content_edit_not_found` — `content_edit.old_text` not found, or a line range past the end.
+- `428 precondition_required` — an edit by line number without `if_updated_at`.
+
+`content_edit` (`body_edit` on `/api/records`) is one edit or a list of up to 100, applied all or none: `{old_text,
+new_text, replace_all?}` or a line range `{from, to, text}` (`text: ""` removes the lines). The reply carries
+`changed: [{from, to, text}]` (the lines each edit left, numbered, one line of context each side) and `total_lines`;
+an `append` or `prepend` reply carries them too. See "Read and edit a note by line" in the README.
 - `400 mutually_exclusive` — caller passed more than one content mode.
 - `400 invalid_content_edit` — `content_edit` isn't `{old_text, new_text}`.
 - `400 invalid_state_transition` — `state_transition.field` isn't a non-empty string.

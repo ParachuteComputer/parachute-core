@@ -685,6 +685,39 @@ curl -X PATCH -H "Authorization: Bearer $VAULT_TOKEN" -H "Content-Type: applicat
 
 Set `include_content: false` on the request to cut the response cost too — you get back the lean `NoteIndex` shape instead of the full updated note.
 
+### Read and edit a note by line, as a file
+
+An agent reads a few lines of a file and edits them; a note works the same way (record words shown; the note tools take `content_edit` and reply the same).
+
+```jsonc
+// The lines holding a text, numbered, with a line of context each side
+{ "name": "query-records", "arguments": { "id": "Apps/Habits", "find": "timeout" } }
+// → "found": { "count": 3, "lines": [9, 15, 21], "total": 391, "text": "8\t  retries: 2,\n9\t  timeout: 3000,\n10\t  backoff: 250,\n--\n…" }
+
+// Lines 12 to 18, numbered, and how many lines there are
+{ "name": "query-records", "arguments": { "id": "Apps/Habits", "lines": { "from": 12, "to": 18 } } }
+// → "lines": { "from": 12, "to": 18, "total": 391, "text": "12\t\n13\tconst syncConfig = {\n…" }, "updatedAt": "…"
+
+// Several edits in one write: by exact text, every occurrence, or a line range. All land or none.
+{ "name": "update-record", "arguments": {
+    "id": "Apps/Habits",
+    "if_updated_at": "<the updatedAt the lines came with>",
+    "body_edit": [
+      { "from": 15, "to": 15, "text": "  timeout: 8000," },
+      { "old_text": "By name", "new_text": "A to Z" },
+      { "old_text": "habitList", "new_text": "habits", "replace_all": true }
+    ]
+} }
+// → "changed": [{ "from": 15, "to": 15, "text": "14\t  retries: 2,\n15\t  timeout: 8000,\n16\t  backoff: 250," }, …], "total_lines": 391
+```
+
+- Every edit is found in the text as it was before the call: line numbers are the ones you read, the order of the list doesn't matter, and two edits that touch the same text are refused (`content_edit_overlap`).
+- A line range with `to: from - 1` replaces nothing and adds `text` before line `from`. New lines get the note's own line ending.
+- An edit by line number needs `if_updated_at`; `force` doesn't cover it, so a line that moved since your read is never overwritten.
+- The reply's `changed` shows the lines each edit left (and an append's or prepend's), so there is no need to read again; `replaced` counts the places changed, and `changed_more: true` says the list was cut (40 blocks; a line over 400 characters is cut short). Over MCP, `update-record` leaves the body out of an edit's reply (`include_body: true` sends it); `update-note` and REST answer as before, with `changed` added.
+- `lines` and `find` read the note's own text, so they don't combine with `expand_links`.
+- REST: `GET …/api/records/{id}?lines=12-18`, `?find=timeout&context=1`; `PATCH` takes the same `body_edit`.
+
 ### Append to a note (no concurrency ceremony)
 
 Atomic at the SQL layer: two concurrent appends both land in some order, never clobber. Append-only and prepend-only updates are exempt from the `if_updated_at` precondition that other mutations require — the SQL-atomic concatenation can't lose data on a stale read, so the precondition would be ceremony for no benefit. Underlying mechanic in [`core/src/notes.ts:295-322`](./core/src/notes.ts).
