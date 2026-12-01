@@ -28,7 +28,8 @@ describe("lines", () => {
     expect(parseLineRange("7")).toEqual({ from: 7, to: 7 });
     expect(parseLineRange({ to: 4 })).toEqual({ from: 1, to: 4 });
     expect(parseLineRange(undefined)).toBeNull();
-    for (const bad of [{ from: 0 }, { from: 5, to: 2 }, { from: 1.5 }, "abc", { from: "x" }, true]) {
+    // a file tool's {offset, limit}, or {}, must not read as "every line"
+    for (const bad of [{ from: 0 }, { from: 5, to: 2 }, { from: 1.5 }, "abc", { from: "x" }, true, { offset: 5, limit: 3 }, {}, { from: 2, limit: 3 }]) {
       expect(() => parseLineRange(bad)).toThrow(/lines/);
     }
   });
@@ -46,7 +47,9 @@ describe("find", () => {
   test("context 0 lists only the lines; touching blocks merge; a range narrows the search", () => {
     expect(findInLines(log, "a", 0, { from: 3, to: 4 }).text).toBe("3\tgamma\n4\tdelta");
     expect(findInLines(log, "larkspur", 2).text.split("--").length).toBe(1);
-    expect(findInLines(log, "nothing here")).toEqual({ count: 0, lines: [], total: 7, text: "" });
+    expect(findInLines(log, "nothing here")).toMatchObject({ count: 0, lines: [], total: 7, text: "" });
+    expect(findInLines(log, "lark.*").hint).toMatch(/plain text/);
+    expect(findInLines(log, "larkspur").hint).toBeUndefined();
   });
   test("more matches than the cap are counted, and the reply says there are more", () => {
     const many = Array.from({ length: 80 }, (_, i) => `row ${i}`).join("\n");
@@ -120,6 +123,50 @@ describe("edits", () => {
     expect(applyEdits("one\ntwo", { from: 2, text: "TWO" }).content).toBe("one\nTWO");
   });
 
+  test("to = from - 1 adds lines and replaces none: before a line, at the top, at the end", () => {
+    expect(applyEdits(TEXT, { from: 3, to: 2, text: "new" }).content).toBe("one\ntwo\nnew\nthree\nfour\nfive\n");
+    expect(applyEdits(TEXT, { from: 1, to: 0, text: "top" }).content).toBe("top\none\ntwo\nthree\nfour\nfive\n");
+    expect(applyEdits(TEXT, { from: 6, to: 5, text: "six" }).content).toBe("one\ntwo\nthree\nfour\nfive\nsix\n");
+    expect(applyEdits("one\ntwo", { from: 3, to: 2, text: "three" }).content).toBe("one\ntwo\nthree");
+    expect(applyEdits("", { from: 1, to: 0, text: "first" }).content).toBe("first\n");
+    const r = applyEdits(TEXT, { from: 3, to: 2, text: "new" });
+    expect(r.changed).toEqual([{ from: 3, to: 3, text: "2\ttwo\n3\tnew\n4\tthree" }]);
+    expect(() => applyEdits(TEXT, { from: 8, to: 7, text: "x" })).toThrow(/past the end/);
+    expect(() => applyEdits(TEXT, { from: 3, to: 1, text: "x" })).toThrow(/from, to, text/);
+  });
+
+  test("a text kept with \\r\\n: shown without the \\r, and a line edit keeps the ending", () => {
+    const crlf = "a\r\nb\r\nc\r\n";
+    expect(readLines(crlf, { from: 1, to: 2 }).text).toBe("1\ta\n2\tb");
+    expect(findInLines(crlf, "b", 0).text).toBe("2\tb");
+    expect(applyEdits(crlf, { from: 2, text: "B" }).content).toBe("a\r\nB\r\nc\r\n");
+    expect(applyEdits(crlf, { from: 2, text: "B\nB2" }).content).toBe("a\r\nB\r\nB2\r\nc\r\n");
+    expect(applyEdits(crlf, { from: 2, text: "B" }).changed[0]!.text).toBe("1\ta\n2\tB\n3\tc");
+  });
+
+  test("words removed inside a line leave that line; whole lines removed leave none", () => {
+    expect(applyEdits("a\nb x y\nc\n", { old_text: " x", new_text: "" }).changed).toEqual([{ from: 2, to: 2, text: "1\ta\n2\tb y\n3\tc" }]);
+    expect(applyEdits("a\nb\nc\n", { old_text: "b\n", new_text: "" }).changed).toEqual([{ from: 2, to: 1, text: "1\ta\n2\tc" }]);
+  });
+
+  test("more places than the reply shows, and a very long line, are cut and say so", () => {
+    const many = Array.from({ length: 300 }, (_, i) => (i % 3 === 0 ? `row ${i} old` : `row ${i}`)).join("\n");
+    const r = applyEdits(many, { old_text: " old", new_text: " new", replace_all: true });
+    expect(r.replaced).toBe(100);
+    expect(r.changed.length).toBe(40);
+    expect(r.changed_more).toBe(true);
+    expect(applyEdits(TEXT, { old_text: "two", new_text: "2" }).changed_more).toBeUndefined();
+    const wide = `short\n${"word ".repeat(2000)}end\n`;
+    const w = applyEdits(wide, { old_text: "short", new_text: "brief" });
+    expect(w.changed[0]!.text).toMatch(/^1\tbrief\n2\tword .* … \(\d+ more characters\)$/);
+    expect(readLines(wide, { from: 2, to: 2 }).text.length).toBeGreaterThan(10000);
+  });
+
+  test("in a list, an edit that looks for another edit's result is told the rule", () => {
+    expect(() => applyEdits(TEXT, [{ old_text: "two", new_text: "2" }, { old_text: "2", new_text: "II" }])).toThrow(/as it was before this call/);
+    expect(() => applyEdits(TEXT, { old_text: "2", new_text: "II" })).not.toThrow(/as it was before this call/);
+  });
+
   test("a long changed block shows its first and last lines", () => {
     const body = Array.from({ length: 30 }, (_, i) => `new ${i + 1}`).join("\n");
     const r = applyEdits(TEXT, { from: 3, to: 3, text: body });
@@ -133,5 +180,7 @@ describe("edits", () => {
   test("an append's and a prepend's lines are the reply's changed lines", () => {
     expect(addedBlocks("one\ntwo\nthree\nfour\n", undefined, "four\n")).toEqual([{ from: 4, to: 4, text: "3\tthree\n4\tfour" }]);
     expect(addedBlocks("zero\none\ntwo\n", "zero\n", undefined)).toEqual([{ from: 1, to: 1, text: "1\tzero\n2\tone" }]);
+    // a prepend lands after a frontmatter block: the reply shows where it is, not line 1
+    expect(addedBlocks("---\na: 1\n---\nPRE\nbody\n", "PRE\n", undefined)).toEqual([{ from: 4, to: 4, text: "3\t---\n4\tPRE\n5\tbody" }]);
   });
 });

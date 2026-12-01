@@ -3293,9 +3293,11 @@ async function handleNotesInner(
     } catch (e: any) {
       return json({ error: "bad_request", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, 400);
     }
-    if ((lineRange || findQ !== null) && (contentRange.range || !includeContent)) {
+    if ((lineRange || findQ !== null) && (contentRange.range || !includeContent || parseBool(parseQuery(url, "expand_links"), false))) {
+      // expand_links too: its line numbers would be the expanded text's, not the note's, and an edit by them would
+      // land on the wrong lines.
       const field = lineRange ? "lines" : "find";
-      return json({ error: "bad_request", error_type: "invalid_query", field, message: `\`${field}\` can't be combined with content_offset/content_length or include_content=false.`, hint: `pass \`${field}\` alone` }, 400);
+      return json({ error: "bad_request", error_type: "invalid_query", field, message: `\`${field}\` reads the note's own text: it can't be combined with content_offset/content_length, include_content=false or expand_links.`, hint: `pass \`${field}\` alone` }, 400);
     }
     let result: any = includeContent ? { ...note } : toNoteIndex(note);
     // Tag-scope (vault#568): filter `.tags` to the in-scope subset. Placed
@@ -3575,6 +3577,7 @@ async function handleNotesInner(
       let contentOverride = body.content as string | undefined;
       // The lines an edit, append or prepend left, for the reply's `changed` (T-476, core/src/line-edit.ts).
       let changedLines: ChangedBlock[] | undefined;
+      let editCount: { replaced: number; changed_more?: true } | undefined;
       if (hasContentEdit && isLineEdit(body.content_edit)) {
         // A list of edits, a line range or replace_all: the twin of update-note's. All or none.
         if (usesLineNumbers(body.content_edit) && body.if_updated_at === undefined) {
@@ -3593,10 +3596,12 @@ async function handleNotesInner(
           const outcome = applyEdits(note.content, body.content_edit);
           contentOverride = outcome.content;
           changedLines = outcome.changed;
+          editCount = { replaced: outcome.replaced, ...(outcome.changed_more ? { changed_more: true as const } : {}) };
         } catch (e: any) {
           if (typeof e?.error_type !== "string") throw e;
           const status = e.error_type === "invalid_content_edit" ? 400 : e.error_type === "content_edit_not_found" ? 422 : 409;
-          return json({ error: status === 400 ? "bad_request" : status === 422 ? "unprocessable_content" : "ambiguous", error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, status);
+          const word = status === 400 ? "bad_request" : status === 422 ? "unprocessable_content" : e.error_type === "content_edit_overlap" ? "overlap" : "ambiguous";
+          return json({ error: word, error_type: e.error_type, field: e.field, message: e.message, hint: e.hint }, status);
         }
       } else if (hasContentEdit) {
         const ce = body.content_edit as { old_text?: unknown; new_text?: unknown };
@@ -3643,7 +3648,10 @@ async function handleNotesInner(
           );
         }
         contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
-        if (ce.old_text.length > 0) changedLines = applyEdits(note.content, ce).changed;
+        if (ce.old_text.length > 0) {
+          changedLines = applyEdits(note.content, ce).changed;
+          editCount = { replaced: 1 };
+        }
       }
 
       // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
@@ -3852,7 +3860,7 @@ async function handleNotesInner(
       if (changedLines === undefined && contentOverride === undefined && hasAppendPrepend) {
         changedLines = addedBlocks(updatedNote.content, typeof body.prepend === "string" ? body.prepend : undefined, typeof body.append === "string" ? body.append : undefined);
       }
-      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content) } : {};
+      const edited = changedLines !== undefined ? { changed: changedLines, total_lines: countLines(updatedNote.content), ...editCount } : {};
       // `created: false` is appended to every update-path response so
       // sync-loop callers using `if_missing: "create"` can distinguish
       // the two branches without a separate query (vault#309). The

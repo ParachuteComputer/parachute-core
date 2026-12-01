@@ -986,6 +986,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               error_type: "invalid_query", field, hint: `pass \`${field}\` alone`,
             });
           }
+          // Line numbers are the stored text's. With other notes inlined they would be the expanded text's, and an
+          // edit by those numbers (the note's own updatedAt unchanged) would land on the wrong lines.
+          if (expandCtx) {
+            throw new QueryError(`\`${field}\` reads the note's own text: drop expand_links (its line numbers would not be the note's).`, "INVALID_QUERY", {
+              error_type: "invalid_query", field, hint: "drop `expand_links`",
+            });
+          }
         }
 
         if (params.versions) {
@@ -2234,7 +2241,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // late, can register correctly.
         const echoLinkIds = new Set<string>();
         // The lines each note's edit, append or prepend left (T-476): the reply's `changed`.
-        const changedByNote = new Map<string, { changed: ChangedBlock[]; total_lines: number }>();
+        const changedByNote = new Map<string, { changed: ChangedBlock[]; total_lines: number; replaced?: number; changed_more?: true }>();
         // Structured `links.add` entries, deferred to a second pass AFTER
         // every item in this batch has been created/updated (vault#555) —
         // resolving inline would silently drop a link from item 0 to a note
@@ -2432,6 +2439,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             let contentOverride = item.content as string | undefined;
             // The lines an edit, append or prepend left, for the reply (T-476, line-edit.ts).
             let changedLines: ChangedBlock[] | undefined;
+            let editCount: { replaced: number; changed_more?: true } | undefined;
+            // A list sent as a JSON string (small models do this) is the list it spells.
+            if (typeof item.content_edit === "string") {
+              try {
+                const parsed = JSON.parse(item.content_edit);
+                if (parsed && typeof parsed === "object") item.content_edit = parsed;
+              } catch {}
+            }
             if (hasContentEdit && isLineEdit(item.content_edit)) {
               // A list of edits, a line range, or replace_all (T-476): found in the text as stored, all or none.
               // A line number is only as good as the read it came from, so `force` can't stand in for it.
@@ -2444,6 +2459,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               const outcome = applyEdits(note.content, item.content_edit);
               contentOverride = outcome.content;
               changedLines = outcome.changed;
+              editCount = { replaced: outcome.replaced, ...(outcome.changed_more ? { changed_more: true as const } : {}) };
             } else if (hasContentEdit) {
               const ce = item.content_edit as { old_text: string; new_text: string };
               if (typeof ce?.old_text !== "string" || typeof ce?.new_text !== "string") {
@@ -2467,7 +2483,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 );
               }
               contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
-              if (ce.old_text.length > 0) changedLines = applyEdits(note.content, ce).changed;
+              if (ce.old_text.length > 0) {
+                changedLines = applyEdits(note.content, ce).changed;
+                editCount = { replaced: 1 };
+              }
             }
 
             // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
@@ -2656,7 +2675,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             if (changedLines === undefined && (updates.append !== undefined || updates.prepend !== undefined)) {
               changedLines = addedBlocks(finalNote.content, updates.prepend as string | undefined, updates.append as string | undefined);
             }
-            if (changedLines !== undefined) changedByNote.set(note.id, { changed: changedLines, total_lines: countLines(finalNote.content) });
+            if (changedLines !== undefined) changedByNote.set(note.id, { changed: changedLines, total_lines: countLines(finalNote.content), ...editCount });
             updated.push(finalNote);
           }
 

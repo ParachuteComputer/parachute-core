@@ -712,8 +712,10 @@ An agent reads a few lines of a file and edits them; a note works the same way (
 ```
 
 - Every edit is found in the text as it was before the call: line numbers are the ones you read, the order of the list doesn't matter, and two edits that touch the same text are refused (`content_edit_overlap`).
+- A line range with `to: from - 1` replaces nothing and adds `text` before line `from`. New lines get the note's own line ending.
 - An edit by line number needs `if_updated_at`; `force` doesn't cover it, so a line that moved since your read is never overwritten.
-- The reply's `changed` shows the lines each edit left (and an append's or prepend's), so there is no need to read again. Over MCP, `update-record` leaves the body out of an edit's reply (`include_body: true` sends it); `update-note` and REST answer as before, with `changed` added.
+- The reply's `changed` shows the lines each edit left (and an append's or prepend's), so there is no need to read again; `replaced` counts the places changed, and `changed_more: true` says the list was cut (40 blocks; a line over 400 characters is cut short). Over MCP, `update-record` leaves the body out of an edit's reply (`include_body: true` sends it); `update-note` and REST answer as before, with `changed` added.
+- `lines` and `find` read the note's own text, so they don't combine with `expand_links`.
 - REST: `GET …/api/records/{id}?lines=12-18`, `?find=timeout&context=1`; `PATCH` takes the same `body_edit`.
 
 ### Append to a note (no concurrency ceremony)

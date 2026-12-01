@@ -63,7 +63,7 @@ const CONTENT_EDIT = {
     new_text: { type: "string", description: "Replacement text." },
     replace_all: { type: "boolean", description: "Replace every occurrence of `old_text` (default false: more than one is refused)." },
     from: { type: "integer", minimum: 1, description: "Instead of old_text/new_text: the first line to replace (numbered from 1)." },
-    to: { type: "integer", minimum: 1, description: "The last line to replace, inclusive (default: `from`)." },
+    to: { type: "integer", minimum: 0, description: "The last line to replace, inclusive (default: `from`). `from - 1`: replace nothing, add `text` before line `from`." },
     text: { type: "string", description: "What the lines from..to become; \"\" removes them." },
   },
 };
@@ -287,9 +287,9 @@ Response shape (vault#550 — three variants, pick by what you passed):
           lines: {
             type: "object",
             properties: { from: { type: "integer", minimum: 1, description: "First line (default 1)" }, to: { type: "integer", minimum: 1, description: "Last line, inclusive (default: the last)" } },
-            description: "With `id`: read these lines of the note's content, as a file is read. The reply carries `lines: {from, to, total, text}` instead of `content`: `text` is one `<n>\\t<line>` per line (the number and tab are not part of the note), `total` the note's line count. Lines are numbered from 1 and split on line breaks. A range past the end returns the lines there are. Read the lines you mean to change, then edit them with `update-note`'s `content_edit` by `old_text` or by line number. For a text with no line breaks (one very long line), read a byte window with `content_offset`/`content_length` instead.",
+            description: "With `id`: read these lines of the note's content, as a file is read. The reply carries `lines: {from, to, total, text}` instead of `content`: `text` is one `<n>\\t<line>` per line (the number and tab are not part of the note), `total` the note's line count. Lines are numbered from 1 and split on line breaks. A range past the end returns the lines there are. Only `from` and `to` are taken; not combinable with `expand_links`. Read the lines you mean to change, then edit them with `update-note`'s `content_edit` by `old_text` or by line number. For a text with no line breaks (one very long line), read a byte window with `content_offset`/`content_length` instead.",
           },
-          find: { type: "string", description: "With `id`: search inside this one note. Plain text, letter case ignored. The reply carries `found: {count, lines, total, text}` instead of `content`: `lines` the matching line numbers (the first 50; `more: true` when there are more), `text` those lines numbered with `context` lines each side, `--` between blocks. `lines: {from, to}` beside it narrows the search to that range. To search across notes use `search`." },
+          find: { type: "string", description: "With `id`: search inside this one note. Plain text, letter case ignored. The reply carries `found: {count, lines, total, text}` instead of `content`: `lines` the matching line numbers (the first 50; `more: true` when there are more), `text` those lines numbered with `context` lines each side, `--` between blocks (a line over 400 characters is cut short). Nothing found comes with a `hint`. Not combinable with `expand_links`. `lines: {from, to}` beside it narrows the search to that range. To search across notes use `search`." },
           context: { type: "integer", minimum: 0, maximum: 5, description: "With `find`: lines of context each side of a match (default 1, at most 5)." },
           include_metadata: {
             oneOf: [
@@ -396,9 +396,9 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
   - \`content\` — full replace.
   - \`append\` / \`prepend\` — atomic concatenation at the SQL layer. Multiple agents appending to the same note never overwrite each other. No separator is added; include trailing/leading whitespace yourself if needed. May be combined with each other.
   - \`content_edit: { old_text, new_text }\` — surgical find-and-replace. \`old_text\` must occur exactly once; zero or multiple matches return an error. Add surrounding context to disambiguate, or pass \`replace_all: true\` to change every occurrence.
-  - \`content_edit: { from, to, text }\` — replace the lines \`from\`..\`to\` (numbered from 1, as \`query-notes {id, lines}\` shows them) with \`text\`; \`text: ""\` removes them; \`to\` defaults to \`from\`. An edit by line number needs \`if_updated_at\` (\`force\` doesn't cover it), so a line that moved since the read is never overwritten.
+  - \`content_edit: { from, to, text }\` — replace the lines \`from\`..\`to\` (numbered from 1, as \`query-notes {id, lines}\` shows them) with \`text\`; \`text: ""\` removes them; \`to\` defaults to \`from\`; \`to: from - 1\` replaces nothing and adds \`text\` before line \`from\` (\`from\`: last line + 1 adds at the end). The new lines get the note's own line ending. An edit by line number needs \`if_updated_at\` (\`force\` doesn't cover it), so a line that moved since the read is never overwritten.
   - \`content_edit: [ … ]\` — several of either kind in one call (up to 100). Each is located in the content as it was before the call, so their order doesn't matter and line numbers don't shift between them; edits that touch the same text are refused (\`content_edit_overlap\`); all are applied or none.
-  - Every \`content_edit\`, \`append\` and \`prepend\` reply carries \`changed: [{from, to, text}]\` (the lines each edit left, numbered, with one line of context each side; a long block shows its first and last lines) and \`total_lines\`, so the edit can be checked without reading the note again.
+  - Every \`content_edit\`, \`append\` and \`prepend\` reply carries \`changed: [{from, to, text}]\` (the lines each edit left, numbered, with one line of context each side; a long block shows its first and last lines, a line over 400 characters is cut short) and \`total_lines\`, so the edit can be checked without reading the note again. A \`content_edit\` reply also has \`replaced\` (how many places changed), and \`changed_more: true\` when more places changed than the 40 blocks \`changed\` shows.
 - \`tags: { add: ["x"], remove: ["y"] }\` — add/remove tags
 - \`links: { add: [{ target, relationship }], remove: [{ target, relationship }] }\` — add/remove links
 - When removing a wikilink-type link, \`[[brackets]]\` are also removed from content.

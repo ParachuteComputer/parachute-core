@@ -9,7 +9,8 @@
  *   reply   `changed`                the lines each edit left, numbered, so the agent checks without reading again
  *
  * A numbered line is `<n>\t<text>`. Lines are 1-based and split on "\n"; a text that ends with "\n" has no empty
- * last line (a 3-line file is 3 lines, as an editor counts).
+ * last line (a 3-line file is 3 lines, as an editor counts). A text kept with "\r\n" is shown without the "\r", and a
+ * line edit gives its new lines the ending the replaced ones had.
  *
  * Every edit of one call is located in the text as it was BEFORE the call (line numbers are the ones just read, and
  * `old_text` is looked for in the stored text, never in another edit's result). Edits that touch the same text are
@@ -38,7 +39,14 @@ export function splitLines(text: string): string[] {
 
 export const countLines = (text: string): number => splitLines(text).length;
 
-const numbered = (lines: string[], first: number): string => lines.map((l, i) => `${first + i}\t${l}`).join("\n");
+/** A line longer than this is cut in `changed` and `found` (never in a `lines` read): one long line is a whole body. */
+export const MAX_SHOWN_LINE = 400;
+
+const shown = (line: string, clip: boolean): string => {
+  const l = line.endsWith("\r") ? line.slice(0, -1) : line;
+  return clip && l.length > MAX_SHOWN_LINE ? `${l.slice(0, MAX_SHOWN_LINE)} … (${l.length - MAX_SHOWN_LINE} more characters)` : l;
+};
+const numbered = (lines: string[], first: number, clip = false): string => lines.map((l, i) => `${first + i}\t${shown(l, clip)}`).join("\n");
 
 function positiveInt(v: unknown): number | null {
   const n = typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : v;
@@ -68,9 +76,12 @@ export function parseLineRange(raw: unknown, field = "lines"): LineRange | null 
   } else if (typeof raw === "object") ({ from, to } = raw as { from?: unknown; to?: unknown });
   else from = raw; // a bare number is that one line; anything else fails the check below
   if (typeof raw === "number") to = raw;
+  // `{offset, limit}` (a file tool's words) or `{}` must not read as "every line": name the keys instead.
+  const keys = typeof raw === "object" && !Array.isArray(raw) ? Object.keys(raw as object) : ["from"];
+  const strange = keys.length === 0 || keys.some((k) => k !== "from" && k !== "to");
   const f = from === undefined || from === null ? 1 : positiveInt(from);
   const t = to === undefined || to === null ? undefined : positiveInt(to);
-  if (f === null || t === null || (t !== undefined && t < f)) {
+  if (strange || f === null || t === null || (t !== undefined && t < f)) {
     throw refuse(`\`${field}\` takes {from, to}: line numbers from 1, to not before from.`, {
       error_type: "invalid_lines",
       field,
@@ -114,6 +125,8 @@ export interface FindResult {
   text: string;
   /** Set when more lines matched than are listed. */
   more?: true;
+  /** Set when nothing matched: how `find` reads its text. */
+  hint?: string;
 }
 
 /**
@@ -140,7 +153,7 @@ export function findInLines(content: string, needle: unknown, context: unknown =
   let start = 0;
   let end = 0;
   const flush = () => {
-    if (start) blocks.push(numbered(all.slice(start - 1, end), start));
+    if (start) blocks.push(numbered(all.slice(start - 1, end), start, true));
   };
   for (const n of listed) {
     const a = Math.max(1, n - ctx);
@@ -153,7 +166,14 @@ export function findInLines(content: string, needle: unknown, context: unknown =
     }
   }
   flush();
-  return { count: hits.length, lines: listed, total: all.length, text: blocks.join("\n--\n"), ...(hits.length > listed.length ? { more: true as const } : {}) };
+  return {
+    count: hits.length,
+    lines: listed,
+    total: all.length,
+    text: blocks.join("\n--\n"),
+    ...(hits.length > listed.length ? { more: true as const } : {}),
+    ...(hits.length === 0 ? { hint: "find looks for plain text inside one line, any letter case: no patterns, no line breaks" } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +199,8 @@ export interface EditOutcome {
   total_lines: number;
   /** How many places changed (a `replace_all` counts each). */
   replaced: number;
+  /** Set when more places changed than `changed` shows. */
+  changed_more?: true;
 }
 
 interface Span {
@@ -241,7 +263,8 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
       }
       const first = content.indexOf(e.old_text);
       if (first < 0) {
-        throw refuse(`${at(ix)}: \`old_text\` not found. It must match the text exactly (spaces, line breaks); line numbers from a read are not part of it. Re-read and retry.`, {
+        const inList = list.length > 1 ? " Each edit is found in the text as it was before this call, not after the other edits: fold an edit of another edit's result into that one." : "";
+        throw refuse(`${at(ix)}: \`old_text\` not found. It must match the text exactly (spaces, line breaks); line numbers from a read are not part of it.${inList} Re-read and retry.`, {
           error_type: "content_edit_not_found",
           field: `${at(ix)}.old_text`,
           hint: "re-read the lines and retry with text copied exactly",
@@ -262,9 +285,10 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
       return;
     }
     const from = positiveInt(e.from);
-    const to = e.to === undefined || e.to === null ? from : positiveInt(e.to);
-    if (from === null || to === null || to < from || typeof e.text !== "string") {
-      throw refuse(`\`${at(ix)}\` takes {from, to, text}: the lines from..to (numbered from 1) become \`text\`; text "" removes them.`, {
+    // `to: from - 1` replaces no line: the text goes in before line `from` (from: last + 1 adds at the end).
+    const to = e.to === undefined || e.to === null ? from : e.to === 0 && from === 1 ? 0 : positiveInt(e.to);
+    if (from === null || to === null || to < from - 1 || typeof e.text !== "string" || (to === from - 1 && e.text === "")) {
+      throw refuse(`\`${at(ix)}\` takes {from, to, text}: the lines from..to (numbered from 1) become \`text\`; text "" removes them; to: from - 1 adds \`text\` before line from.`, {
         error_type: "invalid_content_edit",
         field: at(ix),
         hint: "pass {from: 12, to: 14, text: \"the new lines\"}",
@@ -277,11 +301,25 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
         hint: `the text has ${total} lines`,
       });
     }
-    const start = starts[from - 1]!;
+    if (from > total + 1) {
+      throw refuse(`${at(ix)}: line ${from} is past the end (${total} lines). Read the lines again; use append to add at the end.`, {
+        error_type: "content_edit_not_found",
+        field: `${at(ix)}.from`,
+        hint: `the text has ${total} lines`,
+      });
+    }
+    const start = from <= total ? starts[from - 1]! : content.length;
     const end = to < total ? starts[to]! : content.length;
-    // The range holds whole lines, line breaks included: the new text ends its last line itself, unless it is empty.
-    const keepsBreak = end > start && content[end - 1] === "\n";
-    const text = e.text === "" ? "" : e.text.endsWith("\n") || !keepsBreak ? e.text : `${e.text}\n`;
+    // The range holds whole lines, line breaks included, so the new text ends its last line itself, with the ending
+    // the text uses there ("\r\n" stays "\r\n"). Added lines (to = from - 1) end theirs too; after a last line that
+    // has no line break, they start with one.
+    const crlf = content.includes("\r\n");
+    const eol = crlf ? "\r\n" : "\n";
+    const body = crlf ? e.text.replace(/\r?\n/g, "\r\n") : e.text;
+    const insert = to === from - 1;
+    const keepsBreak = insert ? start < content.length || content.endsWith("\n") || content === "" : end > start && content[end - 1] === "\n";
+    let text = body === "" ? "" : body.endsWith("\n") || !keepsBreak ? body : `${body}${eol}`;
+    if (insert && start === content.length && content !== "" && !content.endsWith("\n")) text = `${eol}${text}`;
     spans.push({ start, end, text, ix });
   });
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -306,7 +344,8 @@ export function applyEdits(content: string, edits: unknown, where = "content_edi
     cursor = s.end;
   }
   out += content.slice(cursor);
-  return { content: out, changed: changedBlocks(out, marks), total_lines: countLines(out), replaced: spans.length };
+  const { blocks, more } = changedBlocksOf(out, marks);
+  return { content: out, changed: blocks, total_lines: countLines(out), replaced: spans.length, ...(more ? { changed_more: true as const } : {}) };
 }
 
 function lineOf(starts: number[], offset: number): number {
@@ -322,6 +361,10 @@ function lineOf(starts: number[], offset: number): number {
 
 /** The lines each written span left in `content`, numbered, with a line of context; neighbours merge. */
 export function changedBlocks(content: string, marks: { start: number; end: number }[]): ChangedBlock[] {
+  return changedBlocksOf(content, marks).blocks;
+}
+
+function changedBlocksOf(content: string, marks: { start: number; end: number }[]): { blocks: ChangedBlock[]; more: boolean } {
   const starts: number[] = [0];
   for (let i = content.indexOf("\n"); i >= 0; i = content.indexOf("\n", i + 1)) starts.push(i + 1);
   if (starts[starts.length - 1] === content.length && content.length > 0) starts.pop();
@@ -329,9 +372,12 @@ export function changedBlocks(content: string, marks: { start: number; end: numb
   const ranges: { from: number; to: number }[] = [];
   for (const m of marks) {
     const from = Math.min(lineOf(starts, m.start), Math.max(all.length, 1));
-    // An empty span (text removed) sits before `from`; a span ending on a line break ends on the line before it.
+    // An empty span where a line starts is whole lines removed: nothing is left, so `to` is the line before `from`.
+    // An empty span inside a line (words removed) leaves that line. A span ending on a line break ends on the line
+    // before it.
     const lastChar = m.end > m.start ? m.end - 1 : m.start;
-    const to = m.end > m.start ? lineOf(starts, content[lastChar] === "\n" && lastChar > m.start ? lastChar - 1 : lastChar) : from - 1;
+    const wholeLinesGone = m.end === m.start && (m.start === content.length || starts[from - 1] === m.start);
+    const to = m.end > m.start ? lineOf(starts, content[lastChar] === "\n" && lastChar > m.start ? lastChar - 1 : lastChar) : wholeLinesGone ? from - 1 : from;
     const prev = ranges[ranges.length - 1];
     if (prev && from <= Math.max(prev.to, prev.from) + 2) prev.to = Math.max(prev.to, to);
     else ranges.push({ from, to });
@@ -341,19 +387,21 @@ export function changedBlocks(content: string, marks: { start: number; end: numb
     const b = Math.min(all.length, Math.max(to, from - 1) + 1);
     let text: string;
     if (b - a + 1 > MAX_CHANGED_BLOCK) {
-      const head = numbered(all.slice(a - 1, a + 3), a);
-      const tail = numbered(all.slice(b - 3, b), b - 2);
+      const head = numbered(all.slice(a - 1, a + 3), a, true);
+      const tail = numbered(all.slice(b - 3, b), b - 2, true);
       text = `${head}\n… (${b - a + 1 - 7} more lines)\n${tail}`;
-    } else text = numbered(all.slice(a - 1, b), a);
+    } else text = numbered(all.slice(a - 1, b), a, true);
     return { from, to, text };
   });
-  return blocks;
+  return { blocks, more: ranges.length > blocks.length };
 }
 
 /** The lines an append or prepend added, for the reply. */
 export function addedBlocks(content: string, prepend: string | undefined, append: string | undefined): ChangedBlock[] {
   const marks: { start: number; end: number }[] = [];
-  if (prepend) marks.push({ start: 0, end: prepend.length });
+  // A prepend goes in after a frontmatter block, so it is looked for, not assumed at the top.
+  const at = prepend ? (content.startsWith(prepend) ? 0 : content.indexOf(prepend)) : -1;
+  if (prepend && at >= 0) marks.push({ start: at, end: at + prepend.length });
   if (append) marks.push({ start: content.length - append.length, end: content.length });
   return changedBlocks(content, marks);
 }

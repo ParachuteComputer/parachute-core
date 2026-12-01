@@ -53,6 +53,17 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       expect(refused?.error_type).toBe("invalid_query");
       expect(refused?.field).toBe("lines");
       expect((await c.refused("query-records", { id: path, lines: { from: 5, to: 2 } }))?.error_type).toBe("invalid_lines");
+      // a file tool's words for it are refused with the fix, never read as "the whole record"
+      const fileWords = await c.refused("query-records", { id: path, lines: { offset: 5, limit: 3 } });
+      expect(fileWords?.error_type).toBe("invalid_lines");
+      expect(fileWords?.message).toMatch(/\{from, to\}/);
+      expect((await c.refused("query-records", { id: path, lines: {} }))?.error_type).toBe("invalid_lines");
+      // Line numbers must be the stored body's: with other records inlined they would point an edit at the wrong line.
+      for (const args of [{ lines: { from: 1, to: 3 } }, { find: "line" }]) {
+        const expanded = await c.refused("query-records", { id: path, expand_links: true, ...args });
+        expect(expanded?.error_type).toBe("invalid_query");
+        expect(expanded?.message).toMatch(/expand_links/);
+      }
     } finally {
       await c.close();
     }
@@ -74,7 +85,10 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       expect(three.found.text).toBe("8\t  timeout: 3000,\n--\n18\t  timeout: 3000,\n--\n28\t  timeout: 3000,");
       // within a range of lines
       expect(one(await c.call("query-records", { id: path, find: "timeout", lines: { from: 10, to: 20 } })).found.lines).toEqual([18]);
-      expect(one(await c.call("query-records", { id: path, find: "no such words" })).found).toEqual({ count: 0, lines: [], total: 40, text: "" });
+      const none = one(await c.call("query-records", { id: path, find: "line 1.*" })).found;
+      expect(none).toMatchObject({ count: 0, lines: [], total: 40, text: "" });
+      // nothing found says how find reads its text, so a pattern isn't tried twice
+      expect(none.hint).toMatch(/plain text/);
     } finally {
       await c.close();
     }
@@ -99,6 +113,7 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       want.splice(1, 3);
       expect(r.body).toBeUndefined();
       expect(r.total_lines).toBe(37);
+      expect(r.replaced).toBe(3);
       expect(r.changed).toEqual([
         { from: 2, to: 1, text: "1\tline 1\n2\tline 5" },
         { from: 15, to: 15, text: "14\tconst syncConfig = {\n15\t  timeout: 8000,\n16\tline 19" },
@@ -128,6 +143,14 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       const read = one(await c.call("query-records", { id: path }));
       const overlap = await c.refused("update-record", { id: path, if_updated_at: read.updatedAt, body_edit: [{ from: 10, to: 12, text: "x" }, { old_text: "line 11", new_text: "eleven" }] });
       expect(overlap?.error_type).toBe("content_edit_overlap");
+      // an edit that looks for another edit's result (a file tool applies them in turn) is told the rule
+      const inTurn = await c.refused("update-record", { id: path, force: true, body_edit: [{ old_text: "line 13", new_text: "thirteen" }, { old_text: "thirteen", new_text: "13" }] });
+      expect(inTurn?.error_type).toBe("content_edit_not_found");
+      expect(inTurn?.message).toMatch(/as it was before this call/);
+      // two records in one call: the second can't apply, so the first isn't changed either
+      const other = await seeded(c, "atomic-b");
+      const batch = await c.refused("update-record", { records: [{ id: path, force: true, body_edit: [{ old_text: "line 13", new_text: "thirteen" }] }, { id: other.path, force: true, body_edit: [{ from: 2, text: "two" }] }] });
+      expect(batch?.error_type).toBe("precondition_required");
       expect(one(await c.call("query-records", { id: path })).body).toBe(BODY);
     } finally {
       await c.close();
@@ -143,6 +166,22 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       const body = one(await c.call("query-records", { id: path })).body as string;
       expect(body.match(/timeout: 5000/g)?.length).toBe(3);
       expect(body).not.toContain("3000");
+      expect(r.replaced).toBe(3);
+      // more places than the reply shows: it says how many changed and that the list was cut
+      const many = `line-edit/${runId("many")}`;
+      await c.call("create-record", { path: many, body: Array.from({ length: 300 }, (_, i) => (i % 3 === 0 ? `row ${i} old` : `row ${i}`)).join("\n") + "\n" });
+      const cut = await c.call("update-record", { id: many, force: true, body_edit: [{ old_text: " old", new_text: " new", replace_all: true }] });
+      expect(cut.replaced).toBe(100);
+      expect(cut.changed.length).toBeLessThan(100);
+      expect(cut.changed_more).toBe(true);
+      // a long line is cut short in the reply (it would bring a one-line body back whole); a lines read still has it all
+      const wide = `line-edit/${runId("wide")}`;
+      await c.call("create-record", { path: wide, body: `short\n${"word ".repeat(2000)}end\nlast\n` });
+      const w = await c.call("update-record", { id: wide, force: true, body_edit: [{ old_text: "short", new_text: "brief" }] });
+      expect(w.changed[0].text.length).toBeLessThan(800);
+      expect(w.changed[0].text).toMatch(/more characters/);
+      expect(one(await c.call("query-records", { id: wide, find: "end" })).found.text.length).toBeLessThan(800);
+      expect(one(await c.call("query-records", { id: wide, lines: { from: 2, to: 2 } })).lines.text.length).toBeGreaterThan(10000);
       // 0.8's shape, one {old_text, new_text}: still an edit, and it answers with its changed line too
       const old = await c.call("update-record", { id: path, force: true, body_edit: { old_text: "line 1\n", new_text: "LINE 1\n" } });
       expect(old.changed).toEqual([{ from: 1, to: 1, text: "1\tLINE 1\n2\tline 2" }]);
@@ -173,6 +212,28 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
     }
   });
 
+  test("a line range can add lines without retyping one, keeps a record's own line endings, and a list sent as a string is read", async () => {
+    const c = await mcp("write");
+    try {
+      const { path, updatedAt } = await seeded(c, "insert");
+      // to = from - 1: nothing replaced, the text goes in before line `from`
+      const r = await c.call("update-record", { id: path, if_updated_at: updatedAt, body_edit: [{ from: 3, to: 2, text: "a new line" }] });
+      expect(r.total_lines).toBe(41);
+      expect(r.changed).toEqual([{ from: 3, to: 3, text: "2\tline 2\n3\ta new line\n4\tline 3" }]);
+      // a client that sends the list as a JSON string (small models do) is read, not refused for its shape
+      const s = await c.call("update-record", { id: path, force: true, body_edit: JSON.stringify([{ old_text: "a new line", new_text: "a newer line" }]) });
+      expect(s.changed[0].text).toContain("a newer line");
+      // a record kept with \r\n line endings: lines are shown without the \r, and a line edit keeps the ending
+      const crlf = `line-edit/${runId("crlf")}`;
+      const made = await c.call("create-record", { path: crlf, body: "a\r\nb\r\nc\r\n" });
+      expect(one(await c.call("query-records", { id: crlf, lines: { from: 1, to: 2 } })).lines.text).toBe("1\ta\n2\tb");
+      await c.call("update-record", { id: crlf, if_updated_at: made.updatedAt, body_edit: [{ from: 2, text: "B" }] });
+      expect(one(await c.call("query-records", { id: crlf })).body).toBe("a\r\nB\r\nc\r\n");
+    } finally {
+      await c.close();
+    }
+  });
+
   test("an append answers with the lines it added, and an edit records its writer", async () => {
     const c = await mcp("write");
     try {
@@ -181,6 +242,15 @@ describe.skipIf(!is09)("a record by line over MCP", () => {
       expect(r.body).toBeUndefined();
       expect(r.total_lines).toBe(42);
       expect(r.changed).toEqual([{ from: 41, to: 42, text: "40\tline 40\n41\tline 41\n42\tline 42" }]);
+      // a prepend goes in after a frontmatter block; the reply shows where it landed
+      const fm = `line-edit/${runId("fm")}`;
+      await c.call("create-record", { path: fm, body: "---\na: 1\n---\nfirst\n" });
+      const pre = await c.call("update-record", { id: fm, prepend: "PRE\n" });
+      const stored = one(await c.call("query-records", { id: fm })).body as string;
+      const at = stored.split("\n").indexOf("PRE") + 1;
+      expect(at).toBeGreaterThan(0);
+      expect(pre.changed[0].from).toBe(at);
+      expect(pre.changed[0].text).toContain(`${at}\tPRE`);
       const plain = await c.call("update-record", { id: path, force: true, fields: { seen: true } });
       const edited = await c.call("update-record", { id: path, force: true, body_edit: [{ old_text: "line 41", new_text: "line forty-one" }] });
       expect(typeof edited.lastUpdatedVia).toBe("string");
@@ -232,6 +302,9 @@ describe.skipIf(!is09)("a record by line over REST", () => {
     expect(bad.status).toBe(400);
     expect(bad.body.error_type).toBe("invalid_lines");
     fp("line-edit/rest.lines.refused", { status: bad.status, type: bad.body.error_type });
+    const expanded = await api.get(`/records/${made.body.id}?lines=1-3&expand_links=true`);
+    expect(expanded.status).toBe(400);
+    expect(expanded.body.error_type).toBe("invalid_query");
   });
 
   test("PATCH takes a list of edits, all or none, and answers with the changed lines beside the body", async () => {
