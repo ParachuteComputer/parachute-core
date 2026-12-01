@@ -1,6 +1,6 @@
 /**
  * What a person says about their vaults, for their AI (T-476 several vaults): which one is main, and one line on what
- * each is for. Kept with the person's account on this hub (`vault_words`, migration 25) and repeated by the account
+ * each is for. Kept with the person's account on this hub (`vault_words`, hub-db.ts ensureVaultWords: no schema bump) and repeated by the account
  * door in its connect brief and in `list-vaults` (account-mcp.ts `briefRows`).
  *
  * `GET|PUT /account/vaults/<v>/brief` is how Parachute tells the hub. Who may say the words ({@link personFor}): the
@@ -18,7 +18,6 @@
 import type { Database } from "bun:sqlite";
 import { LABEL_MAX, cleanLabel } from "./account-brief.ts";
 import { ACCOUNT_SELF_ADMIN_SCOPE, ACCOUNT_SELF_WRITE_SCOPE } from "@openparachute/door-contract";
-import { buildAccountConnectionGrant } from "./account-mcp.ts";
 import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { personLevelOnVault } from "./key-level.ts";
@@ -120,7 +119,8 @@ async function personFor(req: Request, db: Database, vault: string, issuers: rea
   const writes = scopes.includes(`vault:${vault}:write`) || scopes.includes(`vault:${vault}:admin`);
   const why =
     // anything that opens the account door is what an AI holds on the one address, whatever else it carries
-    buildAccountConnectionGrant(scopes) !== null || scopes.some((s) => s.startsWith("account:"))
+    // (every scope that opens it is an `account:` scope: door-contract scopes.ts; host admin was let through above)
+    scopes.some((s) => s.startsWith("account:"))
       ? "this is a connection to the account door"
       : // an OAuth sign-in is a key row too, the person's Parachute among them, so the test is how the token was made
         via !== null && MADE_FOR_ANOTHER.has(via)
