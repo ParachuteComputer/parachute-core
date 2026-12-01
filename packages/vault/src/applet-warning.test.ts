@@ -35,6 +35,22 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     expect(appletWarning(record(manifest))).toBeNull();
   });
 
+  // T-476 appletkit: in two eval runs, Haiku sent 1 applet in 20 with its code escaped twice (the body as stored
+  // began `import … from \"react\";\nimport …`, one line). The door took it silently and the app couldn't compile it.
+  test("code that arrived escaped twice is named; real code that holds \\n in a string is not", () => {
+    const m = { contract: 2, id: "week", name: "Week" };
+    const twice = 'import { useState } from \\"react\\";\\nimport { Page } from \\"parachute\\";\\n\\nexport default function Week() { return <Page title=\\"Week\\" />; }';
+    expect(twice).not.toContain("\n");
+    expect(appletProblems(record(m, { content: twice })).join(" | ")).toMatch(/escaped twice[\s\S]*real line breaks/);
+    expect(appletWarning(record(m, { content: twice }))?.code).toBe("applet_manifest");
+    // real code: line breaks, and a string that holds the two characters
+    const real = 'import { Page } from "parachute";\nconst text = "one\\nexport two";\nexport default function A() { return <Page title={text} />; }\n';
+    expect(appletProblems(record(m, { content: real }))).toEqual([]);
+    // one real line with no escaped break is small code, not a mistake; an HTML applet is never read this way
+    expect(appletProblems(record(m, { content: 'export default function A() { return null; }' }))).toEqual([]);
+    expect(appletProblems(record(m, { extension: "html", content: "<p>a\\nimport b</p>" }))).toEqual([]);
+  });
+
   test("html and jsx are code too; a record without the tag is never looked at", () => {
     const m = { contract: 2, id: "seeds", name: "Seeds" };
     expect(appletProblems(record(m, { extension: "html" }))).toEqual([]);

@@ -130,6 +130,16 @@ vault's folders without paging every note (#188).
 **For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
 Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
 
+**An AI building an applet is handed the parts, and what to build each ask with.** The applet recipe (the
+`pages-and-applets` skill, and `docs {topic: "build/make-an-applet"}`) gains "Make it look like Parachute": for each
+thing people ask for (a status tag, big numbers, a progress bar, a board, a form, "make it blue"), the part of the
+app's kit that draws it, and that the look is the person's. Beside it are the kit's whole catalogue
+(`applet-parts.md`, `docs {topic: "build/components"}`: every part, when to use it, its props, an example; copied
+from the app, which makes it from the kit) and three whole applets to copy from (`applet-examples.md`,
+`docs {topic: "build/applet-examples"}`). Ten applet asks to Sonnet and Haiku broke one of the app's design rules
+in 14 of 20 applets before and 3 of 20 after. A write whose applet code arrived escaped twice (one line, its line
+breaks the two characters `\n`) now answers with the `applet_manifest` warning, which says so.
+
 ## 0.9.0-pre.2
 
 No schema number moves (hub.db stays 24): going back to 0.9.0-pre.1 is code-only (docs/UPGRADE-0.9.md). On the way
