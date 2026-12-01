@@ -35,8 +35,10 @@ export interface AppletRecordLike {
 const line = (x: unknown, max: number): boolean => typeof x === "string" && !/[\n\t]/.test(x) && x.trim().length > 0 && [...x.trim()].length <= max;
 const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
-/** A module's code whose line breaks are the two characters `\n` and never a real one: it was made a JSON string twice. */
-export const doubleEscaped = (code: string) => !code.trim().includes("\n") && /\\n\s*(?:import|export|const|type|function)\b/.test(code);
+/** A module's code whose line breaks are the two characters `\n` and never a real one: it was made a JSON string twice.
+ *  Only when its first statement, an import, ends `;` and then those two characters: a minified bundle is one line too,
+ *  and may hold them in a string or a regular expression further in. */
+export const doubleEscaped = (code: string) => !code.trim().includes("\n") && /^\s*import\b[^;]{0,400};\\n/.test(code);
 
 /** What keeps the app from running this record as an applet, in words; empty when nothing does, or it isn't one. */
 export function appletProblems(r: AppletRecordLike): string[] {
@@ -101,8 +103,9 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   return {
     code: "applet_manifest",
     message:
-      `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record, ` +
-      "sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone).",
+      `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record` +
+      // the advice about the manifest only when something of the manifest is wrong
+      (problems.some((p) => !p.startsWith("the body")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
     problems,
   };
 }

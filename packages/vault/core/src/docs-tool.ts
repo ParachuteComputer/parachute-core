@@ -22,8 +22,8 @@
  * most 64 of them, each read up to 200 KB. When the site can't be read, the last copy answers, else a small offline
  * copy bundled here (the fix pages and the list), marked as such.
  *
- * Pure apart from `fetch` (injected for tests), and imports only text (build-recipes.ts), so the cloud door builds the
- * same tool.
+ * Pure apart from `fetch` (injected for tests), and imports only text (build-recipes.ts, and applet-parts.generated.ts,
+ * the app's parts catalogue as one string), so the cloud door builds the same tool.
  */
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
 import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";

@@ -137,8 +137,10 @@ app's kit that draws it, and that the look is the person's. Beside it are the ki
 (`applet-parts.md`, `docs {topic: "build/components"}`: every part, when to use it, its props, an example; copied
 from the app, which makes it from the kit) and three whole applets to copy from (`applet-examples.md`,
 `docs {topic: "build/applet-examples"}`). Ten applet asks to Sonnet and Haiku broke one of the app's design rules
-in 14 of 20 applets before and 3 of 20 after. A write whose applet code arrived escaped twice (one line, its line
-breaks the two characters `\n`) now answers with the `applet_manifest` warning, which says so.
+in 14 of 20 applets before, and in 2 of 20 with this and the docs site's matching pages (a `docs` call reads the
+site first, so the site's pages carry the same text). In each run one more applet didn't compile: its code had
+arrived escaped twice (one line, its line breaks the two characters `\n`). A write like that now answers with the
+`applet_manifest` warning, which says so.
 
 ## 0.9.0-pre.2
 

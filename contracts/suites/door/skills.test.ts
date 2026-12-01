@@ -277,7 +277,7 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     expect(applet).toContain("(applet-examples.md)");
     const parts = await file("applet-parts.md");
     for (const part of ["Page", "List", "Drawer", "Fields", "when"]) expect(parts, part).toContain(`### ${part}\n`);
-    expect(parts).toContain("**Use it for.**");
+    expect(parts).toContain("**When.**");
     expect(await file("applet-examples.md")).toMatch(/## 3\. /);
     const guideUri = skills[0].resources.find((r: any) => r.uri.endsWith("/SKILL.md")).uri;
     const guide = (await modern("read", "resources/read", { uri: guideUri })).result.contents[0].text as string;

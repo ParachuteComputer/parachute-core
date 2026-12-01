@@ -14,7 +14,8 @@ const [app, flag] = process.argv.slice(2);
 if (!app || !existsSync(join(app, "docs", "COMPONENTS.md"))) { console.error("usage: bun scripts/sync-applet-parts.ts <a checkout of ParachuteComputer/parachute> [--check]"); process.exit(2); }
 const OUT = join(import.meta.dirname, "..", "packages", "vault", "core", "src", "applet-parts.generated.ts");
 const sha = execFileSync("git", ["-C", app, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-const blob = (p: string) => `https://github.com/ParachuteComputer/parachute/blob/${sha}/docs/${p}`;
+// links name the branch the catalogue lives on (they open its page as it is now, which may be newer than this copy)
+const blob = (p: string) => `https://github.com/ParachuteComputer/parachute/blob/next/docs/${p}`;
 
 /** The app's page as an AI reads it here: no title (the channel gives one), no pictures or notes for the page's
  *  editors, and links to the app's other files as addresses that open. */
@@ -23,6 +24,8 @@ export function forCore(md: string): string {
     .replace(/^# .*\n+/, "")
     .replace(/^<!--[\s\S]*?-->\n+/m, "")
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
+    // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
+    .replace(/^## Adding a part\n[\s\S]*$/m, "")
     .replace(/\]\((?!https?:|#)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
     .trim() + "\n";
 }

@@ -252,7 +252,7 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 | a table | \`Table\`. |
 | a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
 | tabs, filters | \`Tabs\`. |
-| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. |
+| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variable on a wrapper of yours (\`<div style={{ "--accent": "#2f5470" }}>\`): the parts inside follow it, and nothing else is restyled by hand. |
 
 Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field holds it is
 \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,
@@ -333,7 +333,7 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | Part | Props |
 |---|---|
 | \`<Page title onRefresh>\` | the screen. \`onRefresh\` is your load function: pull down to read again |
-| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, glyph?, check?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`check: false\` an empty circle to tick and \`true\` a tick. A row with \`onPress\` is a button |
+| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, under?, glyph?, check?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`under\` words across its foot for what wants the person ("Overdue"), \`check: false\` an empty circle to tick and \`true\` a tick. A row with \`onPress\` is a button |
 | \`<Field label placeholder? action onAction />\` | one line to write on, with its button: \`onAction(text)\` on the button or Enter. It clears itself after |
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
@@ -429,12 +429,16 @@ export default function Projects() {
   const save = async (field: string, value: unknown) => {
     if (!open) return;
     try {
-      await vault.updateRecord(open.id, { if_updated_at: open.updatedAt, fields: { [field]: value } });
+      // the saved record comes back: keep it, so the next change carries its new updatedAt
+      const saved: Project = await vault.updateRecord(open.id, { if_updated_at: open.updatedAt, fields: { [field]: value } });
+      setProjects((all) => (all ?? []).map((p) => (p.id === saved.id ? { ...p, ...saved, fields: { ...p.fields, [field]: value } } : p)));
       toast("Saved");
-    } catch {
-      toast("Not saved: it changed somewhere else", { error: true });
+    } catch (e) {
+      const elsewhere = (e as { status?: number }).status === 409;
+      toast(elsewhere ? "Not saved: it changed somewhere else" : "Not saved: try again", { error: true });
+      if (elsewhere) await load();
+      throw e; // Fields puts the old value back
     }
-    await load();
   };
   return (
     <Page title="Projects" onRefresh={load} wide>
@@ -485,10 +489,12 @@ export default function Runs() {
       .then((found: Run[]) => { setRuns(found); setError(null); }, setError);
   useEffect(() => { ready().then(load); }, []);
   const add = async () => {
+    if (!draft.date) { toast("Pick a date first", { error: true }); return; }
     if (!draft.km || draft.km <= 0) { toast("Add a distance first", { error: true }); return; }
     setBusy(true);
     try {
-      await vault.createRecord({ path: \`Runs/\${draft.date} \${when.stamp(Date.now()).slice(11)}\`, body: "", fields: { date: draft.date, km: draft.km, felt: draft.felt } });
+      // a name of its own for each: the run's day, then this moment to the second
+      await vault.createRecord({ path: \`Runs/\${draft.date} at \${when.path(Date.now(), true).slice(11)}\`, body: "", fields: { date: draft.date, km: draft.km, felt: draft.felt } });
       toast("Logged");
       setDraft({ date: today(), km: null, felt: "ok" });
     } catch {

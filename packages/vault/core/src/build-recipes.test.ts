@@ -44,11 +44,12 @@ describe("the applet recipe's parts and examples", () => {
   test("the catalogue is the app's, copied: every part with when to use it, and how a part is added", () => {
     expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{40}$/);
     expect(APPLET_PARTS).toContain("## Find a part");
-    expect(APPLET_PARTS).toContain("## Adding a part");
+    // what is for the app's own maintainers stays in the app
+    expect(APPLET_PARTS).not.toContain("## Adding a part");
     for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "when", "useSaved"]) {
       const at = APPLET_PARTS.indexOf(`### ${part}\n`);
       expect(at, part).toBeGreaterThan(0);
-      expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**Use it for.**");
+      expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");
     }
     // nothing for the page's editors, and no picture an AI can't see
     expect(APPLET_PARTS).not.toMatch(/<!--|!\[/);
