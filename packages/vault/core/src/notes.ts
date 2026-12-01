@@ -1749,7 +1749,8 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
  * existing filter conditions, which reference `n.*`, compose unchanged
  * against the join). `group_by: "folder"` groups by the first part of the
  * note's path (a note outside any folder is the null group; "House" and
- * "house" are one group). Any other `group_by` value must be a declared
+ * "house" are one group); with a `pathPrefix` ending in "/", by the folder
+ * one step below that folder, named in full (a note right in it is null). Any other `group_by` value must be a declared
  * `indexed: true` metadata field — reuses `requireIndexedField`, the same
  * FIELD_NOT_INDEXED contract `metadata` operator queries and `order_by`
  * use — and groups by its generated `meta_<field>` column.
@@ -1841,7 +1842,13 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
     // The first part of a note's path ("House/Paint/Kitchen" → "House"). A note with no folder (no "/" past its first
     // character, or no path) collects into the null group. Folders match without regard to case, as `path_prefix`
     // does: "house" and "House" are one group, named as one of its notes spells it.
-    const top = "CASE WHEN instr(n.path, '/') > 1 THEN substr(n.path, 1, instr(n.path, '/') - 1) END";
+    // Under a folder (`path_prefix` ending in "/", T-476): the folder one step below it, named in full
+    // ("Notion/Wren's notes/Meetings" under "Notion/Wren's notes/"); a note right in it is the null group. The prefix's
+    // length is in code points, as SQLite's substr counts them; it is a number, so it is written into the statement.
+    const under = opts.pathPrefix && opts.pathPrefix.endsWith("/") ? [...opts.pathPrefix].length : 0;
+    const top = under
+      ? `CASE WHEN instr(substr(n.path, ${under + 1}), '/') > 1 THEN substr(n.path, 1, ${under} + instr(substr(n.path, ${under + 1}), '/') - 1) END`
+      : "CASE WHEN instr(n.path, '/') > 1 THEN substr(n.path, 1, instr(n.path, '/') - 1) END";
     groupExpr = `lower(${top})`;
     keyExpr = `MIN(${top})`;
     fromClause = "FROM notes n";

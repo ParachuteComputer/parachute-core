@@ -358,3 +358,26 @@ describe("aggregateNotes — group_by folder (T-476: a folder list that does not
     ]);
   });
 });
+
+describe("aggregateNotes — group_by folder under a folder (T-476 demo snag 6: an import's folders, not one folder)", () => {
+  it("with path_prefix a folder, groups by the folder one step below it, named in full; notes right in it are the null group", async () => {
+    await store.createNote("a", { path: "Notion/Wren's notes/Meetings/2026-10-07 Kickoff" });
+    await store.createNote("b", { path: "Notion/Wren's notes/Meetings/2026-10-21 Bench test" });
+    await store.createNote("c", { path: "Notion/Wren's notes/Projects/Creek Sensors/Notes" });
+    await store.createNote("d", { path: "Notion/Wren's notes/Home" });
+    await store.createNote("e", { path: "House/Wifi" });
+    expect(aggregateNotes(db, { pathPrefix: "Notion/", aggregate: { group_by: "folder", op: "count" } })).toEqual([
+      { group: "Notion/Wren's notes", value: 4 },
+    ]);
+    expect(aggregateNotes(db, { pathPrefix: "notion/wren's notes/", aggregate: { group_by: "folder", op: "count" } })).toEqual([
+      { group: null, value: 1 },
+      { group: "Notion/Wren's notes/Meetings", value: 2 },
+      { group: "Notion/Wren's notes/Projects", value: 1 },
+    ]);
+    // without a prefix, as before: the top folders
+    expect(aggregateNotes(db, { aggregate: { group_by: "folder", op: "count" } })).toEqual([
+      { group: "House", value: 1 },
+      { group: "Notion", value: 4 },
+    ]);
+  });
+});
