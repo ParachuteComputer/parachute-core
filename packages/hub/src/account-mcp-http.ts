@@ -28,6 +28,7 @@ import {
   type AccountMcpPrincipal,
   type AccountToolContext,
   AccountToolError,
+  briefRows,
   buildAccountConnectionGrant,
   toolsForPrincipal,
 } from "./account-mcp.ts";
@@ -43,6 +44,7 @@ import { validateAccessToken } from "./jwt-sign.ts";
 import { KEY_NAME_RE, type KeyClaim } from "./keys.ts";
 import { mcpToolErrorLine } from "./mcp-error-log.ts";
 import { accountDocs, withRefusalDocs } from "./docs-links.ts";
+import { accountBrief } from "./account-brief.ts";
 import {
   NostrHttpAuthError,
   type NostrReplayCache,
@@ -374,16 +376,13 @@ async function listedTools(
   return [...hub, ...vault];
 }
 
-function instructions(): string {
-  return (
-    "The Parachute hub account MCP — one connection across the vaults this key or token can use. " +
-    "Hub-native: list-vaults, create-vault (owner / account write), grant-access / revoke-access / " +
-    "list-access / invite-to-vault / take-back-invite (if you can admin a vault). Everything else is the vault MCP catalog, live-listed, " +
-    "with a `vault` selector injected (omit on query-records to fan out; required on every other vault tool). " +
-    "The vault-shaped catalog is a union of what SOME covered vault supports at the highest verb this " +
-    "connection holds — a listed tool may be Unknown against a different vault where this connection " +
-    "holds a lower verb. tools/list hides tools you cannot call on any covered vault."
-  );
+/**
+ * The connect brief (T-476 several vaults): which vaults this connection reaches, which is the person's main one,
+ * which other people read, and where a thing goes when nobody said (account-brief.ts). It replaces a paragraph about
+ * tool plumbing, which is in each tool's own description. Built from the same rows as `list-vaults`.
+ */
+function instructions(ctx: AccountToolContext): string {
+  return accountBrief(briefRows(ctx));
 }
 
 async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<JsonRpcMessage> {
@@ -399,7 +398,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "parachute-account", version: "0.1.0" },
-          instructions: instructions(),
+          instructions: instructions(ctx),
         });
       }
       case "tools/list":

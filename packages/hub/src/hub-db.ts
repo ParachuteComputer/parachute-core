@@ -983,6 +983,7 @@ export function migrate(db: Database): void {
   ensureKeys(db);
   ensureGrantGenerations(db);
   ensureSharing(db);
+  ensureVaultWords(db);
 }
 
 /**
@@ -1022,6 +1023,34 @@ export function ensureSharing(db: Database): void {
     `);
     const cols = db.query("PRAGMA table_info(users)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "display_name")) db.exec("ALTER TABLE users ADD COLUMN display_name TEXT");
+  }).immediate();
+}
+
+/**
+ * Several vaults (T-476; vault-words.ts): what a person says about their vaults, for their AI. Not a numbered
+ * migration, for the same reason as `keys` and `share_invites`: it is additive, an older hub ignores it, and hub.db
+ * keeps schema 24 so the 0.8 takeover's code-only rollback still opens it.
+ *
+ *   vault_words          one row per (person, vault)
+ *     label              one line in their own words on what the vault is for
+ *     main               marks the one vault where a thing of theirs goes when nobody said where
+ *
+ * The account door's connect brief and list-vaults repeat both. A hint, never authority: the door calls a vault main
+ * only when nobody else is in it, and nothing here opens or closes a vault. Idempotent at every open.
+ */
+export function ensureVaultWords(db: Database): void {
+  if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_words'").get()) return;
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_words (
+        user_id TEXT NOT NULL,
+        vault_name TEXT NOT NULL,
+        label TEXT,
+        main INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, vault_name)
+      );
+    `);
   }).immediate();
 }
 
