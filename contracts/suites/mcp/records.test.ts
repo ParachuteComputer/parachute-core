@@ -66,7 +66,7 @@ describe("mcp/records", () => {
     expect(made.map((x: any) => x.path).sort()).toEqual([a, b].sort());
 
     const read = one(await c.call("query-records", { id: a }));
-    const changed = await c.call("update-record", { id: a, body_edit: { old_text: "start", new_text: "begin" }, fields: { k: 1 }, if_updated_at: read.updatedAt });
+    const changed = await c.call("update-record", { id: a, body_edit: { old_text: "start", new_text: "begin" }, fields: { k: 1 }, if_updated_at: read.updatedAt, include_body: true });
     expect(changed.body).toBe(`begin, then [[${b}]]`);
     expect(changed.fields).toEqual({ k: 1 });
 

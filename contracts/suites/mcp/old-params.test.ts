@@ -173,7 +173,9 @@ describe("mcp/old-params", () => {
     const listed = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, Object.keys((t.inputSchema as any).properties ?? {})]));
     const also: Record<string, string[]> = {
       "create-record": WRITE_TOOLS["create-note"]!,
-      "update-record": WRITE_TOOLS["update-note"]!,
+      // T-476: update-record says `include_body`, as query-records does (changes-0.9.json names the rename for "the
+      // record tools"; update-record had been left out). `include_content` is still taken there, counted as old.
+      "update-record": WRITE_TOOLS["update-note"]!.map((p) => (p === "include_content" ? "include_body" : p)),
     };
     for (const [tool, params] of [...Object.entries(WRITE_TOOLS), ...Object.entries(also)]) {
       const help = await c.call("vault-info", { help: tool });

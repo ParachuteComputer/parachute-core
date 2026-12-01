@@ -295,7 +295,8 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
       expect(made.tags).toContain("applet");
       expect(made.extension).toBe("tsx");
       const changed = await writer.call("update-record", { id: made.id, if_updated_at: made.updatedAt, body_edit: { old_text: "Nothing open.", new_text: "All done." } });
-      expect(changed.body).toContain("All done.");
+      // T-476: an edit over MCP answers with the changed lines, not the whole body.
+      expect(changed.changed[0].text).toContain("All done.");
       expect(changed.warnings).toBeUndefined();
       await writer.call("delete-record", { id: made.id });
     } finally {
