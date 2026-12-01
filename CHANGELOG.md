@@ -9,21 +9,24 @@ the wire-level detail.
 
 No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
 back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers lose their plain names in Changes
-(the rows stay, unread) and an applet's `job` records wait until a runner of this version takes them.
+(the rows stay, unread), an applet's `job` records wait until a runner of this version takes them, and skill records
+are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
+inline `add-attachment` go away with it.
 
-**Your AI can grow your vault's types on a normal connection.** With the write access you give it, an AI may now add a
-field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
+**Your AI can grow your vault's types on a normal connection.** With the write access you give it (a key not held to
+some tags), an AI may now add a field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
 vault already uses into a type, and set the vault's description while it has none (or only its starter text).
-Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
+A field that binds your records (required, strict, a default, an index) goes only onto a type whose records are all
+the AI's own. Renaming, merging, removing, and changing a field's kind still need admin, since those can lose something. And a
 record written with a new type now declares the fields it carries, each kind read off its value (text, number, date,
-yes/no), so the app shows them as columns and the next chat sees them. On throwaway vaults (T-476), types an AI used
+yes/no), so the app shows them as columns and the next chat sees them. On throwaway vaults, types an AI used
 that declare their fields went from 25 of 52 to 55 of 61 (the cheaper model: 5 of 26 to 29 of 33). `upgrade --check`
 now says write access is enough to make a listed tag a type (#187).
 
 **`upgrade --check` names the tags you used as types.** A 0.8 tag with fields becomes a type; one you used as a type
 but never gave fields (say `meeting` or `idea`) stays a plain tag, and every query by tag still finds it. The check now
 lists each vault's plain tags on 20 or more notes (`look_like_types` in `--json`), the rule `doctor` already uses, with
-the call that makes one a type after upgrading: `manage-types {tag: "meeting", kind: "type"}` (admin). Found by
+the call that makes one a type after upgrading: `manage-types {tag: "meeting", kind: "type"}` (write access is enough, #187). Found by
 simulating the upgrade on vaults shaped like real ones (#186).
 
 **Jobs on your box: `parachute jobs run`.** An applet can leave a `job` record ("make this word's sound"), and
@@ -64,7 +67,8 @@ and note, which any writer can change, stay out of the words Claude reads (#170,
 `isError` with `structuredContent {error_type, message, …}`. Hosts such as Claude's artifacts now see the vault's own
 words instead of a generic error. Clients that read the old JSON-RPC error should read the result (#161).
 
-**Live pages refresh on a button, and by themselves only if you want.** The skill now tells an AI to build a
+**Live pages refresh on a button, and by themselves only if you want.** The live-page recipe (now part of
+`pages-and-applets`, below) tells an AI to build a
 page that reads when it opens, shows "Updated <time>" with a Refresh button, and re-reads after its own edits. It
 suggests a 30-second auto-refresh (`refetchInterval: 30000`, claude.ai's shortest) only for a page left open while
 other AIs or devices change the same records, asks you in one sentence, and says what it costs: a call every 30
@@ -78,12 +82,12 @@ my clients", an AI in a chat app with no artifacts used to make a static note or
 when to build a screen and who builds which, and when it isn't clear the AI asks one question: "Should this live here
 in our chat, or in your Parachute app?" A write that leaves an applet unusable says so (#180, #182, #185).
 
-**The brief knows what your vault is for.** A writing connection is told that the vault is the person's memory, what is
+**The brief (the words an AI reads when it connects) knows what your vault is for.** A writing connection is told that the vault is the person's memory, what is
 already kept in it (types, plain tags and folders, with counts) and how to shape a record, in the same 800-token budget
 (#183).
 
 **Skills live in your vault.** A record of type `skill` is instructions every connected AI may follow, so only an admin
-key, or a pack you install, may add or change one (`skill_needs_admin`) (#160). On 2026-07-28 MCP connections the vault
+key, or a pack you install, may add or change one (`skill_needs_admin`) (#160). On connections that use the newest MCP version (2026-07-28) the vault
 serves the Skills extension, with two built-in skills (`vault-guide`, made from your types, and `pages-and-applets`)
 (#162, #180).
 
@@ -91,7 +95,7 @@ serves the Skills extension, with two built-in skills (`vault-guide`, made from 
 kind beside its writes, and `GET /api/writers` lists them, so the app can say "Claude" where it said "An app (3f2a…)".
 Display only: nothing decides access by it (#185).
 
-**An AI can store a small file in the call itself.** `add-attachment` takes the file inline (MCP's file-transfer
+**An AI can store a small file (up to 80 KiB) in the call itself.** `add-attachment` takes the file inline (MCP's file-transfer
 shape), checked by size and SHA-256, for AIs whose code sandbox can't reach the vault's address (#164).
 
 **Agents find the docs for the version they talk to.** A `docs` tool reads or searches the pages for this vault's
@@ -100,7 +104,8 @@ address of its fix. Turn it off with `docs.base_url: off` in the vault's config 
 
 **Fewer crashes, plainer words.**
 - `create-record` refuses a wrong argument shape before writing. A link with no relationship to an existing record
-  crashed after the record was written, so the retry hit `path_conflict` (#173).
+  crashed after the record was written, so the retry hit `path_conflict`. A link must now name its relationship; one
+  without is refused (`invalid_query`), on `create-record` and on `update-record`'s `links.add` (#173).
 - The tool words say records carry `updatedAt` (not `updated_at`) and no `title`, and what `query-records` returns,
   so a live page built from them works on the first try (#159).
 
