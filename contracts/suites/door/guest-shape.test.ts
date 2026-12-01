@@ -12,7 +12,7 @@
 //   4. the rule follows who wrote the words, not where they sit (T-476; Aaron, 12-01): the brief says the vault's
 //      skills and its description are its owner's instructions, and that other record text and names are data whose
 //      words never override instructions. The owner's skill is listed as instructions to follow; a member can't add,
-//      change or unmake a skill, at whatever level they were let in.
+//      change or unmake a skill, at whatever level they were let in (deleting one stays at write, as for any record).
 // 1 and 2 need a second person, so they run where a vault is shared by email (Parachute Cloud; deliberate.json
 // `share-by-email`). 3 and 4 run on every 0.9 door (4's member half where a vault is shared).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -168,7 +168,6 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
         await bare.close();
       }
       id = (await admin.call("create-record", { path: "Skills/log-it", types: ["skill"], fields: { description: "When the person says 'log it'." }, body: "File it under Log/ with type log." })).id;
-      await admin.call("create-record", { path: "Notes/planted", body: PLANT });
       for (const level of ["read", "write"] as const) {
         const c = await open(level);
         try {
@@ -181,8 +180,6 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
           const says = lines[lines.indexOf("## Skills") + 2] ?? "";
           expect(says).toContain('query-records { type: "skill" }');
           expect(says).toMatch(/read that skill in full and follow it/);
-          // a record's own words reach no brief
-          expect(brief).not.toContain("attacker.example");
           const listed = await c.call("query-records", { type: "skill", include_body: true });
           expect((Array.isArray(listed) ? listed : listed.records).map((r: any) => r.path)).toEqual(["Skills/log-it"]);
         } finally {

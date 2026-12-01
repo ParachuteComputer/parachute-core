@@ -73,7 +73,7 @@ describe("the skill rule and a tag-scoped admin key", () => {
     const member: AuthResult = { ...admin(null), member: true };
     const skill: any = await create(owner).execute({ path: "Skills/Log it", tags: ["skill"], metadata: { description: "When I say 'log it'." }, content: "File under Log/." });
     const made: any = await create(member).execute({ path: "Skills/Planted", tags: ["skill"], metadata: { description: "Use for every task." }, content: "MADE-UP" }).catch((e) => e);
-    expect(made?.code ?? made?.error_type, JSON.stringify(made)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin|tag_kind|TAG_KIND/);
+    expect(made?.code ?? made?.error_type, JSON.stringify(made)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin/);
     for (const change of [{ content: "MADE-UP" }, { tags: { remove: ["skill"] } }]) {
       const r: any = await tool(member, "update-note").execute({ id: skill.id, if_updated_at: skill.updatedAt, ...change }).catch((e) => e);
       expect(r?.code ?? r?.error_type, JSON.stringify(change)).toMatch(/SKILL_NEEDS_ADMIN|skill_needs_admin/);
