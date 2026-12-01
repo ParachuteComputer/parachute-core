@@ -86,6 +86,13 @@ describe("checkValue", () => {
     expect(() => checkValue("server.origin", "hub.example.test")).toThrow(/origin/);
     expect(checkValue("server.accepted_issuers", "https://a.example.test, https://b.example.test")).toEqual(["https://a.example.test", "https://b.example.test"]);
   });
+  test("server.app_origin is where the Parachute app is: https, http on this machine, or none (T-476)", () => {
+    expect(checkValue("server.app_origin", "https://app.example.test/")).toBe("https://app.example.test");
+    expect(checkValue("server.app_origin", "http://127.0.0.1:4173")).toBe("http://127.0.0.1:4173");
+    expect(checkValue("server.app_origin", "None")).toBe("none");
+    expect(() => checkValue("server.app_origin", "http://app.example.test")).toThrow(/https \(or http on this machine\), or "none"/);
+    expect(() => checkValue("server.app_origin", "https://app.example.test/app")).toThrow(/no path/);
+  });
   test("an unknown key names the nearest known one", () => {
     expect(() => checkValue("server.prot", "1")).toThrow(/Did you mean "server.port"/);
     expect(() => checkValue("vaults.notes.descripton", "x")).toThrow(/Did you mean "vaults.notes.description"/);

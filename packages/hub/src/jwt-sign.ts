@@ -115,6 +115,30 @@ export interface SignedAccessToken {
   expiresAt: string;
 }
 
+/**
+ * The vaults among `scopes` that `sub` reaches as a member: someone the owner let in (`user_vaults.role = 'member'`,
+ * share-invites.ts), who reads and writes there and may not shape the vault (T-476; the vault reads the claim with
+ * core write-stamp.ts `parseMemberClaim`). Signed here, the one place every access token is made, so no mint path can
+ * leave it out; a caller's own `member` in `extraClaims` is dropped.
+ */
+function memberVaults(db: Database, sub: string, scopes: readonly string[], pinned: readonly string[] = []): string[] {
+  // Named in a scope, or the token's vault pin (a bare `vault:write` reaches the pinned vault).
+  const names = [...new Set([...scopes.map((s) => vaultScopeName(s)), ...pinned].filter((n): n is string => typeof n === "string" && n.length > 0))];
+  if (names.length === 0) return [];
+  try {
+    const rows = db
+      .query<{ vault_name: string }, [string]>("SELECT vault_name FROM user_vaults WHERE user_id = ? AND role = 'member'")
+      .all(sub);
+    const member = new Set(rows.map((r) => r.vault_name));
+    return names.filter((n) => member.has(n));
+  } catch (err) {
+    // A hub database from before user_vaults has no members. Any other failure stops the mint: a token signed
+    // without the claim would make an owner of a guest.
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return [];
+    throw err;
+  }
+}
+
 export async function signAccessToken(
   db: Database,
   opts: SignAccessTokenOpts,
@@ -128,11 +152,14 @@ export async function signAccessToken(
   const nowMs = (opts.now?.() ?? new Date()).getTime();
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
+  const { member: _callers, ...extra } = opts.extraClaims ?? {};
+  const memberOf = memberVaults(db, opts.sub, opts.scopes, opts.vaultScope);
   const token = await new SignJWT({
-    ...(opts.extraClaims ?? {}),
+    ...extra,
     scope: opts.scopes.join(" "),
     client_id: opts.clientId,
     vault_scope: opts.vaultScope ?? [],
+    ...(memberOf.length > 0 ? { member: memberOf } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)

@@ -18,6 +18,7 @@
  * Cookie sessions never open this door. Wildcard CORS is correct: nothing
  * here is ambient-auth.
  */
+import { internalRefusal, refusal, refusalResult, unknownToolRefusal } from "./mcp-refusal.ts";
 import type { Database } from "bun:sqlite";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import pkg from "../package.json" with { type: "json" };
@@ -27,6 +28,7 @@ import {
   type AccountMcpPrincipal,
   type AccountToolContext,
   AccountToolError,
+  briefRows,
   buildAccountConnectionGrant,
   toolsForPrincipal,
 } from "./account-mcp.ts";
@@ -41,6 +43,8 @@ import { SERVICES_MANIFEST_PATH } from "./config.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { KEY_NAME_RE, type KeyClaim } from "./keys.ts";
 import { mcpToolErrorLine } from "./mcp-error-log.ts";
+import { accountDocs, withRefusalDocs } from "./docs-links.ts";
+import { accountBrief } from "./account-brief.ts";
 import {
   NostrHttpAuthError,
   type NostrReplayCache,
@@ -60,7 +64,6 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
 
 const PARSE_ERROR = -32700;
 const METHOD_NOT_FOUND = -32601;
-const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
 
 type JsonRpcId = string | number | null;
@@ -304,7 +307,18 @@ function isMcpToolResult(value: unknown): value is { content: unknown[] } {
   );
 }
 
+/** A tools/call, every refusal with `docs` on it (T-476): a vault's carries its own; the door's own gets it here. */
 async function handleToolCall(
+  id: JsonRpcId,
+  params: Record<string, unknown> | undefined,
+  ctx: AccountToolContext,
+): Promise<JsonRpcMessage> {
+  const msg = await callTool(id, params, ctx);
+  const r = (msg as { result?: unknown }).result;
+  return r && typeof r === "object" && (r as { isError?: unknown }).isError === true ? { ...msg, result: withRefusalDocs(r as never, accountDocs()) } as JsonRpcMessage : msg;
+}
+
+async function callTool(
   id: JsonRpcId,
   params: Record<string, unknown> | undefined,
   ctx: AccountToolContext,
@@ -312,27 +326,19 @@ async function handleToolCall(
   const name = typeof params?.name === "string" ? params.name : "";
   const args = (params?.arguments ?? {}) as Record<string, unknown>;
   const hub = toolsForPrincipal(ctx).find((t) => t.name === name);
+  // One way to refuse (./mcp-refusal.ts): every refusal is an isError result with structuredContent
+  // {error_type, message, ...}, never a JSON-RPC error; a vault's own refusal comes back as the vault said it.
   if (hub) {
     try {
       const out = await hub.execute(args, ctx);
       return result(id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
     } catch (err) {
-      if (err instanceof AccountToolError) {
-        return rpcError(id, INVALID_PARAMS, err.message, {
-          error_type: err.errorType,
-          ...err.extra,
-        });
-      }
+      if (err instanceof AccountToolError) return result(id, refusalResult(refusal(err.errorType, err.message, err.extra)));
       return toolCrash(id, name, err);
     }
   }
   const vaultTools = await listVaultModuleTools(ctx);
-  if (!vaultTools.some((t) => t.name === name)) {
-    return result(id, {
-      content: [{ type: "text", text: `Unknown tool: ${name}` }],
-      isError: true,
-    });
-  }
+  if (!vaultTools.some((t) => t.name === name)) return result(id, refusalResult(unknownToolRefusal(name)));
   try {
     const out = await callVaultModuleTool(name, args, ctx);
     if (FAN_OUT_TOOLS.has(name)) {
@@ -341,9 +347,7 @@ async function handleToolCall(
     if (isMcpToolResult(out)) return result(id, out);
     return result(id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
   } catch (err) {
-    if (err instanceof AccountToolError) {
-      return rpcError(id, INVALID_PARAMS, err.message, { error_type: err.errorType, ...err.extra });
-    }
+    if (err instanceof AccountToolError) return result(id, refusalResult(refusal(err.errorType, err.message, err.extra)));
     // The hub's own failure on the way to the vault (unreachable, an unreadable answer). A tool that crashes inside
     // the vault comes back as an isError result, not a throw, and the vault logs that one itself.
     return toolCrash(id, name, err);
@@ -352,12 +356,11 @@ async function handleToolCall(
 
 /**
  * A tool call that threw something other than a refusal (`AccountToolError`): log one line server-side, the same
- * shape the vault logs, never the arguments (audit L6-02), and answer with the in-band isError text as before.
+ * shape the vault logs, never the arguments (audit L6-02), and answer `internal_error` as an isError result.
  */
 function toolCrash(id: JsonRpcId, name: string, err: unknown): JsonRpcMessage {
   console.error(mcpToolErrorLine(name, err, pkg.version));
-  const message = err instanceof Error ? err.message : "Unknown error";
-  return result(id, { content: [{ type: "text", text: `Error: ${message}` }], isError: true });
+  return result(id, refusalResult(internalRefusal(err)));
 }
 
 async function listedTools(
@@ -373,16 +376,13 @@ async function listedTools(
   return [...hub, ...vault];
 }
 
-function instructions(): string {
-  return (
-    "The Parachute hub account MCP — one connection across the vaults this key or token can use. " +
-    "Hub-native: list-vaults, create-vault (owner / account write), grant-access / revoke-access / " +
-    "list-access / invite-to-vault / take-back-invite (if you can admin a vault). Everything else is the vault MCP catalog, live-listed, " +
-    "with a `vault` selector injected (omit on query-records to fan out; required on every other vault tool). " +
-    "The vault-shaped catalog is a union of what SOME covered vault supports at the highest verb this " +
-    "connection holds — a listed tool may be Unknown against a different vault where this connection " +
-    "holds a lower verb. tools/list hides tools you cannot call on any covered vault."
-  );
+/**
+ * The connect brief (T-476 several vaults): which vaults this connection reaches, which is the person's main one,
+ * which other people read, and where a thing goes when nobody said (account-brief.ts). It replaces a paragraph about
+ * tool plumbing, which is in each tool's own description. Built from the same rows as `list-vaults`.
+ */
+function instructions(ctx: AccountToolContext): string {
+  return accountBrief(briefRows(ctx));
 }
 
 async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<JsonRpcMessage> {
@@ -398,7 +398,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "parachute-account", version: "0.1.0" },
-          instructions: instructions(),
+          instructions: instructions(ctx),
         });
       }
       case "tools/list":

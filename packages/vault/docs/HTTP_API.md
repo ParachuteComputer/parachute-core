@@ -68,8 +68,7 @@ That's the whole happy path. Everything else in this doc is detail.
   parse the same query/write params. The table below is the lag list: a
   param is "honored" only when that door's parser reads it. A cloud client
   following this doc without checking the table will hit a silent drop or a
-  400. Precedent for door qualification is the "Wave 1, bun-only" line on
-  attachment tickets below. **Every cloud parity PR that lands or removes a
+  400. **Every cloud parity PR that lands or removes a
   param from this list updates this table.**
 
 Version history is the first self-hosted-first feature tracked in this table.
@@ -562,8 +561,8 @@ the existing `error`/`code`:
 }
 ```
 
-The MCP `query-notes` tool call surfaces the identical `error_type` (via a
-structured JSON-RPC error) for the same cases — see the tool description
+The MCP `query-notes` tool call surfaces the identical `error_type` (as an
+`isError` refusal, "MCP refusals" below) for the same cases — see the tool description
 for `limit`/`offset`/`date_filter`/`search_mode`.
 
 **Structured invalids (400, `error_type: "invalid_search_syntax"`, vault#551).**
@@ -610,13 +609,13 @@ is rewritten for this specific pattern instead of forwarding it verbatim:
 }
 ```
 
-The MCP `query-notes` tool call surfaces the identical `error_type` (via a
-structured JSON-RPC error, `src/mcp-http.ts`).
+The MCP `query-notes` tool call surfaces the identical `error_type` (as an
+`isError` refusal, "MCP refusals" below).
 
 ## Error taxonomy — `error_type` contract table (vault#554, Wave 4)
 
 Every error body an agent or client can receive — REST 4xx/5xx JSON and MCP
-JSON-RPC error `data` — carries a stable `error_type` string, additive to
+refusal's `structuredContent` — carries a stable `error_type` string, additive to
 whatever transport-specific fields already existed (`error`, `code`, HTTP
 status). Structured fields beyond `error_type` follow one vocabulary:
 `field` (which input), `expected`/`got` (what was wrong), `hint` (how to
@@ -625,27 +624,34 @@ fix it), plus error-specific extras (`violations`, `candidates`, ...).
 for humans and may be reworded across releases; `error_type` strings and
 HTTP statuses are wire contract and do not change without a migration.
 
-On MCP, every error below arrives as a JSON-RPC error whose `data` field
-carries the same shape (`src/mcp-http.ts`'s domain-error mapping); on REST,
-as the JSON response body at the listed HTTP status. Where a row lists two
-statuses, REST and MCP intentionally differ only in HTTP-status framing —
-the `error_type` and fields are identical.
+On REST, every error below arrives as the JSON response body at the listed HTTP status; on MCP, as a refusal
+(below) with the same `error_type` and fields. Where a row lists two statuses, REST and MCP intentionally differ only
+in HTTP-status framing.
 
-**MCP human-readable `message` (vault#555 fix 6).** The JSON-RPC `error.message`
-string now ALSO carries the `error_type` token — `"MCP error -32602:
-[schema_validation] schema_validation: 1 strict field violation(s) — ..."`
-— so a string-reading human sees which structured category an error
-belongs to without parsing `data`. (`data.error_type` was always correct;
-this only improves the prose.) This also fixed a real bug: `mcp-http.ts`'s
-domain-error mapping used to read the caught error's `.message` and feed it
-into a fresh `McpError` — the MCP SDK's `McpError` constructor bakes `"MCP
-error <code>: "` into `.message` itself, so an already-formed `McpError`
-(or a message that already carried that prefix) got double-prefixed
-(`"MCP error -32602: MCP error -32602: ..."`). Every domain error is now
-mapped through one function (`mcpDomainError`) that strips a pre-existing
-prefix before adding its own, and an already-formed `McpError` is re-thrown
-unchanged rather than re-wrapped. `data.error_type` fidelity was never
-actually affected by the bug — only the message string could double.
+### MCP refusals: one shape (T-476)
+
+Every refusal of a `tools/call`, on the vault door (`/vault/<name>/mcp`) and the account door (`/account/mcp`, `/mcp`),
+is a normal JSON-RPC result:
+
+```json
+{ "isError": true,
+  "structuredContent": { "error_type": "conflict", "message": "…", "current_updated_at": "…", "record_id": "…", "hint": "…" },
+  "content": [{ "type": "text", "text": "<the same object as JSON>" }] }
+```
+
+- `error_type`: what to branch on (the table below; plus `unknown_tool` for a tool that doesn't exist or isn't offered
+  at the caller's level, and `internal_error` for a crash).
+- `message`: words for a person. It no longer starts with `[error_type]`.
+- every other field the refusal carries, as listed below.
+
+Only the protocol's own errors (bad JSON, an unknown method) are JSON-RPC errors.
+
+**Before this change (core #161, T-476; a meaning change for clients).** A refusal came three ways: a JSON-RPC error with `data.error_type`
+(conflicts, bad queries, schema refusals; `error.message` read `MCP error -32602: [error_type] …`), a normal reply
+whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal, manage-keys' refusals), or an
+`isError` result of bare text (`Unknown tool: x`). A client that reads both: when `result.isError`, read
+`result.structuredContent.error_type` (and `message`); else when there is a JSON-RPC `error`, read
+`error.data.error_type`. A reply's own `error` key is gone from refusals (its words are `message`).
 
 ### Write-path conflicts (optimistic concurrency, path, schema)
 
@@ -708,6 +714,8 @@ actually affected by the bug — only the message string could double.
 | `missing_required_field` | 400 | `field?`, `hint?` | A specific named field is required and absent (e.g. attachment `path`/`mimeType`, storage upload `file`). |
 | `payload_too_large` | 413 | `limit`, `got` | The JSON request body exceeds the 10MB cap on the mutating routes (`POST /notes`, `POST /notes/{id}/attachments`, `PATCH /notes/{idOrPath}`, `PUT /tags/{name}`, `PATCH /vault`). Parallel to `file_too_large` (the 100MB `/upload` cap); use the binary `/upload` path for large attachments. |
 | `tag_scope_violation` | 403 (REST) / forbidden (MCP) | `scoped_tags` | A tag-scoped token attempted a write outside its allowlist. |
+| `skill_needs_admin` | 403 (REST) / -32600 (MCP) | `message`, `hint` | A key without admin, or a member of a shared vault at any level, tried to make, change or unmake a skill (a record of type `skill`, any case). A skill is instructions every connected AI may follow, so only an admin key, or a pack installed with `add-pack`, adds or changes one (T-476). Reading skills needs no admin; deleting one stays at write, as for any record. |
+| `skill_relabel` | 409 (REST) / -32600 (MCP) | `message`, `hint`, `tag`, `records` | A type change would turn records that already exist into skills: a parent that is `skill` or a type under it (`PUT /api/types/:name`, `PUT /api/tags/:name`, `manage-types`), or a rename or merge into one. Admin doesn't lift it: it would make skills of records nobody passed through the skill rule, whoever wrote them. Make the type a kind of skill while it has no records, or add the skill type to each record (T-476). |
 | `internal_error` | 500 | — | An invariant the server expected to hold didn't (e.g. a just-created note not found on immediate re-read). Rare; file an issue if seen. |
 
 ### Vault config (`PATCH /api/vault`)
@@ -717,7 +725,7 @@ actually affected by the bug — only the message string could double.
 | `invalid_audio_retention` | 400 | `field`, `got`, `hint` | `config.audio_retention` isn't one of `keep`, `until_transcribed`, `never`. |
 | `invalid_auto_transcribe` | 400 | `field`, `got`, `hint` | `config.auto_transcribe.enabled` isn't a boolean. |
 | `invalid_search_auto_hybrid` | 400 | `field`, `got`, `hint` | `config.search.auto_hybrid` isn't `true`, `false` or `null`. A `PATCH` body carrying `config.search` from a non-admin is `403 insufficient_scope`. |
-| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` (any value, `null` included) and the token lacks admin for this vault. |
+| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault, unless it sets a description the vault lacks (or replaces only its starter text) with write (T-476). |
 | `tag_scope_violation` | 403 | `scoped_tags` | The token is tag-scoped. Description and config are vault-wide, so a tag-scoped token can't PATCH here at any verb. |
 
 ### Storage upload/serve
@@ -956,9 +964,9 @@ A person's own field names are never renamed (a field called `content` stays `co
   MCP `list-types`; `?include_schema=true` adds each one's fields and parents. **`GET /api/types/{name}`** (or
   `?name=`) — one in full, as `list-types {name}`. **`PUT` / `DELETE /api/types/{name}`**, `POST /api/types/merge`
   and `POST /api/types/{name}/rename` are `/api/tags`' writes under the new name, and need `vault:admin`, with one
-  exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and add fields to a
-  type the same credential made, as MCP `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}`
-  stays admin.
+  exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and widen any type
+  (a field, values added to a field's list, a description it lacks, a plain tag in use made a type), as MCP
+  `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}` stays admin.
   `/api/tags` keeps its 0.8 shape (no `kind`) through 0.9.
 
 **`/api/notes` is leaving.** It answers as before through 0.9, and every answer (success or error) carries
@@ -1644,7 +1652,7 @@ Imported history appears in existing version lists with `origin: "git-import"` a
 
 `GET /vault/{name}/api/notes/{idOrPath}/imports/{import_ix}` reads a retained imported observation. Paths use the same URL encoding and tag-scope checks as `/versions/{version_ix}`. Restore uses the existing POST `/notes/{idOrPath}/restore` with `{ "origin": "git-import", "import_ix": 0 }` and requires `if_updated_at` when the note currently exists (omit it for deleted-note recovery). `restored_from` is that reference object for imports. Native `{version_ix}` remains unchanged. Mixed, incomplete, negative, fractional or unsafe selectors are rejected. Pruned imports return 404 with their public reference; unrecoverable imports return 409 `history_unrecoverable` with the reference, never an internal storage index.
 
-MCP `query-notes` accepts `versions: {note_id, origin:"git-import", import_ix:0}` for reads. It preserves existing live-note and tag-scope restrictions. Corrupt imported content produces a JSON-RPC error with `error.data.error_type`, `origin`, and `import_ix`; it is not a successful tool result containing an error string. There is no new MCP restore operation.
+MCP `query-notes` accepts `versions: {note_id, origin:"git-import", import_ix:0}` for reads. It preserves existing live-note and tag-scope restrictions. Corrupt imported content produces an `isError` refusal whose `structuredContent` carries `error_type`, `origin`, and `import_ix`; it is not a successful tool result. There is no new MCP restore operation.
 
 The hosted door reads imported history with these same shapes. It never reads a git archive itself: the archive is imported on a self-hosted copy with `parachute-vault history-import`, and an operator then sends the result behind the notes of the person's Cloud vault (parachute-cloud `HISTORY.md`, "Operator history import"). Retention on the hosted door is parachute-cloud's to state (its `HISTORY.md`).
 
@@ -2406,7 +2414,7 @@ itself `indexed: true` (that combination already returned 400 before
 vault#554 via the indexed-field engine's cross-declarer check, and keeps
 doing so — only the previously-silent cases, non-indexed type conflicts
 and indexed-flag conflicts, are the new 422). The MCP `update-tag` tool
-reports the same split via structured JSON-RPC errors.
+reports the same split via `isError` refusals.
 
 **Tag-scope generalization (both error shapes).** For a tag-scoped
 session, the write is still rejected when the conflict is with an
@@ -2501,7 +2509,7 @@ class heuristically after the fact.
 **MCP parity (vault#552).** Exposed as the `rename-tag` MCP tool —
 `{ old_name (aliases: from, tag), new_name (alias: to) }` — delegating to
 the SAME `store.renameTag` this endpoint calls; same cascade, same error
-shapes (`tag_not_found` / `target_exists` as structured JSON-RPC errors).
+shapes (`tag_not_found` / `target_exists` as `isError` refusals).
 Tag-scoped callers: both `old_name` and `new_name` must be in the caller's
 allowlist.
 
@@ -2697,15 +2705,21 @@ stayed vault-wide and named hidden tags and note ids). The same holds for the
 bare vault root, `/.parachute/usage` counts, MCP `vault-info`
 `include_stats` and the counts line of the MCP connect-time instructions.
 
-#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config`, `vault:admin` for `description` and `config.search`
+#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config` and a first `description`, `vault:admin` to replace one and for `config.search`
 Update the description and/or nested `config` fields. Only the fields you
 pass are changed; omitted fields are left alone.
 
-- A body carrying `description` (any value, `null` included) needs
-  `vault:admin`, the same rule as MCP `vault-info`: the description is the
-  text every MCP `initialize` hands every AI connection, so editing it is
-  curation. A write token gets `403 insufficient_scope` with
-  `required_scope: "vault:admin"` and nothing in the body is applied.
+- A body carrying `description` needs `vault:admin`, the same rule as MCP
+  `vault-info`: the description is the text every MCP `initialize` hands every
+  AI connection, so editing it is curation. One exception (T-476, 11-30): a
+  write token may set a non-empty description while the vault has none, or has
+  only the starter text a new or imported vault is given. Otherwise a write
+  token gets `403 insufficient_scope` with `required_scope: "vault:admin"` and
+  nothing in the body is applied.
+- A member of a shared vault (a token carrying `member`, T-476) never sets the
+  description: `403 insufficient_scope` whose `message` and `hint` name the
+  vault's owner (`docs/contracts/write-defines-types.md`, "A member of a
+  shared vault").
 - A body with only `config` needs `vault:write` (the Notes app sets
   `config.audio_retention` with a read+write token).
 - A body carrying `config.search` needs `vault:admin` too (a write token gets
@@ -2905,10 +2919,10 @@ an owning note exists but falls outside the token's scope. The same `404`
 either way keeps the endpoint from acting as an existence oracle. Unscoped
 tokens keep the path-only behavior.
 
-### Attachment tickets (vault#611 — Wave 1, bun-only)
+### Attachment tickets (vault#611; both doors)
 
 MCP tool args are model-emitted, so a base64 upload through a tool call is
-effectively impossible past a few hundred KB. The `request-attachment-upload`
+small (`add-attachment`, below, takes up to 80 KiB). The `request-attachment-upload`
 / `request-attachment-download` MCP tools (`core/src/mcp.ts`) mint a
 short-lived, single-use, capability-in-URL ticket instead of moving bytes
 through the tool call itself — a runtime's shell spends the ticket directly
@@ -2952,12 +2966,96 @@ attachment's raw bytes with its stored `Content-Type`
 between mint and spend, or if its bytes are missing on disk
 (`error_type: "attachment_binary_missing"`).
 
-**Cloud parity.** Bun always wires the ticket provider — a process-wide (not
+**Both doors.** Bun always wires the ticket provider — a process-wide (not
 per-vault) in-memory store, since the 256-bit ticket id is already globally
-unguessable. Cloud's Durable-Object-backed mirror is a separate PR that
-hasn't landed yet; until it does, `request-attachment-upload` /
-`request-attachment-download` are simply absent from cloud's MCP tool list
-(D10 — an agent is never shown an affordance the runtime can't back).
+unguessable. Cloud keeps tickets in the vault's Durable Object (since
+[cloud#177](https://github.com/ParachuteComputer/parachute-cloud/pull/177)),
+so they outlive a restart, and stores the bytes in R2. The spend routes are
+the same, with one difference: cloud refuses an upload without a
+`Content-Length` (`411 length_required`). The tool names differ by surface:
+bun's 0.9 tool list folds both into `attachment-url {action: "upload" |
+"download"}` (the old names stay as deprecated aliases); the hosted door
+lists `request-attachment-upload` / `request-attachment-download`.
+
+**The ticket URL names the host the MCP client connected to**:
+`X-Forwarded-Host`, else the request's own origin, on both doors (bun, when
+the tools are built without a request, uses the configured hub origin). On
+the hosted door that is
+`https://my.parachute.computer/vault/{name}/tickets/{id}`. Spending it needs
+a runtime that can reach that host. Sandboxed runtimes often can't:
+
+- **Claude's code sandbox** (claude.ai and the Claude desktop app) reaches
+  only an allow-list of package registries, `github.com` and two Anthropic
+  hosts, unless the organization allows more. On Team and Enterprise plans an
+  owner can add the host of the vault's connector URL under *Organization
+  settings > Capabilities > Allow network egress to package managers and
+  specific domains* (on the hosted door, `my.parachute.computer`); Anthropic's
+  article names no per-domain setting for Free, Pro and Max. The MCP call
+  itself still works, because Claude makes connector calls from Anthropic's
+  servers, outside the sandbox; only the PUT or GET is refused.
+- **The API code-execution tool** has no internet access, so its sandbox
+  can't spend a ticket at all.
+
+In those runtimes, `add-attachment` (below) stores a small file through the
+MCP call itself, `read-attachment` reads text and images into the
+conversation, and text can be written as a record (`create-note`, or
+`create-record` on bun's 0.9 list). See Anthropic's
+[network settings for file creation](https://support.claude.com/en/articles/12111783-create-and-edit-files-with-claude).
+
+### A file in the call: `add-attachment` (T-476)
+
+`add-attachment {record, file, transcribe?}` (MCP, `vault:write`) stores a
+file whose bytes ride in the tool call, so it works wherever the MCP call
+does, sandbox or not. `file` is the FileInput object of MCP's file-transfer
+extension (`io.modelcontextprotocol/files`, draft):
+
+```json
+{ "id": "f1", "name": "notes.pdf", "mimeType": "application/pdf", "size": 18213,
+  "digest": { "algorithm": "sha-256", "value": "<base64url, no padding; hex also taken>" },
+  "data": "<RFC 4648 base64; line breaks ignored>" }
+```
+
+- Checked before anything is stored: `size` must be the decoded length
+  (`size_mismatch`), the SHA-256 must match `digest` (`digest_mismatch`: the
+  base64 was copied wrong), and the file must be at most 80 KiB
+  (`inline_too_large`, refused on the declared size and on the base64's length
+  before decoding, and on the decoded length; its hint names `attachment-url`). A file without `data`,
+  an empty file, a record that isn't there or is outside a tag scope
+  (`not_found`, `field: "record"`) and active content (`.html`, `.svg`,
+  `.js` … by name, `text/html` and the like by type:
+  `blocked_upload_extension`) are refused too. With no `name` the file is
+  stored as `file` plus its type's extension; `id` is only a label.
+- Then it is stored by the same writer as a spent upload ticket (bun:
+  `storeTicketUpload` in `src/attachment-tickets.ts`), with the same
+  transcription decision. Returns
+  `{attachment: {id, path, mime_type, size}, record}`.
+- **The cap is measured, not guessed.** A model fills `data` by typing the
+  base64, at about one output token per character. On 2026-11-24 Claude Opus
+  5.5 retyped 16, 24, 32, 40, 56 and 80 KiB of random bytes into one tool
+  argument, every byte right (SHA-256 checked); the climb stopped at 80 KiB,
+  the cap. A bigger file goes through `attachment-url` from a runtime that
+  can reach the ticket host.
+- **`x-mcp-file`.** The `file` schema carries the extension's marker,
+  `{"x-mcp-file": {"maxSize": 81920}}`, only for a `tools/list` request whose
+  `_meta` declares the extension
+  (`io.modelcontextprotocol/clientCapabilities.extensions["io.modelcontextprotocol/files"]`).
+  Other clients get the same object unmarked, which an AI can fill itself: the
+  spec asks a host not to show a marked schema to a model that types its
+  arguments. No out-of-band upload yet (the extension's `upload`); a host
+  that transfers files itself sends them inline.
+- `digest` is required here, though the extension makes it optional: the
+  spec lets a tool that needs it require it, and a model copying base64 by
+  hand needs the check. A model types about 4 KiB a minute, so an 80 KiB
+  file is a call of about 20 minutes; with network, `attachment-url` is
+  faster for anything but a small file.
+- Refusals take every tool's shape (MCP refusals, above): a tool result with
+  `isError: true` and `structuredContent {error_type, message, ...}`
+  (`digest_mismatch`, `size_mismatch`, `inline_too_large`, ...), as the
+  extension asks for a failed size, digest or quota check.
+- The account door (`/account/mcp`) doesn't list it, so an AI stores a file
+  through the vault it is connected to (the writer's tool list there keeps
+  the 4,000-token budget). A call naming it there still reaches the vault,
+  which checks the write verb as always.
 
 ### MCP
 
@@ -2974,12 +3072,16 @@ enforced inside the MCP layer; the same `vault:read` / `vault:write` /
 | Verb | Tools |
 |---|---|
 | `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `request-attachment-download`¹ |
-| `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹ |
-| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update) |
+| `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹, `add-attachment`² |
+| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update; write may set one the vault lacks, T-476) |
 
 ¹ Conditionally appended (vault#611) — present only when the door wires an
-attachment-ticket provider. Always true on bun's server. See "Attachment
-tickets" below.
+attachment-ticket provider. Always true on bun's server and on cloud. See
+"Attachment tickets" above.
+
+² Present when the door wires the ticket seam's `storeUpload` (T-476): bun's
+server now, a cloud-style door once its engine pin carries it. See "A file in
+the call" above.
 
 **BREAKING (this release):** `update-tag`/`delete-tag`/`rename-tag`/`merge-tags`
 moved `write` → `admin` (schema/taxonomy curation is a distinct tier from

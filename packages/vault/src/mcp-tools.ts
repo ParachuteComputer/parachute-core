@@ -5,7 +5,13 @@
  * tools operate on that vault and vault-info picks up its config directly.
  */
 
+import { resolveAppOrigin } from "./app-address.ts";
+import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
+import { mayWriteSkills } from "../core/src/skills.ts";
+import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
+import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
+import pkg from "../package.json" with { type: "json" };
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
 import type { McpToolDef, GenerateMcpToolsOpts } from "../core/src/mcp.ts";
 import { mergeTypesIntoTags } from "../core/src/tag-kind.ts";
@@ -60,9 +66,10 @@ import {
 } from "./token-store.ts";
 import { chooseHubOrigin, mintHubJwt, revokeHubJwt } from "./mcp-install.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
-import { readGlobalConfig, DEFAULT_PORT } from "./config.ts";
+import { readGlobalConfig, globalConfigFile, DEFAULT_PORT } from "./config.ts";
+import { statSync } from "node:fs";
 import { getBaseUrl } from "./oauth-discovery.ts";
-import { getSharedAttachmentTicketProvider } from "./attachment-tickets.ts";
+import { getSharedAttachmentTicketProvider, storeTicketUpload } from "./attachment-tickets.ts";
 import { createFsAttachmentBytesProvider } from "./attachment-bytes.ts";
 
 /**
@@ -119,23 +126,7 @@ export async function getServerInstruction(
   auth?: AuthResult,
 ): Promise<string> {
   const config = readVaultConfig(vaultName);
-  const store = getVaultStore(vaultName);
-  let projection: VaultProjection;
-
-  if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
-    const allowed = await expandTokenTagScope(store, auth.scoped_tags);
-    // vault#766: the brief's counts (stats line, map) must not include notes
-    // a private tag hides from this token — build them scope-aware.
-    const countScope = scopedCountFilter(store, allowed);
-    projection = buildVaultProjection(store.db, {
-      includeStats: true,
-      countScope,
-      statsScope: countScope,
-    });
-    if (allowed) projection = filterProjectionByScope(projection, allowed);
-  } else {
-    projection = buildVaultProjection(store.db, { includeStats: true });
-  }
+  const projection = await scopedProjection(vaultName, auth);
 
   return projectionToMarkdown({
     vaultName,
@@ -147,9 +138,14 @@ export async function getServerInstruction(
     // `generateScopedMcpTools` below) — the connect-time brief can
     // unconditionally teach both the ticket tools and read-attachment on
     // this door.
-    attachments: { ticketsEnabled: true, readEnabled: true, ticketTool: "attachment-url" },
+    // add-attachment is a write tool: a reader's brief doesn't point at it.
+    attachments: { ticketsEnabled: true, readEnabled: true, ticketTool: "attachment-url", addEnabled: !auth || hasScopeForVault(auth.scopes, vaultName, "write") },
+    // T-476 structsims: the role line and the Shape section are for a connection that can write.
+    writes: !auth || hasScopeForVault(auth.scopes, vaultName, "write"),
     // T-407: this door lists the record tools first, so its brief speaks their words.
     words: recordWords,
+    // T-476: the docs for this version; "X is out" from the site's /latest.json as last read (never waited on).
+    docs: docsLine(boxDocs()),
     // 0.9.1 (SPEC §3.4): say what this key can read. No auth (local stdio) is the owner's own process: no line.
     ...(auth
       ? {
@@ -163,6 +159,67 @@ export async function getServerInstruction(
 }
 
 /**
+ * Where this box's docs are and which version they're for (T-476, core/src/docs-tool.ts): PARACHUTE_DOCS_URL, else
+ * `docs.base_url` in the vault config, else parachute.computer; `off` in either is no docs. The version is core's.
+ */
+export function boxDocs(): DocsContext {
+  // Read a few times per MCP request (the brief, the tools, the refusals): the config file is parsed again only when
+  // it or PARACHUTE_DOCS_URL changed.
+  const env = process.env.PARACHUTE_DOCS_URL;
+  let mtime = -1;
+  let size = -1;
+  try {
+    const st = statSync(globalConfigFile());
+    mtime = st.mtimeMs;
+    size = st.size;
+  } catch {
+    // no config file: the default
+  }
+  const key = `${env ?? ""}|${globalConfigFile()}|${mtime}|${size}`;
+  if (docsKept?.key !== key) docsKept = { key, value: { origin: docsOrigin(env, mtime < 0 ? undefined : readGlobalConfig().docs?.base_url), version: pkg.version } };
+  return docsKept.value;
+}
+let docsKept: { key: string; value: DocsContext } | null = null;
+
+/** The docs tool's options for this box's docs; null: no tool. */
+function toolDocs(d: DocsContext): { origin: string; version: string } | null {
+  return d.origin === null ? null : { origin: d.origin, version: d.version };
+}
+
+/** The brief's docs line for this box's docs, with "X is out" from the site's /latest.json as last read (never awaited). */
+function docsLine(d: DocsContext): { origin: string; version: string; newer: string | null } | null {
+  return d.origin === null ? null : { origin: d.origin, version: d.version, newer: newerRelease(d.version, latestRelease(d.origin).value) };
+}
+
+/**
+ * The vault's projection as this key may see it: filtered to `scoped_tags` with counts scope-aware (vault#766, T-419).
+ * The connect-time brief above and the generated `vault-guide` skill (mcp-skills.ts, T-476) both read this.
+ */
+export async function scopedProjection(vaultName: string, auth?: AuthResult): Promise<VaultProjection> {
+  const store = getVaultStore(vaultName);
+  let projection: VaultProjection;
+
+  if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
+    const allowed = await expandTokenTagScope(store, auth.scoped_tags);
+    // vault#766: the brief's counts (stats line, map) must not include notes
+    // a private tag hides from this token — build them scope-aware.
+    const countScope = scopedCountFilter(store, allowed);
+    projection = buildVaultProjection(store.db, {
+      includeStats: true,
+      countScope,
+      statsScope: countScope,
+      ...(auth ? { reader: { by: auth.actor ?? null } } : {}),
+    });
+    if (allowed) projection = filterProjectionByScope(projection, allowed);
+  } else {
+    // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476). The
+    // box's own local session (no auth) reads any.
+    projection = buildVaultProjection(store.db, { includeStats: true, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
+  }
+  return projection;
+}
+
+/**
  * Resolve this vault's own public coordinates for the projection. The vault
  * always knows its NAME; its hub origin comes from `resolveHubOrigin()`
  * (PARACHUTE_HUB_ORIGIN → expose-state FQDN → loopback). A loopback source
@@ -173,6 +230,12 @@ export async function getServerInstruction(
 function resolveVaultCoordinates(): { hubOrigin: string; hubOriginKnown: boolean } {
   const { url, source } = resolveHubOrigin();
   return { hubOrigin: url, hubOriginKnown: source !== "loopback" };
+}
+
+/** Where this vault's person opens the Parachute app, or null: this box has no web app (T-476, app-address.ts). */
+function resolveAppAddress(vaultName: string): AppAddress | null {
+  const origin = resolveAppOrigin(resolveVaultCoordinates());
+  return origin ? { origin, vault: vaultName } : null;
 }
 
 /**
@@ -326,6 +389,9 @@ export function generateScopedMcpTools(
     : `${resolveVaultCoordinates().hubOrigin.replace(/\/$/, "")}/vault/${vaultName}`;
 
   const tools = generateMcpTools(store, {
+    // T-476: a write's reply carries the record's address in the person's app, when this box has one.
+    app: () => resolveAppAddress(vaultName),
+    ...(scoped ? { linkTagVisible: (t: string) => tagVisibleInScope(t, allowedHolder.value, rawTags) } : {}),
     ...(expandVisibility ? { expandVisibility } : {}),
     // 0.9.3: the vault's own `search.auto_hybrid`, read at each search (unset follows the default).
     hybridAuto: () => readVaultConfig(vaultName)?.search?.auto_hybrid,
@@ -334,6 +400,14 @@ export function generateScopedMcpTools(
     ...(aggregateVisibility ? { aggregateVisibility, searchVisibility: aggregateVisibility, resolveVisibility: aggregateVisibility } : {}),
     // G2: a scoped session changes `metadata.published` only with the published tag in scope.
     ...(scoped ? { mayChangePublished: () => tagVisibleInScope(readVaultConfig(vaultName)?.published_tag ?? "publish", allowedHolder.value, rawTags) } : {}),
+    // T-476: only an admin key (or the owner's own local session, no auth) adds or changes a skill (core skills.ts).
+    // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
+    // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
+    maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
+    // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
+    declareTypeFields: !scoped,
+    // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
+    ...(auth?.member ? { member: true } : {}),
     ...(ambiguityVisible ? { ambiguityVisible } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
@@ -347,6 +421,8 @@ export function generateScopedMcpTools(
       urlBase: ticketUrlBase,
       ...(ticketNoteVisible ? { noteVisible: ticketNoteVisible, scopedTags: rawTags! } : {}),
       ...(auth?.grant ? { grant: auth.grant } : {}),
+      // add-attachment (T-476): the bytes come in the call and are stored by the ticket spend's own writer.
+      storeUpload: (ticket, bytes) => storeTicketUpload(ticket, bytes, vaultName, store),
     },
     // Attachment bytes (Wave 2 model lane): bun always wires a fresh fs
     // provider per session — cheap (stateless), unlike the ticket
@@ -374,7 +450,7 @@ export function generateScopedMcpTools(
     db: store.db,
     vaultName,
     // T-476: a type this session defines records its stamp; write access may add fields to its own types.
-    ...(writeContext ? { writer: { by: writeContext.actor, via: writeContext.via } } : {}),
+    ...(writeContext ? { writer: { by: writeContext.actor ?? null, via: writeContext.via ?? null, ...(auth?.member ? { member: true } : {}) } } : auth?.member ? { writer: { by: null, via: null, member: true } } : {}),
     ...(auth ? { hasVerb: (verb: "read" | "write" | "admin") => hasScopeForVault(auth.scopes, vaultName, verb) } : {}),
     onUse: (name, kind) => countName(`mcp ${name}`, kind),
     onUnknownParam: countUnknownParam,
@@ -387,6 +463,7 @@ export function generateScopedMcpTools(
         }
       : {}),
     doorTool: (name) => (name === "manage-token" || name === "manage-keys" ? { ...manageTokenReference(vaultName), name } : undefined),
+    docs: toolDocs(boxDocs()),
   });
   applyOnBehalf(shaped, auth, (by) => generateScopedMcpTools(vaultName, { ...auth!, actor: by, acts_for: null }, callerBearer, req));
 
@@ -627,7 +704,14 @@ function applyTagScopeWrappers(
       if (scrubbed === undefined) delete n.validation_status;
       else n.validation_status = scrubbed;
     }
-    return scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
+    const out = scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
+    // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
+    // (the co-tag rule above: a reply names only tags in scope).
+    if (out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
+      out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
+      if (out.warnings.length === 0) delete out.warnings;
+    }
+    return out;
   };
 
   /**
@@ -1218,19 +1302,12 @@ function overrideVaultInfo(
   if (!vaultInfo) return;
 
   vaultInfo.execute = async (params) => {
-    // NOTE (vault#554): these two throws are deliberately left as plain,
-    // unstructured `Error`s — NOT given `error_type` — even though the rest
-    // of this file's sweep attaches one everywhere else. Attaching one here
-    // routes the throw through mcp-http.ts's structured-error mapping, which
-    // surfaces it as a JSON-RPC protocol-level error (`response.error`)
-    // instead of the in-band tool result the existing contract test asserts
-    // (`response.result.isError === true`, `response.result.content[0].text`
-    // containing the scope name) — see "tools/call of vault-info with
-    // description arg and vault:read scope is refused" in src/vault.test.ts.
-    // Changing that transport shape is out of scope for this wave.
+    // Each refusal carries its error_type: the door answers it as an isError refusal (core/src/mcp-refusal.ts), in
+    // band, as these always were (before one way to refuse, T-476, a tagged throw became a JSON-RPC error, so these
+    // were left untagged and logged as crashes).
     // `help` is answered by the 0.9 surface (core mcp-surface.ts) before this runs.
     const config = readVaultConfig(vaultName);
-    if (!config) throw new Error(`Vault "${vaultName}" not found`);
+    if (!config) throw Object.assign(new Error(`Vault "${vaultName}" not found`), { error_type: "not_found" });
 
     if (params.description !== undefined) {
       // Secondary scope check: vault-info is read-gated so read-only callers
@@ -1240,18 +1317,26 @@ function overrideVaultInfo(
       // as update-tag et al, not content authorship). Without this, a
       // vault:read OR vault:write token could bypass the outer gate by
       // passing `description` to a tool the outer gate considers read-only.
-      if (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin")) {
-        throw new Error(
-          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.`,
-        );
+      // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
+      const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
+      const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
+      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, { member: auth?.member === true });
+      if (!writeMay && auth?.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+      }
+      if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
+        const tail = writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
+        throw Object.assign(new Error(
+          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.${tail}`,
+        ), { error_type: "insufficient_scope" });
       }
       // T-419 (audit L3-01): the description is vault-wide (every AI
       // connection's `initialize` carries it), so a tag-scoped admin session
       // can't set it either. Same refusal as REST PATCH /api/vault.
       if (auth.scoped_tags !== null) {
-        throw new Error(
+        throw Object.assign(new Error(
           `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
-        );
+        ), { error_type: "tag_scope_violation" });
       }
       // vault#669: runtime type guard — the `as string` cast below was a
       // compile-time claim guarding nothing, so a write/admin caller could
@@ -1259,10 +1344,9 @@ function overrideVaultInfo(
       // with `description.split is not a function`) and poison the NEXT
       // MCP `initialize` (projectionToMarkdown's `description.trim()`).
       // Reject non-string/non-null here as a structured invalid-params
-      // error: a duck-typed `error_type` throw, which src/mcp-http.ts's
-      // generic branch turns into JSON-RPC -32602 INVALID_PARAMS carrying
-      // structured `data` — the same shape core's own validation leaves
-      // take, no new error family. `null` stays legal: it clears the
+      // error: a duck-typed `error_type` throw, which the door answers as an
+      // isError refusal with its fields (core/src/mcp-refusal.ts) — the
+      // same shape core's own validation leaves take, no new error family. `null` stays legal: it clears the
       // description. Cross-door parity with cloud#263 (closes the bun
       // half of cloud#87).
       if (params.description !== null && typeof params.description !== "string") {
@@ -1279,7 +1363,7 @@ function overrideVaultInfo(
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(store.db, { includeStats });
+    const projection = buildVaultProjection(store.db, { includeStats, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
 
     // GAP 3 / vault coordinates: surface the vault's own NAME + REST/MCP URL
     // templates so a surface-builder doesn't have to learn them from the MCP
@@ -1298,6 +1382,8 @@ function overrideVaultInfo(
         base_url: coords.hubOriginKnown ? `${coordBase}/vault/${config.name}` : null,
         rest_api: `${coordBase}/vault/${config.name}/api`,
         mcp: `${coordBase}/vault/${config.name}/mcp`,
+        // T-476: where the person's Parachute app is, and the address of any record there (null: no web app).
+        ...appCoordinates(resolveAppAddress(config.name)),
       },
       tags: projection.tags,
       indexed_fields: projection.indexed_fields,

@@ -14,6 +14,7 @@
  * highest-verb order; only if every covered vault is down do we degrade
  * to hub-native only.
  */
+import { plainMessage } from "./mcp-refusal.ts";
 import { COMPOSED_VERB_RANK, type ComposedVaultVerb } from "@openparachute/door-contract";
 import type { AccountVaultMeta } from "./account-api.ts";
 import {
@@ -180,7 +181,7 @@ async function parseJsonRpcResult(res: Response, vaultName: string): Promise<unk
     }
     throw new AccountToolError("vault_error", detail, { status: res.status, vault: vaultName });
   }
-  let parsed: { result?: unknown; error?: { message?: unknown; code?: unknown } };
+  let parsed: { result?: unknown; error?: { message?: unknown; code?: unknown; data?: unknown } };
   const trimmed = text.trim();
   if (trimmed.startsWith("event:") || trimmed.includes("\ndata:")) {
     const dataLines = [...text.matchAll(/^data:\s*(.*)$/gm)].map((m) => m[1] ?? "");
@@ -193,7 +194,15 @@ async function parseJsonRpcResult(res: Response, vaultName: string): Promise<unk
     parsed = JSON.parse(text) as typeof parsed;
   }
   if (parsed.error) {
-    const msg = typeof parsed.error.message === "string" ? parsed.error.message : "vault MCP error";
+    // A vault from before one way to refuse (T-476) said a tool's refusal as a JSON-RPC error: its own error_type and
+    // fields are kept (not turned into vault_error). A new vault's refusal is an isError result, passed through as the
+    // vault said it.
+    const msg = typeof parsed.error.message === "string" ? plainMessage(parsed.error.message) : "vault MCP error";
+    const data = parsed.error.data && typeof parsed.error.data === "object" ? (parsed.error.data as Record<string, unknown>) : null;
+    if (data && typeof data.error_type === "string") {
+      const { error_type, ...rest } = data;
+      throw new AccountToolError(error_type, msg, { ...rest, vault: vaultName });
+    }
     throw new AccountToolError("vault_error", msg, {
       vault: vaultName,
       ...(parsed.error.code !== undefined ? { code: parsed.error.code } : {}),
@@ -231,6 +240,9 @@ export async function postVaultMcp(
 
 /** The query tools the account door fans out across vaults: 0.9's record name and its note-named alias (T-407). */
 export const FAN_OUT_TOOLS: ReadonlySet<string> = new Set(["query-records", "query-notes"]);
+/** Tools that touch no vault (T-476: `docs` reads the docs site): listed as each vault lists them, with no `vault` to
+ *  name, and answered by any vault the key covers. */
+export const VAULT_AGNOSTIC_TOOLS: ReadonlySet<string> = new Set(["docs"]);
 
 function injectVaultSelector(tool: {
   name: string;
@@ -242,17 +254,17 @@ function injectVaultSelector(tool: {
     tool.inputSchema && typeof tool.inputSchema === "object"
       ? (tool.inputSchema as Record<string, unknown>)
       : { type: "object" };
+  const agnostic = VAULT_AGNOSTIC_TOOLS.has(tool.name);
   const properties = {
     ...((rawSchema.properties && typeof rawSchema.properties === "object"
       ? rawSchema.properties
       : {}) as Record<string, unknown>),
-    vault: {
-      type: "string",
-      description: FAN_OUT_TOOLS.has(tool.name) ? VAULT_FIELD_FAN_OUT : VAULT_FIELD_REQUIRED,
-    },
+    ...(agnostic
+      ? {}
+      : { vault: { type: "string", description: FAN_OUT_TOOLS.has(tool.name) ? VAULT_FIELD_FAN_OUT : VAULT_FIELD_REQUIRED } }),
   };
   const schema: Record<string, unknown> = { ...rawSchema, properties };
-  if (!FAN_OUT_TOOLS.has(tool.name)) {
+  if (!FAN_OUT_TOOLS.has(tool.name) && !agnostic) {
     const req = Array.isArray(schema.required)
       ? schema.required.filter((x): x is string => typeof x === "string")
       : [];
@@ -309,6 +321,10 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
         // that hold admin, as before: its writer list fits a 4,000-token budget (contracts door/multivault), and an AI
         // makes a type at the vault's own address.
         .filter((t) => t.name !== "manage-types" || verbForVault(ctx, vault.name) === "admin")
+        // T-476: add-attachment (a file sent in the call) isn't listed here, for the same budget: an AI stores a file
+        // through the vault it was connected to, and Cloud's account door has no attachment tools. A call naming it
+        // still reaches the vault, which checks the write verb.
+        .filter((t) => t.name !== "add-attachment")
         .map((t) => injectVaultSelector(COMPOSED_VERB_RANK[verbForVault(ctx, vault.name)] < topRank ? { ...t, annotations: undefined } : t));
     } catch {
       // Try the next covered vault (highest-verb first). Empty catch continues.
@@ -362,8 +378,11 @@ function notesFromMcpResult(result: unknown): unknown {
   if (!result || typeof result !== "object") {
     throw new Error("vault MCP result was not an object");
   }
-  const rec = result as { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> };
+  const rec = result as { isError?: unknown; structuredContent?: { message?: unknown; error_type?: unknown }; content?: Array<{ type?: unknown; text?: unknown }> };
   if (rec.isError === true) {
+    // a vault's refusal (T-476): its words, and its error_type beside them in the fan-out's row
+    const sc = rec.structuredContent;
+    if (sc && typeof sc.message === "string") throw Object.assign(new Error(sc.message), { error_type: typeof sc.error_type === "string" ? sc.error_type : undefined });
     const text = rec.content?.find((c) => c.type === "text")?.text;
     throw new Error(typeof text === "string" ? text : "query failed");
   }
@@ -378,7 +397,7 @@ async function queryOneVaultMcp(
   args: Record<string, unknown>,
   tool: string,
 ): Promise<
-  { vault: string; notes?: unknown; records?: unknown } | { vault: string; error: string }
+  { vault: string; notes?: unknown; records?: unknown } | { vault: string; error: string; error_type?: string }
 > {
   try {
     const result = await postVaultMcp(ctx, vault, "read", "tools/call", {
@@ -391,9 +410,12 @@ async function queryOneVaultMcp(
       [tool === "query-records" ? "records" : "notes"]: notesFromMcpResult(result),
     };
   } catch (err) {
+    // a vault's refusal (notesFromMcpResult) carries error_type; the hub's own and an older vault's are AccountToolErrors
+    const type = err instanceof AccountToolError ? err.errorType : (err as { error_type?: unknown })?.error_type;
     return {
       vault: vault.name,
       error: err instanceof Error ? err.message : "query failed",
+      ...(typeof type === "string" ? { error_type: type } : {}),
     };
   }
 }
@@ -404,7 +426,7 @@ async function queryNotesOverlay(
   tool = "query-notes",
 ): Promise<{
   vaults_queried: string[];
-  results: Array<{ vault: string; notes?: unknown; records?: unknown; error?: string }>;
+  results: Array<{ vault: string; notes?: unknown; records?: unknown; error?: string; error_type?: string }>;
 }> {
   const coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx));
   let targets = coverage.vaults;
@@ -434,6 +456,22 @@ export async function callVaultModuleTool(
   ctx: AccountToolContext,
 ): Promise<unknown> {
   if (FAN_OUT_TOOLS.has(name)) return queryNotesOverlay(args, ctx, name);
+  if (VAULT_AGNOSTIC_TOOLS.has(name)) {
+    // Any covered vault answers, tried in the order tools/list tries them, so the vault that listed it can answer it.
+    // A `vault` given is ignored. A vault's own refusal (a page that isn't there) comes back as its isError result and is
+    // answered as it is; only a vault that can't be reached (a throw) moves on to the next one.
+    const coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx));
+    // A refusal, not a crash, when the key covers no vault to answer it (callTool answers AccountToolError as one).
+    let last: unknown = new AccountToolError("no_vault", "This key covers no vault.");
+    for (const v of schemaSourceCandidates(ctx, coverage.vaults)) {
+      try {
+        return await postVaultMcp(ctx, v, verbForVault(ctx, v.name), "tools/call", { name, arguments: stripVaultArg(args) });
+      } catch (e) {
+        last = e;
+      }
+    }
+    throw last;
+  }
 
   const hit = coveredVault(ctx, args.vault);
   const verb = verbForVault(ctx, hit.name);

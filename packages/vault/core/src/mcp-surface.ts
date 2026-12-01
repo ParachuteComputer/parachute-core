@@ -34,8 +34,9 @@ import {
 } from "./mcp-short.js";
 import { refuseTypesInTags } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeWriter } from "./type-write.js";
+import { MEMBER_HINT, MEMBER_MAY, stampTypeCreator, typeIsUndefined, writeTypeProblem, WRITE_MAY, type TypeWriter } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
+import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
 export type Verb = "read" | "write" | "admin";
 
@@ -67,6 +68,9 @@ export interface RecordSurfaceOpts {
   /** The caller's write stamp (`by`, `via`), as its record writes carry it. A type it defines records it, and write
    *  access may add fields to a type whose stamp is its own (type-write.ts). Omitted: nothing is recorded. */
   writer?: TypeWriter;
+  /** Where `docs` reads its pages and for which version (docs-tool.ts, T-476). Omitted or `null`: no `docs` tool (a
+   *  door says where its docs are, so an operator's `off` can't be skipped by a door that forgot to pass it). */
+  docs?: DocsToolOpts | null;
 }
 
 const VERB_RANK: Record<Verb, number> = { read: 0, write: 1, admin: 2 };
@@ -84,7 +88,10 @@ export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts)
     const visible = opts.tagVisible ? await opts.tagVisible() : undefined;
     refuseTypesInTags(opts.db, call, tool === "create-record" ? "create" : "update", visible);
   };
-  const shaped = byToolOrder(addRecordTools(applyElevenTools(tools, opts), opts.onUse, recordCheck));
+  const surface = addRecordTools(applyElevenTools(tools, opts), opts.onUse, recordCheck);
+  // T-476: Parachute's docs for this version, from the docs site, in place of the guides once seeded into each vault.
+  if (opts.docs) surface.push(buildDocsTool(opts.docs));
+  const shaped = byToolOrder(surface);
   applyVaultInfoHelp(shaped, opts);
   applyParamTeaching(shaped, opts);
   return shaped;
@@ -119,6 +126,7 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
       ),
     };
   }
+  if (name === "docs" && toolNames.includes("docs")) return { tool: name, description: DOCS_DESCRIPTION, parameters: DOCS_INPUT_SCHEMA };
   const ref = doorTool?.(name) ?? MCP_TOOL_REFERENCE.find((e) => e.name === name);
   if (!ref) {
     throw Object.assign(new Error(`No tool named "${name}". Tools: ${toolNames.join(", ")}.`), {
@@ -147,8 +155,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
       name,
       description: spec.description,
       inputSchema: spec.inputSchema,
-      // The least any action needs; each action re-checks its own verb below. manage-types: write may define a new
-      // type (T-476, type-write.ts), so a write session lists it; every other action stays admin.
+      // The least any action needs; each action re-checks its own verb below. manage-types: write may widen types
+      // (T-476, type-write.ts), so a write session lists it; every other action stays admin.
       requiredVerb: name === "manage-types"
         ? "write"
         : folded.map((t) => (t!.requiredVerb ?? "write") as Verb).sort((a, b) => VERB_RANK[a] - VERB_RANK[b])[0]!,
@@ -166,15 +174,22 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
         const { action: _drop, ...rest } = params;
         const typeName = name === "manage-types" && action === "update" && typeof rest.tag === "string" ? stripTagHash(rest.tag) : null;
         if (opts.hasVerb && !opts.hasVerb(verb)) {
-          // Write access may define a new type, and add fields to its own (docs/contracts/write-defines-types.md).
+          // Write access may widen types: a new type, a new field, more values in a list (docs/contracts/write-defines-types.md).
           const writeMay = typeName !== null && verb === "admin" && opts.hasVerb("write");
           const problem = writeMay ? writeTypeProblem(opts.db, typeName, rest, opts.writer ?? null, opts.tagVisible !== undefined) : null;
           if (problem && !problem.needsAdmin) {
             throw Object.assign(new Error(`${name}: ${problem.message}`), { error_type: "invalid_query", field: "tag" });
           }
+          // A member (T-476): the vault's shape is its owner's, and no level a member can be given changes that.
+          if (problem?.member || (opts.writer?.member === true && name === "manage-types")) {
+            throw Object.assign(new Error(`${name} {action: "${action}"}: ${problem?.message ?? MEMBER_MAY}`), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+          }
           if (!writeMay || problem) {
-            const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? " With write access you can make a new type, and add fields to a type you made (action update)." : "";
-            throw new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`);
+            const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY.replace(/\.$/, "")} (action update).` : "";
+            // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.
+            throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`), {
+              error_type: "insufficient_scope",
+            });
           }
         }
         if (typeName !== null) {
@@ -334,6 +349,14 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
     };
     const execute = tool.execute;
     tool.execute = async (params) => {
+      // T-476 structsims: `apply: true` on an action that has no dry run (rename, merge, delete, update) says only
+      // "do it", which the action does anyway. It was the most refused call in the simulations (the description says
+      // "a dry run unless apply: true" of prune and migrate, and models send it with every action). `apply: false`
+      // still refuses below: those actions have no dry run to give.
+      if (tool.name === "manage-types" && params?.apply === true && !acceptedFor(params).includes("apply")) {
+        const { apply: _said, ...rest } = params;
+        params = rest;
+      }
       const nested = nestedParamProblem(tool.name, params ?? {});
       if (nested) throw Object.assign(new Error(nested.message), nested);
       const refuses = REFUSES_UNKNOWN_PARAMS.has(tool.name);
@@ -374,6 +397,8 @@ function withParamWarnings(tool: string, result: unknown, unknown: ParamProblem[
 }
 
 /**
+ * Before one way to refuse (T-476, core/src/mcp-refusal.ts) a refusal went out as a JSON-RPC error; this is its message,
+ * kept for a door that hasn't moved yet (Cloud's, until its engine pin passes T-476).
  * A refusal's JSON-RPC message names its kind, `[error_type] message` (vault#555), so a person reading only the text
  * knows which kind of refusal it is; the kind is also `data.error_type`, which an app reads.
  */

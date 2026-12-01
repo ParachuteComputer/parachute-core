@@ -53,8 +53,75 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const t = await c.call("list-types", { name: type });
       expect(t.kind).toBe("type");
       fp("records/mcp.list-types.shape", shape(t));
-      const clash: any = await c.client.callTool({ name: "create-record", arguments: { path: `${path}-x`, body: "x", content: "y" } }).then((r: any) => r, (e) => e);
-      fp("records/mcp.old-word-beside-new", { refused: !!(clash?.code || clash?.isError), code: clash?.code ?? null, type: clash?.data?.error_type ?? null });
+      const clash: any = await c.client.callTool({ name: "create-record", arguments: { path: `${path}-x`, body: "x", content: "y" } });
+      fp("records/mcp.old-word-beside-new", { refused: clash?.isError === true, type: clash?.structuredContent?.error_type ?? null });
+    } finally {
+      await c.close();
+    }
+  });
+
+  // T-476 (Aaron, 11-28): a live page reads when it opens and has a Refresh button; it polls only when the person
+  // agrees. So the connect-time brief, on every door, names the Refresh and does not make the interval the default.
+  test("the brief's live-page words default to a Refresh button and make the interval opt-in", async () => {
+    const c = await mcp("read");
+    try {
+      const brief = c.client.getInstructions() ?? "";
+      expect(brief).toMatch(/Refresh button/);
+      const interval = /[^.]*refetchInterval:\s*30000[^.]*\./.exec(brief)?.[0] ?? "";
+      expect(interval, "the interval is named once, as an opt-in").toMatch(/only if the user agrees/);
+      expect(brief, "the page's read has no interval").not.toMatch(/watchTool[^.]*refetchInterval/);
+    } finally {
+      await c.close();
+    }
+  });
+
+  // T-476 (Aaron, 11-28): the brief is the one text every client reads, so it says a screen can also live in the
+  // Parachute app, and names the page that says how to choose and has both recipes. One short section, not two.
+  test("the brief has one section for pages and applets: that a screen can live in the Parachute app, and the page that says how", async () => {
+    const c = await mcp("read");
+    try {
+      const brief = c.client.getInstructions() ?? "";
+      expect(brief).toContain("## Pages and applets");
+      expect(brief).not.toContain("## Live pages");
+      const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
+      // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
+      // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
+      // names the applet for every AI, the artifact for one that can make it
+      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app, or an artifact if you can:/);
+      // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
+      expect(section).not.toMatch(/\ba list\b/);
+      // no longer than the line it replaced (311 with the docs tool; a URL in its place is 15 more): the brief's budget
+      // (suites/mcp/budget.test.ts) had under a token left in the full run
+      expect(section.length).toBeLessThanOrEqual(330);
+    } finally {
+      await c.close();
+    }
+  });
+
+  // T-476: a live page (a Claude artifact) is written from these words alone, with no model in the loop to recover
+  // from a wrong key. So the concurrency token the update-record words and the connect-time brief name must be a key a
+  // record read carries, and a write armed with it must land, and a stale one be refused.
+  test("the token the words name is a key a record carries: the write armed with it lands, a stale one is refused", async () => {
+    const c = await mcp("write");
+    try {
+      const words = (await c.tools()).find((t) => t.name === "update-record")?.description ?? "";
+      const named = /`if_updated_at` \(its `(\w+)` as read\)/.exec(words)?.[1];
+      expect(named, words).toBeTruthy();
+      const brief = c.client.getInstructions() ?? "";
+      expect(/if_updated_at: record\.(\w+)/.exec(brief)?.[1], "the brief's live-page words name the same key").toBe(named!);
+      const path = `records/${runId("page")}`;
+      await c.call("create-record", { path, fields: { status: "open" }, body: "Water the beds." });
+      const r = one(await c.call("query-records", { id: path }));
+      expect(typeof r[named!], `a read record carries ${named}`).toBe("string");
+      const done = await c.call("update-record", { id: r.id, fields: { status: "done" }, if_updated_at: r[named!] });
+      expect(done.fields.status).toBe("done");
+      const stale: any = await c.call("update-record", { id: r.id, fields: { status: "open" }, if_updated_at: r[named!] }).then(
+        () => null,
+        (e) => e,
+      );
+      expect(stale, "a write with the token read before another write is refused").not.toBeNull();
+      expect(stale?.refusal?.error_type ?? stale?.data?.error_type).toBe("conflict");
+      expect(one(await c.call("query-records", { id: path })).fields.status).toBe("done");
     } finally {
       await c.close();
     }

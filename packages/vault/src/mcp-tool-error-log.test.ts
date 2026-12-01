@@ -14,6 +14,8 @@
  *
  * Port 19420 is fixed (the server reads PORT); first-boot-create.test.ts uses 19410/19411, stop-signal 19404.
  */
+import { docsPageUrl, refusalTopic } from "../core/src/docs-tool.ts";
+import pkg from "../package.json" with { type: "json" };
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
@@ -23,6 +25,8 @@ import { mcpToolErrorLine, redactErrorMessage, stackFrames } from "../core/src/m
 import { handleMcp } from "./mcp-http.ts";
 import type { AuthResult } from "./auth.ts";
 import pkg from "../package.json" with { type: "json" };
+/** T-476: every refusal carries `docs`, the page with its fix for this box's version. */
+const docsFor = (type: string) => docsPageUrl({ origin: process.env.PARACHUTE_DOCS_URL!, version: pkg.version }, refusalTopic(type));
 
 const SERVER_PATH = resolve(import.meta.dir, "server.ts");
 const PORT = 19_420;
@@ -126,12 +130,15 @@ describe("MCP tool crash → one server log line (audit L6-02)", () => {
   }, E2E_TIMEOUT);
 
   test("a crash in a write tool logs one line, and the argument values never reach the log", async () => {
+    expect((await callTool("create-note", { content: "x", path: `p/${MARKER}` })).result?.isError).toBeFalsy();
     const from = output.length;
-    const body = await callTool("create-note", { content: MARKER, path: `p/${MARKER}`, tags: { a: MARKER } });
+    // update-note with metadata null still throws a real TypeError (#175). create-note's tags as an object did until
+    // #173, which refuses wrong create shapes before writing.
+    const body = await callTool("update-note", { id: `p/${MARKER}`, content: MARKER, metadata: null, force: true });
     expect(body.result?.isError).toBe(true);
     const lines = await crashLinesSince(from, 1);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("tool=create-note");
+    expect(lines[0]).toContain("tool=update-note");
     expect(lines[0]).toContain("class=TypeError");
     expect(output).not.toContain(MARKER);
   }, E2E_TIMEOUT);
@@ -139,7 +146,8 @@ describe("MCP tool crash → one server log line (audit L6-02)", () => {
   test("a domain refusal (error_type) logs no crash line", async () => {
     const from = output.length;
     const body = await callTool("update-note", { id: MARKER, content: "x" });
-    expect(body.error?.data?.error_type).toBe("not_found");
+    expect(body.result?.isError).toBe(true);
+    expect(body.result?.structuredContent?.error_type).toBe("not_found");
     expect(await crashLinesSince(from, 0)).toEqual([]);
     expect(output).not.toContain(MARKER);
   }, E2E_TIMEOUT);
@@ -265,9 +273,10 @@ describe("handleMcp — a tool that throws on purpose", () => {
     }
   }
 
-  test("a TypeError logs one line; the client's isError text is unchanged", async () => {
+  test("a TypeError logs one line; the client's refusal says internal_error with the same text", async () => {
     const { body, logged } = await callThrowing(new TypeError("x.y is not a function"));
-    expect(body.result).toEqual({ content: [{ type: "text", text: "Error: x.y is not a function" }], isError: true });
+    const sc = { error_type: "internal_error", message: "Error: x.y is not a function", docs: docsFor("internal_error") };
+    expect(body.result).toEqual({ content: [{ type: "text", text: JSON.stringify(sc, null, 2) }], structuredContent: sc, isError: true });
     const crashes = logged.filter((l) => l.includes("event=mcp_tool_error"));
     expect(crashes).toHaveLength(1);
     expect(crashes[0]).toStartWith('event=mcp_tool_error tool=boom class=TypeError msg="x.y is not a function" stack="at ');
@@ -277,7 +286,8 @@ describe("handleMcp — a tool that throws on purpose", () => {
   test("an error carrying error_type is a refusal: no line", async () => {
     const refusal = Object.assign(new Error("nope"), { error_type: "not_found" });
     const { body, logged } = await callThrowing(refusal);
-    expect(body.error?.data?.error_type).toBe("not_found");
+    expect(body.result?.isError).toBe(true);
+    expect(body.result?.structuredContent).toEqual({ error_type: "not_found", message: "nope", docs: docsFor("not_found") });
     expect(logged.filter((l) => l.includes("event=mcp_tool_error"))).toEqual([]);
   });
 });

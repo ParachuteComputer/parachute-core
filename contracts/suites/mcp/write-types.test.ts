@@ -2,9 +2,10 @@
 //
 // An AI holding the write access a person grants could make records but not say what they are: manage-types was
 // admin-only, so it wasn't even in tools/list, and the AI fell back on note bodies the app couldn't read as fields
-// (the audit's walk 4). Now a write credential may make a type nobody has defined yet, and add fields to a type it
-// made itself (same `by` and `via` stamps as its writes), through MCP's manage-types. Changing or removing a field, any
-// type it didn't make, parents, relationships, rename, merge, delete, prune and migrate stay admin. A tag-scoped
+// (the audit's walk 4). Now a write credential may make a type nobody has defined yet, and (Aaron, 11-30) widen any
+// type through MCP's manage-types: a new field (on a type it didn't make, not required, strict or indexed), more
+// values in a field's list, a description the type lacks, a plain tag it uses made a type. Changing or removing a
+// field, a field's kind, parents, relationships, rename, merge, delete, prune and migrate stay admin. A tag-scoped
 // credential gets none of it. REST's PUT /api/tags/:name stays admin.
 // Default chosen by Uni; Aaron or Benjamin may overrule (a change to what a contract means).
 import { describe, expect, test } from "bun:test";
@@ -88,30 +89,48 @@ describe("mcp/write-types: write access may add a new type", () => {
     await c.close();
   });
 
-  test("it may not define what other types' records inherit: _default, a parent with or without a row, its own type once a parent (T-476 review)", async () => {
+  test("it may not define what other types' records inherit: _default, or a binding field on a parent (T-476 review; 11-30)", async () => {
     const c = await writer();
     const admin = await mcp(`${services().vaultViaHub}/mcp`, services().operatorToken);
     await expect(c.call("manage-types", { tag: "_default", fields: { [field()]: { type: "string", required: true, strict: true } } })).rejects.toThrow(/admin/);
+    await expect(c.call("manage-types", { tag: "_default", fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
     const child = runId("child");
     const parent = runId("parent"); // no row: only named as the child's parent
     await admin.call("manage-types", { tag: child, parent_names: [parent] });
-    await expect(c.call("manage-types", { tag: parent, fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
+    await expect(c.call("manage-types", { tag: parent, fields: { [field()]: { type: "string", required: true, strict: true } } })).rejects.toThrow(/admin/);
     const mine = runId("mine");
     await c.call("manage-types", { tag: mine, fields: { [field()]: { type: "string" } } });
     await admin.call("manage-types", { tag: runId("kid"), parent_names: [mine] });
-    await expect(c.call("manage-types", { tag: mine, fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
+    await expect(c.call("manage-types", { tag: mine, fields: { [field()]: { type: "string", required: true } } })).rejects.toThrow(/admin/);
+    // a plain field widens a parent like any type
+    await c.call("manage-types", { tag: mine, fields: { [field()]: { type: "string" } } });
     // records still write: nothing was declared that every record must carry
     expect((await admin.call("create-record", { path: runId("still"), body: "x" })).id).toBeTruthy();
     await admin.close();
     await c.close();
   });
 
-  test("it may not add fields to a type someone else made", async () => {
+  test("it may widen a type someone else made, and narrowing it is refused as admin's (11-30)", async () => {
     const theirs = runId("theirs");
-    const put = await operator().put(`/tags/${enc(theirs)}`, { fields: { [field()]: { type: "string" } } });
+    const status = field();
+    const put = await operator().put(`/tags/${enc(theirs)}`, { description: "theirs", fields: { [status]: { type: "string", enum: ["a", "b"] } } });
     expect(put.status).toBe(200);
     const c = await writer();
-    await expect(c.call("manage-types", { tag: theirs, fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
+    const pages = field();
+    await c.call("manage-types", { tag: theirs, fields: { [pages]: { type: "integer" } } });
+    await c.call("manage-types", { tag: theirs, fields: { [status]: { type: "string", enum: ["a", "b", "c"] } } });
+    // a refusal (T-476: insufficient_scope, the person's step, the fix page), not a crash said as internal_error
+    const r = await c.call("manage-types", { tag: theirs, fields: { [pages]: { type: "string" } } }).then(() => null, (e: { refusal?: Record<string, unknown> }) => e.refusal);
+    expect(String(r?.message)).toMatch(/admin/);
+    expect(String(r?.message)).toMatch(/connection with admin converts the values/);
+    expect(r?.error_type).toBe("insufficient_scope");
+    expect(String(r?.docs)).toMatch(/\/fix\/needs-admin\/#what-the-refusal-says$/);
+    await expect(c.call("manage-types", { tag: theirs, fields: { [status]: { type: "string", enum: ["a"] } } })).rejects.toThrow(/admin/);
+    await expect(c.call("manage-types", { tag: theirs, description: "mine" })).rejects.toThrow(/admin/);
+    const t = await c.call("list-types", { name: theirs });
+    expect(t.fields[pages].type).toBe("integer");
+    expect(t.fields[status].enum).toEqual(["a", "b", "c"]);
+    expect(t.description).toBe("theirs");
     await c.close();
   });
 

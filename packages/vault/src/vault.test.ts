@@ -10,7 +10,7 @@ import { tmpdir } from "os";
 import { BunStore } from "./vault-store.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 import { getLinksHydrated } from "../core/src/links.ts";
-import { buildVaultProjection } from "../core/src/vault-projection.ts";
+import { buildVaultProjection, ROLE_LINE } from "../core/src/vault-projection.ts";
 import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES } from "./routes.ts";
 import { expandTokenTagScope } from "./tag-scope.ts";
 import type { TagScopeCtx } from "./routes.ts";
@@ -870,7 +870,7 @@ describe("scoped MCP wrapper", async () => {
     expect(result.stats).toBeUndefined();
     expect(result.map).toBeTruthy();
     expect(result.map.total_notes).toBe(2);
-    expect(result.map.tags).toEqual([{ name: "person", count: 2 }]);
+    expect(result.map.tags).toEqual([{ name: "person", count: 2, kind: "tag" }]);
     expect(result.map.path_buckets).toEqual([{ name: "People", count: 1 }]);
     expect(result.map.unfiled_notes).toBe(1);
 
@@ -1033,7 +1033,8 @@ describe("scoped MCP wrapper", async () => {
     // which contains the substring "project".
     expect(md).toMatch(/\btask\b/);
     expect(md).not.toMatch(/\bproject\b/);
-    expect(md).not.toMatch(/\bperson\b/);
+    // (the role line says "the person's memory"; the out-of-scope tag is what must not appear)
+    expect(md.replace(ROLE_LINE, "")).not.toMatch(/\bperson\b/);
 
     // Indexed-field catalog: `status` survives (declared by `task`);
     // `email` (person-only) is filtered out entirely.
@@ -1494,7 +1495,7 @@ describe("scoped MCP wrapper", async () => {
     const result = await tools.find((t) => t.name === "vault-info")!.execute({}) as any;
 
     expect(result.map.total_notes).toBe(2); // a, b — "c" (personal) excluded
-    expect(result.map.tags).toEqual([{ name: "work", count: 2 }]);
+    expect(result.map.tags).toEqual([{ name: "work", count: 2, kind: "tag" }]);
     expect(result.map.path_buckets).toEqual([{ name: "Work", count: 1 }]);
     expect(result.map.unfiled_notes).toBe(1);
 
@@ -1737,10 +1738,15 @@ describe("scoped MCP wrapper", async () => {
     const deniedText: string = deniedBody.result.content[0].text;
     const deniedParsed = JSON.parse(deniedText);
     // Out-of-scope single-note fetch fails closed: the wrapper replaces the
-    // note body with `{ error: "Note not found" }` (no content/tags leak).
+    // note body with a not_found refusal (no content/tags leak).
     // This proves the `health`-scoped green result above is the fail-open
     // string-form fallback firing, not the wrapper being a no-op.
-    expect(deniedParsed.error).toBe("Note not found");
+    expect(deniedBody.result.isError).toBe(true);
+    expect(deniedBody.result.structuredContent).toEqual(deniedParsed);
+    expect(deniedParsed.error_type).toBe("not_found");
+    expect(deniedParsed.message).toBe("Note not found");
+    expect(deniedParsed.id).toBe(orphan.id);
+    expect(deniedParsed.error).toBeUndefined();
     expect(deniedParsed.content).toBeUndefined();
     expect(deniedParsed.tags).toBeUndefined();
 
@@ -7742,9 +7748,10 @@ describe("stateless MCP transport", async () => {
     expect(toolNames).toContain("request-attachment-download");
     expect(toolNames).not.toContain("request-attachment-upload");
     expect(toolNames).toContain("read-attachment");
-    // Read tier: 6 tools in the eleven-tool shape (T-318 §4) plus the four
+    // Read tier: 7 tools in the eleven-tool shape (T-318 §4; T-476 docs) plus the four
     // read-tier aliases (query-notes, list-tags, find-path, request-attachment-download).
-    expect(toolNames.length).toBe(10);
+    expect(toolNames).toContain("docs");
+    expect(toolNames.length).toBe(11);
     // T-407: the mutation tools are hidden under their record names too.
     expect(toolNames).toContain("query-records");
     expect(toolNames).not.toContain("create-record");
@@ -7800,6 +7807,7 @@ describe("stateless MCP transport", async () => {
     // gate allowed read-only callers through for stats.
     expect(body.result.isError).toBe(true);
     expect(body.result.content[0].text).toContain("vault:admin");
+    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
 
     // And critically: the vault description must NOT have been mutated.
     const cfg = readVaultConfig(vaultName);
@@ -7851,6 +7859,37 @@ describe("stateless MCP transport", async () => {
     // update the vault's own description. Now needs vault:admin.
     expect(body.result.isError).toBe(true);
     expect(body.result.content[0].text).toContain("vault:admin");
+    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
+    expect(readVaultConfig(vaultName)?.description).toBe("original");
+
+    closeAllStores();
+  });
+
+  test("tools/call of vault-info with description arg from a tag-scoped admin is refused as tag_scope_violation", async () => {
+    const { handleScopedMcp } = await import("./mcp-http.ts");
+    const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
+    const { closeAllStores } = await import("./vault-store.ts");
+
+    const vaultName = `scope-vault-info-tagadmin-${Date.now()}`;
+    writeVaultConfig({ name: vaultName, api_keys: [], created_at: new Date().toISOString(), description: "original" });
+    const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "accept": "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "vault-info", arguments: { description: "updated by a tag-scoped admin" } },
+      }),
+    });
+    const res = await handleScopedMcp(req, vaultName, {
+      permission: "full",
+      scopes: ["vault:read", "vault:write", "vault:admin"],
+      legacyDerived: false,
+      scoped_tags: ["work"],
+    } as any);
+    const body = await res.json() as any;
+    expect(body.error).toBeUndefined();
+    expect(body.result.isError).toBe(true);
+    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation");
     expect(readVaultConfig(vaultName)?.description).toBe("original");
 
     closeAllStores();
@@ -7905,9 +7944,9 @@ describe("stateless MCP transport", async () => {
   // (an `as string` cast), so a write/admin caller could persist a non-string
   // and poison the next `initialize` (serverInstruction's `description.trim()`
   // throws → -32603 INTERNAL, the first frame, unrepairable in-session — the
-  // bun half of cloud#87). The guard rejects non-string/non-null as a
-  // structured -32602 INVALID_PARAMS (`error_type: invalid_description`), the
-  // same shape every other MCP validation leaf takes. `null` still clears.
+  // bun half of cloud#87). The guard rejects non-string/non-null as an
+  // isError refusal (`error_type: invalid_description`, `field: description`),
+  // the same shape every other MCP refusal takes. `null` still clears.
   describe("vault-info description type guard (vault#669 / cloud#87)", () => {
     for (const [label, value] of [
       ["a number", 123],
@@ -7915,7 +7954,7 @@ describe("stateless MCP transport", async () => {
       ["an array", ["a", "b"]],
       ["a boolean", true],
     ] as const) {
-      test(`tools/call vault-info with ${label} description → -32602 invalid_description, nothing persisted`, async () => {
+      test(`tools/call vault-info with ${label} description → isError invalid_description refusal, nothing persisted`, async () => {
         const { handleScopedMcp } = await import("./mcp-http.ts");
         const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
         const { closeAllStores } = await import("./vault-store.ts");
@@ -7951,12 +7990,12 @@ describe("stateless MCP transport", async () => {
 
         expect(res.status).toBe(200);
         const body = await res.json() as any;
-        // Structured JSON-RPC error (protocol-level), NOT the in-band
-        // isError text: -32602 INVALID_PARAMS carrying error_type/field.
-        expect(body.error).toBeDefined();
-        expect(body.error.code).toBe(-32602);
-        expect(body.error.data.error_type).toBe("invalid_description");
-        expect(body.error.data.field).toBe("description");
+        // A normal result with isError and structuredContent carrying
+        // error_type/field — not a JSON-RPC error.
+        expect(body.error).toBeUndefined();
+        expect(body.result.isError).toBe(true);
+        expect(body.result.structuredContent.error_type).toBe("invalid_description");
+        expect(body.result.structuredContent.field).toBe("description");
         // Nothing persisted — no poison state introduced.
         expect(readVaultConfig(vaultName)?.description).toBe("original");
 
@@ -7996,7 +8035,9 @@ describe("stateless MCP transport", async () => {
         }),
       });
       const poisonRes = await handleScopedMcp(poisonReq, vaultName, admin as any);
-      expect((await poisonRes.json() as any).error.code).toBe(-32602);
+      const poisonBody = await poisonRes.json() as any;
+      expect(poisonBody.result.isError).toBe(true);
+      expect(poisonBody.result.structuredContent.error_type).toBe("invalid_description");
 
       // initialize must still succeed — before the guard this answered
       // -32603 INTERNAL_ERROR (`description.trim is not a function`).
@@ -8195,12 +8236,13 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
 
   // T-318 §4: the eleven-tool shape, then the old names still listed as aliases through 0.9.
   // T-407: the record tools lead; the note-named tools follow as aliases through 0.9.
-  test("vault:read sees the 6 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
+  test("vault:read sees the 7 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
     const names = await listToolNames(["vault:read"]);
     expect(names).toEqual([
       "query-records",
       "list-types",
       "vault-info",
+      "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
       "read-attachment",
       "attachment-url",
@@ -8211,7 +8253,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     ]);
   });
 
-  test("vault:read + vault:write sees the 10 writer tools, then the aliases a writer may call", async () => {
+  test("vault:read + vault:write sees the 12 writer tools, then the aliases a writer may call", async () => {
     const names = await listToolNames(["vault:read", "vault:write"]);
     expect(names).toEqual([
       "query-records",
@@ -8220,8 +8262,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
       "delete-record",
       "list-types",
       "vault-info",
+      "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
       "read-attachment",
+      "add-attachment", // T-476: a file sent in the call
       "attachment-url",
       // T-476: a writer may define a new type (manage-types {action: "update"}); every other action stays admin.
       "manage-types",
@@ -8245,7 +8289,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("delete-note");
   });
 
-  test("vault:admin sees all 25 (11 tools + 14 aliases) including manage-token + prune-schema + the tag-schema tools + all three attachment tools", async () => {
+  test("vault:admin sees all 27 (13 tools + 14 aliases) including manage-token + prune-schema + the tag-schema tools + all four attachment tools", async () => {
     const names = await listToolNames(["vault:read", "vault:write", "vault:admin"]);
     expect(names).toContain("manage-token");
     expect(names).toContain("prune-schema");
@@ -8257,12 +8301,14 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("request-attachment-upload");
     expect(names).toContain("request-attachment-download");
     expect(names).toContain("read-attachment");
+    expect(names).toContain("add-attachment");
     expect(names).toContain("manage-types");
     expect(names).toContain("manage-keys");
-    expect(names.length).toBe(25); // 11 tools + 14 aliases (T-407: the five note-named tools)
+    expect(names).toContain("docs");
+    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
   });
 
-  test("legacy-derived full token sees all 25 (back-compat)", async () => {
+  test("legacy-derived full token sees all 27 (back-compat)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -8295,7 +8341,8 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     } as any);
     const body = await res.json() as any;
     const names: string[] = body.result.tools.map((t: any) => t.name);
-    expect(names.length).toBe(25); // 11 tools + 14 aliases (T-407: the five note-named tools)
+    expect(names).toContain("docs");
+    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
     expect(names).toContain("manage-token");
     expect(names).toContain("prune-schema");
     expect(names).toContain("doctor");
@@ -8673,7 +8720,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
     const { vaultName, auth } = await setupAdminSession("mint-zero");
     const { closeAllStores } = await import("./vault-store.ts");
     const { parsed } = await callTool(vaultName, auth, "manage-token", { action: "mint", scope: "vault:read", ttl_seconds: 0 });
-    expect(parsed.error).toBe("invalid_request");
+    expect(parsed.error_type).toBe("invalid_request");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
   });
@@ -8683,7 +8730,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
     const { vaultName, auth } = await setupAdminSession("mint-over");
     const { closeAllStores } = await import("./vault-store.ts");
     const { parsed } = await callTool(vaultName, auth, "manage-token", { action: "mint", scope: "vault:read", ttl_seconds: 3601 });
-    expect(parsed.error).toBe("invalid_request");
+    expect(parsed.error_type).toBe("invalid_request");
     expect(parsed.message).toBe("manage-token mint: ttl_seconds must be in (0, 3600]; got 3601.");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
@@ -8699,7 +8746,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
       ttl_seconds: 7776001,
       long_lived: true,
     });
-    expect(parsed.error).toBe("invalid_request");
+    expect(parsed.error_type).toBe("invalid_request");
     expect(parsed.message).toContain("7776000");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
@@ -8715,7 +8762,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
       ttl_seconds: 7200,
       long_lived: false,
     });
-    expect(parsed.error).toBe("invalid_request");
+    expect(parsed.error_type).toBe("invalid_request");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
   });
@@ -8729,7 +8776,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
       scope: "vault:read",
       ttl_seconds: 7200,
     });
-    expect(parsed.error).toBe("invalid_request");
+    expect(parsed.error_type).toBe("invalid_request");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
   });
@@ -8742,7 +8789,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
       action: "mint",
       scope: "vault:other-vault:write",
     });
-    expect(parsed.error).toBe("forbidden");
+    expect(parsed.error_type).toBe("forbidden");
     expect(parsed.rejected).toBeDefined();
     expect(hubCalls.length).toBe(0);
     closeAllStores();
@@ -8755,7 +8802,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
     // Env-var operator path: caller_jti present but the presented credential
     // is a non-JWT secret → mint must refuse with a hub-JWT-required message.
     const { parsed } = await callTool(vaultName, auth, "manage-token", { action: "mint", scope: "vault:read" }, "operator-env-secret");
-    expect(parsed.error).toBe("forbidden");
+    expect(parsed.error_type).toBe("forbidden");
     expect(parsed.message).toContain("hub-JWT session");
     expect(hubCalls.length).toBe(0);
     closeAllStores();
@@ -8905,7 +8952,7 @@ describe("manage-token MCP tool (vault#403, MGT — hub-JWT attenuation proxy)",
     auth.caller_jti = null;
     const { parsed } = await callTool(vaultName, auth, "manage-token", { action: "revoke", jti: "hub_jti_anything" });
     expect(parsed.ok).toBe(false);
-    expect(parsed.error).toBe("not_found");
+    expect(parsed.error_type).toBe("not_found");
     expect(hubCalls.filter((c) => c.url.endsWith("/api/auth/revoke-token")).length).toBe(0);
     closeAllStores();
   });
@@ -9395,7 +9442,7 @@ describe("handleVault: front-door structural map", async () => {
     expect(body.stats).toBeUndefined();
     expect(body.map).toBeTruthy();
     expect(body.map.total_notes).toBe(2);
-    expect(body.map.tags).toEqual([{ name: "person", count: 2 }]);
+    expect(body.map.tags).toEqual([{ name: "person", count: 2, kind: "tag" }]);
     expect(body.map.path_buckets).toEqual([{ name: "People", count: 1 }]);
     expect(body.map.unfiled_notes).toBe(1);
   });
@@ -9420,7 +9467,7 @@ describe("handleVault: front-door structural map", async () => {
     const body = await res.json() as any;
 
     expect(body.map.total_notes).toBe(2); // a, b — "c" (personal) excluded
-    expect(body.map.tags).toEqual([{ name: "work", count: 2 }]);
+    expect(body.map.tags).toEqual([{ name: "work", count: 2, kind: "tag" }]);
     expect(body.map.path_buckets).toEqual([{ name: "Work", count: 1 }]);
     expect(body.map.unfiled_notes).toBe(1);
   });

@@ -133,11 +133,23 @@ export function kindError(message: string, field: string, hint: string): Error {
  * or a new name. A plain tag is refused with the fix, never silently promoted.
  * Reads only: nothing is made until the write has succeeded (markTypes).
  */
-export function validateTypes(db: Database, names: string[]): string[] {
+export function validateTypes(db: Database, names: string[], opts: { member?: boolean } = {}): string[] {
   const kinds = tagKinds(db);
   const pending = PENDING.get(db);
   const out = [...new Set(names.map(stripTagHash).filter(Boolean))];
   for (const name of out) {
+    // A member uses the types the vault has (T-476, type-write.ts): a name nobody made a type stays its owner's to
+    // make. Not even one another write is making right now: that write may be the member's own.
+    if (opts.member === true && kinds.get(name) !== "type") {
+      throw Object.assign(
+        kindError(
+          `"${name}" isn't a type in this vault, and a vault shared with you keeps its types its owner's to make. Use a type it has (list-types), or a tag: tags: ["${name}"].`,
+          "types",
+          `list-types, or tags: ["${name}"]`,
+        ),
+        { member: true },
+      );
+    }
     // A name another write is making a type right now (its membership is in, its kind not yet) counts as one.
     if (kinds.get(name) === "tag" && !pending?.has(name)) {
       throw kindError(
@@ -241,12 +253,12 @@ export function prepareTypes(
   db: Database,
   item: Record<string, unknown>,
   mode: "create" | "update",
-  opts: { named?: boolean } = {},
+  opts: { named?: boolean; member?: boolean } = {},
 ): { item: Record<string, unknown>; types: string[] } {
   if (!item || item.types === undefined) return { item, types: [] };
   assertNoBatchLevelTypes(item);
   if (mode === "update" && !opts.named && !item.id) return { item: mergeTypesIntoTags(item, mode), types: [] };
-  const types = validateTypes(db, typesAdded(item, mode));
+  const types = validateTypes(db, typesAdded(item, mode), { member: opts.member });
   return { item: mergeTypesIntoTags(item, mode), types };
 }
 
@@ -255,13 +267,13 @@ export function prepareCallTypes(
   db: Database,
   params: Record<string, unknown>,
   mode: "create" | "update",
-  opts: { named?: boolean } = {},
+  opts: { named?: boolean; member?: boolean } = {},
 ): { params: Record<string, unknown>; types: string[] } {
   const top = prepareTypes(db, params, mode, opts);
   if (!Array.isArray(top.item.notes)) return { params: top.item, types: top.types };
   const types = [...top.types];
   const notes = (top.item.notes as Record<string, unknown>[]).map((n) => {
-    const r = prepareTypes(db, n, mode);
+    const r = prepareTypes(db, n, mode, { member: opts.member });
     types.push(...r.types);
     return r.item;
   });

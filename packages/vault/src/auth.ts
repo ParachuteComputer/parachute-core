@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -189,6 +189,11 @@ export interface AuthResult {
    * credential with no named key. Optional so call sites that build an AuthResult by hand needn't name it.
    */
   key?: { name: string; kind: string } | null;
+  /** The key's plain name for a person to read (the token's `key_label`, core key-names.ts): display only. */
+  key_label?: string | null;
+  /** The token's holder is a member of this vault, which someone else owns (the token's `member` claim, core
+   *  write-stamp.ts parseMemberClaim): it reads and writes at its level and may not shape the vault (type-write.ts). */
+  member?: boolean;
   /**
    * The on-behalf-of prefix (`permissions.acts_for`), given only by the vault's owner at mint: a write may then name
    * an id and is stamped `by <prefix>:<id>`. Null without the permission, and then a supplied id is refused.
@@ -813,7 +818,8 @@ async function authenticateHubJwt(
     // The write stamp (core write-stamp.ts): the named key (a top-level claim, which scope-guard doesn't pass on, so
     // read from the payload whose signature validateHubJwt just checked) and the on-behalf-of prefix. Fail closed on
     // a present-but-malformed claim: a stamp the vault can't read must not become a generic one.
-    const key = parseKeyClaim(decodeJwt(token) as Record<string, unknown>);
+    const payload = decodeJwt(token) as Record<string, unknown>;
+    const key = parseKeyClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
     if (key !== null) rememberKeyKind(key);
     return {
@@ -847,6 +853,9 @@ async function authenticateHubJwt(
       // (A box never mints both; this keeps a pubkey asked for at a mint from hiding the key's name.)
       via: key !== null ? keyVia(key.name) : principalPubkey !== null ? nostrVia(principalPubkey) : "api",
       key,
+      // The key's plain name, signed beside it (write-stamp.ts parseKeyLabel): kept with its writes, shown only.
+      key_label: key !== null ? parseKeyLabel(payload) : null,
+      member: parseMemberClaim(payload, opts.vaultName),
       acts_for: actsFor,
       grant,
     };

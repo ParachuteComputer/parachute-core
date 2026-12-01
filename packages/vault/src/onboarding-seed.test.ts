@@ -81,11 +81,12 @@ describe("seedOnboardingNotes — default packs (welcome + getting-started)", ()
     const gs = await store.getNoteByPath(GETTING_STARTED_PATH);
     expect(gs).not.toBeNull();
     expect(gs!.content).toContain("# Getting Started");
-    // A1 doctrine markers: tags-as-types, the three-axis design vocab, import,
-    // and the living-note instruction.
-    expect(gs!.content).toContain("Types = what a record is");
-    expect(gs!.content).toContain("Paths = organization");
-    expect(gs!.content).toContain("Tags = plain labels");
+    // Doctrine markers: how to shape the vault (a path, a type for one of several, tags that cut across),
+    // import, and the living-note instruction.
+    expect(gs!.content).toContain("How to shape this vault");
+    expect(gs!.content).toContain("A path, always");
+    expect(gs!.content).toContain("A type when it is one of several of a kind");
+    expect(gs!.content).toContain("Tags are marks that cut across kinds");
     // Data-in leads with the import UI + MCP bridge; the old `parachute-vault
     // import` CLI line (a live bug on cloud) is gone (2026-07-06 rewrite).
     expect(gs!.content).not.toContain("parachute-vault import");
@@ -208,7 +209,10 @@ describe("seedOnboardingNotes — default packs (welcome + getting-started)", ()
     // Getting Started mentions the surface-starter PACK — not a wikilink to a
     // note that the default seed no longer creates.
     expect(gs!.content).not.toContain("[[Surface Starter]]");
-    expect(gs!.content).toContain("add-pack");
+    // T-476 picks: no third way to build a screen; the person meets one question, never the words.
+    expect(gs!.content).not.toMatch(/surface/i);
+    expect(gs!.content).not.toMatch(/console/i);
+    expect(gs!.content).toContain("Should this live here in our chat, or in your Parachute app?");
   });
 
   test("idempotent: a second seed run skips all notes (does not duplicate)", async () => {
@@ -472,7 +476,7 @@ describe("vault coordinates in the projection (GAP 3)", () => {
     });
 
     expect(md).toContain("## This vault's coordinates");
-    expect(md).toContain("Name: `research`");
+    expect(md).toContain('Parachute Vault "research"');
     expect(md).toContain("https://hub.example.com/vault/research/api/...");
     expect(md).toContain("https://hub.example.com/vault/research/mcp");
   });
@@ -487,7 +491,7 @@ describe("vault coordinates in the projection (GAP 3)", () => {
     });
 
     expect(md).toContain("## This vault's coordinates");
-    expect(md).toContain("Name: `research`");
+    expect(md).toContain('Parachute Vault "research"');
     // The loopback URL is NOT leaked; relative templates carry a placeholder.
     expect(md).not.toContain("127.0.0.1");
     expect(md).toContain("<hub-origin>/vault/research/api/...");

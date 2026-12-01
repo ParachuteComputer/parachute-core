@@ -162,3 +162,64 @@ export function rememberKeyKind(key: StampKey): void {
 export function kindOfVia(via: string | null | undefined): string | null {
   return typeof via === "string" ? (KEY_KINDS_BY_VIA.get(via) ?? null) : null;
 }
+
+/**
+ * The plain name of a key, for a person to read (T-476 picks, "changes say who"): the name the person approved for
+ * the app on the door's consent page ("Claude"), which the door signs into the token as a top-level `key_label`.
+ * Top-level, beside `key`, for the reason `key` is: a vault that doesn't know it ignores it. Display only: nothing
+ * may decide access by it, so a bad one is dropped (null), never refused. Control and direction characters go,
+ * runs of space become one, and it is cut to 64 characters.
+ */
+export const KEY_LABEL_MAX = 64;
+/**
+ * What a name may not carry: control, format (zero-width, direction, tag characters), surrogate, private-use and
+ * unassigned characters, line and paragraph separators, variation selectors, the combining grapheme joiner and the
+ * blank-looking fillers (Hangul fillers, the braille blank). What is left can still look like another word ("Сlaude"
+ * with a Cyrillic С): the app shows a name as an app's, never as "You".
+ */
+const UNSHOWN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\u034f\u115f\u1160\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0]|[\u{e0100}-\u{e01ef}]/gu;
+/** More than two combining marks on one letter: kept to two, so a name can't stack over the words around it. */
+const STACKED = /(\p{M}{2})\p{M}+/gu;
+const PICTO = /\p{Extended_Pictographic}/u;
+const LETTER = /\p{L}/u;
+/**
+ * Strip UNSHOWN, but keep the three joiners a name needs where they do their work: the zero-width joiner between two
+ * emoji (a joined emoji, "👩‍💻"), the emoji-style selector after an emoji or a keycap base ("❤️", "#️⃣"), and the
+ * zero-width non-joiner between two letters (Persian and some Indic words). Anywhere else they go too.
+ */
+function keepJoins(raw: string): string {
+  const cs = [...raw];
+  let out = "";
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i]!, prev = cs[i - 1] ?? "", next = cs[i + 1] ?? "";
+    if (c === "\u200d" && (PICTO.test(prev) || prev === "\ufe0f") && PICTO.test(next)) out += c;
+    else if (c === "\ufe0f" && (PICTO.test(prev) || /^[#*0-9]$/.test(prev))) out += c;
+    else if (c === "\u200c" && LETTER.test(prev) && LETTER.test(next)) out += c;
+    else out += c.replace(UNSHOWN, "");
+  }
+  return out;
+}
+export function parseKeyLabel(payload: Record<string, unknown> | undefined): string | null {
+  const raw = payload?.key_label;
+  if (typeof raw !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const s = keepJoins(raw).replace(STACKED, "$1").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  return [...s].slice(0, KEY_LABEL_MAX).join("").trim();
+}
+
+/**
+ * Is this token's holder a member of `vaultName`, a vault someone else owns (T-476, sharing)? The door that signs the
+ * token says so in a top-level `member` claim: `true` on a token for one vault (Parachute Cloud, audience
+ * `vault.<name>`), or the list of vault names on a token that reaches several (a box). A member reads and writes at
+ * its level like anyone, and may not shape the vault (type-write.ts): no new type or field, no description. Read from
+ * the payload whose signature the door just checked. Anything else in the claim counts as a member (a claim this
+ * vault can't read must not make an owner of a guest).
+ */
+export function parseMemberClaim(payload: Record<string, unknown> | undefined, vaultName: string | undefined): boolean {
+  const raw = payload?.member;
+  if (raw === undefined || raw === null || raw === false) return false;
+  if (raw === true) return true;
+  if (Array.isArray(raw) && raw.every((v) => typeof v === "string") && vaultName !== undefined) return raw.includes(vaultName);
+  return true;
+}

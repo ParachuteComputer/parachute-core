@@ -89,22 +89,6 @@
       "why": "The account door's replies share `name`, `url`, `vault_token` and `services[\"vault:<name>\"]` on every door, and the contracts hold those. Beyond them each door adds its own: cloud lists `vault_id`, `created_at`, `mcp_url`, `usage` and a second `services.vault` key; a box lists `caps`, `version` and `token_guidance`; the delete reply reports each runtime's own clean-up. Build on the shared fields; derive the MCP address as `<url>/mcp`."
     },
     {
-      "id": "admin-scope-not-advertised",
-      "keys": [
-        "connect/admin-scope.advertised",
-        "connect/authorization-server.scopes_supported",
-        "mcp/protected-resource.scopes_supported"
-      ],
-      "between": [
-        "box",
-        "cloud",
-        "personal"
-      ],
-      "status": "drift",
-      "owner": "Aaron (also audit L2-10: should an AI connector be offered admin at all)",
-      "why": "Both doors grant `vault:<name>:admin` to an app that asks and is approved. A box lists it in `scopes_supported`; cloud lists only read and write. A connector that asks for what is advertised can declare types on a box and not on cloud."
-    },
-    {
       "id": "mcp-instructions",
       "keys": [
         "mcp/read.instructions.sections",
@@ -119,7 +103,7 @@
       ],
       "status": "drift",
       "owner": "cloud on 0.8 only: from 0.9.1 the brief is the engine's on every door (T-456 cloud parity)",
-      "why": "On 0.8 a model connecting to a box is told the vault's address, how to query, how files move and how to script it (seven sections); on cloud it gets the description and one line. A refused tool call's message starts with `[error_type]` on a box only; the code and the structured `data` are the same on both. From 0.9.1 every door renders the brief with the engine's `projectionToMarkdown` (the same seven sections; only the scripting line is the door's own) and sends the same message.",
+      "why": "On 0.8 a model connecting to a box is told the vault's address, how to query, how files move and how to script it (seven sections); on cloud it gets the description and one line. A refused tool call's message starts with `[error_type]` on a box only; the code and the structured `data` are the same on both. From 0.9.1 every door renders the brief with the engine's `projectionToMarkdown` (the same sections; only the scripting line is the door's own) and sends the same message.",
       "releases": [
         "0.8"
       ]
@@ -210,7 +194,9 @@
         "connect/written-by.stamp",
         "connect/refresh.*",
         "connect/admin-scope",
-        "connect/revoke.*"
+        "connect/admin-scope.as-drawn",
+        "connect/revoke.*",
+        "writers/*"
       ],
       "between": [
         "box",
@@ -283,8 +269,6 @@
     {
       "id": "oauth-app-is-a-key",
       "keys": [
-        "connect/token.claims",
-        "connect/written-by.stamp",
         "connect/revoke.access-still-works"
       ],
       "between": [
@@ -296,7 +280,7 @@
       ],
       "status": "drift",
       "owner": "parachute-cloud 0.9.1 keys by name (ROADMAP 0.9.1 \"Keys by name; the write stamp\": an approved OAuth app is a key)",
-      "why": "On a 0.9.1 box an app approved over OAuth is a named key: its token carries a `key` claim, its writes are stamped `via: \"key:<client>\"`, and revoking it stops its token at once. On cloud the approval is still an OAuth grant: no `key` claim, writes say `via: \"mcp\"`, and a revoked app's access token works until it expires (15 minutes). Read `via` as a label, and treat a revoked app as gone within 15 minutes."
+      "why": "On a 0.9.1 box an app approved over OAuth is a named key, and revoking it stops its token at once. On cloud (since parachute-cloud's T-476 writers PR) its token carries a `key` claim too and its writes are stamped `via: \"key:<client>\"`, but the approval is still an OAuth grant: a revoked app's access token works until it expires (15 minutes). Treat a revoked app as gone within 15 minutes."
     },
     {
       "id": "changes-map",
@@ -320,7 +304,9 @@
       "keys": [
         "has/multi-vault-door",
         "multivault/*",
-        "annotations/account.*"
+        "several/*",
+        "annotations/account.*",
+        "refusals/account.*"
       ],
       "between": [
         "box",
@@ -336,7 +322,7 @@
       ],
       "status": "drift",
       "owner": "parachute-cloud 0.9.1 multi-vault door (T-446)",
-      "why": "On a box one key can cover several vaults, each at its own level (`POST /account/keys {name, vaults: {<vault>: \"read\"|\"write\"}}`), and the account door (`/account/mcp`) serves the record tools plus `list-vaults` with it: `vault` named on every write, each vault reached at that key's level there. A cloud-style door's account door doesn't take such a key yet; an app that needs several vaults there holds one key per vault. The same entry gates the account door's tool hints check (annotations.test.ts): it reaches `/account/mcp` with the account credential, which a cloud-style account door refuses (it takes an OAuth connection with `account:<id>:vaults`); parachute-cloud holds its own account door's hints (workers/identity/test/account-door-hints.test.ts, account-mcp.test.ts)."
+      "why": "On a box one key can cover several vaults, each at its own level (`POST /account/keys {name, vaults: {<vault>: \"read\"|\"write\"}}`), and the account door (`/account/mcp`) serves the record tools plus `list-vaults` with it: `vault` named on every write, each vault reached at that key's level there. A cloud-style door's account door doesn't take such a key yet; an app that needs several vaults there holds one key per vault. The same entry gates the account door's tool hints check (annotations.test.ts): it reaches `/account/mcp` with the account credential, which a cloud-style account door refuses (it takes an OAuth connection with `account:<id>:vaults`); parachute-cloud holds its own account door's hints (workers/identity/test/account-door-hints.test.ts, account-mcp.test.ts). The several-vaults contract (several-vaults.test.ts: the connect brief, `list-vaults`' `main`, `shared`, `level` and `for`, and `PUT /account/vaults/<v>/brief`) mints such a key too, so it waits on the same gate; the brief's words are the engine's on every door (account-brief.ts), and parachute-cloud holds its own door to them in workers/identity/test/several-vaults.test.ts."
     },
     {
       "id": "share-a-vault",
@@ -353,8 +339,93 @@
         "personal"
       ],
       "status": "drift",
-      "owner": "T-476 sharing (cloud twin needs key sign-in at identity, SPEC-1.0-grants §8)",
-      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend read the invite (`POST /account/invites/look`) and accept it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Cloud and the personal door have no key sign-in for a second person yet, so they have neither (app docs/design/SHARING.md)."
+      "owner": "T-476 sharing: Cloud shares by email (share-by-email); key invites at the account door are the box's",
+      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): its `/account/invites/look` and `/accept` take the mailed link's code with the 6-digit code mailed to the address (`join: \"email\"`), not a NIP-98 signature; a person who links a key to their Cloud account accepts as that account. A personal door has no second person yet: its gate (invited addresses only) comes before any guest."
+    },
+    {
+      "id": "share-by-email",
+      "keys": [
+        "has/share-by-email",
+        "share-by-email/*"
+      ],
+      "between": [
+        "box",
+        "cloud"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
+      "lacks": [
+        "box",
+        "personal"
+      ],
+      "status": "deliberate",
+      "owner": "T-476 sharing (Aaron's five calls, 11-30): Cloud first, then the personal door after its gate",
+      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door is closed to strangers only because it sends no mail, so it refuses these routes until its gate (invited addresses only) is built."
+    },
+    {
+      "id": "add-attachment",
+      "keys": [
+        "has/add-attachment",
+        "files/add-attachment.*",
+        "mcp/*.tool.add-attachment.*",
+        "mcp/*.tool-count",
+        "annotations/destructive.tools",
+        "records/mcp.order"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "releases": [
+        "0.9",
+        "0.9.1"
+      ],
+      "lacks": [
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "owner": "T-476 add-attachment: a cloud-style door lists it once its engine pin carries it and it wires the ticket seam's storeUpload (parachute-cloud)",
+      "why": "A box takes a small file in the MCP call itself (`add-attachment {record, file}`, the file-transfer extension's FileInput with base64 `data` and a SHA-256 `digest`, up to the measured inline cap), so an AI whose runtime can't reach the ticket URL (Claude's code sandbox) can still store it. A cloud-style door on an engine before T-476 has only `attachment-url`, whose bytes go to a URL that sandbox can't reach."
+    },
+    {
+      "id": "mcp-app-resources",
+      "keys": [
+        "mcp/admin.capabilities",
+        "mcp/read.capabilities",
+        "mcp/write.capabilities"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "owner": "T-476 (applets as an MCP App on Cloud's door: core #170's door half)",
+      "why": "Since core #170 a box serves a vault's approved applets as MCP App resources (`ui://parachute/applet/<id>`) on both MCP eras, so its initialize advertises `resources`. Cloud's vault door and the personal door don't serve applets yet, so they advertise `tools` only. Their tools and refusals are the box's.",
+      "note": "Delete this entry when Cloud's door serves the applet resources; until then the capability lists differ by exactly `resources`."
+    },
+    {
+      "id": "app-links-no-web-app",
+      "keys": [
+        "app-links/*",
+        "mcp/create-note.result.shape",
+        "mcp/update-note.result.shape",
+        "records/mcp.create-record.shape",
+        "records/mcp.update-record.shape"
+      ],
+      "between": [
+        "box",
+        "personal"
+      ],
+      "lacks": [
+        "personal"
+      ],
+      "status": "deliberate",
+      "owner": "T-476 links",
+      "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
     }
   ]
 }

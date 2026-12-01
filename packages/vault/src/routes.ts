@@ -108,6 +108,7 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
+import { skillRelabel } from "../core/src/skills.ts";
 import { findTokensReferencingTag } from "./token-store.ts";
 
 /**
@@ -150,6 +151,10 @@ export type WriteCtx = {
    * only what write may do through (type-write.ts `writeTypeProblem`), as MCP's manage-types does.
    */
   typeWriteOnly?: boolean;
+  /** T-476: the caller may add, change or unmake a skill (an admin key; core skills.ts). Omitted: it may not. */
+  maySkills?: boolean;
+  /** T-476: the caller is a member of this vault, which someone else owns: it may not shape it (core type-write.ts). */
+  member?: boolean;
 };
 
 const vis = (t: TagScopeCtx) => { const v = buildExpandVisibility(t.allowed, t.raw); return v ? { isVisible: v } : undefined; };
@@ -166,10 +171,11 @@ const NO_WRITE_CTX: WriteCtx = { actor: null, via: null };
 function gateStrictWrite(
   store: Store,
   writeCtx: WriteCtx,
-  shape: { path?: string | null; tags?: string[]; metadata?: Record<string, unknown>; wasPublished?: boolean; defaultTags?: string[] },
+  shape: { path?: string | null; tags?: string[]; metadata?: Record<string, unknown>; wasPublished?: boolean; wasTags?: string[]; defaultTags?: string[] },
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
 ): void {
   enforceStrictWrite(store, shape, {
+    maySkills: writeCtx.maySkills === true,
     ...(tagScope.raw !== null ? { mayChangePublished: mayPublish(store, tagScope) } : {}),
     isVisible: buildExpandVisibility(tagScope.allowed, tagScope.raw),
     bypass: writeCtx.bypassStrict === true,
@@ -212,7 +218,7 @@ import {
 // usage.ts imports `assetsDir` from config.ts (neutral ground), so this import
 // of invalidateUsageCache does NOT form a cycle — routes.ts → usage.ts only.
 import { invalidateUsageCache } from "./usage.ts";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, type TypeChange } from "../core/src/type-write.ts";
+import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY, type TypeChange } from "../core/src/type-write.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
 // that import it from this module — mirror-deps, mirror-routes, server,
@@ -272,6 +278,10 @@ function conflictResponse(e: any): Response | null {
   // the note exists / request is well-formed but violates the contract.
   if (e && e.code === "PUBLISH_OUT_OF_SCOPE") {
     return json({ error: "Forbidden", error_type: "tag_scope_violation", message: e.message }, 403);
+  }
+  // T-476: a skill is instructions every connected AI may follow; only an admin key adds or changes one.
+  if (e && e.code === "SKILL_NEEDS_ADMIN") {
+    return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
   }
   if (e && e.code === "SCHEMA_VALIDATION") {
     return json(
@@ -1543,6 +1553,9 @@ async function handleNotesBase(
     pending.release();
     if (res.status >= 300) return res;
     markTypes(store.db, pending.names);
+    // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped caller.
+    // Nor for a member (type-write.ts): the fields a type declares are its owner's.
+    if (tagScope.raw === null && writeCtx.member !== true) await store.declareFieldsOfNewTypes(pending.names, { by: writeCtx.actor, via: writeCtx.via });
     // The body was built before the marking: read its notes' types again.
     if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
     const body = attachNearTypeWarnings(refreshTypes(store.db, await res.json()), pending.near);
@@ -2200,7 +2213,8 @@ async function handleNotesInner(
             );
             // Always run the rollup, even on an empty visible set: ungrouped
             // count (vault#626) must return `[{group:null,value:0}]`, not `[]`.
-            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), aggregate: aggregateParsed.aggregate });
+            // (the prefix again: under a folder, group_by "folder" groups one step below it)
+            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), pathPrefix: queryOpts.pathPrefix, aggregate: aggregateParsed.aggregate });
             // That note-level narrowing isn't sufficient on its own under
             // `group_by: "tag"`: a note can be in scope via one tag while
             // ALSO carrying an out-of-scope co-tag, and a tag rollup's
@@ -2520,7 +2534,7 @@ async function handleNotesInner(
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
       // T-318 §8a: `types` land in the one membership store with the tags.
-      const folded = foldRestTypes(store.db, req, parsedBody.body, "create", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw));
+      const folded = foldRestTypes(store.db, req, parsedBody.body, "create", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), false, writeCtx.member === true);
       if (folded instanceof Response) return folded;
       const body = folded as any;
       // `notes` (when present) must actually be an array — otherwise
@@ -2655,7 +2669,7 @@ async function handleNotesInner(
         const incomingTags: string[] = item.tags ?? [];
         const projectedTags = new Set<string>([...(existingNote.tags ?? []), ...incomingTags]);
         const projectedMetadata = updates.metadata ?? ((existingNote.metadata as Record<string, unknown>) ?? {});
-        gateStrictWrite(store, writeCtx, { path: existingNote.path, tags: [...projectedTags], metadata: projectedMetadata, defaultTags: incomingTags, wasPublished: (existingNote.metadata as Record<string, unknown> | undefined)?.published === true }, tagScope);
+        gateStrictWrite(store, writeCtx, { path: existingNote.path, tags: [...projectedTags], metadata: projectedMetadata, defaultTags: incomingTags, wasPublished: (existingNote.metadata as Record<string, unknown> | undefined)?.published === true, wasTags: existingNote.tags }, tagScope);
 
         // vault#555 fix 2 (W8 fix-2 bug class, generalist must-fix): gate the
         // core UPDATE on the tag/link mutation too, not just `updates` — a
@@ -2825,6 +2839,10 @@ async function handleNotesInner(
       try {
         await (batched ? transactionAsync(db, runBatch) : runBatch());
       } catch (e: any) {
+        // T-476: a write key making a skill (core skills.ts) — the same 403 as an update's (conflictResponse).
+        if (e && e.code === "SKILL_NEEDS_ADMIN") {
+          return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+        }
         // Duck-type for module-boundary robustness (matches the PATCH branch).
         if (e && e.code === "PATH_CONFLICT") {
           return json(
@@ -3230,6 +3248,7 @@ async function handleNotesInner(
           path: note ? note.path : latestTombstone(db, id)?.path,
           tags: note?.tags ?? [], metadata: version.metadata,
           wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
+          wasTags: note?.tags,
         }, tagScope);
         const restored = await store.restoreNoteVersion(id, storageIndex, {
           actor: writeCtx.actor, via: writeCtx.via,
@@ -3328,7 +3347,7 @@ async function handleNotesInner(
         return Response.json({ error: "send types with tags: {add, remove}, or alone", error_type: "tag_kind", field: "types", hint: "tags: {add: [...]}, types: {add: [...]}" }, { status: 400 });
       }
       // The URL names the note.
-      const folded = foldRestTypes(store.db, req, parsedBody.body, "update", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), true);
+      const folded = foldRestTypes(store.db, req, parsedBody.body, "update", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), true, writeCtx.member === true);
       if (folded instanceof Response) return folded;
       const body = folded as any;
       if (body.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
@@ -3520,10 +3539,10 @@ async function handleNotesInner(
             error_type: "precondition_required",
             error: "precondition_required",
             message:
-              "update requires `if_updated_at` (the note's last-seen updated_at) or `force: true`.",
+              "update requires `if_updated_at` (the note's `updatedAt` as you read it) or `force: true`.",
             note_id: note.id,
             path: note.path ?? null,
-            hint: "re-read the note, pass its `updated_at` as `if_updated_at`, or pass `force: true` to skip the check",
+            hint: "re-read the note and pass its `updatedAt` as `if_updated_at`, or pass `force: true` to skip the check",
           },
           428,
         );
@@ -3664,7 +3683,7 @@ async function handleNotesInner(
         const projectedMeta = stBody !== undefined
           ? { ...baseMeta, [stBody.field as string]: stBody.to }
           : baseMeta;
-        gateStrictWrite(store, writeCtx, { path: note.path, tags: [...projectedTags], metadata: projectedMeta, defaultTags: (body.tags?.add as string[] | undefined) ?? [], wasPublished: (note.metadata as Record<string, unknown> | undefined)?.published === true }, tagScope);
+        gateStrictWrite(store, writeCtx, { path: note.path, tags: [...projectedTags], metadata: projectedMeta, defaultTags: (body.tags?.add as string[] | undefined) ?? [], wasPublished: (note.metadata as Record<string, unknown> | undefined)?.published === true, wasTags: note.tags }, tagScope);
       }
 
       // vault#555 fix 2 — tag and link mutations must bump `updated_at` too,
@@ -3692,7 +3711,7 @@ async function handleNotesInner(
         // `skipUpdatedAt` isn't set, so this still issues a real UPDATE.
         updates.actor = writeCtx.actor;
         updates.via = writeCtx.via;
-        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope) });
+        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), maySkills: writeCtx.maySkills === true });
       }
 
       // --- Remove links (after core UPDATE; conflict would have thrown already) ---
@@ -3974,6 +3993,9 @@ export async function handleTags(
     // Scope gap 6: merging moves notes out of the sources' reach and into the target's.
     const mergeRefusal = tagChangeGuard(store, url, { kind: "merge", sources: sources as string[], target }, tagScope);
     if (mergeRefusal) return mergeRefusal;
+    // T-476: never a type's records into skills (core skills.ts).
+    const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
+    if (mergeRelabel) return json(mergeRelabel, 409);
     const result = await store.mergeTags(sources, target);
     return json(result);
   }
@@ -4001,6 +4023,8 @@ export async function handleTags(
     // other surface). The old fail-closed token-reference check has been
     // removed; the cascade rewrites the JSON allowlist atomically. See
     // notes.ts:renameTag for the surfaces touched.
+    const renameRelabel = skillRelabel.refusal(() => skillRelabel.rename(store.db, oldName, newName)); // T-476 (core skills.ts)
+    if (renameRelabel) return json(renameRelabel, 409);
     const result = await store.renameTag(oldName, newName, { actor: writeCtx.actor ?? undefined, via: writeCtx.via ?? undefined });
     if ("error" in result) {
       if (result.error === "not_found") {
@@ -4195,7 +4219,7 @@ export async function handleTags(
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
     // credential without admin reaches this only on `/api/types/:name` (routing.ts), and may make only what write may:
     // a new type, or new fields on a type it made. `/api/tags/:name` stays admin (Prism's compat suite pins it).
-    const typeWriter = { by: writeCtx.actor, via: writeCtx.via };
+    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
     if (writeCtx.typeWriteOnly) {
       const change: TypeChange = {};
       for (const k of ["description", "fields", "relationships", "parent_names", "kind", "replace_fields"] as const) {
@@ -4203,6 +4227,7 @@ export async function handleTags(
       }
       const problem = writeTypeProblem(store.db, putTagName, change, typeWriter, tagScope.allowed !== null);
       if (problem) {
+        if (problem.member) return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
         return problem.needsAdmin
           ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
           : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
@@ -4362,6 +4387,9 @@ export async function handleTags(
       body.fields && typeof body.fields === "object" && !Array.isArray(body.fields) ? (body.fields as Record<string, unknown>) : null,
       tagScope.allowed ? (t) => tagScope.allowed!.has(t) : undefined,
     );
+    // T-476: a parent that is a skill type would turn this type's records into skills (core skills.ts).
+    const parentRelabel = skillRelabel.refusal(() => skillRelabel.parents(store.db, putTagName, parentNamesPatch));
+    if (parentRelabel) return json(parentRelabel, 409);
     let result;
     try {
       result = await store.upsertTagRecord(putTagName, {
@@ -4612,12 +4640,16 @@ function vaultResponse(vaultConfig: VaultConfigLike, isAdmin = false): Record<st
  * The 403 for a vault-description edit without admin (T-419, audit L3-01).
  * Same envelope as routing.ts's other insufficient_scope refusals.
  */
-export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[], what = "the vault description"): Response {
+export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[], what = "the vault description", member = false): Response {
+  // A member (T-476): the description is the owner's, and no level a member can hold changes that.
+  if (member && what === "the vault description") {
+    return json({ error: "Forbidden", error_type: "insufficient_scope", message: VAULT_DESCRIPTION_MEMBER, hint: MEMBER_HINT, granted_scopes: grantedScopes }, 403);
+  }
   return json(
     {
       error: "Forbidden",
       error_type: "insufficient_scope",
-      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').`,
+      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').${what === "the vault description" ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : ""}`,
       required_scope: SCOPE_ADMIN,
       granted_scopes: grantedScopes,
     },
@@ -4666,6 +4698,8 @@ export async function handleVault(
   descriptionForbidden: ((what?: string) => Response) | null = (what) => descriptionNeedsAdmin(vaultConfig.name, [], what),
   /** When the last full export went out and to which key (export-stamp.ts). Passed for an admin only. */
   lastExport: { last_export_at: string | null; last_export_by: string | null } | null = null,
+  /** Who asks, for the description's rule (T-476, core type-write.ts): a member never sets it. */
+  who: { member?: boolean } = {},
 ): Promise<Response> {
   const url = new URL(req.url);
 
@@ -4707,7 +4741,11 @@ export async function handleVault(
     };
     let dirty = false;
 
-    if (body.description !== undefined && descriptionForbidden) return descriptionForbidden();
+    // T-476 (11-30): PATCH needs write, so a caller here without admin holds write; it may set a description the vault
+    // lacks (type-write.ts). Changing or clearing one stays admin.
+    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description, { member: who.member === true })) {
+      return descriptionForbidden();
+    }
 
     if (body.description !== undefined) {
       // vault#669: runtime type guard mirroring the audio_retention /
@@ -5719,6 +5757,17 @@ export async function handleDeletedNotes(req: Request, store: Store, tagScope: T
   return json(await store.listDeletedNotes({ limit, offset }));
 }
 
+/**
+ * GET /api/writers — who wrote, in words (T-476 picks; core key-names.ts): each key this vault has a plain name or
+ * kind for, `{writers: [{via, name, kind, seen_at}]}`, the most recent writer first (`seen_at` moves once an hour).
+ * Keys that wrote records (create, update, delete); one that only made tags, links or attachments is not listed.
+ * Read scope. A tag-scoped pass gets an empty list: versions strip who wrote for it too (history-visibility.ts).
+ */
+export async function handleWriters(_req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
+  if (tagScope.raw !== null) return json({ writers: [] });
+  return json({ writers: await store.listKeyNames() });
+}
+
 /** POST /api/history/compact — unscoped administrators; absent bounds are unbounded. */
 export async function handleHistoryCompact(req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
   if (tagScope.raw !== null)
@@ -5765,6 +5814,8 @@ function foldRestTypes(
   mode: "create" | "update",
   visible: ((tag: string) => boolean) | null,
   named = false,
+  /** The caller is a member (T-476): its records name only types the vault has (core tag-kind.ts validateTypes). */
+  member = false,
 ): unknown | Response {
   if (!body || typeof body !== "object") return body;
   try {
@@ -5778,7 +5829,7 @@ function foldRestTypes(
       return Array.isArray(t) ? t : (t?.add ?? []);
     });
     if (visible && !added.every(visible)) return notes ? { ...merged, notes } : merged;
-    const prepared = prepareCallTypes(db, body as Record<string, unknown>, mode, { named });
+    const prepared = prepareCallTypes(db, body as Record<string, unknown>, mode, { named, member });
     if (prepared.types.length) {
       // 0.9.2: computed before the write (afterwards the new name exists); a scoped caller is named only types it may see.
       const near = nearTypeWarnings(db, prepared.types, visible ?? undefined);

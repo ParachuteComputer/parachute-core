@@ -25,12 +25,13 @@ async function listed(level: "read" | "write" | "admin", opts: { url?: string; b
   }
 }
 
-/** Every tool carries the four hints as booleans, and none reaches past this door. */
+/** Every tool carries the four hints as booleans, and none reaches past this door but `docs`, which reads the docs site
+ *  (T-476) and says so. */
 function expectHints(where: string, tools: Tool[]) {
   for (const t of tools) {
     const a = t.annotations ?? {};
     expect({ where, tool: t.name, hints: HINTS.map((h) => typeof a[h]) }).toEqual({ where, tool: t.name, hints: HINTS.map(() => "boolean") });
-    expect({ where, tool: t.name, openWorld: a.openWorldHint }).toEqual({ where, tool: t.name, openWorld: false });
+    expect({ where, tool: t.name, openWorld: a.openWorldHint }).toEqual({ where, tool: t.name, openWorld: t.name === "docs" });
     // A read-only tool destroys nothing; a removal is destructive.
     if (a.readOnlyHint) expect({ tool: t.name, destructive: a.destructiveHint }).toEqual({ tool: t.name, destructive: false });
     if (/^delete-|^revoke-/.test(t.name)) expect({ tool: t.name, destructive: a.destructiveHint, readOnly: a.readOnlyHint }).toEqual({ tool: t.name, destructive: true, readOnly: false });
@@ -56,30 +57,36 @@ describe.skipIf(!is091)("tools say what they do", () => {
     fp("annotations/destructive.tools", admin.filter((t) => t.annotations?.destructiveHint).map((t) => t.name).sort());
   });
 
-  test("a tool's hints follow what the connection can do with it: vault-info changes the vault for an admin only, attachment-url for a writer", async () => {
+  test("a tool's hints follow what the connection can do with it: vault-info changes the vault for a writer (a missing description) and an admin, attachment-url for a writer", async () => {
     const hint = (tools: Tool[], name: string) => tools.find((t) => t.name === name)?.annotations?.readOnlyHint;
     const [read, write, admin] = [await listed("read"), await listed("write"), await listed("admin")];
     const before = (await rest("read").get("/vault")).body.description;
-    // A writer may not set the description: vault-info is a read for it.
-    const w = await mcp("write");
-    try {
-      const refused = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
-      expect(refused).toMatch(/admin/);
-    } finally {
-      await w.close();
-    }
-    expect((await rest("read").get("/vault")).body.description).toBe(before);
-    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: true, read: true });
-    // An admin may, and the next connection's instructions carry it: so for an admin it is not read-only.
+    // An admin may set it, and the next connection's instructions carry it: so for an admin it is not read-only.
     const a = await mcp("admin");
     try {
       await a.call("vault-info", { description: "set by an admin" });
+      expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
+      // Now a writer can't change it, so for a writer listing tools now vault-info only reads (T-456: no ask per call).
+      expect(hint(await listed("write"), "vault-info")).toBe(true);
+      // A writer may set it only while there is none (T-476, 11-30): replacing it is refused.
+      const w = await mcp("write");
+      try {
+        const refused = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
+        expect(refused).toMatch(/admin/);
+      } finally {
+        await w.close();
+      }
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
     } finally {
       await a.call("vault-info", { description: before ?? null }).catch(() => {}); // later files read the door's description
       await a.close();
     }
     expect((await rest("read").get("/vault")).body.description).toBe(before);
+    // Listed before: a writer may set the description while the vault has none, so then it is a change for a writer.
+    // (A new vault's starter text counts as none: Cloud gives one; it starts with one of these two phrases.)
+    const own = typeof before === "string" && before.trim() !== "" && !/^(This is a brand-new personal vault|This vault was imported —)/.test(before);
+    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: own, read: true });
+    if (!own) expect(write.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
     expect(admin.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
     // A reader is refused an upload ticket, so attachment-url only downloads for it; a writer's adds a file.
     const r = await mcp("read");

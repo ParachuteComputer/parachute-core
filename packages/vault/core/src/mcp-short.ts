@@ -24,6 +24,7 @@
 
 import { BODY, FIELDS } from "./mcp-records.js";
 import { HYBRID_TEXT } from "./hybrid.js";
+import { FILE_INPUT, MAX_INLINE_ATTACHMENT_BYTES } from "./attachment/inline.js";
 
 type Schema = Record<string, unknown>;
 
@@ -47,7 +48,9 @@ const PATH_BETWEEN_REF: Schema = {
 
 const LINKS = {
   type: "array",
-  items: obj({ target: str("Note path or id"), relationship: str() }, ["target"]),
+  // T-476: both required. The engine refuses a link without a relationship (it never worked: a crash when the target
+  // existed, lost when it didn't); the full reference already said so.
+  items: obj({ target: str("Note path or id"), relationship: str() }, ["target", "relationship"]),
 };
 
 /** A type's field options, in its own schema (0.9.2: an AI that doesn't ask for help still sees all of them). */
@@ -134,7 +137,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\` (old_text must occur once).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
-- Except append/prepend, pass \`if_updated_at\` (the updated_at you read) or \`force: true\`.
+- Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
     inputSchema: obj(
       {
@@ -146,7 +149,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         metadata: { type: "object" },
         tags: obj({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
         types: { type: "object", description: "{add, remove}, as tags" },
-        links: { type: "object", description: "{add: [{target, relationship?}], remove: [...]}" },
+        links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
         path: str("Rename to"),
         if_updated_at: str(),
         force: bool(),
@@ -205,7 +208,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "vault-info": {
-    description: "The vault's description, types and their fields, indexed fields, and counts (`include_stats`). `help: \"<tool>\"` returns a tool's full reference. Admins may set `description`.",
+    description: "The vault's description, types and their fields, indexed fields, and counts (`include_stats`). `help: \"<tool>\"` returns a tool's full reference. `description` sets it.",
     inputSchema: obj({ include_stats: bool(), help: str("A tool name"), description: str() }),
   },
 
@@ -242,6 +245,18 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     ),
   },
 
+  "add-attachment": {
+    description: `A file onto a record, inline (\`file.data\` base64, \`file.digest\` SHA-256), when you can't reach this host; up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB. ${HELP("add-attachment")}`,
+    inputSchema: obj(
+      {
+        record: str(),
+        file: FILE_INPUT,
+        transcribe: bool(),
+      },
+      ["record", "file"],
+    ),
+  },
+
   "request-attachment-download": {
     description: "A one-use download URL for an attachment. Ids come from query-notes with `include_attachments: true`.",
     inputSchema: obj({ attachment_id: str() }, ["attachment_id"]),
@@ -272,6 +287,7 @@ const PARAM_ALIASES: Record<string, Record<string, string>> = {
   "request-attachment-upload": { note_id: "note", id: "note", size: "size_bytes", name: "filename" },
   "request-attachment-download": { id: "attachment_id" },
   "read-attachment": { id: "attachment_id" },
+  "add-attachment": { note: "record", note_id: "record", record_id: "record", id: "record", attachment: "file", bytes: "file", content: "file", data: "file" },
 };
 
 /** Nested misuses worth one line each: `[tool, param, wrong key, right key]`. */
@@ -328,6 +344,7 @@ export const REFUSES_UNKNOWN_PARAMS: ReadonlySet<string> = new Set([
   "list-types",
   "manage-types",
   "attachment-url",
+  "add-attachment",
   "manage-keys",
 ]);
 
@@ -409,7 +426,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
     folds: { update: "update-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
-    description: `A one-use URL for an attachment's bytes. upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`). ${HELP("attachment-url")}`,
+    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`). ${HELP("attachment-url")}`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["upload", "download"] },
@@ -447,13 +464,13 @@ export const TOOL_ALIASES: Record<string, string> = {
 
 /** An alias's description: the one deprecation line, then nothing else (the schema stays as it was). */
 export function aliasDescription(tool: string): string {
-  return `Deprecated (gone in 1.0): use ${TOOL_ALIASES[tool]}. Same parameters as before.`;
+  return `Deprecated (gone in 1.0): use ${TOOL_ALIASES[tool]}.`;
 }
 
 /** The order tools/list sends: the eleven (record tools first, T-407), then the aliases, note-named ones first. */
 export const TOOL_ORDER = [
-  "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "doctor",
-  "read-attachment", "attachment-url", "manage-types", "manage-keys",
+  "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor",
+  "read-attachment", "add-attachment", "attachment-url", "manage-types", "manage-keys",
   "query-notes", "create-note", "update-note", "delete-note", "list-tags",
   ...Object.keys(TOOL_ALIASES),
 ];

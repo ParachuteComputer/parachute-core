@@ -192,7 +192,7 @@ the hub's OAuth endpoints.
 
 | Path | Method | Auth required | Unauthenticated response | Authenticated-but-underscoped response |
 |---|---|---|---|---|
-| `/vault/<name>/mcp[/…]` | any | Bearer (any vault scope) | `401 {error:"Unauthorized", …}` + `WWW-Authenticate: Bearer resource_metadata="…"` (RFC 9728 challenge) | Per-tool: `vault:read` (`query-notes`/`list-tags`/`find-path`/`vault-info`/`doctor`), `vault:write` (`create-note`/`update-note`/`delete-note`), or `vault:admin` (`update-tag`/`delete-tag`/`rename-tag`/`merge-tags`/`prune-schema`/`manage-token`, `vault-info`'s description-update branch, and `delete-note`'s `erase_history`). Under-scoped `tools/call` returns `{isError:true, content:[…"requires the '<verb>' scope"…]}`. Under-scoped tools are *also filtered out of `tools/list`*. |
+| `/vault/<name>/mcp[/…]` | any | Bearer (any vault scope) | `401 {error:"Unauthorized", …}` + `WWW-Authenticate: Bearer resource_metadata="…"` (RFC 9728 challenge) | Per-tool: `vault:read` (`query-notes`/`list-tags`/`find-path`/`vault-info`/`doctor`), `vault:write` (`create-note`/`update-note`/`delete-note`), or `vault:admin` (`update-tag`/`delete-tag`/`rename-tag`/`merge-tags`/`prune-schema`/`manage-token`, `vault-info`'s description-update branch (write may set one the vault lacks, T-476), and `delete-note`'s `erase_history`). Under-scoped `tools/call` returns `{isError:true, content:[…"requires the '<verb>' scope"…]}`. Under-scoped tools are *also filtered out of `tools/list`*. |
 | `/vault/<name>/view/<idOrPath>` | GET | Auth-aware (see notes) | `404 Not Found` for private notes; `200 <html>` for published notes | — |
 | `/vault/<name>/public/<id>` | GET | Auth-aware (legacy alias) | `301` to `/vault/<name>/view/<id>` preserving `?key=…` | — |
 | `/vault/<name>` | GET | Bearer with `vault:read` (T-419; any token for the vault used to pass) | `401` | `403 {…error_type:"insufficient_scope", required_scope:"vault:read"…}` |
@@ -205,7 +205,7 @@ the hub's OAuth endpoints.
 | `/vault/<name>/api/tags/<name>/rename` | POST | Bearer with `vault:admin` (mirrors the MCP `rename-tag` re-tier) | `401` | `403 {…required_scope:"vault:admin"…}` |
 | `/vault/<name>/api/find-path` | GET | Bearer with `vault:read` | `401` | `403` |
 | `/vault/<name>/api/vault` | GET | Bearer with `vault:read` | `401` | `403` |
-| `/vault/<name>/api/vault` | PATCH | Bearer with `vault:write` for a `config`-only body; `vault:admin` when the body carries `description` (T-419, same rule as MCP `vault-info`). No tag-scoped token, at any verb. | `401` | `403 {…required_scope:"vault:admin"…}` for a description edit without admin; `403 {error_type:"tag_scope_violation"…}` for a tag-scoped token |
+| `/vault/<name>/api/vault` | PATCH | Bearer with `vault:write` for a `config`-only body; `vault:admin` when the body carries `description` (T-419, same rule as MCP `vault-info`), except a write setting one the vault lacks or replacing only its starter text (T-476). No tag-scoped token, at any verb. | `401` | `403 {…required_scope:"vault:admin"…}` for a description edit without admin; `403 {error_type:"tag_scope_violation"…}` for a tag-scoped token |
 | `/vault/<name>/api/doctor` | GET | Bearer with `vault:read` (re-tiered from `vault:admin` — mirrors the MCP `doctor` re-tier; never mutates, already tag-scope-restricted) | `401` | `403 {…required_scope:"vault:read"…}` |
 | `/vault/<name>/api/unresolved-wikilinks` | GET | Bearer with `vault:read` | `401` | `403` |
 | `/vault/<name>/api/storage/upload` | POST | Bearer with `vault:write` | `401` | `403` |
@@ -225,7 +225,7 @@ shape as a missing note — we don't leak the existence of private notes).
 auth), `/.parachute/config`, `/.parachute/embeddings` and
 `/.parachute/transcription` act on the whole vault or host, so a token carrying `scoped_tags` gets
 `403 {error:"Forbidden", error_type:"tag_scope_violation", scoped_tags}` even
-with admin (MCP: an in-band `isError` result). A tag-scoped token's stats
+with admin (MCP: an `isError` refusal, `error_type: "tag_scope_violation"`). A tag-scoped token's stats
 (bare vault root, `/.parachute/usage`, `GET /api/vault?include_stats`, MCP
 `vault-info`, the connect-time instructions) count only the notes it can see.
 Since 0.9.1 no mint issues a tag-scoped admin token (scope gap 4: the hub's

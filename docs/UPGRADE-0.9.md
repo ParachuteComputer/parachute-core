@@ -39,7 +39,9 @@ on the home, also while 0.8 is serving it. It runs the step below on a **throwaw
    folder, and nothing on the copy may write there;
 3. 0.9 run on the copy as the home's first command would run: the newer-data check, the backup, the record, then
    every database opened by this release;
-4. the report: the backup taken, each vault's notes, types and tags, the hub's keys, any schema number that moved
+4. the report: the backup taken, each vault's notes, types and tags (and its plain tags on 20 or more notes, which
+   0.8 may have used as types: a tag with no fields stays a plain tag in 0.9, so each is named with the call that
+   makes it a type, `manage-types {tag, kind: "type"}`; doctor's `tag_used_like_type` rule), the hub's keys, any schema number that moved
    (which would make the way back a restore), the old names the home's usage log has seen, and anything the step
    would refuse (a database it can't read, a broken `parachute.yaml`). A home the 0.7 programs still own is
    judged on the home itself, before any copy: it is the takeover's, and the check says so (exit 1).

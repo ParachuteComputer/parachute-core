@@ -138,6 +138,8 @@ export interface VaultStats {
 export interface VaultMapEntry {
   name: string;
   count: number;
+  /** `map.tags` only (T-476 structsims): whether the name is a type or a plain tag. */
+  kind?: "type" | "tag";
 }
 
 /**
@@ -508,7 +510,10 @@ export interface Store {
        * update-note executor must not either. §10.24 pins that.
        */
       historyOp?: HistoryOp;
-      actor?: string | null; via?: string | null; if_updated_at?: string; tagsForSchemaResolution?: string[]; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean }): Promise<Note>;
+      actor?: string | null; via?: string | null; if_updated_at?: string; tagsForSchemaResolution?: string[];
+      /** T-476: a rename may rewrite links in skills (records of type `skill`) only when the writer may write skills.
+       *  Anything but true leaves skills as they are (core skills.ts). */
+      maySkills?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean }): Promise<Note>;
   /**
    * Set a note's `created_at` and `updated_at` explicitly. Import-only:
    * used by the portable-md round-trip path to restore timestamps from
@@ -539,6 +544,10 @@ export interface Store {
   forgetNote(id: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }>;
   /** Deleted notes that still have history, newest deletion first (T-412). */
   listDeletedNotes(opts?: { limit?: number; offset?: number }): Promise<{ notes: DeletedNoteRow[]; total: number }>;
+  /** Every key the vault has a plain name or kind for (key-names.ts), the most recent writer first. */
+  listKeyNames(): Promise<import("./key-names.js").KeyName[]>;
+  /** The key about to write in this vault, its kind and plain name from the signed token (key-names.ts). */
+  rememberWriter(key: import("./write-stamp.js").StampKey, label: string | null): void;
   sweepDeletedHistory(): { notesSwept: number; versionsDeleted: number; blobsDeleted: number };
   countNoteVersions(id: string): Promise<number>;
   compactNote(id: string): CompactResult;
@@ -739,6 +748,8 @@ export interface Store {
    * portable export uses it to keep a promoted type that is also a parent.
    */
   recordedTypeNames(): Promise<Set<string>>;
+  /** T-476 call 4 (type-declare.ts): a type that declares no fields yet declares the fields its records carry. */
+  declareFieldsOfNewTypes(names: readonly string[], writer?: { by: string | null; via: string | null } | null): Promise<{ type: string; fields: Record<string, string> }[]>;
   /**
    * Partial upsert. Any patch field left undefined is preserved; pass
    * null to clear. Touching `parent_names` invalidates the tag-hierarchy

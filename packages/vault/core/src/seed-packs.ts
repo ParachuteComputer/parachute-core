@@ -57,7 +57,7 @@ import type { Store, TagFieldSchema } from "./types.ts";
  * here — a description is vault metadata, not a pack note.
  */
 export const DEFAULT_VAULT_DESCRIPTION =
-  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
 
 /**
  * The `vault-info` description a vault gets when it was **imported/restored** —
@@ -66,7 +66,7 @@ export const DEFAULT_VAULT_DESCRIPTION =
  * text with a current picture.
  */
 export const IMPORTED_VAULT_DESCRIPTION =
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture.';
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.';
 
 // ---------------------------------------------------------------------------
 // Pack shape
@@ -175,8 +175,8 @@ export const YOURS_TO_KEEP_PATH = "Yours to keep";
  */
 export function welcomePack(opts: { consoleOrigin?: string } = {}): SeedPack {
   const consoleLine = opts.consoleOrigin
-    ? `Grab the connection URL from your console at ${opts.consoleOrigin}.`
-    : `Grab the connection URL from your console.`;
+    ? `Copy the address from Connect in your Parachute app at ${opts.consoleOrigin}.`
+    : `Copy the address from Connect in your Parachute app.`;
   const guideNote = { tags: ["guide"] };
   return {
     name: "welcome",
@@ -288,8 +288,8 @@ Next: [[${YOURS_TO_KEEP_PATH}]].
         content: `# ${YOURS_TO_KEEP_PATH}
 
 Everything here — every note, tag, and link — exports as plain markdown files
-with the structure intact. On Parachute Cloud, it's the Export button in your
-console. Self-hosting, it's one command: \`parachute-vault export <dir>\`.
+with the structure intact. On Parachute Cloud, it's Download everything, in Settings ›
+Your account in the Parachute app. Self-hosting, it's one command: \`parachute-vault export <dir>\`.
 
 What you get is a folder any app can open, and another Parachute can import
 losslessly. Move from our cloud to your own machine, or the other way — same
@@ -421,7 +421,8 @@ what's already there.
 ### Close the loop: describe the vault
 
 When the first real structure lands, update the vault description —
-\`vault-info { description: "..." }\`, an \`admin\`-scope action — so every future
+\`vault-info { description: "..." }\` (write access may set it while the vault has
+none or only its starter text; replacing a real one needs admin) — so every future
 session (yours or another AI's) starts oriented: what this vault is for, its main tags, its conventions.
 The default description says "brand-new vault"; once that stops being true,
 replace it. Keep it a few sentences (the projection carries the schema detail,
@@ -437,8 +438,11 @@ their existing data in is covered under "Bringing existing notes in" below.
 A vault is **records + types + tags + links** in one graph, reachable over MCP
 (you, now), a REST API (scripts), and the person's Parachute app. It ships
 *nearly blank* — just a small welcome web and the \`capture\` tag the Notes view
-uses; no predefined types. You and the operator design the structure that fits
+uses; no predefined types. You and the person design the structure that fits
 *their* life and work. The vault is the engine; the meaning is yours to bring.
+The person's app offers packs of starter types (people, projects, a reading
+list) as one tap. When their first words fit one, you may apply it yourself:
+\`docs {topic: "build/templates"}\` says how.
 
 Core moves, grouped by the scope each needs — \`tools/list\` shows exactly the
 ones your token can call (see "What your scope allows" below). This guide uses
@@ -452,11 +456,13 @@ those names, with \`content\` for \`body\` and \`metadata\` for \`fields\`:
   one call; \`vault-info { help: "<tool>" }\` gives any tool's full reference),
   \`doctor\` (read-only integrity scan).
 - **Write:** \`create-record\` / \`update-record\` / \`delete-record\` — author
-  records, single or batch, with their \`types\`, \`tags\` and \`fields\`; and
-  \`manage-types\` to **make a new type** and add fields to a type you made.
-- **Admin:** the rest of \`manage-types\` (change or remove fields, parents,
-  rename, merge, delete, prune, migrate), \`vault-info { description }\` (the
-  vault's own description), \`manage-keys\` (mint scoped child keys).
+  records, single or batch, with their \`types\`, \`tags\` and \`fields\`;
+  \`manage-types\` to **make a new type** and **grow any type** (add a field,
+  add a value to a status list, make a tag you use into a type); and
+  \`vault-info { description }\` while the vault has none or only its starter text.
+- **Admin:** the rest of \`manage-types\` (change or remove fields, change a
+  field's kind, parents, rename, merge, delete, prune, migrate), replacing the
+  vault's description, \`manage-keys\` (mint scoped child keys).
 
 \`[[wikilinks]]\` in a record's body auto-link to the record at that path — use
 them freely; they resolve even if the target is created later.
@@ -469,54 +475,76 @@ Your connection carries one of three scopes, and it shapes what you can do here
 - **\`read\`** — explore and answer: query records, read types and tags,
   traverse the graph, run \`doctor\`. You can't change anything.
 - **\`write\`** — everything read can do, plus author content: create, update,
-  and delete records, and **make new types** (\`manage-types\` on a name nobody
-  has defined yet; later, add fields to a type you made). You *can't* reshape
-  what exists: changing or removing a field, changing a type someone else made,
-  renaming/merging/deleting types and tags, and the vault description need admin.
+  and delete records, **make new types** and **grow them**: add a field to any
+  type, add a value to a status list, make a tag you use into a type, and set
+  the vault's description while it has none. You *can't* reshape what exists:
+  changing or removing a field or its kind, renaming/merging/deleting types and
+  tags, and replacing the vault's description need admin.
 - **\`admin\`** — everything, including that restructuring, plus minting scoped
   child keys.
 
 If a tool this guide mentions fails with "Unknown tool" — or a normally-visible
-tool refuses one argument with "Forbidden" (e.g. \`vault-info { description }\`
+tool refuses one action with "Forbidden" (e.g. \`manage-types { action: "rename" }\`
 for a non-admin) — that's your scope, not a bug: the action sits above your
 tier. Don't fight it: tell the person plainly
 what you'd do with more access ("I can add records and new types, but
 reorganizing your existing types needs admin — want to grant it?") and let them
 decide.
 
-## Types vs tags vs paths — the design vocabulary
+## How to shape this vault
 
-These three axes are the heart of vault design. Use the right one for the job:
+What worked when many AIs and people shaped vaults (the simulations behind this
+are in parachute-core's history):
 
-- **Types = what a record is.** A type answers *"what kind of thing is this?"*
-  (\`person\`, \`meeting\`, \`book\`) and carries the record's **fields**: a
-  \`book\` has a \`book_status\` and a \`book_rating\`. Queries **expand over
-  types**: a type can declare \`parent_names\` so \`type: "meeting"\` also finds
-  \`meeting/standup\`. Types are how you ask *"show me all my people"*, and
-  fields are how the person's apps read and change a record's state: a box
-  ticked in their app sets \`book_status: "read"\`, which you then read back.
-  Keep state in fields, not in the body's text. Reach for a type first.
+- **One record per thing.** A book, a person, a session, a day of the journal:
+  each is one record. Something that happens at a time (a session, a visit, a
+  workout) is its own record that points at who or what it is about, not a
+  paragraph added to them. Keep one list per kind of thing: never a checklist
+  note beside records of the same things.
+- **A path, always: \`Folder/Title\`.** The folder is the kind in the plural
+  (\`Books/\`, \`People/\`, \`Sessions/\`); the title is what the person would call
+  it (\`Books/Piranesi\`). A dated thing starts with its date
+  (\`Journal/2026-11-02\`, \`Sessions/2026-11-02 Dana Whitlock\`). A record
+  without a path has no name in the person's app.
+- **A type when it is one of several of a kind** (\`book\`, \`person\`,
+  \`session\`): the second book, not the wifi password. One type per record.
+  A one-off (a password, a paint colour, an idea) is a plain record with a
+  clear path and no type. Before you make a type, \`list-types\`: reuse the one
+  that is there, and never make a second for the same kind (\`task\` beside
+  \`todo\`).
+- **Fields for the facts someone will filter, sort, count or tick**: a status,
+  a date, a number, who. Plain lower-case names (\`author\`, \`status\`,
+  \`rating\`, \`due\`); the person's app shows them as column headings. Dates as
+  \`YYYY-MM-DD\`, numbers as numbers. A status is an \`enum\` of three to five
+  lower-case words. Declare a type's fields once (below), so every later chat
+  and every other AI uses the same names.
+- **The body is for the person's words.** Write what they said, even where a
+  field says it too. Don't add tasks, dates or details they didn't give: a
+  later chat reads your additions as theirs.
+- **Tags are marks that cut across kinds** (\`pinned\`, \`to-review\`). Don't tag
+  a record with its own type or folder again. \`capture\` is put on by the
+  person's app on what they write there; leave it to the app.
+- **Link what belongs together.** A session names its client, a task its
+  project: give the type a \`reference\` field and set it to the other record's
+  path. Mention other records in the body as \`[[People/Noor Haddad]]\`. A
+  person or thing gets its own record once it has facts of its own or comes up
+  a second time.
+- **When the person changes their mind, change what is there** (rename the
+  type or the field, move the records) rather than start a parallel one.
+  Renames and merges need admin: say so plainly. Adding a field or a status
+  value doesn't: grow the type in place.
+- **Talk like a person.** "I'll keep each book as its own note, with author,
+  status and rating", not "I created a \`book\` type". Never ask before writing
+  down what they just told you; ask before a new *kind* of structure only if it
+  is unclear what they want.
 
-- **Tags = plain labels.** A tag is a flat word on a record (\`pinned\`,
-  \`capture\`, \`to-review\`): no fields, no parents. Use tags for marks that cut
-  across types.
-
-- **Paths = organization / filing.** A path (\`Projects/Acme/Kickoff\`) is *where*
-  a record lives — a human-browsable address, unique per record. Paths are for
-  folders and named docs (like this one). They do **not** drive type queries;
-  don't encode meaning in a path that a type should carry.
-
-Each field can **optionally** be marked \`indexed: true\` to make it **queryable
-with operators** (\`query-records { type: "meeting", fields: { held_on: { gte:
-"2026-01-01" } } }\`); indexing is opt-in per field. **Field names are global
-across the vault, not scoped per type** — two types that declare the same field
-name must agree on its type. So prefer a type-specific name (\`price_tier\` on
-\`restaurant\`, \`book_rating\` on \`book\`) over a generic shared one; when in
-doubt, name the field for the type it belongs to.
-
-Rule of thumb: **say what it is with a type, mark it with tags, file it with
-paths.** Start minimal — make a type when real records need one. Over-designing
-an empty vault is the common mistake.
+Two types may each have a \`status\` with its own list of values. What must
+agree across the vault is a field's kind, and whether it is indexed: a name is
+a number everywhere or a date everywhere (the vault refuses a second kind, and
+says which type has the first). Only then name the field for its type (\`film_rating\`). Mark a field
+\`indexed: true\` to query it with operators (\`query-records { type: "meeting",
+fields: { held_on: { gte: "2026-01-01" } } }\`). A type can declare
+\`parent_names\`, so \`type: "meeting"\` also finds \`meeting/standup\`.
 
 Making a type is one \`manage-types\` call, and write access is enough for a new
 one. The \`fields\` object maps each field name to \`{ type, enum?, indexed?,
@@ -530,19 +558,30 @@ manage-types {
   fields: {
     held_on: { type: "date", indexed: true },                                          // queryable with operators
     status:  { type: "string", enum: ["scheduled", "done"], default: "scheduled" },      // explicit default — declare one to auto-fill
-    meeting_rating: { type: "integer" }                                                 // no default — stays unset until written; type-specific name, not a bare rating
+    rating:  { type: "integer" }                                                        // no default — stays unset until written
   }
 }
 \`\`\`
 
 Then \`create-record { path: "Meetings/Kickoff", types: ["meeting"], fields: {
 held_on: "2026-01-12" } }\`, and \`update-record { id, fields: { status: "done" },
-if_updated_at: "<the updated_at you read>" }\` to change one value (\`fields\` merges;
+if_updated_at: "<its updatedAt as you read it>" }\` to change one value (\`fields\` merges;
 \`null\` removes a key).
 
 A later \`manage-types\` call **merges** \`fields\` (new keys added). With write
-access you may add fields to a type you made; changing or removing a field,
-\`parent_names\` and \`relationships\` need admin. Only \`indexed: true\` fields
+access you may add a field to any type (required, strict, a default or a new
+index only where every record of the type is yours) and add values to a field's
+\`enum\` (send the field's whole definition, every old value kept); on a type you
+made, a text field may get its first list; changing or removing a field or its kind,
+\`parent_names\` and \`relationships\` need admin.
+
+A record made with a new type, one that declares no fields yet, declares the
+fields it carries: each kind is read off its value (text, number, date, yes/no;
+no \`enum\`, so declare a status list yourself). The first record sets the kind,
+so write \`rating: 4\`, not \`"4 stars"\`. If a kind came out wrong, a connection
+with admin converts the values and changes it (\`manage-types { action: "migrate" }\`,
+then \`update\`); ask the person whether to connect you with admin, and until
+then write that field in the kind it has. Only \`indexed: true\` fields
 support operator queries and \`order_by\`; all types declaring the same field
 must agree on its \`type\` and \`indexed\` flag.
 
@@ -589,8 +628,8 @@ A few behaviors worth knowing before you write at scale:
 - **A field only back-fills when you declare an explicit \`default\`.**
   When a record gets a type that declares a field with a \`default\`, an
   unset field is filled with THAT value. A field with no \`default\` stays
-  genuinely absent — \`query-records { fields: { meeting_rating: { exists: false } } }\`
-  reliably finds records that never set \`meeting_rating\`. Declare \`default\` on a field
+  genuinely absent — \`query-records { fields: { rating: { exists: false } } }\`
+  reliably finds records that never set \`rating\`. Declare \`default\` on a field
   only when "unset" and "explicitly set to X" should read the same; leave it
   off when you need to tell them apart.
 - **Validation is advisory, never blocking — EXCEPT an \`indexed: true\`
@@ -619,7 +658,7 @@ start with what's alive for them, not the whole archive. What works today:
 - **Paste and file.** They paste anything — a doc, a list, an export — and you
   \`create-record\` it (batch mode for many at once).
 - **Import a Parachute export.** Moving between Parachute vaults (cloud ⇄
-  self-host) is lossless — on Parachute Cloud, the console's Import button —
+  self-host) is lossless — on Parachute Cloud, Import a vault on their account page —
   ids, tags, links, schemas, and attachments round-trip.
 
 Bringing a whole Obsidian or Markdown library in is getting easier, and a
@@ -632,20 +671,19 @@ After bringing content in, orient: \`vault-info\` for the schema picture,
 \`list-types\` for the vocabulary that arrived, \`query-records { search: "..." }\`
 to spot-check.
 
-## Later: a custom surface
+## Later: a screen of their own
 
-Building a custom UI over the vault (a dashboard, a notes app) is usually **not**
-the starting point — get the notes and structure right first. When the person
-wants one, add the **Surface Starter** guide to this vault — an optional pack
-(not installed by default) that covers building a surface with
-\`@openparachute/surface-client\` + \`@openparachute/surface-render\`. On Parachute
-Cloud it's the console's add-pack affordance.
+A screen over the records (a list to tick, a board, a tracker) is usually **not**
+the starting point — get the notes and structure right first. When they want one,
+it lives in their Parachute app or here in the chat: read the \`pages-and-applets\`
+skill. If it isn't clear which, ask one question, app first for anything they
+come back to: "Should this live here in our chat, or in your Parachute app?"
 
 ## Adapt this note
 
 This guide is a **default starting point, not gospel** — edit it to fit this
-vault. As you and the operator settle on a tag vocabulary, conventions, or a
-surface, you can record that here so a future session inherits the current shape
+vault. As you and the person settle on a tag vocabulary, conventions, or a
+screen, you can record that here so a future session inherits the current shape
 of the vault instead of this blank-slate default. Useful things to capture:
 - the tag vocabulary you've settled on and what each tag means;
 - naming/path conventions for this vault;

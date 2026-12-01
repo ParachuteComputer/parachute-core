@@ -26,6 +26,11 @@ export interface Door {
   issuer: string;
   /** The origin that serves /vault/<name>. The same as `issuer` on a box. */
   vaultOrigin: string;
+  /** Where this door's person opens the Parachute app (T-476): the origin its links stand on. A box is started
+   *  with a made-up one; Parachute Cloud serves the app at its issuer. `null`: a door with no web app (a personal
+   *  Cloudflare door serves none), which gives no links and says so. Left out (a door file written by hand): the
+   *  contracts read it from what the door itself says in vault-info. */
+  app?: string | null;
   /** A vault this run owns and may fill and empty. */
   vault: string;
   /** A second vault of the same owner: a credential for `vault` must not open it. */
@@ -209,12 +214,18 @@ export async function mcp(level: Level, opts: { url?: string; bearer?: string } 
       // A tool's JSON is its first text block; a later block is words for the model (the refresh nudge on the five
       // note-named tools, T-446), so it is never part of the JSON. An error's text is every block.
       const text = r.isError ? (r.content ?? []).map((c: any) => c.text ?? "").join("") : ((r.content ?? []).find((c: any) => c.type === "text")?.text ?? "");
-      if (r.isError) throw new Error(`${name}: ${text}`);
+      // A refusal (T-476, one way to refuse): an isError result whose structuredContent is {error_type, message, ...}.
+      if (r.isError) throw Object.assign(new Error(`${name}: ${text}`), { refusal: r.structuredContent });
       try {
         return JSON.parse(text) as T;
       } catch {
         return text as T;
       }
+    },
+    /** Call a tool that should refuse: its refusal ({error_type, message, ...}), or null when it answered. */
+    async refused(name: string, args: Record<string, unknown>): Promise<any> {
+      const r: any = await client.callTool({ name, arguments: args });
+      return r.isError ? r.structuredContent : null;
     },
     close: () => client.close(),
   };

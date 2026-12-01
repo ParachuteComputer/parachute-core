@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
+import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
 import { nonBlankContentClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
@@ -39,7 +39,8 @@ import {
 import { generateUlid } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
-import { typeNamesAmong } from "./tag-kind.js";
+import { tagKinds, typeNamesAmong } from "./tag-kind.js";
+import { noteKeyName } from "./key-names.js";
 
 /**
  * Write-attribution context (vault#298) — the two axes of provenance threaded
@@ -142,6 +143,7 @@ export function createNote(
     db.prepare(
       `INSERT INTO notes (id, content, path, metadata, created_at, updated_at, updated_at_ms, extension, created_by, created_via, last_updated_by, last_updated_via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(id, content, path, metadata, createdAt, createdAt, updatedAtMs, extension, actor, via, actor, via);
+    noteKeyName(db, via);
   } catch (err) {
     if (path !== null && isPathUniqueError(err)) {
       throw new PathConflictError(path);
@@ -463,7 +465,7 @@ export function isValidIfUpdatedAt(value: unknown): value is string {
 }
 
 export const IF_UPDATED_AT_HINT =
-  "pass the note's updated_at exactly as you read it (an ISO-8601 timestamp, e.g. 2026-07-09T00:00:00.000Z)";
+  "pass the note's updatedAt exactly as you read it (an ISO-8601 timestamp, e.g. 2026-07-09T00:00:00.000Z)";
 
 /**
  * Thrown by `updateNote` when an `if_updated_at` precondition does not match
@@ -829,6 +831,7 @@ export function updateNote(
     values.push(attrValue(updates.actor));
     sets.push("last_updated_via = ?");
     values.push(attrValue(updates.via));
+    noteKeyName(db, attrValue(updates.via));
   }
 
   if (updates.content !== undefined) {
@@ -1747,7 +1750,10 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
  * a JOIN against `note_tags`, so a note carrying N of the tags present in
  * the filtered result set contributes to N separate group rows (the
  * existing filter conditions, which reference `n.*`, compose unchanged
- * against the join). Any other `group_by` value must be a declared
+ * against the join). `group_by: "folder"` groups by the first part of the
+ * note's path (a note outside any folder is the null group; "House" and
+ * "house" are one group); with a `pathPrefix` ending in "/", by the folder
+ * one step below that folder, named in full (a note right in it is null). Any other `group_by` value must be a declared
  * `indexed: true` metadata field — reuses `requireIndexedField`, the same
  * FIELD_NOT_INDEXED contract `metadata` operator queries and `order_by`
  * use — and groups by its generated `meta_<field>` column.
@@ -1828,11 +1834,27 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const groupByTag = spec.group_by === "tag";
+  const groupByFolder = spec.group_by === "folder";
   let groupExpr: string;
+  let keyExpr: string | null = null;
   let fromClause: string;
   if (groupByTag) {
     groupExpr = "nt.tag_name";
     fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+  } else if (groupByFolder) {
+    // The first part of a note's path ("House/Paint/Kitchen" → "House"). A note with no folder (no "/" past its first
+    // character, or no path) collects into the null group. Folders match without regard to case, as `path_prefix`
+    // does: "house" and "House" are one group, named as one of its notes spells it.
+    // Under a folder (`path_prefix` ending in "/", T-476): the folder one step below it, named in full
+    // ("Notion/Wren's notes/Meetings" under "Notion/Wren's notes/"); a note right in it is the null group. The prefix's
+    // length is in code points, as SQLite's substr counts them; it is a number, so it is written into the statement.
+    const under = opts.pathPrefix && opts.pathPrefix.endsWith("/") ? [...opts.pathPrefix].length : 0;
+    const top = under
+      ? `CASE WHEN instr(substr(n.path, ${under + 1}), '/') > 1 THEN substr(n.path, 1, ${under} + instr(substr(n.path, ${under + 1}), '/') - 1) END`
+      : "CASE WHEN instr(n.path, '/') > 1 THEN substr(n.path, 1, instr(n.path, '/') - 1) END";
+    groupExpr = `lower(${top})`;
+    keyExpr = `MIN(${top})`;
+    fromClause = "FROM notes n";
   } else {
     // `group_by` came from indexed_fields (validated via FIELD_NAME_RE at
     // declaration time), so interpolating the column name is safe — same
@@ -1863,7 +1885,7 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const sql = `
-    SELECT ${groupExpr} AS group_key, ${valueExpr} AS value
+    SELECT ${keyExpr ?? groupExpr} AS group_key, ${valueExpr} AS value
     ${fromClause}
     ${whereClause}
     GROUP BY ${groupExpr}
@@ -3759,7 +3781,7 @@ export function getVaultMap(
 
     return {
       total_notes: totalRow.c,
-      tags: tagRows,
+      tags: withKinds(db, tagRows),
       path_buckets: bucketRows,
       unfiled_notes: unfiledRow.c,
     };
@@ -3792,10 +3814,17 @@ export function getVaultMap(
 
   return {
     total_notes: totalRow.c,
-    tags: tagRows,
+    tags: withKinds(db, tagRows),
     path_buckets: bucketRows,
     unfiled_notes: unfiledRow.c,
   };
+}
+
+/** Each counted name with its kind (T-476 structsims): a reader of the map can tell a type from a plain tag. */
+function withKinds(db: Database, rows: { name: string; count: number }[]): VaultMapEntry[] {
+  if (rows.length === 0) return rows;
+  const kinds = tagKinds(db);
+  return rows.map((r) => ({ ...r, kind: kinds.get(r.name) ?? "tag" }));
 }
 
 // ---- Bulk Operations ----

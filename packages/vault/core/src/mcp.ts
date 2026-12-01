@@ -66,6 +66,7 @@ import { findRetypeConflicts, retypeHint } from "./conformance.js";
 import { MigrateRequestError, runMigrateRequest } from "./migrate-tag-field.js";
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
+  BLOCKED_ATTACHMENT_MIME_EXTENSIONS,
   ATTACHMENT_MIME_TYPES,
   sanitizeAttachmentExtension,
   mimeForAttachmentExtension,
@@ -82,7 +83,16 @@ import {
   MAX_ATTACHMENT_IMAGE_BYTES,
   type AttachmentBytesProvider,
 } from "./attachment/bytes-provider.js";
+import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
+import { attachShapeHints } from "./shape-hints.js";
+import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
+import { refuseSkillWrite, skillRelabel, skillTypeNames } from "./skills.js";
+import { APPLET_TAG, appletWarning } from "./applet-record.js";
+import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
+
+/** Most applet records read to find which open a written record (T-476): a vault with more names the first found. */
+const MAX_APPLETS_READ = 50;
 
 /**
  * A single MCP tool-result content block. Mirrors the subset of the MCP SDK's
@@ -152,15 +162,78 @@ interface McpToolExecutor {
  * `hint`) as duck-typed extra properties — the same pattern `QueryError`
  * uses for its optional structured fields. For validation leaves that don't
  * warrant a dedicated exported class (one caller-facing shape, not a reusable
- * domain error), this is what lets the generic domain-error mapping in
- * `src/mcp-http.ts` surface `data.error_type` instead of falling through to
- * the unstructured `isError: true` text fallback (vault#554).
+ * domain error), this is what lets the door's refusal mapping
+ * (`core/src/mcp-refusal.ts`) answer an `isError` refusal with its `error_type`
+ * and fields instead of an `internal_error` (vault#554, T-476).
  */
 function structuredError(
   message: string,
   fields: { error_type: string; field?: string; hint?: string } & Record<string, unknown>,
 ): Error {
   return Object.assign(new Error(message), fields);
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNameString = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+
+/**
+ * A wrongly shaped argument refused before anything is written (T-476). Each shape here used to reach string or
+ * array code and throw a TypeError (`path.replace is not a function`), which a door counts as a server fault; a
+ * single create had often already written its note by then, so the caller saw an error for a write that happened.
+ * `index` names the batch item. Messages say `content` / `metadata` / `notes` so the record door words them.
+ */
+function shapeError(field: string, message: string, hint: string, index?: number): Error {
+  const where = index === undefined ? "" : `In item ${index} of \`notes\`: `;
+  return structuredError(where + message, { error_type: "invalid_query", field, hint, ...(index === undefined ? {} : { index }) });
+}
+
+/**
+ * Structured links (`links` on create, `links.add` / `links.remove` on update): each `{target, relationship}` with a
+ * non-empty string target. Adding needs a relationship too, with no default: a link without one is refused (before
+ * T-476 it crashed when the target existed and was lost when it didn't). On remove a relationship may be left out (#175).
+ */
+function checkLinkEntries(links: unknown, field: string, index?: number, needsRelationship = true): void {
+  if (links === undefined || links === null) return;
+  if (!Array.isArray(links)) {
+    throw shapeError(field, `\`${field}\` must be an array of {target, relationship}.`, '[{"target": "People/Ada", "relationship": "mentions"}]', index);
+  }
+  links.forEach((link, i) => {
+    if (!isPlainObject(link)) {
+      throw shapeError(`${field}.${i}`, `\`${field}[${i}]\` must be an object {target, relationship}.`, '{"target": "People/Ada", "relationship": "mentions"}', index);
+    }
+    if (!isNameString(link.target)) {
+      throw shapeError(`${field}.${i}.target`, `\`${field}[${i}].target\` must be a record's path, title or id.`, '"target": "People/Ada"', index);
+    }
+    const rel = link.relationship;
+    if (needsRelationship ? !isNameString(rel) : rel !== undefined && rel !== null && typeof rel !== "string") {
+      const what = needsRelationship ? "is required: what the link means." : "must be a string.";
+      throw shapeError(`${field}.${i}.relationship`, `\`${field}[${i}].relationship\` ${what}`, '"relationship": "mentions" (any word: "related", "about", "parent")', index);
+    }
+  });
+}
+
+/** create-note's arguments, every item, before any write (T-476): what the tool would otherwise crash on. */
+function checkCreateShapes(batch: unknown, items: unknown[]): void {
+  if (batch !== undefined && batch !== null && !Array.isArray(batch)) {
+    throw shapeError("notes", "`notes` must be an array of notes.", "an array of objects, each with `path`, `content` and the rest");
+  }
+  const batched = Array.isArray(batch);
+  items.forEach((raw, n) => {
+    const index = batched ? n : undefined;
+    if (!isPlainObject(raw)) throw shapeError("notes", "This entry must be an object, not a list or a single value.", "an object with `path`, `content` and the rest", index);
+    const item = raw;
+    for (const key of ["path", "content", "created_at"] as const) {
+      const v = item[key];
+      if (v !== undefined && v !== null && typeof v !== "string") {
+        throw shapeError(key, `\`${key}\` must be a string.`, key === "created_at" ? "an ISO-8601 timestamp" : key === "path" ? '"Notes/A"' : "the text, as one string", index);
+      }
+    }
+    const tags = item.tags;
+    if (tags !== undefined && tags !== null && (!Array.isArray(tags) || tags.some((t) => typeof t !== "string"))) {
+      throw shapeError("tags", "`tags` must be an array of names.", '["garden", "idea"]', index);
+    }
+    checkLinkEntries(item.links, "links", index);
+  });
 }
 
 /**
@@ -522,6 +595,17 @@ export interface GenerateMcpToolsOpts {
    */
   writeContext?: { actor?: string | null; via?: string | null };
   /**
+   * T-476 call 4 (type-declare.ts): after a write names `types`, a type that declares no fields yet declares the
+   * fields its records carry. Off unless the door says so: a door sets it for a session with no tag scope (types sit
+   * above every tag scope, so a scoped writer's types stay the admin's to define).
+   */
+  declareTypeFields?: boolean;
+  /**
+   * The caller is a member of a vault someone else owns (T-476, write-stamp.ts `parseMemberClaim`): a record of
+   * theirs may name only types the vault has, and declares no fields (type-write.ts). A door sets it from the token.
+   */
+  member?: boolean;
+  /**
    * Strict-schema enforcement controls (vault#299 Part A). By default every
    * write through these tools enforces `strict:true` field constraints — a
    * violation throws `SchemaValidationError` and the note is NOT written.
@@ -598,6 +682,11 @@ export interface GenerateMcpToolsOpts {
    */
   mayChangePublished?: () => boolean;
   /**
+   * T-476: may this session add, change or unmake a skill (a record of type `skill`, skills.ts)? Only an admin key or a
+   * pack install may. Anything but `true` refuses (fail closed): a door that hasn't said is treated as a writer.
+   */
+  maySkills?: boolean;
+  /**
    * `searchVisibility` is an OPTIONAL per-note predicate for `query-notes`'s
    * full-text `search`: matches are ranked and limited over only the notes it
    * accepts, so a scoped answer doesn't depend on notes the caller can't see
@@ -627,6 +716,18 @@ export interface GenerateMcpToolsOpts {
    * are returned as-is and the SQL filter answers directly, unchanged.
    */
   ambiguityVisible?: (noteId: string) => boolean;
+  /**
+   * Where the person's Parachute app is (T-476, app-links.ts). Given, each write's reply carries `link`, the
+   * record's (or applet's) ready address there, and `open_in` when an applet of the vault opens its kind. Omitted
+   * or null (a door with no web app) → no link at all.
+   */
+  app?: AppAddress | null | (() => AppAddress | null);
+  /**
+   * A session limited to some tags: which tags it may see. The link is then made from the record as that session
+   * sees it, so neither `link` (an applet's address) nor `open_in` (an applet opens this type) says a record
+   * carries a tag outside the scope. Omitted → every tag counts.
+   */
+  linkTagVisible?: (tag: string) => boolean;
   /**
    * Who may pass `erase_history: true` to `delete-note` (T-412). Erasing history is irreversible and admin-only
    * (vault#524), and `delete-note` itself is a write tool, so the door says what this session may do. Omitted →
@@ -671,6 +772,13 @@ export interface GenerateMcpToolsOpts {
     scopedTags?: string[];
     /** The session's grant, stamped on each ticket so its spend re-checks that it is still in force. */
     grant?: string;
+    /**
+     * Store an upload's bytes exactly as this door's ticket spend does (the same writer, transcription decision and
+     * attachment row). It checks nothing itself: `add-attachment` has already checked the record, its scope, the
+     * file and the extension in this same call, and a door that meters storage gates it here. When provided,
+     * `generateMcpTools` lists `add-attachment` (T-476); omitted, that tool is absent. Returns the new attachment row.
+     */
+    storeUpload?: (ticket: AttachmentTicket, bytes: Uint8Array) => Promise<Attachment>;
   };
   /**
    * `AttachmentBytesProvider` seam (Wave 2 model lane — D10, same "tools
@@ -725,6 +833,27 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   // writer may link to. A link or [[wikilink]] to a note outside it resolves
   // as one to nothing (queued, `unresolved_link`), never a link into it.
   const linkVisible = ambiguityVisible;
+  // T-476: a write's reply carries the record's address in the person's app. The door's app address is asked for at
+  // the first write, not when the tools are made (a box asks its hub). The vault's applets are read once per call
+  // (a batch shares them), only when a record that isn't an applet was written and this session may see applets,
+  // and only those it may see are named.
+  const appOf = opts?.app;
+  const tagSeen = opts?.linkTagVisible;
+  const linker = (): ((n: Note) => Partial<RecordLinks>) => {
+    const app = typeof appOf === "function" ? appOf() : (appOf ?? null);
+    if (!app) return () => ({});
+    let applets: OpeningApplet[] | null = null;
+    return (n) => {
+      if (!n.id) return {};
+      const seen = tagSeen ? { ...n, tags: (n.tags ?? []).filter(tagSeen) } : n;
+      if (!applets && !(seen.tags ?? []).includes(APPLET_TAG)) {
+        applets = tagSeen && !tagSeen(APPLET_TAG)
+          ? []
+          : openingApplets(noteOps.queryNotes(db, { tags: [APPLET_TAG], expand: "exact", limit: MAX_APPLETS_READ }).filter((a) => !ambiguityVisible || ambiguityVisible(a.id)));
+      }
+      return linksFor(app, seen, applets ?? []);
+    };
+  };
   const linkOpt = linkVisible ? { linkVisible } : {};
   // Write-attribution (vault#298) — captured once at tool-generation time
   // (a fresh tool set is generated per MCP request, so this is request-scoped)
@@ -750,10 +879,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     tags?: string[];
     metadata?: Record<string, unknown>;
     wasPublished?: boolean;
+    wasTags?: string[];
     defaultTags?: string[];
   }): void => {
     enforceStrictWrite(store, shape, {
       isVisible: expandVisibility,
+      maySkills: opts?.maySkills === true,
       ...(opts?.mayChangePublished ? { mayChangePublished: opts.mayChangePublished() } : {}),
       bypass: strictBypass,
       onBypass: onStrictBypass
@@ -1632,6 +1763,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (items.length > MAX_BATCH_SIZE) {
           throw new BatchTooLargeError(items.length);
         }
+        checkCreateShapes(batch, items);
 
         const created: Note[] = [];
         // Structured `links` are resolved in a SECOND pass, after every
@@ -1721,8 +1853,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // existing values. See the tool description for the full contract.
           const updates: { content?: string; metadata?: Record<string, unknown> } = {};
           if (mode === "update") {
-            if (item.content !== undefined) updates.content = item.content as string;
-            if (item.metadata !== undefined) {
+            // null is an optional the caller isn't using (T-476: it crashed here).
+            if (item.content != null) updates.content = item.content as string;
+            if (item.metadata != null) {
               updates.metadata = noteOps.mergeMetadata(
                 existingNote.metadata as Record<string, unknown> | null | undefined,
                 item.metadata as Record<string, unknown>,
@@ -1743,7 +1876,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // (existing ∪ incoming), not the raw incoming item — a caller
           // updating one field of an already-conforming note shouldn't have
           // to re-supply every `required` field just to pass validation.
-          enforceStrict({ path: existingNote.path, tags: [...projectedTags], metadata: projectedMetadata, defaultTags: incomingTags, wasPublished: (existingNote.metadata as Record<string, unknown> | undefined)?.published === true });
+          enforceStrict({ path: existingNote.path, tags: [...projectedTags], metadata: projectedMetadata, defaultTags: incomingTags, wasPublished: (existingNote.metadata as Record<string, unknown> | undefined)?.published === true, wasTags: existingNote.tags });
 
           // vault#555 fix 2 (W8 fix-2 bug class, generalist must-fix): a
           // tags-only or links-only "update" leaves `updates` empty, so
@@ -1976,14 +2109,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // resolve. `existed` (vault#555) is attached ONLY for items whose
         // `if_exists` actually engaged — the default "error" path's response
         // shape is untouched.
+        // a batch that asks only for a summary carries no records, so no links are made for it
+        const links = batch && params.summary === true ? () => ({}) : linker();
         const final = refreshed.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
-          const warnings = linkWarningsByNote.get(n.id);
+          // An applet record the app can't run says so here (T-476, applet-record.ts): never a silent write.
+          // Not for a record `if_exists: "ignore"` left as it was: this call wrote nothing.
+          const applet = noMutateIds.has(n.id) ? null : appletWarning(n);
+          const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           const existed = existedMap.get(n.id);
           let out: Note & { warnings?: QueryWarning[]; existed?: boolean } = validated;
           if (warnings && warnings.length > 0) out = { ...out, warnings };
           if (existed !== undefined) out = { ...out, existed };
-          return out;
+          return { ...out, ...links(n) };
         });
 
         // Batch summary (vault#555) — compact shape instead of N full note
@@ -2042,6 +2180,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             });
           }
         }
+        // T-476: a `links.add` entry without a relationship, or a string where a link object goes, crashed mid-write.
+        items.forEach((item: any, n: number) => {
+          if (!isPlainObject(item?.links)) return;
+          checkLinkEntries(item.links.add, "links.add", batch ? n : undefined);
+          checkLinkEntries(item.links.remove, "links.remove", batch ? n : undefined, false);
+        });
 
         if (items.length > MAX_BATCH_SIZE) {
           throw new BatchTooLargeError(items.length);
@@ -2373,7 +2517,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               const projectedMeta = stItem !== undefined
                 ? { ...baseMeta, [stItem.field as string]: stItem.to }
                 : baseMeta;
-              enforceStrict({ path: note.path, tags: [...projectedTags], metadata: projectedMeta, defaultTags: ((item.tags as any)?.add as string[] | undefined) ?? [], wasPublished: (note.metadata as Record<string, unknown> | undefined)?.published === true });
+              enforceStrict({ path: note.path, tags: [...projectedTags], metadata: projectedMeta, defaultTags: ((item.tags as any)?.add as string[] | undefined) ?? [], wasPublished: (note.metadata as Record<string, unknown> | undefined)?.published === true, wasTags: note.tags });
             }
 
             // vault#555 fix 2 — tag and link mutations must bump `updated_at`
@@ -2427,7 +2571,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               // `skipUpdatedAt` isn't set, so this still issues a real UPDATE
               // (not the true no-op/precondition-only branch, which only fires
               // when the caller passes ZERO fields AND no mutation is pending).
-              result = await store.updateNote(note.id, { ...updates, ...linkOpt });
+              result = await store.updateNote(note.id, { ...updates, ...linkOpt, maySkills: opts?.maySkills === true });
             } else {
               result = note;
             }
@@ -2509,6 +2653,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // path; `true` only when this call took the create-on-missing
         // branch.
         const includeContent = params.include_content !== false;
+        const links = linker();
         const final = updated.map((n) => {
           const validated = attachValidationStatus(store, db, n, expandVisibility);
           const created = createdIds.has(n.id);
@@ -2519,11 +2664,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const echoLinks = echoLinkIds.has(n.id);
           // `unresolved_link` warnings (vault#555) — additive, present only
           // when this note's `links.add` had a target that didn't resolve.
-          const warnings = linkWarningsByNote.get(n.id);
+          // An applet record the app can't run says so here too (T-476, applet-record.ts).
+          const applet = appletWarning(n);
+          const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           if (includeContent) {
             const full: any = { ...validated, created };
             if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);
             if (warnings && warnings.length > 0) full.warnings = warnings;
+            Object.assign(full, links(n));
             return full as Note & { created: boolean };
           }
           const lean: any = noteOps.toNoteIndex(validated);
@@ -2534,6 +2682,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // drops unknown fields.
           if (echoLinks) lean.links = linkOps.getLinksHydrated(db, n.id);
           if (warnings && warnings.length > 0) lean.warnings = warnings;
+          Object.assign(lean, links(n));
           return lean;
         });
         return batch ? final : final[0];
@@ -2818,6 +2967,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
         }
         // 0.9.2: a new type or field one letter from an existing one is made as written, with a warning.
+        // T-476: a parent that is a skill type would turn this type's records into skills (skills.ts).
+        if (parentNamesPatch !== undefined) skillRelabel.parents(db, tag, parentNamesPatch);
         const near = nearSchemaWarnings(db, tag, incomingFields);
         const result = await store.upsertTagRecord(tag, {
           ...(descriptionPatch !== undefined ? { description: descriptionPatch } : {}),
@@ -2848,10 +2999,22 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // (not throws) `{error: "tag_referenced_as_parent", ...}` when
         // refused — same in-band shape delete-tag has always used for its
         // token-reference guard (applyTagDependencyGuards, src/mcp-tools.ts).
-        return await store.deleteTag(tag, {
+        const out = await store.deleteTag(tag, {
           cascade: params.cascade === true,
           detach: params.detach === true,
         });
+        // The refusal in words (T-476: the door answers it as an isError refusal, whose `message` a person reads), as
+        // REST's 409 says it.
+        if (out && typeof out === "object" && (out as { error?: unknown }).error === "tag_referenced_as_parent") {
+          // no count in the words: a tag-scoped caller's copy has the names it can't see taken out (mcp-tools.ts)
+          return {
+            ...out,
+            error_type: "tag_referenced_as_parent",
+            tag,
+            message: `Tag "${tag}" is named in other tags' parent_names; pass cascade: true or detach: true to also remove the reference, or update the referencing tag(s) first.`,
+          };
+        }
+        return out;
       },
     },
 
@@ -2875,6 +3038,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: "new_name",
           });
         }
+        skillRelabel.rename(db, oldName, newName); // T-476: never a type's records into skills (skills.ts)
         const result = await store.renameTag(oldName, newName, { actor: writeActor ?? undefined, via: writeVia ?? undefined });
         if ("error" in result) {
           if (result.error === "not_found") {
@@ -2919,6 +3083,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: "target",
           });
         }
+        skillRelabel.merge(db, sources as string[], target); // T-476: never a type's records into skills (skills.ts)
         return await store.mergeTags(sources as string[], target);
       },
     },
@@ -3190,6 +3355,79 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     );
   }
 
+  // add-attachment (T-476): the bytes ride in the call as an MCP file-transfer FileInput, for an agent whose runtime
+  // can't reach the ticket URL. Checked (size, SHA-256, the cap) before anything is stored; then the same policy as
+  // an upload ticket's mint (write verb, the note in scope, the extension blocklist) and the same writer as its spend.
+  const storeUpload = ticketSeam?.storeUpload;
+  if (ticketSeam && storeUpload) {
+    executorDefs.push({
+      name: "add-attachment",
+      execute: async (params) => {
+        const noteRef = params.record;
+        if (typeof noteRef !== "string" || noteRef.trim() === "") {
+          throw structuredError("`record` is required", {
+            error_type: "missing_required_field",
+            field: "record",
+            how_to: "pass the record's id or path",
+          });
+        }
+        const file = await readInlineFile(params.file, MAX_INLINE_ATTACHMENT_BYTES);
+        const note = resolveNote(db, noteRef, resolveVisibility);
+        if (!note) throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "record" });
+        if (ticketSeam.noteVisible && !(await ticketSeam.noteVisible(note))) {
+          throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "record" });
+        }
+        const typed = file.mimeType.split(";")[0]!.trim().toLowerCase();
+        // Active content is refused by its type as well as by its name: `text/html` named `a.txt` too.
+        const blockedType = BLOCKED_ATTACHMENT_MIME_EXTENSIONS[typed];
+        if (blockedType) {
+          throw structuredError(`File type ${typed} not allowed (active/executable content)`, {
+            error_type: "blocked_upload_extension",
+            field: "file.mimeType",
+            extension: blockedType,
+            how_to: "send it as text/plain or another passive type, or store the content as record text instead",
+          });
+        }
+        // The stored name is the file's own, or with none a fixed stem and the extension of its media type, so the
+        // stored file is served as what it is. Never `file.id`: a label like "x.html" would put a blocked extension on
+        // disk. The blocklist runs on the name that is actually stored.
+        const typeExt = Object.entries(ATTACHMENT_MIME_TYPES).find(([, m]) => m.split(";")[0]!.trim() === typed)?.[0] ?? "";
+        const filename = file.name ?? `file${typeExt}`;
+        const ext = sanitizeAttachmentExtension(filename);
+        if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext)) {
+          throw structuredError(`File type ${ext} not allowed (active/executable content)`, {
+            error_type: "blocked_upload_extension",
+            field: "file.name",
+            extension: ext,
+            how_to: "rename with a non-executable extension, or store the content as record text instead",
+          });
+        }
+        // A curated extension's own type wins (as at the REST upload); otherwise the type the caller gave.
+        const mimeType = ATTACHMENT_MIME_TYPES[ext] ?? (typed === "" ? mimeForAttachmentExtension(ext) : file.mimeType);
+        const now = Date.now();
+        const ticket: AttachmentTicket = {
+          id: generateTicketId(),
+          kind: "upload",
+          vaultName: ticketSeam.vaultName,
+          createdAt: now,
+          expiresAt: now + computeTicketTtlMs(file.bytes.length),
+          noteId: note.id,
+          filename,
+          mimeType,
+          sizeBytes: file.bytes.length,
+          transcribe: params.transcribe === true,
+          ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
+          ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
+        };
+        const attachment = await storeUpload(ticket, file.bytes);
+        return {
+          attachment: { id: attachment.id, path: attachment.path, mime_type: attachment.mimeType, size: file.bytes.length },
+          record: note.id,
+        };
+      },
+    });
+  }
+
   // =====================================================================
   // 14. read-attachment — model-lane byte reads (Wave 2). Present ONLY
   // when the server layer wires an AttachmentBytesProvider — see
@@ -3294,6 +3532,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   for (const entry of MCP_TOOL_MANIFEST) {
     if (entry.condition === "attachment-tickets" && !ticketSeam) continue;
     if (entry.condition === "attachment-bytes" && !bytesSeam) continue;
+    if (entry.condition === "attachment-store" && !storeUpload) continue;
     const impl = executorsByName.get(entry.name);
     if (!impl) {
       // A core (or wired-seam) tool with no executor is a manifest/impl drift
@@ -3317,16 +3556,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const execute = tool.execute;
     tool.execute = async (params) => {
       const batchTypes = Array.isArray(params.notes) && (params.notes as Record<string, unknown>[]).some((n) => n?.types !== undefined);
-      if (params.types === undefined && !batchTypes) return execute(params);
-      const prepared = prepareCallTypes(db, params, mode);
+      // T-476 structsims: a record made without a path is told so, with the call that names it (shape-hints.ts).
+      const hint = <T,>(out: T): T => (mode === "create" ? attachShapeHints(out) : out);
+      if (params.types === undefined && !batchTypes) return hint(await execute(params));
+      const prepared = prepareCallTypes(db, params, mode, { member: opts?.member === true });
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.
       const near = nearTypeWarnings(db, prepared.types);
       const release = holdTypes(db, prepared.types);
       try {
         const out = await execute(prepared.params);
-        if (!prepared.types.length) return out;
+        if (!prepared.types.length) return hint(out);
         markTypes(db, prepared.types);
-        return attachNearTypeWarnings(refreshTypes(db, out), near);
+        const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
+        return hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared));
       } finally {
         release();
       }
@@ -3506,6 +3748,8 @@ export function enforceStrictWrite(
     metadata?: Record<string, unknown>;
     /** Whether the note was published (metadata.published) before this write. */
     wasPublished?: boolean;
+    /** The note's tags before this write: was it a skill (skills.ts)? */
+    wasTags?: string[];
     /** The tags whose schema defaults the write applies afterwards (all on a create, the added ones on an update). */
     defaultTags?: string[];
   },
@@ -3515,8 +3759,12 @@ export function enforceStrictWrite(
     isVisible?: (note: Note) => boolean;
     /** false: the write may not change `metadata.published` (a scoped pass without the published tag). */
     mayChangePublished?: boolean;
+    /** true: the caller may add, change or unmake a skill (an admin key, a pack install). Anything else refuses. */
+    maySkills?: boolean;
   },
 ): ValidationWarning[] {
+  // T-476: before any other check, so a refused skill write says why in its own words.
+  if (opts?.maySkills !== true) refuseSkillWrite(shape, opts?.maySkills, skillTypeNames(store.db));
   if (opts?.mayChangePublished === false) {
     // As it will be after the write: schema defaults fill fields the note
     // lacks (applySchemaDefaults, for `defaultTags`), so a default
@@ -3596,7 +3844,7 @@ export class PreconditionRequiredError extends Error {
 
   constructor(noteId: string, notePath: string | null) {
     super(
-      `precondition required: update-note rejects an item without \`if_updated_at\` (read the note's updated_at and echo it) or \`force: true\` (explicit override). note="${noteId}"`,
+      `precondition required: update-note rejects an item without \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\` (explicit override). note="${noteId}"`,
     );
     this.name = "PreconditionRequiredError";
     this.note_id = noteId;

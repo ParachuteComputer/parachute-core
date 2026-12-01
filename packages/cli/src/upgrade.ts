@@ -196,6 +196,9 @@ interface VaultReport {
   notes?: number;
   types?: number;
   tags?: number;
+  /** Plain tags on 20+ notes (doctor's `tag_used_like_type`): a 0.8 tag used as a type but never given fields stays a
+   *  tag in 0.9, so the owner is shown it before upgrading, with the call that makes it a type (design §8a step 2). */
+  look_like_types?: { name: string; notes: number }[];
   error?: string;
 }
 
@@ -246,6 +249,7 @@ export async function openCopy(home: string): Promise<number> {
   } else report.hub = { opens: true }; // no hub.db yet: nothing to open
   const { listVaults } = await import("@openparachute/vault/src/config.ts");
   const { getVaultStore, closeAllStores } = await import("@openparachute/vault/src/vault-store.ts");
+  const { typeKindReport } = await import("@openparachute/vault/core/src/tag-kind.ts");
   for (const name of listVaults()) {
     // A database the copy couldn't take (unreadable in the home) is already reported; opening would make a new one.
     if (!existsSync(join(home, "vault", "data", name, "vault.db"))) continue;
@@ -254,7 +258,7 @@ export async function openCopy(home: string): Promise<number> {
       const notes = (db.query("SELECT count(*) AS n FROM notes").get() as { n: number }).n;
       const kinds = db.query("SELECT kind, count(*) AS n FROM tags GROUP BY kind").all() as { kind: string | null; n: number }[];
       const types = kinds.filter((k) => k.kind === "type").reduce((n, k) => n + k.n, 0);
-      report.vaults.push({ name, opens: true, notes, types, tags: kinds.reduce((n, k) => n + k.n, 0) - types });
+      report.vaults.push({ name, opens: true, notes, types, tags: kinds.reduce((n, k) => n + k.n, 0) - types, look_like_types: typeKindReport(db).look_like_types });
     } catch (err) {
       report.vaults.push({ name, opens: false, error: oneLine(err) });
     }
@@ -491,8 +495,18 @@ export async function check(asked: string, opts: { json: boolean }): Promise<num
       problems.push(`${d.rel} was copied but not opened on the copy (its folder is a link, an older layout, or has no vault.yaml): not checked`);
     }
     for (const v of report.vaults) {
-      if (v.opens) say(`  vault ${v.name}: opens; ${v.notes} note${v.notes === 1 ? "" : "s"}, ${v.types} type${v.types === 1 ? "" : "s"}, ${v.tags} tag${v.tags === 1 ? "" : "s"}`);
-      else problems.push(`vault ${v.name} does not open with ${core.version}: ${v.error}`);
+      if (v.opens) {
+        say(`  vault ${v.name}: opens; ${v.notes} note${v.notes === 1 ? "" : "s"}, ${v.types} type${v.types === 1 ? "" : "s"}, ${v.tags} tag${v.tags === 1 ? "" : "s"}`);
+        // A tag 0.8 used as a type, never given fields, is a plain tag in 0.9: it keeps working as a tag. Named here, so
+        // the owner can make it a type (with the record tools, `types: [...]` and `type:` filters) if that is what it is.
+        const look = v.look_like_types ?? [];
+        if (look.length) {
+          const shown = look.slice(0, 10).map((t) => `${t.name} (${t.notes} notes)`).join(", ");
+          say(`    plain tags used like a type: ${shown}${look.length > 10 ? `, and ${look.length - 10} more (the vault's \`doctor\` tool lists them)` : ""}.`);
+          say(`    0.9 keeps them as tags (a type has fields; these have none), and every query by tag still finds them. If one is a`);
+          say(`    kind of thing, make it a type after upgrading: manage-types {tag: "${look[0]!.name}", kind: "type"} (write access will do).`);
+        }
+      } else problems.push(`vault ${v.name} does not open with ${core.version}: ${v.error}`);
     }
     // A schema number that moved means the older release can't open that database again: the way back is --restore.
     const moved: string[] = [];

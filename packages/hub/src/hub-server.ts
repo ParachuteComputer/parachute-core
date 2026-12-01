@@ -85,6 +85,8 @@
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
  *   /account/vaults/<name>/statements[/<id>] (GET/DELETE) → who reaches a vault (grant rows) / end one (vault-grants.ts)
+ *   /account/vaults/<name>/brief  (GET/PUT)    → what the person says of a vault for their AI: one line and
+ *                                                whether it is their main vault (vault-words.ts, T-476)
  *   /account/vaults               (GET/POST)   → list / create vault (create returns vault_token;
  *                                                {bare: true} → no welcome notes, T-414)
  *   /account/vaults/<name>/rename (POST)       → rename (host-admin)
@@ -114,6 +116,7 @@
  *   /api/admin-lock/{set,change,remove,unlock,lock,heartbeat} (POST) → manage the optional admin idle PIN lock (cookie-gated; CSRF)
  *   /api/account/2fa/{start,confirm,disable} (POST) → self-service 2FA for the SPA (cookie-gated; CSRF; self-only) — hub#85
  *   /api/account/password         (POST)       → self-service password change for the SPA (cookie-gated; CSRF; self-only) — hub#85
+ *   /api/approval-keys            (GET)        → the caller's linked keys, whose signed applet approvals count (Bearer; self-only) — T-476
  *   /api/account/pubkeys          (GET)        → the signed-in user's linked Nostr pubkeys (cookie-gated; self-only) — hub#833 phase 1a
  *   /api/account/pubkeys/challenge (POST)      → mint a single-use, user-bound linkage challenge + the event template to sign (cookie-gated; CSRF)
  *   /api/account/pubkeys/verify   (POST)       → present a signed NIP-01 (kind 27235) event; verify BIP-340 possession + consume the challenge → link (cookie-gated; CSRF)
@@ -271,8 +274,10 @@ import {
   handleAccountRoot,
   handleAccountSetVaultCaps,
   requireAnyScope,
+  listVaultsWithMeta,
 } from "./account-api.ts";
 import { accountMcpProtectedResource, handleAccountMcp } from "./account-mcp-http.ts";
+import { handleApprovalKeys } from "./api-approval-keys.ts";
 import { type AccountSessionDeps, handleAccountSession } from "./account-session.ts";
 import { handleAccountSetupGet, handleAccountSetupPost } from "./account-setup.ts";
 import { handleAccountToken } from "./account-token.ts";
@@ -392,6 +397,7 @@ import {
 import { isNostrAuthorization } from "./nostr-http-auth.ts";
 import { routeAccountKeys } from "./account-keys.ts";
 import { routeVaultGrants } from "./vault-grants.ts";
+import { routeVaultWords } from "./vault-words.ts";
 import { KEY_TOUCH_INTERVAL_MS, touchKey } from "./keys.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { handleNostrLogin } from "./nostr-login.ts";
@@ -415,7 +421,7 @@ import { toResponse as proxyErrorToResponse, renderProxyError } from "./proxy-er
 import { DEFAULT_BOOT_WINDOW_MS, classifyUpstream } from "./proxy-state.ts";
 import { type RequestLayer, bindRequestPeer, isLoopbackPeer, layerOf } from "./request-layer.ts";
 import { isHttpsRequest } from "./request-protocol.ts";
-import { makeAppDistResolver, serveAppAtRoot } from "./root-serve.ts";
+import { isParachuteApp, makeAppDistResolver, serveAppAtRoot, setParachuteAppAtRoot } from "./root-serve.ts";
 import {
   FIRST_PARTY_FALLBACKS,
   KNOWN_MODULES,
@@ -1079,7 +1085,7 @@ function revokedKeyResponse(): Response {
 /** CORS for the bearer-only account routes (see where they're routed): any origin, never credentials. */
 const BEARER_ONLY_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
   "access-control-allow-headers": "authorization, content-type",
   "access-control-max-age": "600",
 };
@@ -2417,6 +2423,12 @@ export function hubFetch(
   // One-shot log guard: when serve-app is set but the app can't be resolved we
   // fall back to the redirect and say so ONCE, not on every `/` hit.
   let warnedAppServeFallback = false;
+  // T-476: a vault in this process asks whether links into the app can stand on this hub's own origin.
+  setParachuteAppAtRoot(() => {
+    if (resolveRootMode(getDb ? getDb() : null, { manifest: readManifestLenient(manifestPath) }) !== "serve-app") return false;
+    const dist = resolveAppDist();
+    return !!dist && isParachuteApp(dist);
+  });
   const loopbackPort = deps?.loopbackPort;
   const loadExposeHubOrigin =
     deps?.loadExposeHubOrigin ??
@@ -3717,6 +3729,11 @@ export function hubFetch(
       // a user managing their own credentials needs no admin scope). The
       // server-rendered /account/2fa + /account/change-password pages stay for
       // the no-JS / friend-facing path; these are the JSON twins.
+      // The keys whose signed applet approvals count for the caller (T-476): Bearer, self-only, read-only.
+      if (pathname === "/api/approval-keys") {
+        if (!getDb) return dbNotConfigured();
+        return handleApprovalKeys(req, { db: getDb(), knownIssuers: oauthDeps(req).hubBoundOrigins() });
+      }
       if (pathname.startsWith("/api/account/")) {
         if (!getDb) return dbNotConfigured();
         {
@@ -4514,7 +4531,7 @@ export function hubFetch(
       // The two bearer-only routes an app uses to manage who reaches a vault (account-keys.ts, vault-grants.ts) answer
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
       // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin.
-      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/statements(?:\/[^/]+)?$/.test(pathname);
+      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4567,6 +4584,16 @@ export function hubFetch(
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
         };
+        // GET/PUT /account/vaults/<name>/brief — what the person says of this vault, for their AI (vault-words.ts).
+        if (rest.endsWith("/brief")) {
+          const handled = await routeVaultWords(req, pathname, {
+            db: accountDeps.db,
+            issuer: accountDeps.issuer,
+            knownIssuers: accountDeps.knownIssuers,
+            vaultExists: (name) => listVaultsWithMeta(manifestPath, accountDeps.issuer).some((v) => v.name === name),
+          });
+          if (handled) return withBearerCors(handled);
+        }
         // POST /account/vaults/<name>/token — per-vault scoped token mint.
         if (rest.endsWith("/token")) {
           const name = decodeURIComponent(rest.slice(0, -"/token".length));

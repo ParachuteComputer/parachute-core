@@ -1,3 +1,5 @@
+import { listKeyNames, noteKeyName, rememberWriter } from "./key-names.js";
+import type { StampKey } from "./write-stamp.js";
 import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
@@ -67,6 +69,9 @@ import { runDoctorScan, type DoctorReport, type DoctorScanOpts } from "./doctor.
 import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js";
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
+import { isSkillTags, skillTypeNames } from "./skills.js";
+import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
+import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
 
 /**
  * Normalize a `type: "reference"` field value (scalar OR array — see
@@ -686,6 +691,8 @@ export class BunSqliteStore implements Store {
        * verbatim. Ignored when `updates.metadata` is undefined.
        */
       tagsForSchemaResolution?: string[];
+      /** T-476: a rename rewrites links in skills only when the writer may write skills (types.ts Store.updateNote). */
+      maySkills?: boolean;
       /**
        * Scope gap 1: which notes a tag-scoped writer may see. A `[[wikilink]]`
        * or reference-field value naming a note outside that set resolves as
@@ -756,10 +763,10 @@ export class BunSqliteStore implements Store {
 
       if (updates.path !== undefined && note.path) {
         if (cascadePlan && oldPath && oldPath !== note.path) {
-          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten);
+          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, updates.maySkills === true);
         }
         if (oldPath && oldPath !== note.path) {
-          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten);
+          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, updates.maySkills === true);
         }
         resolveUnresolvedWikilinks(this.db, note.path, id);
         // vault#581 — a rename is one of the two ways an ambiguity stops being
@@ -869,14 +876,18 @@ export class BunSqliteStore implements Store {
    * `unresolved_wikilinks` and `ambiguous_wikilinks` stay consistent with
    * the new text.
    */
-  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>): void {
+  private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (plan.size === 0 || !note.path) return;
     const newPath = note.path;
 
     // One resolution per distinct bracket text, shared across sources.
     const replacement = new Map<string, string>();
+    let skillTypes: Set<string> | undefined;
 
     for (const [sourceId, targets] of plan) {
+      // T-476: the new path is the renamer's text; written into a skill's body it would be instructions only an admin
+      // may write. Without that, the skill keeps its link text as it was.
+      if (!maySkills && isSkillTags(noteOps.getNoteTags(this.db, sourceId), (skillTypes ??= skillTypeNames(this.db)))) continue;
       const row = this.db.prepare("SELECT content FROM notes WHERE id = ?")
         .get(sourceId) as { content: string } | null;
       if (!row?.content) continue;
@@ -931,7 +942,7 @@ export class BunSqliteStore implements Store {
    * caller's transaction; the indexed generated columns recompute from the
    * metadata JSON on write.
    */
-  private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>): void {
+  private repairReferenceFieldPaths(note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (!note.path) return;
     const oldKey = normalizePath(oldPath)?.toLowerCase();
     if (!oldKey) return;
@@ -940,6 +951,7 @@ export class BunSqliteStore implements Store {
     ).all(note.id, note.id) as { source_id: string; relationship: string }[];
     if (rows.length === 0) return;
 
+    let skillTypes: Set<string> | undefined;
     const fieldsBySource = new Map<string, Set<string>>();
     for (const r of rows) {
       let set = fieldsBySource.get(r.source_id);
@@ -953,6 +965,8 @@ export class BunSqliteStore implements Store {
     for (const [sourceId, relationships] of fieldsBySource) {
       const source = noteOps.getNote(this.db, sourceId);
       if (!source?.metadata) continue;
+      if (!maySkills && isSkillTags(source.tags, (skillTypes ??= skillTypeNames(this.db)))) continue; // T-476: as cascadeRename above
+
       const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: source.tags ?? [] });
       if (resolution.mergedFields.size === 0) continue;
       // Skip sources whose tags declare no reference fields at all.
@@ -1052,6 +1066,8 @@ export class BunSqliteStore implements Store {
   }
 
   async listDeletedNotes(opts?: { limit?: number; offset?: number }) { return listDeletedNotes(this.db, opts); }
+  async listKeyNames() { return listKeyNames(this.db); }
+  rememberWriter(key: StampKey, label: string | null) { rememberWriter(this.db, key, label); }
 
   async forgetNote(id: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
     const existing = noteOps.getNote(this.db, id);
@@ -1092,6 +1108,7 @@ export class BunSqliteStore implements Store {
       const prior = readPriorNoteRow(this.db, id);
       if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
     }
+    noteKeyName(this.db, opts?.via ?? null);
     noteOps.deleteNote(this.db, id);
     refreshAmbiguousLinks(this.db, ambiguityKeys);
     refreshCompactState(this.db, id);
@@ -1623,6 +1640,35 @@ export class BunSqliteStore implements Store {
 
   async recordedTypeNames() {
     return recordedTypeNames(this.db);
+  }
+
+  /**
+   * After a write that named `types` (T-476 call 4, type-declare.ts): each of `names` that is a type declaring no
+   * fields yet declares the fields its records carry, kinds read off their values, and `writer` (the write's stamp)
+   * becomes its maker when nobody had defined it. Returns what it declared, per
+   * type. Never fails the write that called it: a declaration the vault refuses is skipped.
+   */
+  async declareFieldsOfNewTypes(names: readonly string[], writer?: { by: string | null; via: string | null } | null): Promise<DeclaredFields[]> {
+    const done: DeclaredFields[] = [];
+    for (const raw of new Set(names)) {
+      const name = stripTagHash(raw);
+      if (!declaresFromRecords(this.db, name)) continue;
+      const fields = fieldsFromRecords(this.db, name, writer ?? null);
+      if (Object.keys(fields).length === 0) continue;
+      // The writer whose record defines the type is its maker, as if it had called manage-types (type-write.ts): it
+      // may then give a field its status list. Only when nobody had defined it.
+      const wasUndefined = typeIsUndefined(this.db, name);
+      try {
+        await this.upsertTagRecord(name, { fields });
+        stampTypeCreator(this.db, name, writer ?? null, wasUndefined);
+        done.push({ type: name, fields: Object.fromEntries(Object.entries(fields).map(([f, spec]) => [f, spec.type])) });
+      } catch (err) {
+        // e.g. an index the vault has no room for: the type stays as it was, and the write stands. Said in the log by the
+        // error's kind only: a type's name can be personal, and a door's logs may be collected.
+        console.warn(`[vault] a new type's fields were not declared: ${(err as { error_type?: string; name?: string })?.error_type ?? (err as Error)?.name ?? "error"}`);
+      }
+    }
+    return done;
   }
 
   /**

@@ -369,3 +369,24 @@ describe("REST GET /notes — aggregate: tag-scope respected (no out-of-scope le
     expect(byGroup).toEqual({ open: 2 });
   });
 });
+
+describe("REST GET /notes — aggregate group_by=folder (T-476)", () => {
+  it("lists the top folders with counts, narrowed by exclude_tag, and a scoped token sees only its own folders", async () => {
+    await store.createNote("a", { path: "House/Wifi" });
+    await store.createNote("b", { path: "House/Paint", tags: ["health"] });
+    await store.createNote("c", { path: "Books/Dune", tags: ["book"] });
+    await store.createNote("d", { path: "Loose" });
+    const rows = async (q: string, scope?: TagScopeCtx) => {
+      const res = await get(q, scope);
+      expect(res.status).toBe(200);
+      return Object.fromEntries(((await res.json()) as any[]).map((r) => [String(r.group), r.value]));
+    };
+    expect(await rows("?aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 1, House: 2, Books: 1 });
+    expect(await rows("?exclude_tag=book&aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 1, House: 2 });
+    expect(await rows("?aggregate[group_by]=folder&aggregate[op]=count", { allowed: new Set(["health"]), raw: ["health"] })).toEqual({ House: 1 });
+    // under a folder: the folders in it (T-476 demo snag 6)
+    await store.createNote("e", { path: "House/Paint/Kitchen" });
+    expect(await rows("?path_prefix=House%2F&aggregate[group_by]=folder&aggregate[op]=count")).toEqual({ null: 2, "House/Paint": 1 });
+    expect(await rows("?path_prefix=House%2F&aggregate[group_by]=folder&aggregate[op]=count", { allowed: new Set(["health"]), raw: ["health"] })).toEqual({ null: 1 });
+  });
+});

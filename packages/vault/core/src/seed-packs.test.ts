@@ -234,14 +234,14 @@ describe("welcome pack — the five-guide ring", () => {
     // With origin: the console sentence names it, no `undefined`, no `at .`.
     const withOrigin = noteAt(welcomePack({ consoleOrigin: origin }), CONNECT_AI_PATH);
     expect(withOrigin.content).toContain(
-      `Grab the connection URL from your console at ${origin}.`,
+      `Copy the address from Connect in your Parachute app at ${origin}.`,
     );
     expect(withOrigin.content).not.toContain("undefined");
 
     // Without origin: the line stays generic — no baked loopback, no `at .`.
     const generic = noteAt(welcomePack(), CONNECT_AI_PATH);
     expect(generic.content).toContain(
-      "Grab the connection URL from your console.",
+      "Copy the address from Connect in your Parachute app.",
     );
     expect(generic.content).not.toContain("undefined");
     expect(generic.content).not.toContain("at .");
@@ -271,18 +271,13 @@ describe("getting-started pack", () => {
     expect(GETTING_STARTED_CONTENT.startsWith("# Getting Started\n")).toBe(true);
   });
 
-  test("no dangling [[Surface Starter]] wikilink — points at the add-pack flow instead", () => {
-    // Surface Starter is out of the default seed (ratified 2026-07-02), so the
-    // default-seeded guide must not carry a wikilink to a note that doesn't
-    // exist. It names the pack + the way to add it.
+  test("no third way to build a screen: one question, never the words (T-476 picks)", () => {
+    // Surface Starter is out of the default seed (ratified 2026-07-02), and since T-476 the default guide no longer
+    // offers it: a screen lives in the Parachute app or in the chat, and the AI asks where when it isn't clear.
     expect(GETTING_STARTED_CONTENT).not.toContain("[[Surface Starter]]");
-    expect(GETTING_STARTED_CONTENT).toContain("Surface Starter");
-    // Points at the add-pack flow (console affordance / CLI) without spelling
-    // out a terminal command — de-emphasise the CLI (Aaron 2026-07-06).
-    expect(GETTING_STARTED_CONTENT).toContain("add-pack");
-    // The surface packages are still named for discoverability.
-    expect(GETTING_STARTED_CONTENT).toContain("@openparachute/surface-client");
-    expect(GETTING_STARTED_CONTENT).toContain("@openparachute/surface-render");
+    expect(GETTING_STARTED_CONTENT).not.toMatch(/surface/i);
+    expect(GETTING_STARTED_CONTENT).toContain("pages-and-applets");
+    expect(GETTING_STARTED_CONTENT).toContain("Should this live here in our chat, or in your Parachute app?");
   });
 
   test("Getting Started is onboarding-first + carries no dead CLI guidance (2026-07-06 rewrite)", () => {
@@ -296,7 +291,7 @@ describe("getting-started pack", () => {
     // The old live bug: it told cloud AIs to run a CLI that doesn't exist there.
     expect(GETTING_STARTED_CONTENT).not.toContain("parachute-vault import");
     // Data-in leads with the import UI + MCP bridge, not the terminal.
-    expect(GETTING_STARTED_CONTENT).toContain("Import button");
+    expect(GETTING_STARTED_CONTENT).toContain("Import a vault");
     expect(GETTING_STARTED_CONTENT).toContain("over MCP");
   });
 
@@ -324,7 +319,7 @@ describe("getting-started pack", () => {
     }
     expect(GETTING_STARTED_CONTENT).toContain("manage-types {");
     expect(GETTING_STARTED_CONTENT).toContain("**make new types**");
-    expect(GETTING_STARTED_CONTENT).toContain("Types = what a record is");
+    expect(GETTING_STARTED_CONTENT).toContain("A type when it is one of several of a kind");
   });
 
   test("default vault-description constants orient + tell the AI to self-replace them", () => {

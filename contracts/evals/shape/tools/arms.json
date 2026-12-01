@@ -1,0 +1,291 @@
+{
+ "base": {
+  "core": "$SCRATCH/cand-base",
+  "note": "parachute-core next at ecdecb71, as a new vault ships"
+ },
+ "hints": {
+  "core": "$SCRATCH/cand-hints",
+  "note": "base + shape hints on the write's reply (no_path, undeclared_fields)"
+ },
+ "starter": {
+  "core": "$SCRATCH/cand-base",
+  "note": "base + the Core types pack's four types already in the vault (person, project, meeting, task)",
+  "starter": {
+   "person": {
+    "kind": "type",
+    "description": "Someone you know or work with.",
+    "fields": {
+     "email": {
+      "type": "string"
+     },
+     "org": {
+      "type": "string"
+     }
+    }
+   },
+   "project": {
+    "kind": "type",
+    "description": "Something you are working toward, with an end.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "idea",
+       "active",
+       "paused",
+       "done"
+      ],
+      "default": "active"
+     },
+     "lead": {
+      "type": "reference"
+     }
+    }
+   },
+   "meeting": {
+    "kind": "type",
+    "description": "A conversation at a time, with people.",
+    "fields": {
+     "date": {
+      "type": "date"
+     },
+     "people": {
+      "type": "reference",
+      "cardinality": "many"
+     },
+     "project": {
+      "type": "reference"
+     }
+    }
+   },
+   "task": {
+    "kind": "type",
+    "description": "One thing to do.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "todo",
+       "doing",
+       "done"
+      ],
+      "default": "todo"
+     },
+     "due": {
+      "type": "date"
+     },
+     "project": {
+      "type": "reference"
+     },
+     "who": {
+      "type": "reference"
+     }
+    }
+   }
+  }
+ },
+ "hints2": {
+  "core": "$SCRATCH/cand-hints2",
+  "note": "hints + the same hints said again as a closing line after the reply's JSON"
+ },
+ "shape": {
+  "core": "$SCRATCH/cand-shape",
+  "note": "next + the brief says what the vault is for and what is kept here; no_path hint; apply tolerated; Getting Started and vault-guide rewritten; tags param note"
+ },
+ "shape2": {
+  "core": "$SCRATCH/cand-shape2",
+  "note": "shape + create-record's description says: declare a new type with its fields first (manage-types), then create"
+ },
+ "shape3": {
+  "core": "$SCRATCH/cand-shape3",
+  "note": "shape, revised: role line keeps to facts; Kept here lists types, tags and folders apart; a four-sentence Shape block in the brief"
+ },
+ "shape4": {
+  "core": "$SCRATCH/cand-shape4",
+  "note": "shape3 + the Shape block shows facts going into fields (an example); role line: don't add facts they didn't give"
+ },
+ "final": {
+  "core": "$SCRATCH/cand-final6",
+  "note": "the pull request's head as merged with next (#182 screens, #181 links): shape4's brief, without the tags parameter note"
+ },
+ "nextnow": {
+  "core": "$SCRATCH/cand-next-now",
+  "note": "parachute-core next at ca6eee78 (with #182 screens and #181 links), without this change: the control for the final arm"
+ },
+ "sb-base": {
+  "core": "$SCRATCH/cand-base44",
+  "note": "parachute-core next at 44aaaac4 (before T-476 shape build)"
+ },
+ "sb-new": {
+  "core": "$SCRATCH/cand-shape-build",
+  "note": "uni/t476-shape-build: write widens types, a new type declares its fields, brief/Getting Started/vault-guide words"
+ },
+ "sb-base-pack": {
+  "core": "$SCRATCH/cand-base44",
+  "note": "sb-base + the Core types pack's four types (person, project, meeting, task)",
+  "starter": {
+   "person": {
+    "kind": "type",
+    "description": "Someone you know or work with.",
+    "fields": {
+     "email": {
+      "type": "string"
+     },
+     "org": {
+      "type": "string"
+     }
+    }
+   },
+   "project": {
+    "kind": "type",
+    "description": "Something you are working toward, with an end.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "idea",
+       "active",
+       "paused",
+       "done"
+      ],
+      "default": "active"
+     },
+     "lead": {
+      "type": "reference"
+     }
+    }
+   },
+   "meeting": {
+    "kind": "type",
+    "description": "A conversation at a time, with people.",
+    "fields": {
+     "date": {
+      "type": "date"
+     },
+     "people": {
+      "type": "reference",
+      "cardinality": "many"
+     },
+     "project": {
+      "type": "reference"
+     }
+    }
+   },
+   "task": {
+    "kind": "type",
+    "description": "One thing to do.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "todo",
+       "doing",
+       "done"
+      ],
+      "default": "todo"
+     },
+     "due": {
+      "type": "date"
+     },
+     "project": {
+      "type": "reference"
+     },
+     "who": {
+      "type": "reference"
+     }
+    }
+   }
+  }
+ },
+ "sb-new-pack": {
+  "core": "$SCRATCH/cand-shape-build",
+  "note": "sb-new + the Core types pack's four types",
+  "starter": {
+   "person": {
+    "kind": "type",
+    "description": "Someone you know or work with.",
+    "fields": {
+     "email": {
+      "type": "string"
+     },
+     "org": {
+      "type": "string"
+     }
+    }
+   },
+   "project": {
+    "kind": "type",
+    "description": "Something you are working toward, with an end.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "idea",
+       "active",
+       "paused",
+       "done"
+      ],
+      "default": "active"
+     },
+     "lead": {
+      "type": "reference"
+     }
+    }
+   },
+   "meeting": {
+    "kind": "type",
+    "description": "A conversation at a time, with people.",
+    "fields": {
+     "date": {
+      "type": "date"
+     },
+     "people": {
+      "type": "reference",
+      "cardinality": "many"
+     },
+     "project": {
+      "type": "reference"
+     }
+    }
+   },
+   "task": {
+    "kind": "type",
+    "description": "One thing to do.",
+    "fields": {
+     "status": {
+      "type": "string",
+      "enum": [
+       "todo",
+       "doing",
+       "done"
+      ],
+      "default": "todo"
+     },
+     "due": {
+      "type": "date"
+     },
+     "project": {
+      "type": "reference"
+     },
+     "who": {
+      "type": "reference"
+     }
+    }
+   }
+  }
+ },
+ "sb-new2": {
+  "core": "$SCRATCH/cand-shape-build-line",
+  "note": "sb-new + the brief asks a writer for a description while the vault has none"
+ },
+ "sb-base-starter": {
+  "core": "$SCRATCH/cand-base44",
+  "note": "sb-base, the vault given the starter description a new Cloud vault has (next's words)",
+  "describe": "This is a brand-new personal vault \u2014 just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note \u2014 it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" } \u2014 an admin-scope action) with a current picture of what lives here and how to work it \u2014 so every future session, yours or another AI's, starts oriented."
+ },
+ "sb-new-starter": {
+  "core": "$SCRATCH/cand-shape-build",
+  "note": "sb-new, the vault given the starter description (this branch's words)",
+  "describe": "This is a brand-new personal vault \u2014 just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note \u2014 it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it \u2014 so every future session, yours or another AI's, starts oriented."
+ }
+}

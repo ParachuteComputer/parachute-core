@@ -119,6 +119,9 @@ beforeAll(async () => {
     must(t.status === 200 || t.status === 201, `setup: a tag with fields gave ${t.status}: ${JSON.stringify(t.body).slice(0, 300)}`);
     await post(writer, "plan", "A made-up plan for the community garden.", ["project"]);
     await post(writer, "label", "Bring the seed catalogue on Saturday.", ["pinned"]);
+    // A tag used as a type and never given fields (T-476 upgradesims: Uni's `meeting`, Adam's busiest labels): 0.9
+    // keeps it a plain tag, so the check names it for the owner to promote (design §8a step 2, doctor's rule: 20 notes).
+    for (let i = 0; i < 20; i++) await post(writer, `meeting${i}`, `A made-up meeting, number ${i}.`, ["meeting"]);
   } finally {
     await box.stop();
   }
@@ -192,7 +195,7 @@ describe("lifecycle/upgrade", () => {
     // What the step did, on the copy: backed both databases up, then opened them with this release.
     expect(out.backup.databases).toBe(2);
     // Every note is there, and the tag with fields is a type on the copy (0.8's vault has no kinds at all).
-    expect(out.vaults).toEqual([{ name: vault, opens: true, notes, types: 1, tags: allTags - 1 }]);
+    expect(out.vaults).toEqual([{ name: vault, opens: true, notes, types: 1, tags: allTags - 1, look_like_types: [{ name: "meeting", notes: 20 }] }]);
     expect(out.hub).toMatchObject({ opens: true });
     expect(out.hub.keys).toBeGreaterThanOrEqual(2); // 0.8's two tokens, adopted as keys on the copy
 
@@ -200,6 +203,9 @@ describe("lifecycle/upgrade", () => {
     const plain = await core(["upgrade", "--check"]);
     expect(plain.code).toBe(0);
     expect(plain.stdout).toContain(`vault ${vault}: opens`);
+    // The tag used like a type, by name, with the one call that makes it a type, and that leaving it is fine.
+    expect(plain.stdout).toContain("meeting (20 notes)");
+    expect(plain.stdout).toContain('manage-types {tag: "meeting", kind: "type"}');
     expect(plain.stdout).toMatch(/nothing (here )?was changed/i);
     expect(footprint(m.home)).toEqual(before);
 
