@@ -305,7 +305,8 @@ jobs:
     name: mutants and flips on rebuilt core candidates
     runs-on: ubuntu-latest
     needs: [candidate]
-    timeout-minutes: 120
+    # Each mutant rebuilds the candidate. With #193's eleven the sweep took 114 minutes of the 120 it had.
+    timeout-minutes: 170
     defaults:
       run:
         working-directory: contracts
