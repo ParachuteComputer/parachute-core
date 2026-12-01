@@ -12,7 +12,12 @@
  * Renames, merges, removals, changing a field's kind or anything else about a field stay admin: those can lose
  * something. One rule for both doors: MCP `manage-types {action: "update"}` (mcp-surface.ts) and REST
  * `PUT /api/types/:name`, the record door's (src/routing.ts, src/routes.ts). REST's `PUT /api/tags/:name` stays admin
- * (Prism's compat suite pins it). The vault's own description: `descriptionWriteProblem` below.
+ * (Prism's compat suite pins it). The vault's own description: `writeMaySetVaultDescription` below.
+ *
+ * All of that is for the vault's own person (T-476, the fresh-eyes review's finding 2). A member, someone the owner
+ * let in to write, adds records and uses the types the vault has, and changes none of this: a type's name, its field
+ * names and its description, and the vault's description, are handed to every AI the owner connects. `member` on the
+ * writer says so; the door reads it from the token (write-stamp.ts `parseMemberClaim`).
  */
 import type { Database } from "bun:sqlite";
 import { getTagRecord, listTagSchemas } from "./tag-schemas.js";
@@ -25,6 +30,8 @@ import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-pa
 export interface TypeWriter {
   by: string | null;
   via: string | null;
+  /** The caller is a member of a vault someone else owns (write-stamp.ts `parseMemberClaim`): it may not shape it. */
+  member?: boolean;
 }
 
 /** What a write-only caller asks to change on a type. Keys absent from the request are absent here. */
@@ -39,10 +46,15 @@ export interface TypeChange {
 }
 
 /** A refusal: its words, and whether admin could make the change (false: the call itself is malformed). */
-export type TypeRefusal = { message: string; needsAdmin: boolean };
+export type TypeRefusal = { message: string; needsAdmin: boolean; /** refused because the caller is a member: say MEMBER_HINT */ member?: boolean };
 
 /** What write access may do with types, for the refusal's words. */
 export const WRITE_MAY = "With write access you can make a new type, add a field to a type, add values to a field's list, give a type a description it lacks, and make a tag you use into a type.";
+
+/** What a member is told when a change to the vault's shape is refused. */
+export const MEMBER_MAY = "This vault is shared with you: its types, their fields and its description are its owner's to change. You can add and change records, and use the types and tags it has.";
+/** The member's next step, in place of the needs-admin one (no door gives a member admin). */
+export const MEMBER_HINT = "Ask the vault's owner to make this change in their own Parachute; it can't be granted to a connection of yours. Until then use the types and fields the vault has.";
 
 /**
  * How to correct a field whose kind is wrong (often set by the first record: "4 stars" made `rating` text), said
@@ -100,6 +112,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   const malformed = (message: string): TypeRefusal => ({ message, needsAdmin: false });
   name = stripTagHash(name ?? "");
   if (!name) return malformed("A type needs a name: `tag`.");
+  if (writer?.member === true) return { message: MEMBER_MAY, needsAdmin: true, member: true };
   if (scoped) return needs("Defining a type with a tag-scoped key");
   if (change.parent_names !== undefined) return needs("Setting parent_names");
   if (change.relationships !== undefined) return needs("Setting relationships");
@@ -237,9 +250,15 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
  * only the starter text a new or imported vault is given.
  * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
  * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
+ *
+ * A member of a shared vault never sets it (`member`; T-476, the fresh-eyes review's finding 2): it is the owner's.
+ * So the first writer to set a blank one is always the owner's own connection. A description a member set before
+ * this rule is changed like any other, with admin: write is given no way around that, because record text a guest
+ * planted could then talk the owner's own AI into replacing the description (the review's confused deputy).
  */
-export function writeMaySetVaultDescription(current: unknown, next: unknown): boolean {
+export function writeMaySetVaultDescription(current: unknown, next: unknown, who: { member?: boolean } = {}): boolean {
   const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
+  if (who.member === true) return false;
   return (blank(current) || isStarterDescription(current)) && typeof next === "string" && !blank(next);
 }
 
@@ -266,3 +285,5 @@ const PREVIOUS_STARTER_DESCRIPTIONS: readonly string[] = [
 
 /** What a write caller is told when it may not change the vault's description. */
 export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none, or only its starter text.";
+/** What a member is told. */
+export const VAULT_DESCRIPTION_MEMBER = "This vault is shared with you: its description is its owner's to set.";

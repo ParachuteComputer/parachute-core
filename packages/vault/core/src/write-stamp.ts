@@ -207,3 +207,19 @@ export function parseKeyLabel(payload: Record<string, unknown> | undefined): str
   if (!s) return null;
   return [...s].slice(0, KEY_LABEL_MAX).join("").trim();
 }
+
+/**
+ * Is this token's holder a member of `vaultName`, a vault someone else owns (T-476, sharing)? The door that signs the
+ * token says so in a top-level `member` claim: `true` on a token for one vault (Parachute Cloud, audience
+ * `vault.<name>`), or the list of vault names on a token that reaches several (a box). A member reads and writes at
+ * its level like anyone, and may not shape the vault (type-write.ts): no new type or field, no description. Read from
+ * the payload whose signature the door just checked. Anything else in the claim counts as a member (a claim this
+ * vault can't read must not make an owner of a guest).
+ */
+export function parseMemberClaim(payload: Record<string, unknown> | undefined, vaultName: string | undefined): boolean {
+  const raw = payload?.member;
+  if (raw === undefined || raw === null || raw === false) return false;
+  if (raw === true) return true;
+  if (Array.isArray(raw) && raw.every((v) => typeof v === "string") && vaultName !== undefined) return raw.includes(vaultName);
+  return true;
+}

@@ -34,7 +34,7 @@ import {
 } from "./mcp-short.js";
 import { refuseTypesInTags } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
-import { stampTypeCreator, typeIsUndefined, writeTypeProblem, WRITE_MAY, type TypeWriter } from "./type-write.js";
+import { MEMBER_HINT, MEMBER_MAY, stampTypeCreator, typeIsUndefined, writeTypeProblem, WRITE_MAY, type TypeWriter } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
@@ -179,6 +179,10 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           const problem = writeMay ? writeTypeProblem(opts.db, typeName, rest, opts.writer ?? null, opts.tagVisible !== undefined) : null;
           if (problem && !problem.needsAdmin) {
             throw Object.assign(new Error(`${name}: ${problem.message}`), { error_type: "invalid_query", field: "tag" });
+          }
+          // A member (T-476): the vault's shape is its owner's, and no level a member can be given changes that.
+          if (problem?.member || (opts.writer?.member === true && name === "manage-types")) {
+            throw Object.assign(new Error(`${name} {action: "${action}"}: ${problem?.message ?? MEMBER_MAY}`), { error_type: "insufficient_scope", hint: MEMBER_HINT });
           }
           if (!writeMay || problem) {
             const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY.replace(/\.$/, "")} (action update).` : "";

@@ -1653,7 +1653,7 @@ export class BunSqliteStore implements Store {
     for (const raw of new Set(names)) {
       const name = stripTagHash(raw);
       if (!declaresFromRecords(this.db, name)) continue;
-      const fields = fieldsFromRecords(this.db, name);
+      const fields = fieldsFromRecords(this.db, name, writer ?? null);
       if (Object.keys(fields).length === 0) continue;
       // The writer whose record defines the type is its maker, as if it had called manage-types (type-write.ts): it
       // may then give a field its status list. Only when nobody had defined it.
