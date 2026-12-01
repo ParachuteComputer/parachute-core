@@ -2209,7 +2209,8 @@ async function handleNotesInner(
             );
             // Always run the rollup, even on an empty visible set: ungrouped
             // count (vault#626) must return `[{group:null,value:0}]`, not `[]`.
-            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), aggregate: aggregateParsed.aggregate });
+            // (the prefix again: under a folder, group_by "folder" groups one step below it)
+            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), pathPrefix: queryOpts.pathPrefix, aggregate: aggregateParsed.aggregate });
             // That note-level narrowing isn't sufficient on its own under
             // `group_by: "tag"`: a note can be in scope via one tag while
             // ALSO carrying an out-of-scope co-tag, and a tag rollup's
