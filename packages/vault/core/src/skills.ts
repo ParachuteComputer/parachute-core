@@ -123,8 +123,20 @@ export const skillRelabel = {
   parents(db: Database, tag: string, parents: readonly unknown[] | null | undefined): void {
     if (Array.isArray(parents) && parents.some((p) => typeof p === "string" && isSkillTypeName(db, p))) refuseSkillRelabel(db, [tag]);
   },
+  /**
+   * Both ways round: records of `from` come under a skill type named `to`; and when `from` is a skill type, the types
+   * that already name `to` as a parent (a name needs no row to be named as one) come under skill with it, and their
+   * records. A rename takes the names under `from/` along, so each of those pairs is checked too.
+   */
   rename(db: Database, from: string, to: string): void {
-    if (isSkillTypeName(db, to)) refuseSkillRelabel(db, [from]);
+    const [a, b] = [stripTagHash(from), stripTagHash(to)];
+    if (isSkillTypeName(db, b)) refuseSkillRelabel(db, [a]);
+    const skills = skillTypeNames(db);
+    const h = loadTagHierarchy(db);
+    for (const n of new Set([a, ...h.allTags, ...h.childrenOf.keys()])) {
+      const under = n.toLowerCase() === a.toLowerCase() ? "" : n.toLowerCase().startsWith(`${a.toLowerCase()}/`) ? n.slice(a.length) : null;
+      if (under !== null && skills.has(n.toLowerCase())) refuseSkillRelabel(db, [`${b}${under}`]);
+    }
   },
   merge(db: Database, sources: readonly string[], target: string): void {
     if (isSkillTypeName(db, target)) refuseSkillRelabel(db, sources);

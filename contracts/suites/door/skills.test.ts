@@ -185,6 +185,19 @@ describe.skipIf(!is09 || lacks("skill-guard"))("skills: only an admin key adds o
       made.push(ok.id);
       // and changing that type again (it is a kind of skill already) is not a relabel
       await admin.call("manage-types", { tag: empty, parent_names: ["skill"], description: "Kinds of skill." });
+      // into a type under skill, not only `skill` itself: a merge and a rename
+      expect((await refused(admin, "manage-types", { action: "merge", sources: [tips], target: empty, apply: true })).type).toBe("skill_relabel");
+      expect((await api.post("/tags/merge", { sources: [tips], target: empty })).status).toBe(409);
+      // and the other way round: a kind of skill renamed onto a name that a type with records already names as its
+      // parent would bring that type, and its records, under skill
+      const hub = runId("hub").toLowerCase();
+      await admin.call("manage-types", { tag: tips, parent_names: [hub] });
+      const spare = runId("spare").toLowerCase();
+      await admin.call("manage-types", { tag: spare, parent_names: ["skill"] });
+      expect((await refused(admin, "manage-types", { action: "rename", old_name: spare, new_name: hub, apply: true })).type).toBe("skill_relabel");
+      expect((await api.post(`/tags/${spare}/rename`, { new_name: hub })).status).toBe(409);
+      const still = await admin.call("query-records", { type: "skill", limit: 500 });
+      expect((Array.isArray(still) ? still : still.records ?? []).map((r: any) => r.id)).not.toContain(planted.id);
     } finally {
       if (made.length) await admin.call("delete-record", { ids: made }).catch(() => {});
       await writer.close();
