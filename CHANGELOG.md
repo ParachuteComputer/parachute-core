@@ -7,6 +7,16 @@ the wire-level detail.
 
 ## Unreleased
 
+**Your AI is told which vault is yours.** On the one address that reaches every vault (`/account/mcp`), an AI was told
+how the tools work and nothing about your vaults. Now it is told which vault is your main one, which ones other people
+read, what each is for in your own words, and where a thing goes when you don't say: your main vault, never a shared
+one by topic alone. `list-vaults` carries the same per vault (`level`, `main`, `shared`, `for`), and a vault it may
+only read says so. Parachute tells the hub your words with `PUT /account/vaults/<vault>/brief` (`{for, main}`), using
+your own sign-in for that vault; the connection an AI holds can't change them. A main vault is always one that is
+yours alone: the hub drops the mark the moment someone else is in it or invited. `create-vault` now starts with the
+rule: a vault is for a new audience, a folder for a new topic. In 228 real runs before this, 10 of 48 notes that were
+the person's own landed in a vault someone else reads; with the brief, none (T-476).
+
 **Your AI can grow your vault's types on a normal connection.** With the write access you give it, an AI may now add a
 field to any type, add a value to a status list ("abandoned"), give a type a description it lacks, make a tag the
 vault already uses into a type, and set the vault's description while it has none (or only its starter text).

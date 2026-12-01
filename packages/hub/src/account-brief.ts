@@ -1,0 +1,170 @@
+/**
+ * What an AI is told when it connects to the account door (T-476 several vaults): the hub's copy of the vault core's
+ * `packages/vault/core/src/account-brief.ts`, which says why. A copy, not an import, for the reason `mcp-error-log.ts`
+ * gives. `__tests__/account-brief-parity.test.ts` holds everything below the header equal, byte for byte. Change both together.
+ */
+
+export interface BriefVault {
+  /** The name a call passes in `vault` (on another door: `name@host`). */
+  name: string;
+  /** What this connection may do there. */
+  level: "read" | "write" | "admin";
+  /** Other people read it. */
+  shared: boolean;
+  /** Other people also write it. Only read when `shared`. */
+  othersWrite?: boolean;
+  /** The person's main vault: where a thing of theirs goes when nobody said where. Never a shared vault. */
+  main: boolean;
+  /** One line, the person's own words, on what the vault is for. */
+  for?: string | null;
+}
+
+/** The longest label kept, in characters. */
+export const LABEL_MAX = 160;
+
+/** The brief's size in characters: 800 tokens at four characters a token, the budget a vault's own brief keeps. */
+export const ACCOUNT_BRIEF_BUDGET_CHARS = 3200;
+
+/**
+ * A label as it is kept: one line, no control characters, no backticks or angle brackets (it is read by a model
+ * beside instructions, so it stays plain words), at most LABEL_MAX. Null when nothing is left.
+ */
+export function cleanLabel(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ")
+    .replace(/[`<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return null;
+  return s.length > LABEL_MAX ? `${s.slice(0, LABEL_MAX - 1).trimEnd()}…` : s;
+}
+
+/**
+ * Which row is main, given the person's hint: the hinted vault when this connection reaches it and nobody else is in
+ * it; with no usable hint, the one vault that is theirs alone when there is exactly one. Otherwise none. So a wrong
+ * hint can misfile a note among the person's own vaults and can never send one to a shared vault.
+ */
+export function mainOf(rows: readonly { name: string; shared: boolean }[], hint: string | null | undefined): string | null {
+  const own = rows.filter((r) => !r.shared);
+  if (hint && own.some((r) => r.name === hint)) return hint;
+  return own.length === 1 ? own[0]!.name : null;
+}
+
+const writes = (v: BriefVault) => v.level !== "read";
+
+/** A label as a sentence after a row, cut to `max`; empty when there is none or `max` is 0. */
+function labelOf(v: BriefVault, max: number): string {
+  if (!v.for || max <= 0) return "";
+  const t = v.for.length > max ? `${v.for.slice(0, max - 1).trimEnd()}…` : v.for;
+  return ` ${t}${/[.!?…]$/.test(t) ? "" : "."}`;
+}
+
+function line(v: BriefVault, labelMax: number): string {
+  const who = v.shared ? `shared, others read ${v.othersWrite === false ? "it" : "and write it"}` : "theirs alone";
+  const may = writes(v) ? "" : "; you may read it, not write it";
+  return `- ${v.name}${v.main ? " (main)" : ""}: ${who}${may}.${labelOf(v, labelMax)}`;
+}
+
+/** How records are best shaped; the vault's own brief says the same (vault-projection.ts SHAPE_BLOCK). */
+const SHAPE =
+  "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
+  "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
+  "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body. A one-off is a plain " +
+  "record. Reuse the types, fields and folders already there.";
+
+const KEEP = "When they tell you something to keep, write it down in this turn. Don't add facts they didn't give. Before you answer a question about their life or work, look here.";
+const NAME_IT = "Every write names its vault in `vault`.";
+const READ_ONLY_ASK = "If they ask you to write to a vault you may only read, say so and say they can allow it in Parachute; do not put it somewhere else instead.";
+const NEW_VAULT = "A new vault is for a new set of people; for a new topic, make a folder.";
+
+function render(all: readonly BriefVault[], fit: number): string {
+  // main first, then the rest of their own, then shared; when rows are cut (fit 2), shared ones come before the
+  // other own ones, so the rows that stay are the ones a private note must not land in
+  const rank = (v: BriefVault) => (v.main ? 0 : v.shared === (fit >= 2) ? 1 : 2);
+  const vaults = [...all].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const anyWrite = vaults.some(writes);
+  const out: string[] = [];
+
+  if (vaults.length === 0) {
+    return "This person keeps their notes in Parachute. This connection reaches no vault yet; they can give it one in Parachute.";
+  }
+
+  // One vault, theirs alone: the word "vault" barely comes up, and nothing is said of sharing.
+  if (vaults.length === 1 && !vaults[0]!.shared) {
+    const v = vaults[0]!;
+    out.push(`This person keeps their notes in Parachute, in the vault \`${v.name}\`.${labelOf(v, LABEL_MAX)}`);
+    if (writes(v)) out.push(`${KEEP} ${NAME_IT}`);
+    else out.push("You may read it, not write it. If they ask you to keep something, say so and say they can allow it in Parachute.");
+    if (writes(v) && fit < 3) out.push(SHAPE);
+    return out.join("\n");
+  }
+
+  const main = vaults.find((v) => v.main) ?? null;
+  const own = vaults.filter((v) => !v.shared);
+  const shared = vaults.filter((v) => v.shared);
+  const shown = fit >= 2 ? vaults.slice(0, 6) : vaults;
+  const labelMax = fit >= 4 ? 0 : fit >= 1 ? 60 : LABEL_MAX;
+
+  out.push(
+    `This person keeps their notes in Parachute, in ${vaults.length} vault${vaults.length === 1 ? "" : "s"}. A vault is a notebook with its own set of people.` +
+      (shared.length ? ' Everyone in a vault reads all of it; a tag like "private" hides nothing from them.' : ""),
+  );
+  for (const v of shown) out.push(line(v, labelMax));
+  if (shown.length < vaults.length) {
+    const rest = vaults.slice(shown.length);
+    const s = rest.filter((v) => v.shared).length;
+    out.push(`- and ${rest.length} more${s ? `, ${s} of them shared` : ""}: list-vaults names each, with who reads it.`);
+  }
+
+  if (anyWrite) {
+    if (main) {
+      out.push(
+        `${KEEP.split(". ")[0]}. It goes in the main vault, ${main.name}, unless they name another vault` +
+          (vaults.length > 1 ? ", or it adds to a record that already lives in another (a list, a project's notes)" : "") +
+          (shared.length ? ", or they say it is for the people there" : "") +
+          "." +
+          (shared.length
+            ? " A shared vault is never chosen by topic alone: a thought about a shared project is theirs until they say to put it with the shared notes."
+            : "") +
+          " If you can't tell, use the main vault; it can be moved later.",
+      );
+    } else if (own.length) {
+      out.push(
+        `${KEEP.split(". ")[0]}. No main vault is set. A thing of theirs goes in one of the vaults that is theirs alone (${own.map((v) => v.name).slice(0, 6).join(", ")}), whichever it fits, unless they name another vault` +
+          (shared.length ? ", or it adds to a record that already lives in another, or they say it is for the people there. A shared vault is never chosen by topic alone: a thought about a shared project is theirs until they say to put it with the shared notes." : "."),
+      );
+    } else {
+      out.push(
+        `${KEEP.split(". ")[0]}. None of these vaults is theirs alone, so there is no main vault: ` +
+          (vaults.length === 1 ? "what you write here, others read." : "write where they name the vault, or where it adds to a record already there; otherwise ask which vault first.") +
+          " If it reads as private, say that others will see it before you write.",
+      );
+    }
+    out.push("Don't add facts they didn't give. Before you answer a question about their life or work, look here.");
+    out.push(`${NAME_IT} In your reply, say which vault you wrote to${shared.length ? " and, for a shared one, that others see it" : ""}.`);
+  } else {
+    out.push("You may read these vaults, not write them. If they ask you to keep something, say so and say they can allow it in Parachute.");
+  }
+  if (anyWrite && vaults.some((v) => !writes(v))) out.push(READ_ONLY_ASK);
+  if (anyWrite) out.push(NEW_VAULT);
+  if (anyWrite && fit < 3) out.push(SHAPE);
+  return out.join("\n");
+}
+
+/** The last stage: no labels, six rows, no shape rules. Nothing a person can write makes it longer bar vault names. */
+const LAST_FIT = 4;
+
+/**
+ * The connect brief for the one address, fitted to its budget. What gives way, in order: (1) labels are cut to 60
+ * characters, (2) six vaults are named and the rest counted, (3) the shape rules go (each vault's own address still
+ * says them), (4) labels go. The rule for where a thing lands, and which vaults are shared, always stay.
+ */
+export function accountBrief(vaults: readonly BriefVault[]): string {
+  let out = render(vaults, 0);
+  for (let fit = 1; fit <= LAST_FIT && out.length > ACCOUNT_BRIEF_BUDGET_CHARS; fit++) out = render(vaults, fit);
+  return out;
+}
+
+/** `create-vault`'s first sentence, on every door. */
+export const CREATE_VAULT_RULE = "A vault is for a new audience: people, AIs or apps that should see it and not the rest. For a new topic, make a folder in a vault they have.";

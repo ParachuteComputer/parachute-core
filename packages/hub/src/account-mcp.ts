@@ -34,6 +34,7 @@ import {
   composedAccountGrant,
 } from "@openparachute/door-contract";
 import { type AccountVaultMeta, listVaultsWithMeta } from "./account-api.ts";
+import { type BriefVault, CREATE_VAULT_RULE, mainOf } from "./account-brief.ts";
 import { HOST_ADMIN_SCOPE, provisionVault } from "./admin-vaults.ts";
 import {
   GrantError,
@@ -48,6 +49,7 @@ import { keyLevelOnVault, levelSatisfies } from "./key-level.ts";
 import type { KeyClaim } from "./keys.ts";
 import { inviteToVault, nameOnVault, openInvites, takeBackInvite } from "./share-invites.ts";
 import { getUserById, isHubAdmin, vaultVerbsForUserVault } from "./users.ts";
+import { sharedWith, wordsFor } from "./vault-words.ts";
 
 /** Hub account sentinel — account ≡ box. */
 export const HUB_ACCOUNT_ID = "self";
@@ -284,19 +286,48 @@ export function verbForVault(ctx: AccountToolContext, vaultName: string): Compos
   return level;
 }
 
+/**
+ * What this connection is told about each vault it reaches (T-476 several vaults): its level there, whether other
+ * people read it, the person's own line on what it is for, and which one is main. The connect brief and `list-vaults`
+ * are both built from these rows, so they never disagree. The person's words come from `vault_words`; a vault's own
+ * description is never read here (another person can write it).
+ */
+export function briefRows(ctx: AccountToolContext, coverage: Coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx))): BriefVault[] {
+  const now = ctx.now?.() ?? new Date();
+  const words = wordsFor(ctx.db, ctx.principal.userId);
+  const rows = coverage.vaults.flatMap((v) => {
+    const level = keyLevelOnVault(ctx.db, ctx.principal, v.name);
+    if (level === null) return [];
+    return [{ name: v.name, level, ...sharedWith(ctx.db, ctx.principal.userId, v.name, now), for: words.get(v.name)?.for ?? null }];
+  });
+  const hint = [...words].find(([, w]) => w.main)?.[0] ?? null;
+  const main = mainOf(rows, hint);
+  return rows.map((r) => ({ ...r, main: r.name === main }));
+}
+
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
   annotations: READ_ONLY,
   description:
-    "List the vaults this connection can reach. Returns each vault's name, URL, and version, " +
-    "plus whether the grant covers ALL of the hub's vaults or a specific listed subset. " +
+    "List the vaults this connection can reach: each one's name, URL and version, your level there (`level`), whether " +
+    "other people read it (`shared`), which is the person's main vault (`main`), and their own line on what it is for " +
+    "(`for`). `covered` says whether the grant covers ALL of the hub's vaults or a listed subset. " +
     "Catalog caveat: the other tools are listed from your highest-level vault; a vault where you hold less may refuse one.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   async execute(_args, ctx) {
     const coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx));
+    const rows = new Map(briefRows(ctx, coverage).map((r) => [r.name, r]));
     return {
       covered: coverage.covered,
-      vaults: coverage.vaults.map((v) => ({ name: v.name, url: v.url, version: v.version })),
+      vaults: coverage.vaults.map((v) => {
+        const r = rows.get(v.name);
+        return {
+          name: v.name,
+          url: v.url,
+          version: v.version,
+          ...(r ? { level: r.level, main: r.main, shared: r.shared, ...(r.for ? { for: r.for } : {}) } : {}),
+        };
+      }),
     };
   },
 };
@@ -305,7 +336,7 @@ const createVaultTool: AccountMcpTool = {
   name: "create-vault",
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
-    "Create a new vault on this hub. Returns the new vault's name and URL. " +
+    `${CREATE_VAULT_RULE} Creates a new vault on this hub. Returns the new vault's name and URL. ` +
     "Does not return a vault token — mint one out of band if you need a credential.",
   inputSchema: {
     type: "object",

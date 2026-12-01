@@ -890,6 +890,24 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE channel_vaults ADD COLUMN last_attempt_at TEXT;
     `,
   },
+  {
+    version: 25,
+    sql: `
+      -- Several vaults (T-476): what a person says about their vaults, for their AI. One row per (person, vault):
+      -- \`label\` is one line in their own words on what the vault is for, \`main\` marks the one vault where a
+      -- thing of theirs goes when nobody said where. The account door's connect brief and list-vaults repeat both
+      -- (vault-words.ts). A hint, never authority: the door calls a vault main only when nobody else is in it, and
+      -- nothing here opens or closes a vault. Additive; an older hub never reads it.
+      CREATE TABLE vault_words (
+        user_id TEXT NOT NULL,
+        vault_name TEXT NOT NULL,
+        label TEXT,
+        main INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, vault_name)
+      );
+    `,
+  },
 ];
 
 /**

@@ -81,6 +81,7 @@ import { readConnections, renameConnectionsForVault } from "./connections-store.
 import { renameGrantsForVault, rewriteGrantsRemovingVault } from "./grants.ts";
 import { renameInvitesForVault, revokeInvitesForVault } from "./invites.ts";
 import { removeShareInvitesForVault, renameShareInvitesForVault } from "./share-invites.ts";
+import { removeWordsForVault, renameWordsForVault } from "./vault-words.ts";
 import { inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
@@ -963,6 +964,8 @@ export async function handleDeleteVault(
   summary.invites_invalidated = revokeInvitesForVault(deps.db, name, now);
   // and its share invites (share-invites.ts): a re-created same-name vault inherits no invite and no one's name
   removeShareInvitesForVault(deps.db, name);
+  // and what anyone said of it for their AI (vault-words.ts): a new vault of the same name is nobody's main
+  removeWordsForVault(deps.db, name);
 
   // --- 4b. Per-vault storage cap row (v15). ----------------------------------
   // A re-created same-name vault must not inherit a stale cap; drop it.
@@ -1191,6 +1194,7 @@ export async function handleRenameVault(
       user_vaults_renamed: number;
       invites_renamed: number;
       share_invites_renamed: number;
+      vault_words_renamed: number;
       vault_cap_renamed: number;
       channel_vaults_renamed: number;
       tokens_rescoped: number;
@@ -1211,6 +1215,7 @@ export async function handleRenameVault(
           user_vaults_renamed: renameVaultAssignments(deps.db, oldName, newName),
           invites_renamed: renameInvitesForVault(deps.db, oldName, newName),
           share_invites_renamed: renameShareInvitesForVault(deps.db, oldName, newName),
+          vault_words_renamed: renameWordsForVault(deps.db, oldName, newName),
           vault_cap_renamed: renameVaultCap(deps.db, oldName, newName),
           channel_vaults_renamed: renameChannelVaultsForVault(deps.db, oldName, newName),
           tokens_rescoped: tokens.rescoped,

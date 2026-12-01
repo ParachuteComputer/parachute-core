@@ -272,6 +272,7 @@ import {
   handleAccountRoot,
   handleAccountSetVaultCaps,
   requireAnyScope,
+  listVaultsWithMeta,
 } from "./account-api.ts";
 import { accountMcpProtectedResource, handleAccountMcp } from "./account-mcp-http.ts";
 import { handleApprovalKeys } from "./api-approval-keys.ts";
@@ -394,6 +395,7 @@ import {
 import { isNostrAuthorization } from "./nostr-http-auth.ts";
 import { routeAccountKeys } from "./account-keys.ts";
 import { routeVaultGrants } from "./vault-grants.ts";
+import { routeVaultWords } from "./vault-words.ts";
 import { KEY_TOUCH_INTERVAL_MS, touchKey } from "./keys.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { handleNostrLogin } from "./nostr-login.ts";
@@ -1081,7 +1083,7 @@ function revokedKeyResponse(): Response {
 /** CORS for the bearer-only account routes (see where they're routed): any origin, never credentials. */
 const BEARER_ONLY_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
   "access-control-allow-headers": "authorization, content-type",
   "access-control-max-age": "600",
 };
@@ -4527,7 +4529,7 @@ export function hubFetch(
       // The two bearer-only routes an app uses to manage who reaches a vault (account-keys.ts, vault-grants.ts) answer
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
       // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin.
-      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/statements(?:\/[^/]+)?$/.test(pathname);
+      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4580,6 +4582,16 @@ export function hubFetch(
           knownIssuers: oauthDeps(req).hubBoundOrigins(),
           manifestPath,
         };
+        // GET/PUT /account/vaults/<name>/brief — what the person says of this vault, for their AI (vault-words.ts).
+        if (rest.endsWith("/brief")) {
+          const handled = await routeVaultWords(req, pathname, {
+            db: accountDeps.db,
+            issuer: accountDeps.issuer,
+            knownIssuers: accountDeps.knownIssuers,
+            vaultExists: (name) => listVaultsWithMeta(manifestPath, accountDeps.issuer).some((v) => v.name === name),
+          });
+          if (handled) return withBearerCors(handled);
+        }
         // POST /account/vaults/<name>/token — per-vault scoped token mint.
         if (rest.endsWith("/token")) {
           const name = decodeURIComponent(rest.slice(0, -"/token".length));
