@@ -37,7 +37,8 @@ const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 
 /** A module's code whose line breaks are the two characters `\n` and never a real one: it was made a JSON string twice.
  *  Only when its first statement, an import, ends `;` and then those two characters: a minified bundle is one line too,
- *  and may hold them in a string or a regular expression further in. */
+ *  and may hold them in a string or a regular expression further in. So code escaped twice that starts with a comment
+ *  or a directive isn't named: a warning that tells an AI to rewrite working code costs more than one it misses. */
 export const doubleEscaped = (code: string) => !code.trim().includes("\n") && /^\s*import\b[^;]{0,400};\\n/.test(code);
 
 /** What keeps the app from running this record as an applet, in words; empty when nothing does, or it isn't one. */

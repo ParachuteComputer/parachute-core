@@ -252,7 +252,7 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 | a table | \`Table\`. |
 | a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
 | tabs, filters | \`Tabs\`. |
-| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variable on a wrapper of yours (\`<div style={{ "--accent": "#2f5470" }}>\`): the parts inside follow it, and nothing else is restyled by hand. |
+| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variable on \`body\` in your one \`<style>\` (\`body { --accent: #2f5470; }\`): every part follows it, a \`Drawer\` and a \`toast\` too, and nothing is restyled by hand. |
 
 Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field holds it is
 \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,
@@ -267,7 +267,8 @@ When no part draws it (a chart, a map, a figure set large): a small component of
 Check before you save. None of these is in the code:
 
 - \`<button>\`, \`<input>\`, \`<select>\`, \`<textarea>\`, \`<ul>\`, \`<ol>\`, \`<a>\`, \`<h1>\`, \`<main>\`: each has a part.
-- a hex, \`rgb()\` or named colour; a \`font-size\` or \`fontSize\` that isn't \`var(--fs-…)\`; a \`font-family\`.
+- a hex, \`rgb()\` or named colour (but as the value of a theme variable on \`body\`, above); a \`font-size\` or
+  \`fontSize\` that isn't \`var(--fs-…)\`; a \`font-family\`.
 - \`border-radius: 999px\`; a transition time or curve of your own; an \`<img>\` without \`width\` and \`height\`.
 - your own "Loading…" or error text: \`Loading\`, \`Problem\` and \`toast\` say those.
 `;

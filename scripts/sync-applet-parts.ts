@@ -25,7 +25,7 @@ export function forCore(md: string): string {
     .replace(/^<!--[\s\S]*?-->\n+/m, "")
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
-    .replace(/^## Adding a part\n[\s\S]*$/m, "")
+    .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
     .replace(/\]\((?!https?:|#)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
     .trim() + "\n";
 }
@@ -44,7 +44,7 @@ export const APPLET_PARTS = ${JSON.stringify(md)};
 if (flag === "--check") {
   // the commit moves with every app change; what an AI reads is the text
   const now = existsSync(OUT) ? readFileSync(OUT, "utf8") : "";
-  const same = now.replace(/APPLET_PARTS_FROM = "[^"]*"/, "").replace(/blob\/[0-9a-f]{40}\//g, "blob/x/") === text.replace(/APPLET_PARTS_FROM = "[^"]*"/, "").replace(/blob\/[0-9a-f]{40}\//g, "blob/x/");
+  const same = now.replace(/APPLET_PARTS_FROM = "[^"]*"/, "") === text.replace(/APPLET_PARTS_FROM = "[^"]*"/, "");
   if (!same) { console.error("applet-parts.generated.ts differs from the app's docs/COMPONENTS.md: run scripts/sync-applet-parts.ts"); process.exit(1); }
   console.log("applet-parts.generated.ts: the app's catalogue");
 } else {

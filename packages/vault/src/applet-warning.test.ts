@@ -49,6 +49,11 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     // one real line with no escaped break is small code, not a mistake; an HTML applet is never read this way
     expect(appletProblems(record(m, { content: 'export default function A() { return null; }' }))).toEqual([]);
     expect(appletProblems(record(m, { extension: "html", content: "<p>a\\nimport b</p>" }))).toEqual([]);
+    // a minified bundle is one line and may hold the two characters in a regular expression or a string: left alone
+    expect(appletProblems(record(m, { content: 'import{a}from"react";const r=/\\nexport\\b/,s="x\\nimport y";export default function A(){return null}' }))).toEqual([]);
+    // the advice about sending the whole manifest is given only when the manifest is what's wrong
+    expect(appletWarning(record(m, { content: twice }))?.message).not.toMatch(/whole `applet` object/);
+    expect(appletWarning(record({ contract: 2, id: "week" }))?.message).toMatch(/whole `applet` object/);
   });
 
   test("html and jsx are code too; a record without the tag is never looked at", () => {
