@@ -344,9 +344,10 @@ jobs:
         run: bun run mutants:candidate --shard ${{ matrix.shard }}/8
 
   mutants-candidate-all:
-    # The required check (ruleset T-420, release.yml's REQUIRED) keeps this name: it passes only if every shard did.
+    # The required check (ruleset T-420, release.yml's REQUIRED) keeps this name: it passes only if every shard did,
+    # on a build whose suites all passed (candidate): a contract already red can't count as catching a mutant.
     name: mutants and flips on rebuilt core candidates
-    needs: [mutants-candidate]
+    needs: [candidate, mutants-candidate]
     if: always() && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -354,6 +355,7 @@ jobs:
       - name: every shard passed
         env:
           SHARDS: ${{ needs.mutants-candidate.result }}
+          CANDIDATE: ${{ needs.candidate.result }}
         run: |
-          echo "shards: $SHARDS"
-          test "$SHARDS" = success
+          echo "shards: $SHARDS; every suite on the unmutated candidate: $CANDIDATE"
+          test "$SHARDS" = success && test "$CANDIDATE" = success

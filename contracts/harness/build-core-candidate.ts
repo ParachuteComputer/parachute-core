@@ -21,9 +21,9 @@
 // CI builds from a clean checkout, so that is the commit. --sign (macOS) signs the tree ad hoc with the hardened
 // runtime before it is hashed (release/sign.ts). It then writes <name>.tar.gz and SHA256SUMS into --pack <dir>
 // (default <out>/../dist; release/pack.ts). `edit` changes the copied source in lib/ before it is installed; the
-// candidate mutants use it once per run, to check deriveCandidate (below), which they build every mutant with
+// candidate mutants use it once per kind of edit, to check deriveCandidate (below), which they build every mutant with
 // (harness/mutate-candidate.ts).
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { treeHash, MANIFEST } from "./candidate.ts";
 import { installWorkspace, layOutBundle, type BundleFacts } from "../../release/bundle.ts";
@@ -138,13 +138,26 @@ async function writeManifest(out: string, m: { rev: string; label: string; model
   return { sha256, name: m.bundle.name };
 }
 
+/** A hard-linked copy of a tree: directories made, files linked (same inode, so same bytes and mode), symlinks
+ *  copied as written. Portable, unlike `cp -al`. */
+function linkTree(from: string, to: string): void {
+  mkdirSync(to, { mode: statSync(from).mode });
+  for (const e of readdirSync(from, { withFileTypes: true })) {
+    const a = join(from, e.name);
+    const b = join(to, e.name);
+    if (e.isSymbolicLink()) symlinkSync(readlinkSync(a), b);
+    else if (e.isDirectory()) linkTree(a, b);
+    else linkSync(a, b);
+  }
+}
+
 /**
  * A mutant's candidate without a rebuild: the same tree buildCoreCandidate would make from the same installed
  * snapshot plus one edit, made from a `base` candidate already built from that snapshot. Every file is a hard link
  * to the base's except `touches` (paths relative to lib/), which are copied first so the edit can't reach the base,
  * and packages/cli/src/serve.ts when the process model changes. No mutant changes what install or layOutBundle
  * produce (the snapshot is installed once, and a mutant may not edit package.json or node_modules), so the bytes
- * are what a full rebuild gives; harness/mutate-candidate.ts checks that against a full rebuild on every run.
+ * are what a full rebuild gives; harness/mutate-candidate.ts checks that against a full rebuild once per kind of edit on every run.
  * The tree is hashed afresh and gets its own CANDIDATE.json.
  */
 export async function deriveCandidate(opts: {
@@ -161,8 +174,7 @@ export async function deriveCandidate(opts: {
   if (/\s/.test(baseManifest.source.core)) throw new Error(`base ${base} is not a plain build (source: ${baseManifest.source.core})`);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(dirname(out), { recursive: true });
-  // cp -al: a hard-linked copy (symlinks stay links, modes are the inodes'); GNU cp, as on the CI runners.
-  await sh(["cp", "-al", base, out]);
+  linkTree(base, out);
   const lib = join(out, "lib");
   const detach = (rel: string) => {
     if (rel.split("/").includes("node_modules") || /(^|\/)package\.json$/.test(rel)) throw new Error(`${opts.edit.label}: ${rel} is built at install; a derived candidate can't change it`);

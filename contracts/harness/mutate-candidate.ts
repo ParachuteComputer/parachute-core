@@ -11,7 +11,8 @@
 //
 // The candidate is built once (the base); each mutant's candidate is derived from it (deriveCandidate): a hard-linked
 // copy with only the changed file rewritten, hashed afresh, which is byte for byte what a full rebuild with that change
-// gives. The run proves that on its first mutant (a full rebuild beside the derived one; the hashes must match), and
+// gives. The run proves that for the first mutant of each kind of edit (find/replace or patch, default or child build:
+// a full rebuild beside the derived one; the hashes must match), and
 // at the end requires the base unchanged (a run that wrote through a hard link would have touched it).
 //
 //   bun run mutants:candidate [name ...]          all of MUTANTS, CANDIDATE_MUTANTS and FLIPS, or only those named
@@ -37,7 +38,7 @@ const all: (Mutant & { kind: "mutant" | "flip" })[] = [
 ];
 const args = process.argv.slice(2);
 const shardAt = args.indexOf("--shard");
-const shardArg = shardAt >= 0 ? args.splice(shardAt, 2)[1] : undefined;
+const shardArg = shardAt >= 0 ? (args.splice(shardAt, 2)[1] ?? "") : undefined;
 const shard = shardArg?.match(/^(\d+)\/(\d+)$/);
 if (shardArg !== undefined && (!shard || +shard[1]! < 1 || +shard[1]! > +shard[2]!)) {
   console.error(`--shard is <k>/<n> with 1 <= k <= n, not ${shardArg}`);
@@ -78,7 +79,8 @@ process.on("SIGTERM", async () => (await cleanup(), process.exit(130)));
 const results: { name: string; kind: string; ok: boolean; error?: boolean }[] = [];
 const chosen = all.filter((m, i) => (only.length === 0 || only.includes(m.name)) && (!shard || i % +shard[2]! === +shard[1]! - 1));
 if (shard) console.log(`[mutants:candidate] shard ${shard[1]}/${shard[2]}: ${chosen.length} of ${all.length}`);
-let proved = false;
+// Each kind of edit (a find/replace or a patch, on the default or the child build) is checked against a full rebuild once.
+const proved = new Set<string>();
 for (const m of chosen) {
   const which = m.repo ?? "vault";
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `pcore-cmut-${m.name}-`));
@@ -112,14 +114,15 @@ for (const m of chosen) {
     const pm = m.processModel ? { processModel: m.processModel } : {};
     const t0 = Date.now();
     const derived = await deriveCandidate({ base, out: cand, touches, edit, ...pm });
-    if (!proved) {
-      // Once per run: the derived tree must be the tree a full rebuild with the same change gives.
+    const shape = `${m.patch ? "patch" : "find/replace"} on the ${m.processModel ?? "default"} build`;
+    if (!proved.has(shape)) {
+      // Once per kind of edit: the derived tree must be the tree a full rebuild with the same change gives.
       const full = join(dir, "full");
       const rebuilt = await buildCoreCandidate({ out: full, staged, edit, ...pm });
       rmSync(full, { recursive: true, force: true });
       if (rebuilt.sha256 !== derived.sha256) throw new Error(`derived candidate ${derived.sha256} differs from a full rebuild ${rebuilt.sha256}; the sweep can't trust derived builds`);
-      console.log(`[mutants:candidate] derived = rebuilt for ${m.name}: sha256 ${derived.sha256}`);
-      proved = true;
+      console.log(`[mutants:candidate] derived = rebuilt for ${m.name} (${shape}): sha256 ${derived.sha256}`);
+      proved.add(shape);
     }
     if (m.processModel) console.log(`[${m.kind} ${m.name}] built as the ${m.processModel} path`);
     // focus: only the named contracts (a regex of their names, escaped), so a long suite file runs only what counts.

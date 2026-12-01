@@ -122,7 +122,7 @@ one that now passes.
 `bun run mutants:candidate` copies and installs the workspace once and builds the core candidate from it once. Each
 mutant's candidate is that build with one file of `packages/vault`, `packages/hub` or `packages/cli` changed: a
 hard-linked copy with only the changed file rewritten and the tree hashed afresh, which is byte for byte what a full
-rebuild gives (every run checks one mutant against a full rebuild, and that the shared build is unchanged at the
+rebuild gives (every run checks one mutant of each kind of edit against a full rebuild, and that the shared build is unchanged at the
 end). It requires the named contracts to go red
 (`harness/mutants.ts`). A mutant whose suite is a door contract (`suites/door/…`) runs through `bun run doors` on
 that candidate as a box. **Flips** go the other way: a small fix to today's code that must turn
