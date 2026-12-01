@@ -3,7 +3,7 @@
 // code lets the person in, as a member (read and write, or read only; never admin); Parachute's own web app is then
 // minted a token for the vault, and their writes are stamped as them; the owner ends it and their next request is
 // refused; a member leaves by themself. HTTP only. Parachute Cloud has it; a box shares by link and key
-// (sharing.test.ts) and a personal door has no mail yet (deliberate.json `share-by-email`).
+// (sharing.test.ts); a personal door mails nothing and lets a person in another way (deliberate.json `share-by-email`).
 //
 // The door must echo its mail for a run (the dev headers a staging or local Cloud door sends: the invite's link, the
 // sign-in code); on a door that doesn't, the first test fails with that said. What a run leaves on the vault (invites,
