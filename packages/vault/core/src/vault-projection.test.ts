@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { generateMcpTools } from "./mcp.js";
 import { getVaultMap } from "./notes.js";
-import { briefName, keptHere, keptHereLine, projectionToMarkdown, connectionReach, ROLE_LINE, SHAPE_BLOCK, BRIEF_BUDGET_CHARS, type VaultProjection, briefDescription, BRIEF_DESCRIPTION_CHARS, DATA_LINE } from "./vault-projection.ts";
+import { briefName, keptHere, keptHereLine, projectionToMarkdown, connectionReach, ROLE_LINE, SHAPE_BLOCK, BRIEF_BUDGET_CHARS, type VaultProjection, briefDescription, BRIEF_DESCRIPTION_CHARS, OWNER_WORDS_LINE, SKILLS_LINE } from "./vault-projection.ts";
 import type { VaultMap } from "./types.ts";
 
 // Made-up vaults only.
@@ -166,9 +166,14 @@ describe("the brief fits its budget on any vault (T-476 structsims)", () => {
     expect(briefName("a\u{E0100}b\u180Bc\uE000d")).toBe("a b c d");
   });
 
-  test("every brief says what record text is, a reader's too", () => {
-    expect(projectionToMarkdown(args(busy()))).toContain(DATA_LINE);
-    expect(projectionToMarkdown({ ...args(busy()), writes: false, reach: connectionReach("read", null) })).toContain(DATA_LINE);
+  test("every brief says whose words count, a reader's too, before the description and the skills", () => {
+    const p = busy();
+    p.map!.tags.push({ name: "skill", count: 1, kind: "type" });
+    const md = projectionToMarkdown({ ...args(p), description: "Books and films." });
+    expect(md).toContain(OWNER_WORDS_LINE);
+    expect(md.indexOf(OWNER_WORDS_LINE)).toBeLessThan(md.indexOf("Books and films."));
+    expect(md.indexOf(OWNER_WORDS_LINE)).toBeLessThan(md.indexOf(SKILLS_LINE));
+    expect(projectionToMarkdown({ ...args(busy()), writes: false, reach: connectionReach("read", null) })).toContain(OWNER_WORDS_LINE);
   });
 
   test("a small vault's brief is not shortened: every declared name and indexed field is listed", () => {

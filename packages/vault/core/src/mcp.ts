@@ -88,7 +88,7 @@ import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
-import { refuseSkillWrite, skillTypeNames } from "./skills.js";
+import { refuseSkillWrite, skillRelabel, skillTypeNames } from "./skills.js";
 import { APPLET_TAG, appletWarning } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
 
@@ -3042,6 +3042,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
         }
         // 0.9.2: a new type or field one letter from an existing one is made as written, with a warning.
+        // T-476: a parent that is a skill type would turn this type's records into skills (skills.ts).
+        if (parentNamesPatch !== undefined) skillRelabel.parents(db, tag, parentNamesPatch);
         const near = nearSchemaWarnings(db, tag, incomingFields);
         const result = await store.upsertTagRecord(tag, {
           ...(descriptionPatch !== undefined ? { description: descriptionPatch } : {}),
@@ -3111,6 +3113,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: "new_name",
           });
         }
+        skillRelabel.rename(db, oldName, newName); // T-476: never a type's records into skills (skills.ts)
         const result = await store.renameTag(oldName, newName, { actor: writeActor ?? undefined, via: writeVia ?? undefined });
         if ("error" in result) {
           if (result.error === "not_found") {
@@ -3155,6 +3158,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: "target",
           });
         }
+        skillRelabel.merge(db, sources as string[], target); // T-476: never a type's records into skills (skills.ts)
         return await store.mergeTags(sources as string[], target);
       },
     },
