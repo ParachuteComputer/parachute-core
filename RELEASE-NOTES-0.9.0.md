@@ -20,13 +20,14 @@ answer through 0.9, and are removed at 1.0.
 rename; `parachute changes <old name>` answers for one.
 
 **Keys.** `parachute keys new <name> --vault <vault> --can read|write` makes a key for a script or an AI, held to one
-vault and, if you want, to some of its types. 0.8's tokens become keys.
+vault. From the Parachute app you can also hold an AI's key to some of the vault's types. 0.8's tokens become keys.
 
 **Your AI can grow your vault.** On a normal write connection it can add a type, add fields and status values, and
-describe them. Someone you share a vault with can add and change records, but can't reshape it.
+describe them. Someone you share a vault with can add and change records, but can't reshape it. On a box that goes for
+everyone with the `member` role, an agent too: give your own AI `write`, not `member`.
 
 **Also new:** sharing a vault with a person by email; applets (small screens over your vault) in the Parachute app and
-inside Claude; skills kept in your vault; `parachute jobs run` for an applet's jobs; a `docs` tool so an AI reads how
+inside Claude; skills kept in your vault (an admin key adds or changes one); `parachute jobs run` for an applet's jobs; a `docs` tool so an AI reads how
 to do a thing; an AI reads and edits a record by line, as it does a file; Changes that say who wrote what; folders;
 one plain shape for every refusal, with the fix. A new vault starts empty: the app welcomes you, and the guides live
 at https://parachute.computer/docs/ (`parachute-vault add-pack welcome` adds them as notes if you want them).
