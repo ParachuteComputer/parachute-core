@@ -10,8 +10,9 @@ the wire-level detail.
 
 The last prerelease before 0.9.0: 0.9.0 drops this one's suffix and changes nothing else. No schema number moves
 (hub.db 24, the vault's schema 32), so going back to 0.9.0-pre.3 is code-only. On the way back, line reads and edits
-(`lines`, `find`, `body_rev`, a list of edits) go away, a vault made on pre.4 stays empty (no welcome notes are added),
-and fields sent as JSON text are again stored as text.
+(`lines`, `find`, `body_rev`, a list of edits) go away, a folder applet no longer opens in Claude, Manage in the app
+again ends in "every requested scope was declined", fields sent as JSON text are again stored as text, and a vault
+made on pre.4 stays empty (no welcome notes are added).
 
 **0.9 is on `next` now.** This is the first 0.9 published to npm's `next` (the earlier ones went to `beta`), and
 0.9.0 will go to `latest`. A box that a `beta` prerelease made follows its line: `parachute upgrade` on `beta` also
@@ -24,25 +25,25 @@ object. Parachute stored that text as the record's fields, so a new type got no 
 with `internal_error`, and an update split the text into one field per character; Claude then wrote status, due date
 and priority into each task's text, where they can't be filtered or sorted. Now JSON text holding an object is read as
 that object on `create-record` and `update-record` (one record or a batch), and any other shape is refused with
-`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md).
+`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md) (#211).
 
 **A folder applet opens in Claude.** An applet of several records (its main record imports `./shelf` and
 `./styles.css` from its own folder: the app's level 13) is offered through the MCP App door when you approved it with
 all its files, and its view carries the files and runs them as the app does. A change to any file asks again, as in
-the app. Applets of one record go exactly as before.
+the app. Applets of one record go exactly as before (#216).
 
 **A new vault starts empty.** No welcome guides, no Getting Started note, no tags: the app's empty state does the
 welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
 docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.
 Vaults you already have keep their notes. The guides are still there if you want them: `parachute-vault add-pack
 welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` are still accepted; with this vault
-module they make the same vault as without them.
+module they make the same vault as without them (#214).
 
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
 as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
 Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
-is still granted only by that tick.
+is still granted only by that tick (#209).
 
 **An AI reads and edits a record the way it does a file.** `query-records` with an `id` takes `lines: {from, to}` and
 returns those lines numbered, with the total, and `find: "text"` returns the lines that hold it. `update-record`'s
@@ -56,7 +57,7 @@ returns those lines numbered, with the total, and `find: "text"` returns the lin
 and edit replies now return `body_rev`, a short SHA-256 revision of the stored body beside `updatedAt`. Line-number
 edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
 conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
-webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#200).
+webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#210, issue #200).
 
 **"Make this an applet" makes an applet.** The `docs` tool's description now says what an applet is in Parachute (a
 screen in the person's app) and names its page. Asked to make a task list "an applet" with no brief, Sonnet made a
