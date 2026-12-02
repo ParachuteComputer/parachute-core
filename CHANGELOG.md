@@ -7,6 +7,11 @@ the wire-level detail.
 
 ## Unreleased
 
+**A folder applet opens in Claude.** An applet of several records (its main record imports `./shelf` and
+`./styles.css` from its own folder: the app's level 13) is offered through the MCP App door when you approved it with
+all its files, and its view carries the files and runs them as the app does. A change to any file asks again, as in
+the app. Applets of one record go exactly as before.
+
 **A new vault starts empty.** No welcome guides, no Getting Started note, no tags: the app's empty state does the
 welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
 docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.

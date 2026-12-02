@@ -7,6 +7,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **The MCP App door serves folder applets (T-476).** An applet whose main record imports its own files (`./name`,
+  `./name.css` in `<path>/`) is read as the app's `readFiles` reads it, approved by the app's `compositeHash`, and served
+  as payload v2 (`files: [{id, extension, code}]`). The kept view is applet-host 0.2.0, which reads v2. Applets of one
+  record keep payload v1, byte for byte. `importsFiles` is gone; `applet-approvals.ts` has the app's `filesOf`,
+  `fileModule` and `compositeHash`.
 - **New vaults start empty (T-476).** `create`, first boot and the hub's `POST /account/vaults` seed no packs; every
   pack is opt-in through `add-pack`. `vault-info`'s `getting_started` is the docs URL (`https://parachute.computer/docs/`,
   or the box's docs origin; absent when docs are off) instead of the Getting Started note's path, and the brief's

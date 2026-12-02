@@ -55,7 +55,7 @@ describe("the MCP App's edges", () => {
     expect(JSON.stringify(t.resultStructured!(result))).not.toContain("delete-record");
   });
 
-  test("an applet of several files isn't offered, even with an approval of its main record's code (its files would be missing)", async () => {
+  test("a folder applet whose files are missing isn't offered, even with an approval of its main record's code", async () => {
     const origins = new Set([new URL(getHubOrigin()).origin]);
     expect(await approvedApplets([vault({ name: "People" })], "v", new Set([pub]), origins)).toHaveLength(1);
     const folder = `import { Shelf } from "./shelf";\nexport default function People() { return <Shelf />; }`;

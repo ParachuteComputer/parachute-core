@@ -24,15 +24,17 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import type { McpToolDef } from "../core/src/mcp.ts";
 import { getHubOrigin, getJwksOrigin, parseHubOrigins } from "./hub-jwt.ts";
-import { APPROVAL_FOLDER, APPROVAL_TAG, approvedCode, codeHash, codeKindOf, importsComponents, importsFiles, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
+import { APPROVAL_FOLDER, APPROVAL_TAG, FOLDER_READ, MAX_FILES, approvedCode, codeHash, codeKindOf, componentImports, compositeHash, fileModule, fileName, filesFolder, filesOf, importsComponents, plainFile, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
 import { READ } from "../core/src/mcp-annotations.ts";
 
 export const MCP_APP_MIME = "text/html;profile=mcp-app";
 export const APPLET_URI_PREFIX = "ui://parachute/applet/";
 export const OPEN_PREFIX = "open-";
-/** The payload version the view reads (applet-host src/payload.ts). */
+/** The payload versions the view reads (applet-host src/payload.ts): 1 for an applet of one record, as it always was;
+ *  2 for a folder applet, which carries its own files beside its code. */
 export const PAYLOAD_VERSION = 1;
+export const FILES_PAYLOAD_VERSION = 2;
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PAGE = 200;
 const MAX_ROWS = 2_000;
@@ -119,8 +121,12 @@ export type ApprovedApplet = {
   glyph?: string;
   record: { id: string; path: string; extension: string; tags: string[]; fields: Record<string, unknown> };
   code: string;
+  /** A folder applet's own files, in the order the app reads them: `./shelf` (TSX or JSX) or `./styles.css`, each
+   *  with its record's extension and body as written. Absent for an applet of one record. */
+  files?: AppletFile[];
   approval: ApprovalContent;
 };
+export type AppletFile = { id: string; extension: "tsx" | "jsx" | "css"; code: string };
 
 const rowsOf = (got: unknown): Rec[] => (Array.isArray(got) ? got : ((got as { records?: unknown[] })?.records ?? [])) as Rec[];
 async function all(query: McpToolDef, args: Record<string, unknown>): Promise<Rec[]> {
@@ -132,6 +138,41 @@ async function all(query: McpToolDef, args: Record<string, unknown>): Promise<Re
     if (page.length === 0) break;
   }
   return out;
+}
+
+/**
+ * A folder applet's own files, read as the app reads them (resolveImports.ts `readFiles`), through this caller's own
+ * `query-records`: each `./name` (TSX or JSX) or `./name.css` the main record, or one of its files, imports, from the
+ * records directly in its folder that aren't an applet or a component themselves. A file that imports a component, a
+ * relative import that isn't a plain name, a missing file, the wrong kind, more than MAX_FILES files, or a folder too
+ * full to read: null, and the applet isn't offered (the app refuses it too). With the code hash the app gives it.
+ */
+async function readFiles(query: McpToolDef, kind: "tsx" | "jsx", source: string, path: string): Promise<{ files: AppletFile[]; hash: string } | null> {
+  const folder = filesFolder(path);
+  const rows = rowsOf(await query.execute({ path_prefix: folder, include_body: true, limit: FOLDER_READ }));
+  if (rows.length >= FOLDER_READ) return null;
+  const own = (t: string) => t === "applet" || t === "component" || t.startsWith("applet/") || t.startsWith("component/");
+  const byName = new Map(rows.filter((r) => { const p = String(r.path ?? ""); return p.startsWith(folder) && !p.slice(folder.length).includes("/") && ![...(r.tags ?? []), ...(r.types ?? [])].some(own); })
+    .map((r) => [String(r.path ?? "").slice(folder.length).replace(/\.(tsx|jsx|css)$/i, ""), r]));
+  const files: AppletFile[] = [], hashes: { id: string; hash: string }[] = [], seen = new Set<string>(), queue = filesOf(source);
+  while (queue.length) {
+    const spec = queue.shift()!;
+    if (seen.has(spec)) continue;
+    seen.add(spec);
+    if (!plainFile(spec) || seen.size > MAX_FILES) return null;
+    const css = spec.endsWith(".css");
+    const n = byName.get(fileName(spec));
+    if (!n || typeof n.body !== "string") return null;
+    const ext = String(n.extension ?? "md").replace(/^\./, "").toLowerCase();
+    if (css ? ext !== "css" : ext !== "tsx" && ext !== "jsx") return null;
+    if (!css) {
+      if (componentImports(n.body).length || importsComponents(n.body)) return null;
+      queue.push(...filesOf(n.body));
+    }
+    files.push({ id: spec, extension: ext as AppletFile["extension"], code: n.body });
+    hashes.push({ id: spec, hash: codeHash(css ? "tsx" : (ext as "tsx" | "jsx"), fileModule(css, n.body)) });
+  }
+  return { files, hash: compositeHash(kind, source, hashes) };
 }
 
 /** The vault's applets the person approved, as this caller reads them: each by its manifest id, once. */
@@ -150,8 +191,11 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
     const m = r.fields?.applet as { id?: unknown; name?: unknown; glyph?: unknown } | undefined;
     const kind = codeKindOf(r.extension);
     if (!r.id || !r.path || !m || typeof m.id !== "string" || !ID.test(m.id) || m.id.length > 40 || typeof m.name !== "string" || !m.name.trim()) continue;
-    if (!kind || typeof r.body !== "string" || importsComponents(r.body) || importsFiles(r.body) || ids.has(m.id)) continue;
-    const ok = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: codeHash(kind, r.body) }, hubs, trusted, now, sound);
+    if (!kind || typeof r.body !== "string" || importsComponents(r.body) || ids.has(m.id)) continue;
+    // a folder applet (it imports files of its own): its files, and the hash that covers them all
+    const folder = kind !== "html" && filesOf(r.body).length ? await readFiles(query, kind, r.body, r.path) : undefined;
+    if (folder === null) continue;
+    const ok = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: folder ? folder.hash : codeHash(kind, r.body) }, hubs, trusted, now, sound);
     if (!ok.ok) continue;
     ids.add(m.id);
     out.push({
@@ -162,7 +206,7 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
       ...(typeof m.glyph === "string" ? { glyph: m.glyph.slice(0, 4) } : {}),
       // its tags as the app reads them (REST lists a record's types among its tags)
       record: { id: r.id, path: r.path, extension: r.extension ?? kind, tags: [...new Set([...(r.tags ?? []), ...(r.types ?? [])])], fields: r.fields ?? {} },
-      code: r.body, approval: ok.content,
+      code: r.body, ...(folder ? { files: folder.files } : {}), approval: ok.content,
     });
   }
   return out;
@@ -204,7 +248,8 @@ export function openTool(a: ApprovedApplet, vaultName: string): McpToolDef & { t
 export function viewFor(html: string, a: ApprovedApplet, vaultName: string): string {
   // the approval's code and asks hashes, its subject and pick: the view checks both hashes again with the app's own code
   const ap = a.approval;
-  const payload = { v: PAYLOAD_VERSION, vault: vaultName, record: a.record, code: a.code,
+  // an applet of one record goes as it always went (v1); a folder applet's files go beside its code (v2)
+  const payload = { v: a.files ? FILES_PAYLOAD_VERSION : PAYLOAD_VERSION, vault: vaultName, record: a.record, code: a.code, ...(a.files ? { files: a.files } : {}),
     approval: { code: ap.code, scope: ap.scope, subject: ap.subject, at: ap.at, ...(ap.vaults !== undefined ? { vaults: ap.vaults } : {}), ...(ap.device ? { device: ap.device } : {}) } };
   const tag = `<script type="application/json" id="parachute-applet">${JSON.stringify(payload).replace(/</g, "\\u003c")}</script>`;
   return html.replace(/<head>/i, () => `<head>${tag}`);
