@@ -383,8 +383,8 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
    lists the lines holding it and \`{ id, lines: { from, to } }\` reads them, numbered. Change the code that is there;
    don't start over.
 2. The code: \`update-record { id, if_updated_at: <its updatedAt>, body_edit: [{ old_text, new_text }, …] }\` for small
-   changes (several in one call; \`{ from, to, text }\` replaces those lines; the reply shows the changed lines), or
-   \`body\` for the whole file.
+   changes (several in one call; \`{ from, to, text }\` replaces those lines using \`if_body_rev\` from the lines/find read;
+   the reply shows the changed lines and new \`body_rev\`), or \`body\` for the whole file.
 3. The manifest: \`fields\` merge one level deep, so send the **whole** \`applet\` object every time:
    \`fields: { applet: { …all of it… } }\`. A key you leave out is gone, and the applet with it.
 4. Tell the person what changed, and that the app will show its card again before the new version runs: changed

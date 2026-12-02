@@ -201,7 +201,7 @@ ${
 
 - One type: \`query-records { type: "<type>" }\`. Words: \`query-records { search: "…" }\`. A folder: \`path_prefix\`.
 - Read before you change. Pass \`if_updated_at\` set to the record's \`updatedAt\` as you read it. A conflict means someone changed it since: read it again, don't force.
-- A long record, like a file: \`query-records { id, find: "…" }\` shows the lines holding a text and \`{ id, lines: { from, to } }\` reads those lines, both numbered. Change it in place with \`update-record { id, if_updated_at, body_edit: [ … ] }\`: each edit is \`{ old_text, new_text }\` (\`replace_all: true\` for every occurrence) or the lines \`{ from, to, text }\`, and all land or none. The reply shows the changed lines, so don't read it all again, and don't send the whole body back to change a part.
+- A long record, like a file: \`query-records { id, find: "…" }\` shows the lines holding a text and \`{ id, lines: { from, to } }\` reads those lines, both numbered and carrying \`body_rev\`. Change it in place with \`update-record { id, if_body_rev, body_edit: [ … ] }\`: each edit is \`{ old_text, new_text }\` (\`replace_all: true\` for every occurrence) or the lines \`{ from, to, text }\` (which require \`if_body_rev\`), and all land or none. The reply shows the changed lines and new \`body_rev\`, so don't read it all again, and don't send the whole body back to change a part.
 - A list answer is an array, or \`{ records, next_cursor }\` when there are more pages.
 `;
 

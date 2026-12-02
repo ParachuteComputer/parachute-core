@@ -14,7 +14,8 @@
 import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
-import { ConflictError, PathConflictError } from "./notes.js";
+import { BodyConflictError, ConflictError, PathConflictError } from "./notes.js";
+import { bodyRevision } from "./line-edit.js";
 
 let store: SqliteStore;
 let db: Database;
@@ -113,5 +114,34 @@ describe("contract: concurrency — passing (lock in verified strengths)", () =>
 
     const after = await store.getNote(note.id);
     expect(after!.metadata).toEqual({ keep: "me", also_keep: 43, new_key: "hello" });
+  });
+});
+
+// core #200: a machine write (skipUpdatedAt) leaves updatedAt alone but moves the body revision, so a writer holding
+// the body_rev it read is refused by the store itself, not only by the MCP/REST precheck.
+describe("contract: body revision (if_body_rev)", () => {
+  it("a skipUpdatedAt body write keeps updatedAt but makes a held if_body_rev conflict; the current one lands", async () => {
+    const note = await store.createNote("line 1\nline 2\n", { id: "b1" });
+    const rev = bodyRevision(note.content);
+    const machine = await store.updateNote(note.id, { prepend: "transcript\n", skipUpdatedAt: true });
+    expect(machine.updatedAt).toBe(note.updatedAt);
+
+    let err: any;
+    try {
+      await store.updateNote(note.id, { content: "line 1\nLINE 2\n", if_body_rev: rev });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(BodyConflictError);
+    expect(err.expected_body_rev).toBe(rev);
+    expect(err.current_body_rev).toBe(bodyRevision(machine.content));
+    expect((await store.getNote(note.id))!.content).toBe("transcript\nline 1\nline 2\n");
+
+    // a no-op write with a stale body_rev is refused too (the probe path)
+    await expect(store.updateNote(note.id, { if_body_rev: rev, skipUpdatedAt: true })).rejects.toBeInstanceOf(BodyConflictError);
+
+    const ok = await store.updateNote(note.id, { content: "transcript\nline 1\nLINE 2\n", if_body_rev: bodyRevision(machine.content) });
+    expect(ok.content).toBe("transcript\nline 1\nLINE 2\n");
+    expect(ok.updatedAt! > note.updatedAt!).toBe(true);
   });
 });

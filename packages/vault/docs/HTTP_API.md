@@ -657,12 +657,12 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
-| `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` | `if_updated_at` didn't match the note's current `updated_at` — someone else wrote first. Re-read and retry, or `force: true`. |
+| `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` (or `current_body_rev`, `your_body_rev`) | `if_updated_at` didn't match the note's current `updated_at`, or `if_body_rev` didn't match its current `body_rev` — someone (or a machine write) changed it first. Re-read and retry. |
 | `transition_conflict` | 409 | `note_id`, `path`, `field`, `expected_from`, `to`, `current` | `state_transition`'s compare-and-set: the field's CURRENT value didn't equal `from`. Distinct vocabulary from `conflict` — a value mismatch, not a stale `updated_at` token. |
 | `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). |
 | `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note sharing a path but differing extension. Pass `extension` to disambiguate, or use the candidate's ID. |
 | `schema_validation` | 422 | `violations[]` (`{field, reason, message, strict}`) | One or more `strict: true` field constraints were violated — **or** an `indexed: true` field's TYPE was violated (vault#553 Decision A: an indexed field's type is a query contract, enforced unconditionally, independent of that field's own `strict` flag — a `type_mismatch` violation carries `strict: true` either way). Carries EVERY violation in one response — nothing was written. |
-| `precondition_required` | 428 | `note_id`, `path` | A mutating update needs `if_updated_at` or `force: true` and got neither. Append/prepend-only and transition-only updates are exempt. |
+| `precondition_required` | 428 | `note_id`, `path` | A mutating update needs `if_updated_at` or `force: true` and got neither. Append/prepend-only, transition-only, and body-only updates carrying `if_body_rev` are exempt. |
 | `batch_too_large` | 413 | `limit`, `got` | A batch `create-note`/`update-note`/`POST /notes` exceeded the 500-item cap. |
 | `invalid_extension` | 400 | `extension`, `reason` | The `extension` field failed validation (empty, uppercase, contains `.`/`/`, reserved `parachute` prefix, ...). |
 
@@ -675,7 +675,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `content_edit_not_found` | 422 | `field: "content_edit.old_text"` | `old_text` doesn't occur in the note's current content — it may have been edited since you last read it. Also a line range past the last line. |
 | `content_edit_ambiguous` | 409 | `field: "content_edit.old_text"` | `old_text` matches more than once — add surrounding context so it matches exactly once, or pass `replace_all: true`. |
 | `content_edit_overlap` | 409 | `field: "content_edit[n]"` | Two edits of one list touch the same text. Each is found in the content as it was before the call; merge them. Nothing was applied. |
-| `precondition_required` | 428 | `field: "if_updated_at"` | An edit by line number (`{from, to, text}`) came without `if_updated_at`. `force` doesn't cover it: a line number is only as good as the read it came from. |
+| `precondition_required` | 428 | `field: "if_body_rev"` | An edit by line number (`{from, to, text}`) came without `if_body_rev`. Neither `force` nor `if_updated_at` covers it: a line number is only as good as the body it was read from. |
 | `invalid_lines` | 400 | `field: "lines"` | A read's `lines` isn't `from-to` (REST) / `{from, to}` (MCP) with line numbers from 1. |
 | `invalid_state_transition` | 400 | `field: "state_transition.field"` | `state_transition.field` must be a non-empty string. |
 
@@ -755,11 +755,13 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 ```
 GET /vault/{name}/api/notes/{id}?lines=120-160
 → { ...note fields (no "content"),
+    "body_rev": "9f86d081884c7d65",
     "lines": { "from": 120, "to": 160, "total": 391,
                "text": "120\tfunction weekTotals(…\n121\t  const keys = …" } }
 
 GET /vault/{name}/api/notes/{id}?find=timeout&context=1
 → { ...note fields (no "content"),
+    "body_rev": "9f86d081884c7d65",
     "found": { "count": 3, "lines": [9, 15, 21], "total": 391,
                "text": "8\t  retries: 2,\n9\t  timeout: 3000,\n10\t  backoff: 250,\n--\n…" } }
 ```
@@ -773,8 +775,10 @@ GET /vault/{name}/api/notes/{id}?find=timeout&context=1
 - One note only (`/notes/{id}`, `/records/{id}`); not combinable with `content_offset`/`content_length` or
   `include_content=false`.
 - The MCP face is the same: `query-records { id, lines: {from, to} }`, `{ id, find, context }`.
-- Use the lines with `PATCH` `content_edit` (a line range `{from, to, text}`, or text edits) and pass the read's
-  `updatedAt` as `if_updated_at`.
+- Both `lines` and `find` return `body_rev` (a 16-hex SHA-256 prefix of the stored body, beside `updatedAt`). Use the
+  lines with `PATCH` `content_edit` (`{from, to, text}`) and pass `body_rev` as `if_body_rev`: every body write moves
+  `body_rev` — including machine writes with `skipUpdatedAt` (transcripts, triggers) that leave `updatedAt` untouched
+  for people.
 
 For a note with no line breaks (one very long line), use the byte window below.
 
@@ -1879,7 +1883,8 @@ supports three mutually-exclusive content modes:
     "remove": [{ "target": "<id-or-path>", "relationship": "cites" }]
   },
 
-  "if_updated_at": "2026-05-20T...",                 // optimistic concurrency
+  "if_updated_at": "2026-05-20T...",                 // optimistic concurrency (updatedAt)
+  "if_body_rev": "9f86d081884c7d65",                 // body revision (required for line-number edits)
   "force": true,                                     // bypass the *requirement* for if_updated_at
   "if_missing": "create",                            // vault#309 — upsert
   "include_content": false                           // optional lean response
@@ -1891,6 +1896,17 @@ supports three mutually-exclusive content modes:
 returns `428 Precondition Required`. Pure append/prepend updates (no
 content/metadata/path/tags/links) are exempt — concatenation is
 no-conflict-by-design.
+
+**Body revision (`if_body_rev`, core #200).** Line-number edits
+(`content_edit` with `{from, to, text}`) require `if_body_rev` — the
+`body_rev` returned by a `lines`/`find` read or a prior edit reply. Neither
+`force: true` nor `if_updated_at` alone satisfies a line-number edit, because
+machine body writes (`skipUpdatedAt`: transcripts, triggers) move lines without
+moving `updatedAt`. A body-only update carrying `if_body_rev` needs no separate
+`if_updated_at` (when both are passed, both are checked atomically); combining
+a line edit with metadata/path/tags/links still requires `if_updated_at` or
+`force: true` for those fields. A stale `if_body_rev` returns `409 conflict`
+carrying `current_body_rev` and `your_body_rev`.
 
 If you supply both `if_updated_at` and `force: true`, the precondition
 still applies — `if_updated_at` wins and a mismatch returns `409 conflict`.
@@ -1955,19 +1971,23 @@ Both cascades are store-level and not tag-scope filtered.
 
 Error shapes (`error_type` — see the "Error taxonomy" section above for the full field contract):
 
-- `409 conflict` — `if_updated_at` mismatched. Body carries
-  `current_updated_at`, `your_updated_at`, `path`, `note_id`, `hint`.
+- `409 conflict` — `if_updated_at` mismatched (body carries
+  `current_updated_at`, `your_updated_at`, `path`, `note_id`, `hint`) or
+  `if_body_rev` mismatched (body carries `current_body_rev`, `your_body_rev`,
+  `path`, `note_id`, `hint`).
 - `409 path_conflict` — UNIQUE(path) tripped on a rename.
 - `409 ambiguous_path` — `{idOrPath}` matched multiple notes.
 - `409 content_edit_ambiguous` — `content_edit.old_text` matched twice (and no `replace_all`).
 - `409 content_edit_overlap` — two edits of a `content_edit` list touch the same text.
 - `422 content_edit_not_found` — `content_edit.old_text` not found, or a line range past the end.
-- `428 precondition_required` — an edit by line number without `if_updated_at`.
+- `428 precondition_required` — an edit by line number without `if_body_rev`, or a general update without `if_updated_at`/`force`.
+- `400 invalid_request` — malformed `if_updated_at` or `if_body_rev`.
 
 `content_edit` (`body_edit` on `/api/records`) is one edit or a list of up to 100, applied all or none: `{old_text,
-new_text, replace_all?}` or a line range `{from, to, text}` (`text: ""` removes the lines). The reply carries
-`changed: [{from, to, text}]` (the lines each edit left, numbered, one line of context each side) and `total_lines`;
-an `append` or `prepend` reply carries them too. See "Read and edit a note by line" in the README.
+new_text, replace_all?}` or a line range `{from, to, text}` (`text: ""` removes the lines; needs `if_body_rev`). The
+reply carries `changed: [{from, to, text}]` (the lines each edit left, numbered, one line of context each side),
+`total_lines`, and the new `body_rev`; an `append` or `prepend` reply carries them too. See "Read and edit a note by
+line" in the README.
 - `400 mutually_exclusive` — caller passed more than one content mode.
 - `400 invalid_content_edit` — `content_edit` isn't `{old_text, new_text}`.
 - `400 invalid_state_transition` — `state_transition.field` isn't a non-empty string.
