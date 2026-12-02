@@ -3,7 +3,7 @@
 Two ways out, both built by CI from the same commit:
 
 - **npm:** `@openparachute/core`, commands `parachute` and `parachute-core`. For a person with Bun:
-  `bun add -g @openparachute/core@~0.8.0` for the 0.8 line (`@next` is 0.9 since 2026-12-01, and `@latest` once 0.9.0
+  `bun add -g @openparachute/core@~0.8.0` for the 0.8 line (`@next` serves 0.9 from 0.9.0-pre.4 on, and `@latest` once 0.9.0
   ships). Built by `release/npm.ts`.
 - **The bundle:** `parachute-core-<version>-<platform>.tar.gz` plus `SHA256SUMS`, with its own pinned Bun. What Prism
   ships. Built by `release/bundle.ts`, attached to a GitHub release.
@@ -16,12 +16,10 @@ The npm name `parachute` belongs to someone else, so the package stays `@openpar
 `release/0.8` was cut from `next` at 53f956f (the last 0.8 commit) when 0.9 opened on `next`. From then on:
 
 - **0.8.x fixes** are PRs with base `release/0.8`, merged there. A merge to `release/0.8` that changes the version is
-  the 0.8 release (`next` for a prerelease, `latest` for a stable). This branch's `scripts/release-plan.ts` publishes
+  the 0.8 release (`latest` for a stable; a prerelease no longer publishes, below). This branch's `scripts/release-plan.ts` publishes
   only from `release/0.8` (`RELEASE_BRANCH`) and only `0.8.x` (`LINE`): a 0.9 version merged here refuses.
-- **0.9** lives on `next` and reaches `main` when Aaron merges next→main. Its prereleases publish to `beta` from `main`
-  under 0.9's own plan, which sends `next` and `latest` only from `SERVED_FROM` (release/0.8) and refuses a
-  served-line version on `main`. Until the next→main merge brings that plan, `main` still runs the old one: nothing
-  0.9 may merge into `main` before then (Aaron merges next→main only).
+- **0.9** lives on `next` and reaches `main` when Aaron merges next→main. Since 2026-12-01 it publishes from `main`
+  under its own plan: its prereleases to `next`, its stable to `latest` (main's RELEASING.md, "Two lines").
 - A fix both lines need lands on `release/0.8` and is cherry-picked to `next` (or the other way), one PR each.
 
 Before anything merged into this branch, a repository admin did two things (both in place, read back 2026-11-12):
@@ -52,9 +50,9 @@ only with a 0.8.x release.
 | Version | npm dist-tag | Published |
 |---|---|---|
 | `0.8.0-dev.N` | none | never (not a release) |
-| `0.8.x-pre.N` | `next` | on its own, when the merge that brings that version reaches `release/0.8` |
-| `0.8.x` | `latest` | only after an approval on the GitHub environment `npm-latest` (below) |
-| `0.9.x` and later | `beta` | never from this branch: from `main`, under 0.9's own plan |
+| `0.8.x-pre.N` | none | not since 2026-12-01 (`PUBLISHES_NEXT = false`): `next` is 0.9's. Until then, on its own, when the merge that brought it reached `release/0.8` |
+| `0.8.x` | `latest` while it is 0.8 | only after an approval on the GitHub environment `npm-latest` (below); refused once `latest` is 0.9.0 (backwards) |
+| `0.9.x` and later | `next`, `latest` | never from this branch: from `main`, under 0.9's own plan |
 
 **A merge to `release/0.8` that changes the version is the release.** `.github/workflows/release.yml` runs on it:
 
@@ -68,12 +66,12 @@ only with a 0.8.x release.
    FAIL). That `.tgz` is the one published, checked by its sha256.
 3. `contracts-green` waits until every `contracts.yml` job has passed on the same commit (about 80 minutes) and
    fails at the first red one. Neither publish job starts before it passes.
-4. `publish-next` (a prerelease) or `publish-latest` (a stable, after approval) runs
-   `npm publish package.tgz --tag <next|latest> --access public --provenance`. No token: npm trusted publishing
+4. `publish-latest` (a stable, after approval) runs `npm publish package.tgz --tag latest --access public
+   --provenance`. (`publish-next`, for a prerelease, no longer runs: `plan` skips every prerelease.) No token: npm trusted publishing
    (OIDC). Provenance is added because the repository is public.
 5. `tag-record` tags `v<version>` (kept if the GitHub release already made it).
 
-To cut a prerelease: a PR that bumps `version` in `package.json`, `packages/cli/package.json`,
+To cut a prerelease (it no longer publishes, above, but a stable still needs one on npm): a PR that bumps `version` in `package.json`, `packages/cli/package.json`,
 `packages/hub/package.json` and `packages/vault/package.json` (and those lines in `bun.lock`) to the next `0.8.x-pre.N`,
 CI green, merged. All four carry core's version because the hub and the vault report their own: `/health`,
 `parachute status` and the vault's service card read them. A test in `scripts/release-plan.test.ts` goes red on a PR that

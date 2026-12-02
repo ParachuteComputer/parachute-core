@@ -1,5 +1,6 @@
 # Release: publish @openparachute/core 0.8.x to npm when a version bump reaches release/0.8 (RELEASING.md). main and
-# next carry 0.9, which publishes to beta from main under its own release.yml.
+# next carry 0.9, which publishes to next and latest from main under its own release.yml. Since 2026-12-01 a 0.8
+# prerelease publishes nothing (PUBLISHES_NEXT = false in scripts/release-plan.ts): plan skips it.
 #
 #   plan            scripts/release-plan.ts: is this version new on npm, and which dist-tag. X.Y.Z-pre.N → `next`,
 #                   X.Y.Z → `latest`; anything else (0.8.0-dev.0) never publishes. A package npm has never seen is
@@ -8,7 +9,7 @@
 #                   contracts job `npm`: installed with npm and with bun, Benjamin's suite on the npm install. The
 #                   .tgz it tested is what the publish jobs publish, byte for byte.
 #   contracts-green waits until every contracts.yml job has passed on this commit; no publish job runs before it.
-#   publish-next    a prerelease, on its own after build.
+#   publish-next    a prerelease, on its own after build. Unreached since plan skips every 0.8 prerelease.
 #   publish-latest  a stable, only after the environment `npm-latest` is approved. Its required reviewer is the
 #                   `unforcedagi` account, and Uni approves only after Aaron taps the approval card (RELEASING.md).
 #   tag-record      tags v<version> on the commit that shipped (a record; nothing triggers on it).
