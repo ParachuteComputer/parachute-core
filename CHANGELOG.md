@@ -7,6 +7,13 @@ the wire-level detail.
 
 ## Unreleased
 
+**Fields an AI keeps on a record stay fields.** Some AI apps send a record's `fields` as JSON text instead of an
+object. Parachute stored that text as the record's fields, so a new type got no fields, a type that had fields failed
+with `internal_error`, and an update split the text into one field per character; Claude then wrote status, due date
+and priority into each task's text, where they can't be filtered or sorted. Now JSON text holding an object is read as
+that object on `create-record` and `update-record` (one record or a batch), and any other shape is refused with
+`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md).
+
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
 as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,

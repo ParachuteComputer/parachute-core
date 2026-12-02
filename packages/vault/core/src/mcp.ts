@@ -213,6 +213,30 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
   });
 }
 
+/**
+ * A record's fields (`metadata` here) are an object of field names to values (T-476, Agent Building Night). Some MCP
+ * clients send an object argument as its JSON text: `"{\"status\":\"open\"}"`. Before, that text was stored as the
+ * record's fields (a new type then declared none), crashed validation on a type that has fields, and an update
+ * spread it into one field per character; the AI saw its fields come back as text and wrote them into the body
+ * instead. JSON text that holds an object is read as that object; any other shape is refused before a write.
+ */
+function readFieldsArg(item: Record<string, unknown>, index?: number): void {
+  const v = item.metadata;
+  if (v === undefined || v === null || isPlainObject(v)) return;
+  if (typeof v === "string") {
+    try {
+      const parsed: unknown = JSON.parse(v);
+      if (isPlainObject(parsed)) {
+        item.metadata = parsed;
+        return;
+      }
+    } catch {
+      // not JSON: refused below
+    }
+  }
+  throw shapeError("metadata", "`metadata` must be an object of field names to values.", '{"status": "open", "due": "2026-12-05"}', index);
+}
+
 /** create-note's arguments, every item, before any write (T-476): what the tool would otherwise crash on. */
 function checkCreateShapes(batch: unknown, items: unknown[]): void {
   if (batch !== undefined && batch !== null && !Array.isArray(batch)) {
@@ -234,6 +258,7 @@ function checkCreateShapes(batch: unknown, items: unknown[]): void {
       throw shapeError("tags", "`tags` must be an array of names.", '["garden", "idea"]', index);
     }
     checkLinkEntries(item.links, "links", index);
+    readFieldsArg(item, index);
   });
 }
 
@@ -2216,6 +2241,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         }
         // T-476: a `links.add` entry without a relationship, or a string where a link object goes, crashed mid-write.
         items.forEach((item: any, n: number) => {
+          if (isPlainObject(item)) readFieldsArg(item, batch ? n : undefined);
           if (!isPlainObject(item?.links)) return;
           checkLinkEntries(item.links.add, "links.add", batch ? n : undefined);
           checkLinkEntries(item.links.remove, "links.remove", batch ? n : undefined, false);
