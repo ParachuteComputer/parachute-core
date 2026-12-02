@@ -475,6 +475,16 @@ describe("renderConsent", () => {
     const html = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "Parachute", scopes: ["vault:work:admin"], sameHub: false, parachuteApp: "device" });
     expect(html).toContain('<input type="checkbox" name="granted_scope" value="vault:work:admin" />');
   });
+  // T-476 pre.3: a page with nothing drawn ticked says so to the hub, which draws it again rather than deny
+  test("a page that draws nothing ticked carries drawn_unticked; one with a ticked row doesn't", () => {
+    const only = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "Parachute", scopes: ["vault:work:admin"], sameHub: false });
+    expect(only).toContain('<input type="hidden" name="drawn_unticked" value="1" />');
+    expect(only).not.toContain("Nothing was ticked");
+    const mixed = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "Claude", scopes: ["vault:work:read", "vault:work:admin"], sameHub: false });
+    expect(mixed).not.toContain('name="drawn_unticked"');
+    const again = renderConsent({ params: PARAMS, csrfToken: CSRF, clientId: "c", clientName: "Parachute", scopes: ["vault:work:admin"], sameHub: false, nothingTicked: true });
+    expect(again).toContain('<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted.');
+  });
   test("the sign-in page before consent says admin is powerful, with nothing to tick", () => {
     const html = renderApprovePending({ clientName: "Claude", clientId: "c", redirectUris: ["https://app.example/cb"], requestedScopes: ["vault:read", "vault:admin"], requestedVault: null, hubOrigin: "https://hub.example", approveForm: null, loginNextUrl: "/" } as unknown as Parameters<typeof renderApprovePending>[0]);
     expect(html).toContain("<strong>Powerful.</strong>");

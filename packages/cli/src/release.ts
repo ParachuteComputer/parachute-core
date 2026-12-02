@@ -175,9 +175,13 @@ function letGoShared(): void {
   sharedHold = undefined;
 }
 
-/** The channel a release is published on when nothing says otherwise: a prerelease on `beta`, a stable on `latest`. */
+/**
+ * The channel a release is published on when nothing says otherwise: a prerelease on `next`, a stable on `latest`.
+ * Since next serves 0.9 (2026-12-01, scripts/release-plan.ts NEXT_SERVES), this release's prereleases go to `next`;
+ * a home an earlier 0.9 prerelease made says `beta`, and `beta` also looks at `next` (upgrade.ts pickVersion).
+ */
 export function defaultChannel(version: string = core.version): string {
-  return version.includes("-") ? "beta" : "latest";
+  return version.includes("-") ? "next" : "latest";
 }
 
 /** Whether `version` is a release of `line` ("0.8.0-pre.3" and "0.8.0" are of "0.8"; "0.80.0" is not). */

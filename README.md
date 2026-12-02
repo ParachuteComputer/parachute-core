@@ -35,8 +35,10 @@ say what that program must do, written so they ran against **today's** code firs
 
 ## Install
 
-v0.8 is in prerelease. **npm** (needs Bun 1.4+): `npm i -g @openparachute/core@next` or
-`bun add -g @openparachute/core@next`. 0.9's prereleases go to `@beta` until 0.9 has been tried (RELEASING.md). **The bundle** (its own Bun, nothing else needed): download
+**The one line** (Mac or Linux): `curl -fsSL https://parachute.computer/install/parachute.sh | bash` installs the
+newest 0.9 and starts it; a box already on 0.8 stays on 0.8 ([Run your own](https://parachute.computer/docs/run/self-host/)).
+**npm** (needs Bun 1.4+): `bun add -g @openparachute/core@next` (0.9's prereleases; `@latest` is 0.8.0 until 0.9.0
+ships, then 0.9). Moving a box from 0.8: [`docs/UPGRADE-0.9.md`](docs/UPGRADE-0.9.md). **The bundle** (its own Bun, nothing else needed): download
 `parachute-core-<version>-<platform>.tar.gz` and `SHA256SUMS` from a
 [release](https://github.com/ParachuteComputer/parachute-core/releases), check, unpack, and run
 `bin/parachute install` (it links `parachute` and `parachute-core` into `~/.local/share/parachute-core/bin`).

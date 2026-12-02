@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { keepRevocations, SourceUnusable, type NotCarried } from "./release.ts";
+import { keepRevocations, SourceUnusable, type NotCarried, defaultChannel } from "./release.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "keep-revocations-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -83,5 +83,12 @@ describe("restore: what was revoked since the backup stays revoked", () => {
     const db = new Database(staged.path, { readonly: true });
     expect((db.query("SELECT count(*) AS n FROM user_pubkeys").get() as any).n).toBe(2);
     db.close();
+  });
+});
+
+describe("the channel a home follows when nothing says", () => {
+  test("a prerelease follows next (0.9's prereleases are there since next serves 0.9), a stable latest", () => {
+    expect(defaultChannel("0.9.0-pre.4")).toBe("next");
+    expect(defaultChannel("0.9.0")).toBe("latest");
   });
 });

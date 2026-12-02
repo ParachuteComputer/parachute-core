@@ -1745,6 +1745,7 @@ export function handleAuthorizeGet(db: Database, req: Request, deps: OAuthDeps):
           ? [...perVaultOffer(db, session.userId, userIsAdmin, assignedVaults, vaultNames)].map(([vault, max]) => ({ vault, max }))
           : undefined,
         resolveBoundOrigins(deps),
+        url.searchParams.get("nothing_ticked") === "1",
       ),
     ),
     200,
@@ -2538,6 +2539,15 @@ async function handleConsentSubmit(
   // which is the failure mode this whole area keeps producing. Treat it as
   // the denial it is, using the OAuth error the client already handles.
   if (approve && scopes.length === 0) {
+    // Unless the page drew nothing ticked (admin or account-wide alone, T-476 pre.3): Approve as drawn there was never
+    // a choice to decline, it is a box not yet ticked. Parachute's app asks for one vault's admin alone when the person
+    // presses Manage, and sending it away denied left Manage unusable. The same page comes back, saying nothing was
+    // ticked; nothing is granted until the person ticks.
+    if (String(form.get("drawn_unticked") ?? "") === "1") {
+      // the request as the page was drawn for it (the form's own params; GET narrows them again), marked for the banner
+      const again = `${buildAuthorizeReturnUrl(paramsFromForm(form))}&nothing_ticked=1`;
+      return new Response(null, { status: 303, headers: { location: again } });
+    }
     return oauthErrorRedirect(
       params.redirectUri,
       "access_denied",
@@ -3965,6 +3975,8 @@ function consentProps(
   vaultLevels?: ReadonlyArray<{ vault: string; max: "read" | "write" }>,
   // The origins this hub answers on, to tell Parachute's own app from the rest (T-476, `parachuteAppHome`).
   hubOrigins: readonly string[] = [],
+  // Approve came with nothing ticked on a page that drew nothing ticked: the page says so (T-476 pre.3).
+  nothingTicked = false,
 ) {
   const requestedScopes = params.scope.split(" ").filter((s) => s.length > 0);
   const parachuteApp = parachuteAppHome(client.clientName, client.redirectUris, hubOrigins);
@@ -4115,6 +4127,7 @@ function consentProps(
     sameHub: client.sameHub,
     // T-476: Parachute's own app says so instead of "Self-registered", and has no company its reads go to. Words only.
     ...(parachuteApp ? { parachuteApp } : {}),
+    ...(nothingTicked ? { nothingTicked } : {}),
     grantableExtras,
     ...(vaultLevels ? { vaultLevels } : {}),
   };

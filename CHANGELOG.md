@@ -5,6 +5,14 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased
+
+**Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
+vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
+as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
+Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
+is still granted only by that tick.
+
 ## 0.9.0-pre.3
 
 No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
@@ -12,6 +20,12 @@ back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers
 (the rows stay, unread), an applet's `job` records wait until a runner of this version takes them, and skill records
 are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
 inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
+
+**Line edits see every body change (`body_rev` / `if_body_rev`).** Line reads (`lines` and `find`, over MCP and REST)
+and edit replies now return `body_rev`, a short SHA-256 revision of the stored body beside `updatedAt`. Line-number
+edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
+conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
+webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#200).
 
 **What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
 it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of

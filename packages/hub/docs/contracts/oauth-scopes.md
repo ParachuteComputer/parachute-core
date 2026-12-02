@@ -122,7 +122,12 @@ Canonical implementations:
   `vault:write` only. Clients such as claude.ai request everything listed, so a
   listed admin became every connector's ask. An app that needs admin asks for
   it by name. On the consent page admin starts unticked, marked powerful, and
-  is granted only when the person ticks it; when the app didn't ask, it is
+  is granted only when the person ticks it. When nothing on the page starts
+  ticked (admin alone, as Parachute's app asks when the person presses Manage,
+  or account-wide admin alone), Approve with nothing ticked draws the same
+  page again saying nothing was ticked, rather than sending the app away
+  denied; with a row that started ticked, unticking everything is still the
+  denial. When the app didn't ask, it is
   offered unticked under "Grant additional access". No client name earns a
   ticked admin, Parachute's own app included (anyone can register that name
   on loopback). A silent re-link (same client, or a fresh client of the same

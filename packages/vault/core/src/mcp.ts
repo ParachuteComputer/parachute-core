@@ -61,6 +61,7 @@ import {
   parseAttachmentContentRange,
   alignByteWindow,
 } from "./content-range.js";
+import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock } from "./line-edit.js";
 import { MCP_TOOL_MANIFEST } from "./mcp-manifest.js";
 import { findRetypeConflicts, retypeHint } from "./conformance.js";
 import { MigrateRequestError, runMigrateRequest } from "./migrate-tag-field.js";
@@ -967,6 +968,32 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // query work. Null when neither param is present — response shape
         // stays byte-identical to the no-pagination behavior.
         const contentRange = parseContentRange(params.content_offset, params.content_length);
+        // --- Lines and find (T-476): one note's text by line, as a file is read ---
+        const lineRange = parseLineRange(params.lines);
+        const wantsFind = params.find !== undefined && params.find !== null;
+        if (lineRange || wantsFind || (params.context !== undefined && params.context !== null)) {
+          const field = lineRange ? "lines" : wantsFind ? "find" : "context";
+          if (!wantsFind && !lineRange) {
+            throw new QueryError("`context` goes with `find`.", "INVALID_QUERY", { error_type: "invalid_query", field, hint: "pass `find` too" });
+          }
+          if (!params.id) {
+            throw new QueryError(`\`${field}\` reads inside one note: pass its \`id\` too (to search across notes, use \`search\`).`, "INVALID_QUERY", {
+              error_type: "invalid_query", field, hint: "pass `id` (id, path or title)",
+            });
+          }
+          if (contentRange || params.include_content === false) {
+            throw new QueryError(`\`${field}\` can't be combined with ${contentRange ? "content_offset/content_length" : "include_content: false"}.`, "INVALID_QUERY", {
+              error_type: "invalid_query", field, hint: `pass \`${field}\` alone`,
+            });
+          }
+          // Line numbers are the stored text's. With other notes inlined they would be the expanded text's, and an
+          // edit by those numbers (the note's own updatedAt unchanged) would land on the wrong lines.
+          if (expandCtx) {
+            throw new QueryError(`\`${field}\` reads the note's own text: drop expand_links (its line numbers would not be the note's).`, "INVALID_QUERY", {
+              error_type: "invalid_query", field, hint: "drop `expand_links`",
+            });
+          }
+        }
 
         if (params.versions) {
           for (const key of ["search", "near", "cursor", "aggregate", "semantic", "id"] as const) {
@@ -1038,6 +1065,15 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // expansion — so the window the client pages through is the same
           // document it would have received unpaged.
           if (contentRange && includeContent) applyContentRange(result, contentRange);
+          // Lines or find: the text goes out as numbered lines (`lines.text` / `found.text`), never beside the whole.
+          // Core #200: carry `body_rev` beside `updatedAt` so line edits catch every body change, including skipUpdatedAt writes.
+          if ((lineRange || wantsFind) && typeof result.content === "string") {
+            const text = result.content as string;
+            delete result.content;
+            result.body_rev = bodyRevision(text);
+            if (wantsFind) result.found = findInLines(text, params.find, params.context, lineRange);
+            else result.lines = readLines(text, lineRange!);
+          }
           result = filterMetadata(result, params.include_metadata as boolean | string[] | undefined);
           if (params.include_links) {
             result.links = linkOps.getLinksHydrated(db, note.id);
@@ -2163,6 +2199,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           ? batch.map((item: any) => ({
               ...(params.force !== undefined ? { force: params.force } : {}),
               ...(params.if_updated_at !== undefined ? { if_updated_at: params.if_updated_at } : {}),
+              ...(params.if_body_rev !== undefined ? { if_body_rev: params.if_body_rev } : {}),
               ...item,
             }))
           : [params];
@@ -2177,6 +2214,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               field: "if_updated_at",
               got: item.if_updated_at,
               hint: noteOps.IF_UPDATED_AT_HINT,
+            });
+          }
+          if (item && item.if_body_rev !== undefined && !isValidIfBodyRev(item.if_body_rev)) {
+            throw new QueryError("if_body_rev must be a non-empty string", "INVALID_REQUEST", {
+              error_type: "invalid_request",
+              field: "if_body_rev",
+              got: item.if_body_rev,
+              hint: IF_BODY_REV_HINT,
             });
           }
         }
@@ -2206,6 +2251,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // key this so the create-on-missing branch, which assigns the id
         // late, can register correctly.
         const echoLinkIds = new Set<string>();
+        // The lines each note's edit, append or prepend left (T-476): the reply's `changed`.
+        const changedByNote = new Map<string, { changed: ChangedBlock[]; total_lines: number; body_rev: string; replaced?: number; changed_more?: true; lines_shifted?: number }>();
         // Structured `links.add` entries, deferred to a second pass AFTER
         // every item in this batch has been created/updated (vault#555) —
         // resolving inline would silently drop a link from item 0 to a note
@@ -2389,8 +2436,41 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               && item.created_at === undefined
               && item.tags === undefined
               && item.links === undefined;
-            if (!isAppendOnly && !isTransitionOnly && item.if_updated_at === undefined && item.force !== true) {
+            // A list sent as a JSON string (small models do this) is the list it spells.
+            if (typeof item.content_edit === "string") {
+              try {
+                const parsed = JSON.parse(item.content_edit);
+                if (parsed && typeof parsed === "object") item.content_edit = parsed;
+              } catch {}
+            }
+            // An edit by line number (T-476, core #200) needs the read's own `if_body_rev`: a line number is only as
+            // good as the body it came from, so neither `force` nor `if_updated_at` alone (which skipUpdatedAt machine
+            // writes leave untouched) can stand in for it. Checked before the general rule, which would offer `force`.
+            if (hasContentEdit && isLineEdit(item.content_edit) && usesLineNumbers(item.content_edit) && item.if_body_rev === undefined) {
+              throw structuredError(
+                `update-note content_edit: an edit by line number needs \`if_body_rev\` (the \`body_rev\` that came with the lines you read), so a body change — even one that didn't move \`updatedAt\` — never lands your edit on moved lines. \`force\` and \`if_updated_at\` alone don't cover it.`,
+                { error_type: "precondition_required", field: "if_body_rev", hint: "read lines and pass body_rev as if_body_rev, or edit by old_text/new_text" },
+              );
+            }
+            const isBodyOnlyWithRev = item.if_body_rev !== undefined
+              && (hasContent || hasContentEdit || hasAppendPrepend)
+              && item.path === undefined
+              && item.extension === undefined
+              && item.metadata === undefined
+              && item.created_at === undefined
+              && item.tags === undefined
+              && item.links === undefined
+              && item.state_transition === undefined;
+            if (!isAppendOnly && !isTransitionOnly && !isBodyOnlyWithRev && item.if_updated_at === undefined && item.force !== true) {
               throw new PreconditionRequiredError(note.id, note.path ?? null);
+            }
+            // Core #200: check `if_body_rev` before applyEdits so a stale body always conflicts (409) instead of
+            // failing with a confusing "lines past the end" or "old_text not found" when the body moved.
+            if (item.if_body_rev !== undefined) {
+              const currentRev = bodyRevision(note.content);
+              if (currentRev !== item.if_body_rev) {
+                throw new noteOps.BodyConflictError(note.id, note.path ?? null, currentRev, item.if_body_rev as string);
+              }
             }
 
             // --- Resolve content_edit into a full content string ---
@@ -2401,7 +2481,16 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // a stale read where someone else removed `old_text` produces
             // a "not found" error instead of silently overwriting.
             let contentOverride = item.content as string | undefined;
-            if (hasContentEdit) {
+            // The lines an edit, append or prepend left, for the reply (T-476, line-edit.ts).
+            let changedLines: ChangedBlock[] | undefined;
+            let editCount: { replaced: number; changed_more?: true; lines_shifted?: number } | undefined;
+            if (hasContentEdit && isLineEdit(item.content_edit)) {
+              // A list of edits, a line range, or replace_all (T-476): found in the text as stored, all or none.
+              const { content: edited, changed, total_lines: _n, ...counts } = applyEdits(note.content, item.content_edit);
+              contentOverride = edited;
+              changedLines = changed;
+              editCount = counts;
+            } else if (hasContentEdit) {
               const ce = item.content_edit as { old_text: string; new_text: string };
               if (typeof ce?.old_text !== "string" || typeof ce?.new_text !== "string") {
                 throw structuredError(
@@ -2409,6 +2498,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   { error_type: "invalid_content_edit", field: "content_edit", hint: "pass { old_text: string, new_text: string }" },
                 );
               }
+              // A record kept with "\r\n" is shown without the "\r": words copied from its lines still find it.
+              Object.assign(ce, asKept(note.content, ce.old_text, ce.new_text));
               const idx = note.content.indexOf(ce.old_text);
               if (idx < 0) {
                 throw structuredError(
@@ -2419,11 +2510,16 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               const second = note.content.indexOf(ce.old_text, idx + 1);
               if (second >= 0) {
                 throw structuredError(
-                  `update-note content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context to disambiguate.`,
-                  { error_type: "content_edit_ambiguous", field: "content_edit.old_text", hint: "add surrounding context to old_text so it matches exactly once" },
+                  `update-note content_edit: \`old_text\` matches multiple times in note "${note.id}" — must match exactly once. Add surrounding context to disambiguate, or pass replace_all: true to change every one.`,
+                  { error_type: "content_edit_ambiguous", field: "content_edit.old_text", hint: "add surrounding context to old_text so it matches exactly once, or pass replace_all: true" },
                 );
               }
               contentOverride = note.content.slice(0, idx) + ce.new_text + note.content.slice(idx + ce.old_text.length);
+              if (ce.old_text.length > 0) {
+                const { content: _c, changed, total_lines: _n, ...counts } = applyEdits(note.content, ce);
+                changedLines = changed;
+                editCount = counts;
+              }
             }
 
             // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
@@ -2484,6 +2580,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
             if (item.created_at !== undefined) updates.created_at = item.created_at;
             if (item.if_updated_at !== undefined) updates.if_updated_at = item.if_updated_at as string;
+            if (item.if_body_rev !== undefined) updates.if_body_rev = item.if_body_rev as string;
             // Compare-and-set state transition (vault#299 Part B). Combinable
             // with other field updates — it folds into the same atomic UPDATE.
             const stItem = item.state_transition as { field?: unknown; from?: unknown; to?: unknown } | undefined;
@@ -2609,6 +2706,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             if (contentChanged) {
               contentWikilinkNotes.push({ noteId: note.id, content: finalNote.content });
             }
+            if (changedLines === undefined && (updates.append !== undefined || updates.prepend !== undefined)) {
+              changedLines = addedBlocks(finalNote.content, updates.prepend as string | undefined, updates.append as string | undefined);
+            }
+            if (changedLines !== undefined) changedByNote.set(note.id, { changed: changedLines, total_lines: countLines(finalNote.content), body_rev: bodyRevision(finalNote.content), ...editCount });
             updated.push(finalNote);
           }
 
@@ -2662,6 +2763,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // when triggered — mirrors the GET / query-notes shape exactly via
           // the shared `linkOps.getLinksHydrated` call. vault feedback #8.
           const echoLinks = echoLinkIds.has(n.id);
+          // The lines this note's edit, append or prepend left (T-476, line-edit.ts).
+          const edited = changedByNote.get(n.id);
           // `unresolved_link` warnings (vault#555) — additive, present only
           // when this note's `links.add` had a target that didn't resolve.
           // An applet record the app can't run says so here too (T-476, applet-record.ts).
@@ -2671,6 +2774,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const full: any = { ...validated, created };
             if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);
             if (warnings && warnings.length > 0) full.warnings = warnings;
+            if (edited) Object.assign(full, edited);
             Object.assign(full, links(n));
             return full as Note & { created: boolean };
           }
@@ -2682,6 +2786,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // drops unknown fields.
           if (echoLinks) lean.links = linkOps.getLinksHydrated(db, n.id);
           if (warnings && warnings.length > 0) lean.warnings = warnings;
+          if (edited) Object.assign(lean, edited);
           Object.assign(lean, links(n));
           return lean;
         });
