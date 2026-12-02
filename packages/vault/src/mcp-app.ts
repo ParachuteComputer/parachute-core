@@ -166,7 +166,7 @@ async function readFiles(query: McpToolDef, kind: "tsx" | "jsx", source: string,
     const ext = String(n.extension ?? "md").replace(/^\./, "").toLowerCase();
     if (css ? ext !== "css" : ext !== "tsx" && ext !== "jsx") return null;
     if (!css) {
-      if (componentImports(n.body).length || importsComponents(n.body)) return null;
+      if (componentImports(n.body).length) return null;
       queue.push(...filesOf(n.body));
     }
     files.push({ id: spec, extension: ext as AppletFile["extension"], code: n.body });
@@ -193,8 +193,15 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
     if (!r.id || !r.path || !m || typeof m.id !== "string" || !ID.test(m.id) || m.id.length > 40 || typeof m.name !== "string" || !m.name.trim()) continue;
     if (!kind || typeof r.body !== "string" || importsComponents(r.body) || ids.has(m.id)) continue;
     // a folder applet (it imports files of its own): its files, and the hash that covers them all
-    const folder = kind !== "html" && filesOf(r.body).length ? await readFiles(query, kind, r.body, r.path) : undefined;
-    if (folder === null) continue;
+    // read only once the person's newest approval for it approves some code (a vault writer's applets cost no reads),
+    // and one folder that can't be read costs that applet, not the others
+    let folder: { files: AppletFile[]; hash: string } | null | undefined;
+    if (kind !== "html" && filesOf(r.body).length) {
+      const some = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: "" }, hubs, trusted, now, sound);
+      if (some.ok || some.why !== "other") continue;
+      folder = await readFiles(query, kind, r.body, r.path).catch(() => null);
+      if (folder === null) continue;
+    }
     const ok = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: folder ? folder.hash : codeHash(kind, r.body) }, hubs, trusted, now, sound);
     if (!ok.ok) continue;
     ids.add(m.id);

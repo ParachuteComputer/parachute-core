@@ -62,6 +62,22 @@ describe("the MCP App's edges", () => {
     expect(await approvedApplets([vault({ name: "People" }, folder)], "v", new Set([pub]), origins)).toEqual([]);
   });
 
+  test("a folder applet's folder is read only when the person approved some code for it, and a failed read costs only that applet", async () => {
+    const origins = new Set([new URL(getHubOrigin()).origin]);
+    const folder = `import { Shelf } from "./shelf";\nexport default function People() { return <Shelf />; }`;
+    const reads: string[] = [];
+    const counted = (q: McpToolDef, fail = false): McpToolDef => ({ ...q, execute: async (a: Record<string, unknown>) => {
+      if (typeof a.path_prefix === "string" && a.path_prefix.startsWith("Applets/")) { reads.push(a.path_prefix); if (fail) throw new Error("folder read failed"); }
+      return q.execute(a);
+    } }) as never;
+    // no approval the person signed (another key): no read of its folder
+    expect(await approvedApplets([counted(vault({ name: "People" }, folder))], "v", new Set(["ab".repeat(32)]), origins)).toEqual([]);
+    expect(reads).toEqual([]);
+    // approved (its main record's code): its folder is read, and a read that throws only drops it
+    expect(await approvedApplets([counted(vault({ name: "People" }, folder), true)], "v", new Set([pub]), origins)).toEqual([]);
+    expect(reads).toEqual(["Applets/People/"]);
+  });
+
   test("a hub that answers 503 or 429 is asked again on the next call, not taken as 'no keys' for a minute", async () => {
     const bearer = jwt();
     let calls = 0;
