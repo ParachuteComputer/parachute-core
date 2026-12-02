@@ -424,7 +424,7 @@ export async function handleAccountListVaults(
 interface NameBody {
   ok: true;
   name: string;
-  /** `bare: true` — no welcome or guide notes (0.9.1, T-414). */
+  /** `bare: true` (0.9.1, T-414). Since T-476 every new vault starts empty, so it changes nothing; still accepted. */
   bare: boolean;
 }
 interface BodyErr {

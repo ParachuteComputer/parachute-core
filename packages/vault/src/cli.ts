@@ -5081,9 +5081,8 @@ function installMcpConfig(opts: InstallMcpConfigOpts): void {
  * `parachute-vault add-pack <pack> [--vault <name>]` — apply a named seed
  * pack (starter notes + tags) to a vault.
  *
- * New vaults default-seed the `welcome` + `getting-started` packs at create;
- * this verb adds the opt-in ones (today: `surface-starter`) — or re-applies a
- * default pack to an older vault that predates it. Idempotent per item: a
+ * New vaults start empty (T-476); every pack (`welcome`, `getting-started`,
+ * `surface-starter`, …) is opt-in through this verb. Idempotent per item: a
  * note is created only when no note lives at its path (a re-run never
  * clobbers an edited note); tag upserts converge on the same rows.
  *
@@ -5279,8 +5278,7 @@ Vaults:
   parachute-vault add-pack <pack|manifest> [--vault <name>]
                                            Add a named seed pack (starter notes + tags) to a vault
                                            (default vault: "default"). Run with no arguments to list
-                                           the available packs. New vaults seed the "welcome" +
-                                           "getting-started" packs automatically; "surface-starter"
+                                           the available packs. New vaults start empty; every pack
                                            is opt-in via this command. Idempotent: notes are only
                                            created when absent — a re-run never clobbers an edited
                                            note.
