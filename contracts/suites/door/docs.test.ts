@@ -82,7 +82,7 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
   // T-476 (Aaron, 12-01: "it didnt understand what I meant by applet"): asked to make his task list "an applet",
   // Claude in claude.ai took it to mean a desktop app and made an artifact. A client may never show its model the
   // brief, so the word is in a tool's own words too: what an applet is, and the page that says how to make one. Asked
-  // for an applet with the tools and no brief, Sonnet made an artifact in 3 of 5 runs on next, and with these words
+  // for an applet with the tools and no brief, Sonnet made an artifact in 7 of 10 runs on next, and with these words
   // read the page and wrote the applet record (contracts/evals/applet-word).
   test("the docs tool's own words say what an applet is and name the page that makes one", async () => {
     const c = await mcp("write");

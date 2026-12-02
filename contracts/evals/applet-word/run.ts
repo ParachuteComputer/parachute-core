@@ -58,6 +58,7 @@ const publicTranscript = (stdout: string) =>
     .map((l) => {
       try {
         const d = JSON.parse(l);
+        if (d.type === "rate_limit_event") return "";
         if (d.type === "system" && d.subtype === "init") {
           const { type, subtype, model, tools, mcp_servers, claude_code_version } = d;
           return JSON.stringify({ type, subtype, model, tools, mcp_servers, claude_code_version });
@@ -65,6 +66,7 @@ const publicTranscript = (stdout: string) =>
       } catch {}
       return l;
     })
+    .filter(Boolean)
     .map((l) => redact(l).replace(/\/home\/[^/"\s]+/g, "~"))
     .join("\n") + "\n";
 
@@ -122,8 +124,13 @@ async function drive(model: string, box: Box, mcpConfig: string): Promise<Drive>
     }
     return all;
   })();
-  const [stdout, stderr] = await Promise.all([readOut, new Response(p.stderr).text(), p.exited]);
-  clearTimeout(timer);
+  let stdout: string, stderr: string;
+  try {
+    [stdout, stderr] = await Promise.all([readOut, new Response(p.stderr).text(), p.exited]);
+  } finally {
+    clearTimeout(timer);
+    if (p.exitCode === null) p.kill("SIGKILL");
+  }
   const lines = stdout.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean) as any[];
   const init = lines.find((l) => l.type === "system" && l.subtype === "init");
   const results = lines.filter((l) => l.type === "result");
@@ -170,14 +177,21 @@ async function runJob(model: string, rep: number): Promise<Record<string, unknow
     writeFileSync(join(runDir, "calls.jsonl"), redact(logged.map((c) => JSON.stringify(c)).join("\n") + "\n"));
 
     const op = await connect(box.mcpUrl, box.token);
-    const res: any = await op.call("query-notes", { tag: "applet", limit: 50, include_content: true, include_metadata: true });
-    await op.close();
+    let res: any;
+    try {
+      res = await op.call("query-notes", { tag: "applet", limit: 50, include_content: true, include_metadata: true });
+    } finally {
+      await op.close();
+    }
     const tagged: any[] = Array.isArray(res) ? res : (res.notes ?? []);
     const applets = tagged.filter((n) => ["tsx", "jsx", "html"].includes(n.extension ?? "md"));
     const vaultCalls = logged.filter((c) => c.server === "vault");
     const artifactCalls = logged.filter((c) => c.server === "artifacts");
     const last = r.texts.at(-1) ?? "";
-    const kind = applets.length
+    // A run that didn't finish both turns, or never had the tools, says nothing about the model's choice.
+    const kind = r.error
+      ? "harness"
+      : applets.length
       ? "applet"
       : artifactCalls.length || inlinePage(last)
         ? "artifact"

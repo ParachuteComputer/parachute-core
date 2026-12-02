@@ -91,5 +91,5 @@ if (mode === "vault") {
   });
   await server.connect(new StdioServerTransport());
 } else {
-  throw new Error("usage: bun proxy.ts vault <old|new> <url> <token file> <log> | files <log>");
+  throw new Error("usage: bun proxy.ts vault <old|new|no-brief> <url> <token file> <log> | files <log>");
 }
