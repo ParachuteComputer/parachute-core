@@ -5,6 +5,14 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased
+
+**Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
+vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
+as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
+Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
+is still granted only by that tick.
+
 ## 0.9.0-pre.3
 
 No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going

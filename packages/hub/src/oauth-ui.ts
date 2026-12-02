@@ -193,6 +193,12 @@ export interface ConsentViewProps {
    * unticked for it too (anyone can register that name on loopback).
    */
   parachuteApp?: "device" | "elsewhere";
+  /**
+   * T-476 pre.3: the person pressed Approve with nothing ticked on a page that drew nothing ticked (an ask for admin
+   * alone, as Parachute's app makes when the person presses Manage). The page comes back saying so, rather than the app
+   * being sent away denied.
+   */
+  nothingTicked?: boolean;
 }
 
 /**
@@ -411,6 +417,7 @@ export function renderConsent(props: ConsentViewProps): string {
     sameHub,
     vaultLevels,
     parachuteApp,
+    nothingTicked,
   } = props;
   // Substitute unnamed `vault:<verb>` rows with the resolved named form so
   // the operator sees the scope shape that will appear in the token. Raw
@@ -448,6 +455,10 @@ export function renderConsent(props: ConsentViewProps): string {
   // 0.9.1 (SPEC §3.4): a vault grant reaches the whole vault at its level, and what the app reads leaves the box.
   // Not for Parachute's own app (T-476): it returns only to this device or Parachute's own addresses, so there is
   // no company it goes to. Every other client keeps the line.
+  // Every row drawn unticked (admin or account-wide alone): Approve as drawn grants nothing. The form says so, and the
+  // hub draws the page again instead of a denial (handleConsentSubmit). Forging it only turns a denial into this page.
+  const drawnUnticked =
+    displayedScopes.length > 0 && uniqueScopes.every((wire, i) => !levelsDecide(wire) && startsUnticked(displayedScopes[i] ?? wire));
   const readsVault = parachuteApp === undefined && displayedScopes.some((sc) => sc.startsWith("vault:"));
   const extrasSection = renderGrantableExtras(grantableExtras ?? [], displayedScopes.length === 0);
   const pickerSection = vaultPicker ? renderVaultPicker(vaultPicker) : "";
@@ -557,6 +568,8 @@ export function renderConsent(props: ConsentViewProps): string {
              not granted. Outside it, nothing was posted and the hub granted everything asked (T-476 stranger walk).
              granted_scope_present says the boxes were shown: then only what is ticked is granted, even none. -->
         ${uniqueScopes.length > 0 ? `<input type="hidden" name="granted_scope_present" value="1" />` : ""}
+        ${drawnUnticked ? `<input type="hidden" name="drawn_unticked" value="1" />` : ""}
+        ${nothingTicked ? `<p class="error-banner" role="alert">Nothing was ticked, so nothing was granted. Tick what this app may do, then Approve, or Deny.</p>` : ""}
         <section class="scopes">
           <h2 class="scopes-title">Permissions requested</h2>
           <ul class="scope-list">${scopeRows}</ul>
@@ -1194,7 +1207,7 @@ function renderScopeRow(scope: string, displayScope: string = scope, interactive
   // Admin starts unticked too (T-476 claudereal): claude.ai asks for every scope a vault advertises, so a person who
   // pressed Approve gave Claude the vault's schema, settings, triggers, backup and key minting. No exception by name:
   // anyone can register as "Parachute" with a loopback redirect, so Parachute's own app gets the same unticked box.
-  const preChecked = risk === "high" || explanation.level === "admin" ? "" : " checked";
+  const preChecked = startsUnticked(displayScope) ? "" : " checked";
   // Read-only where nothing is chosen here (the approve-client page: scopes are chosen at the consent after it).
   const box = interactive ? `<input type="checkbox" name="granted_scope" value="${escapeHtml(scope)}"${preChecked} />` : "";
   // a row that chooses nothing isn't a label: no pointer, nothing to click
@@ -1262,6 +1275,16 @@ function renderGrantableExtras(extras: readonly string[], expanded: boolean): st
       <p class="extras-note">The app didn't request these. Only grant what you actually want it to have.</p>
       <ul class="scopes-list">${rows}</ul>
     </details>`;
+}
+
+/**
+ * Does this scope's row start unticked? Account-wide (`high`) and admin rows wait for the person's tick; an ordinary
+ * row, or one with no built-in description, comes ticked. `displayScope` as `renderScopeRow` takes it.
+ */
+function startsUnticked(displayScope: string): boolean {
+  const tbd = displayScope.match(/^vault:<TBD>:(read|write|admin)$/);
+  const explanation = explainScope(tbd ? `vault:${tbd[1]}` : displayScope);
+  return explanation !== null && (riskForExplanation(explanation) === "high" || explanation.level === "admin");
 }
 
 /**
