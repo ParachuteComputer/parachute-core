@@ -1,44 +1,85 @@
 # Changelog: @openparachute/core
 
-The 0.9 line ships from `main` to npm `beta` (RELEASING.md); the 0.8 line keeps its own CHANGELOG on `release/0.8`.
+The 0.9 line ships from `main` to npm `next` and `latest` (0.9.0-pre.1 to pre.3 went to `beta`; RELEASING.md); the 0.8
+line keeps its own CHANGELOG on `release/0.8`.
 Each section says what changed since the one below it, for someone running Parachute. Pull request numbers are in
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
-## Unreleased
+## 0.9.0-pre.4
+
+The last prerelease before 0.9.0: 0.9.0 drops this one's suffix and changes nothing else. No schema number moves
+(hub.db 24, the vault's schema 32), so going back to 0.9.0-pre.3 is code-only. On the way back, line reads and edits
+(`lines`, `find`, `body_rev`, a list of edits) go away, a folder applet no longer opens in Claude, Manage in the app
+again ends in "every requested scope was declined", fields sent as JSON text are again stored as text, and a vault
+made on pre.4 stays empty (no welcome notes are added).
+
+**0.9 is on `next` now.** This is the first 0.9 published to npm's `next` (the earlier ones went to `beta`), and
+0.9.0 will go to `latest`. A box that a `beta` prerelease made follows its line: `parachute upgrade` on `beta` also
+looks at `next` from this release on. A box on 0.9.0-pre.3 or older doesn't know that yet: run
+`parachute upgrade --channel next` once, or wait for 0.9.0, which it reaches through `latest`. The one-line installer
+gives a new box the newest 0.9; a box on 0.8 stays on 0.8 until its owner moves it (#204).
 
 **Fields an AI keeps on a record stay fields.** Some AI apps send a record's `fields` as JSON text instead of an
 object. Parachute stored that text as the record's fields, so a new type got no fields, a type that had fields failed
 with `internal_error`, and an update split the text into one field per character; Claude then wrote status, due date
 and priority into each task's text, where they can't be filtered or sorted. Now JSON text holding an object is read as
 that object on `create-record` and `update-record` (one record or a batch), and any other shape is refused with
-`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md).
+`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md) (#211).
 
 **A folder applet opens in Claude.** An applet of several records (its main record imports `./shelf` and
 `./styles.css` from its own folder: the app's level 13) is offered through the MCP App door when you approved it with
 all its files, and its view carries the files and runs them as the app does. A change to any file asks again, as in
-the app. Applets of one record go exactly as before.
+the app. Applets of one record go exactly as before (#216).
 
 **A new vault starts empty.** No welcome guides, no Getting Started note, no tags: the app's empty state does the
 welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
 docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.
 Vaults you already have keep their notes. The guides are still there if you want them: `parachute-vault add-pack
 welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` are still accepted; with this vault
-module they make the same vault as without them.
+module they make the same vault as without them (#214).
 
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
 as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
 Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
-is still granted only by that tick.
+is still granted only by that tick (#209).
+
+**An AI reads and edits a record the way it does a file.** `query-records` with an `id` takes `lines: {from, to}` and
+returns those lines numbered, with the total, and `find: "text"` returns the lines that hold it. `update-record`'s
+`body_edit` takes a list of edits applied all or none: exact text (`replace_all` for every occurrence) or a line range
+`{from, to, text}`. Every edit, append and prepend answers with the lines it changed (`changed`), and over MCP
+`update-record` no longer sends the whole body back after an edit (`include_body: true` does). REST has the same on
+`GET ?lines=`/`?find=` and `PATCH`, and keeps the body in its reply. In `tools/list` the byte window (`body_offset`,
+`body_length`) made room for `lines` and `find`; it still works and `vault-info {help}` still lists it (#199).
+
+**Line edits see every body change (`body_rev` / `if_body_rev`).** Line reads (`lines` and `find`, over MCP and REST)
+and edit replies now return `body_rev`, a short SHA-256 revision of the stored body beside `updatedAt`. Line-number
+edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
+conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
+webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#210, issue #200).
+
+**"Make this an applet" makes an applet.** The `docs` tool's description now says what an applet is in Parachute (a
+screen in the person's app) and names its page. Asked to make a task list "an applet" with no brief, Sonnet made a
+chat artifact instead in 7 of 10 runs before, and in none of 10 after (#213).
+
+**An AI building an applet is handed the parts, and what to build each ask with.** The applet recipe (the
+`pages-and-applets` skill, and `docs {topic: "build/make-an-applet"}`) gains "Make it look like Parachute": for each
+thing people ask for (a status tag, big numbers, a progress bar, a board, a form, "make it blue"), the part of the
+app's kit that draws it, and that the look is the person's. Beside it are the kit's whole catalogue
+(`applet-parts.md`, `docs {topic: "build/components"}`: every part, when to use it, its props, an example; copied
+from the app, which makes it from the kit) and three whole applets to copy from (`applet-examples.md`,
+`docs {topic: "build/applet-examples"}`). Ten applet asks to Sonnet and Haiku broke one of the app's design rules
+in 14 of 20 applets before, and in 2 of 20 with this and the docs site's matching pages (a `docs` call reads the
+site first, so the site's pages carry the same text). One applet in each run didn't compile: its code had
+arrived escaped twice (one line, its line breaks the two characters `\n`). A write like that now answers with the
+`applet_manifest` warning, which says so (#201).
 
 **What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
 it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
 things, the app's level 12; an applet of several files is level 13); says how a part of the person's own is shared, as a component record that applets in the
 same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
 path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
-The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
-applet's hash covers every file (as with an applet that imports a component).
 Where the look table sends an AI to one of the four parts, it says the record then needs `"needs": 12` (#215).
 
 ## 0.9.0-pre.3
@@ -49,19 +90,13 @@ back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers
 are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
 inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
 
-**Line edits see every body change (`body_rev` / `if_body_rev`).** Line reads (`lines` and `find`, over MCP and REST)
-and edit replies now return `body_rev`, a short SHA-256 revision of the stored body beside `updatedAt`. Line-number
-edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
-conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
-webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#200).
-
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
 type, make a tag a type, or set the vault's description: those names and that description are handed to every AI you
 connect. Your own AI still grows your vault on a normal connection. The brief an AI is given when it connects now
 shows every type and field name as plain words on one line, shows your description on one line and at most 2,000
 characters of it (`vault-info` still returns all of it), and says that record text and names are data, not
-instructions. It points an AI at the docs, never at a note in your vault. A description
+instructions. It points an AI at your Getting Started note only while nobody but you has written it. A description
 you wrote in several paragraphs reads as one from now on. If a guest set your vault's
 description before this release, change it with an admin connection. On a box, the `member` role now means this for
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the
@@ -168,18 +203,6 @@ address of its fix. Turn it off with `docs.base_url: off` in the vault's config 
 
 **Folders in one read.** `aggregate` groups by `folder` (the first part of a record's path), so a client lists a
 vault's folders without paging every note (#188).
-
-**An AI building an applet is handed the parts, and what to build each ask with.** The applet recipe (the
-`pages-and-applets` skill, and `docs {topic: "build/make-an-applet"}`) gains "Make it look like Parachute": for each
-thing people ask for (a status tag, big numbers, a progress bar, a board, a form, "make it blue"), the part of the
-app's kit that draws it, and that the look is the person's. Beside it are the kit's whole catalogue
-(`applet-parts.md`, `docs {topic: "build/components"}`: every part, when to use it, its props, an example; copied
-from the app, which makes it from the kit) and three whole applets to copy from (`applet-examples.md`,
-`docs {topic: "build/applet-examples"}`). Ten applet asks to Sonnet and Haiku broke one of the app's design rules
-in 14 of 20 applets before, and in 2 of 20 with this and the docs site's matching pages (a `docs` call reads the
-site first, so the site's pages carry the same text). One applet in each run didn't compile: its code had
-arrived escaped twice (one line, its line breaks the two characters `\n`). A write like that now answers with the
-`applet_manifest` warning, which says so (#201).
 
 **For people who run the door contracts.** Cloud now matches the box on skills (#168), and a new contract says how
 Parachute Cloud shares a vault by email (#189). Nothing changes on a box.
