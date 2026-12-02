@@ -25,6 +25,12 @@ describe("mcp/fields-shape: fields sent as JSON text are read as fields", () => 
     const open = await c.call("query-records", { type: task, fields: { status: "open" }, order_by: "due", sort: "asc" });
     const rows = Array.isArray(open) ? open : open.records;
     expect(rows.map((r: { path: string }) => r.path)).toEqual([`${dir}/Send the draft`, `${dir}/Book the venue`]);
+    // the batch item's fields were stored as fields too
+    const done = await c.call("query-records", { path: `${dir}/Renew the domain` });
+    expect((Array.isArray(done) ? done[0] : done).fields).toEqual({ status: "done", due: "2026-12-15", priority: "low" });
+    // a filter sent as JSON text filters like an object (it used to match nothing)
+    const viaText = await c.call("query-records", { type: task, fields: asText({ status: "open" }) });
+    expect((Array.isArray(viaText) ? viaText : viaText.records).length).toBe(2);
     await c.close();
   });
 
@@ -34,6 +40,8 @@ describe("mcp/fields-shape: fields sent as JSON text are read as fields", () => 
     const r = await c.call("create-record", { path: p, fields: { status: "open", priority: "high" } });
     const u = await c.call("update-record", { id: r.id, force: true, fields: asText({ status: "done" }) });
     expect(u.fields).toEqual({ status: "done", priority: "high" });
+    // null is nothing to set (it used to crash the update)
+    expect((await c.call("update-record", { id: r.id, force: true, fields: null, append: "x" })).fields).toEqual({ status: "done", priority: "high" });
     await c.call("update-record", { records: [{ id: r.id, force: true, fields: asText({ priority: "low" }) }] });
     const row = await c.call("query-records", { id: r.id });
     expect(row.fields).toEqual({ status: "done", priority: "low" });
@@ -51,6 +59,11 @@ describe("mcp/fields-shape: fields sent as JSON text are read as fields", () => 
     const r = await c.call("create-record", { path: runId("Tasks/keep"), fields: { status: "open" } });
     const refusal = await c.call("update-record", { id: r.id, force: true, fields: "done" }).then(() => null, (e: { refusal?: Record<string, unknown> }) => e.refusal);
     expect(refusal).toMatchObject({ error_type: "invalid_query", field: "fields" });
+    // in a batch, the refusal names the item and nothing in the batch is written
+    const q = runId("Tasks/batch");
+    const inBatch = await c.call("create-record", { records: [{ path: q, fields: { status: "open" } }, { path: runId("Tasks/b2"), fields: "open" }] }).then(() => null, (e: { refusal?: Record<string, unknown> }) => e.refusal);
+    expect(inBatch).toMatchObject({ error_type: "invalid_query", field: "fields", index: 1 });
+    expect(await c.call("query-records", { path: q })).toEqual([]);
     const row = await c.call("query-records", { id: r.id });
     expect(row.fields).toEqual({ status: "open" });
     await c.close();

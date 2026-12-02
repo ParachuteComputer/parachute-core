@@ -218,10 +218,13 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
  * clients send an object argument as its JSON text: `"{\"status\":\"open\"}"`. Before, that text was stored as the
  * record's fields (a new type then declared none), crashed validation on a type that has fields, and an update
  * spread it into one field per character; the AI saw its fields come back as text and wrote them into the body
- * instead. JSON text that holds an object is read as that object; any other shape is refused before a write.
+ * instead. JSON text that holds an object is read as that object; any other shape is refused before a write. The
+ * same goes for query-notes' `metadata` filter, which a JSON-text filter used to turn into one key per character.
  */
 function readFieldsArg(item: Record<string, unknown>, index?: number): void {
   const v = item.metadata;
+  // null is how many clients send an optional they aren't using: nothing to set (an update used to crash on it).
+  if (v === null) delete item.metadata;
   if (v === undefined || v === null || isPlainObject(v)) return;
   if (typeof v === "string") {
     try {
@@ -938,6 +941,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     {
       name: "query-notes",
       execute: async (params) => {
+        params = { ...params };
+        readFieldsArg(params);
         params = withSinceFilter(foldTypeFilter(db, params));
         // --- Ambiguous-links scope split (vault#581 auth review) ---
         // `requestedHasAmbiguous` is what the caller asked for;
