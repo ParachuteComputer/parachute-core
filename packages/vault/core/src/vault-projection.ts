@@ -25,7 +25,6 @@ import {
   type SchemaField,
 } from "./schema-defaults.ts";
 import { listIndexedFields } from "./indexed-fields.ts";
-import { OWN_RECORD } from "./type-declare.js";
 import { MAX_INLINE_ATTACHMENT_BYTES } from "./attachment/inline.ts";
 import {
   listTagRecords,
@@ -34,31 +33,12 @@ import {
 } from "./tag-schemas.ts";
 import { DEFAULT_TAG_NAME } from "./tag-hierarchy.ts";
 import * as noteOps from "./notes.ts";
-import { docsBriefLine } from "./docs-tool.ts";
+import { DOCS_ORIGIN, docsBriefLine } from "./docs-tool.ts";
 import type { VaultStats, VaultMap } from "./types.ts";
-import { GETTING_STARTED_PATH } from "./seed-packs.ts";
 import { SKILL_TYPE } from "./skills.ts";
 
-/**
- * Does a note live at the seeded onboarding path? Used to gate the "Start here"
- * pointer so it only fires when the guide actually exists (fresh vaults seed it;
- * pre-existing vaults that never seeded one shouldn't dangle a dead pointer).
- */
-function hasGettingStartedNote(db: Database, reader?: { by: string | null } | null): boolean {
-  try {
-    if (!reader) return db.query("SELECT 1 FROM notes WHERE path = ? LIMIT 1").get(GETTING_STARTED_PATH) != null;
-    // For a known reader (the brief's): the brief tells an AI to read this note, so on a shared vault it must not be
-    // a member's text (T-476). Given only when one note answers to the path (whatever its case or extension: a
-    // second one makes the read ambiguous, and an AI then reads both), nobody but the reader has written it
-    // (OWN_RECORD), and it carries no attachment (a transcript is appended to a note's body by the vault itself, with
-    // no stamp, whoever uploaded the audio).
-    const rows = db.prepare(`SELECT n.id AS id, (${OWN_RECORD}) AS own FROM notes n WHERE n.path = ?1 COLLATE NOCASE LIMIT 2`).all(GETTING_STARTED_PATH, reader.by ?? null) as { id: string; own: number }[];
-    if (rows.length !== 1 || !rows[0]!.own) return false;
-    return db.prepare("SELECT 1 FROM attachments WHERE note_id = ? LIMIT 1").get(rows[0]!.id) == null;
-  } catch {
-    return false;
-  }
-}
+/** Default live docs URL surfaced as `getting_started` (T-476). */
+export const GETTING_STARTED_DOCS_URL = `${DOCS_ORIGIN}/docs/`;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -103,11 +83,10 @@ export interface VaultProjection {
   indexed_fields: ProjectionIndexedField[];
   query_hints: string[];
   /**
-   * Path of the seeded onboarding guide, when present. A pointer (NOT the note
-   * body) so any connected AI is steered to read `Getting Started` first, every
-   * session — the AI fetches it with `query-notes { id: "<path>" }`. Omitted
-   * when no such note exists (older vaults that never seeded one). See
-   * core/src/onboarding.ts.
+   * Live docs URL for orienting on this vault (e.g. `https://parachute.computer/docs/`).
+   * Replaces the old seeded `Getting Started` note pointer (T-476): new vaults start
+   * empty and the docs live once on the site rather than going stale per vault.
+   * Omitted when docs are turned off (`docsOrigin: null`).
    */
   getting_started?: string;
   /** Included when the caller requests stats; omitted otherwise. */
@@ -223,11 +202,16 @@ export function buildVaultProjection(
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
     statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /**
-     * Who the projection is for, as their writes are stamped (the connect-time brief passes it). With it, the guide
-     * pointer is given only for a Getting Started note nobody else has written: the brief sends an AI to read that
-     * note, and on a shared vault a member can rewrite it (T-476, the fresh-eyes review's finding 2). Omitted: any.
+     * Ignored since T-476 (`getting_started` is a docs URL, never a record a member could write). Kept only so
+     * parachute-cloud's caller still typechecks until its pin moves past this; remove it then.
      */
     reader?: { by: string | null } | null;
+    /**
+     * Docs origin for the `getting_started` pointer (default `DOCS_ORIGIN`,
+     * `https://parachute.computer`). Pass `null` when docs are disabled (`off`)
+     * to omit `getting_started`.
+     */
+    docsOrigin?: string | null;
   },
 ): VaultProjection {
   const resolved = loadSchemaConfig(db);
@@ -279,10 +263,11 @@ export function buildVaultProjection(
     map: opts?.countScope ? noteOps.getVaultMap(db, opts.countScope) : noteOps.getVaultMap(db),
   };
 
-  // A2: point any connected AI at the seeded onboarding guide (a path pointer,
-  // never the body). Only when the note actually exists.
-  if (hasGettingStartedNote(db, opts?.reader)) {
-    projection.getting_started = GETTING_STARTED_PATH;
+  // T-476: point any connected AI at the live docs (never a seeded note, which
+  // goes stale per vault and on shared vaults could be rewritten by a member).
+  if (opts?.docsOrigin !== null) {
+    const docsBase = (opts?.docsOrigin ?? DOCS_ORIGIN).trim().replace(/\/+$/, "");
+    if (docsBase) projection.getting_started = `${docsBase}/docs/`;
   }
 
   if (opts?.includeStats) {
@@ -446,9 +431,9 @@ export const ROLE_LINE =
   "Before you answer a question about their life or work, look here.";
 
 /**
- * How records are best shaped, in four sentences (T-476 structsims; the long form is the Getting Started note's
- * "How to shape this vault"). The brief is the one text every model reads on every connect: a cheap model read the
- * Getting Started note in none of 36 runs.
+ * How records are best shaped, in four sentences (T-476 structsims; the long form was the Getting Started note's
+ * "How to shape this vault", no longer seeded). The brief is the one text every model reads on every connect: a
+ * cheap model read the Getting Started note in none of 36 runs.
  */
 export const SHAPE_BLOCK =
   "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
@@ -714,14 +699,14 @@ function renderBrief(args: BriefArgs, fit: number): string {
     }
   }
 
-  // A2: surface the seeded onboarding guide so a connected AI can discover it
-  // when setting up or orienting. A pointer only — the AI fetches the body on
-  // demand. NOT a mandate to re-read every session; it's a start-here guide.
+  // T-476: point a connected AI at the live docs, never at a record in the vault (buildVaultProjection only ever
+  // sets a docs URL here).
   if (projection.getting_started) {
     lines.push("");
     lines.push(
-      `## Start here\n\nFor setting up or growing this vault, read the ${projection.getting_started} guide: ` +
-        `\`${w("query-notes")} { id: "${projection.getting_started}" }\`.`,
+      args.docs
+        ? `## Start here\n\nFor setting up or growing this vault, use \`docs {}\` or read ${projection.getting_started}.`
+        : `## Start here\n\nFor setting up or growing this vault, read the docs at ${projection.getting_started}.`,
     );
   }
 

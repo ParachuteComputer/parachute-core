@@ -1,7 +1,7 @@
 {
   "package": "@openparachute/applet-host",
-  "version": "0.1.0",
-  "source": "ParachuteComputer/parachute@0311036",
-  "bytes": 1846653,
-  "sha256": "a75b8f62bcac198a66b168b24673d58c1ccd24e113c2b8294a136ef699988a01"
+  "version": "0.2.0",
+  "source": "ParachuteComputer/parachute@6b6f9a8",
+  "bytes": 1978507,
+  "sha256": "3a492b6102ef8a2fafea58f83e6a8790945014c29389bc7c250d8e5d511399d5"
 }

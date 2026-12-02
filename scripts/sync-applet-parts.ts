@@ -26,7 +26,7 @@ export function forCore(md: string): string {
     .replace(/^!\[[^\]]*\]\([^)]*\)\n+/gm, "")
     // how a part is added to the kit is for whoever changes the app, not for an AI building an applet
     .replace(/^## Adding a part\n[\s\S]*?(?=^## |(?![\s\S]))/m, "")
-    .replace(/\]\((?!https?:|#)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
+    .replace(/\]\((?!https?:|#|\/)([^)#]+)(#[^)]*)?\)/g, (_m, p: string, h = "") => `](${blob(p)}${h})`)
     .trim() + "\n";
 }
 

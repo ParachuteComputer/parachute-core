@@ -1,24 +1,13 @@
 /**
- * Seed the default packs on vault creation.
+ * Opt-in onboarding pack seeding (`welcome` + `getting-started`).
  *
- * A freshly-created vault gets the `welcome` pack (the five-guide welcome ring
- * + the `capture` / `guide` / `pinned` tags the Notes surface expects) and
- * the `getting-started` pack (the AI-legible start-here doctrine) — so the
- * first minute shows a small living graph, and a connected AI can read the
- * guide and help the operator set the vault up.
+ * Since T-476, new vaults start empty on both Cloud and a box: the welcome
+ * lives in the app's empty state, and the connect-time brief / `getting_started`
+ * pointer point at the live docs at parachute.computer. These helpers stay
+ * available for explicit opt-in callers and `add-pack <name>` tests.
  *
- * The `surface-starter` pack is deliberately NOT part of the default seed
- * (ratified 2026-07-02): it's added on demand via
- * `parachute-vault add-pack surface-starter` or a console affordance.
- *
- * IDEMPOTENT + create-time only: each note is written ONLY when absent (tag
- * upserts converge on the same rows). A re-init, restart, or re-run never
- * clobbers a note the operator/AI has since edited. Existing vaults are
- * unaffected — this runs on the create path, not as a sweep over existing
- * vaults.
- *
- * Best-effort + non-fatal: seeding must NEVER fail a vault create. Any error
- * is caught and logged; the vault is still usable without the starter content.
+ * IDEMPOTENT: each note is written ONLY when absent (tag upserts converge on
+ * the same rows). A re-run never clobbers a note the operator/AI has edited.
  *
  * Pack contents live in core/src/seed-packs.ts (shared with the cloud vault).
  */
