@@ -7,6 +7,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **The `docs` tool says what an applet is (T-476; Aaron, 12-01: "it didnt understand what I meant by applet").** Its
+  description ends "An applet is a screen in their Parachute app: `build/make-an-applet`." Asked to make a task list
+  "an applet", Claude in claude.ai made a chat artifact and called it a desktop app. With the tools and no brief (a
+  client that never shows its model the instructions), Sonnet made an artifact in 7 of 10 runs and Opus in 1 of 10;
+  with the sentence, 0 of 20. With the brief served, both were and stay 10/10 (contracts/evals/applet-word). The writer
+  tool list is 3,983 tokens of its 4,000.
 - **The MCP App door serves folder applets (T-476).** An applet whose main record imports its own files (`./name`,
   `./name.css` in `<path>/`) is read as the app's `readFiles` reads it, approved by the app's `compositeHash`, and served
   as payload v2 (`files: [{id, extension, code}]`). The kept view is applet-host 0.2.0, which reads v2. Applets of one
