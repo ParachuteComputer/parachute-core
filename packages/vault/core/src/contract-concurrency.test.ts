@@ -138,7 +138,7 @@ describe("contract: body revision (if_body_rev)", () => {
     expect((await store.getNote(note.id))!.content).toBe("transcript\nline 1\nline 2\n");
 
     // a no-op write with a stale body_rev is refused too (the probe path)
-    await expect(store.updateNote(note.id, { if_body_rev: rev })).rejects.toBeInstanceOf(BodyConflictError);
+    await expect(store.updateNote(note.id, { if_body_rev: rev, skipUpdatedAt: true })).rejects.toBeInstanceOf(BodyConflictError);
 
     const ok = await store.updateNote(note.id, { content: "transcript\nline 1\nLINE 2\n", if_body_rev: bodyRevision(machine.content) });
     expect(ok.content).toBe("transcript\nline 1\nLINE 2\n");
