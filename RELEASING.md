@@ -71,7 +71,8 @@ only with a 0.8.x release.
    (OIDC). Provenance is added because the repository is public.
 5. `tag-record` tags `v<version>` (kept if the GitHub release already made it).
 
-To cut a prerelease (it no longer publishes, above, but a stable still needs one on npm): a PR that bumps `version` in `package.json`, `packages/cli/package.json`,
+To cut a prerelease (it no longer publishes, above, so a new 0.8.x stable is blocked until Aaron decides how 0.8 fixes
+ship): a PR that bumps `version` in `package.json`, `packages/cli/package.json`,
 `packages/hub/package.json` and `packages/vault/package.json` (and those lines in `bun.lock`) to the next `0.8.x-pre.N`,
 CI green, merged. All four carry core's version because the hub and the vault report their own: `/health`,
 `parachute status` and the vault's service card read them. A test in `scripts/release-plan.test.ts` goes red on a PR that
