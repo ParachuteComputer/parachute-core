@@ -149,3 +149,28 @@ describe("update-record's links.add", () => {
     expect(r).toMatchObject({ error_type: "invalid_query", field: "links.add.0" });
   });
 });
+
+describe("fields given as JSON text (T-476, Agent Building Night)", () => {
+  const text = (o: unknown) => JSON.stringify(o);
+  test("create, update and the query filter read JSON text holding an object as that object", async () => {
+    const v = vault();
+    const a = (await v.call("create-record", { path: "Tasks/A", fields: text({ status: "open", due: "2026-12-05" }) })) as { id: string; fields: unknown };
+    expect(a.fields).toEqual({ status: "open", due: "2026-12-05" });
+    const u = (await v.call("update-record", { id: a.id, force: true, fields: text({ status: "done" }) })) as { fields: unknown };
+    expect(u.fields).toEqual({ status: "done", due: "2026-12-05" });
+    const n = (await v.call("update-record", { id: a.id, force: true, fields: null, append: "x" })) as { fields: unknown };
+    expect(n.fields).toEqual({ status: "done", due: "2026-12-05" });
+    const e = (await v.call("update-record", { id: a.id, force: true, fields: "", append: "y" })) as { fields: unknown };
+    expect(e.fields).toEqual({ status: "done", due: "2026-12-05" });
+    const q = (await v.call("query-records", { fields: text({ status: "done" }) })) as unknown[];
+    expect(q.length).toBe(1);
+  });
+  test("any other shape is refused before a write", async () => {
+    for (const fields of ["xy", "[1]", 5, [1], true]) {
+      const v = vault();
+      const r = await refusal(v.call("create-record", { path: "Tasks/A", fields }));
+      expect(r).toMatchObject({ error_type: "invalid_query", field: "fields" });
+      expect(v.count()).toBe(0);
+    }
+  });
+});
