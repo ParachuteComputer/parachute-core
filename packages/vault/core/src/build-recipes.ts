@@ -164,7 +164,7 @@ this vault or declined the first call; say so on the page.
 export const APPLET_EXAMPLE_CODE = `import { useEffect, useState } from "react";
 import { Empty, Field, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
 
-type Task = { id: string; path: string; updatedAt: string; fields?: { status?: string; due?: string } };
+type Task = { id: string; path: string; updatedAt: string | null; fields?: { status?: string; due?: string } };
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[] | null>(null);
@@ -242,9 +242,10 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 
 | They ask for | Build it with |
 |---|---|
-| a status tag, a coloured label, a pill | The status as a word: a row's \`aside\` ("Active"), or \`under\` for the one that wants them ("Overdue"). The kit has no pill, and colour alone never carries meaning. |
-| big numbers, a dashboard | \`<div className="pa-grid">\` of a few \`<Card title="Overdue">\`, the figure inside; then the \`List\`. |
-| a progress bar | Words (\`aside: "3 of 5"\`) and \`<Days inline counts={…} />\` in the row's \`meta\`. The kit has no bar. |
+| a status tag, a coloured label, a pill | \`<Tag>Active</Tag>\` in a row's \`meta\` or \`aside\`; \`<Tag wants>Overdue</Tag>\` for the one that wants them. A tag is always a word: colour alone never carries meaning. |
+| big numbers, a dashboard | \`<div className="pa-grid">\` of a few \`<Figure label="Overdue" value={1} />\`; then the \`List\`. |
+| a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, with the numbers in words beside it (\`<Row quiet>\`). A run of days is \`<Days counts={…} />\`. |
+| two things on one line, a word at each end | \`<Row>\` (\`quiet\` for the small line under a title). Never a flex box of your own. |
 | a board, kanban, columns | \`<Page wide>\`, a \`pa-grid\`, one \`List\` per column; a row's \`onPress\` opens a \`Drawer\` that moves it. |
 | a grid of cards | A \`pa-grid\` of \`Card\`s for a few things; rows of many things are a \`List\`. |
 | a detail panel, a popup | \`Drawer\`. |
@@ -351,11 +352,31 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
 | \`<Card title>\`, \`<Tabs label tabs current onChange />\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`) |
+| \`<Figure label value note? />\`, \`<Tag wants?>\`, \`<Meter value of label />\`, \`<Row quiet?>\` | a figure that matters; a status as a word; how far along; things on one line (level 12: give the record \`"needs": 12\`) |
 | \`toast(text, { error? })\` | a short word after an action |
 | \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
 
 These are the ones most applets need. Every part (\`Drawer\`, \`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`
 and the rest), with its props: ${links.parts}. A part or prop that isn't there doesn't exist; don't guess.
+
+## Your own parts, and big applets
+
+- **A part of your own, used in one applet:** a small component in the same file, on the theme's variables (below).
+- **The same part in a second applet:** make it a component, a record of its own tagged \`component\`
+  (\`fields.component: { contract: 1, id, name, glyph? }\`, its code in \`body\`, extension \`tsx\`), in the same vault as
+  the applets that use it. An applet imports it by its id, as it imports a part: \`import SeedOrder from
+  "component:seed-order"\`. The app shows the person their own components on its Parts page, each with that line. A
+  component imports no other component.
+- **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Applets/Reading\`); its files
+  sit beside it, each a record in the folder named after it, with no tags (\`Applets/Reading/shelf\`, extension \`tsx\`;
+  \`Applets/Reading/styles\`, extension \`css\`), and nothing else is kept in the folder. The main record imports them by path: \`import { Shelf } from
+  "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
+  deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
+  other files, never a component. Give the record \`"needs": 13\`. A change to any file is a change to the applet: the
+  card asks again, and lists the files. It opens in the Parachute app, not yet in an AI's chat (the MCP App view
+  carries one record's code): keep an applet the person opens there to one record.
+- **A part many people's applets need** goes into the kit itself, by the app's own steps ("Adding a part" in the app's
+  [COMPONENTS.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/COMPONENTS.md#adding-a-part)). Say so to the person rather than drawing it by hand in every applet.
 
 ${appletLook(links)}
 ## A whole one
@@ -419,9 +440,9 @@ export const APPLET_RECIPE = appletRecipe(DOCS_APPLET_LINKS);
 
 /** A dashboard: three figures, every project by stage, and a drawer that changes one. */
 export const PROJECTS_EXAMPLE_CODE = `import { useEffect, useState } from "react";
-import { Card, Drawer, Empty, Fields, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
+import { Drawer, Empty, Fields, Figure, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
 
-type Project = { id: string; path: string; updatedAt: string; fields?: { stage?: string; due?: string; budget?: number; client?: string } };
+type Project = { id: string; path: string; updatedAt: string | null; fields?: { stage?: string; due?: string; budget?: number; client?: string } };
 const STAGES = ["idea", "doing", "done"];
 const LABEL: Record<string, string> = { idea: "Ideas", doing: "In progress", done: "Done" };
 const name = (p: Project) => p.path.replace("Projects/", "");
@@ -458,11 +479,10 @@ export default function Projects() {
   };
   return (
     <Page title="Projects" onRefresh={load} wide>
-      <style>{\`.figure { margin: 0; font: var(--title-weight) var(--fs-title)/1.1 var(--display); font-variant-numeric: tabular-nums; }\`}</style>
       <div className="pa-grid">
-        <Card title="In progress"><p className="figure">{doing.length}</p></Card>
-        <Card title="Overdue"><p className="figure">{projects.filter(late).length}</p></Card>
-        <Card title="Budget in progress"><p className="figure">{budget.toLocaleString()}</p></Card>
+        <Figure label="In progress" value={doing.length} />
+        <Figure label="Overdue" value={projects.filter(late).length} />
+        <Figure label="Budget in progress" value={budget.toLocaleString()} />
       </div>
       {projects.length === 0 ? <Empty>No projects yet. Ask your AI to add one.</Empty>
         : <div className="pa-grid">
@@ -569,7 +589,7 @@ export const PROJECTS_EXAMPLE = {
         }
       ]
     },
-    "needs": 4
+    "needs": 12
   },
   body: PROJECTS_EXAMPLE_CODE
 } as const;
@@ -616,7 +636,7 @@ export const RUNS_EXAMPLE = {
 /** The examples an AI is handed, in order: what each shows, its record, its code. */
 export const APPLET_EXAMPLES_LIST = [
   { title: "A list you add to and tick", shows: "the plain shape: read, a line to add, a row that ticks. `Page`, `Field`, `List`, `Empty`, `Loading`, `Problem`, `toast`, `when`. No CSS.", record: APPLET_EXAMPLE, code: APPLET_EXAMPLE_CODE },
-  { title: "A dashboard with a drawer", shows: "figures in `Card`s on a `pa-grid`, a `List` per stage, a status as a word (`under: \"Overdue\"`), today as a date, and a `Drawer` with `Fields` that changes the record. One rule of CSS, on the theme's variables, for the large figure.", record: PROJECTS_EXAMPLE, code: PROJECTS_EXAMPLE_CODE },
+  { title: "A dashboard with a drawer", shows: "figures (`Figure`) on a `pa-grid`, a `List` per stage, a status as a word (`under: \"Overdue\"`), today as a date, and a `Drawer` with `Fields` that changes the record. No CSS.", record: PROJECTS_EXAMPLE, code: PROJECTS_EXAMPLE_CODE },
   { title: "A form that logs a record", shows: "`Fields` as a form (a date, a number, a choice) held as state until the `Button` saves it as a new record; a total in the page's `kicker`; records ordered by a field. No CSS.", record: RUNS_EXAMPLE, code: RUNS_EXAMPLE_CODE },
 ] as const;
 

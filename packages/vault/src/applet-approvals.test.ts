@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { approvedCode, checkApproval, codeHash, importsComponents, soundEvent, soundOnce, type Subject } from "./applet-approvals.ts";
+import { approvedCode, checkApproval, codeHash, importsComponents, importsFiles, soundEvent, soundOnce, type Subject } from "./applet-approvals.ts";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 function key() { const sk = randomBytes(32); return { sk, pub: hex(schnorr.getPublicKey(sk)) }; }
@@ -71,6 +71,11 @@ describe("an applet runs in Claude only on the person's approval of this exact c
     // read without parsing: an import named only in a comment is refused too, the safe side
     expect(importsComponents(`// import X from "component:x"`)).toBe(true);
     expect(importsComponents(`import { vault } from "parachute";`)).toBe(false);
+  });
+  test("an applet of several files isn't offered either (this door serves one record's code; its hash covers every file)", () => {
+    expect(importsFiles(`import { Shelf } from "./shelf";`)).toBe(true);
+    expect(importsFiles(`import "./styles.css";`)).toBe(true);
+    expect(importsFiles(`import { vault } from "parachute";\nimport Events from "component:events";`)).toBe(false);
   });
   test("the code hash is the app's: html bare, tsx and jsx by kind", () => {
     const h = createHash("sha256").update(CODE).digest("hex");
