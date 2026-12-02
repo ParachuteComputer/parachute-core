@@ -7,11 +7,39 @@ the wire-level detail.
 
 ## Unreleased
 
+**Fields an AI keeps on a record stay fields.** Some AI apps send a record's `fields` as JSON text instead of an
+object. Parachute stored that text as the record's fields, so a new type got no fields, a type that had fields failed
+with `internal_error`, and an update split the text into one field per character; Claude then wrote status, due date
+and priority into each task's text, where they can't be filtered or sorted. Now JSON text holding an object is read as
+that object on `create-record` and `update-record` (one record or a batch), and any other shape is refused with
+`invalid_query` before anything is written (packages/vault/docs/contracts/fields-are-an-object.md).
+
+**A folder applet opens in Claude.** An applet of several records (its main record imports `./shelf` and
+`./styles.css` from its own folder: the app's level 13) is offered through the MCP App door when you approved it with
+all its files, and its view carries the files and runs them as the app does. A change to any file asks again, as in
+the app. Applets of one record go exactly as before.
+
+**A new vault starts empty.** No welcome guides, no Getting Started note, no tags: the app's empty state does the
+welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
+docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.
+Vaults you already have keep their notes. The guides are still there if you want them: `parachute-vault add-pack
+welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` are still accepted; with this vault
+module they make the same vault as without them.
+
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
 as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
 Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
 is still granted only by that tick.
+
+**What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
+it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
+things, the app's level 12; an applet of several files is level 13); says how a part of the person's own is shared, as a component record that applets in the
+same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
+path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
+The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
+applet's hash covers every file (as with an applet that imports a component).
+Where the look table sends an AI to one of the four parts, it says the record then needs `"needs": 12` (#215).
 
 ## 0.9.0-pre.3
 
@@ -33,7 +61,7 @@ type, make a tag a type, or set the vault's description: those names and that de
 connect. Your own AI still grows your vault on a normal connection. The brief an AI is given when it connects now
 shows every type and field name as plain words on one line, shows your description on one line and at most 2,000
 characters of it (`vault-info` still returns all of it), and says that record text and names are data, not
-instructions. It points an AI at your Getting Started note only while nobody but you has written it. A description
+instructions. It points an AI at the docs, never at a note in your vault. A description
 you wrote in several paragraphs reads as one from now on. If a guest set your vault's
 description before this release, change it with an admin connection. On a box, the `member` role now means this for
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the

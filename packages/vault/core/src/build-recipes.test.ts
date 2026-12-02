@@ -30,6 +30,24 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_RECIPE).not.toMatch(/\]\(applet-[\w-]+\.md\)/);
   });
 
+  test("the recipe says how a person's own part is shared (a component) and how a big applet is several files", () => {
+    expect(APPLET_RECIPE).toContain("## Your own parts, and big applets");
+    expect(APPLET_RECIPE).toMatch(/import SeedOrder from\s+"component:seed-order"/);
+    expect(APPLET_RECIPE).toMatch(/import \{ Shelf \} from\s+"\.\/shelf"/);
+    const own = APPLET_RECIPE.slice(APPLET_RECIPE.indexOf("## Your own parts, and big applets"), APPLET_RECIPE.indexOf("## A whole one"));
+    // a folder needs the level that reads one, and its limits are the app's (src/applet/imports.ts MAX_FILES)
+    expect(own).toMatch(/"needs": 13/);
+    expect(own).toMatch(/24 files at most/);
+    // the new parts are named where an AI reaches for a status, a figure and progress
+    const look = appletLook(DOCS_APPLET_LINKS);
+    for (const part of ["<Tag", "<Figure", "<Meter", "<Row"]) expect(look, part).toContain(part);
+    // where it sends an AI to a level-12 part, it says what the record then needs; and no part of the kit is drawn by hand
+    expect(look).toContain('level 12: an applet that uses one gives its record `"needs": 12`');
+    expect(look).not.toMatch(/figure set large/);
+    // a Meter is drawn with its real props (value, of), never a max of its own
+    for (const m of look.matchAll(/<Meter\b[^>]*>/g)) { expect(m[0]).toMatch(/\bof=/); expect(m[0]).not.toMatch(/\bmax=/); }
+  });
+
   test("the recipe says what to build each common ask with, and to leave the look to the person", () => {
     const look = appletLook(DOCS_APPLET_LINKS);
     expect(APPLET_RECIPE).toContain(look);
@@ -57,9 +75,11 @@ describe("the applet recipe's parts and examples", () => {
       expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");
     }
     // nothing for the page's editors, and no picture an AI can't see
-    expect(APPLET_PARTS).not.toMatch(/<!--|!\[/);
-    // links to the app's other files open
-    for (const m of APPLET_PARTS.matchAll(/\]\(([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
+    expect(APPLET_PARTS).not.toMatch(/<!--|^!\[/m);
+    // an address inside the vault (a picture's /api/storage/…) is left as it is, not made a link into the app's docs
+    expect(APPLET_PARTS).not.toContain("docs//");
+    // links to the app's other files open (an address inside the vault, /api/…, is not a file of the app's)
+    for (const m of APPLET_PARTS.matchAll(/\]\((?!\/)([^)#]+)[^)]*\)/g)) expect(m[1]!, m[0]).toMatch(/^https:\/\/github\.com\/ParachuteComputer\/parachute\/blob\//);
   });
 
   test("each example is a whole applet record, and uses only parts the catalogue has", () => {
@@ -78,6 +98,8 @@ describe("the applet recipe's parts and examples", () => {
       const folders = e.record.fields.applet.access.flatMap((a) => a.allow.map((r) => r.path));
       for (const m of e.code.matchAll(/pathPrefix:\s*"([^"]+)"/g)) expect(folders, e.title).toContain(m[1]!);
       expect(page).toContain(e.code);
+      // a part of level 12 (Figure, Tag, Meter, Row) needs a record that asks for it, or an older app breaks instead of asking to update
+      if (partsIn(e.code).some((n) => ["Figure", "Tag", "Meter", "Row"].includes(n))) expect((e.record.fields as { needs?: number }).needs ?? 0, e.title).toBeGreaterThanOrEqual(12);
     }
     // what the recipe forbids, its examples don't do
     for (const e of APPLET_EXAMPLES_LIST) expect(e.code, e.title).not.toMatch(/<(?:button|input|select|textarea|ul|ol|a|h1|main)[\s>]|#[0-9a-f]{3,8}\b|getFullYear|toISOString|toLocaleDateString|Intl\./);

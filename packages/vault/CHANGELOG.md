@@ -13,6 +13,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   client that never shows its model the instructions), Sonnet made an artifact in 7 of 10 runs and Opus in 1 of 10;
   with the sentence, 0 of 20. With the brief served, both were and stay 10/10 (contracts/evals/applet-word). The writer
   tool list is 3,983 tokens of its 4,000.
+- **The MCP App door serves folder applets (T-476).** An applet whose main record imports its own files (`./name`,
+  `./name.css` in `<path>/`) is read as the app's `readFiles` reads it, approved by the app's `compositeHash`, and served
+  as payload v2 (`files: [{id, extension, code}]`). The kept view is applet-host 0.2.0, which reads v2. Applets of one
+  record keep payload v1, byte for byte. `importsFiles` is gone; `applet-approvals.ts` has the app's `filesOf`,
+  `fileModule` and `compositeHash`.
+- **New vaults start empty (T-476).** `create`, first boot and the hub's `POST /account/vaults` seed no packs; every
+  pack is opt-in through `add-pack`. `vault-info`'s `getting_started` is the docs URL (`https://parachute.computer/docs/`,
+  or the box's docs origin; absent when docs are off) instead of the Getting Started note's path, and the brief's
+  "Start here" points there. `buildVaultProjection`'s `reader` option is ignored. The welcome pack's Connect your AI
+  note links the docs instead of `[[Getting Started]]`.
 - **A line edit sees every body change (core #200).** A `lines`/`find` read and every edit reply carry `body_rev`
   (the first 16 hex of the body's SHA-256, computed on read, nothing stored). An edit by line number needs `if_body_rev`
   (428 without it; `force` and `if_updated_at` don't cover it) and is refused 409 `conflict` (`current_body_rev`,

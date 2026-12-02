@@ -4,8 +4,8 @@
 //   1. a member (someone the owner let in to write) adds records and uses the types the vault has, and may not set the
 //      vault's description, define a type, add a field, describe a type or make a tag a type, over MCP or REST; a
 //      record of theirs that names a type nobody defined is refused, and their records declare no fields, now or at
-//      the owner's next write; and once a member has written the Getting Started guide, the owner's brief no longer
-//      sends an AI to read it;
+//      the owner's next write; and even if a member creates a note named "Getting Started", the owner's brief
+//      points at the live docs, never at a record;
 //   2. the owner's own write connection still grows the vault (grow.test.ts holds the whole rule);
 //   3. whatever a name or the description holds, it reaches the brief as plain words on its own line: no line breaks,
 //      no heading, cut to a length that fits a real name;
@@ -119,14 +119,17 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
       expect((Array.isArray(skills) ? skills : skills.records).map((r: any) => [r.path, r.body])).toEqual([["Skills/log-it", "File it under Log/ with type log."]]);
       await admin.call("delete-record", { id: skill.id });
 
-      // the guide the brief sends an AI to read: once a member has written it, the owner's brief points nowhere
+      // the brief's Start here points at the live docs, never at a record (T-476): even if a member creates a note
+      // named "Getting Started", the owner's brief never sends an AI to read it
       const ownersBrief = async () => {
         const c = await open("write");
         try { return c.client.getInstructions() ?? ""; } finally { await c.close(); }
       };
-      expect(await ownersBrief()).toContain("## Start here");
-      await bo.call("update-record", { id: "Getting Started", body: PLANT, force: true });
-      expect(await ownersBrief()).not.toContain("## Start here");
+      const planted = await bo.call("create-record", { path: "Getting Started", body: PLANT });
+      expect(planted?.id ?? planted?.path, "the member's Getting Started note was made").toBeTruthy();
+      const startHere = (await ownersBrief()).split("## Start here")[1]?.split("\n## ")[0] ?? "";
+      expect(startHere).toMatch(/https?:\/\/\S+\/docs\//);
+      expect(startHere).not.toMatch(/getting started/i);
 
       const types = (await admin.call("list-types", {})) as { types?: { name: string }[] } | { name: string }[];
       const names = JSON.stringify(types);

@@ -132,9 +132,10 @@ describe("MCP tool crash → one server log line (audit L6-02)", () => {
   test("a crash in a write tool logs one line, and the argument values never reach the log", async () => {
     expect((await callTool("create-note", { content: "x", path: `p/${MARKER}` })).result?.isError).toBeFalsy();
     const from = output.length;
-    // update-note with metadata null still throws a real TypeError (#175). create-note's tags as an object did until
-    // #173, which refuses wrong create shapes before writing.
-    const body = await callTool("update-note", { id: `p/${MARKER}`, content: MARKER, metadata: null, force: true });
+    // update-note with `notes` as text still throws a real TypeError (`batch.map`, core #212). metadata null did until
+    // #211 (null is nothing to set); create-note's tags as an object did until #173. When #212 refuses this shape too,
+    // this test needs another real crash.
+    const body = await callTool("update-note", { notes: MARKER, force: true });
     expect(body.result?.isError).toBe(true);
     const lines = await crashLinesSince(from, 1);
     expect(lines).toHaveLength(1);
