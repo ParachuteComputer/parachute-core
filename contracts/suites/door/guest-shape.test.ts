@@ -125,10 +125,11 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
         const c = await open("write");
         try { return c.client.getInstructions() ?? ""; } finally { await c.close(); }
       };
-      await bo.call("create-record", { path: "Getting Started", body: PLANT });
-      const briefAfterMember = await ownersBrief();
-      expect(briefAfterMember).toContain("## Start here");
-      expect(briefAfterMember).not.toContain('id: "Getting Started"');
+      const planted = await bo.call("create-record", { path: "Getting Started", body: PLANT });
+      expect(planted?.id ?? planted?.path, "the member's Getting Started note was made").toBeTruthy();
+      const startHere = (await ownersBrief()).split("## Start here")[1]?.split("\n## ")[0] ?? "";
+      expect(startHere).toMatch(/https?:\/\/\S+\/docs\//);
+      expect(startHere).not.toMatch(/getting started/i);
 
       const types = (await admin.call("list-types", {})) as { types?: { name: string }[] } | { name: string }[];
       const names = JSON.stringify(types);

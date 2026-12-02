@@ -148,7 +148,8 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
         const brief = c.client.getInstructions() ?? "";
         expect(brief).toContain("## Start here");
         expect(brief).toContain(info.getting_started);
-        expect(brief).not.toContain('id: "Getting Started"');
+        const startHere = brief.split("## Start here")[1]?.split("\n## ")[0] ?? "";
+        expect(startHere).not.toMatch(/getting started|query-notes/i);
       } finally {
         await c.close();
       }

@@ -88,7 +88,7 @@
  *   /account/vaults/<name>/brief  (GET/PUT)    → what the person says of a vault for their AI: one line and
  *                                                whether it is their main vault (vault-words.ts, T-476)
  *   /account/vaults               (GET/POST)   → list / create vault (create returns vault_token;
- *                                                {bare: true} → no welcome notes, T-414)
+ *                                                {bare: true} → no notes, T-414; the default since T-476)
  *   /account/vaults/<name>/rename (POST)       → rename (host-admin)
  *   /account/vaults/<name>        (DELETE)     → teardown (wraps /vaults/<name> cascade)
  *   /account/vaults/<name>/token  (POST)       → per-vault scoped token mint

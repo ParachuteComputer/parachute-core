@@ -11,8 +11,8 @@ the wire-level detail.
 welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
 docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.
 Vaults you already have keep their notes. The guides are still there if you want them: `parachute-vault add-pack
-welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` still work and now make the
-same vault as without them.
+welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` are still accepted; with this vault
+module they make the same vault as without them.
 
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
