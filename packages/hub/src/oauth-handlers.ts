@@ -2390,22 +2390,6 @@ function buildAuthorizeReturnUrl(params: AuthorizeFormParams): string {
   return `${u.pathname}${u.search}`;
 }
 
-/** The authorize request a consent page was drawn for, hub-relative, marked so the page says nothing was ticked. */
-function authorizePathAgain(p: AuthorizeFormParams): string {
-  const q = new URLSearchParams({
-    client_id: p.clientId,
-    redirect_uri: p.redirectUri,
-    response_type: p.responseType,
-    scope: p.scope,
-    code_challenge: p.codeChallenge,
-    code_challenge_method: p.codeChallengeMethod,
-  });
-  if (p.state) q.set("state", p.state);
-  if (p.resource) q.set("resource", p.resource);
-  q.set("nothing_ticked", "1");
-  return `/oauth/authorize?${q}`;
-}
-
 async function handleConsentSubmit(
   db: Database,
   req: Request,
@@ -2559,8 +2543,10 @@ async function handleConsentSubmit(
     // a choice to decline, it is a box not yet ticked. Parachute's app asks for one vault's admin alone when the person
     // presses Manage, and sending it away denied left Manage unusable. The same page comes back, saying nothing was
     // ticked; nothing is granted until the person ticks.
-    if (String(form.get("drawn_unticked") ?? "") === "1" && extraScopes.length === 0) {
-      return new Response(null, { status: 303, headers: { location: authorizePathAgain(paramsFromForm(form)) } });
+    if (String(form.get("drawn_unticked") ?? "") === "1") {
+      // the request as the page was drawn for it (the form's own params; GET narrows them again), marked for the banner
+      const again = `${buildAuthorizeReturnUrl(paramsFromForm(form))}&nothing_ticked=1`;
+      return new Response(null, { status: 303, headers: { location: again } });
     }
     return oauthErrorRedirect(
       params.redirectUri,

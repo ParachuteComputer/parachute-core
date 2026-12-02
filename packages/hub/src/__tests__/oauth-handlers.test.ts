@@ -13000,6 +13000,7 @@ describe("consent as a browser submits it: what is unticked is not granted (T-47
     expect(back.origin + back.pathname).toBe(`${ISSUER}/oauth/authorize`);
     expect(back.searchParams.get("scope")).toBe("vault:work:admin");
     expect(back.searchParams.get("nothing_ticked")).toBe("1");
+    expect(back.searchParams.get("resource")).toBe(MCP);
   });
   test("Manage: admin alone, Approve as drawn, the page again says nothing was ticked; ticked, it grants admin", async () => {
     const { db, cleanup } = await makeDb();
