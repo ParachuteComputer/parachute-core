@@ -426,19 +426,25 @@ describe("applySeedPack — tag description preservation on re-apply (Aaron-rati
   });
 });
 
-describe("vault-info / projection pointer (A2)", () => {
-  test("projection carries getting_started when the note exists", async () => {
-    // Absent before seeding → no pointer.
-    const before = buildVaultProjection(db);
-    expect(before.getting_started).toBeUndefined();
+describe("vault-info / projection pointer (T-476 live docs)", () => {
+  test("projection carries live docs URL as getting_started even on an empty vault, and omits it when docs are off", async () => {
+    const empty = buildVaultProjection(db);
+    expect(empty.getting_started).toBe("https://parachute.computer/docs/");
 
+    const custom = buildVaultProjection(db, { docsOrigin: "https://docs.example/p/" });
+    expect(custom.getting_started).toBe("https://docs.example/p/docs/");
+
+    const disabled = buildVaultProjection(db, { docsOrigin: null });
+    expect(disabled.getting_started).toBeUndefined();
+
+    // Even if a Getting Started note exists (e.g. an older vault or add-pack),
+    // getting_started still points to the live docs rather than the note.
     await seedOnboardingNotes(store);
     const after = buildVaultProjection(db);
-    expect(after.getting_started).toBe(GETTING_STARTED_PATH);
+    expect(after.getting_started).toBe("https://parachute.computer/docs/");
   });
 
-  test("connect-time markdown brief steers the AI to read Getting Started first", async () => {
-    await seedOnboardingNotes(store);
+  test("connect-time markdown brief steers the AI to the live docs (and docs tool when listed)", async () => {
     const projection = buildVaultProjection(db, { includeStats: true });
     const md = projectionToMarkdown({
       vaultName: "fresh",
@@ -447,19 +453,26 @@ describe("vault-info / projection pointer (A2)", () => {
     });
 
     expect(md).toContain("## Start here");
-    expect(md).toContain(GETTING_STARTED_PATH);
-    // It's a POINTER, not the embedded body — the fetch command appears, the
-    // note's distinctive body copy does not.
-    expect(md).toContain(`query-notes { id: "${GETTING_STARTED_PATH}" }`);
-    expect(md).not.toContain("Adapt this note");
-  });
+    expect(md).toContain("https://parachute.computer/docs/");
+    expect(md).not.toContain(`query-notes { id: "${GETTING_STARTED_PATH}" }`);
 
-  test("no Start-here block on a vault without the guide (back-compat)", async () => {
-    const projection = buildVaultProjection(db, { includeStats: true });
-    const md = projectionToMarkdown({
-      vaultName: "legacy",
+    const withDocsTool = projectionToMarkdown({
+      vaultName: "fresh",
       description: null,
       projection,
+      docs: { origin: "https://parachute.computer", version: "0.9.0" },
+    });
+    expect(withDocsTool).toContain("## Start here");
+    expect(withDocsTool).toContain("use `docs {}` or read https://parachute.computer/docs/.");
+  });
+
+  test("no Start-here block when docs are disabled (docsOrigin: null)", async () => {
+    const projection = buildVaultProjection(db, { includeStats: true, docsOrigin: null });
+    const md = projectionToMarkdown({
+      vaultName: "offline",
+      description: null,
+      projection,
+      docs: null,
     });
     expect(md).not.toContain("## Start here");
   });

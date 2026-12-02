@@ -149,9 +149,12 @@
         "cloud",
         "personal"
       ],
+      "releases": [
+        "0.8"
+      ],
       "status": "drift",
-      "owner": "audit L1-08: one seed in the engine",
-      "why": "A new vault holds the same starter notes on every door. A box also declares a `capture` type; cloud doesn't."
+      "owner": "0.8 only: from 0.9 new vaults start empty on every door (T-476)",
+      "why": "On 0.8 a new vault holds the starter notes on every door, and a box also declares a `capture` type while cloud doesn't. From 0.9 new vaults start empty (0 notes, 0 tags) on every door."
     },
     {
       "id": "plan-caps-in-vault-info",

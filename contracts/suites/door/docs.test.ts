@@ -6,7 +6,7 @@
 // These runs have no network (the candidate's sandbox), so the pages come from the copy built into Parachute: the same
 // words the site's fix pages start with. A run with the network reads the site instead; the checks hold either way.
 import { describe, expect, test } from "bun:test";
-import { door, fp, mcp, token } from "./_door.ts";
+import { accountToken, door, fp, mcp, mcpUrl, rest, runId, safeFetch, token } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const text = (r: any) => (r?.content ?? []).map((b: any) => b.text ?? "").join("");
@@ -116,6 +116,44 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
       }
     } finally {
       await c.close();
+    }
+  });
+
+  // T-476 (Aaron, Nov/12-01): new vaults start empty (no starter guides seeded); the AI's start-here pointer and
+  // vault-info's `getting_started` point at the live docs at parachute.computer instead of a seeded note.
+  test("a fresh vault starts with zero notes and points getting_started and Start here at the live docs", async () => {
+    const d = door();
+    const freshName = `emp${runId("v")}`.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 30);
+    const headers = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
+    const made = await safeFetch(`${d.issuer}/account/vaults`, { method: "POST", headers, body: JSON.stringify({ name: freshName }) });
+    expect(made.status).toBe(201);
+    try {
+      const notes = await rest("read", freshName).get("/notes?limit=50");
+      expect(notes.status).toBe(200);
+      expect(notes.body).toEqual([]);
+      const tags = await rest("read", freshName).get("/tags");
+      expect(tags.status).toBe(200);
+      expect(Array.isArray(tags.body) ? tags.body : tags.body?.tags ?? []).toEqual([]);
+
+      const c = await mcp("write", { url: mcpUrl(freshName), bearer: await token("write", freshName) });
+      try {
+        const info = await c.call("vault-info", {});
+        expect(info.map?.total_notes).toBe(0);
+        expect(typeof info.getting_started).toBe("string");
+        expect(info.getting_started).toMatch(/^https?:\/\/.+\/docs\/$/);
+        if (typeof info.description === "string") {
+          expect(info.description).not.toContain('read the "Getting Started" note');
+          expect(info.description).not.toContain("starter guides");
+        }
+        const brief = c.client.getInstructions() ?? "";
+        expect(brief).toContain("## Start here");
+        expect(brief).toContain(info.getting_started);
+        expect(brief).not.toContain('id: "Getting Started"');
+      } finally {
+        await c.close();
+      }
+    } finally {
+      await safeFetch(`${d.issuer}/account/vaults/${freshName}`, { method: "DELETE", headers, body: JSON.stringify({ confirm: freshName }) });
     }
   });
 });

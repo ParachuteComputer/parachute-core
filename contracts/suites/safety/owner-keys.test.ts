@@ -9,8 +9,8 @@
 //      write, never admin; `GET /account/keys` lists them with when each was last used; `DELETE
 //      /account/keys/<name>` revokes one, and the hub refuses it on the very next request (not within 60 s).
 //      A key opens its vault at its level and nothing else: not another vault, not the account door, not a mint.
-//   3. Bare vault: `POST /account/vaults {name, bare: true}` makes a vault with no notes and no tags; without
-//      `bare` the welcome guides are still seeded.
+//   3. Bare vault: `POST /account/vaults {name, bare: true}` (and since T-476, any new vault) makes a vault with no
+//      notes and no tags; `bare` must still be a boolean when supplied.
 // Red on 0.9.0 (b4a536e): no NIP-98 on /account/token, no /account/keys, `bare` ignored.
 import { beforeAll, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
@@ -215,17 +215,16 @@ describe("safety/owner-keys: bare vault", () => {
     return rest(`${s.hub}/vault/${body.name}`, r.body.vault_token);
   }
 
-  test("bare: true makes a vault with no notes and no tags; without it the guides are seeded", async () => {
-    const bare = await created({ name: `bare${id()}`, bare: true });
-    const notes = await bare.get("/notes?limit=50");
-    expect(notes.status).toBe(200);
-    expect(notes.body).toEqual([]);
-    const tags = await bare.get("/tags");
-    expect(tags.status).toBe(200);
-    expect(Array.isArray(tags.body) ? tags.body : tags.body?.tags ?? []).toEqual([]);
-
-    const seeded = await created({ name: `seed${id()}` });
-    expect((await seeded.get("/notes?limit=50")).body.length).toBeGreaterThan(0);
+  test("new vaults start empty (no notes and no tags), with or without bare: true", async () => {
+    for (const body of [{ name: `bare${id()}`, bare: true }, { name: `empty${id()}` }]) {
+      const v = await created(body);
+      const notes = await v.get("/notes?limit=50");
+      expect(notes.status).toBe(200);
+      expect(notes.body).toEqual([]);
+      const tags = await v.get("/tags");
+      expect(tags.status).toBe(200);
+      expect(Array.isArray(tags.body) ? tags.body : tags.body?.tags ?? []).toEqual([]);
+    }
   });
 
   test("bare must be a boolean", async () => {

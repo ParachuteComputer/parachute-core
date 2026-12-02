@@ -199,6 +199,7 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
   const store = getVaultStore(vaultName);
   let projection: VaultProjection;
 
+  const docsOrigin = boxDocs().origin;
   if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
     const allowed = await expandTokenTagScope(store, auth.scoped_tags);
     // vault#766: the brief's counts (stats line, map) must not include notes
@@ -208,13 +209,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
       includeStats: true,
       countScope,
       statsScope: countScope,
+      docsOrigin,
       ...(auth ? { reader: { by: auth.actor ?? null } } : {}),
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
-    // The guide pointer is for a guide nobody but this reader has written (core vault-projection.ts, T-476). The
-    // box's own local session (no auth) reads any.
-    projection = buildVaultProjection(store.db, { includeStats: true, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
+    projection = buildVaultProjection(store.db, { includeStats: true, docsOrigin, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
   }
   return projection;
 }
@@ -1363,7 +1363,7 @@ function overrideVaultInfo(
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(store.db, { includeStats, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
+    const projection = buildVaultProjection(store.db, { includeStats, docsOrigin: boxDocs().origin, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
 
     // GAP 3 / vault coordinates: surface the vault's own NAME + REST/MCP URL
     // templates so a surface-builder doesn't have to learn them from the MCP
@@ -1391,10 +1391,7 @@ function overrideVaultInfo(
       map: projection.map,
     };
 
-    // A2: surface a pointer (path, not body) to the seeded onboarding guide so
-    // any connected AI is steered to read it first. Present only when the note
-    // exists (buildVaultProjection gates on it). Older vaults without one omit
-    // the field entirely.
+    // T-476: live docs URL for orienting on this vault (omitted when docs are off).
     if (projection.getting_started) {
       result.getting_started = projection.getting_started;
     }

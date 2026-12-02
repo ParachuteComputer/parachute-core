@@ -15,8 +15,9 @@ one-command setup; one Bun server (port 1940) hosts many vaults, each its own SQ
 ## Conventions
 
 - Bun for everything (`Bun.serve`, `bun:sqlite`, `Bun.$`, `bun test`). No Node.js.
-- Bare primitives: no default tag schema — clients bring their own. A new vault gets the
-  welcome guides and Getting Started notes plus the `capture` and `guide` tags (no fields), nothing more. Opt-in seed
+- Bare primitives: no default tag schema — clients bring their own. Since T-476, a new
+  vault starts empty (0 notes, 0 tags); the welcome lives in the app's empty state and
+  `getting_started` / the connect-time brief point at the live docs at parachute.computer. Opt-in seed
   packs live in `core/src/seed-packs.ts` (`add-pack <name>`). External data packs
   use `packs add|list|remove` (see `docs/external-packs.md`); state is in each
   vault's `packs/`, migrated from legacy `modules/`. Connector/views declarations

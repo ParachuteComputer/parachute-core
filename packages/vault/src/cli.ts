@@ -1041,8 +1041,8 @@ async function cmdCreate(args: string[]) {
   // even when the server-wide `default_mirror` knob is `internal`. Parity for
   // operators who want one bare vault without flipping the global default.
   const noMirror = args.includes("--no-mirror");
-  // `--bare` (0.9.1, T-414): no welcome or guide notes, no tags — an empty vault for an app that brings its own
-  // types (Taste Arcade's reactions). The guides teach a person and their AI; an app's vault doesn't want them.
+  // `--bare` (0.9.1, T-414): kept as an explicit no-op flag for callers that pass it — since T-476 all new vaults
+  // start empty (no starter notes or tags). Still echoes `bare: true` in `--json` so hub's confirmation check passes.
   const bare = args.includes("--bare");
 
   // --- Auth opt-in (vault#442). Default = per-user OAuth, NO token minted. ---
@@ -4894,8 +4894,8 @@ interface CreateVaultOptions {
    */
   enableMirror?: boolean;
   /**
-   * Seed the welcome and getting-started packs (default true). `--bare` sets it false: the vault starts with no
-   * notes and no tags (0.9.1, T-414).
+   * Opt-in starter seeding (default false since T-476 — new vaults start empty;
+   * packs are added on demand via `parachute-vault add-pack <name>`).
    */
   seed?: boolean;
   /**
@@ -4953,15 +4953,10 @@ async function createVault(
   // row is written — vault is a pure hub resource-server post-0.5.0.
   const seedStore = getVaultStore(name);
 
-  // Seed the default packs (welcome web + capture tag, Getting Started guide)
-  // so the first minute shows a small living graph and a connected AI can read
-  // the guide and help the operator set the vault up. Surface Starter is NOT
-  // default-seeded — `parachute-vault add-pack surface-starter` adds it later.
-  // Idempotent + best-effort: only writes notes that are absent, and never
-  // fails the create. Runs BEFORE the mirror bootstrap so the seeded content
-  // lands in the initial mirror commit. See src/onboarding-seed.ts +
-  // core/src/seed-packs.ts.
-  if (opts.seed !== false) await seedOnboardingNotesBestEffort(seedStore);
+  // New vaults start empty (T-476: welcome lives in the app's empty state, docs
+  // live at parachute.computer). Starter packs remain opt-in via `add-pack <name>`
+  // or `opts.seed: true`.
+  if (opts.seed) await seedOnboardingNotesBestEffort(seedStore);
 
   // Default new vaults to an internal live mirror (local git backup of the
   // markdown projection). Backup-on-by-default; GitHub off-site backup is an
@@ -5269,7 +5264,7 @@ Setup:
 Vaults:
   parachute-vault create <name> [--json] [--no-mirror] [--bare] [--mint [--scope read|write]] [--token <bearer>]
                                            Create a new vault (--json: emit { name, token, paths, set_as_default }).
-                                           --bare: no welcome or guide notes and no tags (an app's vault).
+                                           --bare: kept for compatibility (all new vaults start empty).
                                            Default auth is per-user OAuth — NO token is minted; connect with
                                            "claude mcp add --transport http parachute-<name> <endpoint>" and sign in
                                            on first use. --mint opts into a scope-narrow hub JWT for the header-auth /

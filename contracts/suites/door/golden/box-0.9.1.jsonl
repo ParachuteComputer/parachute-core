@@ -472,8 +472,8 @@
 {"key":"rest/list.headers","value":{"cursor":false,"type":"application/json"}}
 {"key":"rest/list.item.full.shape","value":{"attachments":[],"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","links":[],"metadata":{},"path":"string","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"rest/list.item.shape","value":{"byteSize":"number","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","preview":"string","tags":[],"types":[],"updatedAt":"string"}}
-{"key":"rest/new-vault.notes","value":["Capture anything","Connect your AI","Getting Started","Tags and the graph","Welcome to your vault 🪂","Yours to keep"]}
-{"key":"rest/new-vault.tags","value":["capture","guide"]}
+{"key":"rest/new-vault.notes","value":[]}
+{"key":"rest/new-vault.tags","value":[]}
 {"key":"rest/note.batch.shape","value":[{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","tags":[],"types":[],"updatedAt":"string"}]}
 {"key":"rest/note.create.shape","value":{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{"count":"number","done":"boolean","due":"string","nested":{"a":{"b":["number"]}},"people":["string"],"status":"string"},"path":"string","tags":["string"],"types":[],"updatedAt":"string","warnings":"undefined"}}
 {"key":"rest/note.delete.shape","value":{"deleted":"boolean","id":"string"}}

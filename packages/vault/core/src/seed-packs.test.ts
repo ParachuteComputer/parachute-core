@@ -322,11 +322,14 @@ describe("getting-started pack", () => {
     expect(GETTING_STARTED_CONTENT).toContain("A type when it is one of several of a kind");
   });
 
-  test("default vault-description constants orient + tell the AI to self-replace them", () => {
+  test("default vault-description constants orient + point at live docs + tell the AI to self-replace them", () => {
     for (const d of [DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION]) {
       expect(d.length).toBeGreaterThan(100);
-      expect(d).toContain("Getting Started");
+      expect(d).toContain("https://parachute.computer/docs/");
+      expect(d).toContain("`docs`");
       expect(d).toContain("vault-info { description:"); // the self-replace instruction
+      expect(d).not.toContain('read the "Getting Started" note');
+      expect(d).not.toContain("starter guides");
     }
     expect(DEFAULT_VAULT_DESCRIPTION).toContain("brand-new");
     expect(IMPORTED_VAULT_DESCRIPTION).toContain("imported");

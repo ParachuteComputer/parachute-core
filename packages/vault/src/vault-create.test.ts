@@ -355,16 +355,15 @@ describe("vault create — services.json registration (#208)", () => {
 });
 
 /**
- * Default-pack seeding on create (originally demo-prep Workstream A — A1/A3;
- * reshaped for named seed packs).
+ * Fresh-vault state on create (T-476: Aaron, Nov/12-01).
  *
- * A freshly-created vault must contain the `welcome` pack (the five-guide
- * welcome ring + the capture/guide tags) and the `getting-started`
- * guide — and NOT the `surface-starter` pack, which is opt-in via `add-pack`
- * (ratified 2026-07-02). Idempotent + best-effort: the seed never fails a
- * create and never clobbers an edited note.
+ * A freshly-created vault starts empty — 0 notes and 0 tags — on both Cloud
+ * and a box. The welcome lives in the app's empty state, and the connect-time
+ * brief / `getting_started` pointer point at the live docs at
+ * parachute.computer. Packs (`welcome`, `getting-started`, `surface-starter`,
+ * `starter-ontology`) remain opt-in via `parachute-vault add-pack <name>`.
  */
-describe("vault create — default pack seeding (welcome + getting-started)", () => {
+describe("vault create — new vaults start empty (T-476)", () => {
   /** Read all (path, content) rows from a created vault's SQLite DB. */
   function readNotes(name: string): { path: string | null; content: string }[] {
     const dbPath = join(home, "vault", "data", name, "vault.db");
@@ -391,44 +390,25 @@ describe("vault create — default pack seeding (welcome + getting-started)", ()
     }
   }
 
-  test("create seeds the welcome web + Getting Started — and NOT Surface Starter", () => {
-    const { exitCode } = runCli(["create", "guided", "--json"], {
+  test("create makes an empty vault with 0 notes and 0 tags", () => {
+    const { exitCode } = runCli(["create", "fresh", "--json"], {
       PARACHUTE_HOME: home,
     });
     expect(exitCode).toBe(0);
 
-    const notes = readNotes("guided");
-    const gs = notes.find((n) => n.path === "Getting Started");
-    const welcome = notes.find((n) => n.path === "Welcome to your vault 🪂");
-    const captureAnything = notes.find((n) => n.path === "Capture anything");
-    const tagsGraph = notes.find((n) => n.path === "Tags and the graph");
-    const connectAi = notes.find((n) => n.path === "Connect your AI");
-    const yoursToKeep = notes.find((n) => n.path === "Yours to keep");
-    expect(gs).toBeDefined();
-    expect(welcome).toBeDefined();
-    expect(captureAnything).toBeDefined();
-    expect(tagsGraph).toBeDefined();
-    expect(connectAi).toBeDefined();
-    expect(yoursToKeep).toBeDefined();
-    expect(gs!.content).toContain("# Getting Started");
-    // Surface Starter is out of the default seed — no note, no dangling link.
-    expect(notes.find((n) => n.path === "Surface Starter")).toBeUndefined();
-    expect(gs!.content).not.toContain("[[Surface Starter]]");
-    expect(gs!.content).not.toMatch(/surface/i);
-
-    // The capture tag Notes requires arrives with the welcome pack, alongside
-    // the guide (skill-file) tag — and nothing else (fresh-vault seed = 6 notes:
-    // the 5-guide ring + Getting Started. The retired capture/text + capture/voice
-    // subtypes and the vestigial #pinned seed are no longer seeded).
-    expect(readTagNames("guided").sort()).toEqual(["capture", "guide"]);
-    expect(notes).toHaveLength(6);
+    expect(readNotes("fresh")).toEqual([]);
+    expect(readTagNames("fresh")).toEqual([]);
   });
 
-  test("seeding doesn't break --json stdout (notes seeded silently)", () => {
-    const { stdout } = runCli(["create", "jsonclean", "--json"], {
+  test("--bare flag is accepted for compatibility and echoes bare: true in --json", () => {
+    const { exitCode, stdout } = runCli(["create", "jsonclean", "--bare", "--json"], {
       PARACHUTE_HOME: home,
     });
-    expect(() => JSON.parse(stdout.trim())).not.toThrow();
+    expect(exitCode).toBe(0);
+    const parsed = JSON.parse(stdout.trim());
+    expect(parsed.bare).toBe(true);
+    expect(readNotes("jsonclean")).toEqual([]);
+    expect(readTagNames("jsonclean")).toEqual([]);
   });
 });
 
