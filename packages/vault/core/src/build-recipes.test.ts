@@ -41,6 +41,9 @@ describe("the applet recipe's parts and examples", () => {
     // the new parts are named where an AI reaches for a status, a figure and progress
     const look = appletLook(DOCS_APPLET_LINKS);
     for (const part of ["<Tag", "<Figure", "<Meter", "<Row"]) expect(look, part).toContain(part);
+    // where it sends an AI to a level-12 part, it says what the record then needs; and no part of the kit is drawn by hand
+    expect(look).toContain('level 12: an applet that uses one gives its record `"needs": 12`');
+    expect(look).not.toMatch(/figure set large/);
     // a Meter is drawn with its real props (value, of), never a max of its own
     for (const m of look.matchAll(/<Meter\b[^>]*>/g)) { expect(m[0]).toMatch(/\bof=/); expect(m[0]).not.toMatch(/\bmax=/); }
   });

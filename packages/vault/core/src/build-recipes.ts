@@ -242,7 +242,7 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 
 | They ask for | Build it with |
 |---|---|
-| a status tag, a coloured label, a pill | \`<Tag>Active</Tag>\` in a row's \`meta\` or \`aside\`; \`<Tag wants>Overdue</Tag>\` for the one that wants them. A tag is always a word: colour alone never carries meaning. |
+| a status tag, a coloured label, a pill | \`<Tag>Active</Tag>\` in a row's \`meta\` or \`aside\`; \`<Tag wants>Overdue</Tag>\` for the one that wants them, or \`under: "Overdue"\` across the foot of a row that wants them as a whole. A tag is always a word: colour alone never carries meaning. |
 | big numbers, a dashboard | \`<div className="pa-grid">\` of a few \`<Figure label="Overdue" value={1} />\`; then the \`List\`. |
 | a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, with the numbers in words beside it (\`<Row quiet>\`). A run of days is \`<Days counts={…} />\`. |
 | two things on one line, a word at each end | \`<Row>\` (\`quiet\` for the small line under a title). Never a flex box of your own. |
@@ -254,6 +254,9 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 | a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
 | tabs, filters | \`Tabs\`. |
 | "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variables on \`body\` (under this table), and restyle nothing by hand. |
+
+\`Tag\`, \`Figure\`, \`Meter\` and \`Row\` are the app's level 12: an applet that uses one gives its record \`"needs": 12\`,
+so an older app asks the person to update instead of breaking.
 
 One applet's own colour, when the person asks for it: the theme's variables on \`body\`, in your one \`<style>\`, a
 plain value first and then one each for light and dark. \`--primary\` is the main button and what wants the person;
@@ -271,7 +274,7 @@ Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field hold
 \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,
 \`toISOString().slice\`, \`toLocaleDateString\` or \`Intl\`.
 
-When no part draws it (a chart, a map, a figure set large): a small component of your own in the same file, with one
+When no part draws it (a chart, a map): a small component of your own in the same file, with one
 \`<style>\` on the theme's variables and nothing else. Colours \`var(--bg)\`, \`--surface\`, \`--text\`, \`--muted\`,
 \`--line\`, \`--accent\`, \`--danger\`, \`--primary\`; text sizes \`var(--fs-title)\`, \`--fs-head\`, \`--fs-lead\`,
 \`--fs-body\`, \`--fs-small\`, \`--fs-label\`; space \`var(--pad)\`, \`var(--gap)\`; rules \`var(--line-row)\`,

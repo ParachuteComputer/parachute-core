@@ -27,6 +27,7 @@ same vault import by `component:<id>`; and says how a big applet is a folder of 
 path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
 The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
 applet's hash covers every file (as with an applet that imports a component).
+Where the look table sends an AI to one of the four parts, it says the record then needs `"needs": 12` (#215).
 
 ## 0.9.0-pre.3
 
