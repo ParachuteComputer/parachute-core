@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { approvedCode, checkApproval, codeHash, importsComponents, importsFiles, soundEvent, soundOnce, type Subject } from "./applet-approvals.ts";
+import { approvedCode, checkApproval, codeHash, compositeHash, fileModule, filesOf, importsComponents, plainFile, soundEvent, soundOnce, type Subject } from "./applet-approvals.ts";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 function key() { const sk = randomBytes(32); return { sk, pub: hex(schnorr.getPublicKey(sk)) }; }
@@ -72,10 +72,17 @@ describe("an applet runs in Claude only on the person's approval of this exact c
     expect(importsComponents(`// import X from "component:x"`)).toBe(true);
     expect(importsComponents(`import { vault } from "parachute";`)).toBe(false);
   });
-  test("an applet of several files isn't offered either (this door serves one record's code; its hash covers every file)", () => {
-    expect(importsFiles(`import { Shelf } from "./shelf";`)).toBe(true);
-    expect(importsFiles(`import "./styles.css";`)).toBe(true);
-    expect(importsFiles(`import { vault } from "parachute";\nimport Events from "component:events";`)).toBe(false);
+  test("a folder applet's files and hash are the app's (imports.ts filesOf, fileModule, compositeHash)", () => {
+    const main = `import { Shelf } from "./shelf";\nimport "./styles.css";\n// import "./not-this"\nexport default () => <Shelf />;`;
+    const shelf = `export const Shelf = () => <p className="shelf">ok</p>;`;
+    const css = `.shelf { color: red; }`;
+    expect(filesOf(main)).toEqual(["./shelf", "./styles.css"]);
+    expect(filesOf(`const s = "from './x'"; import { a } from "parachute";`)).toEqual([]);
+    expect(["./shelf", "./styles.css", "../up", "./a/b", "./Shelf", "./x.tsx"].map(plainFile)).toEqual([true, true, false, false, false, false]);
+    // the value the app's own code gives for these three records (computed with ParachuteComputer/parachute imports.ts)
+    const imports = [{ id: "./shelf", hash: codeHash("tsx", fileModule(false, shelf)) }, { id: "./styles.css", hash: codeHash("tsx", fileModule(true, css)) }];
+    expect(compositeHash("tsx", main, imports)).toBe("tsx:59b54007a05bb6cd65cfb8cc9251bbdfbe7a899f8a8abd14c7186eb5d045598b");
+    expect(compositeHash("tsx", main, [...imports].reverse())).toBe(compositeHash("tsx", main, imports));
   });
   test("the code hash is the app's: html bare, tsx and jsx by kind", () => {
     const h = createHash("sha256").update(CODE).digest("hex");

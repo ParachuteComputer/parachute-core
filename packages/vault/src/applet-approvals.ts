@@ -51,9 +51,43 @@ export const codeHash = (kind: CodeKind, source: string): string => (kind === "h
 /** Whether a module imports a component (`from "component:<id>"`, `import "component:<id>"`, `import("component:…")`). */
 export const importsComponents = (source: string): boolean => /\b(?:from|import)\s*\(?\s*["']component:/.test(source);
 
-/** Whether a module imports a file of its own applet (`from "./shelf"`, `import "./styles.css"`): an applet of several
- *  files (the app's level 13), whose hash covers every file. This door serves one record's code, so it isn't offered. */
-export const importsFiles = (source: string): boolean => /\b(?:from|import)\s*\(?\s*["']\.\//.test(source);
+// An applet's own files (the app's level 13: src/applet/imports.ts, resolveImports.ts `readFiles`). A big applet is a
+// folder of records: its main record (`Applets/Reading`, tagged applet) imports the records beside it in
+// `Applets/Reading/` by path: `import { Shelf } from "./shelf"` (TSX or JSX) and `import "./styles.css"` (its own CSS).
+// Its code hash covers every file (`compositeHash`), so the door reads them as the app reads them, byte for byte.
+
+export const MAX_FILES = 24;
+/** How many records a folder is read for (the app's FOLDER_READ): a page this full means more is in there. */
+export const FOLDER_READ = 200;
+const FILE = /^\.\/[a-z0-9][a-z0-9-]{0,39}(?:\.css)?$/;
+
+/** Each quoted string (not a template) that follows `prefix` (a regex source), in order, past comments and strings
+ *  (the app's imports.ts `stringsAfter`). */
+export function stringsAfter(code: string, prefix: string): string[] {
+  const out: string[] = [];
+  const token = new RegExp(String.raw`(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|(${prefix})?("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\x60(?:\\.|[^\x60\\])*\x60)`, "g");
+  for (const m of code.matchAll(token)) {
+    if (m[1] || !m[2] || m[3]![0] === "`") continue;
+    out.push(m[3]!.slice(1, -1));
+  }
+  return out;
+}
+const IMPORT_PREFIX = String.raw`\bfrom\s*|\bimport\s*\(?\s*`;
+/** The component ids a module imports, as the app reads them (imports.ts `importsOf`). */
+export const componentImports = (code: string): string[] => [...new Set(stringsAfter(code, IMPORT_PREFIX).filter((s) => s.startsWith("component:")).map((s) => s.slice(10)))];
+/** The files of its own a module imports (`./name`, `./name.css`, or any relative path, for the caller to refuse). */
+export const filesOf = (code: string): string[] => [...new Set(stringsAfter(code, IMPORT_PREFIX).filter((s) => s.startsWith(".")))];
+export const plainFile = (spec: string): boolean => FILE.test(spec);
+/** A file's name in its folder: `./shelf` is `shelf`, `./styles.css` is `styles`. */
+export const fileName = (spec: string): string => spec.slice(2).replace(/\.css$/, "");
+/** The folder an applet's own files sit in: its record's path, `/` after it. */
+export const filesFolder = (path: string): string => `${path.replace(/\.(tsx|jsx|html?)$/i, "")}/`;
+/** A file's module as the frame runs it: TSX or JSX as written; CSS as a module that adds its sheet once. */
+export const fileModule = (css: boolean, body: string): string => (css ? `const sheet = document.createElement("style");\nsheet.textContent = ${JSON.stringify(body)};\ndocument.head.appendChild(sheet);\n` : body);
+/** The code hash of an applet with what it imports (imports.ts `compositeHash`): `<kind>:` + SHA-256 of its source and
+ *  each `id=hash`, sorted. */
+export const compositeHash = (kind: "tsx" | "jsx", source: string, imports: readonly { id: string; hash: string }[]): string =>
+  `${kind}:${sha256Hex(`${source}\n\u0000imports\n${imports.map((i) => `${i.id}=${i.hash}`).sort().join("\n")}`)}`;
 
 /** `d` as the app writes it: hub|vault|record. */
 export const dOf = (s: Subject) => `${s.hub}|${s.vault}|${s.record}`;

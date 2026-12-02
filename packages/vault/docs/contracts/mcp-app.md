@@ -27,7 +27,10 @@ applet"; "the view ships as a versioned package"). Code: `src/mcp-app.ts`, `src/
 - `resources/list` names each `ui://parachute/applet/<id>`; `resources/read` answers it as `text/html;profile=mcp-app`
   (`_meta.ui.prefersBorder: false`, no CSP domains: the view loads nothing from elsewhere), the view with the applet in
   it: `<script type="application/json" id="parachute-applet">{v: 1, vault, record: {id, path, extension, tags,
-  fields}, code, approval: {code, scope, subject, vaults?, at, device?}}</script>`. An applet not offered: a JSON-RPC `-32602 No resource`.
+  fields}, code, approval: {code, scope, subject, vaults?, at, device?}}</script>`. A folder applet (below) goes as
+  `{v: 2, …, code, files: [{id, extension, code}], approval}`: v1 with its own files, each as its record holds it
+  (`id` `./shelf` or `./styles.css`, `extension` `tsx`, `jsx` or `css`), in the order the app reads them; the view
+  checks the hash over all of them again. An applet not offered: a JSON-RPC `-32602 No resource`.
 
 Everything is read through the door's own `query-records`, so it is what the caller's key may read. A caller with no
 approved applets sees the door as before, plus (2025) the `resources` capability with an empty list; on 2026-07-28
@@ -50,6 +53,15 @@ the newest approval for it that counts approves its code as it is now. An approv
 The newest that counts decides (a taking back wins a tie); it must approve, with `code` equal to `<kind>:<sha256 of the
 code>` (HTML: the bare hash), the app's `codeHash`. Not offered: code changed since, an applet nobody approved, one
 approved by another key, one taken back, one that imports components (their code is in other records).
+
+A **folder applet** (the app's level 13: a TSX or JSX main record that imports `./name` or `./name.css`) is read as the
+app reads it (`resolveImports.ts` `readFiles`): each file it, or one of its files, imports, from the records directly in
+`<its path>/` that aren't tagged applet or component; a TSX or JSX record for `./name`, a CSS one for `./name.css`. Its
+code hash is the app's `compositeHash`: `<kind>:` and the sha256 of its code, `\n\0imports\n` and each
+`<import>=<file's hash>` sorted, a file's hash being `codeHash` of its module (CSS as a module that adds its sheet). So a
+change to any file is changed code. Not offered: a missing file, one of the wrong kind, a file that imports a
+component, an import that isn't a plain `./name` (`../`, a deeper path), more than 24 files, or a folder of 200 records
+or more.
 
 The asks' hash (`scope`) is computed from what a device reads into the record, with the app's own code: the view
 checks it (it runs the app's `readApplet` and `asksOf` on the record and the approval's subject and pick) and refuses
