@@ -13,6 +13,14 @@ as drawn sent the app away with "every requested scope was declined". Now, when 
 Approve with nothing ticked draws the page again saying nothing was ticked; tick the vault's admin and Approve. Admin
 is still granted only by that tick.
 
+**What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
+it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
+things, the app's level 12; an applet of several files is level 13); says how a part of the person's own is shared, as a component record that applets in the
+same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
+path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
+The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
+applet's hash covers every file (as with an applet that imports a component).
+
 ## 0.9.0-pre.3
 
 No schema number moves (hub.db stays 24, the vault's schema 32): the vault's new `key_names` table is additive, so going
@@ -26,14 +34,6 @@ and edit replies now return `body_rev`, a short SHA-256 revision of the stored b
 edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
 conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
 webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#200).
-
-**What an AI building an applet is told grows with the kit (#207).** The recipe names the four new parts for what
-it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` for progress, `Row` for a line of
-things, the app's level 12; an applet of several files is level 13); says how a part of the person's own is shared, as a component record that applets in the
-same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
-path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
-The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
-applet's hash covers every file (as with an applet that imports a component).
 
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
