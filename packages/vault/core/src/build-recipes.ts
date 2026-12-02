@@ -352,7 +352,7 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
 | \`<Card title>\`, \`<Tabs label tabs current onChange />\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`) |
-| \`<Figure label value note? />\`, \`<Tag wants?>\`, \`<Meter value of label />\`, \`<Row quiet?>\` | a figure that matters; a status as a word; how far along; things on one line (level 10: give the record \`"needs": 10\`) |
+| \`<Figure label value note? />\`, \`<Tag wants?>\`, \`<Meter value of label />\`, \`<Row quiet?>\` | a figure that matters; a status as a word; how far along; things on one line (level 12: give the record \`"needs": 12\`) |
 | \`toast(text, { error? })\` | a short word after an action |
 | \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
 
@@ -372,7 +372,7 @@ and the rest), with its props: ${links.parts}. A part or prop that isn't there d
   \`Applets/Reading/styles\`, extension \`css\`, no tags). The main record imports them by path: \`import { Shelf } from
   "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
   deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
-  other files, never a component. Give the record \`"needs": 10\`. A change to any file is a change to the applet: the
+  other files, never a component. Give the record \`"needs": 13\`. A change to any file is a change to the applet: the
   card asks again, and lists the files.
 - **A part many people's applets need** goes into the kit itself, by the app's own steps (the catalogue's "Adding a
   part"). Say so to the person rather than drawing it by hand in every applet.
@@ -585,7 +585,7 @@ export const PROJECTS_EXAMPLE = {
         }
       ]
     },
-    "needs": 10
+    "needs": 12
   },
   body: PROJECTS_EXAMPLE_CODE
 } as const;

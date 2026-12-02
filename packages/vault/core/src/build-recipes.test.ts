@@ -36,7 +36,7 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_RECIPE).toMatch(/import \{ Shelf \} from\s+"\.\/shelf"/);
     const own = APPLET_RECIPE.slice(APPLET_RECIPE.indexOf("## Your own parts, and big applets"), APPLET_RECIPE.indexOf("## A whole one"));
     // a folder needs the level that reads one, and its limits are the app's (src/applet/imports.ts MAX_FILES)
-    expect(own).toMatch(/"needs": 10/);
+    expect(own).toMatch(/"needs": 13/);
     expect(own).toMatch(/24 files at most/);
     // the new parts are named where an AI reaches for a status, a figure and progress
     const look = appletLook(DOCS_APPLET_LINKS);
@@ -95,8 +95,8 @@ describe("the applet recipe's parts and examples", () => {
       const folders = e.record.fields.applet.access.flatMap((a) => a.allow.map((r) => r.path));
       for (const m of e.code.matchAll(/pathPrefix:\s*"([^"]+)"/g)) expect(folders, e.title).toContain(m[1]!);
       expect(page).toContain(e.code);
-      // a part of level 10 (Figure, Tag, Meter, Row) needs a record that asks for it, or an older app breaks instead of asking to update
-      if (partsIn(e.code).some((n) => ["Figure", "Tag", "Meter", "Row"].includes(n))) expect((e.record.fields as { needs?: number }).needs ?? 0, e.title).toBeGreaterThanOrEqual(10);
+      // a part of level 12 (Figure, Tag, Meter, Row) needs a record that asks for it, or an older app breaks instead of asking to update
+      if (partsIn(e.code).some((n) => ["Figure", "Tag", "Meter", "Row"].includes(n))) expect((e.record.fields as { needs?: number }).needs ?? 0, e.title).toBeGreaterThanOrEqual(12);
     }
     // what the recipe forbids, its examples don't do
     for (const e of APPLET_EXAMPLES_LIST) expect(e.code, e.title).not.toMatch(/<(?:button|input|select|textarea|ul|ol|a|h1|main)[\s>]|#[0-9a-f]{3,8}\b|getFullYear|toISOString|toLocaleDateString|Intl\./);
