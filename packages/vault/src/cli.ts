@@ -1120,7 +1120,6 @@ async function cmdCreate(args: string[]) {
   const wasFirst = listVaults().length === 0;
   const credential = await createVault(name, {
     ...(noMirror ? { enableMirror: false } : {}),
-    ...(bare ? { seed: false } : {}),
     ...(mintVerb ? { mintVerb } : {}),
   });
 

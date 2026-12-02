@@ -201,9 +201,10 @@ describe("seedOnboardingNotes — default packs (welcome + getting-started)", ()
     expect(await outbound(tags!.id)).toContain(connectAi!.id);
     const connectOut = await outbound(connectAi!.id);
     expect(connectOut).toContain(yours!.id);
-    // Connect your AI also links the AI-facing Getting Started note (seeded by
-    // the getting-started pack) — the ring's cross-link resolves, no dangle.
-    expect(connectOut).toContain(gs!.id);
+    // T-476: Connect your AI points at the live docs, not at the Getting Started
+    // note (a separate opt-in pack), so the welcome pack alone leaves no dangle.
+    expect(connectOut).not.toContain(gs!.id);
+    expect(connectAi!.content).toContain("https://parachute.computer/docs/");
     expect(await outbound(yours!.id)).toContain(welcome!.id);
 
     // Getting Started mentions the surface-starter PACK — not a wikilink to a

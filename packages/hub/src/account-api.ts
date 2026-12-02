@@ -424,7 +424,7 @@ export async function handleAccountListVaults(
 interface NameBody {
   ok: true;
   name: string;
-  /** `bare: true` (0.9.1, T-414). Since T-476 every new vault starts empty, so it changes nothing; still accepted. */
+  /** `bare: true` (0.9.1, T-414). Since T-476 every new vault starts empty either way; the hub still passes `--bare` and checks the CLI honoured it. */
   bare: boolean;
 }
 interface BodyErr {

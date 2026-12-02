@@ -7,6 +7,13 @@ the wire-level detail.
 
 ## Unreleased
 
+**A new vault starts empty.** No welcome guides, no Getting Started note, no tags: the app's empty state does the
+welcoming, and the docs live once at https://parachute.computer/docs/. `vault-info`'s `getting_started` is now that
+docs address (it was the path of the Getting Started note), and the brief's "Start here" points there, on every vault.
+Vaults you already have keep their notes. The guides are still there if you want them: `parachute-vault add-pack
+welcome` (or `getting-started`). `bare: true` on `POST /account/vaults` and `create --bare` still work and now make the
+same vault as without them.
+
 **Manage in Parachute's app works again.** Pressing Manage (Vault › Sharing › Show them all) asks the hub for that
 vault's admin alone. Since 0.9.0-pre.3 the consent page draws admin unticked for every app (#166), so pressing Approve
 as drawn sent the app away with "every requested scope was declined". Now, when nothing on the page started ticked,
@@ -33,7 +40,7 @@ type, make a tag a type, or set the vault's description: those names and that de
 connect. Your own AI still grows your vault on a normal connection. The brief an AI is given when it connects now
 shows every type and field name as plain words on one line, shows your description on one line and at most 2,000
 characters of it (`vault-info` still returns all of it), and says that record text and names are data, not
-instructions. It points an AI at your Getting Started note only while nobody but you has written it. A description
+instructions. It points an AI at the docs, never at a note in your vault. A description
 you wrote in several paragraphs reads as one from now on. If a guest set your vault's
 description before this release, change it with an admin connection. On a box, the `member` role now means this for
 everyone who holds it, an agent you gave it to as well: give your own AI `write`. Found by a security review of the

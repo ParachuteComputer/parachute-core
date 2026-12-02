@@ -202,8 +202,8 @@ export function buildVaultProjection(
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
     statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /**
-     * Kept for caller compatibility; no longer needed for `getting_started`, which
-     * now points at the live docs rather than a record in the vault (T-476).
+     * Ignored since T-476 (`getting_started` is a docs URL, never a record a member could write). Kept only so
+     * parachute-cloud's caller still typechecks until its pin moves past this; remove it then.
      */
     reader?: { by: string | null } | null;
     /**
@@ -431,9 +431,9 @@ export const ROLE_LINE =
   "Before you answer a question about their life or work, look here.";
 
 /**
- * How records are best shaped, in four sentences (T-476 structsims; the long form is the Getting Started note's
- * "How to shape this vault"). The brief is the one text every model reads on every connect: a cheap model read the
- * Getting Started note in none of 36 runs.
+ * How records are best shaped, in four sentences (T-476 structsims; the long form was the Getting Started note's
+ * "How to shape this vault", no longer seeded). The brief is the one text every model reads on every connect: a
+ * cheap model read the Getting Started note in none of 36 runs.
  */
 export const SHAPE_BLOCK =
   "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
@@ -699,18 +699,14 @@ function renderBrief(args: BriefArgs, fit: number): string {
     }
   }
 
-  // T-476: point a connected AI at the live docs (or a custom path if a caller
-  // passed one directly). A pointer only — never a seeded note body.
+  // T-476: point a connected AI at the live docs, never at a record in the vault (buildVaultProjection only ever
+  // sets a docs URL here).
   if (projection.getting_started) {
-    const docsStart = /^https?:\/\//i.test(projection.getting_started);
     lines.push("");
     lines.push(
-      docsStart
-        ? args.docs
-          ? `## Start here\n\nFor setting up or growing this vault, use \`docs {}\` or read ${projection.getting_started}.`
-          : `## Start here\n\nFor setting up or growing this vault, read the docs at ${projection.getting_started}.`
-        : `## Start here\n\nFor setting up or growing this vault, read the ${projection.getting_started} guide: ` +
-            `\`${w("query-notes")} { id: "${projection.getting_started}" }\`.`,
+      args.docs
+        ? `## Start here\n\nFor setting up or growing this vault, use \`docs {}\` or read ${projection.getting_started}.`
+        : `## Start here\n\nFor setting up or growing this vault, read the docs at ${projection.getting_started}.`,
     );
   }
 

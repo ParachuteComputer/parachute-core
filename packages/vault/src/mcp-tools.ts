@@ -210,11 +210,10 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
       countScope,
       statsScope: countScope,
       docsOrigin,
-      ...(auth ? { reader: { by: auth.actor ?? null } } : {}),
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
-    projection = buildVaultProjection(store.db, { includeStats: true, docsOrigin, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
+    projection = buildVaultProjection(store.db, { includeStats: true, docsOrigin });
   }
   return projection;
 }
@@ -1363,7 +1362,7 @@ function overrideVaultInfo(
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
-    const projection = buildVaultProjection(store.db, { includeStats, docsOrigin: boxDocs().origin, ...(auth ? { reader: { by: auth.actor ?? null } } : {}) });
+    const projection = buildVaultProjection(store.db, { includeStats, docsOrigin: boxDocs().origin });
 
     // GAP 3 / vault coordinates: surface the vault's own NAME + REST/MCP URL
     // templates so a surface-builder doesn't have to learn them from the MCP

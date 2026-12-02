@@ -232,9 +232,9 @@ describe("the vault itself", () => {
     const tags = await rest("read", d.otherVault).get("/tags");
     const startingTags = tags.body.map((t: any) => t.name).sort();
     fp("rest/new-vault.tags", startingTags);
-    // T-476 (Aaron, Nov/12-01): 0.9 vaults start empty (no starter notes or tags); the welcome lives in the app's
-    // empty state and the docs live at parachute.computer.
-    if (d.release.startsWith("0.9")) {
+    // T-476 (Aaron, Nov/12-01): from 0.9.1 vaults start empty (no starter notes or tags); the welcome lives in the
+    // app's empty state and the docs live at parachute.computer. 0.8 and 0.9.0 still seed (their kept goldens).
+    if (d.release !== "0.8" && d.release !== "0.9") {
       expect(startingNotes).toEqual([]);
       expect(startingTags).toEqual([]);
     }

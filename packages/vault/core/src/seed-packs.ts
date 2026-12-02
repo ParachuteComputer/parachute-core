@@ -45,6 +45,9 @@
 
 import type { Store, TagFieldSchema } from "./types.ts";
 
+/** The live docs a pack points at instead of the Getting Started note (T-476). */
+const DOCS_URL = "https://parachute.computer/docs/";
+
 // ---------------------------------------------------------------------------
 // Default vault descriptions — the single source of truth
 // ---------------------------------------------------------------------------
@@ -56,8 +59,9 @@ import type { Store, TagFieldSchema } from "./types.ts";
  * do one small real thing, and — once real structure lands — REPLACE this text
  * with a current picture of the vault.
  *
- * Exported as the single source of truth; the runtimes consume it directly. Not
- * wired into `applySeedPack` here — a description is vault metadata, not a pack note.
+ * Cloud's vault sets it on a new vault; a box leaves a new vault's description
+ * blank. type-write.ts reads it to know starter text a write connection may
+ * replace. Not wired into `applySeedPack` — a description is vault metadata.
  */
 export const DEFAULT_VAULT_DESCRIPTION =
   'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
@@ -166,8 +170,7 @@ export const YOURS_TO_KEEP_PATH = "Yours to keep";
  * anything, Tags and the graph, Connect your AI, Yours to keep — plus the
  * `capture` / `guide` tags. The guides are ordinary notes tagged `#guide`
  * (the vault's skill-file tag). They form a
- * small linked web (Welcome → all four; the rest chain 2→3→4→5→1; Connect
- * your AI also links the AI-facing [[Getting Started]]) so the graph view
+ * small linked web (Welcome → all four; the rest chain 2→3→4→5→1) so the graph view
  * shows a connected structure from minute one. Deletable like anything else.
  *
  * These five bodies are the ratified guides (already live at
@@ -189,9 +192,9 @@ export function welcomePack(opts: { consoleOrigin?: string } = {}): SeedPack {
     tags: [...NOTES_REQUIRED_TAGS, GUIDE_TAG],
     // `[[wikilinks]]` resolve by note path — pending links auto-resolve when
     // the target is created, so order only affects how briefly a link sits
-    // unresolved during the seed. Every [[target]] here resolves to a note the
-    // default seed writes (the four siblings + [[Getting Started]] from the
-    // getting-started pack) — no dangling links on a fresh vault.
+    // unresolved during the seed. Every [[target]] here resolves to a note this
+    // pack writes, so the pack added on its own leaves no dangling link (T-476:
+    // it no longer links Getting Started, which is a separate opt-in pack).
     notes: [
       {
         path: WELCOME_PATH,
@@ -271,14 +274,13 @@ Claude, ChatGPT, Claude Code, Cursor, or an agent you build. ${consoleLine}
 
 Once you're connected, try:
 
-- "Read the Getting Started note and help me set this vault up."
+- "Read the Parachute docs and help me set this vault up."
 - "What did I want to write about?"
 - "Tag my untagged notes."
 
 Your AI sees what you see — the same notes, links, and tags — and what it
-writes lands here, as notes you can read, edit, or delete. There's even a note
-in this vault written for it: [[${GETTING_STARTED_PATH}]], the vault-design brief your
-AI reads so you don't have to.
+writes lands here, as notes you can read, edit, or delete. The docs it reads
+to help you set things up live at ${DOCS_URL}.
 
 One memory, shared with every AI you choose to connect. That's the point.
 

@@ -145,7 +145,7 @@ describe("welcome pack — the five-guide ring", () => {
     ]);
   });
 
-  test("the link web: welcome → all four; 2→3→4→5→1; connect → Getting Started", () => {
+  test("the link web: welcome → all four; 2→3→4→5→1; connect → the docs", () => {
     const pack = welcomePack();
 
     // Welcome wikilinks to all four siblings.
@@ -173,15 +173,16 @@ describe("welcome pack — the five-guide ring", () => {
       WELCOME_PATH,
     );
 
-    // Connect your AI points the human at the AI-facing Getting Started note.
-    expect(wikilinkTargets(noteAt(pack, CONNECT_AI_PATH).content)).toContain(
+    // T-476: each pack is opt-in on its own, so Connect your AI points at the
+    // live docs, not at the Getting Started note of another pack.
+    expect(wikilinkTargets(noteAt(pack, CONNECT_AI_PATH).content)).not.toContain(
       GETTING_STARTED_PATH,
     );
+    expect(noteAt(pack, CONNECT_AI_PATH).content).toContain("https://parachute.computer/docs/");
   });
 
-  test("NO dangling wikilinks across the default seed (welcome + getting-started)", () => {
-    // Both packs auto-seed on create, so every [[target]] across their notes
-    // must resolve to a note one of them writes — including [[Getting Started]].
+  test("NO dangling wikilinks across welcome + getting-started added together", () => {
+    // Every [[target]] across their notes resolves to a note one of them writes.
     const seededPaths = new Set<string>([
       ...welcomePack().notes.map((n) => n.path),
       ...GETTING_STARTED_PACK.notes.map((n) => n.path),
@@ -192,6 +193,13 @@ describe("welcome pack — the five-guide ring", () => {
           expect(seededPaths.has(target)).toBe(true);
         }
       }
+    }
+  });
+
+  test("the welcome pack added on its own leaves no dangling wikilink (T-476: every pack is opt-in)", () => {
+    const own = new Set(welcomePack().notes.map((n) => n.path));
+    for (const note of welcomePack().notes) {
+      for (const target of wikilinkTargets(note.content)) expect(own.has(target)).toBe(true);
     }
   });
 

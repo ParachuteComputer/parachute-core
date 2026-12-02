@@ -121,7 +121,7 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
 
   // T-476 (Aaron, Nov/12-01): new vaults start empty (no starter guides seeded); the AI's start-here pointer and
   // vault-info's `getting_started` point at the live docs at parachute.computer instead of a seeded note.
-  test("a fresh vault starts with zero notes and points getting_started and Start here at the live docs", async () => {
+  test.skipIf(door().release === "0.9")("a fresh vault starts with zero notes and points getting_started and Start here at the live docs", async () => {
     const d = door();
     const freshName = `emp${runId("v")}`.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 30);
     const headers = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
