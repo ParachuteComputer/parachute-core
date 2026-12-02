@@ -438,7 +438,7 @@ describe.skipIf(!is09 || door().kind !== "box")("a line edit sees a machine body
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      async fetch(req) {
+      fetch: async (req) => {
         const payload = (await req.json()) as { note?: { content?: string } };
         arriveResolve();
         await release;
