@@ -373,7 +373,8 @@ and the rest), with its props: ${links.parts}. A part or prop that isn't there d
   "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
   deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
   other files, never a component. Give the record \`"needs": 13\`. A change to any file is a change to the applet: the
-  card asks again, and lists the files.
+  card asks again, and lists the files. It opens in the Parachute app, not yet in an AI's chat (the MCP App view
+  carries one record's code): keep an applet the person opens there to one record.
 - **A part many people's applets need** goes into the kit itself, by the app's own steps (the catalogue's "Adding a
   part"). Say so to the person rather than drawing it by hand in every applet.
 

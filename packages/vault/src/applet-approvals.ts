@@ -51,6 +51,10 @@ export const codeHash = (kind: CodeKind, source: string): string => (kind === "h
 /** Whether a module imports a component (`from "component:<id>"`, `import "component:<id>"`, `import("component:…")`). */
 export const importsComponents = (source: string): boolean => /\b(?:from|import)\s*\(?\s*["']component:/.test(source);
 
+/** Whether a module imports a file of its own applet (`from "./shelf"`, `import "./styles.css"`): an applet of several
+ *  files (the app's level 13), whose hash covers every file. This door serves one record's code, so it isn't offered. */
+export const importsFiles = (source: string): boolean => /\b(?:from|import)\s*\(?\s*["']\.\//.test(source);
+
 /** `d` as the app writes it: hub|vault|record. */
 export const dOf = (s: Subject) => `${s.hub}|${s.vault}|${s.record}`;
 

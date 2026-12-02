@@ -18,6 +18,8 @@ it used to draw by hand (`Figure` for big numbers, `Tag` for a status, `Meter` f
 things, the app's level 12; an applet of several files is level 13); says how a part of the person's own is shared, as a component record that applets in the
 same vault import by `component:<id>`; and says how a big applet is a folder of records, its files imported by
 path (`./shelf`, `./styles.css`). The dashboard example draws its figures with `Figure` and no CSS.
+The MCP App door doesn't offer an applet of several files in an AI's chat: it serves one record's code, and the
+applet's hash covers every file (as with an applet that imports a component).
 
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a

@@ -24,7 +24,7 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import type { McpToolDef } from "../core/src/mcp.ts";
 import { getHubOrigin, getJwksOrigin, parseHubOrigins } from "./hub-jwt.ts";
-import { APPROVAL_FOLDER, APPROVAL_TAG, approvedCode, codeHash, codeKindOf, importsComponents, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
+import { APPROVAL_FOLDER, APPROVAL_TAG, approvedCode, codeHash, codeKindOf, importsComponents, importsFiles, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
 import { READ } from "../core/src/mcp-annotations.ts";
 
@@ -150,7 +150,7 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
     const m = r.fields?.applet as { id?: unknown; name?: unknown; glyph?: unknown } | undefined;
     const kind = codeKindOf(r.extension);
     if (!r.id || !r.path || !m || typeof m.id !== "string" || !ID.test(m.id) || m.id.length > 40 || typeof m.name !== "string" || !m.name.trim()) continue;
-    if (!kind || typeof r.body !== "string" || importsComponents(r.body) || ids.has(m.id)) continue;
+    if (!kind || typeof r.body !== "string" || importsComponents(r.body) || importsFiles(r.body) || ids.has(m.id)) continue;
     const ok = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: codeHash(kind, r.body) }, hubs, trusted, now, sound);
     if (!ok.ok) continue;
     ids.add(m.id);
