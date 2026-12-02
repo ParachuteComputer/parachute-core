@@ -164,7 +164,7 @@ this vault or declined the first call; say so on the page.
 export const APPLET_EXAMPLE_CODE = `import { useEffect, useState } from "react";
 import { Empty, Field, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
 
-type Task = { id: string; path: string; updatedAt: string; fields?: { status?: string; due?: string } };
+type Task = { id: string; path: string; updatedAt: string | null; fields?: { status?: string; due?: string } };
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[] | null>(null);
@@ -370,7 +370,8 @@ and the rest), with its props: ${links.parts}. A part or prop that isn't there d
 - **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Applets/Reading\`); its files
   sit beside it, each a record in the folder named after it (\`Applets/Reading/shelf\`, extension \`tsx\`;
   \`Applets/Reading/styles\`, extension \`css\`, no tags). The main record imports them by path: \`import { Shelf } from
-  "./shelf"\`, \`import "./styles.css"\`. Plain names, one level, 24 at most; a file imports \`react\`, \`parachute\` and the
+  "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
+  deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
   other files, never a component. Give the record \`"needs": 10\`. A change to any file is a change to the applet: the
   card asks again, and lists the files.
 - **A part many people's applets need** goes into the kit itself, by the app's own steps (the catalogue's "Adding a
@@ -437,7 +438,7 @@ export const APPLET_RECIPE = appletRecipe(DOCS_APPLET_LINKS);
 export const PROJECTS_EXAMPLE_CODE = `import { useEffect, useState } from "react";
 import { Drawer, Empty, Fields, Figure, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
 
-type Project = { id: string; path: string; updatedAt: string; fields?: { stage?: string; due?: string; budget?: number; client?: string } };
+type Project = { id: string; path: string; updatedAt: string | null; fields?: { stage?: string; due?: string; budget?: number; client?: string } };
 const STAGES = ["idea", "doing", "done"];
 const LABEL: Record<string, string> = { idea: "Ideas", doing: "In progress", done: "Done" };
 const name = (p: Project) => p.path.replace("Projects/", "");
