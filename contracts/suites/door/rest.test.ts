@@ -227,8 +227,16 @@ describe("the vault itself", () => {
     expect(fresh.status).toBe(200);
     // Other suites (consent, multivault) write run-scoped notes (`<label><8 hex>/…`) into this vault; which ran first
     // depends on file order, so only the vault's own starting notes are the fact.
-    fp("rest/new-vault.notes", paths(fresh.body).filter((p: string) => !/^[a-z]+-?[0-9a-f]{8}\//.test(p)));
+    const startingNotes = paths(fresh.body).filter((p: string) => !/^[a-z]+-?[0-9a-f]{8}\//.test(p));
+    fp("rest/new-vault.notes", startingNotes);
     const tags = await rest("read", d.otherVault).get("/tags");
-    fp("rest/new-vault.tags", tags.body.map((t: any) => t.name).sort());
+    const startingTags = tags.body.map((t: any) => t.name).sort();
+    fp("rest/new-vault.tags", startingTags);
+    // T-476 (Aaron, Nov/12-01): from 0.9.1 vaults start empty (no starter notes or tags); the welcome lives in the
+    // app's empty state and the docs live at parachute.computer. 0.8 and 0.9.0 still seed (their kept goldens).
+    if (d.release !== "0.8" && d.release !== "0.9") {
+      expect(startingNotes).toEqual([]);
+      expect(startingTags).toEqual([]);
+    }
   });
 });

@@ -157,11 +157,10 @@ member's records brought, also after the owner edits such a record again. A pers
 (the box's operator token and their own sign-in) has each stamp's records read only by that stamp. With history off
 or forgotten, only the record's two stamps speak.
 
-**The guide the brief points to.** The brief tells a connecting AI to read the Getting Started note. It does so only
-when nobody but the reader has written that note (the seeded one, or the reader's own edits), by the same test, when
-no second note answers to its path in another case or extension, and when it carries no attachment (a transcript is
-written into a note's body by the vault itself, unstamped). A member can rewrite the note, and the brief must not
-send the owner's AI to a member's text. `vault-info`'s `getting_started` follows the same rule.
+**The guide the brief points to.** Since T-476, new vaults start empty and both the brief's `## Start here` section and
+`vault-info`'s `getting_started` point at the live docs (`https://parachute.computer/docs/` and the `docs` tool), never
+at a record in the vault. So even if a member creates a note named `Getting Started`, the owner's brief never sends an
+AI to read it.
 
 **Nothing a writer names reaches the brief as written.** The connect-time brief shows every type, tag, folder and
 field name through one cleaner (no line breaks, control, invisible or private-use characters, backticks, quotes, `*`, brackets, no
