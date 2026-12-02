@@ -294,15 +294,15 @@ const LINK_LINE = "Give the person any `link`.";
 
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  "query-records": `Read records: one record, a filtered list, a search, a link neighbourhood or path, counts, or a record's history.
-- One record: \`id\` (id, path or title); with it, \`lines: {from, to}\` reads numbered lines and \`find\` the lines holding a text. Lists leave the ${BODY} out unless \`include_${BODY}: true\`.
-- Filters combine (AND). \`type\` matches a type and its subtypes (\`event\` finds \`event/meeting\`); \`tag\` matches a label. \`${FIELDS}\` operators work on any field: an indexed one (vault-info lists them) is fastest, any other is read in full and the reply warns \`scan\`.
-- Records carry \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record (a missing one is refused), an array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
+  "query-records": `Read records: one record, a list, a search, a link neighbourhood or path, counts, or history.
+- One: \`id\` (id, path or title); \`lines: {from, to}\` reads numbered lines and \`find\` matching ones (with \`body_rev\`). Lists omit ${BODY} unless \`include_${BODY}: true\`.
+- Filters AND. \`type\` includes subtypes (\`event\` finds \`event/meeting\`); \`tag\` is a label. \`${FIELDS}\` operators work on any field (indexed is fastest; others warn \`scan\`).
+- Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
-Rarer filters (has_links, order_by, …) work too. ${HELP("query-records")}`,
+More filters: ${HELP("query-records")}`,
   "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
-- ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_updated_at\`).
+- ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,

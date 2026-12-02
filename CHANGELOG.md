@@ -21,6 +21,12 @@ back to 0.9.0-pre.2 is code-only (docs/UPGRADE-0.9.md). On the way back, writers
 are again open to any write key (#160's admin-only rule is this release's). Applet tiles in Claude, the `docs` tool and
 inline `add-attachment` go away with it, and a guest with write can shape the vault again (#193 is this release's).
 
+**Line edits see every body change (`body_rev` / `if_body_rev`).** Line reads (`lines` and `find`, over MCP and REST)
+and edit replies now return `body_rev`, a short SHA-256 revision of the stored body beside `updatedAt`. Line-number
+edits (`{from, to, text}`) require `if_body_rev` — neither `force: true` nor `if_updated_at` alone covers them — and
+conflict with a plain message whenever the body moved, including machine writes that skip `updatedAt` (transcripts,
+webhook triggers, Cloud's `patchNoteBody`). `updatedAt` keeps its meaning for people (#200).
+
 **A guest can't shape your vault, and nothing in it can pose as instructions to your AI.** Someone you let in to
 write adds and changes records and uses the types your vault has. They can no longer add a type or a field, describe a
 type, make a tag a type, or set the vault's description: those names and that description are handed to every AI you

@@ -3,6 +3,7 @@ import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, 
 import { decodeVector, dot } from "./embedding/vector-codec.js";
 import { nonBlankContentClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
+import { bodyRevision } from "./line-edit.js";
 import { computeDisplayTitle, skipLeadingFrontmatter } from "./display-title.js";
 import { transaction } from "./txn.js";
 import {
@@ -493,6 +494,32 @@ export class ConflictError extends Error {
 }
 
 /**
+ * Thrown by `updateNote` (and line-edit prechecks) when an `if_body_rev`
+ * precondition does not match the note's current body revision (core #200).
+ * Catches every body change, including `skipUpdatedAt: true` machine writes
+ * (transcripts, triggers, Cloud's patchNoteBody) that leave `updated_at` alone.
+ */
+export class BodyConflictError extends Error {
+  code = "BODY_CONFLICT" as const;
+  error_type = "conflict" as const;
+  note_id: string;
+  note_path: string | null;
+  current_body_rev: string;
+  expected_body_rev: string;
+
+  constructor(noteId: string, notePath: string | null, current: string, expected: string) {
+    super(
+      `conflict: note "${noteId}" body changed since you read it (current body_rev=${current}, expected=${expected}). Re-read the lines and retry.`,
+    );
+    this.name = "BodyConflictError";
+    this.note_id = noteId;
+    this.note_path = notePath;
+    this.current_body_rev = current;
+    this.expected_body_rev = expected;
+  }
+}
+
+/**
  * Thrown by `updateNote` when a `state_transition` precondition fails: the
  * named metadata field's current value does not equal `from` (a missing field
  * counts as a mismatch). Distinct from `ConflictError` (vault#299 settled lead
@@ -770,6 +797,13 @@ export function updateNote(
      */
     if_updated_at?: string;
     /**
+     * Body-revision optimistic concurrency token (core #200). When provided,
+     * checks `bodyRevision(content) === if_body_rev` and binds `AND content IS ?`
+     * on the atomic UPDATE; throws `BodyConflictError` on mismatch, catching
+     * machine body writes that used `skipUpdatedAt: true`.
+     */
+    if_body_rev?: string;
+    /**
      * Compare-and-set state transition (vault#299 Part B). Atomically: if the
      * named metadata field currently equals `from`, set it to `to` and commit;
      * otherwise throw `TransitionConflictError` (a missing field is a
@@ -798,6 +832,24 @@ export function updateNote(
   // carries numbers alongside strings/nulls (vault#586).
   const values: (string | number | null)[] = [];
 
+  // Core #200: when `if_body_rev` is supplied, read the current body now and
+  // guard the UPDATE with `AND content IS ?` so concurrent body writes (even
+  // those using `skipUpdatedAt: true`) cannot slip past between read and write.
+  let expectedBodyContent: string | null | undefined;
+  let priorUpdatedAt: string | null = null;
+  if (updates.if_body_rev !== undefined) {
+    const row = db.prepare("SELECT content, updated_at, path FROM notes WHERE id = ?").get(id) as
+      | { content: string | null; updated_at: string | null; path: string | null }
+      | null;
+    if (!row) throw new Error(`Note not found: "${id}"`);
+    const currentRev = bodyRevision(row.content ?? "");
+    if (currentRev !== updates.if_body_rev) {
+      throw new BodyConflictError(id, row.path, currentRev, updates.if_body_rev);
+    }
+    expectedBodyContent = row.content;
+    priorUpdatedAt = row.updated_at;
+  }
+
   // Hooks and other machine-level writers pass `skipUpdatedAt: true` so
   // their metadata markers don't look like user activity. See issue #44.
   if (!updates.skipUpdatedAt) {
@@ -809,8 +861,9 @@ export function updateNote(
     // let a second OC writer see the first writer's work as "unchanged."
     // Comparison is lexicographic on ISO 8601 strings — valid because
     // `.toISOString()` always emits fixed-width UTC (`...Z`).
-    if (updates.if_updated_at !== undefined && now <= updates.if_updated_at) {
-      now = new Date(new Date(updates.if_updated_at).getTime() + 1).toISOString();
+    const floorTs = updates.if_updated_at ?? priorUpdatedAt ?? undefined;
+    if (floorTs !== undefined && now <= floorTs) {
+      now = new Date(new Date(floorTs).getTime() + 1).toISOString();
     }
     sets.push("updated_at = ?");
     values.push(now);
@@ -916,12 +969,31 @@ export function updateNote(
   // matched — `.changes` is unreliable inside multi-statement transactions
   // (vault#261).
   if (sets.length === 0) {
-    if (updates.if_updated_at !== undefined) {
-      const probe = db.prepare(
-        "UPDATE notes SET updated_at = updated_at WHERE id = ? AND updated_at IS ? RETURNING id",
-      ).get(id, updates.if_updated_at) as { id: string } | null;
+    if (updates.if_updated_at !== undefined || updates.if_body_rev !== undefined) {
+      let probeSql = "UPDATE notes SET updated_at = updated_at WHERE id = ?";
+      const probeVals: (string | null)[] = [id];
+      if (updates.if_updated_at !== undefined) {
+        probeSql += " AND updated_at IS ?";
+        probeVals.push(updates.if_updated_at);
+      }
+      if (updates.if_body_rev !== undefined) {
+        probeSql += " AND content IS ?";
+        probeVals.push(expectedBodyContent ?? null);
+      }
+      const probe = db.prepare(`${probeSql} RETURNING id`).get(...probeVals) as { id: string } | null;
       if (probe === null) {
-        throwConflictOrMissing(db, id, updates.if_updated_at);
+        const row = db.prepare("SELECT content, updated_at, path FROM notes WHERE id = ?").get(id) as
+          | { content: string | null; updated_at: string | null; path: string | null }
+          | null;
+        if (!row) throw new Error(`Note not found: "${id}"`);
+        if (updates.if_updated_at !== undefined && row.updated_at !== updates.if_updated_at) {
+          throw new ConflictError(id, row.path, row.updated_at, updates.if_updated_at);
+        }
+        if (updates.if_body_rev !== undefined) {
+          const cur = bodyRevision(row.content ?? "");
+          if (cur !== updates.if_body_rev) throw new BodyConflictError(id, row.path, cur, updates.if_body_rev);
+        }
+        if (updates.if_updated_at !== undefined) throwConflictOrMissing(db, id, updates.if_updated_at);
       }
     }
     return getNote(db, id)!;
@@ -933,6 +1005,10 @@ export function updateNote(
     sql += " AND updated_at IS ?";
     values.push(updates.if_updated_at);
   }
+  if (updates.if_body_rev !== undefined) {
+    sql += " AND content IS ?";
+    values.push(expectedBodyContent ?? null);
+  }
   // State-transition guard (vault#299 Part B): the atomic compare. The UPDATE
   // only fires when the stored field currently equals `from`; otherwise zero
   // rows match and we raise TransitionConflictError below. `IS` (not `=`) so
@@ -943,10 +1019,10 @@ export function updateNote(
     values.push(`$.${jsonPathKey(st.field)}`, JSON.stringify(st.from));
   }
 
-  // A value-conditional WHERE (if_updated_at OR state_transition) needs
-  // RETURNING to distinguish "matched + updated" from "no match" — `.changes`
-  // is unreliable inside transactions (vault#261).
-  const conditional = updates.if_updated_at !== undefined || st !== undefined;
+  // A value-conditional WHERE (if_updated_at OR if_body_rev OR state_transition)
+  // needs RETURNING to distinguish "matched + updated" from "no match" —
+  // `.changes` is unreliable inside transactions (vault#261).
+  const conditional = updates.if_updated_at !== undefined || updates.if_body_rev !== undefined || st !== undefined;
   let matched: { id: string } | null = null;
   try {
     if (conditional) {
@@ -970,18 +1046,23 @@ export function updateNote(
   }
 
   if (conditional && matched === null) {
-    // No row matched. Disambiguate the cause, checking the if_updated_at
-    // precondition first (it's the cheaper, pre-existing contract), then the
-    // state-transition value, then not-found.
-    const row = db.prepare("SELECT updated_at, path, metadata FROM notes WHERE id = ?").get(id) as
-      | { updated_at: string | null; path: string | null; metadata: string | null }
+    // No row matched. Disambiguate the cause, checking if_updated_at, then
+    // if_body_rev, then state_transition, then not-found.
+    const row = db.prepare("SELECT content, updated_at, path, metadata FROM notes WHERE id = ?").get(id) as
+      | { content: string | null; updated_at: string | null; path: string | null; metadata: string | null }
       | null;
     if (!row) throw new Error(`Note not found: "${id}"`);
     if (updates.if_updated_at !== undefined && row.updated_at !== updates.if_updated_at) {
       throw new ConflictError(id, row.path, row.updated_at, updates.if_updated_at);
     }
+    if (updates.if_body_rev !== undefined) {
+      const cur = bodyRevision(row.content ?? "");
+      if (cur !== updates.if_body_rev) {
+        throw new BodyConflictError(id, row.path, cur, updates.if_body_rev);
+      }
+    }
     if (st !== undefined) {
-      // if_updated_at (if any) matched, so the mismatch is the transition.
+      // if_updated_at / if_body_rev (if any) matched, so the mismatch is the transition.
       let current: unknown;
       try {
         const meta = row.metadata ? JSON.parse(row.metadata) : {};
@@ -993,7 +1074,8 @@ export function updateNote(
     }
     // if_updated_at-only path that fell through (timestamp matched but row
     // vanished mid-flight): preserve the prior contract.
-    throwConflictOrMissing(db, id, updates.if_updated_at!);
+    if (updates.if_updated_at !== undefined) throwConflictOrMissing(db, id, updates.if_updated_at);
+    throw new Error(`Note not found: "${id}"`);
   }
 
   return getNote(db, id)!;
