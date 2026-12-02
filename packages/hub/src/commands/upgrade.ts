@@ -932,7 +932,7 @@ async function upgradeOne(target: ResolvedTarget, r: Resolved): Promise<number> 
   // `bun add -g` the 0.7 packages next to it (seen on a fresh 0.8 box: vault 0.7.9 pulled from npm).
   if (coreRoot() && (target.packageName === HUB_PACKAGE || runsBundled(target, r))) {
     r.log(
-      `${target.short}: part of @openparachute/core. Upgrade core itself (re-run the installer, or \`bun add -g @openparachute/core@next\`), then \`parachute restart\`.`,
+      `${target.short}: part of @openparachute/core. Upgrade core itself (re-run the installer, which keeps a 0.8 box on 0.8, or \`bun add -g @openparachute/core@~0.8.0\`; moving to 0.9 is parachute.computer/docs/run/self-host/#from-08-to-09), then \`parachute restart\`.`,
     );
     return 0;
   }

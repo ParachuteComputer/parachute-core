@@ -8,7 +8,8 @@
 //
 // The pattern is the hub's (parachute-hub scripts/release-plan.ts, decidePublish), cut down to this package's two
 // channels:
-//   X.Y.Z-pre.N   dist-tag `next`, published on the merge that brings that version to release/0.8
+//   X.Y.Z-pre.N   dist-tag `next`, published on the merge that brings that version to release/0.8, until `next` moved
+//                 to 0.9 (2026-12-01, PUBLISHES_NEXT): now not published
 //   X.Y.Z         dist-tag `latest`, only after an approval on the `npm-latest` environment (release.yml), and only
 //                 as a suffix-drop of an X.Y.Z-pre.N that is already on npm, with nothing changed since but the
 //                 release notes and the `"version"` lines of the manifests that carry core's version and bun.lock
@@ -26,6 +27,13 @@
 import { appendFileSync, readFileSync } from "node:fs";
 
 export type Channel = "next" | "latest";
+
+/**
+ * Whether this branch publishes prereleases to `next`. It did until 2026-12-01, when `next` moved to 0.9 (main's
+ * NEXT_SERVES, T-476, so 0.9.0 can ship): from then on a 0.8.x prerelease is not published. How a 0.8.x fix ships
+ * after that (a dist-tag of its own, or none) is open (RELEASING.md, "After next moved to 0.9").
+ */
+export const PUBLISHES_NEXT = false;
 
 /** The branch the 0.8 line publishes from, and the one line it may publish (RELEASING.md, "Two lines"). */
 export const RELEASE_BRANCH = "release/0.8";
@@ -101,13 +109,15 @@ export function versionOnlyDiff(diff: string): boolean {
 }
 
 /** The decision for `version`, pushed to `branch` (only RELEASE_BRANCH publishes), given what npm has (or `null`: npm couldn't be read). */
-export function decidePublish(version: string, registry: Registry | null, branch: string | undefined): Decision {
+export function decidePublish(version: string, registry: Registry | null, branch: string | undefined, publishesNext: boolean = PUBLISHES_NEXT): Decision {
   const channel = channelFor(version);
   if (!channel) return { publish: false, reason: `${version} is not a release version (X.Y.Z-pre.N for next, X.Y.Z for latest)` };
   if (branch !== RELEASE_BRANCH) return { publish: false, reason: `${LINE}.x releases publish from ${RELEASE_BRANCH} only (this is ${branch ?? "no branch"})` };
   if (lineOf(version) !== LINE) {
     return { refuse: true, reason: `${version} is not a ${LINE}.x version: ${RELEASE_BRANCH} publishes ${LINE}.x only, to next and latest. A later line publishes to beta from main.` };
   }
+  // `next` serves 0.9 since 2026-12-01 (main's NEXT_SERVES, T-476): a 0.8.x prerelease would put an older line there.
+  if (channel === "next" && !publishesNext) return { publish: false, reason: `next serves 0.9 now: ${LINE}.x prereleases no longer publish (RELEASING.md, "After next moved to 0.9")` };
   if (!registry) return { refuse: true, reason: "npm couldn't be read: refusing to guess, since a wrong answer either double-publishes or drops a release" };
   if (registry.versions.includes(version)) return { publish: false, reason: `${version} is already on npm` };
   if (registry.versions.length === 0) {

@@ -34,8 +34,8 @@ say what that program must do, written so they ran against **today's** code firs
 
 ## Install
 
-**npm** (needs Bun 1.4+): `npm i -g @openparachute/core` or `bun add -g @openparachute/core` gives the stable
-release (0.8.0 and later); `@next` gives the newest prerelease, which may be older than the stable release. **The bundle** (its own Bun, nothing else needed): download
+**npm** (needs Bun 1.4+): this branch is the 0.8 line. `bun add -g @openparachute/core@~0.8.0` installs the newest
+0.8.x; `@next` and, once 0.9.0 ships, `@latest` are 0.9 (moving a box: parachute.computer/docs/run/self-host/#from-08-to-09). **The bundle** (its own Bun, nothing else needed): download
 `parachute-core-<version>-<platform>.tar.gz` and `SHA256SUMS` from a
 [release](https://github.com/ParachuteComputer/parachute-core/releases), check, unpack, and run
 `bin/parachute install` (it links `parachute` and `parachute-core` into `~/.local/share/parachute-core/bin`).
