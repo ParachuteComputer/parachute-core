@@ -677,6 +677,7 @@ export class BunSqliteStore implements Store {
       actor?: string | null;
       via?: string | null;
       if_updated_at?: string;
+      if_body_rev?: string;
       /**
        * `date`-field normalization override (vault#date-field-type review
        * round 2). By default, `normalizeDateFields` below resolves the note's

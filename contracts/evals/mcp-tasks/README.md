@@ -34,6 +34,8 @@ bun evals/mcp-tasks/snapshot.ts /tmp/tools.json --scope write    # what an agent
   - OLD: `old/tools.json`, the instructions and `tools/list` an admin session got from main at `ccc7729`
     (17 tools, about 19k tokens).
   - NEW: whatever this checkout serves.
+  - NO-BRIEF: the same tools, without the instructions (a client that never shows its model the brief; used by
+    `../applet-word`).
   So both arms run against the same server; only what the model reads differs.
 - **Claude models** run through `claude -p`: no built-in tools, no settings or memory, tool search off, and the short
   system prompt in `run.ts` (the same in both arms). **Codex** runs `codex exec` with a clean `CODEX_HOME` (only a link

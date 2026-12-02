@@ -15,7 +15,8 @@ Read `PROCESS.md` first. The short version:
   what's released: a merge to `main` that changes the version publishes to npm (`RELEASING.md`), so work reaches
   `main` only by a pull request from `next`. `next` and `main` carry 0.9 (npm `beta`); **0.8.x fixes** are pull
   requests against release/0.8, which publishes 0.8.x to `next` and `latest` (`RELEASING.md`, "Two lines").
-- **CI green before merge**: every `contracts` job (`PROCESS.md` §3).
+- **CI green before merge**: every `contracts` job that runs: the fast set on a pull request into `next`, the full
+  set (every suite on the candidate build and the candidate mutant sweep too) on a release (`PROCESS.md` §3).
 - **Review by someone who didn't write it.** In practice that is a fresh Claude reviewer (an agent that didn't write
   the code), recorded in a `## Review` section of the pull request body with its verdict, round cap 3. GitHub
   approvals aren't used: Uni opens pull requests and merges them into `next` as `unforcedagi`, after the review says

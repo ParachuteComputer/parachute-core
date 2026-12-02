@@ -21,12 +21,22 @@ export const BUILD_TOPICS = {
   choose: "build/page-or-applet",
   livePage: "use/claude-artifacts",
   applet: "build/make-an-applet",
+  parts: "build/components",
+  examples: "build/applet-examples",
 } as const;
 
 /** Where the two recipes are, in the words of the channel this copy is served on. */
 export interface RecipeLinks {
   livePage: string;
   applet: string;
+}
+
+/** Where the applet recipe's two companions are, in the words of the channel this copy is served on. */
+export interface AppletLinks {
+  /** the parts catalogue: every part, when to use it, its props, an example */
+  parts: string;
+  /** the three worked examples */
+  examples: string;
 }
 
 /** Where it should live. `links` names the two recipes as this channel reaches them. */
@@ -154,7 +164,7 @@ this vault or declined the first call; say so on the page.
 export const APPLET_EXAMPLE_CODE = `import { useEffect, useState } from "react";
 import { Empty, Field, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
 
-type Task = { id: string; path: string; updatedAt: string; fields?: { status?: string; due?: string } };
+type Task = { id: string; path: string; updatedAt: string | null; fields?: { status?: string; due?: string } };
 
 export default function Tasks() {
   const [tasks, setTasks] = useState<Task[] | null>(null);
@@ -215,8 +225,74 @@ export const APPLET_EXAMPLE = {
   body: APPLET_EXAMPLE_CODE,
 } as const;
 
-/** The applet recipe, without its heading. */
-export const APPLET_RECIPE = `An applet is a small screen in the Parachute app, and it is **one record** in the vault. You make it with
+/**
+ * Make it look like Parachute (T-476; Aaron, 12-01: "enough coherence and consistency that its easy for people and
+ * agents like tailwind is"). What an AI does when the ask goes past a plain list: for each thing people ask for, the
+ * part that draws it. Each row is from a measured miss: ten asks to Sonnet and Haiku with the recipe as it was, scored
+ * by the app's own design rules (src/kit/conformance.ts), broke a rule in 14 of 20 applets: a pill for a status, a bar
+ * for progress, a px font for a big number, a raw date input, a colour because the person said "blue".
+ */
+export function appletLook(links: AppletLinks): string {
+  return `## Make it look like Parachute
+
+The parts carry the look: the person's colours, type, spacing and motion, light and dark, phone and computer. An
+applet built only from parts looks like the rest of their app with **no CSS at all**, and most applets need none.
+Before you write an element or a style, find the part: ${links.parts} lists every part with when to use it, what to
+use instead, its props and an example. Whole applets to copy from: ${links.examples}.
+
+| They ask for | Build it with |
+|---|---|
+| a status tag, a coloured label, a pill | \`<Tag>Active</Tag>\` in a row's \`meta\` or \`aside\`; \`<Tag wants>Overdue</Tag>\` for the one that wants them, or \`under: "Overdue"\` across the foot of a row that wants them as a whole. A tag is always a word: colour alone never carries meaning. |
+| big numbers, a dashboard | \`<div className="pa-grid">\` of a few \`<Figure label="Overdue" value={1} />\`; then the \`List\`. |
+| a progress bar | \`<Meter value={3} of={5} label="Stretch: 3 of 5" />\`, with the numbers in words beside it (\`<Row quiet>\`). A run of days is \`<Days counts={…} />\`. |
+| two things on one line, a word at each end | \`<Row>\` (\`quiet\` for the small line under a title). Never a flex box of your own. |
+| a board, kanban, columns | \`<Page wide>\`, a \`pa-grid\`, one \`List\` per column; a row's \`onPress\` opens a \`Drawer\` that moves it. |
+| a grid of cards | A \`pa-grid\` of \`Card\`s for a few things; rows of many things are a \`List\`. |
+| a detail panel, a popup | \`Drawer\`. |
+| a form; a date, number or choice to pick | \`Fields\` (\`kind\`: \`date\`, \`number\`, \`choice\`, \`yesno\`, \`text\`), each changed where it stands. One line with its button: \`Field\`. Longer text: \`Write\`. |
+| a table | \`Table\`. |
+| a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
+| tabs, filters | \`Tabs\`. |
+| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variables on \`body\` (under this table), and restyle nothing by hand. |
+
+\`Tag\`, \`Figure\`, \`Meter\` and \`Row\` are the app's level 12: an applet that uses one gives its record \`"needs": 12\`,
+so an older app asks the person to update instead of breaking.
+
+One applet's own colour, when the person asks for it: the theme's variables on \`body\`, in your one \`<style>\`, a
+plain value first and then one each for light and dark. \`--primary\` is the main button and what wants the person;
+\`--accent\` is links, the focus ring and a ticked box. Every part drawn on them follows, a \`Drawer\` and a \`toast\`
+too.
+
+\`\`\`css
+body { --primary: #2f5470; --accent: #2f5470; }
+@supports (color: light-dark(CanvasText, Canvas)) {
+  body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }
+}
+\`\`\`
+
+Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field holds it is
+\`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,
+\`toISOString().slice\`, \`toLocaleDateString\` or \`Intl\`.
+
+When no part draws it (a chart, a map): a small component of your own in the same file, with one
+\`<style>\` on the theme's variables and nothing else. Colours \`var(--bg)\`, \`--surface\`, \`--text\`, \`--muted\`,
+\`--line\`, \`--accent\`, \`--danger\`, \`--primary\`; text sizes \`var(--fs-title)\`, \`--fs-head\`, \`--fs-lead\`,
+\`--fs-body\`, \`--fs-small\`, \`--fs-label\`; space \`var(--pad)\`, \`var(--gap)\`; rules \`var(--line-row)\`,
+\`var(--line-card)\`; corners \`var(--radius)\`, \`var(--radius-card)\`.
+
+Check before you save. None of these is in the code:
+
+- \`<button>\`, \`<input>\`, \`<select>\`, \`<textarea>\`, \`<ul>\`, \`<ol>\`, \`<a>\`, \`<h1>\`, \`<main>\`: each has a part.
+- a hex, \`rgb()\` or named colour (except as the value of a theme variable on \`body\`, above); a \`font-size\` or
+  \`fontSize\` that isn't \`var(--fs-…)\`; a \`font-family\`.
+- \`border-radius: 999px\`; a transition time or curve of your own; an \`<img>\` without \`width\` and \`height\`.
+- your own "Loading…" or error text: \`Loading\`, \`Problem\` and \`toast\` say those.
+`;
+}
+
+/** The applet recipe, without its heading. `links`: where its parts catalogue and worked examples are on this channel. */
+export function appletRecipe(links: AppletLinks): string {
+  return `An applet is a small screen in the Parachute app, and it is **one record** in the vault. You make it with
 \`create-record\` and change it with \`update-record\`. There is no build step: the app reads the record, shows the
 person a card with what it asks for, and runs it after they tap **Allow**. You can't allow it for them.
 
@@ -274,16 +350,38 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | Part | Props |
 |---|---|
 | \`<Page title onRefresh>\` | the screen. \`onRefresh\` is your load function: pull down to read again |
-| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, glyph?, check?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`check: false\` an empty circle to tick and \`true\` a tick. A row with \`onPress\` is a button |
+| \`<List label rows />\` | a row is \`{ key, title, meta?, aside?, under?, glyph?, check?, onPress? }\`: \`meta\` a line under the title, \`aside\` a word at the right, \`under\` words across its foot for what wants the person ("Overdue"), \`check: false\` an empty circle to tick and \`true\` a tick. A row with \`onPress\` is a button |
 | \`<Field label placeholder? action onAction />\` | one line to write on, with its button: \`onAction(text)\` on the button or Enter. It clears itself after |
 | \`<Button kind? onClick>\` | \`kind="primary"\` for the one main action. It takes \`onClick\`, not \`onPress\` |
 | \`<Empty>\`, \`<Loading>\`, \`<Problem error onRetry>\` | nothing yet, reading, and what went wrong with Try again |
 | \`<Card title>\`, \`<Tabs label tabs current onChange />\` | a block apart; places to switch between (\`tabs: [{ key, label }]\`) |
+| \`<Figure label value note? />\`, \`<Tag wants?>\`, \`<Meter value of label />\`, \`<Row quiet?>\` | a figure that matters; a status as a word; how far along; things on one line (level 12: give the record \`"needs": 12\`) |
 | \`toast(text, { error? })\` | a short word after an action |
 | \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
 
-A part or prop that isn't in this table: read the full guide (under "More") before you use it; don't guess.
+These are the ones most applets need. Every part (\`Drawer\`, \`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`
+and the rest), with its props: ${links.parts}. A part or prop that isn't there doesn't exist; don't guess.
 
+## Your own parts, and big applets
+
+- **A part of your own, used in one applet:** a small component in the same file, on the theme's variables (below).
+- **The same part in a second applet:** make it a component, a record of its own tagged \`component\`
+  (\`fields.component: { contract: 1, id, name, glyph? }\`, its code in \`body\`, extension \`tsx\`), in the same vault as
+  the applets that use it. An applet imports it by its id, as it imports a part: \`import SeedOrder from
+  "component:seed-order"\`. The app shows the person their own components on its Parts page, each with that line. A
+  component imports no other component.
+- **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Applets/Reading\`); its files
+  sit beside it, each a record in the folder named after it, with no tags (\`Applets/Reading/shelf\`, extension \`tsx\`;
+  \`Applets/Reading/styles\`, extension \`css\`), and nothing else is kept in the folder. The main record imports them by path: \`import { Shelf } from
+  "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
+  deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
+  other files, never a component. Give the record \`"needs": 13\`. A change to any file is a change to the applet: the
+  card asks again, and lists the files. It opens in the Parachute app and, once approved, in an AI's chat as one
+  record does (the MCP App view carries its files).
+- **A part many people's applets need** goes into the kit itself, by the app's own steps ("Adding a part" in the app's
+  [COMPONENTS.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/COMPONENTS.md#adding-a-part)). Say so to the person rather than drawing it by hand in every applet.
+
+${appletLook(links)}
 ## A whole one
 
 \`\`\`json
@@ -305,9 +403,12 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
 ## Changing one
 
 1. Find it: \`query-records { tag: "applet", include_fields: true }\`. Read it:
-   \`query-records { id: "<its id>", include_body: true }\`. Change the code that is there; don't start over.
-2. The code: \`update-record { id, if_updated_at: <its updatedAt>, body_edit: { old_text, new_text } }\` for a small
-   change, or \`body\` for the whole file.
+   \`query-records { id: "<its id>", include_body: true }\`, or only the part you need: \`{ id, find: "<a name>" }\`
+   lists the lines holding it and \`{ id, lines: { from, to } }\` reads them, numbered. Change the code that is there;
+   don't start over.
+2. The code: \`update-record { id, if_updated_at: <its updatedAt>, body_edit: [{ old_text, new_text }, …] }\` for small
+   changes (several in one call; \`{ from, to, text }\` replaces those lines using \`if_body_rev\` from the lines/find read;
+   the reply shows the changed lines and new \`body_rev\`), or \`body\` for the whole file.
 3. The manifest: \`fields\` merge one level deep, so send the **whole** \`applet\` object every time:
    \`fields: { applet: { …all of it… } }\`. A key you leave out is gone, and the applet with it.
 4. Tell the person what changed, and that the app will show its card again before the new version runs: changed
@@ -319,9 +420,244 @@ Leave alone what isn't yours to change: the person's approvals (\`Parachute/Appr
 
 ## More
 
+- Every part, with when to use it, its props and an example: ${links.parts}. Three whole applets (a list you add
+  to and tick, a dashboard with a drawer, a form that logs records): ${links.examples}.
 - \`fields.opens: [{ "type": "task", "path": "Tasks/" }]\`: records the applet adds in that folder get that type, and
   one tapped elsewhere in the app opens in this applet. The card says both.
 - Asks of the app (\`fields.app\`: \`open\`, \`links\`, \`save\`, \`attach\`, \`storage\`), several screens, search,
   voice notes, saved state and every part of the kit are in the app's own guide:
   https://github.com/ParachuteComputer/parachute/blob/main/docs/WRITE-AN-APPLET.md
 `;
+}
+
+/** The recipe as the \`docs\` tool serves it: its companions are docs topics. */
+export const DOCS_APPLET_LINKS: AppletLinks = { parts: `\`docs {topic: "${BUILD_TOPICS.parts}"}\``, examples: `\`docs {topic: "${BUILD_TOPICS.examples}"}\`` };
+/** The applet recipe as the \`docs\` tool serves it. */
+export const APPLET_RECIPE = appletRecipe(DOCS_APPLET_LINKS);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Three worked examples (T-476): whole applets to copy from, each one past a plain list in a different way. Each is
+// checked by the app's own checker with no finding (\`npx vite-node scripts/check-applet.ts … --strict\` in
+// ParachuteComputer/parachute) and was run in the app; the contract suite writes each through the door with no warning.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** A dashboard: three figures, every project by stage, and a drawer that changes one. */
+export const PROJECTS_EXAMPLE_CODE = `import { useEffect, useState } from "react";
+import { Drawer, Empty, Fields, Figure, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
+
+type Project = { id: string; path: string; updatedAt: string | null; fields?: { stage?: string; due?: string; budget?: number; client?: string } };
+const STAGES = ["idea", "doing", "done"];
+const LABEL: Record<string, string> = { idea: "Ideas", doing: "In progress", done: "Done" };
+const name = (p: Project) => p.path.replace("Projects/", "");
+
+export default function Projects() {
+  const [projects, setProjects] = useState<Project[] | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const load = () =>
+    vault.queryRecords({ pathPrefix: "Projects/", includeFields: true }).then((found: Project[]) => { setProjects(found); setError(null); }, setError);
+  useEffect(() => { ready().then(load); }, []);
+  if (error) return <Page title="Projects"><Problem error={error} onRetry={load}>Couldn't read your projects.</Problem></Page>;
+  if (projects === null) return <Page title="Projects"><Loading /></Page>;
+
+  // today as a field holds a date ("2026-12-01"): dates of that shape compare as text
+  const today = when.stamp(Date.now()).slice(0, 10);
+  const late = (p: Project) => p.fields?.stage !== "done" && !!p.fields?.due && p.fields.due < today;
+  const doing = projects.filter((p) => p.fields?.stage === "doing");
+  const budget = doing.reduce((sum, p) => sum + (p.fields?.budget ?? 0), 0);
+  const open = projects.find((p) => p.id === openId) ?? null;
+  const save = async (field: string, value: unknown) => {
+    if (!open) return;
+    try {
+      // the saved record comes back: keep it, so the next change carries its new updatedAt
+      const saved: Project = await vault.updateRecord(open.id, { if_updated_at: open.updatedAt, fields: { [field]: value } });
+      setProjects((all) => (all ?? []).map((p) => (p.id === saved.id ? { ...p, ...saved, fields: { ...p.fields, [field]: value } } : p)));
+      toast("Saved");
+    } catch (e) {
+      const elsewhere = (e as { status?: number }).status === 409;
+      toast(elsewhere ? "Not saved: it changed somewhere else" : "Not saved: try again", { error: true });
+      if (elsewhere) await load();
+      throw e; // Fields puts the old value back
+    }
+  };
+  return (
+    <Page title="Projects" onRefresh={load} wide>
+      <div className="pa-grid">
+        <Figure label="In progress" value={doing.length} />
+        <Figure label="Overdue" value={projects.filter(late).length} />
+        <Figure label="Budget in progress" value={budget.toLocaleString()} />
+      </div>
+      {projects.length === 0 ? <Empty>No projects yet. Ask your AI to add one.</Empty>
+        : <div className="pa-grid">
+            {STAGES.map((stage) => {
+              const rows = projects.filter((p) => (p.fields?.stage ?? "idea") === stage);
+              return <List key={stage} label={\`\${LABEL[stage]} · \${rows.length}\`} rows={rows.map((p) => ({
+                key: p.id, title: name(p), meta: p.fields?.client || undefined,
+                aside: p.fields?.due ? when.short(p.fields.due) : undefined,
+                under: late(p) ? "Overdue" : undefined, onPress: () => setOpenId(p.id),
+              }))} />;
+            })}
+          </div>}
+      <Drawer open={!!open} onClose={() => setOpenId(null)} title={open ? name(open) : undefined}>
+        {open && <Fields label="This project" onSave={save} fields={[
+          { name: "stage", kind: "choice", choices: STAGES, value: open.fields?.stage ?? "idea" },
+          { name: "due", kind: "date", value: open.fields?.due ?? "" },
+          { name: "budget", kind: "number", value: open.fields?.budget ?? 0 },
+        ]} />}
+      </Drawer>
+    </Page>
+  );
+}
+`;
+
+/** A form that logs a record: fields held as state until the button saves them, then the newest ten and a total. */
+export const RUNS_EXAMPLE_CODE = `import { useEffect, useState } from "react";
+import { Button, Empty, Fields, List, Loading, Page, Problem, ready, toast, vault, when } from "parachute";
+
+type Run = { id: string; path: string; fields?: { date?: string; km?: number; felt?: string } };
+const today = () => when.stamp(Date.now()).slice(0, 10);
+
+export default function Runs() {
+  const [runs, setRuns] = useState<Run[] | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  // the run being written: a form is state until it is saved as a record
+  const [draft, setDraft] = useState<{ date: string; km: number | null; felt: string }>({ date: today(), km: null, felt: "ok" });
+  const [busy, setBusy] = useState(false);
+  const load = () =>
+    vault.queryRecords({ pathPrefix: "Runs/", includeFields: true, orderBy: "date", sort: "desc", limit: 50 })
+      .then((found: Run[]) => { setRuns(found); setError(null); }, setError);
+  useEffect(() => { ready().then(load); }, []);
+  const add = async () => {
+    if (!draft.date) { toast("Pick a date first", { error: true }); return; }
+    if (!draft.km || draft.km <= 0) { toast("Add a distance first", { error: true }); return; }
+    setBusy(true);
+    try {
+      // a name of its own for each: the run's day, then this moment to the second
+      await vault.createRecord({ path: \`Runs/\${draft.date} at \${when.path(Date.now(), true).slice(11)}\`, body: "", fields: { date: draft.date, km: draft.km, felt: draft.felt } });
+      toast("Logged");
+      setDraft({ date: today(), km: null, felt: "ok" });
+    } catch {
+      toast("Not logged: try again", { error: true });
+    }
+    setBusy(false);
+    await load();
+  };
+  const month = today().slice(0, 7);
+  const total = (runs ?? []).filter((r) => r.fields?.date?.startsWith(month)).reduce((sum, r) => sum + (r.fields?.km ?? 0), 0);
+  return (
+    <Page title="Runs" kicker={runs ? \`\${total.toFixed(1)} km this month\` : undefined} onRefresh={load}>
+      <Fields label="A new run" onSave={(field, value) => setDraft((d) => ({ ...d, [field]: value }))} fields={[
+        { name: "date", label: "Date", kind: "date", value: draft.date },
+        { name: "km", label: "Distance (km)", kind: "number", value: draft.km },
+        { name: "felt", label: "How it felt", kind: "choice", choices: ["easy", "ok", "hard"], value: draft.felt },
+      ]} />
+      <div className="pa-actions"><Button kind="primary" busy={busy} onClick={add}>Log this run</Button></div>
+      {error ? <Problem error={error} onRetry={load}>Couldn't read your runs.</Problem>
+        : runs === null ? <Loading />
+        : runs.length === 0 ? <Empty>No runs yet. Log one above.</Empty>
+        : <List label="Last ten" rows={runs.slice(0, 10).map((r) => ({
+            key: r.id, title: \`\${(r.fields?.km ?? 0).toFixed(1)} km\`, meta: r.fields?.felt,
+            aside: r.fields?.date ? when.short(r.fields.date) : undefined,
+          }))} />}
+    </Page>
+  );
+}
+`;
+
+export const PROJECTS_EXAMPLE = {
+  "path": "Applets/Projects",
+  "extension": "tsx",
+  "tags": [
+    "applet"
+  ],
+  "fields": {
+    "applet": {
+      "contract": 2,
+      "id": "projects",
+      "name": "Projects",
+      "glyph": "\u25a6",
+      "note": "three figures, then every project by stage; tap one to change it",
+      "access": [
+        {
+          "vault": "here",
+          "allow": [
+            {
+              "path": "Projects/",
+              "verbs": [
+                "read",
+                "update"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "needs": 12
+  },
+  body: PROJECTS_EXAMPLE_CODE
+} as const;
+
+export const RUNS_EXAMPLE = {
+  "path": "Applets/Runs",
+  "extension": "tsx",
+  "tags": [
+    "applet"
+  ],
+  "fields": {
+    "applet": {
+      "contract": 2,
+      "id": "runs",
+      "name": "Runs",
+      "glyph": "\u2197",
+      "note": "log a run; the last ten and this month's distance",
+      "access": [
+        {
+          "vault": "here",
+          "allow": [
+            {
+              "path": "Runs/",
+              "verbs": [
+                "read",
+                "create"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "opens": [
+      {
+        "type": "run",
+        "path": "Runs/"
+      }
+    ],
+    "needs": 3
+  },
+  body: RUNS_EXAMPLE_CODE
+} as const;
+
+/** The examples an AI is handed, in order: what each shows, its record, its code. */
+export const APPLET_EXAMPLES_LIST = [
+  { title: "A list you add to and tick", shows: "the plain shape: read, a line to add, a row that ticks. `Page`, `Field`, `List`, `Empty`, `Loading`, `Problem`, `toast`, `when`. No CSS.", record: APPLET_EXAMPLE, code: APPLET_EXAMPLE_CODE },
+  { title: "A dashboard with a drawer", shows: "figures (`Figure`) on a `pa-grid`, a `List` per stage, a status as a word (`under: \"Overdue\"`), today as a date, and a `Drawer` with `Fields` that changes the record. No CSS.", record: PROJECTS_EXAMPLE, code: PROJECTS_EXAMPLE_CODE },
+  { title: "A form that logs a record", shows: "`Fields` as a form (a date, a number, a choice) held as state until the `Button` saves it as a new record; a total in the page's `kicker`; records ordered by a field. No CSS.", record: RUNS_EXAMPLE, code: RUNS_EXAMPLE_CODE },
+] as const;
+
+/** The three worked examples as one page, without its heading. */
+export function appletExamples(links: Pick<AppletLinks, "parts">): string {
+  const one = (e: (typeof APPLET_EXAMPLES_LIST)[number], i: number) => `## ${i + 1}. ${e.title}
+
+It shows ${e.shows}
+
+\`\`\`json
+create-record ${JSON.stringify({ ...e.record, body: "<the code below, as one string>" }, null, 2)}
+\`\`\`
+
+\`\`\`tsx
+${e.code}\`\`\`
+`;
+  return `Three whole applets, each a record the Parachute app runs as written. Copy the nearest one and change it: the
+folder, the fields (use the vault's own: \`list-types\`), the words. Every part they use, and the rest: ${links.parts}.
+
+${APPLET_EXAMPLES_LIST.map(one).join("\n")}`;
+}

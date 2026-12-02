@@ -35,6 +35,12 @@ export interface AppletRecordLike {
 const line = (x: unknown, max: number): boolean => typeof x === "string" && !/[\n\t]/.test(x) && x.trim().length > 0 && [...x.trim()].length <= max;
 const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
+/** A module's code whose line breaks are the two characters `\n` and never a real one: it was made a JSON string twice.
+ *  Only when its first statement, an import, ends `;` and then those two characters: a minified bundle is one line too,
+ *  and may hold them in a string or a regular expression further in. So code escaped twice that starts with a comment
+ *  or a directive isn't named: a warning that tells an AI to rewrite working code costs more than one it misses. */
+export const doubleEscaped = (code: string) => !code.trim().includes("\n") && /^\s*import\b[^;]{0,400};\\n/.test(code);
+
 /** What keeps the app from running this record as an applet, in words; empty when nothing does, or it isn't one. */
 export function appletProblems(r: AppletRecordLike): string[] {
   if (!(r.tags ?? []).includes(APPLET_TAG)) return [];
@@ -42,6 +48,10 @@ export function appletProblems(r: AppletRecordLike): string[] {
   const ext = r.extension ?? "md";
   if (!CODE_EXTENSIONS.includes(ext)) problems.push(`\`extension\` is "${ext.slice(0, 16)}": an applet's is "tsx" (or "jsx", "html"), else it is a note and never runs`);
   if (!(r.content ?? "").trim()) problems.push("the body is empty: it holds the code");
+  // The code escaped twice (T-476 appletkit: Haiku did it in 1 of 20 applets, in two runs running): its line breaks
+  // arrive as the two characters \n, so the whole module is one line the app can't compile. Only for a module (a real
+  // TSX file of any length has a line break; a string in code may well hold \n, so both must be true).
+  else if (ext !== "html" && doubleEscaped(r.content ?? "")) problems.push("the body's line breaks arrived as the two characters `\\n` (the code was escaped twice), so it is one line the app can't compile: send the code as it is written, with real line breaks");
   const manifest = r.metadata?.applet;
   if (!plain(manifest)) {
     problems.push("`fields.applet` is missing: the manifest, an object with `contract`, `id` and `name`, and `access` for the folders it uses");
@@ -94,8 +104,9 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   return {
     code: "applet_manifest",
     message:
-      `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record, ` +
-      "sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone).",
+      `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record` +
+      // the advice about the manifest only when something of the manifest is wrong (not the body, not the extension)
+      (problems.some((p) => !p.startsWith("the body") && !p.startsWith("`extension`")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
     problems,
   };
 }

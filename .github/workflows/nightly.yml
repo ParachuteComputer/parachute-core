@@ -1,0 +1,24 @@
+# The full contracts run (contracts.yml: candidate and the candidate mutant sweep) on next, every night. Pull requests
+# into next run only the fast jobs, so this is where next proves every suite and mutant between releases.
+# GitHub runs a schedule only from the default branch (main), so this starts working once it reaches main. It
+# dispatches contracts.yml on next rather than running the jobs here, so their checks land on next's commit, never on
+# main's (release.yml reads main's checks before it publishes).
+name: nightly
+
+on:
+  schedule:
+    - cron: "23 7 * * *" # 07:23 UTC, after the evening's merges
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  full-run-on-next:
+    name: dispatch the full contracts run on next
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run contracts.yml --repo "$GITHUB_REPOSITORY" --ref next

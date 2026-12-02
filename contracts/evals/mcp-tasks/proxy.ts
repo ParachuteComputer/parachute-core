@@ -4,6 +4,7 @@
 //   bun proxy.ts vault <old|new> <upstream mcp url> <token file> <log.jsonl>
 //     old: tools/list and instructions from old/tools.json (main at ccc7729, before the short descriptions)
 //     new: whatever this checkout's vault serves
+//     no-brief: this checkout's tools, without the instructions
 //   bun proxy.ts files <log.jsonl> <box origin> <the one readable file>
 //     one helper tool, `http_request`, so a model can spend an upload URL the way a shell would (the same in both arms).
 //     It reaches only the box's own origin and reads only the run's receipt file.
@@ -31,7 +32,9 @@ if (mode === "vault") {
     instructions = snap.instructions;
   } else {
     tools = await upstream.listTools();
-    instructions = upstream.instructions;
+    // no-brief: this checkout's tools without its instructions, as a client that never shows the model the brief
+    // (evals/applet-word).
+    instructions = arm === "no-brief" ? undefined : upstream.instructions;
   }
   const server = new Server({ name: "vault", version: "0.0.0" }, { capabilities: { tools: {} }, ...(instructions ? { instructions } : {}) });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -88,5 +91,5 @@ if (mode === "vault") {
   });
   await server.connect(new StdioServerTransport());
 } else {
-  throw new Error("usage: bun proxy.ts vault <old|new> <url> <token file> <log> | files <log>");
+  throw new Error("usage: bun proxy.ts vault <old|new|no-brief> <url> <token file> <log> | files <log>");
 }

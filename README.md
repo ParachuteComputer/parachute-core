@@ -27,7 +27,7 @@ say what that program must do, written so they ran against **today's** code firs
 | [`contracts/harness/`](contracts/harness/) | Starts a throwaway vault and hub from today's repos at pinned commits, on random local ports, in a temp home; stops and deletes them after. |
 | [`PROCESS.md`](PROCESS.md) | How we build: what we reuse and what we rewrite, which tests we write, how a change lands, how people and agents work here together. |
 | [`AGENTS.md`](AGENTS.md) | The short rules for any agent (Uni's workers, Benjamin's agent, reviewers) working in this repo. |
-| `.github/workflows/contracts.yml` | CI: on every pull request and every push to `main` and `next`, the moved code's own checks and tests, the contract suite against the pinned commits and against the core build, Benjamin's suite, then the mutants that prove it can fail. |
+| `.github/workflows/contracts.yml` | CI: on every pull request and every push to `next`, the fast set (the moved code's own checks and tests, the contract suite against the pinned commits, the door contracts, Benjamin's suite, the npm package, the mutants on the pinned vault); on a release pull request, the merge to `main`, nightly on `next` and by hand, also every suite against the core build and the mutant sweep on rebuilt candidates (`PROCESS.md` §3). |
 | `.github/workflows/bundle-macos.yml` | CI on macos-15: the darwin-arm64 bundle signed ad hoc with the hardened runtime, unpacked to a path with a space; `embedded/bundle` and Benjamin's suite on the signed tree. On pushes to main and next, nightly, and pull requests that touch the bundle. |
 | [`docs/jobs/`](docs/jobs/) | `parachute jobs run`: an applet's `job` records taken from the change feed, run by your own command, the result saved on the record; the key to give it and a user unit. |
 | [`docs/probe/`](docs/probe/) | `parachute probe` against a canary vault: setting up the vault and a read-only pass, and systemd user units that run it every five minutes with an `OnFailure=` hook. |
@@ -35,8 +35,10 @@ say what that program must do, written so they ran against **today's** code firs
 
 ## Install
 
-v0.8 is in prerelease. **npm** (needs Bun 1.4+): `npm i -g @openparachute/core@next` or
-`bun add -g @openparachute/core@next`. 0.9's prereleases go to `@beta` until 0.9 has been tried (RELEASING.md). **The bundle** (its own Bun, nothing else needed): download
+**The one line** (Mac or Linux): `curl -fsSL https://parachute.computer/install/parachute.sh | bash` installs the
+newest 0.9 and starts it; a box already on 0.8 stays on 0.8 ([Run your own](https://parachute.computer/docs/run/self-host/)).
+**npm** (needs Bun 1.4+): `bun add -g @openparachute/core@next` (0.9's prereleases; `@latest` is 0.8.0 until 0.9.0
+ships, then 0.9). Moving a box from 0.8: [`docs/UPGRADE-0.9.md`](docs/UPGRADE-0.9.md). **The bundle** (its own Bun, nothing else needed): download
 `parachute-core-<version>-<platform>.tar.gz` and `SHA256SUMS` from a
 [release](https://github.com/ParachuteComputer/parachute-core/releases), check, unpack, and run
 `bin/parachute install` (it links `parachute` and `parachute-core` into `~/.local/share/parachute-core/bin`).

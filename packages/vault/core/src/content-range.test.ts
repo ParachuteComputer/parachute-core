@@ -494,10 +494,14 @@ describe("MCP query-notes — content range", () => {
   it("query-notes schema advertises the params (MCP discovery)", () => {
     const query = queryTool();
     const props = (query.inputSchema as any).properties;
-    expect(props.content_offset).toBeDefined();
-    expect(props.content_length).toBeDefined();
-    // The short description leaves the paging how-to to the full reference (vault-info {help}).
+    // T-476: the short list advertises reading by line (`lines`, `find`); the byte window left it to make room in the
+    // 4,000-token budget. It still works (the tests above) and the full reference (vault-info {help}) still has it.
+    expect(props.lines).toBeDefined();
+    expect(props.find).toBeDefined();
+    expect(props.content_offset).toBeUndefined();
     const reference = MCP_TOOL_REFERENCE.find((e) => e.name === "query-notes")!;
+    expect((reference.inputSchema as any).properties.content_offset).toBeDefined();
+    expect((reference.inputSchema as any).properties.content_length).toBeDefined();
     expect(reference.description).toContain("content_offset");
     expect(reference.description).toContain("content_next_offset");
   });

@@ -20,12 +20,13 @@
 // --source builds from another checkout's working tree, edits included. The default is this repo's working tree;
 // CI builds from a clean checkout, so that is the commit. --sign (macOS) signs the tree ad hoc with the hardened
 // runtime before it is hashed (release/sign.ts). It then writes <name>.tar.gz and SHA256SUMS into --pack <dir>
-// (default <out>/../dist; release/pack.ts). The candidate mutants pass `edit`, which changes the copied source in lib/ before it is
-// installed (harness/mutate-candidate.ts).
-import { appendFileSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+// (default <out>/../dist; release/pack.ts). `edit` changes the copied source in lib/ before it is installed; the
+// candidate mutants use it once per kind of edit, to check deriveCandidate (below), which they build every mutant with
+// (harness/mutate-candidate.ts).
+import { appendFileSync, chmodSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { treeHash, MANIFEST } from "./candidate.ts";
-import { installWorkspace, layOutBundle } from "../../release/bundle.ts";
+import { installWorkspace, layOutBundle, type BundleFacts } from "../../release/bundle.ts";
 import { packTree } from "../../release/pack.ts";
 
 async function sh(cmd: string[], cwd?: string): Promise<string> {
@@ -107,27 +108,90 @@ export async function buildCoreCandidate(opts: {
   const commit = (await sh(["git", "rev-parse", "HEAD"], opts.staged ? REPO : source).catch(() => "unknown")).trim();
   const bundle = await layOutBundle(out, { commit, rev, leftOut, sign: opts.sign });
 
+  const label = `${rev}${opts.source ? ` (from ${source})` : ""}${opts.edit ? ` + ${opts.edit.label}` : ""}`;
+  return writeManifest(out, { rev, label, model, bundle });
+}
+
+/** Hash the tree at `out` and write its CANDIDATE.json (the manifest the candidate adapter checks). */
+async function writeManifest(out: string, m: { rev: string; label: string; model: "in-process" | "child"; bundle: BundleFacts }): Promise<{ sha256: string; name: string }> {
+  const lib = join(out, "lib");
   const pkg = await Bun.file(join(lib, "package.json")).json();
   const version = async (p: string) => (await Bun.file(join(lib, p, "package.json")).json()).version as string;
-
   const sha256 = await treeHash(out);
   const manifest = {
     name: pkg.name,
     profile: "v0.8",
     note:
-      model === "in-process"
+      m.model === "in-process"
         ? "the v0.8 bundle tree built from this repo's workspace; serve runs the vault inside its own process (lane A2)"
         : "the v0.8 bundle tree built from this repo's workspace, child path: the hub starts the vault as a child (the fallback until Nov 3)",
     version: { core: pkg.version, hub: await version("packages/hub"), vault: await version("packages/vault") },
-    source: { core: `${rev}${opts.source ? ` (from ${source})` : ""}${opts.edit ? ` + ${opts.edit.label}` : ""}` },
-    core_commit: rev.replace("+changes", ""),
-    process_model: model,
+    source: { core: m.label },
+    core_commit: m.rev.replace("+changes", ""),
+    process_model: m.model,
     platform: `${process.platform}-${process.arch}`,
-    bundle,
+    bundle: m.bundle,
     sha256,
   };
+  rmSync(join(out, MANIFEST), { force: true }); // a derived tree's manifest is a hard link to the base's until now
   writeFileSync(join(out, MANIFEST), JSON.stringify(manifest, null, 2) + "\n");
-  return { sha256, name: bundle.name };
+  return { sha256, name: m.bundle.name };
+}
+
+/** A hard-linked copy of a tree: directories made, files linked (same inode, so same bytes and mode), symlinks
+ *  copied as written. Portable, unlike `cp -al`. */
+function linkTree(from: string, to: string): void {
+  mkdirSync(to);
+  for (const e of readdirSync(from, { withFileTypes: true })) {
+    const a = join(from, e.name);
+    const b = join(to, e.name);
+    if (e.isSymbolicLink()) symlinkSync(readlinkSync(a), b);
+    else if (e.isDirectory()) linkTree(a, b);
+    else linkSync(a, b);
+  }
+  chmodSync(to, statSync(from).mode); // after filling it (a read-only folder), and unmasked by the umask, as cp -a does
+}
+
+/**
+ * A mutant's candidate without a rebuild: the same tree buildCoreCandidate would make from the same installed
+ * snapshot plus one edit, made from a `base` candidate already built from that snapshot. Every file is a hard link
+ * to the base's except `touches` (paths relative to lib/), which are copied first so the edit can't reach the base,
+ * and packages/cli/src/serve.ts when the process model changes. No mutant changes what install or layOutBundle
+ * produce (the snapshot is installed once, and a mutant may not edit package.json or node_modules), so the bytes
+ * are what a full rebuild gives; harness/mutate-candidate.ts checks that against a full rebuild once per kind of edit on every run.
+ * The tree is hashed afresh and gets its own CANDIDATE.json.
+ */
+export async function deriveCandidate(opts: {
+  base: string;
+  out: string;
+  touches: string[];
+  edit: { label: string; apply: (lib: string) => Promise<void> };
+  processModel?: "in-process" | "child";
+}): Promise<{ sha256: string; name: string }> {
+  const base = resolve(opts.base);
+  const out = resolve(opts.out);
+  const baseManifest = JSON.parse(readFileSync(join(base, MANIFEST), "utf8"));
+  // The base is an unedited build from a staged snapshot: its source is the bare revision.
+  if (/\s/.test(baseManifest.source.core)) throw new Error(`base ${base} is not a plain build (source: ${baseManifest.source.core})`);
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(dirname(out), { recursive: true });
+  linkTree(base, out);
+  const lib = join(out, "lib");
+  const detach = (rel: string) => {
+    if (rel.split("/").includes("node_modules") || /(^|\/)package\.json$/.test(rel)) throw new Error(`${opts.edit.label}: ${rel} is built at install; a derived candidate can't change it`);
+    const p = join(lib, rel);
+    if (!existsSync(p)) return; // a patch may create it
+    const mode = statSync(p).mode;
+    const bytes = readFileSync(p);
+    rmSync(p);
+    writeFileSync(p, bytes, { mode });
+    chmodSync(p, mode); // writeFileSync's mode is masked by the umask
+  };
+  for (const rel of opts.touches) detach(rel);
+  if (opts.processModel && opts.processModel !== baseManifest.process_model) detach(SERVE);
+  await opts.edit.apply(lib);
+  const model = await setProcessModel(lib, opts.processModel);
+  return writeManifest(out, { rev: baseManifest.source.core, label: `${baseManifest.source.core} + ${opts.edit.label}`, model, bundle: baseManifest.bundle });
 }
 
 if (import.meta.main) {

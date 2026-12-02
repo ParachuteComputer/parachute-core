@@ -19,6 +19,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, mkdirSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
@@ -151,5 +152,16 @@ describe("first-boot: PARACHUTE_VAULT_NAME=testvault → vault created", () => {
     // "default" must NOT have been created.
     const defaultConfigPath = join(tmpHomeWithEnv, "vault", "data", "default", "vault.yaml");
     expect(existsSync(defaultConfigPath)).toBe(false);
+  });
+
+  test("first-boot vault starts empty with 0 notes and 0 tags (T-476)", () => {
+    const dbPath = join(tmpHomeWithEnv, "vault", "data", "testvault", "vault.db");
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      expect(db.query("SELECT path FROM notes").all()).toEqual([]);
+      expect(db.query("SELECT name FROM tags").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 });

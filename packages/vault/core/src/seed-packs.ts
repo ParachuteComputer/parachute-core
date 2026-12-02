@@ -3,13 +3,16 @@
  * the generic idempotent applier.
  *
  * A pack is a named bundle of `tags` (upserted) + `notes` (created only when
- * no note already lives at the path). Three packs ship today:
+ * no note already lives at the path). Four opt-in packs ship today (since
+ * T-476, new vaults start empty — none are seeded by default; add any on demand
+ * via `parachute-vault add-pack <name>`):
  *
  *   - `welcome` — the five-guide welcome ring (Welcome, Capture anything, Tags
  *     and the graph, Connect your AI, Yours to keep) + the `capture` / `guide`
- *     tags the Notes surface expects. Default-seeded on creation.
+ *     tags. Opt-in (not seeded by default since T-476).
  *   - `getting-started` — the AI-facing start-here guide (SKILL.md-style
- *     doctrine addressed to a connected assistant). Default-seeded.
+ *     doctrine addressed to a connected assistant). Opt-in (not seeded by default
+ *     since T-476; live docs at parachute.computer replace it).
  *   - `surface-starter` — the living starter guide for building a custom
  *     surface (UI) over the vault. NOT default-seeded (ratified 2026-07-02:
  *     Surface Starter is out of the default seed) — added on demand via
@@ -42,6 +45,9 @@
 
 import type { Store, TagFieldSchema } from "./types.ts";
 
+/** The live docs a pack points at instead of the Getting Started note (T-476). */
+const DOCS_URL = "https://parachute.computer/docs/";
+
 // ---------------------------------------------------------------------------
 // Default vault descriptions — the single source of truth
 // ---------------------------------------------------------------------------
@@ -49,15 +55,16 @@ import type { Store, TagFieldSchema } from "./types.ts";
 /**
  * The `vault-info` description a **brand-new** vault ships with. It's the first
  * thing a connected AI reads about the vault, so it doubles as a nudge: orient
- * the person, read the Getting Started brief, do one small real thing, and — once
- * real structure lands — REPLACE this text with a current picture of the vault.
+ * the person, consult the live docs at parachute.computer (or the `docs` tool),
+ * do one small real thing, and — once real structure lands — REPLACE this text
+ * with a current picture of the vault.
  *
- * Exported as the single source of truth; the runtimes (bun vault default seed +
- * cloud vault DO) consume it in a follow-up PR. Not wired into `applySeedPack`
- * here — a description is vault metadata, not a pack note.
+ * Cloud's vault sets it on a new vault; a box leaves a new vault's description
+ * blank. type-write.ts reads it to know starter text a write connection may
+ * replace. Not wired into `applySeedPack` — a description is vault metadata.
  */
 export const DEFAULT_VAULT_DESCRIPTION =
-  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+  'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
 
 /**
  * The `vault-info` description a vault gets when it was **imported/restored** —
@@ -66,7 +73,7 @@ export const DEFAULT_VAULT_DESCRIPTION =
  * text with a current picture.
  */
 export const IMPORTED_VAULT_DESCRIPTION =
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.';
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-types, read a sample, and use the `docs` tool (https://parachute.computer/docs/) if you need a reference. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.';
 
 // ---------------------------------------------------------------------------
 // Pack shape
@@ -163,8 +170,7 @@ export const YOURS_TO_KEEP_PATH = "Yours to keep";
  * anything, Tags and the graph, Connect your AI, Yours to keep — plus the
  * `capture` / `guide` tags. The guides are ordinary notes tagged `#guide`
  * (the vault's skill-file tag). They form a
- * small linked web (Welcome → all four; the rest chain 2→3→4→5→1; Connect
- * your AI also links the AI-facing [[Getting Started]]) so the graph view
+ * small linked web (Welcome → all four; the rest chain 2→3→4→5→1) so the graph view
  * shows a connected structure from minute one. Deletable like anything else.
  *
  * These five bodies are the ratified guides (already live at
@@ -181,14 +187,14 @@ export function welcomePack(opts: { consoleOrigin?: string } = {}): SeedPack {
   return {
     name: "welcome",
     description:
-      "The five-guide welcome ring (Welcome, Capture anything, Tags and the graph, Connect your AI, Yours to keep) — the vault's #guide skill files — plus the capture/guide tags. Seeded by default on new vaults.",
+      "The five-guide welcome ring (Welcome, Capture anything, Tags and the graph, Connect your AI, Yours to keep) — the vault's #guide skill files — plus the capture/guide tags. Opt-in (not seeded by default).",
     // capture (Notes surface) + guide (the skill-file tag). Upserts are idempotent.
     tags: [...NOTES_REQUIRED_TAGS, GUIDE_TAG],
     // `[[wikilinks]]` resolve by note path — pending links auto-resolve when
     // the target is created, so order only affects how briefly a link sits
-    // unresolved during the seed. Every [[target]] here resolves to a note the
-    // default seed writes (the four siblings + [[Getting Started]] from the
-    // getting-started pack) — no dangling links on a fresh vault.
+    // unresolved during the seed. Every [[target]] here resolves to a note this
+    // pack writes, so the pack added on its own leaves no dangling link (T-476:
+    // it no longer links Getting Started, which is a separate opt-in pack).
     notes: [
       {
         path: WELCOME_PATH,
@@ -268,14 +274,13 @@ Claude, ChatGPT, Claude Code, Cursor, or an agent you build. ${consoleLine}
 
 Once you're connected, try:
 
-- "Read the Getting Started note and help me set this vault up."
+- "Read the Parachute docs and help me set this vault up."
 - "What did I want to write about?"
 - "Tag my untagged notes."
 
 Your AI sees what you see — the same notes, links, and tags — and what it
-writes lands here, as notes you can read, edit, or delete. There's even a note
-in this vault written for it: [[${GETTING_STARTED_PATH}]], the vault-design brief your
-AI reads so you don't have to.
+writes lands here, as notes you can read, edit, or delete. The docs it reads
+to help you set things up live at ${DOCS_URL}.
 
 One memory, shared with every AI you choose to connect. That's the point.
 
@@ -696,7 +701,7 @@ Treat setup as a relationship, not a one-time install.
 export const GETTING_STARTED_PACK: SeedPack = {
   name: "getting-started",
   description:
-    "The AI-facing start-here guide: vault design vocabulary (tags/paths/schemas), imports, write gotchas. Seeded by default on new vaults.",
+    "The AI-facing start-here guide: vault design vocabulary (tags/paths/schemas), imports, write gotchas. Opt-in (not seeded by default).",
   // Declares GUIDE_TAG too — each pack is self-sufficient; the upsert converges
   // with the welcome pack's. This guide is written FOR the AI.
   tags: [GUIDE_TAG],

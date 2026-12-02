@@ -125,8 +125,19 @@ describe("the vault's description", () => {
   it("the starter text a new or imported vault is given counts as none", () => {
     expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "A reading list")).toBe(true);
     expect(writeMaySetVaultDescription(IMPORTED_VAULT_DESCRIPTION, "A reading list")).toBe(true);
-    // next's wording (before this change), which vaults made then still carry
-    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION.replace('(vault-info { description: "..." }; write access may replace this starter text, admin any later one)', '(vault-info { description: "..." } — an admin-scope action)'), "x")).toBe(true);
+    // Earlier wordings (before T-476 docs-pointer and before write-may-replace), which existing vaults may still carry
+    expect(
+      writeMaySetVaultDescription(
+        'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
+        "x",
+      ),
+    ).toBe(true);
+    expect(
+      writeMaySetVaultDescription(
+        'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
+        "x",
+      ),
+    ).toBe(true);
   });
   it("a description that only starts like the starter text is the person's (review round 1)", () => {
     expect(writeMaySetVaultDescription("This is a brand-new personal vault for my family. Never share the Health folder.", "x")).toBe(false);

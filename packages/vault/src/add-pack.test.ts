@@ -127,23 +127,31 @@ describe("add-pack surface-starter", () => {
     expect(paths.filter((p) => p === "Surface Starter")).toHaveLength(1);
   });
 
-  test("re-applying a default pack is a clean no-op-style run (welcome on a fresh vault)", () => {
+  test("applying welcome on a fresh empty vault adds its notes; re-applying skips them", () => {
     runCli(["create", "packed", "--json"], { PARACHUTE_HOME: home });
-    const { exitCode, stdout } = runCli(
+    const first = runCli(
       ["add-pack", "welcome", "--vault", "packed"],
       { PARACHUTE_HOME: home },
     );
-    expect(exitCode).toBe(0);
-    // Notes were already default-seeded → all skipped; tags re-upsert.
-    expect(stdout).not.toContain("+ note");
-    expect(stdout).toContain("= note  Welcome to your vault 🪂 (already exists — left untouched)");
-    expect(stdout).toContain("~ tag   capture (upserted)");
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout).toContain("+ note  Welcome to your vault 🪂");
+    expect(first.stdout).toContain("~ tag   capture (upserted)");
+
+    const second = runCli(
+      ["add-pack", "welcome", "--vault", "packed"],
+      { PARACHUTE_HOME: home },
+    );
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).not.toContain("+ note");
+    expect(second.stdout).toContain("= note  Welcome to your vault 🪂 (already exists — left untouched)");
+    expect(second.stdout).toContain("~ tag   capture (upserted)");
   });
 });
 
 describe("add-pack — tag description preservation on re-apply (Aaron-ratified 2026-07-17)", () => {
   test("a hand-edited description survives a re-apply and is reported 'kept', not 'upserted'", () => {
     expect(runCli(["create", "packed", "--json"], { PARACHUTE_HOME: home }).exitCode).toBe(0);
+    expect(runCli(["add-pack", "welcome", "--vault", "packed"], { PARACHUTE_HOME: home }).exitCode).toBe(0);
 
     // Simulate an operator/AI hand-editing the capture tag's constitution.
     const dbPath = join(home, "vault", "data", "packed", "vault.db");

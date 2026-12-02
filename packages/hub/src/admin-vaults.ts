@@ -345,8 +345,9 @@ async function orchestrate(
   // (§3 default_mirror knob). Only meaningful on the `create` branch — the
   // bootstrap `install` path provisions the default vault and follows the
   // server-wide knob.
-  // `--bare` (0.9.1, T-414): no welcome or guide notes. Only the `create` branch can honour it, so a bare request
-  // with no vault module installed yet is refused below rather than seeded silently.
+  // `--bare` (0.9.1, T-414): no welcome or guide notes. Since T-476 a new vault starts empty anyway, but a vault
+  // module older than that still seeds without the flag. Only the `create` branch can pass it, so a bare request
+  // with no vault module installed yet is refused below rather than risk an older module seeding silently.
   const cmd = vaultRegistered
     ? [
         "parachute-vault",
@@ -454,7 +455,7 @@ export async function provisionVault(
     runCommand?: CreateVaultDeps["runCommand"];
     /** `'off'` appends `--no-mirror`; anything else follows the server knob. */
     defaultMirror?: string;
-    /** No welcome or guide notes (`parachute-vault create --bare`; 0.9.1, T-414). */
+    /** No welcome or guide notes (`parachute-vault create --bare`; 0.9.1, T-414). Since T-476 the default too. */
     bare?: boolean;
   },
 ): Promise<ProvisionVaultResult> {

@@ -510,7 +510,7 @@ export interface Store {
        * update-note executor must not either. §10.24 pins that.
        */
       historyOp?: HistoryOp;
-      actor?: string | null; via?: string | null; if_updated_at?: string; tagsForSchemaResolution?: string[];
+      actor?: string | null; via?: string | null; if_updated_at?: string; if_body_rev?: string; tagsForSchemaResolution?: string[];
       /** T-476: a rename may rewrite links in skills (records of type `skill`) only when the writer may write skills.
        *  Anything but true leaves skills as they are (core skills.ts). */
       maySkills?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean }): Promise<Note>;
