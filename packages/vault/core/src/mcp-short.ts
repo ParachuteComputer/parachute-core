@@ -135,7 +135,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 
   "update-note": {
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
-- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_updated_at\`).
+- Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
@@ -154,6 +154,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
         path: str("Rename to"),
         if_updated_at: str(),
+        if_body_rev: str(),
         force: bool(),
         if_missing: { type: "string", enum: ["fail", "create"] },
         notes: { type: "array", items: { type: "object" } },
@@ -279,11 +280,11 @@ const PARAM_ALIASES: Record<string, Record<string, string>> = {
   "query-notes": { query: "search", q: "search", text: "search", tags: "tag", note_id: "id", note: "id", ids: "id", filter: "metadata", where: "metadata", page_size: "limit", until: "date_filter", order: "sort" },
   // The record tools (mcp-records.ts). Their old names (content, metadata, notes, note_id) are accepted, not unknown.
   "query-records": { query: "search", q: "search", text: "search", tags: "tag", types: "type", record_id: "id", note_id: "id", record: "id", note: "id", ids: "id", filter: FIELDS, where: FIELDS, page_size: "limit", until: "date_filter", order: "sort" },
-  "update-record": { record_id: "id", note_id: "id", record: "id", note: "id", path_or_id: "id", text: BODY, add_tags: "tags", edit: `${BODY}_edit` },
+  "update-record": { record_id: "id", note_id: "id", record: "id", note: "id", path_or_id: "id", text: BODY, add_tags: "tags", edit: `${BODY}_edit`, body_rev: "if_body_rev" },
   "create-record": { text: BODY, tag: "tags", type: "types", title: "path" },
   "delete-record": { record_id: "id", note_id: "id", record: "id", note: "id", path: "id" },
   "list-types": { type: "name" },
-  "update-note": { note_id: "id", note: "id", path_or_id: "id", text: "content", body: "content", add_tags: "tags", edit: "content_edit" },
+  "update-note": { note_id: "id", note: "id", path_or_id: "id", text: "content", body: "content", add_tags: "tags", edit: "content_edit", body_rev: "if_body_rev" },
   "create-note": { body: "content", text: "content", tag: "tags", title: "path" },
   "delete-note": { note_id: "id", note: "id", path: "id" },
   "request-attachment-upload": { note_id: "note", id: "note", size: "size_bytes", name: "filename" },

@@ -1,7 +1,8 @@
 // Lines, find and edits over one text (T-476). The logic is the point here: where a line starts and ends, what an
 // edit touches, and what the reply shows. The doors' side is contracts/suites/door/line-edit.test.ts.
 import { describe, expect, test } from "bun:test";
-import { addedBlocks, applyEdits, countLines, findInLines, parseLineRange, readLines } from "./line-edit.js";
+import { createHash } from "node:crypto";
+import { addedBlocks, applyEdits, bodyRevision, countLines, findInLines, isValidIfBodyRev, parseLineRange, readLines } from "./line-edit.js";
 
 const TEXT = "one\ntwo\nthree\nfour\nfive\n";
 
@@ -199,5 +200,38 @@ describe("edits", () => {
     expect(addedBlocks("---\na: 1\n---\nPRE\nbody\n", "PRE\n", undefined)).toEqual([{ from: 4, to: 4, text: "3\t---\n4\tPRE\n5\tbody" }]);
     // also when the frontmatter holds the same words
     expect(addedBlocks("---\nPRE\n---\nPRE\nbody\n", "PRE\n", undefined)[0]).toMatchObject({ from: 4, to: 4 });
+  });
+});
+
+describe("bodyRevision", () => {
+  test("matches the first 16 hex chars of SHA-256(UTF-8) across padding boundaries and unicode", () => {
+    const cases = [
+      "",
+      "a",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(63),
+      "a".repeat(64),
+      "a".repeat(65),
+      "a".repeat(128),
+      "a\nb\n",
+      "a\r\nb\r\n",
+      "hello 🌍 café — 中文\n",
+      "line ".repeat(5000),
+    ];
+    for (const s of cases) {
+      const want = createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
+      expect(bodyRevision(s)).toBe(want);
+    }
+    expect(bodyRevision("a\nb\n")).not.toBe(bodyRevision("a\r\nb\r\n"));
+  });
+
+  test("isValidIfBodyRev accepts non-empty strings and rejects empty or non-strings", () => {
+    expect(isValidIfBodyRev("e3b0c44298fc1c14")).toBe(true);
+    expect(isValidIfBodyRev("")).toBe(false);
+    expect(isValidIfBodyRev("   ")).toBe(false);
+    expect(isValidIfBodyRev(123)).toBe(false);
+    expect(isValidIfBodyRev(null)).toBe(false);
+    expect(isValidIfBodyRev({})).toBe(false);
   });
 });

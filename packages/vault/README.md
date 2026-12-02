@@ -696,24 +696,24 @@ An agent reads a few lines of a file and edits them; a note works the same way (
 
 // Lines 12 to 18, numbered, and how many lines there are
 { "name": "query-records", "arguments": { "id": "Apps/Habits", "lines": { "from": 12, "to": 18 } } }
-// → "lines": { "from": 12, "to": 18, "total": 391, "text": "12\t\n13\tconst syncConfig = {\n…" }, "updatedAt": "…"
+// → "lines": { "from": 12, "to": 18, "total": 391, "text": "12\t\n13\tconst syncConfig = {\n…" }, "body_rev": "…", "updatedAt": "…"
 
 // Several edits in one write: by exact text, every occurrence, or a line range. All land or none.
 { "name": "update-record", "arguments": {
     "id": "Apps/Habits",
-    "if_updated_at": "<the updatedAt the lines came with>",
+    "if_body_rev": "<the body_rev the lines came with>",
     "body_edit": [
       { "from": 15, "to": 15, "text": "  timeout: 8000," },
       { "old_text": "By name", "new_text": "A to Z" },
       { "old_text": "habitList", "new_text": "habits", "replace_all": true }
     ]
 } }
-// → "changed": [{ "from": 15, "to": 15, "text": "14\t  retries: 2,\n15\t  timeout: 8000,\n16\t  backoff: 250," }, …], "total_lines": 391
+// → "changed": [{ "from": 15, "to": 15, "text": "14\t  retries: 2,\n15\t  timeout: 8000,\n16\t  backoff: 250," }, …], "total_lines": 391, "body_rev": "…"
 ```
 
 - Every edit is found in the text as it was before the call: line numbers are the ones you read, the order of the list doesn't matter, and two edits that touch the same text are refused (`content_edit_overlap`).
 - A line range with `to: from - 1` replaces nothing and adds `text` before line `from`. New lines get the note's own line ending.
-- An edit by line number needs `if_updated_at`; `force` doesn't cover it, so a line that moved since your read is never overwritten.
+- An edit by line number needs `if_body_rev` (the `body_rev` returned by `lines`, `find`, or a prior edit reply); `force` and `if_updated_at` alone don't cover it, so any body change — including machine writes like transcripts or triggers that skip `updatedAt` — refuses the edit with `conflict` instead of overwriting moved lines.
 - The reply's `changed` shows the lines each edit left (and an append's or prepend's), so there is no need to read again; `replaced` counts the places changed, and `changed_more: true` says the list was cut (40 blocks; a line over 400 characters is cut short). Over MCP, `update-record` leaves the body out of an edit's reply (`include_body: true` sends it); `update-note` and REST answer as before, with `changed` added.
 - `lines` and `find` read the note's own text, so they don't combine with `expand_links`.
 - REST: `GET …/api/records/{id}?lines=12-18`, `?find=timeout&context=1`; `PATCH` takes the same `body_edit`.
