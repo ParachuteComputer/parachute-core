@@ -12,42 +12,49 @@ The npm name `parachute` belongs to someone else, so the package stays `@openpar
 
 ## Two lines: 0.9 on `next` and `main`, 0.8.x from `release/0.8`
 
-0.9 opened on `next` with `release/0.8` cut from `next` at 53f956f (the last 0.8 commit). From then on:
+0.9 opened on `next` with `release/0.8` cut from `next` at 53f956f (the last 0.8 commit). Until 2026-12-01 its
+prereleases (0.9.0-pre.1 to pre.3) went to `beta` while `next` and `latest` served 0.8 from `release/0.8`. Then `next`
+moved to 0.9 (T-476: `NEXT_SERVES = "0.9"`, `SERVED_FROM = "main"`), so 0.9.0 can ship to `latest`. Since then:
 
-- **0.9** is on `next` and reaches `main` when Aaron merges next→main. From `main` its prereleases publish to `beta`.
-  `main` publishes nothing to `next` or `latest`: `scripts/release-plan.ts` sends those only from `SERVED_FROM`
-  (`release/0.8`), and a served-line version on `main` refuses. So no 0.9 commit can reach `next` or `latest`.
-- **0.8.x fixes** are PRs with base `release/0.8`. That branch has its own `release.yml` and plan, which publish only
-  from `release/0.8` and only `0.8.x`, to `next` and `latest` (the 0.8 line's RELEASING.md says how).
+- **0.9** is on `next` and reaches `main` when Aaron merges next→main. From `main` its prereleases publish to `next`
+  and its stable to `latest`. A later line's prereleases (0.10.0-pre.N) go to `beta` from `main`.
+- **0.8.x fixes** are PRs with base `release/0.8`, under that branch's own `release.yml` and plan (the 0.8 line's
+  RELEASING.md). `next` is 0.9's now, so that branch no longer publishes prereleases to it.
 - A fix both lines need lands on each branch in its own PR (a cherry-pick).
-- **Moving `next` to 0.9** is one PR: `NEXT_SERVES = "0.9"`, `SERVED_FROM = "main"`, the hub's upgrade hint (below).
-  A PR on `release/0.8` in the same step stops that branch publishing to `next` (decided then: no publish, or its
-  own dist-tag).
+- **A box on `beta`** (one a 0.9.0-pre.1–pre.3 install made) follows its line onto `next`: from the release after
+  this move, `parachute upgrade` on `beta` also looks at `next` (`pickVersion`), and a home a prerelease makes
+  follows `next` (`defaultChannel`). A box still on pre.3 or older runs
+  the older rule: `parachute upgrade --channel next` once, or it reaches 0.9.0 through `latest`.
+- **The one-liner** (parachute.computer `install/parachute.sh`) gives a new box the newest 0.9 or later: `latest` once
+  it is 0.9.0, before that the newer of `next` and `beta`. A box on 0.8 stays on 0.8 (`~0.8.0`).
 
 ## Channels
 
 | Version | npm dist-tag | Published |
 |---|---|---|
-| `0.8.0-dev.N` | none | never (not a release) |
-| `0.8.x-pre.N` (the line `next` serves) | `next` | from `release/0.8` (`SERVED_FROM`) only, under that branch's own `release.yml` and RELEASING.md; never from `main` |
-| `0.9.0-pre.N` (a later line) | `beta` | from `main`, when the merge that brings that version reaches `main`, once every `contracts.yml` check has passed on that commit and after an approval on the GitHub environment `npm-prerelease` (below). The one-liner and every installed box follow `next`, so a new line is tried on `beta` first (ROADMAP "Channel first") |
-| `0.8.x` | `latest` | from `release/0.8` only, the same way, after an approval on the GitHub environment `npm-latest` |
+| `0.9.x-dev.N` | none | never (not a release) |
+| `0.9.x-pre.N` (the line `next` serves) | `next` | from `main` (`SERVED_FROM`), when the merge that brings that version reaches `main`, once every `contracts.yml` check has passed on that commit and after an approval on the GitHub environment `npm-prerelease` (below) |
+| `0.10.0-pre.N` (a later line) | `beta` | from `main`, the same way. A new line is tried on `beta` first (ROADMAP "Channel first") |
+| `0.9.x` | `latest` | from `main`, the same way, after an approval on the GitHub environment `npm-latest` |
+| `0.8.x` | `latest` while it is 0.8 | from `release/0.8` only, under its own plan. Once 0.9.0 is `latest`, a 0.8.x stable would move it backwards and refuses: how 0.8 fixes ship then is open (no publish, or a dist-tag of its own) |
 
-Which line `next` serves is `NEXT_SERVES` in `scripts/release-plan.ts` (today `0.8`), and the branch it publishes from
-is `SERVED_FROM` (today `release/0.8`). Moving them (to `0.9` and `main`, once 0.9 has been through beta, uni and cloud:
-ROADMAP's pacing rule) is its own PR, merged before the stable of that line;
-`plan` refuses a stable of a line `next` doesn't serve yet. After it moves, the next `0.9.0-pre.N` goes to `next`;
-the same PR changes the hub's "upgrade core itself" hint (`packages/hub/src/commands/upgrade.ts`, `api-hub-upgrade.ts`),
-which names `@beta` while 0.9 is tried there.
+Which line `next` serves is `NEXT_SERVES` in `scripts/release-plan.ts` (today `0.9`), and the branch it publishes from
+is `SERVED_FROM` (today `main`). Moving them to a new line (once it has been through beta, uni and cloud: ROADMAP's
+pacing rule) is its own PR, merged before the stable of that line; `plan` refuses a stable of a line `next` doesn't
+serve yet. The hub's "upgrade core itself" hint (`packages/hub/src/commands/upgrade.ts`, `api-hub-upgrade.ts`) says
+`parachute upgrade`, which follows the home's channel, so it doesn't change with the move; on `release/0.8` it names
+how a 0.8 box stays on 0.8 and where moving to 0.9 is written up.
 
-**A merge to `main` that changes the version is the 0.9 release** (`beta`). This branch's `.github/workflows/release.yml`
-runs on it (0.8.x releases run `release/0.8`'s own copy):
+**A merge to `main` that changes the version is a 0.9 release** (`next` or `latest`). This branch's
+`.github/workflows/release.yml` runs on it (0.8.x releases run `release/0.8`'s own copy):
 
 1. `plan` (`scripts/release-plan.ts`, unit-tested) decides. It skips a version npm already has, and a package npm
    has never seen (the first publish is by hand, below). It refuses when npm can't be read, when a dist-tag would
    move backwards, for a prerelease of a version that already shipped stable, and for a stable `X.Y.Z` unless
-   `X.Y.Z-pre.N` is already on npm and nothing changed since the tag `vX.Y.Z-pre.N` but `CHANGELOG.md`,
-   `RELEASING.md` and the `"version"` lines of the four manifests below and `bun.lock`.
+   `X.Y.Z-pre.N` is already on npm and nothing changed since the tag `vX.Y.Z-pre.N` but the notes (`CHANGELOG.md`,
+   `RELEASING.md`, `RELEASE-NOTES-X.Y.Z.md`) and the `"version"` lines of the four manifests below and `bun.lock`.
+   So a stable drops the suffix of the newest prerelease exactly: anything merged after it needs one more
+   prerelease first.
 2. `build` builds the linux-x64 bundle, packs the npm package from it, and tests that `.tgz` the way the contracts
    job `npm` does: `npm i -g` and `bun add -g` into scratch prefixes, then Benjamin's suite on the npm install (0
    FAIL). That `.tgz` is the one published, checked by its sha256.
@@ -61,16 +68,16 @@ runs on it (0.8.x releases run `release/0.8`'s own copy):
 5. `tag-record` tags `v<version>` (kept if the GitHub pre-release already made it).
 
 To cut a prerelease: a PR that bumps `version` in `package.json`, `packages/cli/package.json`,
-`packages/hub/package.json` and `packages/vault/package.json` (and those lines in `bun.lock`) to the next `0.8.0-pre.N`,
+`packages/hub/package.json` and `packages/vault/package.json` (and those lines in `bun.lock`) to the next `0.9.x-pre.N`,
 CI green, merged. All four carry core's version because the hub and the vault report their own: `/health`,
 `parachute status` and the vault's service card read them. A test in `scripts/release-plan.test.ts` goes red on a PR that
 misses one, and `plan` refuses to publish it. They are not published on their own; npm's `@openparachute/hub` and `vault`
-stay at 0.7. To promote: a PR that only drops the suffix (`0.8.0`), merged; then the approval.
+stay at 0.7. To promote: a PR that only drops the suffix (`0.9.0`), merged; then the approval.
 
 ## Who approves a release
 
-`publish-latest` runs in the environment `npm-latest`, `publish-prerelease` in `npm-prerelease` (from `main`: `beta`
-while `next` serves 0.8, `next` once it serves 0.9). On release/0.8 the 0.8 line's own workflow publishes `next` with
+`publish-latest` runs in the environment `npm-latest`, `publish-prerelease` in `npm-prerelease` (from `main`: `next`
+for 0.9, `beta` for a later line; until 2026-12-01 0.9 went to `beta`). On release/0.8 the 0.8 line's own workflow publishes `next` with
 no approval step, as 0.8 always did; that branch's ruleset is its gate.
 Each one's one required reviewer is the GitHub account `unforcedagi` (the account Uni works as), and each deploys
 from `main` only; `npm-latest` also from `release/0.8` once an admin adds that branch policy (RELEASING.md on

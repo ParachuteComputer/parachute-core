@@ -4,15 +4,16 @@
 //
 // The pattern is the hub's (parachute-hub scripts/release-plan.ts, decidePublish), cut down to this package's
 // channels:
-//   X.Y.Z-pre.N   of the line `next` serves (NEXT_SERVES, X.Y): dist-tag `next`, from SERVED_FROM (release/0.8 while
-//                 main carries 0.9); of a later line: dist-tag `beta`, from main.
-//                 The one-liner and every installed box follow `next`, so a new line is tried on `beta` first
-//                 (ROADMAP "Channel first": 0.9.0-pre.* go to beta, never next). Either is published only after an
-//                 approval on the `npm-prerelease` environment (release.yml).
+//   X.Y.Z-pre.N   of the line `next` serves (NEXT_SERVES, X.Y): dist-tag `next`, from SERVED_FROM (main since 0.9;
+//                 release/0.8 while main carried 0.9 and next served 0.8); of a later line: dist-tag `beta`, from main.
+//                 A new line is tried on `beta` first (ROADMAP "Channel first": 0.9.0-pre.1 to pre.3 went to beta),
+//                 then `next` moves to it. Either is published only after an approval on the `npm-prerelease`
+//                 environment (release.yml).
 //   X.Y.Z         dist-tag `latest`, only after an approval on the `npm-latest` environment (release.yml), only for
 //                 the line `next` serves (moving `next` to a new line is its own PR, which changes NEXT_SERVES), and
 //                 only as a suffix-drop of an X.Y.Z-pre.N that is already on npm, with nothing changed since but the
-//                 release notes and the `"version"` lines of the manifests that carry core's version and bun.lock
+//                 release notes (CHANGELOG.md, RELEASING.md, RELEASE-NOTES-X.Y.Z.md) and the `"version"` lines of the
+//                 manifests that carry core's version and bun.lock
 //   anything else (0.8.0-dev.0) is not a release and never publishes.
 //
 // What it guards against, as the hub learned it:
@@ -29,19 +30,20 @@ import { appendFileSync, readFileSync } from "node:fs";
 export type Channel = "next" | "beta" | "latest";
 
 /**
- * The line (X.Y) whose prereleases go to `next`, the channel the one-liner and every installed box follow. A
- * prerelease of a later line goes to `beta`. Moving it is the decision to offer that line to everyone on `next`
- * (ROADMAP pacing: beta, then uni, then cloud, then latest and next), made in its own PR.
+ * The line (X.Y) whose prereleases go to `next`, and whose stable goes to `latest`. A prerelease of a later line goes
+ * to `beta`. Moving it is the decision to offer that line to everyone on `next` (ROADMAP pacing: beta, then uni, then
+ * cloud, then latest and next), made in its own PR. 0.9 since T-476 (2026-12-01): its prereleases had been on `beta`
+ * (pre.1 to pre.3), Aaron's hub and Parachute Cloud ran it, and the one-liner installs it for a new box.
  */
-export const NEXT_SERVES = "0.8";
+export const NEXT_SERVES = "0.9";
 
 /**
- * The branch the line `next` serves publishes from, to `next` and `latest`. While `main` and `next` carry a later line
- * (0.9), the served line ships from its own branch, `release/0.8` (cut at 53f956f), under that branch's own plan; from
- * `main` only `beta` publishes, so no 0.9 commit can reach `next` or `latest`. The PR that moves NEXT_SERVES to 0.9
- * sets this back to "main" (RELEASING.md, "Two lines").
+ * The branch the line `next` serves publishes from, to `next` and `latest`. While `main` and `next` carried a later
+ * line (0.9) than the one served (0.8), the served line shipped from its own branch, `release/0.8` (cut at 53f956f),
+ * under that branch's own plan, and from `main` only `beta` published. With NEXT_SERVES at 0.9 the served line is
+ * main's again (RELEASING.md, "Two lines"); 0.8.x fixes stay on `release/0.8` under its own plan.
  */
-export const SERVED_FROM = "release/0.8";
+export const SERVED_FROM = "main";
 
 /** X.Y of a version. */
 function lineOf(version: string): string {
@@ -93,6 +95,8 @@ export function prereleasesOf(version: string, published: string[]): string[] {
 
 /** What a stable may change since its prerelease: the notes freely, and in these files only `"version"` lines. */
 export const STABLE_NOTES = ["CHANGELOG.md", "RELEASING.md"];
+/** A release's own notes for people, `RELEASE-NOTES-X.Y.Z.md` at the root: notes too. */
+const RELEASE_NOTES = /^RELEASE-NOTES-\d+\.\d+\.\d+\.md$/;
 export const STABLE_VERSION_ONLY = ["package.json", "packages/cli/package.json", "packages/hub/package.json", "packages/vault/package.json", "bun.lock"];
 
 /** The manifests besides the root's that carry core's version: the hub and the vault report theirs as what runs. */
@@ -108,7 +112,7 @@ export function manifestsOffVersion(version: string, readVersion: (path: string)
 
 /** Changed paths a stable may not carry past its prerelease (the version-only files are checked by their diff). */
 export function changedPastPrerelease(paths: string[]): string[] {
-  return paths.filter((p) => p && !STABLE_NOTES.includes(p) && !STABLE_VERSION_ONLY.includes(p));
+  return paths.filter((p) => p && !STABLE_NOTES.includes(p) && !RELEASE_NOTES.test(p) && !STABLE_VERSION_ONLY.includes(p));
 }
 
 /** Whether a `git diff -U0` changes nothing but `"version": "…"` lines (the suffix drop, in a manifest or bun.lock). */
