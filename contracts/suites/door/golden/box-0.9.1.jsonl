@@ -184,7 +184,7 @@
 {"key":"mcp/admin.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
 {"key":"mcp/admin.tool.docs.present","value":true}
 {"key":"mcp/admin.tool.docs.schema","value":"7e3411fe7a464e23"}
-{"key":"mcp/admin.tool.docs.words","value":"76d68ef3aea92055"}
+{"key":"mcp/admin.tool.docs.words","value":"022b104bab7ee852"}
 {"key":"mcp/admin.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/admin.tool.doctor.present","value":true}
 {"key":"mcp/admin.tool.doctor.schema","value":"be7c2882c96356b3"}
@@ -302,7 +302,7 @@
 {"key":"mcp/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
 {"key":"mcp/read.tool.docs.present","value":true}
 {"key":"mcp/read.tool.docs.schema","value":"7e3411fe7a464e23"}
-{"key":"mcp/read.tool.docs.words","value":"76d68ef3aea92055"}
+{"key":"mcp/read.tool.docs.words","value":"022b104bab7ee852"}
 {"key":"mcp/read.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/read.tool.doctor.present","value":true}
 {"key":"mcp/read.tool.doctor.schema","value":"be7c2882c96356b3"}
@@ -385,7 +385,7 @@
 {"key":"mcp/write.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
 {"key":"mcp/write.tool.docs.present","value":true}
 {"key":"mcp/write.tool.docs.schema","value":"7e3411fe7a464e23"}
-{"key":"mcp/write.tool.docs.words","value":"76d68ef3aea92055"}
+{"key":"mcp/write.tool.docs.words","value":"022b104bab7ee852"}
 {"key":"mcp/write.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/write.tool.doctor.present","value":true}
 {"key":"mcp/write.tool.doctor.schema","value":"be7c2882c96356b3"}

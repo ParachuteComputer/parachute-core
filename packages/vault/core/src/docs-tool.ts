@@ -51,7 +51,11 @@ const TOPIC_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*){0,2}$/
 const ANCHOR_RE = /^[a-z0-9_]+(?:-[a-z0-9_]+)*$/;
 
 // Short on purpose: every tool's description is read before the first call (the budget in contracts/suites/mcp/budget.test.ts).
-export const DOCS_DESCRIPTION = "Parachute's docs for this version, as markdown. `search` finds pages; `topic` reads one (a refusal's `docs` too).";
+// Its last sentence says what "applet" means here (T-476; Aaron, 12-01: "it didnt understand what I meant by applet"):
+// a client may never show its model the brief, and a tool's words it always shows. Asked to make a task list "an
+// applet" with the tools and no brief, Sonnet made a chat artifact in 7 of 10 runs; with this sentence it read the page
+// and wrote the applet record (contracts/evals/applet-word).
+export const DOCS_DESCRIPTION = "Parachute's docs for this version, as markdown. `search` finds pages; `topic` reads one (a refusal's `docs` too). An applet is a screen in their Parachute app: `build/make-an-applet`.";
 
 export const DOCS_INPUT_SCHEMA = {
   type: "object",
