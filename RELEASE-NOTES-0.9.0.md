@@ -27,7 +27,9 @@ describe them. Someone you share a vault with can add and change records, but ca
 
 **Also new:** sharing a vault with a person by email; applets (small screens over your vault) in the Parachute app and
 inside Claude; skills kept in your vault; `parachute jobs run` for an applet's jobs; a `docs` tool so an AI reads how
-to do a thing; Changes that say who wrote what; folders; one plain shape for every refusal, with the fix.
+to do a thing; an AI reads and edits a record by line, as it does a file; Changes that say who wrote what; folders;
+one plain shape for every refusal, with the fix. A new vault starts empty: the app welcomes you, and the guides live
+at https://parachute.computer/docs/ (`parachute-vault add-pack welcome` adds them as notes if you want them).
 
 The full list, release by release: `CHANGELOG.md` (0.9.0-pre.1 to 0.9.0).
 
