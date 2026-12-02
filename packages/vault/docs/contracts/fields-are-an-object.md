@@ -11,7 +11,7 @@ Contract suite: `contracts/suites/mcp/fields-shape.test.ts`. Since T-476 (Agent 
   may), they filter and sort, and an update merges them as it merges an object.
 - Any other shape (text that isn't JSON or isn't an object, a number, a list, true or false) is refused before
   anything is written: `invalid_query`, `field: "fields"`, a hint with an example, and `index` for a batch item.
-- `null` and leaving `fields` out mean nothing to set.
+- `null`, empty text and leaving `fields` out mean nothing to set.
 - `query-records`' `fields` filter is read the same way: JSON text holding an object filters like the object.
 
 ## Why

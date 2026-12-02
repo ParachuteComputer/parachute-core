@@ -223,9 +223,13 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
  */
 function readFieldsArg(item: Record<string, unknown>, index?: number): void {
   const v = item.metadata;
-  // null is how many clients send an optional they aren't using: nothing to set (an update used to crash on it).
-  if (v === null) delete item.metadata;
-  if (v === undefined || v === null || isPlainObject(v)) return;
+  // null (or empty text) is how many clients send an optional they aren't using: nothing to set (an update used to
+  // crash on null).
+  if (v === null || (typeof v === "string" && v.trim() === "")) {
+    delete item.metadata;
+    return;
+  }
+  if (v === undefined || isPlainObject(v)) return;
   if (typeof v === "string") {
     try {
       const parsed: unknown = JSON.parse(v);

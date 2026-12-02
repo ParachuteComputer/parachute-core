@@ -160,6 +160,8 @@ describe("fields given as JSON text (T-476, Agent Building Night)", () => {
     expect(u.fields).toEqual({ status: "done", due: "2026-12-05" });
     const n = (await v.call("update-record", { id: a.id, force: true, fields: null, append: "x" })) as { fields: unknown };
     expect(n.fields).toEqual({ status: "done", due: "2026-12-05" });
+    const e = (await v.call("update-record", { id: a.id, force: true, fields: "", append: "y" })) as { fields: unknown };
+    expect(e.fields).toEqual({ status: "done", due: "2026-12-05" });
     const q = (await v.call("query-records", { fields: text({ status: "done" }) })) as unknown[];
     expect(q.length).toBe(1);
   });
