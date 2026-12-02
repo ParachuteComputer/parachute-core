@@ -8,7 +8,8 @@
  * changed since, is not offered at all: no tool, no resource.
  *
  * The view is @openparachute/applet-host (built in the app repo, packages/applet-host; kept here as
- * applet-host/applet-host.html.gz with its version and hash), with the applet in it: its record and its code. The view
+ * applet-host/applet-host.html.gz with its version and hash), with the applet in it: its record and its code, and for a
+ * folder applet its own files (payload v2). The view
  * runs the code in the app's sealed frame and reaches the vault only through the host's `tools/call` on this door, so
  * every read and write is the caller's own key at its own level, and the frame only ever sees the record tools in its
  * manifest's folders. `PARACHUTE_APPLET_HOST_HTML` names another build of the view (a plain .html), for working on it.
@@ -27,6 +28,8 @@ import { getHubOrigin, getJwksOrigin, parseHubOrigins } from "./hub-jwt.ts";
 import { APPROVAL_FOLDER, APPROVAL_TAG, FOLDER_READ, MAX_FILES, approvedCode, codeHash, codeKindOf, componentImports, compositeHash, fileModule, fileName, filesFolder, filesOf, importsComponents, plainFile, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
 import { READ } from "../core/src/mcp-annotations.ts";
+import { mcpToolErrorLine } from "../core/src/mcp-error-log.ts";
+import pkg from "../package.json" with { type: "json" };
 
 export const MCP_APP_MIME = "text/html;profile=mcp-app";
 export const APPLET_URI_PREFIX = "ui://parachute/applet/";
@@ -199,7 +202,7 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
     if (kind !== "html" && filesOf(r.body).length) {
       const some = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: "" }, hubs, trusted, now, sound);
       if (some.ok || some.why !== "other") continue;
-      folder = await readFiles(query, kind, r.body, r.path).catch(() => null);
+      folder = await readFiles(query, kind, r.body, r.path).catch((err) => { console.error(mcpToolErrorLine(`${OPEN_PREFIX}${m.id}`, err, pkg.version)); return null; });
       if (folder === null) continue;
     }
     const ok = approvedCode(events, { vault: vaultName, record: r.id, applet: m.id, code: folder ? folder.hash : codeHash(kind, r.body) }, hubs, trusted, now, sound);
