@@ -6,14 +6,16 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
-## 0.9.0
+## 0.9.0-pre.5
 
-0.9.0-pre.4 as the stable release, on npm `latest`: nothing changed since it but this section, the release notes and
-the version. What 0.9 changes from 0.8, how to move a 0.8 box and how to go back: `RELEASE-NOTES-0.9.0.md`.
+Nothing changes for anyone running Parachute: the program is 0.9.0-pre.4's. One contract (lifecycle/upgrade-fetch)
+took for granted that the build it tests is a prerelease, so the release proof failed on 0.9.0, where a new home
+rightly follows `latest`. It now reads the home's channel from the build's version. A stable may change only its notes
+and version since its prerelease, so the fix needs this prerelease, and 0.9.0 drops its suffix.
 
 ## 0.9.0-pre.4
 
-The last prerelease before 0.9.0: 0.9.0 drops this one's suffix and changes nothing else. No schema number moves
+The first 0.9 on `next`. No schema number moves
 (hub.db 24, the vault's schema 32), so going back to 0.9.0-pre.3 is code-only. On the way back, line reads and edits
 (`lines`, `find`, `body_rev`, a list of edits) go away, a folder applet no longer opens in Claude, Manage in the app
 again ends in "every requested scope was declined", fields sent as JSON text are again stored as text, and a vault
