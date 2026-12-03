@@ -6,6 +6,12 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## 0.9.0
+
+0.9.0-pre.5 as the stable release, on npm `latest`: nothing changed since it but this section and the version. Its
+program is 0.9.0-pre.4's. What 0.9 changes from 0.8, how to move a 0.8 box and how to go back:
+`RELEASE-NOTES-0.9.0.md`.
+
 ## 0.9.0-pre.5
 
 Nothing changes for anyone running Parachute: the program is 0.9.0-pre.4's. One contract (lifecycle/upgrade-fetch)
