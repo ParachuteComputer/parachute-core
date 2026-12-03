@@ -98,7 +98,8 @@ describe("lifecycle/upgrade from the home's channel", () => {
     expect(none.stderr).toContain("Nothing to do");
     expect(asked).toContain("/registry/@openparachute/core");
     expect(Object.fromEntries(fileHashes(home))).toEqual(before);
-    // A channel by name: recorded for next time; what it names is not newer, so nothing is installed.
+    // A channel by name: recorded for next time; what it names is not newer, so nothing is installed. (For a stable
+    // candidate this is where an older version is offered: beta and next hold ones below it.)
     const latest = await upgrade(["--channel", "latest", "--json"]);
     expect(latest.code).toBe(0);
     expect(JSON.parse(latest.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: false, channel: "latest" });
