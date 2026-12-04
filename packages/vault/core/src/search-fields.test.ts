@@ -132,6 +132,17 @@ describe("notes_fts field values", () => {
     expect(computeSearchDidYouMean(db, "propolsi")).toBe("propolis");
   });
 
+  it("a word the vault carries is never a typo, though its stem differs (T-476 gptsim: Tuesday was offered as tuesdai)", () => {
+    const db = new Database(":memory:");
+    initSchema(db);
+    noteOps.createNote(db, "Week of Dec 7\n\nTuesday: Lio dentist at 8:20. Mara aftercare pickup.", { id: "w", path: "Family/Week" });
+    const s = computeSearchDidYouMean(db, "calendar events Tuesday afternoon");
+    expect(s ?? "").not.toContain("tuesdai");
+    if (s) expect(s.split(" ")[2]).toBe("Tuesday");
+    expect(computeSearchDidYouMean(db, "Tuesday dentist")).toBeUndefined();
+    expect(computeSearchDidYouMean(db, "Tuesdya")).toBe("tuesday"); // a real typo still gets the word back
+  });
+
   it("a leftover field-text row for a record with no field values is cleared on insert", () => {
     const db = new Database(":memory:");
     initSchema(db);
