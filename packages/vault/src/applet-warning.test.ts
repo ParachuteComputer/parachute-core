@@ -80,6 +80,17 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     }
     expect(() => appletProblems({ tags: ["applet"], metadata: null })).not.toThrow();
   });
+
+  // T-476 gptsim: GPT wrote "glyph": "🍽️" (U+1F37D and the variation selector U+FE0F). The app counts U+FE0F as hidden
+  // and refused the applet ("glyph must be one visible character"); the write said nothing.
+  test("a glyph, name or note with an emoji's hidden selector is named; the plain emoji is not", () => {
+    const said = (manifest: unknown) => appletProblems(record(manifest)).join(" | ");
+    expect(said({ contract: 2, id: "recipes", name: "Recipe Binder", glyph: "🍽️" })).toMatch(/`glyph` is one visible character.*U\+FE0F/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes ❤️" })).toMatch(/`name`.*nothing hidden/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes", note: "for the 🍽️ table" })).toMatch(/`note`/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "ab" })).toMatch(/`glyph`/);
+    for (const glyph of ["🍽", "☺", "❀", "⌂", "🧁"]) expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph })).toBe("");
+  });
 });
 
 let tmpHome: string;
