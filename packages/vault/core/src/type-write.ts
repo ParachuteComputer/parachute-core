@@ -176,11 +176,14 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     if (stable(existing[field]) === stable(spec)) continue;
     const widening = enumWidening(existing[field]!, spec, own);
     if (widening === true) continue;
-    if (widening === "kind") return needs(`Changing the kind of the field "${field}" of "${name}"`, ` ${KIND_FIX}`);
-    if (widening === "drops") return needs(`Removing a value from the list of "${field}" on "${name}"`, ` To add a value, send the field's whole definition with every value it has and the new one.`);
     // T-476 gptsim: GPT re-sent every field (one with `indexed` and an enum added) to add one more, and fell back to
     // tags when refused. Fields left out stay as they are, so the new one alone would have landed: say so first.
-    return needs(`Changing the field "${field}" of "${name}"`, ` Fields you leave out of \`fields\` stay as they are: to add a field, send only the new one. To add values to its list, send the field's whole definition with every value it has and the new ones.`);
+    // Said only when the call also carries a new field: an AI that meant only to change this one would loop on it.
+    const addsOne = Object.keys((change.fields ?? {}) as Record<string, unknown>).some((f) => !Object.hasOwn(existing, f));
+    const alone = addsOne ? ` Fields you leave out of \`fields\` stay as they are: to add a field, send only the new one.` : "";
+    if (widening === "kind") return needs(`Changing the kind of the field "${field}" of "${name}"`, `${alone} ${KIND_FIX}`);
+    if (widening === "drops") return needs(`Removing a value from the list of "${field}" on "${name}"`, `${alone} To add a value, send the field's whole definition with every value it has and the new one.`);
+    return needs(`Changing the field "${field}" of "${name}"`, `${alone} To add values to its list, send the field's whole definition with every value it has and the new ones.`);
   }
   // New fields only from here (existing ones passed above).
   return bindingProblem(Object.fromEntries(Object.entries((change.fields ?? {}) as Record<string, unknown>).filter(([f]) => !Object.hasOwn(existing, f))));

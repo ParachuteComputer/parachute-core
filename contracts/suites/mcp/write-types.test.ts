@@ -81,6 +81,11 @@ describe("mcp/write-types: write access may add a new type", () => {
     const refused = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", enum: ["x", "y"], indexed: true }, [b]: { type: "boolean" } } }).then(() => null, (e: Error) => e.message);
     expect(refused).toMatch(/admin/);
     expect(refused).toContain("to add a field, send only the new one");
+    expect(Object.keys((await c.call("list-types", { name: book })).fields)).not.toContain(b); // a refusal writes nothing
+    // a call that adds nothing new isn't told to send "only the new one"
+    const changeOnly = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", indexed: true } } }).then(() => null, (e: Error) => e.message);
+    expect(changeOnly).toMatch(/admin/);
+    expect(changeOnly).not.toContain("send only the new one");
     await c.call("manage-types", { tag: book, fields: { [b]: { type: "boolean" } } });
     const t = await c.call("list-types", { name: book });
     expect(t.fields[a]).toEqual({ type: "string" });
