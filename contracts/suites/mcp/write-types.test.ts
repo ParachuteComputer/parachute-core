@@ -72,6 +72,27 @@ describe("mcp/write-types: write access may add a new type", () => {
     await c.close();
   });
 
+  test("re-sending a field changed while adding one: the refusal says to send only the new field, and that lands (T-476 gptsim)", async () => {
+    const c = await writer();
+    const book = runId("book");
+    const [a, b] = [field(), field()];
+    await c.call("manage-types", { tag: book, fields: { [a]: { type: "string" } } });
+    // what GPT sent: every field again, one of them changed, to add one more
+    const refused = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", enum: ["x", "y"], indexed: true }, [b]: { type: "boolean" } } }).then(() => null, (e: Error) => e.message);
+    expect(refused).toMatch(/admin/);
+    expect(refused).toContain("to add a field, send only the new one");
+    expect(Object.keys((await c.call("list-types", { name: book })).fields)).not.toContain(b); // a refusal writes nothing
+    // a call that adds nothing new isn't told to send "only the new one"
+    const changeOnly = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", indexed: true } } }).then(() => null, (e: Error) => e.message);
+    expect(changeOnly).toMatch(/admin/);
+    expect(changeOnly).not.toContain("send only the new one");
+    await c.call("manage-types", { tag: book, fields: { [b]: { type: "boolean" } } });
+    const t = await c.call("list-types", { name: book });
+    expect(t.fields[a]).toEqual({ type: "string" });
+    expect(t.fields[b].type).toBe("boolean");
+    await c.close();
+  });
+
   test("fields must be an object: any other shape is refused, and nothing else in the call lands (T-476 review)", async () => {
     const theirs = runId("theirs");
     expect((await operator().put(`/tags/${enc(theirs)}`, { description: "theirs", fields: { [field()]: { type: "string" } } })).status).toBe(200);
