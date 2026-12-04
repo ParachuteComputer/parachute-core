@@ -33,7 +33,9 @@ function texts(tool: { name: string; description?: string; inputSchema?: unknown
     if (typeof s.description === "string" && at) out.push([`${tool.name}${at}`, s.description]);
     for (const [k, v] of Object.entries(s.properties ?? {})) walk(v, `${at}.${k}`);
     if (s.items) walk(s.items, `${at}[]`);
-    for (const alt of [...(s.oneOf ?? []), ...(s.anyOf ?? [])]) walk(alt, at);
+    for (const alt of [...(s.oneOf ?? []), ...(s.anyOf ?? []), ...(s.allOf ?? [])]) walk(alt, at);
+    for (const [k, v] of Object.entries({ ...(s.patternProperties ?? {}), ...(s.$defs ?? {}), ...(s.definitions ?? {}) })) walk(v, `${at}.${k}`);
+    if (s.additionalProperties && typeof s.additionalProperties === "object") walk(s.additionalProperties, `${at}.*`);
   };
   walk(tool.inputSchema, "");
   return out;

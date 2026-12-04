@@ -103,6 +103,17 @@ describe("a second applet with an id the vault already has", () => {
     expect(d.rows()).toHaveLength(1);
   });
 
+  test("a markdown copy an earlier write left never blocks the applet; a path in another case is another applet", async () => {
+    const d = door();
+    // before this change, `Applets/board.tsx` with no extension landed as a markdown note that never runs
+    await d.call("create-record", { path: "Applets/board.tsx", extension: "md", tags: ["applet"], body: CODE, fields: { applet: manifest("board") } });
+    const fixed = await d.call("create-record", { path: "Applets/board.tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("board") } });
+    expect([fixed.path, fixed.extension]).toEqual(["Applets/board", "tsx"]);
+    const cased = await refusal(d.call("create-record", { path: "applets/BOARD", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("board") } }));
+    // the store keeps paths that differ only in case apart, so this would be a second applet with the id
+    expect(cased?.error_type).toBe("applet_id_taken");
+  });
+
   test("changing the applet itself, another id, or a record that isn't an applet are not refused", async () => {
     const d = door();
     const first = await d.call("create-record", { path: "Applets/seeds", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("seeds") } });

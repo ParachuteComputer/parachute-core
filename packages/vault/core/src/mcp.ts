@@ -925,10 +925,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const rows = db
       .prepare(
         `SELECT n.id, n.path, n.extension FROM notes n JOIN note_tags t ON t.note_id = n.id AND t.tag_name = ?
-         WHERE CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata, '$.applet.id') END = ? ORDER BY n.rowid`,
+         WHERE CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata, '$.applet.id') END = ?
+           AND LOWER(n.extension) IN ('tsx', 'jsx', 'html') ORDER BY n.rowid`,
       )
       .all(APPLET_TAG, appletId) as { id: string; path: string | null; extension: string | null }[];
-    // The record at this very path is the path's to refuse (path_conflict), or if_exists's to change.
+    // The record at this very path is the path's to refuse (path_conflict), or if_exists's to change. Exact, as the
+    // store's uniqueness is: `applets/BOARD` beside `Applets/board` is a new record, so a second applet. Only an applet
+    // that can run holds its id: a markdown copy an earlier write left (`Applets/x.tsx`, extension md) never opens, and
+    // must not block the corrected write.
     const here = typeof path === "string" ? normalizePath(path) : null;
     const ext = typeof extension === "string" ? extension : "md";
     const holder = rows.find((r) => !(here && r.path === here && (r.extension ?? "md") === ext) && (!ambiguityVisible || ambiguityVisible(r.id)));

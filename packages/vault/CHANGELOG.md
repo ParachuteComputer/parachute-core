@@ -29,7 +29,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `if_updated_at` check. Nothing changes for an update of the applet itself (`if_exists: "update"` at its path,
   `update-record`), and an applet the caller can't see never refuses, so a refusal never names a record it can't read.
   Only a new applet is checked: an update that gives a record a taken id (adding the `applet` tag, or changing
-  `fields.applet.id`) is not refused, so ids are not unique across every write.
+  `fields.applet.id`) is not refused, so ids are not unique across every write. Only an applet that can run (extension
+  `tsx`, `jsx` or `html`) holds its id, so a markdown copy an earlier write left doesn't block the corrected one. The
+  check runs before the insert with no index behind it, so two creates in flight at the same moment can still both
+  land.
 
 - **A plain search of several words that no note holds all of answers with the notes holding some (T-476 gptsim).**
   `search` (MCP `query-notes`/`query-records`, REST `GET /notes?search=`) in literal mode used to need every word, so
