@@ -122,3 +122,25 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
     problems,
   };
 }
+
+/**
+ * An applet whose path ends in its code's extension and that names no `extension` (T-476, 12-04): ChatGPT wrote
+ * `Applets/bakery-order-board.tsx`, tagged `applet`, with no `extension`, in 4 of 5 web runs. The record landed as a
+ * markdown note named `bakery-order-board.tsx`, which never runs, and a retry left a second, broken copy. Read as what
+ * was meant: path `Applets/bakery-order-board`, extension `tsx` (the same reading a lookup gives a path's last `.ext`,
+ * mcp.ts resolveNote). Only for a record tagged `applet` and only for an applet's three code extensions: a note named
+ * `report.html` stays a note of that name, as before. An explicit `extension` always wins. Null when nothing changes.
+ */
+export function appletCodePath(path: unknown, tags: unknown, extension: unknown): { path: string; extension: string } | null {
+  if (extension !== undefined || typeof path !== "string" || !Array.isArray(tags) || !tags.includes(APPLET_TAG)) return null;
+  const m = /^(.*[^/.])\.(tsx|jsx|html)$/i.exec(path);
+  if (!m) return null;
+  return { path: m[1]!, extension: m[2]!.toLowerCase() };
+}
+
+/** The manifest id a record would carry as an applet, or null: it isn't tagged `applet`, or has no string `id`. */
+export function appletIdOf(tags: unknown, metadata: unknown): string | null {
+  if (!Array.isArray(tags) || !tags.includes(APPLET_TAG) || !plain(metadata) || !plain(metadata.applet)) return null;
+  const id = metadata.applet.id;
+  return typeof id === "string" && id.trim() ? id : null;
+}

@@ -90,7 +90,7 @@ import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { refuseSkillWrite, skillRelabel, skillTypeNames } from "./skills.js";
-import { APPLET_TAG, appletWarning } from "./applet-record.js";
+import { APPLET_TAG, appletCodePath, appletIdOf, appletWarning } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
 
 /** Most applet records read to find which open a written record (T-476): a vault with more names the first found. */
@@ -912,6 +912,33 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     };
   };
   const linkOpt = linkVisible ? { linkVisible } : {};
+  /**
+   * A new applet whose manifest `id` another applet record of the vault already has is refused, naming that record
+   * (T-476, 12-04). ChatGPT's Retry wrote a second applet with the same `id` at a slightly different path, the person's
+   * link went to the broken copy, and the app had two applets with one id. Refused rather than turned into an update:
+   * the caller asked for a new record at its own path, and changing another record instead would skip its
+   * `if_updated_at` check. Only applets this session may see count, so a refusal never names a record it can't read.
+   */
+  const refuseTakenAppletId = (tags: unknown, metadata: unknown, path: unknown, extension: unknown): void => {
+    const appletId = appletIdOf(tags, metadata);
+    if (!appletId) return;
+    const rows = db
+      .prepare(
+        `SELECT n.id, n.path, n.extension FROM notes n JOIN note_tags t ON t.note_id = n.id AND t.tag_name = ?
+         WHERE CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata, '$.applet.id') END = ? ORDER BY n.rowid`,
+      )
+      .all(APPLET_TAG, appletId) as { id: string; path: string | null; extension: string | null }[];
+    // The record at this very path is the path's to refuse (path_conflict), or if_exists's to change.
+    const here = typeof path === "string" ? normalizePath(path) : null;
+    const ext = typeof extension === "string" ? extension : "md";
+    const holder = rows.find((r) => !(here && r.path === here && (r.extension ?? "md") === ext) && (!ambiguityVisible || ambiguityVisible(r.id)));
+    if (!holder) return;
+    const where = holder.path ? `${holder.path}${holder.extension && holder.extension !== "md" ? `.${holder.extension}` : ""}` : holder.id;
+    throw structuredError(
+      `An applet with id "${appletId}" is already in this vault: "${where}" (id "${holder.id}"). To change that applet, update-note {note_id: "${holder.id}"}; a second applet needs its own \`id\` in \`metadata.applet\`.`,
+      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: holder.path ?? null },
+    );
+  };
   // Write-attribution (vault#298) — captured once at tool-generation time
   // (a fresh tool set is generated per MCP request, so this is request-scoped)
   // and folded into every create/update the tools perform.
@@ -1863,12 +1890,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       name: "create-note",
       execute: async (params) => {
         const batch = params.notes as any[] | undefined;
-        const items = batch ?? [params];
+        const given = batch ?? [params];
 
-        if (items.length > MAX_BATCH_SIZE) {
-          throw new BatchTooLargeError(items.length);
+        if (given.length > MAX_BATCH_SIZE) {
+          throw new BatchTooLargeError(given.length);
         }
-        checkCreateShapes(batch, items);
+        checkCreateShapes(batch, given);
+        // An applet at `Applets/x.tsx` with no `extension` is the applet `Applets/x`, extension `tsx` (T-476, 12-04).
+        const items = given.map((item) => {
+          const code = appletCodePath(item.path, item.tags, item.extension);
+          return code ? { ...item, ...code } : item;
+        });
 
         const created: Note[] = [];
         // Structured `links` are resolved in a SECOND pass, after every
@@ -2081,6 +2113,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               continue;
             }
 
+            refuseTakenAppletId(item.tags, item.metadata, item.path, item.extension);
             // Strict-schema gate (vault#299) — reject before any write so a
             // mid-batch violation rolls back the batch transaction.
             enforceStrict({
@@ -2406,16 +2439,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   : undefined;
                 // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
                 validatePath(explicitPath ?? (idLooksLikePath ? idOrPath : undefined));
+                const createTags = item.tags && Array.isArray((item.tags as any).add)
+                  ? (item.tags as any).add as string[]
+                  : Array.isArray(item.tags) ? item.tags as string[] : undefined;
+                const createPath = idLooksLikePath ? explicitPath ?? idOrPath : explicitPath;
+                // An applet at `Applets/x.tsx` with no `extension` is the applet `Applets/x`, `tsx` (as create-note).
+                const code = appletCodePath(createPath, createTags, item.extension);
                 const createOpts: Parameters<Store["createNote"]>[1] = {
-                  ...(idLooksLikePath ? { path: explicitPath ?? idOrPath } : { id: idOrPath, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
-                  ...(item.tags && Array.isArray((item.tags as any).add)
-                    ? { tags: (item.tags as any).add as string[] }
-                    : Array.isArray(item.tags)
-                      ? { tags: item.tags as string[] }
-                      : {}),
+                  ...(idLooksLikePath ? { path: code?.path ?? createPath } : { id: idOrPath, ...(createPath !== undefined ? { path: code?.path ?? createPath } : {}) }),
+                  ...(createTags ? { tags: createTags } : {}),
                   ...(item.metadata !== undefined ? { metadata: item.metadata as Record<string, unknown> } : {}),
                   ...(item.created_at !== undefined ? { created_at: item.created_at as string } : {}),
-                  ...(createExt !== undefined ? { extension: createExt } : {}),
+                  ...(createExt !== undefined ? { extension: createExt } : code ? { extension: code.extension } : {}),
                   // Write-attribution (vault#298) — the if_missing:"create" upsert
                   // branch is still a CREATE, so it must stamp the same actor/via
                   // as the create-note tool + the REST upsert-create path. Without
@@ -2427,6 +2462,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 // Strict-schema gate (vault#299) — the if_missing:"create"
                 // branch is still a create, so it enforces too. Tags come from
                 // createOpts (already normalized from the {add} dict / array).
+                refuseTakenAppletId(createOpts.tags, createOpts.metadata, createOpts.path, createOpts.extension);
                 enforceStrict({
                   path: createOpts.path ?? undefined,
                   tags: createOpts.tags,
