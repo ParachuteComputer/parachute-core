@@ -328,6 +328,12 @@ function requireNoteReference(value: unknown): string {
  * the note whose first `# ` content line equals `idOrPath`, exactly one
  * match required. Same [[wikilink]] semantics as `resolveWikilink`; exact
  * id/path always wins first.
+ *
+ * Last-part fallback (T-476 gptsim): when no H1 title matched either, the one
+ * record whose path ends in `/<idOrPath>` (no slash in it). On by default here,
+ * since this is MCP's resolver; pass `{ lastPart: false }` where a miss must stay
+ * a miss (an upsert makes the path it names). `resolveVisibleNote` and REST leave
+ * it off unless asked.
  */
 export function resolveNote(db: Database, idOrPath: string, visible?: (note: Note) => boolean, opts: { lastPart?: boolean } = {}): Note | null {
   const lastPart = opts.lastPart ?? true;
