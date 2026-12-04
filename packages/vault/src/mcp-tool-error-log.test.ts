@@ -146,7 +146,7 @@ describe("MCP tool crash → one server log line (audit L6-02)", () => {
 
   test("a domain refusal (error_type) logs no crash line", async () => {
     const from = output.length;
-    const body = await callTool("update-note", { id: MARKER, content: "x" });
+    const body = await callTool("update-note", { id: `nothing-${MARKER}`, content: "x" });
     expect(body.result?.isError).toBe(true);
     expect(body.result?.structuredContent?.error_type).toBe("not_found");
     expect(await crashLinesSince(from, 0)).toEqual([]);

@@ -346,7 +346,20 @@ export function resolveNote(db: Database, idOrPath: string, visible?: (note: Not
   }
   const byPath = noteOps.getNoteByPath(db, idOrPath);
   if (byPath) return byPath;
-  return noteOps.getNoteByTitle(db, idOrPath);
+  return noteOps.getNoteByTitle(db, idOrPath) ?? byBasename(db, idOrPath, () => true);
+}
+
+/**
+ * The last fallback: a record named by the last part of its path (`Night Transfers` for `Sources/Night Transfers`),
+ * when exactly one visible record ends that way. The vault's own brief says records live at `Folder/Title`, so that
+ * last part is what an AI calls a record's title; before this, `id: "Night Transfers"` found nothing unless the body
+ * opened with `# Night Transfers` (T-476 gptsim: GPT and Claude both asked by that name). Links already resolve
+ * basenames this way ({@link noteOps.findNotesByBasename}); two or more matches stay not found, as titles do.
+ */
+function byBasename(db: Database, ref: string, visible: (note: Note) => boolean): Note | null {
+  if (!ref.trim() || ref.endsWith("/")) return null;
+  const hits = noteOps.findNotesByBasename(db, ref).map((m) => noteOps.getNote(db, m.id)).filter((n): n is Note => !!n && visible(n));
+  return hits.length === 1 ? hits[0]! : null;
 }
 
 /**
@@ -402,7 +415,7 @@ export function resolveVisibleNote(db: Database, idOrPath: string, visible: (not
     throw new noteOps.AmbiguousPathError(idOrPath, byPath.map((n) => ({ id: n.id, extension: n.extension ?? "md" })));
   }
   const byTitle = visibleOf(noteOps.findNotesByTitle(db, idOrPath).map((m) => m.id));
-  return byTitle.length === 1 ? byTitle[0]! : null;
+  return byTitle.length === 1 ? byTitle[0]! : byTitle.length ? null : byBasename(db, idOrPath, visible);
 }
 
 function requireNote(db: Database, idOrPath: string, visible?: (note: Note) => boolean): Note {
