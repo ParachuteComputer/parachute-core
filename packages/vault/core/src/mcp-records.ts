@@ -277,7 +277,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required"].includes(String(e.error_type));
+    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken"].includes(String(e.error_type));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;

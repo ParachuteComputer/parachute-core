@@ -71,7 +71,8 @@ describe("a second applet with an id the vault already has", () => {
     const r = await refusal(d.call("create-record", { path: "Applets/Bakery Order Board", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("bakery-order-board") } }));
     expect(r?.error_type).toBe("applet_id_taken");
     expect(r?.existing_id).toBe(first.id);
-    expect(r?.existing_path).toBe("Applets/bakery-order-board");
+    expect(r?.existing_path).toBe("Applets/bakery-order-board.tsx");
+    expect((r as any)?.field).toBe("fields.applet.id");
     expect(r?.message).toContain('"Applets/bakery-order-board.tsx"');
     expect(r?.message).toContain(`update-record {id: "${first.id}"}`);
     expect(r?.message).toMatch(/`fields\.applet`/);

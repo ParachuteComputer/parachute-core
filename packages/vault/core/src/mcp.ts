@@ -936,7 +936,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const where = holder.path ? `${holder.path}${holder.extension && holder.extension !== "md" ? `.${holder.extension}` : ""}` : holder.id;
     throw structuredError(
       `An applet with id "${appletId}" is already in this vault: "${where}" (id "${holder.id}"). To change that applet, update-note {note_id: "${holder.id}"}; a second applet needs its own \`id\` in \`metadata.applet\`.`,
-      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: holder.path ?? null },
+      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: where },
     );
   };
   // Write-attribution (vault#298) — captured once at tool-generation time
