@@ -318,7 +318,7 @@ export function computeSearchDidYouMean(
 
       // Already indexed verbatim (post-stemming) — no typo signal.
       if (exactStmt.get(lower)) return tok;
-      if (indexedStmt.get(`"${lower.replace(/"/g, '""')}"`)) return tok;
+      if (indexedStmt.get(escapeFtsToken(lower))) return tok;
 
       const lo = Math.max(1, clean.length - 2);
       const hi = clean.length + 2;
@@ -375,9 +375,11 @@ function resolveSurfaceForm(db: Database, stem: string): string | undefined {
       for (const raw of text.split(/[^\p{L}\p{N}]+/gu)) {
         if (!raw) continue;
         const lower = raw.toLowerCase();
+        if (lower === stem) return lower;
         if (lower.length > stem.length && lower.startsWith(stem)) return lower;
-        // Porter's commonest non-prefix stem: a final y becomes i ("tuesdai", "famili", "studi")
-        if (stem.endsWith("i") && lower === `${stem.slice(0, -1)}y`) return lower;
+        // Porter's commonest non-prefix stem: a final y after a vowel-bearing stem becomes i (rule 1c: "tuesdai",
+        // "famili", "studi"), so "sky" (no vowel before its y) never stands for the stem "ski"
+        if (stem.endsWith("i") && /[aeiou]/.test(stem.slice(0, -1)) && lower === `${stem.slice(0, -1)}y`) return lower;
       }
     }
     return undefined;

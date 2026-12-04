@@ -141,6 +141,8 @@ describe("notes_fts field values", () => {
     if (s) expect(s.split(" ")[2]).toBe("Tuesday");
     expect(computeSearchDidYouMean(db, "Tuesday dentist")).toBeUndefined();
     expect(computeSearchDidYouMean(db, "Tuesdya")).toBe("tuesday"); // a real typo still gets the word back
+    noteOps.createNote(db, "Blue sky over the hill; we ski at noon.", { id: "s", path: "r/s" });
+    expect(computeSearchDidYouMean(db, "skiq")).toBe("ski"); // the stem's own word, never another one ending in y
   });
 
   it("a leftover field-text row for a record with no field values is cleared on insert", () => {
