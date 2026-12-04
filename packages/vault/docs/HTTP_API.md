@@ -489,7 +489,7 @@ Warning codes today:
   for UNSCOPED sessions (the suggestion is computed vault-wide — see below).
 - `search_any_word` (T-476) — a literal `search=` of 2+ words that no note
   holds ALL of was answered with the notes holding SOME of them (any of the
-  content words, stopwords dropped), most matching words first, or in the
+  content words, stopwords dropped), best matches first, or in the
   `sort=` order when one is given. Carries `query`. Same filters and tag
   scope as the search itself, so it is sent to scoped sessions too. Never on
   a one-word or `search_mode=advanced` search, nor when some note holds
@@ -1307,8 +1307,8 @@ Query params:
     irregular or synonymous term needs to be searched for directly.
   - **`search_any_word` fallback (T-476).** A literal search of 2+ words
     that no note holds all of answers with the notes holding any of its
-    content words (stopwords dropped), ranked by bm25 so a note holding
-    more of them comes first, plus a `search_any_word` warning. A
+    words (stopwords dropped), ranked by bm25 (more, rarer and title
+    matches first), plus a `search_any_word` warning. A
     multi-word search with one word the vault never saw (`calendar events
     Tuesday afternoon` against a note saying "Tuesday 2pm dentist") used
     to return `[]`, which an AI read as "nothing planned".

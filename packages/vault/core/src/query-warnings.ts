@@ -423,7 +423,7 @@ export function searchDidYouMeanWarning(rawQuery: string, suggestion: string): Q
 export function searchAnyWordWarning(rawQuery: string, sorted: boolean): QueryWarning {
   return {
     code: "search_any_word",
-    message: `No record holds every word of "${rawQuery}", so these hold some of them, ${sorted ? "in the order you asked" : "most matching words first"}. Check each one answers the question.`,
+    message: `No record holds every word of "${rawQuery}", so these hold some of them, ${sorted ? "in the order you asked" : "best matches first"}. Check each one answers the question.`,
     query: rawQuery,
   };
 }

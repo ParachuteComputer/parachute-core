@@ -73,13 +73,23 @@ export function anyTermsQuery(raw: string): string {
 /**
  * The any-word fallback for a plain (literal) search of 2+ words that no record holds all of (T-476 gptsim: "calendar
  * events Tuesday afternoon" found nothing in a vault whose week note says "Tuesday 2pm dentist", and the AI told the
- * person nothing was planned). The same query as the hybrid keyword arm: any of the content words, stopwords
- * dropped, so bm25 ranks a record holding more (and rarer) of them first. Empty when the search is one word, or has
- * no content word left, so there is nothing to fall back to.
+ * person nothing was planned). Any of the search's own tokens, each phrase-quoted exactly as literal mode quotes it (so
+ * "18.6" stays one phrase), leaving out a token with no content word (a stopword, one letter, bare punctuation): it
+ * would match nearly every record. bm25 ranks a record matching more (and rarer, and title) words first. Empty when the
+ * search is one token, or no content word is left.
  */
 export function anyWordFallbackQuery(raw: string): string {
-  if (raw.replace(/[\u0000-\u001f\u007f]/g, " ").trim().split(/\s+/).filter((t) => t.replace(/"/g, "") !== "").length < 2) return "";
-  return anyTermsQuery(raw);
+  const tokens = raw.replace(/[\u0000-\u001f\u007f]/g, " ").trim().split(/\s+/).filter((t) => t.replace(/"/g, "") !== "");
+  if (tokens.length < 2) return "";
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const t of tokens) {
+    const key = t.toLowerCase();
+    if (seen.has(key) || keywordTerms(t).length === 0) continue;
+    seen.add(key);
+    kept.push(escapeFtsToken(t));
+  }
+  return kept.join(" OR ");
 }
 
 /**

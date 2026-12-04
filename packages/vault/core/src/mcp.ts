@@ -1594,7 +1594,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               } else {
                 results = await store.searchNotes(params.search as string, searchOpts);
                 // T-476 gptsim: a plain search of 2+ words that no record holds all of is answered with the records
-                // holding any of them, most matching words first, and says so (`search_any_word`). Same filters and
+                // holding any of them, best matches first, and says so (`search_any_word`). Same filters and
                 // `visible`, so it never reaches past the call's scope. One word, or "advanced", is unchanged.
                 const anyWord = mode === "literal" && results.length === 0 ? anyWordFallbackQuery(params.search as string) : "";
                 if (anyWord) {

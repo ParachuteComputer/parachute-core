@@ -64,6 +64,10 @@ describe("mcp/search-any-word", () => {
     const r = await scoped.call("query-records", { search: words });
     expect(list(r).map((x: any) => x.path)).toEqual([seen]);
     expect(codes(r)).toContain("search_any_word");
+    // Words only the out-of-scope record holds: nothing, and no warning (it would say such a record exists).
+    const only = await scoped.call("query-records", { search: `dentist afternoon zzq${w}` });
+    expect(list(only)).toEqual([]);
+    expect(codes(only)).not.toContain("search_any_word");
     await scoped.close();
 
     const byPath = await admin.call("query-records", { search: words, path_prefix: "Home/" });

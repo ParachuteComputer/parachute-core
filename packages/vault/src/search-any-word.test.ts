@@ -40,11 +40,11 @@ beforeEach(async () => {
 afterEach(() => db.close());
 
 describe("any-word fallback", () => {
-  it("MCP: one word no record holds gives the records holding the others, most matching words first, with a warning", async () => {
+  it("MCP: one word no record holds gives the records holding the others, best match first, with a warning", async () => {
     const { notes, warnings } = await mcpQuery({ search: "Tuesday 2pm dentist appointment" });
     expect(notes.map((n) => n.path)).toEqual(["Family/Week", "Work/Plan", "Family/Errands"]);
     const w = warnings.find((x) => x.code === "search_any_word");
-    expect(w?.message).toContain("most matching words first");
+    expect(w?.message).toContain("best matches first");
     expect(codes(warnings)).not.toContain("search_did_you_mean");
   });
 
@@ -79,6 +79,20 @@ describe("any-word fallback", () => {
     const res = await rest(`search=${encodeURIComponent("calendar afternoon Tuesday appointment")}`, ["home"]);
     expect((await res.json()).map((n: any) => n.path)).toEqual(["Family/Week"]);
     expect(codes(warningsOf(res))).toContain("search_any_word");
+  });
+
+  it("REST: when only out-of-scope records hold the words, a scoped pass gets [] and no warning (it would say they exist)", async () => {
+    const res = await rest(`search=${encodeURIComponent("calendar afternoon appointment")}`, ["home"]);
+    expect(await res.json()).toEqual([]);
+    expect(codes(warningsOf(res))).not.toContain("search_any_word");
+  });
+
+  it("a token with punctuation stays one phrase: 18.6 doesn't match a lone 18", async () => {
+    await store.createNote("Rainfall was 18.6 mm.", { path: "Weather/Rain" });
+    await store.createNote("Bus 18 was late.", { path: "Weather/Bus" });
+    const { notes, warnings } = await mcpQuery({ search: "18.6 millimetres" });
+    expect(notes.map((n) => n.path)).toEqual(["Weather/Rain"]);
+    expect(codes(warnings)).toContain("search_any_word");
   });
 
   it("with sort, the warning says the order is the one asked for", async () => {
