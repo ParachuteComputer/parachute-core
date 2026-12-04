@@ -134,8 +134,10 @@ describe("mcp/old-params", () => {
       expect(t).not.toContain("orchard");
     }
 
-    // Search: `advanced` reads FTS syntax that the default (literal) escapes.
-    expect((await both({ search: "orchard OR gamma" })).paths).toEqual([]);
+    // Search: `advanced` reads FTS syntax that the default (literal) escapes. Literal reads NOT as a word; no note
+    // holds all three, so it answers with the notes holding some (T-476 any-word fallback); advanced excludes "deep".
+    expect((await both({ search: "gamma NOT deep" })).paths).toEqual(["g"]);
+    expect((await both({ search: "gamma NOT deep", search_mode: "advanced" })).paths).toEqual([]);
     expect((await both({ search: "orchard OR gamma", search_mode: "advanced" })).paths).toEqual(["b", "g"]);
 
     // Semantic search is read, not ignored: near_text alone is answered with a warning naming semantic: true,
