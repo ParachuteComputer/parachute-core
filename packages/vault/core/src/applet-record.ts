@@ -14,6 +14,7 @@
  * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
+import { normalizePath } from "./paths.ts";
 
 export const APPLET_TAG = "applet";
 /** What an applet's code may be (the record's extension). */
@@ -132,15 +133,20 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
  * `report.html` stays a note of that name, as before. An explicit `extension` always wins. Null when nothing changes.
  */
 export function appletCodePath(path: unknown, tags: unknown, extension: unknown): { path: string; extension: string } | null {
-  if (extension !== undefined || typeof path !== "string" || !Array.isArray(tags) || !tags.includes(APPLET_TAG)) return null;
-  const m = /^(.*[^/.])\.(tsx|jsx|html)$/i.exec(path);
+  if (extension !== undefined || typeof path !== "string" || !taggedApplet(tags)) return null;
+  // the path as the store keeps it (trimmed, no trailing slash), so `Applets/x.tsx/` reads as `Applets/x.tsx` does
+  const m = /^(.*[^/.])\.(tsx|jsx|html)$/i.exec(normalizePath(path) ?? "");
   if (!m) return null;
   return { path: m[1]!, extension: m[2]!.toLowerCase() };
 }
 
+/** Tagged `applet` as the store will save it: a leading `#` and spaces dropped (tag-hierarchy.ts stripTagHash). */
+const taggedApplet = (tags: unknown): boolean =>
+  Array.isArray(tags) && tags.some((t) => typeof t === "string" && t.replace(/^[#\s]+/, "").trim() === APPLET_TAG);
+
 /** The manifest id a record would carry as an applet, or null: it isn't tagged `applet`, or has no string `id`. */
 export function appletIdOf(tags: unknown, metadata: unknown): string | null {
-  if (!Array.isArray(tags) || !tags.includes(APPLET_TAG) || !plain(metadata) || !plain(metadata.applet)) return null;
+  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
   const id = metadata.applet.id;
   return typeof id === "string" && id.trim() ? id : null;
 }

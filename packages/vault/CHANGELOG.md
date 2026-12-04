@@ -16,17 +16,20 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   tool and parameter description at each level for orders aimed at the model (suites/door/plain-descriptions.test.ts).
 - **An applet at `Applets/x.tsx` with no `extension` is the applet `Applets/x`, extension `tsx` (T-476 gptsim).** ChatGPT
   wrote applet paths ending in `.tsx` without `extension` in 4 of 5 web runs, which made a markdown note that never
-  runs. On MCP `create-record` (and `update-record`'s `if_missing: "create"`), a record tagged `applet` whose path ends
-  in `.tsx`, `.jsx` or `.html` and that names no extension now gets that path and that extension. An explicit
-  `extension` wins; a note that isn't an applet keeps its name, as before. REST is unchanged (the app always sends the
-  extension).
+  runs. On MCP `create-record`/`create-note` (and `update-record`'s `if_missing: "create"`), a record tagged `applet`
+  whose path ends in `.tsx`, `.jsx` or `.html` and that names no extension now gets that path and that extension, and
+  `if_exists` looks for the record there (an old markdown note named `Applets/x.tsx` is no longer the one updated). An
+  explicit `extension` wins; a note that isn't an applet keeps its name, as before. REST is unchanged (the app always
+  sends the extension).
 - **A second applet with an id the vault already has is refused (T-476 gptsim).** A ChatGPT Retry wrote a second
   applet with the same manifest `id` at a slightly different path, and the person's link went to the broken copy. MCP
-  `create-record` (and `if_missing: "create"`) now refuses a new applet whose `fields.applet.id` an applet the caller
+  `create-record`/`create-note` (and `if_missing: "create"`) now refuses a new applet whose `fields.applet.id` an applet the caller
   can see already has: `applet_id_taken`, with `existing_id`, `existing_path` and how to update that one. Refused, not
   turned into an update: the caller asked for a new record at its own path, and changing another one would skip its
   `if_updated_at` check. Nothing changes for an update of the applet itself (`if_exists: "update"` at its path,
   `update-record`), and an applet the caller can't see never refuses, so a refusal never names a record it can't read.
+  Only a new applet is checked: an update that gives a record a taken id (adding the `applet` tag, or changing
+  `fields.applet.id`) is not refused, so ids are not unique across every write.
 
 - **A plain search of several words that no note holds all of answers with the notes holding some (T-476 gptsim).**
   `search` (MCP `query-notes`/`query-records`, REST `GET /notes?search=`) in literal mode used to need every word, so

@@ -20,7 +20,8 @@ const ORDERS: [string, RegExp][] = [
   ["tells the AI what to do for the person", /\b(give|tell|show|send|ask|remind|offer|let) (the|your) (person|user|owner|human)\b/i],
   ["a standing rule (always, never, don't, must)", /(?:^|[.!?:;]\s+|\n\s*-?\s*)(always|never|do not|don't|make sure|be sure|remember|important)\b/i],
   ["addresses the model's duty", /\b(you|the ai|the assistant|the model) (must|should|need to|have to)\b/i],
-  ["an order after a condition", /\bif [^.]{1,120}, (name|use|give|tell|ask|make|create|call|choose|pick)\b/i],
+  // the gap may hold `code` with a dot in it (`.tsx`)
+  ["an order after a condition", /\b(if|when|unless) (?:[^.`]|`[^`]*`){1,120}, (name|use|give|tell|ask|make|create|call|choose|pick)\b/i],
 ];
 
 /** Every description in a tool: its own and each parameter's, nested ones too. */
@@ -80,6 +81,8 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     expect(flagged("Create a record. Give the person any `link`.")).toBe(true);
     expect(flagged("Create a record. If no existing type fits what the record is, name a new type for it rather than using the nearest one.")).toBe(true);
     expect(flagged("Read records. Always pass a limit.")).toBe(true);
+    expect(flagged("When no type fits, name a new type.")).toBe(true);
+    expect(flagged("If the path ends `.tsx`, use extension tsx.")).toBe(true);
     expect(flagged("The reply's `link` opens it in the person's Parachute app.")).toBe(false);
     expect(flagged("A record no existing type fits gets a new type in `types`, not the nearest one.")).toBe(false);
     expect(flagged("If `path` is taken, `if_exists` decides: error (default), ignore, update or replace.")).toBe(false);

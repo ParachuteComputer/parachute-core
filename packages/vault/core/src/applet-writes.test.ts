@@ -57,6 +57,9 @@ describe("an applet's path that ends in its code's extension", () => {
     expect([explicit.path, explicit.extension]).toEqual(["Applets/x.tsx", "jsx"]);
     const note = await d.call("create-record", { path: "Reports/q3.html", body: "<p>Q3</p>" });
     expect([note.path, note.extension]).toEqual(["Reports/q3.html", "md"]);
+    // the tag as the store saves it, and the path as it keeps it (review round 1: `#applet` and a trailing slash missed both)
+    expect(appletCodePath("Applets/y.tsx/", ["#applet"], undefined)).toEqual({ path: "Applets/y", extension: "tsx" });
+    expect(appletCodePath(" Applets/y.html ", [" applet"], undefined)).toEqual({ path: "Applets/y", extension: "html" });
     expect(appletCodePath("Applets/y.ts", ["applet"], undefined)).toBeNull();
     expect(appletCodePath("Applets/.tsx", ["applet"], undefined)).toBeNull();
     expect(appletCodePath("Applets/y.tsx", ["view"], undefined)).toBeNull();
@@ -84,6 +87,9 @@ describe("a second applet with an id the vault already has", () => {
       { path: "Applets/copy", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("bakery-order-board") } },
     ] }));
     expect(batch?.error_type).toBe("applet_id_taken");
+    expect((batch as any)?.index).toBe(1); // which item of the batch
+    // a tag written `#applet` is the applet tag (the store drops the `#`)
+    expect((await refusal(d.call("create-record", { path: "Applets/hash", extension: "tsx", tags: ["#applet"], body: CODE, fields: { applet: manifest("bakery-order-board") } })))?.error_type).toBe("applet_id_taken");
     const twins = await refusal(d.call("create-record", { records: [
       { path: "Applets/t1", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("twin") } },
       { path: "Applets/t2", extension: "tsx", tags: ["applet"], body: CODE, fields: { applet: manifest("twin") } },

@@ -919,7 +919,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
    * the caller asked for a new record at its own path, and changing another record instead would skip its
    * `if_updated_at` check. Only applets this session may see count, so a refusal never names a record it can't read.
    */
-  const refuseTakenAppletId = (tags: unknown, metadata: unknown, path: unknown, extension: unknown): void => {
+  const refuseTakenAppletId = (tags: unknown, metadata: unknown, path: unknown, extension: unknown, index?: number): void => {
     const appletId = appletIdOf(tags, metadata);
     if (!appletId) return;
     const rows = db
@@ -936,7 +936,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     const where = holder.path ? `${holder.path}${holder.extension && holder.extension !== "md" ? `.${holder.extension}` : ""}` : holder.id;
     throw structuredError(
       `An applet with id "${appletId}" is already in this vault: "${where}" (id "${holder.id}"). To change that applet, update-note {note_id: "${holder.id}"}; a second applet needs its own \`id\` in \`metadata.applet\`.`,
-      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: where },
+      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: where, ...(index !== undefined ? { index } : {}) },
     );
   };
   // Write-attribution (vault#298) — captured once at tool-generation time
@@ -2113,7 +2113,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               continue;
             }
 
-            refuseTakenAppletId(item.tags, item.metadata, item.path, item.extension);
+            refuseTakenAppletId(item.tags, item.metadata, item.path, item.extension, batch ? items.indexOf(item) : undefined);
             // Strict-schema gate (vault#299) — reject before any write so a
             // mid-batch violation rolls back the batch transaction.
             enforceStrict({
@@ -2462,7 +2462,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 // Strict-schema gate (vault#299) — the if_missing:"create"
                 // branch is still a create, so it enforces too. Tags come from
                 // createOpts (already normalized from the {add} dict / array).
-                refuseTakenAppletId(createOpts.tags, createOpts.metadata, createOpts.path, createOpts.extension);
+                refuseTakenAppletId(createOpts.tags, createOpts.metadata, createOpts.path, createOpts.extension, batch ? items.indexOf(item) : undefined);
                 enforceStrict({
                   path: createOpts.path ?? undefined,
                   tags: createOpts.tags,
