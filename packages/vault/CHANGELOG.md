@@ -7,6 +7,27 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **Tool descriptions state facts; none gives the AI an order (T-476 gptsim).** In five ChatGPT web runs (12-04)
+  ChatGPT labelled two sentences of `create-record`/`update-record` a "Suspicious Instruction" on 8 of 28 Allow cards.
+  "Give the person any `link`." is now "The reply's `link` opens it in the person's Parachute app."; "If no existing type
+  fits what the record is, name a new type for it rather than using the nearest one." is now "A record no existing type
+  fits gets a new type in `types`, not the nearest one." (in evals/shape it files as many facts in fields as the order
+  did: contracts/evals/shape/results/gpt-facts.md). The query cursor's "so stop" went too. A door contract reads every
+  tool and parameter description at each level for orders aimed at the model (suites/door/plain-descriptions.test.ts).
+- **An applet at `Applets/x.tsx` with no `extension` is the applet `Applets/x`, extension `tsx` (T-476 gptsim).** ChatGPT
+  wrote applet paths ending in `.tsx` without `extension` in 4 of 5 web runs, which made a markdown note that never
+  runs. On MCP `create-record` (and `update-record`'s `if_missing: "create"`), a record tagged `applet` whose path ends
+  in `.tsx`, `.jsx` or `.html` and that names no extension now gets that path and that extension. An explicit
+  `extension` wins; a note that isn't an applet keeps its name, as before. REST is unchanged (the app always sends the
+  extension).
+- **A second applet with an id the vault already has is refused (T-476 gptsim).** A ChatGPT Retry wrote a second
+  applet with the same manifest `id` at a slightly different path, and the person's link went to the broken copy. MCP
+  `create-record` (and `if_missing: "create"`) now refuses a new applet whose `fields.applet.id` an applet the caller
+  can see already has: `applet_id_taken`, with `existing_id`, `existing_path` and how to update that one. Refused, not
+  turned into an update: the caller asked for a new record at its own path, and changing another one would skip its
+  `if_updated_at` check. Nothing changes for an update of the applet itself (`if_exists: "update"` at its path,
+  `update-record`), and an applet the caller can't see never refuses, so a refusal never names a record it can't read.
+
 - **A plain search of several words that no note holds all of answers with the notes holding some (T-476 gptsim).**
   `search` (MCP `query-notes`/`query-records`, REST `GET /notes?search=`) in literal mode used to need every word, so
   "calendar events Tuesday afternoon" against a note saying "Tuesday 2pm dentist" returned `[]`, and the AI told the
@@ -105,6 +126,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **The applet recipe says where an added record's type comes from (T-476 sims).** An AI-written applet called
   `createRecord({ types: [...] })` for a type its `fields.opens` didn't name; the app refuses that (403), and the
   person saw "Not saved". The recipe's write line now says so.
+
+### Not changed, for 1.0
+- **`vault-info` still sets the description, so it is not read-only for a writer while the vault has none (T-476
+  gptsim).** ChatGPT in read-only mode asked three extra times to run `vault-info` on a new vault. Its `readOnlyHint` is
+  false then because a call with `description` changes the vault, and the hint must stay honest
+  (suites/door/annotations.test.ts). Removing `description` from `vault-info` would break 0.9 callers (the seed
+  packs' guide and a vault's old starter description tell an AI to call it; contracts grow, guest-shape, annotations
+  and vault-scope call it). For 1.0: move it to a write tool (`manage-types` or its own), and `vault-info` reads only, at
+  every level. Today it is already read-only for a reader, and for a writer once the vault has a description.
 
 ### Added
 - **A new type declares the fields its records carry (T-476 call 4).** When a write names a type that declares no

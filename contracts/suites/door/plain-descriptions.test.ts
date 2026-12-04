@@ -62,12 +62,14 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     expect(found).toEqual([]);
   });
 
-  test("create-record says a new type name is accepted, as a fact", async () => {
+  // The wording kept the old sentence's pull toward a new type: in evals/shape (results/gpt-facts.md) it filed as many
+  // facts in fields as the order did (81%); "`types` takes a new type name when no existing type fits." filed 71%.
+  test("create-record says a record no type fits gets a new type, as a fact", async () => {
     const c = await mcp("write");
     try {
       const d = (await c.tools()).find((t) => t.name === "create-record")?.description ?? "";
-      expect(d).toMatch(/`types` takes a new type name when no existing type fits\./);
-      expect(d).not.toMatch(/nearest one/);
+      expect(d).toMatch(/A record no existing type fits gets a new type in `types`, not the nearest one\./);
+      expect(d).not.toMatch(/name a new type/);
     } finally {
       await c.close();
     }
@@ -79,7 +81,7 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     expect(flagged("Create a record. If no existing type fits what the record is, name a new type for it rather than using the nearest one.")).toBe(true);
     expect(flagged("Read records. Always pass a limit.")).toBe(true);
     expect(flagged("The reply's `link` opens it in the person's Parachute app.")).toBe(false);
-    expect(flagged("`types` takes a new type name when no existing type fits.")).toBe(false);
+    expect(flagged("A record no existing type fits gets a new type in `types`, not the nearest one.")).toBe(false);
     expect(flagged("If `path` is taken, `if_exists` decides: error (default), ignore, update or replace.")).toBe(false);
   });
 });
