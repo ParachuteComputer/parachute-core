@@ -3,7 +3,7 @@
 // gptsim: GPT (Codex CLI) and Claude both sent `query-records {id: "<that name>"}` and got not_found, because a bare
 // name matched only an H1 heading in the body. Exactly one record ending that way is found, on reads and writes;
 // two or more stay not found (never a guess); an exact path and an H1 title still come first.
-// Red before packages/vault/core/src/mcp.ts byBasename (T-476 gptsim); green after.
+// MCP only: REST keeps id, path and H1 title. Red before packages/vault/core/src/mcp.ts byBasename (T-476 gptsim).
 import { describe, expect, test } from "bun:test";
 import { mcp, pass, runId, services } from "../lib.ts";
 
@@ -42,4 +42,18 @@ describe("mcp/last-part", () => {
     await c.call("create-record", { path: `Sources/${name}`, body: "Other." });
     expect(one(await c.call("query-records", { id: name })).id).toBe(titled.id);
   });
+
+  test("a ref with a slash, or an upsert, never lands on a record that only ends that way", async () => {
+    const c = await writer();
+    const day = runId("meeting");
+    const kept = `Archive/Inbox/${day}`;
+    await c.call("create-record", { path: kept, body: "old" });
+    expect(JSON.stringify(await refusal(c.call("query-records", { id: `Inbox/${day}` })))).toContain("not_found");
+    const name = `Notes ${runId("u")}`;
+    await c.call("create-record", { path: `Clients/Priya/${name}`, body: "Priya's" });
+    await c.call("update-note", { notes: [{ id: name, content: "new", force: true, if_missing: "create" }] });
+    expect(one(await c.call("query-records", { id: `Clients/Priya/${name}`, include_body: true })).body).toBe("Priya's");
+    expect(one(await c.call("query-records", { id: name, include_body: true })).body).toBe("new");
+  });
 });
+

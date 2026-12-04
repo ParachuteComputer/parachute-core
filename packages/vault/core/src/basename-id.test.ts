@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunSqliteStore } from "./store.ts";
-import { generateMcpTools } from "./mcp.ts";
+import { generateMcpTools, resolveNote, resolveVisibleNote } from "./mcp.ts";
 import { shapeRecordSurface } from "./mcp-surface.ts";
 
 function vault() {
@@ -48,5 +48,38 @@ describe("id names a record by the last part of its path", () => {
     expect((await v.call("query-records", { id: "Orders/Tess R" })).body).toBe("New.");
     await v.call("delete-record", { id: "Tess R" });
     expect((await v.call("query-records", { id: "Orders/Tess R" })).error_type).toBe("not_found");
+  });
+
+  test("a ref with a slash is a path: a record that only ends that way is not it", async () => {
+    const v = vault();
+    await v.call("create-record", { path: "Archive/Inbox/2026-05-13-meeting", body: "old" });
+    expect((await v.call("query-records", { id: "Inbox/2026-05-13-meeting" })).error_type).toBe("not_found");
+  });
+
+  test("an upsert (if_missing: create) makes the path it names, never overwrites a record ending that way", async () => {
+    const v = vault();
+    await v.call("create-record", { path: "Clients/Priya/Notes", body: "Priya's" });
+    await v.call("update-note", { notes: [{ id: "Notes", content: "new", force: true, if_missing: "create" }] });
+    expect((await v.call("query-records", { id: "Clients/Priya/Notes", include_body: true })).body).toBe("Priya's");
+    expect((await v.call("query-records", { id: "Notes", include_body: true })).body).toBe("new"); // the exact path now
+  });
+
+  test("an ambiguous H1 title stays not found, scoped or not, even when one path ends with it", async () => {
+    const v = vault();
+    await v.call("create-record", { path: "A/x", body: "# Plan\n\none" });
+    await v.call("create-record", { path: "B/y", body: "# Plan\n\ntwo" });
+    await v.call("create-record", { path: "Z/Plan", body: "three" });
+    expect(resolveNote(v.store.db, "Plan")).toBeNull();
+    expect(resolveVisibleNote(v.store.db, "Plan", () => true, { lastPart: true })).toBeNull();
+  });
+
+  test("scoped: a hidden record neither blocks nor answers; REST's default (no lastPart) never uses the last part", async () => {
+    const v = vault();
+    await v.call("create-record", { path: "X/Notes", body: "hidden" });
+    await v.call("create-record", { path: "Y/Notes", body: "seen" });
+    const seen = (n: { path?: string | null }) => !String(n.path).startsWith("X/");
+    expect(resolveVisibleNote(v.store.db, "Notes", seen, { lastPart: true })?.path).toBe("Y/Notes");
+    expect(resolveVisibleNote(v.store.db, "Notes", () => false, { lastPart: true })).toBeNull();
+    expect(resolveVisibleNote(v.store.db, "Notes", seen)).toBeNull();
   });
 });
