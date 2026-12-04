@@ -19,11 +19,12 @@ import {
   collectScanWarnings,
   assertNoAggregateScan,
   searchDidYouMeanWarning,
+  searchAnyWordWarning,
   embeddingsPendingWarning,
   type QueryWarning,
 } from "./query-warnings.js";
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "./search-query.js";
-import { anyTermsQuery, effectiveHybridAuto, HYBRID_TEXT, isQuestionShaped } from "./hybrid.js";
+import { anyTermsQuery, anyWordFallbackQuery, effectiveHybridAuto, HYBRID_TEXT, isQuestionShaped } from "./hybrid.js";
 import * as linkOps from "./links.js";
 import {
   resolveOrQueueLink,
@@ -1592,6 +1593,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 if (auto.pendingCount > 0) queryWarnings.push(embeddingsPendingWarning(auto.pendingCount, auto.totalCandidates));
               } else {
                 results = await store.searchNotes(params.search as string, searchOpts);
+                // T-476 gptsim: a plain search of 2+ words that no record holds all of is answered with the records
+                // holding any of them, best matches first, and says so (`search_any_word`). Same filters and
+                // `visible`, so it never reaches past the call's scope. One word, or "advanced", is unchanged.
+                const anyWord = mode === "literal" && results.length === 0 ? anyWordFallbackQuery(params.search as string) : "";
+                if (anyWord) {
+                  const partial = await store.searchNotes(anyWord, { ...searchOpts, mode: "advanced" });
+                  if (partial.length > 0) {
+                    results = partial;
+                    queryWarnings.push(searchAnyWordWarning(params.search as string, params.sort !== undefined));
+                  }
+                }
               }
             }
             queryWarnings.push(

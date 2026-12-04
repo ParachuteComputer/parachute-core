@@ -416,6 +416,19 @@ export function searchDidYouMeanWarning(rawQuery: string, suggestion: string): Q
 }
 
 /**
+ * `search_any_word` (T-476 gptsim): a plain search of several words that no record holds all of was answered with
+ * the records holding some of them. Says so, so an AI doesn't read a partial match as the answer, nor (before this)
+ * an empty page as "nothing there". Carries only the caller's own words: safe for a tag-scoped session.
+ */
+export function searchAnyWordWarning(rawQuery: string, sorted: boolean): QueryWarning {
+  return {
+    code: "search_any_word",
+    message: `No record holds every word of "${rawQuery}", so these hold some of them, ${sorted ? "in the order you asked" : "best matches first"}. Check each one answers the question.`,
+    query: rawQuery,
+  };
+}
+
+/**
  * `embeddings_pending` warning (semantic search MVP, EXPERIMENTAL —
  * `SEMANTIC-MVP-PLAN.md`) — a `semantic: true` query ran and returned
  * REAL results, but `pending` of the `total_candidates` structured-filter

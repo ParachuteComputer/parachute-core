@@ -227,8 +227,8 @@
 {"key":"mcp/admin.tool.query-notes.words","value":"c23b0589544d1453"}
 {"key":"mcp/admin.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/admin.tool.query-records.present","value":true}
-{"key":"mcp/admin.tool.query-records.schema","value":"60155c0e88716d28"}
-{"key":"mcp/admin.tool.query-records.words","value":"00581aa6bc2471a3"}
+{"key":"mcp/admin.tool.query-records.schema","value":"ee8835734b56082e"}
+{"key":"mcp/admin.tool.query-records.words","value":"adabca0725a10c34"}
 {"key":"mcp/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/admin.tool.read-attachment.present","value":true}
 {"key":"mcp/admin.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
@@ -325,8 +325,8 @@
 {"key":"mcp/read.tool.query-notes.words","value":"c23b0589544d1453"}
 {"key":"mcp/read.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/read.tool.query-records.present","value":true}
-{"key":"mcp/read.tool.query-records.schema","value":"60155c0e88716d28"}
-{"key":"mcp/read.tool.query-records.words","value":"00581aa6bc2471a3"}
+{"key":"mcp/read.tool.query-records.schema","value":"ee8835734b56082e"}
+{"key":"mcp/read.tool.query-records.words","value":"adabca0725a10c34"}
 {"key":"mcp/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/read.tool.read-attachment.present","value":true}
 {"key":"mcp/read.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
@@ -412,8 +412,8 @@
 {"key":"mcp/write.tool.query-notes.words","value":"c23b0589544d1453"}
 {"key":"mcp/write.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/write.tool.query-records.present","value":true}
-{"key":"mcp/write.tool.query-records.schema","value":"60155c0e88716d28"}
-{"key":"mcp/write.tool.query-records.words","value":"00581aa6bc2471a3"}
+{"key":"mcp/write.tool.query-records.schema","value":"ee8835734b56082e"}
+{"key":"mcp/write.tool.query-records.words","value":"adabca0725a10c34"}
 {"key":"mcp/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
 {"key":"mcp/write.tool.read-attachment.present","value":true}
 {"key":"mcp/write.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}

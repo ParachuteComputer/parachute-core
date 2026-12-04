@@ -71,6 +71,28 @@ export function anyTermsQuery(raw: string): string {
 }
 
 /**
+ * The any-word fallback for a plain (literal) search of 2+ words that no record holds all of (T-476 gptsim: "calendar
+ * events Tuesday afternoon" found nothing in a vault whose week note says "Tuesday 2pm dentist", and the AI told the
+ * person nothing was planned). Any of the search's own tokens, each phrase-quoted exactly as literal mode quotes it (so
+ * "18.6" stays one phrase), leaving out a token with no content word (a stopword, one letter, bare punctuation): it
+ * would match nearly every record. bm25 ranks a record matching more (and rarer, and title) words first. Empty when the
+ * search is one token, or no content word is left.
+ */
+export function anyWordFallbackQuery(raw: string): string {
+  const tokens = raw.replace(/[\u0000-\u001f\u007f]/g, " ").trim().split(/\s+/).filter((t) => t.replace(/"/g, "") !== "");
+  if (tokens.length < 2) return "";
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const t of tokens) {
+    const key = t.toLowerCase();
+    if (seen.has(key) || keywordTerms(t).length === 0) continue;
+    seen.add(key);
+    kept.push(escapeFtsToken(t));
+  }
+  return kept.join(" OR ");
+}
+
+/**
  * Whether a search reads as a question in plain words (at least 4 words, 2 of them content words), as opposed to an
  * id, a URL, a code, a title or a name ("Garden Plan 2026"). With no search_mode these are answered by hybrid when
  * `HYBRID_AUTO_DEFAULT` is on (the 0.9.3 `auto` default); shorter searches stay literal, so exact lookups and short existence checks are unchanged.
@@ -85,9 +107,9 @@ export function isQuestionShaped(raw: string): boolean {
  */
 export const HYBRID_TEXT = {
   // The line in a tool's description.
-  line: '`search`: a question in plain words ("when did I write about…", "have we decided…") is ranked by keyword and meaning together when the vault has meaning search and its auto setting is on (the default); 1–3 words (a name, an id) match exactly. `search_mode: "literal"` forces exact words.',
+  line: '`search`: a question in plain words ("when did I write about…", "have we decided…") is ranked by keyword and meaning together when the vault has meaning search and its auto setting is on (the default); 1–3 words (a name, an id) match exactly. `search_mode: "literal"` asks for every word.',
   // The short schema's `search` parameter.
-  param: "Search over title, content and field values. 1–3 words: notes holding every word. A 4+ word question: ranked by keyword and meaning when the vault has meaning search and its auto setting is on (the default)",
+  param: "Search over title, content and field values. 1–3 words: notes holding every word, else some (warned). A 4+ word question: ranked by keyword and meaning when the vault has meaning search and its auto setting is on (the default)",
   mode: "hybrid: keyword + meaning, for questions in plain words",
   // The reference's `search` parameter (a sentence inside it) and `search_mode` ending.
   refSearch: "Literal for 1–3 words; a 4+ word question is ranked by keyword and meaning together when the vault has meaning search and its auto setting is on (the default; see search_mode)",

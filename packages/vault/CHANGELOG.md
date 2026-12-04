@@ -7,6 +7,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **A plain search of several words that no note holds all of answers with the notes holding some (T-476 gptsim).**
+  `search` (MCP `query-notes`/`query-records`, REST `GET /notes?search=`) in literal mode used to need every word, so
+  "calendar events Tuesday afternoon" against a note saying "Tuesday 2pm dentist" returned `[]`, and the AI told the
+  person nothing was planned (6 of 23 searches in the first-day simulations). Now, when it finds nothing, it runs again
+  for any of its words (stopwords dropped), best matches first, under the same filters and tag
+  scope, and says so in a `search_any_word` warning. One-word searches, `search_mode: "advanced"`, and searches some
+  note holds every word of are unchanged; when no word matches, `search_did_you_mean` still comes.
 - **The `docs` tool says what an applet is (T-476; Aaron, 12-01: "it didnt understand what I meant by applet").** Its
   description ends "An applet is a screen in their Parachute app: `build/make-an-applet`." Asked to make a task list
   "an applet", Claude in claude.ai made a chat artifact and called it a desktop app. With the tools and no brief (a
