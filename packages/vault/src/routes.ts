@@ -29,11 +29,12 @@ import {
   truncatedResultsWarning,
   computeSearchDidYouMean,
   searchDidYouMeanWarning,
+  searchAnyWordWarning,
   embeddingsPendingWarning,
   type QueryWarning,
 } from "../core/src/query-warnings.ts";
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "../core/src/search-query.ts";
-import { anyTermsQuery, effectiveHybridAuto } from "../core/src/hybrid.ts";
+import { anyTermsQuery, anyWordFallbackQuery, effectiveHybridAuto } from "../core/src/hybrid.ts";
 import {
   listUnresolvedWikilinks,
   resolveOrQueueLink,
@@ -1961,6 +1962,16 @@ async function handleNotesInner(
               }
             } else {
               rawResults = await store.searchNotes(search, searchOpts);
+              // T-476 gptsim: the same any-word fallback as MCP query-notes (core/src/mcp.ts), under the same filters
+              // and `visible`; the scope filter below still runs on what it returns.
+              const anyWord = mode === "literal" && rawResults.length === 0 ? anyWordFallbackQuery(search) : "";
+              if (anyWord) {
+                const partial = await store.searchNotes(anyWord, { ...searchOpts, mode: "advanced" });
+                if (partial.length > 0) {
+                  rawResults = partial;
+                  searchWarnings.push(searchAnyWordWarning(search, parseQuery(url, "sort") !== null));
+                }
+              }
             }
           } catch (e: any) {
             if (e && e.name === "QueryError") {
