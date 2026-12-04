@@ -34,6 +34,8 @@ export interface AppletRecordLike {
 /** What the app counts as hidden in a manifest's text (its src/applet/contract.ts INVISIBLE), which refuses the whole
  *  applet: control and format characters, unassigned and private code points, every default-ignorable one (an emoji's
  *  variation selector U+FE0F and joiner U+200D among them), and the braille blank. */
+// (Unicode versions can differ: a code point newer than the app's browser engine is \p{Cn} there and refused, while
+// Bun may know it. That misses a warning; it never gives a false one while Bun is at least as new as the browser.)
 const HIDDEN = /(?![\n\t])[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]/u;
 /** One visible line of at most `max` characters, as the app counts them (trimmed, by code point, nothing hidden). */
 const line = (x: unknown, max: number): boolean => typeof x === "string" && !/[\n\t]/.test(x) && !HIDDEN.test(x) && x.trim().length > 0 && [...x.trim()].length <= max;
@@ -73,8 +75,8 @@ export function appletProblems(r: AppletRecordLike): string[] {
   if (manifest.name != null && !line(manifest.name, 40)) problems.push("`name` is one line, 40 characters at most, with nothing hidden in it (an emoji's U+FE0F counts)");
   // T-476 gptsim: GPT wrote "glyph": "🍽️" (the emoji and its variation selector U+FE0F); the app refused the applet
   // ("glyph must be one visible character") and the person saw "This applet can't open".
-  if (manifest.glyph !== undefined && !(line(manifest.glyph, 1) && !/\s/.test(String(manifest.glyph)))) {
-    problems.push("`glyph` is one visible character with nothing hidden in it: an emoji's variation selector (U+FE0F) or joiner (U+200D) counts as hidden, so send `🍽` rather than `🍽️`, or leave `glyph` out");
+  if (manifest.glyph !== undefined && !(line(manifest.glyph, 1) && !/\s/.test(String(manifest.glyph).trim()))) {
+    problems.push("`glyph` is one character (one code point) with nothing hidden in it: an emoji's variation selector (U+FE0F), a joiner (U+200D) or a skin tone makes it more than one, so send `🍽` rather than `🍽️`, or leave `glyph` out");
   }
   if (manifest.note !== undefined && !line(manifest.note, 120)) problems.push("`note` is one line, 120 characters at most, with nothing hidden in it");
   if (manifest.access !== undefined) problems.push(...accessProblems(manifest.access));
