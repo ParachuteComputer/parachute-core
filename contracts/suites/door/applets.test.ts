@@ -68,6 +68,10 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       expect(await problems({ fields: { applet: { contract: 2, id, name: "Seeds" } } })).toBe("");
       expect(await problems({ fields: { applet: { ...manifest(id), access: [] } } })).toBe("");
       expect(await problems({ fields: { applet: { ...manifest(id), name: "🌱".repeat(40) } } })).toBe("");
+      // T-476 gptsim: an emoji glyph carrying its variation selector (U+FE0F) is hidden text to the app, which refuses
+      // the whole applet; the plain emoji runs
+      expect(await problems({ fields: { applet: { ...manifest(id), glyph: "🍽️" } } })).toMatch(/`glyph`[^|]*U\+FE0F/);
+      expect(await problems({ fields: { applet: { ...manifest(id), glyph: "🍽" } } })).toBe("");
       // a batch says it on the record it is about, and only there
       const batch = await c.call("create-record", { records: [
         { path: `Applets/${runId("b")}`, tags: ["applet"], body: CODE, fields: { applet: manifest(id) } },
