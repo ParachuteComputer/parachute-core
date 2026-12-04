@@ -289,8 +289,11 @@ export function errorOut(err: unknown, tool = ""): unknown {
 
 const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
-/** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one. */
-const LINK_LINE = "Give the person any `link`.";
+/** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one.
+ * Said as a fact, not an order: ChatGPT web (12-04) labelled "Give the person any `link`." a "Suspicious Instruction" on
+ * its Allow card ("prescribing behavior beyond ordinary tool documentation"), on every run. So is every sentence of a
+ * tool's description: contracts/suites/door/plain-descriptions.test.ts. */
+const LINK_LINE = "The reply's `link`, when there is one, opens the record in the person's Parachute app.";
 
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -300,11 +303,11 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 More filters: ${HELP("query-records")}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one. ${LINK_LINE}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} Any name in \`types\` is accepted, including a new type name when no existing type fits. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
-- Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
+- Except append/prepend, a change needs \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",

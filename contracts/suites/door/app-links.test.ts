@@ -154,12 +154,17 @@ describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link
     }
   });
 
-  test("the write tools say to give the person the link (the skills too: skills.test.ts)", async () => {
+  // Said as a fact, not an order (T-476, 12-04): ChatGPT web labelled "Give the person any `link`." a "Suspicious
+  // Instruction" on its Allow card in every run. The skills still say to give it (skills.test.ts): a skill is read as
+  // instructions; a tool's description is documentation (plain-descriptions.test.ts).
+  test("the write tools say what the link opens, as a fact (the skills too: skills.test.ts)", async () => {
     const c = await mcp("write");
     try {
       const tools = await c.tools();
       for (const name of ["create-record", "update-record"]) {
-        expect(tools.find((t) => t.name === name)?.description, name).toMatch(/Give the person any `link`\./);
+        const d = tools.find((t) => t.name === name)?.description;
+        expect(d, name).toMatch(/`link`, when there is one, opens the record in the person's Parachute app\./);
+        expect(d, name).not.toMatch(/Give the person/);
       }
     } finally {
       await c.close();

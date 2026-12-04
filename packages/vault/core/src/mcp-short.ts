@@ -104,7 +104,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         description: "Counts or sums per group instead of notes; other filters apply first",
       },
       versions: { ...obj({ note_id: str(), version_ix: { type: "integer", description: "Read this version (0 = oldest)" } }, ["note_id"]), description: "A note's earlier versions" },
-      cursor: str('Changes since last call: "" first, then the returned next_cursor; an empty page means caught up, so stop'),
+      cursor: str('Changes since last call: "" first, then the returned next_cursor; an empty page means caught up'),
       sort: { type: "string", enum: ["asc", "desc"], description: "By created_at; search sorts by relevance unless set" },
       limit: num("Default 50"),
       offset: num(),
@@ -137,7 +137,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
-- Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
+- Except append/prepend, a change needs \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
     inputSchema: obj(
       {
