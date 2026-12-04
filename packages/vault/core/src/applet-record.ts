@@ -14,7 +14,7 @@
  * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
-import { normalizePath } from "./paths.ts";
+import { normalizePath } from "./paths.js";
 
 export const APPLET_TAG = "applet";
 /** What an applet's code may be (the record's extension). */
