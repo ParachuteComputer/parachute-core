@@ -300,6 +300,10 @@ export function computeSearchDidYouMean(
 
     db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts_vocab USING fts5vocab(notes_fts, 'row')");
     const exactStmt = db.prepare("SELECT 1 FROM notes_fts_vocab WHERE term = ? LIMIT 1");
+    // The vocabulary holds porter stems ("tuesdai" for "Tuesday"), so a word the vault does carry can miss the
+    // exact lookup above. Matching it through the index stems it the same way: a hit means it's no typo (T-476
+    // gptsim: GPT searched "calendar events Tuesday afternoon" and was offered "tuesdai").
+    const indexedStmt = db.prepare("SELECT 1 FROM notes_fts WHERE notes_fts MATCH ? LIMIT 1");
     const rangeStmt = db.prepare("SELECT term FROM notes_fts_vocab WHERE length(term) BETWEEN ? AND ?");
 
     let changed = false;
@@ -314,6 +318,7 @@ export function computeSearchDidYouMean(
 
       // Already indexed verbatim (post-stemming) — no typo signal.
       if (exactStmt.get(lower)) return tok;
+      if (indexedStmt.get(escapeFtsToken(lower))) return tok;
 
       const lo = Math.max(1, clean.length - 2);
       const hi = clean.length + 2;
@@ -370,7 +375,11 @@ function resolveSurfaceForm(db: Database, stem: string): string | undefined {
       for (const raw of text.split(/[^\p{L}\p{N}]+/gu)) {
         if (!raw) continue;
         const lower = raw.toLowerCase();
+        if (lower === stem) return lower;
         if (lower.length > stem.length && lower.startsWith(stem)) return lower;
+        // Porter's commonest non-prefix stem: a final y after a vowel-bearing stem becomes i (rule 1c: "tuesdai",
+        // "famili", "studi"), so "sky" (no vowel before its y) never stands for the stem "ski"
+        if (stem.endsWith("i") && /[aeiou]/.test(stem.slice(0, -1)) && lower === `${stem.slice(0, -1)}y`) return lower;
       }
     }
     return undefined;
