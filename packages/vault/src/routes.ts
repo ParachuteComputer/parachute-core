@@ -1432,7 +1432,7 @@ function parseExpandParams(
  * cleanly (no throw), tries an H1-title match via `getNoteByTitle` — the
  * note whose first `# ` content line equals `idOrPath`, only when
  * exactly one note has that title. Mirrors the MCP-layer `resolveNote`
- * in core/src/mcp.ts and `[[wikilink]]` resolution (core/src/wikilinks.ts);
+ * in core/src/mcp.ts (except its last-part fallback, which REST doesn't take) and `[[wikilink]]` resolution (core/src/wikilinks.ts);
  * exact id/path always wins first. Skipped (falls through to "not found")
  * when `store.db` isn't available — the `Store` interface documents `db`
  * as always present on the concrete class, but a handful of tests pass a

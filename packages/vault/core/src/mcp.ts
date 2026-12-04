@@ -301,7 +301,7 @@ function requireNoteReference(value: unknown): string {
     throw structuredError("`id` is required", {
       error_type: "missing_required_field",
       field: "id",
-      hint: "pass the note's id or path (or its unique H1 title)",
+      hint: "pass the note's id or path (or its unique H1 title, or the unique last part of its path)",
     });
   }
   return value;
@@ -328,9 +328,16 @@ function requireNoteReference(value: unknown): string {
  * the note whose first `# ` content line equals `idOrPath`, exactly one
  * match required. Same [[wikilink]] semantics as `resolveWikilink`; exact
  * id/path always wins first.
+ *
+ * Last-part fallback (T-476 gptsim): when no H1 title matched either, the one
+ * record whose path ends in `/<idOrPath>` (no slash in it). On by default here,
+ * since this is MCP's resolver; pass `{ lastPart: false }` where a miss must stay
+ * a miss (an upsert makes the path it names). `resolveVisibleNote` and REST leave
+ * it off unless asked.
  */
-export function resolveNote(db: Database, idOrPath: string, visible?: (note: Note) => boolean): Note | null {
-  if (visible) return resolveVisibleNote(db, idOrPath, visible);
+export function resolveNote(db: Database, idOrPath: string, visible?: (note: Note) => boolean, opts: { lastPart?: boolean } = {}): Note | null {
+  const lastPart = opts.lastPart ?? true;
+  if (visible) return resolveVisibleNote(db, idOrPath, visible, { lastPart });
   // Try ID match first (fast, indexed)
   const byId = noteOps.getNote(db, idOrPath);
   if (byId) return byId;
@@ -346,7 +353,23 @@ export function resolveNote(db: Database, idOrPath: string, visible?: (note: Not
   }
   const byPath = noteOps.getNoteByPath(db, idOrPath);
   if (byPath) return byPath;
-  return noteOps.getNoteByTitle(db, idOrPath);
+  const byTitle = noteOps.findNotesByTitle(db, idOrPath);
+  if (byTitle.length) return byTitle.length === 1 ? noteOps.getNote(db, byTitle[0]!.id) : null;
+  return lastPart ? byBasename(db, idOrPath, () => true) : null;
+}
+
+/**
+ * The last fallback: a record named by the last part of its path (`Night Transfers` for `Sources/Night Transfers`),
+ * when exactly one visible record ends that way. The vault's own brief says records live at `Folder/Title`, so that
+ * last part is what an AI calls a record's title; before this, `id: "Night Transfers"` found nothing unless the body
+ * opened with `# Night Transfers` (T-476 gptsim: GPT and Claude both asked by that name). Links already resolve
+ * basenames this way ({@link noteOps.findNotesByBasename}); two or more matches stay not found, as titles do.
+ */
+function byBasename(db: Database, ref: string, visible: (note: Note) => boolean): Note | null {
+  // the last part only: a ref with a slash names a path, and a path that isn't there is not found
+  if (!ref.trim() || ref.includes("/")) return null;
+  const hits = noteOps.findNotesByBasename(db, ref).map((m) => noteOps.getNote(db, m.id)).filter((n): n is Note => !!n && visible(n));
+  return hits.length === 1 ? hits[0]! : null;
 }
 
 /**
@@ -380,7 +403,7 @@ export function resolveNoteExact(db: Database, ref: string, visible?: (note: Not
  * visible note would have been found. Ambiguity is decided among visible
  * candidates only.
  */
-export function resolveVisibleNote(db: Database, idOrPath: string, visible: (note: Note) => boolean): Note | null {
+export function resolveVisibleNote(db: Database, idOrPath: string, visible: (note: Note) => boolean, opts: { lastPart?: boolean } = {}): Note | null {
   const seen = (n: Note | null) => (n && visible(n) ? n : null);
   const byId = seen(noteOps.getNote(db, idOrPath));
   if (byId) return byId;
@@ -402,7 +425,7 @@ export function resolveVisibleNote(db: Database, idOrPath: string, visible: (not
     throw new noteOps.AmbiguousPathError(idOrPath, byPath.map((n) => ({ id: n.id, extension: n.extension ?? "md" })));
   }
   const byTitle = visibleOf(noteOps.findNotesByTitle(db, idOrPath).map((m) => m.id));
-  return byTitle.length === 1 ? byTitle[0]! : null;
+  return byTitle.length === 1 ? byTitle[0]! : byTitle.length || !opts.lastPart ? null : byBasename(db, idOrPath, visible);
 }
 
 function requireNote(db: Database, idOrPath: string, visible?: (note: Note) => boolean): Note {
@@ -2320,7 +2343,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // existing `requireNote` behavior (throw "Note not found").
             // vault#309.
             const idOrPath = requireNoteReference(item.id);
-            const resolved = resolveNote(db, idOrPath, resolveVisibility);
+            // An upsert names the path to create: never another record that merely ends the same way.
+            const resolved = resolveNote(db, idOrPath, resolveVisibility, { lastPart: item.if_missing !== "create" });
             if (!resolved) {
               if (item.if_missing === "create") {
                 // Treat the update payload as a create payload. Minimum:
@@ -2847,7 +2871,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           throw structuredError(hasList ? "pass `id` or `ids`, not both" : "`id` is required", {
             error_type: hasList ? "invalid_request" : "missing_required_field",
             field: "id",
-            hint: "pass the note's id or path (or its unique H1 title), or `ids` (a list) for several",
+            hint: "pass the note's id or path (or its unique H1 title, or the unique last part of its path), or `ids` (a list) for several",
           });
         }
         if (erase && !opts?.eraseHistory) {
