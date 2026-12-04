@@ -168,7 +168,7 @@
 {"key":"mcp/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.create-record.present","value":true}
 {"key":"mcp/admin.tool.create-record.schema","value":"e0b35144e50d3452"}
-{"key":"mcp/admin.tool.create-record.words","value":"5bbf2996609c253f"}
+{"key":"mcp/admin.tool.create-record.words","value":"e022754b86ed3d85"}
 {"key":"mcp/admin.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.delete-note.present","value":true}
 {"key":"mcp/admin.tool.delete-note.schema","value":"2656caccbe8c4d2b"}
@@ -252,7 +252,7 @@
 {"key":"mcp/admin.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.update-record.present","value":true}
 {"key":"mcp/admin.tool.update-record.schema","value":"2cfc99ab3921223b"}
-{"key":"mcp/admin.tool.update-record.words","value":"423b8adc8c243c04"}
+{"key":"mcp/admin.tool.update-record.words","value":"048ad2c271104292"}
 {"key":"mcp/admin.tool.update-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/admin.tool.update-tag.present","value":true}
 {"key":"mcp/admin.tool.update-tag.schema","value":"ca7b0b3fc10294db"}
@@ -373,7 +373,7 @@
 {"key":"mcp/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/write.tool.create-record.present","value":true}
 {"key":"mcp/write.tool.create-record.schema","value":"e0b35144e50d3452"}
-{"key":"mcp/write.tool.create-record.words","value":"5bbf2996609c253f"}
+{"key":"mcp/write.tool.create-record.words","value":"e022754b86ed3d85"}
 {"key":"mcp/write.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/write.tool.delete-note.present","value":true}
 {"key":"mcp/write.tool.delete-note.schema","value":"2656caccbe8c4d2b"}
@@ -433,7 +433,7 @@
 {"key":"mcp/write.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
 {"key":"mcp/write.tool.update-record.present","value":true}
 {"key":"mcp/write.tool.update-record.schema","value":"2cfc99ab3921223b"}
-{"key":"mcp/write.tool.update-record.words","value":"423b8adc8c243c04"}
+{"key":"mcp/write.tool.update-record.words","value":"048ad2c271104292"}
 {"key":"mcp/write.tool.vault-info.present","value":true}
 {"key":"mcp/write.tool.vault-info.schema","value":"530ff43b9f863786"}
 {"key":"mcp/write.tool.vault-info.words","value":"57e59abe0d6c7f04"}

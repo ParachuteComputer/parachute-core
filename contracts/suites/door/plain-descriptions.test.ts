@@ -66,7 +66,7 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     const c = await mcp("write");
     try {
       const d = (await c.tools()).find((t) => t.name === "create-record")?.description ?? "";
-      expect(d).toMatch(/including a new type name when no existing type fits/);
+      expect(d).toMatch(/`types` takes a new type name when no existing type fits\./);
       expect(d).not.toMatch(/nearest one/);
     } finally {
       await c.close();
@@ -78,8 +78,8 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     expect(flagged("Create a record. Give the person any `link`.")).toBe(true);
     expect(flagged("Create a record. If no existing type fits what the record is, name a new type for it rather than using the nearest one.")).toBe(true);
     expect(flagged("Read records. Always pass a limit.")).toBe(true);
-    expect(flagged("The reply's `link`, when there is one, opens the record in the person's Parachute app.")).toBe(false);
-    expect(flagged("Any name in `types` is accepted, including a new type name when no existing type fits.")).toBe(false);
+    expect(flagged("The reply's `link` opens it in the person's Parachute app.")).toBe(false);
+    expect(flagged("`types` takes a new type name when no existing type fits.")).toBe(false);
     expect(flagged("If `path` is taken, `if_exists` decides: error (default), ignore, update or replace.")).toBe(false);
   });
 });

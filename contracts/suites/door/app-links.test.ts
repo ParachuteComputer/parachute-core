@@ -163,7 +163,7 @@ describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link
       const tools = await c.tools();
       for (const name of ["create-record", "update-record"]) {
         const d = tools.find((t) => t.name === name)?.description;
-        expect(d, name).toMatch(/`link`, when there is one, opens the record in the person's Parachute app\./);
+        expect(d, name).toMatch(/The reply's `link` opens it in the person's Parachute app\./);
         expect(d, name).not.toMatch(/Give the person/);
       }
     } finally {
