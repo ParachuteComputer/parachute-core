@@ -277,7 +277,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required"].includes(String(e.error_type));
+    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken"].includes(String(e.error_type));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;
@@ -289,8 +289,11 @@ export function errorOut(err: unknown, tool = ""): unknown {
 
 const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
-/** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one. */
-const LINK_LINE = "Give the person any `link`.";
+/** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one.
+ * Said as a fact, not an order: ChatGPT web (12-04) labelled "Give the person any `link`." a "Suspicious Instruction" on
+ * its Allow card ("prescribing behavior beyond ordinary tool documentation"), on every run. So is every sentence of a
+ * tool's description: contracts/suites/door/plain-descriptions.test.ts. */
+const LINK_LINE = "The reply's `link` opens it in the person's Parachute app.";
 
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -300,7 +303,7 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 More filters: ${HELP("query-records")}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} If no existing type fits what the record is, name a new type for it rather than using the nearest one. ${LINK_LINE}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.

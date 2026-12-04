@@ -72,7 +72,7 @@ type Tagged = {
   expected_from?: unknown; to?: unknown; current?: unknown; violations?: unknown; got?: unknown; unused?: unknown;
   fields?: unknown; hint?: string; path?: string; candidates?: unknown; extension?: string; reason?: string;
   limit?: number; tag?: string; cycle?: unknown; how_to?: string; size?: number; max_bytes?: number; mime_type?: string;
-  done?: unknown; failed?: unknown; missing?: unknown; index?: number;
+  done?: unknown; failed?: unknown; missing?: unknown; index?: number; applet_id?: string; existing_id?: string; existing_path?: string;
   /** An `McpError` already formed (a door's own, or one passed through): its `data`. */
   data?: unknown;
 };
@@ -125,6 +125,8 @@ export function refusalOfError(err: unknown): McpRefusal | null {
   // a malformed or stale cursor: its code is the word ("cursor_invalid", "cursor_query_mismatch")
   if (e.name === "CursorError" && typeof e.code === "string") return refusal(e.code, message);
   if (e.code === "PATH_CONFLICT") return refusal("path_conflict", message, { path: e.path });
+  // a new applet whose manifest id another applet has (T-476, 12-04): which one, so the caller can update it instead
+  if (e.error_type === "applet_id_taken") return refusal("applet_id_taken", message, { field: e.field, applet_id: e.applet_id, existing_id: e.existing_id, existing_path: e.existing_path, index: e.index });
   if (e.code === "AMBIGUOUS_PATH") return refusal("ambiguous_path", message, { path: e.path, candidates: e.candidates });
   if (e.code === "INVALID_EXTENSION") return refusal("invalid_extension", message, { extension: e.extension, reason: e.reason });
   if (e.code === "BATCH_TOO_LARGE") return refusal("batch_too_large", message, { limit: e.limit, got: e.got });
