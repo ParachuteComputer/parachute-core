@@ -370,6 +370,15 @@ describe("T-581 REST /api/types/*: owner write evolution & security fences", () 
     );
   }
 
+  test("an empty type the vault keeps for itself is not write's to delete (T-581 review round 5)", async () => {
+    seedVault("resdel");
+    const store = getVaultStore("resdel");
+    await store.upsertTagRecord("applet", { kind: "type", fields: { a: { type: "string" } } });
+    const res = await req(store, "DELETE", "/applet");
+    expect(res.status).toBe(403);
+    expect(await store.getTagRecord("applet")).not.toBeNull();
+  });
+
   test("a write caller's REST migrate keeps the person's strict rules (T-581 review round 4)", async () => {
     seedVault("strictrest");
     const store = getVaultStore("strictrest");

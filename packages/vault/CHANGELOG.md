@@ -15,14 +15,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   names as a parent. A refusal names the values that block it and the `migrate` call that fixes them. Admin stays for a
   non-empty delete, a lossy retype, dropping an enum value in use, changing `strict`/`required`/`indexed`/`default`/
   `cardinality` of an existing field, naming a parent (or renaming or merging into a type) whose fields would bind
-  records that aren't the caller's, any change to a type the vault keeps (`applet`, `publish`, `parachute…`, `guide`,
-  …) but a new field, a migrate whose values would break a strict rule (an admin's still writes through it), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force` past a
-  key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that `force`
-  clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
+  records that aren't the caller's, any change but a new field to a type the vault keeps (`applet`, `publish`,
+  `parachute…`, `guide`, …; deleting one too), a migrate whose values would break a strict rule (an admin's still
+  writes through it), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force`
+  past a key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that
+  `force` clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
 - **`manage-types` takes `name` for `tag`, and a batch (T-581).** `name` is an alias for `tag` (refused when both are
   given and differ); `types: [...]` updates several types in one call. Every item passes the write checks before any
-  lands; an item the vault then refuses stops the batch, and the items before it stay. An unknown-parameter refusal
-  lists the parameters the action accepts.
+  lands; an item the vault then refuses stops the batch, and the items before it stay. On the tools that refuse an
+  unknown parameter, the refusal lists the parameters the action accepts, and its `hint` is `accepted: …` (was
+  `see vault-info {help: …}`) when no parameter is a near match.
 - **doctor finds reference fields written as names (T-581).** `declared_reference_gap` also counts a value (or most
   elements of a list) that matches exactly one record's title: its path's last part or its heading, trimmed and in
   any case. Values under two characters, numbers, booleans, titles two records share, a record's own title and fields

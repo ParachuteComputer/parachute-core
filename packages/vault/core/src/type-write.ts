@@ -611,6 +611,7 @@ export function writeDeleteProblem(
   const name = stripTagHash(rawTag);
   if (name === DEFAULT_TAG_NAME || name.startsWith("_")) return needs(`Deleting "${name}"`);
   if (hasSkillType([name]) || isSkillTypeName(db, name)) return needs(`Deleting "${name}", a skill type,`);
+  if (reservedName(name) || (rawTag !== name && reservedName(rawTag))) return needs(`Deleting "${name}", a type the vault keeps for itself,`);
   const namesToCheck = rawTag === name ? [name] : [name, rawTag];
   const placeholders = namesToCheck.map(() => "?").join(", ");
   const recordCount = (

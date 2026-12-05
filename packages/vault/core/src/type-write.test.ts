@@ -295,6 +295,9 @@ describe("T-581 review round 4: the vault's own types stay its own", () => {
     expect(writeTypeProblem(db, "applet", { fields: { applet: { type: "number" } } }, me, false)?.needsAdmin).toBe(true);
     expect(writeTypeProblem(db, "applet", { fields: { note: { type: "string" } } }, me, false)).toBeNull();
     expect(writeMigrateProblem(db, "applet", { field: "applet", transform: { kind: "to_string" } }, me, false)?.needsAdmin).toBe(true);
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('view', 'type', ?)").run(JSON.stringify({ a: { type: "string" } }));
+    expect(writeDeleteProblem(db, "view", me, false)?.needsAdmin).toBe(true); // empty, but the vault's own
+    expect(writeDeleteProblem(db, "guide", me, false)?.needsAdmin).toBe(true);
     // a type whose records include an applet: migrate would reach the applet's fields
     expect(writeMigrateProblem(db, "topic", { field: "applet", transform: { kind: "to_string" } }, me, false)?.needsAdmin).toBe(true);
   });
