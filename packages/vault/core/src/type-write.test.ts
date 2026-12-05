@@ -221,6 +221,33 @@ describe("T-581 review: a parent passes its binding fields down", () => {
   });
 });
 
+describe("T-581 review round 2: rename and merge can't bind the person's records either", () => {
+  function withGhost() {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('task', 'type', ?)").run(JSON.stringify(["ghost"]));
+    db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('t1', 'x', '2026-12-01', 'u2', 'api')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('t1', 'task')").run();
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('base2', 'type', ?)").run(JSON.stringify({ status: { type: "string", strict: true, default: "open" } }));
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('soft', 'type', ?)").run(JSON.stringify({ note: { type: "string" } }));
+    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('kid', 'type', ?)").run(JSON.stringify(["base2"]));
+    return db;
+  }
+  it("renaming a binding type onto a name another type lists as its parent needs admin", () => {
+    const db = withGhost();
+    expect(writeRenameProblem(db, "base2", "ghost", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "kid", "ghost", me, false)?.needsAdmin).toBe(true); // binds through its own parent
+    expect(writeRenameProblem(db, "soft", "ghost", me, false)).toBeNull();
+    expect(writeRenameProblem(db, "base2", "free-name", me, false)).toBeNull();
+  });
+  it("merging the person's type into a type with a binding field (or one that inherits it) needs admin", () => {
+    const db = withGhost();
+    expect(writeMergeProblem(db, ["task"], "base2", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["task"], "kid", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["task"], "soft", me, false)).toBeNull();
+    expect(writeMergeProblem(db, ["soft"], "base2", me, false)).toBeNull(); // no records, no children: nothing bound
+  });
+});
+
 describe("T-581 review: rename and merge never land on a name the vault keeps", () => {
   it("rename to, or merge into or from, applet/publish/parachute*/guide needs admin", () => {
     const db = vault();

@@ -14,11 +14,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `target_tags` honoured), drop an enum value no record holds, and delete a type or tag no record carries and no type
   names as a parent. A refusal names the values that block it and the `migrate` call that fixes them. Admin stays for a
   non-empty delete, a lossy retype, dropping an enum value in use, changing `strict`/`required`/`indexed`/`default`/
-  `cardinality` of an existing field, naming a parent whose fields would bind records that aren't the caller's, a
-  rename or merge onto a name the vault keeps (`applet`, `publish`, `parachute…`, `guide`, …), `relationships`, `replace_fields`, `_default` and `_` names, skill types,
-  `prune`, and `force` past a key's tag scope, `private_tags` or the published tag (a write caller gets 403 there,
-  never the 409 that `force` clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin
-  (Prism).
+  `cardinality` of an existing field, naming a parent (or renaming or merging into a type) whose fields would bind
+  records that aren't the caller's, a rename or merge onto a name the vault keeps (`applet`, `publish`, `parachute…`,
+  `guide`, …), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force` past a
+  key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that `force`
+  clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
 - **`manage-types` takes `name` for `tag`, and a batch (T-581).** `name` is an alias for `tag` (refused when both are
   given and differ); `types: [...]` updates several types in one call. Every item passes the write checks before any
   lands; an item the vault then refuses stops the batch, and the items before it stay. An unknown-parameter refusal

@@ -259,6 +259,25 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
     expect((await store.getTagRecord("task"))?.parent_names ?? []).toEqual([]);
   });
 
+  test("rename onto a parent's name, or a merge into a binding type, can't bind the person's records (T-581 review round 2)", async () => {
+    seedVault("bindroutes");
+    const store = getVaultStore("bindroutes");
+    await store.upsertTagRecord("task", { kind: "type" });
+    await store.createNote("x", { path: "Tasks/1", tags: ["task"] }); // the person's record, not this writer's
+    const writer = authFor("bindroutes", { verb: "write" });
+    await mcpCall("bindroutes", writer, "manage-types", { tag: "task", parent_names: ["ghost"] });
+    await mcpCall("bindroutes", writer, "manage-types", { tag: "base2", fields: { status: { type: "string", strict: true, default: "open" } } });
+    for (const args of [
+      { action: "rename", old_name: "base2", new_name: "ghost" },
+      { action: "merge", sources: ["task"], target: "base2" },
+    ]) {
+      const err = await mcpCall("bindroutes", writer, "manage-types", args).catch((e) => e);
+      expect(err.error_type, JSON.stringify(args)).toBe("insufficient_scope");
+    }
+    expect(await store.getTagRecord("ghost")).toBeNull();
+    expect((await store.getNoteByPath("Tasks/1"))?.tags).toEqual(["task"]);
+  });
+
   test("member and tag-scoped write credentials remain blocked from all schema mutations", async () => {
     seedVault("shared");
     const store = getVaultStore("shared");

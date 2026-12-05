@@ -285,6 +285,28 @@ function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown>
 }
 
 /**
+ * The first field that binds records (required, strict or a default) on any of `names` or their ancestors, walking
+ * `parent_names` as schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills
+ * nothing, and adds no index room (the parent's column exists), so it isn't counted.
+ */
+function bindingFieldUp(db: Database, names: readonly string[]): { tag: string; field: string } | null {
+  const seen = new Set<string>();
+  const queue = names.map((n) => stripTagHash(n)).filter(Boolean);
+  while (queue.length > 0) {
+    const p = queue.shift()!;
+    if (seen.has(p)) continue;
+    seen.add(p);
+    const t = getTagRecord(db, p);
+    for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
+      const sp = (spec ?? {}) as Record<string, unknown>;
+      if (sp.required === true || sp.strict === true || sp.default !== undefined) return { tag: p, field };
+    }
+    for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
+  }
+  return null;
+}
+
+/**
  * Why a write-only caller may not make this change to type `name`, or null when it may. `scoped`: the caller is
  * tag-scoped (it may not). Read-only: changes nothing.
  */
@@ -350,23 +372,13 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // fresh `base` with a strict field, then name it as the parent of a type the person's records carry).
   if (Array.isArray(change.parent_names) && !mayBind) {
     const had = new Set(((record?.parent_names ?? []) as string[]).map((p) => stripTagHash(p)));
-    const seen = new Set<string>();
-    const queue = (change.parent_names as string[]).map((p) => stripTagHash(p)).filter((p) => p && !had.has(p));
-    while (queue.length > 0) {
-      const p = queue.shift()!;
-      if (seen.has(p)) continue;
-      seen.add(p);
-      const t = getTagRecord(db, p);
-      for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
-        const sp = (spec ?? {}) as Record<string, unknown>;
-        if (sp.required === true || sp.strict === true || sp.default !== undefined) {
-          return needs(
-            `Setting "${p}" as a parent of "${name}" (its field "${field}" is required, strict or has a default)`,
-            ` That would bind records that aren't all yours (or another type's): give "${name}" the field without them instead.`,
-          );
-        }
-      }
-      for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
+    const added = (change.parent_names as string[]).map((p) => stripTagHash(p)).filter((p) => p && !had.has(p));
+    const binds = bindingFieldUp(db, added);
+    if (binds) {
+      return needs(
+        `Setting "${binds.tag}" as a parent of "${name}" (its field "${binds.field}" is required, strict or has a default)`,
+        ` That would bind records that aren't all yours (or another type's): give "${name}" the field without them instead.`,
+      );
     }
   }
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
@@ -486,6 +498,16 @@ export function writeRenameProblem(
     return needs(`Renaming a skill type ("${from}" to "${to}")`);
   }
   if (reservedType(to) || to.toLowerCase() === "guide") return needs(`Renaming "${from}" to "${to}", a name the vault keeps for itself,`);
+  // A type that lists `to` as its parent inherits whatever `from` brings (T-581 review round 2).
+  if (namedAsParent(db, to)) {
+    const binds = bindingFieldUp(db, [from]);
+    if (binds) {
+      return needs(
+        `Renaming "${from}" to "${to}", which other types name as their parent (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default),`,
+        " That would bind their records.",
+      );
+    }
+  }
   const skills = skillTypeNames(db);
   const prefix = `${from.toLowerCase()}/`;
   if ([...skills].some((s) => s.startsWith(prefix))) {
@@ -516,6 +538,21 @@ export function writeMergeProblem(
     if (n === DEFAULT_TAG_NAME || n.startsWith("_")) return needs(`Merging "${n}"`);
     if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
     if (reservedType(n) || n.toLowerCase() === "guide") return needs(`Merging "${n}", a name the vault keeps for itself,`);
+  }
+  // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
+  const binds = bindingFieldUp(db, [target]);
+  if (binds) {
+    for (const raw of sources) {
+      if (typeof raw !== "string") continue;
+      const src = stripTagHash(raw);
+      if (!src || src === stripTagHash(target)) continue;
+      if (othersRecords(db, src, writer) || namedAsParent(db, src)) {
+        return needs(
+          `Merging "${src}" into "${stripTagHash(target)}" (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default)`,
+          ` That would bind records that aren't all yours (or another type's): merge into a type without binding fields, or use admin.`,
+        );
+      }
+    }
   }
   return null;
 }
