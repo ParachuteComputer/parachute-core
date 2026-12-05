@@ -248,6 +248,34 @@ describe("T-581 review round 2: rename and merge can't bind the person's records
   });
 });
 
+describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is its own row", () => {
+  function withShelf() {
+    const db = vault();
+    // The person's `book` names `shelf/x` (no row yet) as its parent, and carries the person's record.
+    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('book2', 'type', ?)").run(JSON.stringify(["shelf/x"]));
+    db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('b1', 'x', '2026-12-01', 'u2', 'app')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book2')").run();
+    // The writer's own `mine` and `mine/x`, the sub-type with binding fields.
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('mine', 'type')").run();
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('mine/x', 'type', ?)").run(JSON.stringify({ g: { type: "string", required: true } }));
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('Mine/plain', 'type')").run();
+    return db;
+  }
+  it("renaming a type whose sub-type binds, onto a name whose sub-type another type lists as its parent, needs admin", () => {
+    const db = withShelf();
+    expect(writeRenameProblem(db, "mine", "shelf", me, false)?.message).toMatch(/"mine\/x" to "shelf\/x"/);
+    expect(writeRenameProblem(db, "mine", "rack", me, false)).toBeNull();
+  });
+  it("merging a legacy #name the person's records carry into a binding type needs admin", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('mine2', 'type', ?)").run(JSON.stringify({ f: { type: "string", default: "x" } }));
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('#legacy', 'tag')").run();
+    db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('l1', 'x', '2026-12-01', 'u2', 'app')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('l1', '#legacy')").run();
+    expect(writeMergeProblem(db, ["#legacy"], "mine2", me, false)?.needsAdmin).toBe(true);
+  });
+});
+
 describe("T-581 review: rename and merge never land on a name the vault keeps", () => {
   it("rename to, or merge into or from, applet/publish/parachute*/guide needs admin", () => {
     const db = vault();

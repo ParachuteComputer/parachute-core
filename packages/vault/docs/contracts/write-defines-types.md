@@ -37,8 +37,8 @@ types that single connection created):
    or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
    names as a parent. A parent passes its fields down, so naming a parent (or a parent's parent) with a `required`,
-   `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type onto a
-   name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
+   `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
+   `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
    another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
    existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by

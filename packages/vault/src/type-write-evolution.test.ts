@@ -278,6 +278,20 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
     expect((await store.getNoteByPath("Tasks/1"))?.tags).toEqual(["task"]);
   });
 
+  test("a rename can't carry a binding sub-type under a name the person's type lists as its parent (T-581 review round 3)", async () => {
+    seedVault("subrename");
+    const store = getVaultStore("subrename");
+    await store.upsertTagRecord("book", { kind: "type" });
+    await store.createNote("x", { path: "Books/1", tags: ["book"] }); // the person's record, not this writer's
+    const writer = authFor("subrename", { verb: "write", via: "key:claude" });
+    await mcpCall("subrename", writer, "manage-types", { tag: "book", parent_names: ["shelf/x"] });
+    await mcpCall("subrename", writer, "manage-types", { tag: "mine", description: "mine" });
+    await mcpCall("subrename", writer, "manage-types", { tag: "mine/x", fields: { g: { type: "string", required: true } } });
+    const err = await mcpCall("subrename", writer, "manage-types", { action: "rename", old_name: "mine", new_name: "shelf" }).catch((e) => e);
+    expect(err.error_type).toBe("insufficient_scope");
+    expect(await store.getTagRecord("shelf/x")).toBeNull();
+  });
+
   test("member and tag-scoped write credentials remain blocked from all schema mutations", async () => {
     seedVault("shared");
     const store = getVaultStore("shared");

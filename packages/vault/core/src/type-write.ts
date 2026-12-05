@@ -291,7 +291,8 @@ function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown>
  */
 function bindingFieldUp(db: Database, names: readonly string[]): { tag: string; field: string } | null {
   const seen = new Set<string>();
-  const queue = names.map((n) => stripTagHash(n)).filter(Boolean);
+  // The names as given (a legacy `#name` row is its own row); parents are stored stripped.
+  const queue = names.filter(Boolean);
   while (queue.length > 0) {
     const p = queue.shift()!;
     if (seen.has(p)) continue;
@@ -498,12 +499,23 @@ export function writeRenameProblem(
     return needs(`Renaming a skill type ("${from}" to "${to}")`);
   }
   if (reservedType(to) || to.toLowerCase() === "guide") return needs(`Renaming "${from}" to "${to}", a name the vault keeps for itself,`);
-  // A type that lists `to` as its parent inherits whatever `from` brings (T-581 review round 2).
-  if (namedAsParent(db, to)) {
-    const binds = bindingFieldUp(db, [from]);
+  // A type that lists a new name as its parent inherits whatever the renamed type brings (T-581 review rounds 2-3).
+  // The rename moves `from` and every `from/…` sub-type (notes.ts renameTag: the source as given, its sub-types by
+  // case-insensitive prefix), so each one is checked under the name it lands on.
+  const moves: { src: string; dst: string }[] = [];
+  for (const base of new Set([oldName, from])) {
+    moves.push({ src: base, dst: to });
+    const subRows = db
+      .prepare("SELECT name FROM tags WHERE instr(lower(name), lower(?)) = 1")
+      .all(`${base}/`) as { name: string }[];
+    for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
+  }
+  for (const { src, dst } of moves) {
+    if (!namedAsParent(db, dst)) continue;
+    const binds = bindingFieldUp(db, [src]);
     if (binds) {
       return needs(
-        `Renaming "${from}" to "${to}", which other types name as their parent (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default),`,
+        `Renaming "${src}" to "${dst}", which other types name as their parent (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default),`,
         " That would bind their records.",
       );
     }
@@ -540,13 +552,15 @@ export function writeMergeProblem(
     if (reservedType(n) || n.toLowerCase() === "guide") return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
-  const binds = bindingFieldUp(db, [target]);
+  const binds = bindingFieldUp(db, [target, stripTagHash(target)]);
   if (binds) {
     for (const raw of sources) {
       if (typeof raw !== "string") continue;
       const src = stripTagHash(raw);
-      if (!src || src === stripTagHash(target)) continue;
-      if (othersRecords(db, src, writer) || namedAsParent(db, src)) {
+      if (!src || raw === target) continue;
+      // Both spellings: mergeTags takes a source as written, so a legacy `#name` row is merged as itself.
+      const spellings = raw === src ? [src] : [raw, src];
+      if (spellings.some((n) => othersRecords(db, n, writer) || namedAsParent(db, n))) {
         return needs(
           `Merging "${src}" into "${stripTagHash(target)}" (the field "${binds.field}" of "${binds.tag}" is required, strict or has a default)`,
           ` That would bind records that aren't all yours (or another type's): merge into a type without binding fields, or use admin.`,
