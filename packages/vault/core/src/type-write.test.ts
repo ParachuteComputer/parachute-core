@@ -196,6 +196,43 @@ describe("review round 1: nothing write adds may bind or expose the person's rec
   });
 });
 
+describe("T-581 review: a parent passes its binding fields down", () => {
+  function withRecords() {
+    const db = vault();
+    // `task`: a type the person's records (made by another stamp) carry.
+    db.prepare("INSERT INTO tags (name, kind, created_by, created_via) VALUES ('task', 'type', 'u2', 'api')").run();
+    db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('t1', 'x', '2026-12-01', 'u2', 'api')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('t1', 'task')").run();
+    // `base`: a fresh type with a strict field, which write may define (nothing carries it); `plain`: no binding field.
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('base', 'type', ?)").run(JSON.stringify({ status: { type: "string", strict: true } }));
+    db.prepare("INSERT INTO tags (name, kind, fields, parent_names) VALUES ('mid', 'type', ?, ?)").run(JSON.stringify({ note: { type: "string" } }), JSON.stringify(["base"]));
+    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('plain', 'type', ?)").run(JSON.stringify({ note: { type: "string" } }));
+    return db;
+  }
+  it("naming a parent with a strict, required or default field on a type the person's records carry needs admin", () => {
+    const db = withRecords();
+    expect(writeTypeProblem(db, "task", { parent_names: ["base"] }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "task", { parent_names: ["mid"] }, me, false)?.message).toMatch(/"base" as a parent/);
+  });
+  it("a parent whose fields bind nothing, or a type with no one else's records, may still take it", () => {
+    const db = withRecords();
+    expect(writeTypeProblem(db, "task", { parent_names: ["plain"] }, me, false)).toBeNull();
+    expect(writeTypeProblem(db, "fresh", { parent_names: ["base"] }, me, false)).toBeNull();
+  });
+});
+
+describe("T-581 review: rename and merge never land on a name the vault keeps", () => {
+  it("rename to, or merge into or from, applet/publish/parachute*/guide needs admin", () => {
+    const db = vault();
+    expect(writeRenameProblem(db, "book", "applet", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "book", "parachute-x", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "book", "guide", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["topic"], "publish", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["capture"], "topic", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "book", "novel", me, false)).toBeNull();
+  });
+});
+
 describe("review round 2: a write key never becomes the maker of a type the person's records carry", () => {
   it("stamps only when every record carrying it is the writer's", () => {
     const db = vault();

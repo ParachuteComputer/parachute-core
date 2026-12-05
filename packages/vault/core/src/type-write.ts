@@ -345,6 +345,30 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     }
     return null;
   };
+  // A new parent passes its fields down (schema-defaults.ts): a parent whose field is required, strict or has a
+  // default binds this type's records as if the field were added here, so the same rule holds (T-581 review: define a
+  // fresh `base` with a strict field, then name it as the parent of a type the person's records carry).
+  if (Array.isArray(change.parent_names) && !mayBind) {
+    const had = new Set(((record?.parent_names ?? []) as string[]).map((p) => stripTagHash(p)));
+    const seen = new Set<string>();
+    const queue = (change.parent_names as string[]).map((p) => stripTagHash(p)).filter((p) => p && !had.has(p));
+    while (queue.length > 0) {
+      const p = queue.shift()!;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const t = getTagRecord(db, p);
+      for (const [field, spec] of Object.entries((t?.fields ?? {}) as Record<string, unknown>)) {
+        const sp = (spec ?? {}) as Record<string, unknown>;
+        if (sp.required === true || sp.strict === true || sp.default !== undefined) {
+          return needs(
+            `Setting "${p}" as a parent of "${name}" (its field "${field}" is required, strict or has a default)`,
+            ` That would bind records that aren't all yours (or another type's): give "${name}" the field without them instead.`,
+          );
+        }
+      }
+      for (const gp of (t?.parent_names ?? []) as string[]) queue.push(stripTagHash(gp));
+    }
+  }
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
   // fields, description, or parent_names in the same call.
@@ -461,6 +485,7 @@ export function writeRenameProblem(
   if (hasSkillType([from, to]) || isSkillTypeName(db, from) || isSkillTypeName(db, to)) {
     return needs(`Renaming a skill type ("${from}" to "${to}")`);
   }
+  if (reservedType(to) || to.toLowerCase() === "guide") return needs(`Renaming "${from}" to "${to}", a name the vault keeps for itself,`);
   const skills = skillTypeNames(db);
   const prefix = `${from.toLowerCase()}/`;
   if ([...skills].some((s) => s.startsWith(prefix))) {
@@ -490,6 +515,7 @@ export function writeMergeProblem(
     if (!n) continue;
     if (n === DEFAULT_TAG_NAME || n.startsWith("_")) return needs(`Merging "${n}"`);
     if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
+    if (reservedType(n) || n.toLowerCase() === "guide") return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
   return null;
 }

@@ -241,6 +241,24 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
     }
   });
 
+  test("a batch can't define a binding parent and hang the person's type under it in one call (T-581 review)", async () => {
+    seedVault("batchparent");
+    const store = getVaultStore("batchparent");
+    await store.upsertTagRecord("task", { kind: "type" });
+    await store.createNote("x", { path: "Tasks/1", tags: ["task"] }); // the person's record, not this writer's
+    const writer = authFor("batchparent", { verb: "write" });
+    const err = await mcpCall("batchparent", writer, "manage-types", {
+      types: [
+        { tag: "base", fields: { status: { type: "string", strict: true, default: "open" } } },
+        { tag: "task", parent_names: ["base"] },
+      ],
+    }).catch((e) => e);
+    expect(err.error_type).toBe("insufficient_scope");
+    expect(err.index).toBe(1);
+    expect(err.message).toMatch(/"base" as a parent of "task"/);
+    expect((await store.getTagRecord("task"))?.parent_names ?? []).toEqual([]);
+  });
+
   test("member and tag-scoped write credentials remain blocked from all schema mutations", async () => {
     seedVault("shared");
     const store = getVaultStore("shared");

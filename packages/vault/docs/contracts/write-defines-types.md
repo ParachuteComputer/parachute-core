@@ -36,8 +36,10 @@ types that single connection created):
 2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, a `default`,
    or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
-   names as a parent. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an existing field stays
-   admin. The fields `published` and `_` names are never write's to declare.
+   names as a parent. A parent passes its fields down, so naming a parent (or a parent's parent) with a `required`,
+   `strict` or `default` field follows the same rule as adding that field here; in a batch each item is checked again
+   as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
+   existing field stays admin. The fields `published` and `_` names are never write's to declare.
 3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
    0 records of that type (and subtypes) is allowed. Dropping an `enum` value carried by ≥ 1 record stays admin (naming
    the in-use values and pointing to `migrate`). Adding a first `enum` is allowed when every existing non-null value
@@ -48,7 +50,8 @@ types that single connection created):
    `target_tags` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
 5. **Rename, merge, and migrate**: `manage-types {action: "rename" | "merge" | "migrate"}` (and `POST /api/types/:name/rename`,
    `POST /api/types/merge`, `POST /api/types/:name/migrate`) are allowed for lossless/reversible transforms (dry-run and
-   `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, `published`/`_` fields, lossy
+   `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
+   a reserved name (`capture`, `guide`, `applet`, `view`, `component`, `publish`, `parachute…`), `published`/`_` fields, lossy
    `remap` to null, or when a rename/merge/reparent hits a live scoped-key, `private_tags`, or `publish` fence
    (`force: true` never bypasses fences for non-admin).
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
@@ -126,7 +129,7 @@ type the other made. A named key, a signed grant (1.0) or an applet has its own
 
 Storage: two nullable columns on `tags`, added like `kind` (additive, no schema number, `unnumberedStepsDone`). An
 older engine ignores them. They are not exported: a vault restored from an export has types with no creator stamp,
-which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge (admin) doesn't carry the
+which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge doesn't carry the
 stamp to the new name either.
 
 One edge is accepted: a type an admin made with only `kind: "type"` (no fields, description or parents) before this

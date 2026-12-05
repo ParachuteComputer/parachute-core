@@ -330,7 +330,17 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
             prepared.push({ tagName: itemTag, itemRest: itemNorm });
           }
           const results: unknown[] = [];
-          for (const { tagName, itemRest } of prepared) {
+          for (const [i, { tagName, itemRest }] of prepared.entries()) {
+            // Checked again as it lands: an earlier item may have changed what this one does (a parent it just defined).
+            if (needsWriteCheck) {
+              const problem = writeTypeProblem(opts.db, tagName, itemRest, opts.writer ?? null, isScoped);
+              if (problem) {
+                throwTypeRefusal(name, "update", opts.vaultName, verb, problem, {
+                  label: `${name} {action: "update"} (types[${i}] "${tagName}"; ${i} before it landed)`,
+                  index: i,
+                });
+              }
+            }
             const wasUndefined = typeIsUndefined(opts.db, tagName);
             const r = await target.execute(itemRest);
             stampTypeCreator(opts.db, tagName, opts.writer ?? null, wasUndefined);
