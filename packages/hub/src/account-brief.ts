@@ -72,10 +72,10 @@ function line(v: BriefVault, labelMax: number): string {
 
 /** How records are best shaped; the vault's own brief says the same (vault-projection.ts SHAPE_BLOCK). */
 const SHAPE =
-  "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
-  "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
-  "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body. A one-off is a plain " +
-  "record. Reuse the types, fields and folders already there.";
+  "One record per thing, at `Folder/Title` (`Books/Piranesi`; dated: `Journal/2026-11-02`). A session, a visit or a " +
+  "workout is its own record. Several of a kind (books, people, tasks) share a type in `types`, with their facts in " +
+  "fields as well as the body; `tags` are sparse labels, not the type's name; a field pointing to another record is " +
+  '`type: "reference"`. A one-off is a plain record. Reuse the types, fields and folders already there.';
 
 const KEEP = "When they tell you something to keep, write it down in this turn. Don't add facts they didn't give. Before you answer a question about their life or work, look here.";
 const NAME_IT = "Every write names its vault in `vault`.";

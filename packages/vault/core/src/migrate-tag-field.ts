@@ -267,6 +267,12 @@ function coerceBoolean(field: string, v: unknown): boolean {
 // Migration
 // ---------------------------------------------------------------------------
 
+/**
+ * Set by the door (never by the caller: a symbol can't travel in JSON) on a migrate a write caller without admin runs
+ * (T-581, type-write.ts): its new values must keep every strict rule, and it changes no skill.
+ */
+export const MIGRATE_AS_WRITE: unique symbol = Symbol("migrate-as-write");
+
 export interface MigrateTagFieldOpts {
   /** The tag whose notes carry the field. Hierarchy descendants are included. */
   tag: string;
@@ -300,6 +306,11 @@ export interface MigrateTagFieldOpts {
    *   - `true` — best-effort: write every convertible note, report the rest.
    */
   continueOnError?: boolean;
+  /**
+   * The caller has write and not admin (T-581): every new value must keep the strict rules of the types it lands
+   * under, and no skill changes. Checked for every record before any is written.
+   */
+  asWrite?: boolean;
   /**
    * Bypass-audit logger (MW2). Invoked once per write that bypassed a
    * `strict:true` field constraint, with the would-be violations + attribution.
@@ -450,6 +461,17 @@ export async function migrateTagField(
     return { ...baseResult, applied: false };
   }
 
+  // A write caller's migrate keeps the strict rules a write of its own would meet (T-581 review round 4): every record
+  // is checked before any is written, so a refusal changes nothing.
+  if (opts.asWrite === true) {
+    for (const { note, result } of pending) {
+      const nextMeta: Record<string, unknown> = { ...(note.metadata ?? {}) };
+      nextMeta[result.setField] = result.value;
+      if (result.dropField && result.dropField !== result.setField) delete nextMeta[result.dropField];
+      enforceStrictWrite(store, { path: note.path, tags: note.tags, metadata: nextMeta, wasTags: note.tags }, { maySkills: false });
+    }
+  }
+
   // Write phase.
   for (const { note, result } of pending) {
     const nextMeta: Record<string, unknown> = { ...(note.metadata ?? {}) };
@@ -469,8 +491,8 @@ export async function migrateTagField(
       { path: note.path, tags: note.tags, metadata: nextMeta },
       {
         bypass: true,
-        // migrate needs admin at every door (and the CLI is the owner's), so it may change skills' fields.
-        maySkills: true,
+        // An admin's migrate (and the CLI, the owner's) may change skills' fields; a write caller's was refused above.
+        maySkills: opts.asWrite !== true,
         onBypass: opts.onStrictBypass
           ? (violations) =>
               opts.onStrictBypass!({
@@ -683,8 +705,9 @@ export async function runMigrateRequest(
   store: Store,
   tag: string,
   body: Record<string, unknown>,
-  opts: { actor?: string | null; via?: string | null; onStrictBypass?: MigrateTagFieldOpts["onStrictBypass"] } = {},
+  opts: { actor?: string | null; via?: string | null; onStrictBypass?: MigrateTagFieldOpts["onStrictBypass"]; asWrite?: boolean } = {},
 ): Promise<MigratePlanReply> {
+  const asWrite = opts.asWrite === true || (body as { [MIGRATE_AS_WRITE]?: unknown })[MIGRATE_AS_WRITE] === true;
   const field = body.field;
   if (typeof field !== "string" || field.length === 0) {
     throw new MigrateRequestError("migrate needs `field`: the field whose values change", "field");
@@ -707,6 +730,7 @@ export async function runMigrateRequest(
       transform: transform as FieldTransform,
       apply: body.apply === true,
       continueOnError: body.continue_on_error === true,
+      ...(asWrite ? { asWrite: true } : {}),
       actor: opts.actor ?? undefined,
       via: opts.via ?? undefined,
       ...(opts.onStrictBypass ? { onStrictBypass: opts.onStrictBypass } : {}),

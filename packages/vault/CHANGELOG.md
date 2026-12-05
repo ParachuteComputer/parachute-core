@@ -7,6 +7,32 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no
+  tag scope) may now, on MCP `manage-types` and REST `/api/types/*`, change any type in the vault, not only the ones it
+  made: set `parent_names` (cycle-checked), rename, merge, migrate field values, retype a field when every existing
+  value converts (`string` to `reference` when each value resolves to one record by id, path or title, with
+  `target_tags` honoured), drop an enum value no record holds, and delete a type or tag no record carries and no type
+  names as a parent. A refusal names the values that block it and the `migrate` call that fixes them. Admin stays for a
+  non-empty delete, a lossy retype, dropping an enum value in use, changing `strict`/`required`/`indexed`/`default`/
+  `cardinality` of an existing field, naming a parent (or renaming or merging into a type) whose fields would bind
+  records that aren't the caller's, any change but a new field to a type the vault keeps (`applet`, `publish`,
+  `parachute…`, `guide`, …; deleting one too), a migrate whose values would break a strict rule (an admin's still
+  writes through it), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force`
+  past a key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that
+  `force` clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
+- **`manage-types` takes `name` for `tag`, and a batch (T-581).** `name` is an alias for `tag` (refused when both are
+  given and differ); `types: [...]` updates several types in one call. Every item passes the write checks before any
+  lands; an item the vault then refuses stops the batch, and the items before it stay. On the tools that refuse an
+  unknown parameter, the refusal lists the parameters the action accepts, and its `hint` is `accepted: …` (was
+  `see vault-info {help: …}`) when no parameter is a near match.
+- **doctor finds reference fields written as names (T-581).** `declared_reference_gap` also counts a value (or most
+  elements of a list) that matches exactly one record's title: its path's last part or its heading, trimmed and in
+  any case. Values under two characters, numbers, booleans, titles two records share, a record's own title and fields
+  with an enum don't count. The remedy names `target_tags` when the matched records share a type, and
+  `cardinality: "many"` for lists.
+- **Types and tags described as facts (T-581).** `create-record`, `manage-types` and the connect brief say that
+  `types` names what a record is, `tags` are sparse labels, and a field pointing to another record is
+  `type: "reference"`.
 - **No tool description points the model to `vault-info {help: ...}` (T-476).** Live ChatGPT runs flagged `Every
   parameter: vault-info {help: "create-record"}.` as the last remaining "Suspicious Instruction". Removed the directive
   from all MCP tool descriptions while keeping `vault-info`'s `help` parameter working as before, and extended

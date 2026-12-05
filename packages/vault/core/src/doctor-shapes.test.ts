@@ -93,6 +93,77 @@ describe("declared_reference_gap", () => {
     expect((await of("declared_reference_gap")).map((f) => f.subject)).toEqual(["guess"]);
     expect(await of("declared_reference_gap", { allowedTags: new Set(["mine"]) })).toEqual([]);
   });
+
+  it("catches plain-text display titles (path basename and H1 title, trimmed & case-insensitive) and includes target_tags in remedy", async () => {
+    await store.upsertTagRecord("client", { kind: "type" });
+    await store.upsertTagRecord("bed", { kind: "type" });
+    await store.upsertTagRecord("invoice", { kind: "type", fields: { client: { type: "string" } } });
+    await store.upsertTagRecord("planting", { kind: "type", fields: { location: { type: "string" } } });
+    await store.createNote("Notes about Elena", { path: "Clients/Elena Ruiz", tags: ["client"] });
+    await store.createNote("Notes about Marco", { path: "Clients/Marco Silva", tags: ["client"] });
+    await store.createNote("# North Bed\nRaised bed by the fence", { path: "Garden/b1", tags: ["bed"] });
+    await store.createNote("# South Bed\nSunniest bed", { path: "Garden/b2", tags: ["bed"] });
+    await store.createNote("", { path: "Invoices/1", tags: ["invoice"], metadata: { client: "Elena Ruiz" } });
+    await store.createNote("", { path: "Invoices/2", tags: ["invoice"], metadata: { client: "  marco silva  " } });
+    await store.createNote("", { path: "Plantings/1", tags: ["planting"], metadata: { location: "North Bed" } });
+    await store.createNote("", { path: "Plantings/2", tags: ["planting"], metadata: { location: "north bed" } });
+
+    const gaps = await of("declared_reference_gap");
+    const byField = Object.fromEntries(gaps.map((g) => [g.subject, g]));
+    expect(byField.client).toBeDefined();
+    expect(byField.client?.detail).toContain("2 of 2 records");
+    expect(byField.client?.remedy).toContain('manage-types {tag: "invoice", fields: {"client": {type: "reference", target_tags: ["client"]}}}');
+    expect(byField.location).toBeDefined();
+    expect(byField.location?.remedy).toContain('manage-types {tag: "planting", fields: {"location": {type: "reference", target_tags: ["bed"]}}}');
+  });
+
+  it("catches string array elements naming records by title and suggests cardinality: many", async () => {
+    await store.upsertTagRecord("person", { kind: "type" });
+    await store.upsertTagRecord("project", { kind: "type" });
+    await store.createNote("", { path: "People/Elena Ruiz", tags: ["person"] });
+    await store.createNote("", { path: "People/Marco Silva", tags: ["person"] });
+    await store.createNote("", { path: "Projects/A", tags: ["project"], metadata: { team: ["Elena Ruiz", "Marco Silva"] } });
+    await store.createNote("", { path: "Projects/B", tags: ["project"], metadata: { team: ["Elena Ruiz"] } });
+
+    const [f] = await of("declared_reference_gap");
+    expect(f?.subject).toBe("team");
+    expect(f?.remedy).toContain('type: "reference"');
+    expect(f?.remedy).toContain('target_tags: ["person"]');
+    expect(f?.remedy).toContain('cardinality: "many"');
+  });
+
+  it("guards against false positives: status enums, short strings, numbers/booleans, ambiguous titles, and self-matches", async () => {
+    await store.upsertTagRecord("task", { kind: "type", fields: { status: { type: "string", enum: ["active", "done"] } } });
+    // Notes whose titles could collide with status, short codes, numbers, booleans, or duplicated names
+    await store.createNote("# Active", { path: "Notes/Active" });
+    await store.createNote("# A", { path: "Notes/A" });
+    await store.createNote("# 42", { path: "Notes/42" });
+    await store.createNote("# true", { path: "Notes/true" });
+    // Two different records sharing the title "Summary" -> ambiguous
+    await store.createNote("# Summary", { path: "A/Summary" });
+    await store.createNote("# Summary", { path: "B/Summary" });
+    // Records carrying self-matching name field
+    await store.createNote("", { path: "Clients/Elena Ruiz", metadata: { name: "Elena Ruiz" } });
+    await store.createNote("", { path: "Clients/Marco Silva", metadata: { name: "Marco Silva" } });
+    // Tasks with status, code, num_str, flag, ambiguous ref
+    for (let i = 0; i < 3; i++) {
+      await store.createNote("", {
+        path: `Tasks/${i}`,
+        tags: ["task"],
+        metadata: { status: "active", code: "A", num_str: "42", flag: "true", section: "Summary" },
+      });
+    }
+    expect(await of("declared_reference_gap")).toEqual([]);
+  });
+
+  it("a body's plain first line is not a title: a status value matching it is not a reference", async () => {
+    await store.upsertTagRecord("task", { kind: "type", fields: { status: { type: "string" } } });
+    await store.createNote("Done\nwhat finished this week", { path: "Weekly/w48" });
+    for (let i = 0; i < 3; i++) {
+      await store.createNote("", { path: `Tasks/${i}`, tags: ["task"], metadata: { status: "done" } });
+    }
+    expect(await of("declared_reference_gap")).toEqual([]);
+  });
 });
 
 describe("declared_reference_gap's remedy on a scoped run", () => {

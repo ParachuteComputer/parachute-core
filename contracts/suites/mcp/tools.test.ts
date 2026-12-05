@@ -55,11 +55,16 @@ describe("mcp/tools", () => {
     await c.close();
   });
 
-  test("a writer reaches manage-types only to make a new type (T-476), and never by an old name", async () => {
+  test("a writer reaches manage-types for lossless schema evolution (T-476/T-581), never for non-empty delete/prune or old names", async () => {
     const c = await session("write");
     const made = runId("w");
-    await c.call("manage-types", { tag: made });
+    const empty = runId("e");
+    await c.call("manage-types", { tag: made, kind: "type" });
+    await c.call("manage-types", { tag: empty, kind: "type" });
+    await c.call("create-record", { path: runId("r"), types: [made], body: "x" });
     await expect(c.call("manage-types", { action: "delete", tag: made })).rejects.toThrow(/admin/);
+    await expect(c.call("manage-types", { action: "prune" })).rejects.toThrow(/admin/);
+    expect((await c.call("manage-types", { action: "delete", tag: empty })).deleted).toBe(true);
     await expect(c.call("update-tag", { tag: runId("w") })).rejects.toThrow();
     await c.close();
   });

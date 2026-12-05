@@ -434,8 +434,9 @@ export function generateScopedMcpTools(
     },
   });
 
+  const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
   overrideVaultInfo(tools, vaultName, auth);
-  applyTagDependencyGuards(tools, vaultName, scoped);
+  applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
   applyTagScopeWrappers(tools, vaultName, auth, allowedHolder);
   // manage-token is server-only (needs token-store + auth context), so it
   // lives here rather than in core. Always appended to the surface; the
@@ -545,18 +546,28 @@ function countUnknownParam(tool: string, field: string, refused = false): void {
  * `tag_in_use_by_tokens` envelope (routes.ts's DELETE /tags/:name and
  * POST /tags/merge run the identical check).
  */
-function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped: boolean): void {
+function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped: boolean, isAdmin = true): void {
   const store = getVaultStore(vaultName);
   // Scope gap 6: a rename, merge, delete or re-parent that changes what a live
   // key, private_tags or the published tag reaches is refused unless the call
-  // passes `force: true`; the refusal names the keys (src/tag-change-guard.ts,
-  // the same check as the REST tag routes).
+  // passes `force: true` (admin only; non-admin write callers can never bypass
+  // a scope/private/published fence with `force: true`); the refusal names the
+  // keys (src/tag-change-guard.ts, the same check as the REST tag routes).
   const guard = (name: string, change: (p: Record<string, any>) => TagChange | null) =>
     wrapReadTool(tools, name, async (orig, params) => {
       const p = (params ?? {}) as Record<string, any>;
-      const c = forceFlag(p.force) ? null : change(p);
+      const c = isAdmin && forceFlag(p.force) ? null : change(p);
       const refusal = c && tagChangeRefusal(vaultName, store, c, { scoped });
-      if (refusal) throw Object.assign(new Error(String(refusal.message)), refusal);
+      if (refusal) {
+        if (!isAdmin) {
+          const msg = `Forbidden: this change needs the 'vault:${vaultName}:admin' scope. ${String(refusal.message).replace(/Check them[\s\S]*$/, "Overriding key tag-scopes, private_tags, or the published tag with force: true requires admin.")}`;
+          throw Object.assign(
+            new Error(msg),
+            { ...refusal, message: msg, error_type: "insufficient_scope", hint: "ask the vault owner to grant admin scope or run this change with admin" },
+          );
+        }
+        throw Object.assign(new Error(String(refusal.message)), refusal);
+      }
       return await orig(params);
     });
   guard("rename-tag", (p) => {
@@ -573,7 +584,8 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
     return typeof tag === "string" ? { kind: "delete", tag } : null;
   });
   guard("update-tag", (p) => {
-    const tag = typeof p.tag === "string" ? stripTagHash(p.tag) : null;
+    const rawTag = p.tag ?? p.name;
+    const tag = typeof rawTag === "string" ? stripTagHash(rawTag) : null;
     if (!tag || p.parent_names === undefined) return null;
     const parents = Array.isArray(p.parent_names)
       ? p.parent_names.filter((x: unknown): x is string => typeof x === "string" && x.length > 0).map(stripTagHash)

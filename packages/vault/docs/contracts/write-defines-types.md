@@ -1,11 +1,11 @@
-# Write access may add a new type, and grow any type
+# Write access: lossless cross-AI schema evolution
 
-**Status:** contract, 0.9 (T-476, 11-20; widened 11-30). The 11-20 default was chosen by Uni; the 11-30 widening is
-Aaron's call ("All your leans make sense to me and have my approval", on the structsims and upgradesims calls), with
-Benjamin consulted for Prism. Enforced by `core/src/type-write.ts` (and `core/src/type-declare.ts` for what a record
-write declares); pinned by `contracts/suites/mcp/write-types.test.ts` (MCP),
-`contracts/suites/compat/types-write-rest.test.ts` (REST, `/api/types`) and `contracts/suites/door/grow.test.ts`
-(both doors, box and Cloud).
+**Status:** contract, 0.9 (T-476, 11-20; widened 11-30; widened T-581). The 11-20 default was chosen by Uni; the 11-30
+widening was Aaron's call, and T-581 widens owner `write` to all lossless cross-AI schema evolution (while keeping
+destructive, lossy, and security-fence actions admin, and shared-vault `member` strictly blocked). Enforced by
+`core/src/type-write.ts` (and `core/src/type-declare.ts` for what a record write declares); pinned by
+`contracts/suites/mcp/write-types.test.ts` (MCP), `contracts/suites/compat/types-write-rest.test.ts` (REST,
+`/api/types/*`) and `contracts/suites/door/grow.test.ts` (both doors, box and Cloud).
 
 ## Why
 
@@ -24,41 +24,59 @@ and declared 25, and nothing said to it changed that.
 
 ## The rule
 
-A caller holding `vault:write` (or `vault:<name>:write`) and not `admin`, with no tag scope, may **widen** the vault's
-types, never narrow them:
+An **owner** caller holding `vault:write` (or `vault:<name>:write`) and not `admin`, with no tag scope and not a
+shared-vault `member`, may perform all **lossless schema evolution** across any type in the vault (not limited to
+types that single connection created):
 
-1. **Make a new type**: `manage-types {action: "update"}` (MCP) on a name nobody has defined yet, with `fields`,
-   `description` and `kind: "type"`. "Not defined yet" means no row, or a row records already made by naming it
-   (`create-record {types: ["book"]}`) that has no fields, description, parents or relationships and is no other
-   type's parent.
-2. **Add a field to any type**: a field name the type doesn't have. A field that **binds** (`required`, `strict`, a
-   `default`, or `indexed` where no other type already indexes that field) only on a type nobody defined yet or the
+1. **Create and update any type**: `manage-types {action: "update"}` (MCP, single via `tag`/`name` or batch via
+   `types: [...]`) and `PUT /api/types/:name` (REST). May set or edit type and field descriptions, add fields, set or
+   update `parent_names` (cycle-checked; never `_default`, `_`-prefixed, or `skill`/skill subtypes), and promote plain
+   tags to types (with or without non-binding fields; never reserved vault/app names `capture`, `guide`, `applet`,
+   `view`, `component`, `publish`, `parachute…`, `skill`).
+2. **Binding constraints stay scoped to own types**: adding a field that **binds** (`required`, `strict`, a `default`,
+   or `indexed` where no other type already indexes that field) is allowed only on a type nobody defined yet or the
    caller made, whose records are all the caller's (made and last changed under its stamp), and that no other type
-   names as a parent. Bound, the person's records could be refused on their next edit, filled with text they didn't
-   write, or spend the vault's index room; a tag the caller has just made a type carries the person's records, so it
-   binds nothing. The fields `published` (a default of true would publish what the person writes) and `_` names are
-   never write's to declare.
-3. **Add values to a field's list**: the field's whole definition again, with every value its `enum` had and the new
-   ones, nothing else changed. On a type it made, a first list on a text field with none (not strict): flagged,
-   never refused.
-4. **Give a type a description** when it has none (on a type it made, any description).
-5. **Make a plain tag a type**: `kind: "type"` on a tag at least one record carries, with no fields in the same call
-   (they come in a second call, under 2). Not a name the vault or the app keeps for itself (`capture`, `guide`,
-   `applet`, `view`, `component`, `publish`, `parachute…`, `skill`).
-6. **Set the vault's description** (`vault-info {description}`, REST `PATCH /api/vault`) while it has none, or has
+   names as a parent. A parent passes its fields down, so naming a parent (or a parent's parent) with a `required`,
+   `strict` or `default` field follows the same rule as adding that field here; so does renaming such a type (or one of its
+   `name/…` sub-types, which a rename moves with it) onto a name another type lists as its parent, and merging into one a type whose records aren't all the caller's or that
+   another type names as its parent. In a batch each item is checked again as it lands, after the items before it. Changing `required`, `strict`, `default`, `indexed`, or `cardinality` on an
+   existing field stays admin. The fields `published` and `_` names are never write's to declare.
+3. **Enum evolution**: adding values to a field's `enum`, removing `enum`, or dropping `enum` values currently used by
+   0 records of that type (and subtypes) is allowed. Dropping an `enum` value carried by ≥ 1 record stays admin (naming
+   the in-use values and pointing to `migrate`). Adding a first `enum` is allowed when every existing non-null value
+   conforms (or on the caller's own non-strict string field).
+4. **Lossless field type conversion**: changing an existing field's `type` (e.g. `string` → `reference`, `integer`,
+   `number`, `boolean`, `date`) or `target_tags` is allowed when EVERY existing non-null value on records of that type
+   (and subtypes) matches the target type and, for `reference`, resolves cleanly to an existing record matching
+   `target_tags` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
+5. **Rename, merge, and migrate**: `manage-types {action: "rename" | "merge" | "migrate"}` (and `POST /api/types/:name/rename`,
+   `POST /api/types/merge`, `POST /api/types/:name/migrate`) are allowed for lossless/reversible transforms (dry-run and
+   `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
+   a reserved name (`capture`, `guide`, `applet`, `view`, `component`, `publish`, `parachute…`), `published`/`_` fields, lossy
+   `remap` to null, or when a rename/merge/reparent hits a live scoped-key, `private_tags`, or `publish` fence
+   (`force: true` never bypasses fences for non-admin). A write caller's migrate keeps every strict rule: each new
+   value is checked as a record write would be, for every record before any is written (REST answers 422
+   `schema_validation`); an admin's migrate still writes through a strict field and logs it. It never reaches a record
+   that carries a skill or a type the vault keeps for itself. A type the vault keeps for itself (`applet`, `view`, …)
+   takes a new field from write, as before, and nothing else: no delete, no rename away, no parents, no new description, no
+   change to a field it has, and it is never anyone's parent.
+6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
+   when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
+   stays admin (tag removals and schema deletions are outside `note_versions` record history).
+7. **Set the vault's description** (`vault-info {description}`, REST `PATCH /api/vault`) while it has none, or has
    only the starter text a new or imported vault is given (core `DEFAULT_VAULT_DESCRIPTION`,
    `IMPORTED_VAULT_DESCRIPTION`, any wording). Replacing or clearing a real one stays admin.
 
 **Never through write: what every record inherits.** `_default` (every record's implicit parent), any name starting
-`_`, and the skill type. `fields` must be an object of field definitions; any other shape is refused and nothing in
-the call lands.
+`_`, and `skill` (and its subtypes). `fields` must be an object of field definitions; any other shape is refused and
+nothing in the call lands.
 
-Everything that can lose something stays **admin**: removing a field, changing a field's kind or any other part of
-its definition, dropping a value from a list, replacing a type's description it didn't make, `parent_names`,
-`relationships`, `kind: "tag"`, `replace_fields`, rename, merge, delete, prune and migrate. A refused call changes
-nothing and says so: "needs `vault:<name>:admin`", with what write access may do instead. A refused kind change also
-says how to correct one (a connection with admin converts the values, `manage-types {action: "migrate"}`, then
-`update`): with this rule a write connection can add a field but not change a kind.
+Everything destructive, lossy, or crossing a security fence stays **admin**: deleting a non-empty type/tag, dropping a
+field (`fields: null` or `field: null`), `replace_fields: true`, changing a field's type or `enum` when existing records
+would lose data or fail to resolve, `force: true` past key tag-scopes / `private_tags` / `publish`, `prune`,
+`relationships`, `kind: "tag"`, changing binding constraints on existing fields, keys/grants/sharing, vault delete, and
+`erase_history`. A refused call changes nothing and says so: "needs `vault:<name>:admin`", with what write access may
+do instead. A refused lossy kind change names the non-matching values and points to `manage-types {action: "migrate"}`.
 
 ## A new type declares the fields its records carry
 
@@ -80,13 +98,13 @@ correct one. A tag-scoped writer's records declare nothing (types sit above ever
 on the vault, as before: its writer list keeps to a 4,000-token budget (`contracts/suites/door/multivault.test.ts`). A
 write key there makes a type at the vault's own address, the one the app's Connect screen gives.
 
-**REST: the record door's `/api/types/:name` takes the same rule** (T-476, 11-21; default chosen by Uni, for Aaron or
-Benjamin to confirm, since it changes what a write pass may do over REST). `PUT /api/types/:name` with write and not
-admin may do exactly what `manage-types {action: "update"}` may (the rule above, 1 to 5). Everything else answers 403
-"needs admin" with what write may do instead (changing or removing a field, `replace_fields`, `parent_names`,
-`relationships`, `kind: "tag"`); a malformed `fields` answers 400 and nothing lands. DELETE, rename, merge and migrate on `/api/types` stay admin. Why: the person's own app holds write and talks
-REST, and a newcomer's one tap ("Add a pack") has to make the pack's types with no AI
-(`parachute` docs/VAULT.md). Pinned by `contracts/suites/compat/types-write-rest.test.ts`.
+**REST: the record door's `/api/types/*` takes the same rule** (T-476, widened T-581). `PUT /api/types/:name`,
+`POST /api/types/:name/rename`, `POST /api/types/merge`, `POST /api/types/:name/migrate`, and `DELETE /api/types/:name`
+with write and not admin may do exactly what `manage-types` may (the rule above, 1 to 6). Everything else answers 403
+"needs admin" with what write may do instead (lossy retype, dropping an in-use enum value, non-empty delete,
+`replace_fields`, `fields: null`, `relationships`, `kind: "tag"`, or `?force=true` past a scoped-key / `private_tags` /
+`publish` fence); a malformed payload answers 400 and nothing lands. Pinned by
+`contracts/suites/compat/types-write-rest.test.ts`.
 
 **`PUT /api/tags/:name` is unchanged: admin.** Benjamin's Prism compatibility suite (`contracts/suites/compat/prism.test.ts`)
 pins a write pass's 403 there, and Prism calls that route. A client that wants the rule uses the record door.
@@ -117,7 +135,7 @@ type the other made. A named key, a signed grant (1.0) or an applet has its own
 
 Storage: two nullable columns on `tags`, added like `kind` (additive, no schema number, `unnumberedStepsDone`). An
 older engine ignores them. They are not exported: a vault restored from an export has types with no creator stamp,
-which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge (admin) doesn't carry the
+which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge doesn't carry the
 stamp to the new name either.
 
 One edge is accepted: a type an admin made with only `kind: "type"` (no fields, description or parents) before this

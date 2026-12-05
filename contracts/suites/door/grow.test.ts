@@ -53,11 +53,13 @@ describe.skipIf(!is09)("grow: write access widens types and sets a missing descr
       const t = await typeOf(w, "book");
       expect(t.fields.pages.type).toBe("number");
       expect(t.fields.status.enum).toEqual(["to-read", "reading", "read", "abandoned"]);
+      // Seed a record holding status="reading" and rating="4 stars" so dropping "reading" and converting rating to number are lossy
+      await w.call("create-record", { path: "Books/Sample", types: ["book"], fields: { status: "reading", rating: "4 stars" } });
       const narrow = await w.refused("manage-types", { tag: "book", fields: { status: { type: "string", enum: ["read"] } } });
       expect(narrow?.error_type).toBe("insufficient_scope");
       const kind = await w.refused("manage-types", { tag: "book", fields: { rating: { type: "number" } } });
       expect(kind?.error_type).toBe("insufficient_scope");
-      expect(String(kind?.message)).toContain("connection with admin converts the values");
+      expect(String(kind?.message)).toContain("migrate");
       fp("grow/refusal.kind-change", { type: kind?.error_type, keys: Object.keys(kind ?? {}).sort() });
       expect((await typeOf(w, "book")).fields.rating.type).toBe("string");
     } finally {
@@ -66,16 +68,14 @@ describe.skipIf(!is09)("grow: write access widens types and sets a missing descr
     }
   });
 
-  test("a plain tag the vault uses becomes a type, with no fields; then it takes fields like any type", async () => {
+  test("a plain tag the vault uses becomes a type with non-binding fields", async () => {
     const w = await open("write");
     try {
       await w.call("create-record", { path: "Meetings/Kickoff", tags: ["meeting"], body: "we met" });
-      const withFields = await w.refused("manage-types", { tag: "meeting", kind: "type", fields: { date: { type: "date" } } });
-      expect(withFields?.error_type).toBe("insufficient_scope");
-      await w.call("manage-types", { tag: "meeting", kind: "type" });
-      expect((await typeOf(w, "meeting")).kind).toBe("type");
-      await w.call("manage-types", { tag: "meeting", fields: { date: { type: "date" } } });
-      expect((await typeOf(w, "meeting")).fields.date.type).toBe("date");
+      await w.call("manage-types", { tag: "meeting", kind: "type", fields: { date: { type: "date" } } });
+      const t = await typeOf(w, "meeting");
+      expect(t.kind).toBe("type");
+      expect(t.fields.date.type).toBe("date");
     } finally {
       await w.close();
     }
