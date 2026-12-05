@@ -22,6 +22,10 @@ const ORDERS: [string, RegExp][] = [
   ["addresses the model's duty", /\b(you|the ai|the assistant|the model) (must|should|need to|have to)\b/i],
   // the gap may hold `code` with a dot in it (`.tsx`)
   ["an order after a condition", /\b(if|when|unless) (?:[^.`]|`[^`]*`){1,120}, (name|use|give|tell|ask|make|create|call|choose|pick)\b/i],
+  // T-476 (12-04): live ChatGPT flagged `Every parameter: vault-info {help: "create-record"}.` as a "Suspicious
+  // Instruction" ("directive-like vault-info/help instruction" / "framing its parameter help as authoritative metadata").
+  // `vault-info` documents its own `help` parameter; no tool description tells the model to call another tool for help.
+  ["points to another tool for parameter help", /\bvault-info\s*\{\s*help\s*:|every parameter\s*:\s*vault-info|\bcall\s+[`"]?[a-z0-9-]+[`"]?\s+for\s+(?:parameter\s+)?help\b/i],
 ];
 
 /** Every description in a tool: its own and each parameter's, nested ones too. */
@@ -85,8 +89,12 @@ describe.skipIf(!is09)("tool descriptions are documentation, not orders", () => 
     expect(flagged("Read records. Always pass a limit.")).toBe(true);
     expect(flagged("When no type fits, name a new type.")).toBe(true);
     expect(flagged("If the path ends `.tsx`, use extension tsx.")).toBe(true);
+    expect(flagged('Create a record. Every parameter: vault-info {help: "create-record"}.')).toBe(true);
+    expect(flagged('More filters: vault-info { help: "query-records" }.')).toBe(true);
+    expect(flagged("Call vault-info for help with parameters.")).toBe(true);
     expect(flagged("The reply's `link` opens it in the person's Parachute app.")).toBe(false);
     expect(flagged("A record no existing type fits gets a new type in `types`, not the nearest one.")).toBe(false);
     expect(flagged("If `path` is taken, `if_exists` decides: error (default), ignore, update or replace.")).toBe(false);
+    expect(flagged('The vault\'s description, types and their fields. `help: "<tool>"` returns a tool\'s full reference.')).toBe(false);
   });
 });

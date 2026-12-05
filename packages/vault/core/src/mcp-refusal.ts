@@ -127,6 +127,8 @@ export function refusalOfError(err: unknown): McpRefusal | null {
   if (e.code === "PATH_CONFLICT") return refusal("path_conflict", message, { path: e.path });
   // a new applet whose manifest id another applet has (T-476, 12-04): which one, so the caller can update it instead
   if (e.error_type === "applet_id_taken") return refusal("applet_id_taken", message, { field: e.field, applet_id: e.applet_id, existing_id: e.existing_id, existing_path: e.existing_path, index: e.index });
+  // an applet write whose manifest `access` isn't `{vault, allow}` (T-476, 12-04): refused before saving
+  if (e.error_type === "invalid_applet_access") return refusal("invalid_applet_access", message, { field: e.field, hint: e.hint, index: e.index });
   if (e.code === "AMBIGUOUS_PATH") return refusal("ambiguous_path", message, { path: e.path, candidates: e.candidates });
   if (e.code === "INVALID_EXTENSION") return refusal("invalid_extension", message, { extension: e.extension, reason: e.reason });
   if (e.code === "BATCH_TOO_LARGE") return refusal("batch_too_large", message, { limit: e.limit, got: e.got });

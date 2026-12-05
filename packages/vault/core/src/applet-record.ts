@@ -10,7 +10,8 @@
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take
  * what this file doesn't know. It checks only what has held since contract 2: the record's shape, the manifest's three
  * required keys (`access` may be left out, or empty: an applet that reads no folder), its known keys, and the shape of
- * `access`. A manifest the app would run must never get the warning: src/applet-warning.test.ts holds the app's own
+ * `access`. One thing is refused instead: an `access` that isn't a list of `{vault, allow}` at all
+ * ({@link appletAccessShapeProblem}), which no app reads. A manifest the app would run must never get the warning: src/applet-warning.test.ts holds the app's own
  * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
@@ -84,9 +85,12 @@ export function appletProblems(r: AppletRecordLike): string[] {
   return problems;
 }
 
+/** The actionable shape hint for `fields.applet.access` refusals (T-476, 12-04). */
+export const APPLET_ACCESS_HINT = '[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }] (or omit `access`)';
+
 /** `access` as the app reads it: a list (empty is fine) of at most one `{ vault: "here", allow: [{ path, verbs }] }`. */
 function accessProblems(access: unknown): string[] {
-  const shape = '`access` is `[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }]`, or left out';
+  const shape = '`access` is `[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }]` (each entry is `{vault, allow}`), or left out';
   if (!Array.isArray(access)) return [shape];
   if (access.length > 1) return ['`access` has one entry, for `"vault": "here"`: put every folder in its `allow`'];
   const out: string[] = [];
@@ -110,6 +114,24 @@ function accessProblems(access: unknown): string[] {
   return out;
 }
 
+/**
+ * Why `fields.applet.access` can't be read at all, or null (T-476, 12-04). Gemini wrote an `access` whose entries
+ * weren't `{vault, allow}`; every write landed, and only the app said "a vault access is {vault, allow}" when the person
+ * opened it. So the shape is refused at the write, as the app reads it (src/applet/manifest.ts): a list (or left out)
+ * of entries with only `vault` (a name) and `allow` (a list of `{path, verbs}`). A value that shape holds but the
+ * vault's rules don't (a verb, the vault name, a count, an empty `allow`) stays the `applet_manifest` warning: a newer
+ * app may take it. For a record tagged `applet` only.
+ */
+export function appletAccessShapeProblem(tags: unknown, metadata: unknown): string | null {
+  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
+  const access = metadata.applet.access;
+  if (access === undefined) return null;
+  const rule = (x: unknown) => plain(x) && typeof x.path === "string" && Array.isArray(x.verbs) && x.verbs.every((v) => typeof v === "string");
+  const entry = (a: unknown) => plain(a) && Object.keys(a).every((k) => k === "vault" || k === "allow")
+    && typeof a.vault === "string" && Array.isArray(a.allow) && a.allow.every(rule);
+  return Array.isArray(access) && access.every(entry) ? null : "`access` is a list of `{vault, allow}`, each of `allow` a `{path, verbs}`";
+}
+
 /** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it. */
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   const problems = appletProblems(r);
@@ -129,8 +151,9 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
  * `Applets/bakery-order-board.tsx`, tagged `applet`, with no `extension`, in 4 of 5 web runs. The record landed as a
  * markdown note named `bakery-order-board.tsx`, which never runs, and a retry left a second, broken copy. Read as what
  * was meant: path `Applets/bakery-order-board`, extension `tsx` (the same reading a lookup gives a path's last `.ext`,
- * mcp.ts resolveNote). Only for a record tagged `applet` and only for an applet's three code extensions: a note named
- * `report.html` stays a note of that name, as before. An explicit `extension` always wins. Null when nothing changes.
+ * mcp.ts resolveNote). Only for a record tagged `applet` and only for an
+ * applet's three code extensions: a note named `report.html` stays a note of that name, as before. An explicit
+ * `extension` always wins. Null when nothing changes.
  */
 export function appletCodePath(path: unknown, tags: unknown, extension: unknown): { path: string; extension: string } | null {
   if (extension !== undefined || typeof path !== "string" || !taggedApplet(tags)) return null;
@@ -139,6 +162,35 @@ export function appletCodePath(path: unknown, tags: unknown, extension: unknown)
   if (!m) return null;
   return { path: m[1]!, extension: m[2]!.toLowerCase() };
 }
+
+/**
+ * An applet's code extension on an MCP create with none given (T-476, 12-04). In Relay B ChatGPT wrote an applet with
+ * `fields.applet` and a TSX body, no `extension` and no `.tsx` on the path: it landed as markdown, which never runs.
+ * A path ending in a code extension reads as {@link appletCodePath} does. Otherwise a record tagged `applet` with a
+ * `fields.applet` and a body is `html` when the body opens with a doctype or an HTML tag (after any `<!-- -->`
+ * comments) and `tsx` otherwise. An empty body stays `md`. Only a tagged record: the tag is what makes an applet, for
+ * the app and for the rest of this file. An explicit `extension` always wins. Null when nothing changes.
+ */
+export function inferAppletCreateCode(
+  path: unknown,
+  tags: unknown,
+  extension: unknown,
+  metadata: unknown,
+  content: unknown,
+): { path?: string; extension: string } | null {
+  if (extension !== undefined) return null;
+  const fromPath = appletCodePath(path, tags, extension);
+  if (fromPath) return fromPath;
+  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
+  if (typeof content !== "string" || !content.trim()) return null;
+  return { extension: looksLikeHtml(content) ? "html" : "tsx" };
+}
+
+/** HTML: a doctype or a lowercase tag first, after any comments. A TSX module opens with `import`; `<Page>` is JSX. */
+const looksLikeHtml = (content: string): boolean => {
+  const rest = content.replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
+  return /^<!doctype\b/i.test(rest) || /^<(?:html|head|body)\b/i.test(rest) || /^<[a-z]/.test(rest);
+};
 
 /** Tagged `applet` as the store will save it: a leading `#` and spaces dropped (tag-hierarchy.ts stripTagHash). */
 const taggedApplet = (tags: unknown): boolean =>

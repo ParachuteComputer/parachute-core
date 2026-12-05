@@ -277,7 +277,7 @@ export function errorOut(err: unknown, tool = ""): unknown {
     if (err instanceof Error) err.message = recordWords(err.message);
     for (const k of ["hint", "how_to"]) if (typeof e[k] === "string") e[k] = recordWords(e[k] as string);
     // Only an error about the call's parameters names a parameter; a schema or transition error names a person's field.
-    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken"].includes(String(e.error_type));
+    const aboutParams = ["unknown_parameter", "invalid_query", "missing_required_field", "content_edit_not_found", "content_edit_ambiguous", "content_edit_overlap", "invalid_content_edit", "invalid_lines", "invalid_find", "precondition_required", "applet_id_taken", "invalid_applet_access"].includes(String(e.error_type));
     if (typeof e.field === "string" && aboutParams) e.field = fieldOut(tool, e.field);
   } catch {}
   return err;
@@ -286,8 +286,6 @@ export function errorOut(err: unknown, tool = ""): unknown {
 // ---------------------------------------------------------------------------
 // The tools
 // ---------------------------------------------------------------------------
-
-const HELP = (tool: string) => `Every parameter: vault-info {help: "${tool}"}.`;
 
 /** T-476 (app-links.ts): a write's reply carries the record's address in the person's app, when the door has one.
  * Said as a fact, not an order: ChatGPT web (12-04) labelled "Give the person any `link`." a "Suspicious Instruction" on
@@ -301,14 +299,13 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - One: \`id\` (id, path or title); \`lines: {from, to}\` reads numbered lines and \`find\` matching ones (with \`body_rev\`). Lists omit ${BODY} unless \`include_${BODY}: true\`.
 - Filters AND. \`type\` includes subtypes (\`event\` finds \`event/meeting\`); \`tag\` is a label. \`${FIELDS}\` operators work on any field (indexed is fastest; others warn \`scan\`).
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
-- ${HYBRID_TEXT.line}
-More filters: ${HELP("query-records")}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-record")} A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
+- ${HYBRID_TEXT.line}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
-- \`if_missing: "create"\` makes it if missing. ${HELP("update-record")} ${LINK_LINE}`,
+- \`if_missing: "create"\` makes it if missing. ${LINK_LINE}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",
 };

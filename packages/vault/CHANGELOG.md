@@ -7,6 +7,25 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Changed
+- **No tool description points the model to `vault-info {help: ...}` (T-476).** Live ChatGPT runs flagged `Every
+  parameter: vault-info {help: "create-record"}.` as the last remaining "Suspicious Instruction". Removed the directive
+  from all MCP tool descriptions while keeping `vault-info`'s `help` parameter working as before, and extended
+  `suites/door/plain-descriptions.test.ts` to keep it out.
+- **An applet with `fields.applet` and no `extension` is code, not markdown (T-476).** On MCP `create-record`/`create-note`
+  (and `update-record`'s `if_missing: "create"`), a record tagged `applet` with a `fields.applet`, a body, and no
+  `extension` or code suffix on its path is `html` when the body opens with a doctype or an HTML tag and `tsx`
+  otherwise; an empty body stays `md`. At a path a markdown record holds, it is a `path_conflict`, as before, never a
+  second record beside it; when that record is the markdown copy of this applet an earlier write left, `if_exists`
+  update or replace repairs it and ignore returns it. On `update-record`, renaming an applet's `path` to end in
+  `.tsx`/`.jsx`/`.html` with no `extension` strips the suffix and sets `extension`, and is refused when another running
+  applet has its id (`applet_id_taken`) or its stored `access` can't be read (`invalid_applet_access`). Explicit
+  `extension`, untagged records and REST are unchanged. A `tags.add`/`tags.remove` that isn't a list of names (or null) is now
+  refused (`invalid_query`) instead of being misread.
+- **An applet `access` the app can't read is refused at the write (T-476).** MCP writes refuse a record tagged `applet`
+  whose `fields.applet.access` is null or not a list of entries with only `vault` and `allow` (a list of `{path,
+  verbs}`), as the app reads it (`invalid_applet_access`, `field: "fields.applet.access"`, the shape in `hint`). What that
+  shape holds but the vault's rules don't (a verb, the vault name, a count, an empty `allow`) stays the
+  `applet_manifest` warning, as a newer app may take it.
 - **Tool descriptions state facts; none gives the AI an order (T-476 gptsim).** In five ChatGPT web runs (12-04)
   ChatGPT labelled two sentences of `create-record`/`update-record` a "Suspicious Instruction" on 8 of 28 Allow cards.
   "Give the person any `link`." is now "The reply's `link` opens it in the person's Parachute app."; "If no existing type

@@ -64,7 +64,7 @@ export const SHORT_TOOLS: Record<string, ShortTool> = {
 - Filters combine (AND). \`tag\` also matches subtypes (\`event\` finds \`event/meeting\`). \`metadata\` operators work on any field: an indexed one (vault-info lists them) is fastest, any other is read in full and the reply warns \`scan\`.
 - Returns an array of notes, or \`{notes, next_cursor?, warnings?}\` with \`cursor\` or warnings, or \`[{group, value}]\` with \`aggregate\`.
 - ${HYBRID_TEXT.line}
-Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too. ${HELP("query-notes")}`,
+Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too.`,
     inputSchema: obj({
       id: str("One note by id, path or title"),
       tag: strs("Tag(s), subtypes included"),
@@ -119,7 +119,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "create-note": {
-    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-note")}`,
+    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace.`,
     inputSchema: obj({
       content: str(),
       path: str('e.g. "Projects/Alder"'),
@@ -138,7 +138,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
-- \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
+- \`if_missing: "create"\` makes the note if missing.`,
     inputSchema: obj(
       {
         id: str("Note id, path or title"),
@@ -175,7 +175,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "update-tag": {
-    description: `Create or update a tag: description, \`fields\` (metadata schema, merged) and \`parent_names\` (makes it a subtype, replaced). ${HELP("update-tag")}`,
+    description: `Create or update a tag: description, \`fields\` (metadata schema, merged) and \`parent_names\` (makes it a subtype, replaced).`,
     inputSchema: obj(
       {
         tag: str(),
@@ -236,7 +236,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   doctor: {
-    description: `Read-only check of types, tags and fields (dangling parents, cycles, a field holding two data types, a field that names records but isn't a reference, names one letter apart). Returns findings, each with a remedy; fixes nothing. ${HELP("doctor")}`,
+    description: `Read-only check of types, tags and fields (dangling parents, cycles, a field holding two data types, a field that names records but isn't a reference, names one letter apart). Returns findings, each with a remedy; fixes nothing.`,
     inputSchema: obj({ deep: bool("Also check history") }),
   },
 
@@ -249,7 +249,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "add-attachment": {
-    description: `A file onto a record, inline (\`file.data\` base64, \`file.digest\` SHA-256), when you can't reach this host; up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB. ${HELP("add-attachment")}`,
+    description: `A file onto a record, inline (\`file.data\` base64, \`file.digest\` SHA-256), when you can't reach this host; up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB.`,
     inputSchema: obj(
       {
         record: str(),
@@ -409,7 +409,7 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change the vault's types and tags. \`action\`: update (default: create or change one; \`fields\` and \`parent_names\` make it a type), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (drop unused indexed columns), migrate {tag, field, transform} (change a field's values, e.g. before a retype); both a dry run unless \`apply: true\`. ${HELP("manage-types")}`,
+    description: `Change the vault's types and tags. \`action\`: update (default: create or change one; \`fields\` and \`parent_names\` make it a type), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (drop unused indexed columns), migrate {tag, field, transform} (change a field's values, e.g. before a retype); both a dry run unless \`apply: true\`.`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "rename", "merge", "delete", "prune", "migrate"] },
@@ -433,7 +433,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
     folds: { update: "update-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
-    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`). ${HELP("attachment-url")}`,
+    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["upload", "download"] },
