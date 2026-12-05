@@ -4250,12 +4250,16 @@ export async function handleTags(
         actor: writeCtx.actor ?? null,
         via: writeCtx.via ?? null,
         onStrictBypass: (info) => logStrictBypass(info),
+        ...(writeCtx.typeWriteOnly ? { asWrite: true } : {}),
       });
       return json(plan);
     } catch (e) {
       if (e instanceof MigrateRequestError) {
         return json({ error: e.message, error_type: "invalid_request", field: e.field }, 400);
       }
+      // A write caller's migrate that would break a strict rule, or reach a skill (T-581): 422 / 403, as a record write.
+      const refused = conflictResponse(e);
+      if (refused) return refused;
       throw e;
     }
   }

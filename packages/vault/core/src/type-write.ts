@@ -284,6 +284,12 @@ function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown>
   };
 }
 
+/** A name the app or the vault keeps for itself (app-links.ts `reservedType`, plus `guide`): write changes none. */
+function reservedName(name: string): boolean {
+  const n = stripTagHash(name).toLowerCase();
+  return reservedType(n) || n === "guide" || n.startsWith("guide/");
+}
+
 /**
  * The first field that binds records (required, strict or a default) on any of `names` or their ancestors, walking
  * `parent_names` as schema-defaults.ts does when a record inherits fields. An inherited index refuses and fills
@@ -341,6 +347,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       if (!p) continue;
       if (p === DEFAULT_TAG_NAME || p.startsWith("_")) return needs(`Setting "${p}" as a parent`);
       if (hasSkillType([p]) || isSkillTypeName(db, p)) return needs(`Setting "${p}", a skill type, as a parent`);
+      if (reservedName(p)) return needs(`Setting "${p}", a name the vault keeps for itself, as a parent`);
     }
   }
   // Fields write may never declare: `published` (a default of true would publish the person's later records) and `_`
@@ -351,6 +358,18 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   const parent = namedAsParent(db, name);
   const undefinedType = typeIsUndefined(db, name) && !parent;
   const record = getTagRecord(db, name);
+  // The app's own types (an applet's manifest field, a view's): write may add a field, as before T-581, and change
+  // nothing it has (T-581 review round 4).
+  if (record && record.kind === "type" && reservedName(name)) {
+    if (change.parent_names !== undefined) return needs(`Setting the parents of "${name}", a type the vault keeps for itself,`);
+    if (change.description !== undefined && !empty(record.description) && stable(change.description) !== stable(record.description)) {
+      return needs(`Changing the description of "${name}", a type the vault keeps for itself,`);
+    }
+    const have = (record.fields ?? {}) as Record<string, unknown>;
+    for (const [f, spec] of Object.entries((change.fields ?? {}) as Record<string, unknown>)) {
+      if (Object.hasOwn(have, f) && stable(have[f]) !== stable(spec)) return needs(`Changing the field "${f}" of "${name}", a type the vault keeps for itself,`);
+    }
+  }
   const creator = typeCreator(db, name);
   const own = creator !== null && writer !== null && writer.by !== null && writer.via !== null &&
     creator.by === writer.by && (creator.via === writer.via || madeBeforeKeysWereNamed(creator.via, writer.via));
@@ -387,7 +406,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // fields, description, or parent_names in the same call.
   if (record && record.kind !== "type") {
     if (change.kind !== "type") return needs(`Changing "${name}", a plain tag,`);
-    if (reservedType(name) || name.toLowerCase() === "guide") return needs(`Making "${name}", a name the vault keeps for itself, a type`);
+    if (reservedName(name)) return needs(`Making "${name}", a name the vault keeps for itself, a type`);
     return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   }
   const existing = (record?.fields ?? {}) as unknown as Record<string, Record<string, unknown>>;
@@ -498,7 +517,7 @@ export function writeRenameProblem(
   if (hasSkillType([from, to]) || isSkillTypeName(db, from) || isSkillTypeName(db, to)) {
     return needs(`Renaming a skill type ("${from}" to "${to}")`);
   }
-  if (reservedType(to) || to.toLowerCase() === "guide") return needs(`Renaming "${from}" to "${to}", a name the vault keeps for itself,`);
+  if (reservedName(from) || reservedName(to)) return needs(`Renaming "${from}" to "${to}" (a name the vault keeps for itself)`);
   // A type that lists a new name as its parent inherits whatever the renamed type brings (T-581 review rounds 2-3).
   // The rename moves `from` and every `from/…` sub-type (notes.ts renameTag: the source as given, its sub-types by
   // case-insensitive prefix), so each one is checked under the name it lands on.
@@ -549,7 +568,7 @@ export function writeMergeProblem(
     if (!n) continue;
     if (n === DEFAULT_TAG_NAME || n.startsWith("_")) return needs(`Merging "${n}"`);
     if (hasSkillType([n]) || isSkillTypeName(db, n)) return needs(`Merging a skill type ("${n}")`);
-    if (reservedType(n) || n.toLowerCase() === "guide") return needs(`Merging "${n}", a name the vault keeps for itself,`);
+    if (reservedName(n)) return needs(`Merging "${n}", a name the vault keeps for itself,`);
   }
   // The sources' records (and the types naming a source as parent) take the target's fields (T-581 review round 2).
   const binds = bindingFieldUp(db, [target, stripTagHash(target)]);
@@ -631,16 +650,21 @@ export function writeMigrateProblem(
   if (name === DEFAULT_TAG_NAME || name.startsWith("_")) return needs(`Migrating fields on "${name}"`);
   const skills = skillTypeNames(db);
   if (hasSkillType([name]) || skills.has(name.toLowerCase())) return needs(`Migrating fields on "${name}", a skill type,`);
+  if (reservedName(name)) return needs(`Migrating fields on "${name}", a type the vault keeps for itself,`);
   const descendants = Array.from(getTagDescendants(loadTagHierarchy(db), name));
   if (descendants.some((d) => skills.has(d.toLowerCase()))) return needs(`Migrating fields on "${name}", which has a skill subtype,`);
-  // Never let write mutate a record carrying a skill tag via migrate (skills are owner instructions).
+  // Never let write mutate a record carrying a skill tag via migrate (skills are owner instructions), nor one the app
+  // reads as its own (an applet's manifest, a view): their checks run on record writes, not here.
   const notes = notesForType(db, name);
-  if (notes.length > 0 && skills.size > 0) {
+  if (notes.length > 0) {
     const tagsById = getNoteTagsForNotes(db, notes.map((n) => n.id));
     for (const note of notes) {
       const tags = tagsById.get(note.id) ?? note.tags ?? [];
       if (tags.some((t) => skills.has(stripTagHash(t).toLowerCase()))) {
         return needs(`Migrating fields on "${name}", whose records include a skill,`);
+      }
+      if (tags.some((t) => reservedName(t))) {
+        return needs(`Migrating fields on "${name}", whose records include one the vault keeps for itself,`);
       }
     }
   }

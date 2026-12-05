@@ -276,6 +276,30 @@ describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is 
   });
 });
 
+describe("T-581 review round 4: the vault's own types stay its own", () => {
+  function withApplet() {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind, description, fields) VALUES ('applet', 'type', 'An applet', ?)").run(JSON.stringify({ applet: { type: "string" } }));
+    db.prepare("INSERT INTO notes (id, content, created_at) VALUES ('a1', 'x', '2026-12-01')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('a1', 'applet')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('a1', 'topic')").run();
+    return db;
+  }
+  it("rename from, parent onto, describe, reshape or migrate a reserved type needs admin; adding a field doesn't", () => {
+    const db = withApplet();
+    expect(writeRenameProblem(db, "applet", "apps", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "guide/x", "notes", me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "book", { parent_names: ["applet"] }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "applet", { parent_names: ["book"] }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "applet", { description: "hijacked" }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "applet", { fields: { applet: { type: "number" } } }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "applet", { fields: { note: { type: "string" } } }, me, false)).toBeNull();
+    expect(writeMigrateProblem(db, "applet", { field: "applet", transform: { kind: "to_string" } }, me, false)?.needsAdmin).toBe(true);
+    // a type whose records include an applet: migrate would reach the applet's fields
+    expect(writeMigrateProblem(db, "topic", { field: "applet", transform: { kind: "to_string" } }, me, false)?.needsAdmin).toBe(true);
+  });
+});
+
 describe("T-581 review: rename and merge never land on a name the vault keeps", () => {
   it("rename to, or merge into or from, applet/publish/parachute*/guide needs admin", () => {
     const db = vault();

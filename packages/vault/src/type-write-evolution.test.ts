@@ -292,6 +292,25 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
     expect(await store.getTagRecord("shelf/x")).toBeNull();
   });
 
+  test("a write caller's migrate keeps the person's strict rules, over MCP and REST (T-581 review round 4)", async () => {
+    seedVault("strictmig");
+    const store = getVaultStore("strictmig");
+    await store.upsertTagRecord("book", { kind: "type", fields: { status: { type: "string", enum: ["a", "b"], strict: true }, pages: { type: "integer", strict: true } } });
+    await store.createNote("x", { path: "Books/1", tags: ["book"], metadata: { status: "a", pages: 3 } });
+    const writer = authFor("strictmig", { verb: "write" });
+    for (const args of [
+      { action: "migrate", tag: "book", field: "status", transform: { kind: "remap", map: { a: "zzz" } }, apply: true },
+      { action: "migrate", tag: "book", field: "pages", transform: { kind: "to_string" }, apply: true },
+    ]) {
+      const err = await mcpCall("strictmig", writer, "manage-types", args).catch((e) => e);
+      expect(err instanceof Error, JSON.stringify(args)).toBe(true);
+    }
+    // a value the strict rule takes still migrates
+    const ok = await mcpCall("strictmig", writer, "manage-types", { action: "migrate", tag: "book", field: "status", transform: { kind: "remap", map: { a: "b" } }, apply: true });
+    expect(ok.applied).toBe(true);
+    expect((await store.getNoteByPath("Books/1"))?.metadata).toEqual({ status: "b", pages: 3 });
+  });
+
   test("member and tag-scoped write credentials remain blocked from all schema mutations", async () => {
     seedVault("shared");
     const store = getVaultStore("shared");
@@ -350,6 +369,21 @@ describe("T-581 REST /api/types/*: owner write evolution & security fences", () 
       },
     );
   }
+
+  test("a write caller's REST migrate keeps the person's strict rules (T-581 review round 4)", async () => {
+    seedVault("strictrest");
+    const store = getVaultStore("strictrest");
+    await store.upsertTagRecord("book", { kind: "type", fields: { pages: { type: "integer", strict: true } } });
+    await store.createNote("x", { path: "Books/1", tags: ["book"], metadata: { pages: 3 } });
+    const refused = await req(store, "POST", "/book/migrate", { field: "pages", transform: { kind: "to_string" }, apply: true }).catch((e) => e);
+    expect(refused.status).toBe(422);
+    expect((await refused.json()).error_type).toBe("schema_validation");
+    expect((await store.getNoteByPath("Books/1"))?.metadata).toEqual({ pages: 3 });
+    // an admin's migrate is unchanged: it writes through the strict field (and logs the bypass)
+    const admin = await req(store, "POST", "/book/migrate", { field: "pages", transform: { kind: "to_string" }, apply: true }, { typeWriteOnly: false });
+    expect(admin.status).toBe(200);
+    expect((await store.getNoteByPath("Books/1"))?.metadata).toEqual({ pages: "3" });
+  });
 
   test("owner write evolves types over REST /api/types/* and refuses fences even with ?force=true", async () => {
     seedVault("vrest", { private_tags: ["priv"] });

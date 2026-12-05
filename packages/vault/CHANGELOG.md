@@ -15,8 +15,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   names as a parent. A refusal names the values that block it and the `migrate` call that fixes them. Admin stays for a
   non-empty delete, a lossy retype, dropping an enum value in use, changing `strict`/`required`/`indexed`/`default`/
   `cardinality` of an existing field, naming a parent (or renaming or merging into a type) whose fields would bind
-  records that aren't the caller's, a rename or merge onto a name the vault keeps (`applet`, `publish`, `parachute…`,
-  `guide`, …), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force` past a
+  records that aren't the caller's, any change to a type the vault keeps (`applet`, `publish`, `parachute…`, `guide`,
+  …) but a new field, a migrate whose values would break a strict rule (an admin's still writes through it), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force` past a
   key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that `force`
   clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
 - **`manage-types` takes `name` for `tag`, and a batch (T-581).** `name` is an alias for `tag` (refused when both are

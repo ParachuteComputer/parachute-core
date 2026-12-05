@@ -49,6 +49,7 @@ import {
   type TypeWriter,
 } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
+import { MIGRATE_AS_WRITE } from "./migrate-tag-field.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
 export type Verb = "read" | "write" | "admin";
@@ -379,6 +380,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           } else if (canWrite && action === "migrate") {
             const problem = writeMigrateProblem(opts.db, rest.tag, rest, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
+            (rest as Record<PropertyKey, unknown>)[MIGRATE_AS_WRITE] = true;
           } else {
             const why = name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY}` : "";
             // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.

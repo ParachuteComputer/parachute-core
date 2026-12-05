@@ -54,7 +54,12 @@ types that single connection created):
    `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
    a reserved name (`capture`, `guide`, `applet`, `view`, `component`, `publish`, `parachute…`), `published`/`_` fields, lossy
    `remap` to null, or when a rename/merge/reparent hits a live scoped-key, `private_tags`, or `publish` fence
-   (`force: true` never bypasses fences for non-admin).
+   (`force: true` never bypasses fences for non-admin). A write caller's migrate keeps every strict rule: each new
+   value is checked as a record write would be, for every record before any is written (REST answers 422
+   `schema_validation`); an admin's migrate still writes through a strict field and logs it. It never reaches a record
+   that carries a skill or a type the vault keeps for itself. A type the vault keeps for itself (`applet`, `view`, …)
+   takes a new field from write, as before, and nothing else: no rename away, no parents, no new description, no
+   change to a field it has, and it is never anyone's parent.
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
