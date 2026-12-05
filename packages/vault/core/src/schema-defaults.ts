@@ -473,7 +473,7 @@ function jsonTypeOf(value: unknown): string {
   return typeof value; // "string" | "number" | "boolean" | "object" | ...
 }
 
-function valueMatchesType(value: unknown, type: SchemaField["type"], cardinality?: SchemaField["cardinality"]): boolean {
+export function valueMatchesType(value: unknown, type: SchemaField["type"], cardinality?: SchemaField["cardinality"]): boolean {
   if (type === undefined) return true;
   switch (type) {
     case "string":
@@ -535,7 +535,7 @@ export type ReferenceTargetLookup = (
 ) => { status: "resolved"; tags: string[] } | { status: "unresolved" };
 
 /** True when any of `noteTags` is, or descends (via parent_names) from, one of `targetTags`. */
-function tagsSatisfyTargets(resolved: ResolvedSchemas, noteTags: string[], targetTags: string[]): boolean {
+export function tagsSatisfyTargets(resolved: ResolvedSchemas, noteTags: string[], targetTags: string[]): boolean {
   const wanted = new Set(targetTags);
   for (const t of noteTags) {
     const chain: string[] = [];

@@ -1315,11 +1315,11 @@ export async function route(
     (eraseParam !== null && eraseParam !== "false");
   const isHistoryCompact = req.method === "POST" && apiSubpath === "/history/compact";
   const isDeletedList = req.method === "GET" && apiSubpath === "/history/deleted";
-  // T-476 (docs/contracts/write-defines-types.md, "REST"): `PUT /api/types/:name`, the record door's, takes the rule
-  // MCP's manage-types has: a write credential without admin may define a new type, or add fields to one it made. The
-  // handler judges the change (type-write.ts). `PUT /api/tags/:name` stays admin: Prism calls it, and its suite pins a
-  // write pass's 403 there.
-  const typeWriteOnly = !!recordsDoor && req.method === "PUT" && /^\/tags\/[^/]+$/.test(apiSubpath) &&
+  // T-476 / T-581 (docs/contracts/write-defines-types.md, "REST"): `/api/types/*` (the record door) takes the rule
+  // MCP's manage-types has: an unscoped owner write credential without admin may perform lossless schema evolution
+  // (update, rename, merge, migrate, empty delete). The handler judges each change (type-write.ts). `/api/tags/*`
+  // stays admin: Prism calls it, and its suite pins a write pass's 403 there.
+  const typeWriteOnly = !!recordsDoor && isTagSchemaMutation &&
     !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
   const requiredVerb = isReadOnlyPost ? "read" : typeWriteOnly ? "write" : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact) ? "admin" : isDeletedList ? "write" : verbForMethod(req.method);
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {

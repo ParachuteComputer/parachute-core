@@ -74,6 +74,9 @@ import { pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import { loadSchemaConfig } from "./schema-defaults.js";
 import { readBlobContent, hashContent, HistoryDeltaOrphanError } from "./history.js";
 import { typeKindReport, KIND_SQL } from "./tag-kind.js";
+import { pathTitle } from "./paths.js";
+import { computeDisplayTitle } from "./display-title.js";
+import { chunkForInClause } from "./sql-in.js";
 
 function scanCompactStateDrift(db: Database): DoctorFinding[] {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_compact_state'").get()) return [];
@@ -645,9 +648,9 @@ function fieldStats(db: Database, scopeIds: string | null): FieldStat[] {
   return [...byKey.values()];
 }
 
-/** Field name → [type, its declared data type] for every type (in scope) that declares it. */
-function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, { tag: string; type?: string }[]> {
-  const out = new Map<string, { tag: string; type?: string }[]>();
+/** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
+function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, { tag: string; type?: string; hasEnum?: boolean }[]> {
+  const out = new Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>();
   const rows = db.prepare("SELECT name, fields FROM tags WHERE fields IS NOT NULL").all() as { name: string; fields: string }[];
   for (const r of rows) {
     if (allowedTags && !allowedTags.has(r.name)) continue;
@@ -656,7 +659,11 @@ function declaredFields(db: Database, allowedTags: Set<string> | null): Map<stri
     if (!fields || typeof fields !== "object" || Array.isArray(fields)) continue;
     for (const [k, spec] of Object.entries(fields as Record<string, any>)) {
       const list = out.get(k) ?? [];
-      list.push({ tag: r.name, type: typeof spec?.type === "string" ? spec.type : undefined });
+      list.push({
+        tag: r.name,
+        type: typeof spec?.type === "string" ? spec.type : undefined,
+        ...(Array.isArray(spec?.enum) && spec.enum.length > 0 ? { hasEnum: true } : {}),
+      });
       out.set(k, list);
     }
   }
@@ -706,43 +713,201 @@ function mixedTypeFields(
   return findings;
 }
 
+const PURE_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
+const TITLE_IGNORE_WORDS = new Set(["true", "false", "yes", "no", "null"]);
+
+/** Strip `[[...]]`, `|alias`, and `#heading` from a wikilink-like or plain value, trimmed. */
+function extractRefTarget(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith("[[") && s.endsWith("]]") && s.length > 4) s = s.slice(2, -2);
+  const pipeIdx = s.indexOf("|");
+  if (pipeIdx > 0) s = s.slice(0, pipeIdx);
+  const hashIdx = s.indexOf("#");
+  if (hashIdx > 0) s = s.slice(0, hashIdx);
+  return s.trim();
+}
+
+/** Types (kind === 'type', within `allowedTags` if scoped) carried by EVERY record in `targetIds`. */
+function sharedTargetTypes(db: Database, targetIds: ReadonlySet<string>, allowedTags: Set<string> | null): string[] {
+  if (targetIds.size === 0) return [];
+  const ids = Array.from(targetIds);
+  const byNote = new Map<string, Set<string>>();
+  for (const chunk of chunkForInClause(ids)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db
+      .prepare(
+        `SELECT nt.note_id AS note_id, nt.tag_name AS tag_name FROM note_tags nt JOIN tags t ON t.name = nt.tag_name
+         WHERE nt.note_id IN (${placeholders}) AND ${KIND_SQL} = 'type'`,
+      )
+      .all(...chunk) as { note_id: string; tag_name: string }[];
+    for (const r of rows) {
+      if (allowedTags && !allowedTags.has(r.tag_name)) continue;
+      let set = byNote.get(r.note_id);
+      if (!set) byNote.set(r.note_id, (set = new Set()));
+      set.add(r.tag_name);
+    }
+  }
+  let common: Set<string> | null = null;
+  for (const id of ids) {
+    const types = byNote.get(id);
+    if (!types || types.size === 0) return [];
+    if (common === null) {
+      common = new Set(types);
+    } else {
+      for (const t of common) if (!types.has(t)) common.delete(t);
+      if (common.size === 0) return [];
+    }
+  }
+  return common ? [...common].sort() : [];
+}
+
+/** The text of every markdown heading line in `content`, trimmed. */
+function headingTitles(content: string | null): Set<string> {
+  const out = new Set<string>();
+  for (const line of (content ?? "").split("\n")) {
+    const m = /^#{1,6}\s+(.*)$/.exec(line);
+    if (m) out.add(m[1]!.trim());
+  }
+  return out;
+}
+
 function referenceGaps(
   db: Database,
   scopeIds: string | null,
-  declared: Map<string, { tag: string; type?: string }[]>,
+  declared: Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>,
   allowedTags: Set<string> | null,
 ): DoctorFinding[] {
-  // A value names a record when it is that record's path (any case, as
-  // wikilinks resolve), the path in `[[...]]`, or its id. A scoped run only
-  // counts records it may see, so the count can't reveal a hidden path.
-  // `[[path]]`, `[[path|alias]]` and `[[path#heading]]` all name `path`.
-  const inner = `(CASE WHEN j.value LIKE '[[%]]' THEN substr(j.value, 3, length(j.value) - 4) ELSE j.value END)`;
-  const noAlias = `(CASE WHEN instr(${inner}, '|') > 0 THEN substr(${inner}, 1, instr(${inner}, '|') - 1) ELSE ${inner} END)`;
-  const target = `(CASE WHEN instr(${noAlias}, '#') > 1 THEN substr(${noAlias}, 1, instr(${noAlias}, '#') - 1) ELSE ${noAlias} END)`;
-  const scope = scopeIds === null ? "" : " AND t.id IN (SELECT value FROM json_each(?))";
-  const scopeN = scopeIds === null ? "" : " AND n.id IN (SELECT value FROM json_each(?))";
-  const rows = db
-    .prepare(`SELECT j.key AS key, COUNT(*) AS total,
-        SUM(EXISTS (SELECT 1 FROM notes t WHERE t.path = ${target} COLLATE NOCASE${scope})
-            OR EXISTS (SELECT 1 FROM notes t WHERE t.id = j.value${scope})) AS hits
-      ${META_ROWS} AND j.type = 'text' AND length(j.value) BETWEEN 1 AND 512${scopeN}
-      GROUP BY j.key`)
-    .all(...(scopeIds === null ? [] : [scopeIds, scopeIds, scopeIds])) as { key: string; total: number; hits: number }[];
+  // A value (scalar string or string array element) names another record when it
+  // is that record's id, path (any case, as wikilinks resolve), `[[path]]`, or
+  // unique display title (case-insensitive trimmed exact match of path basename
+  // or content displayTitle). A scoped run only indexes and counts records it
+  // may see, so neither counts nor remedies can reveal a hidden record or type.
+  const scopeClause = scopeIds === null ? "" : " WHERE id IN (SELECT value FROM json_each(?))";
+  const notes = db
+    // Only the head of a body: a title is its first heading, and a large vault shouldn't be read whole into memory.
+    .prepare(`SELECT id, path, substr(content, 1, 2000) AS content, metadata FROM notes${scopeClause}`)
+    .all(...(scopeIds === null ? [] : [scopeIds])) as {
+      id: string;
+      path: string | null;
+      content: string | null;
+      metadata: string | null;
+    }[];
+  if (notes.length === 0) return [];
+
+  const byId = new Set<string>();
+  const byPath = new Map<string, Set<string>>();
+  const byTitle = new Map<string, Set<string>>();
+  const addKey = (map: Map<string, Set<string>>, key: string, id: string) => {
+    let set = map.get(key);
+    if (!set) map.set(key, (set = new Set()));
+    set.add(id);
+  };
+  for (const n of notes) {
+    byId.add(n.id);
+    if (n.path) {
+      addKey(byPath, n.path.toLowerCase(), n.id);
+      const pt = pathTitle(n.path).trim().toLowerCase();
+      if (pt.length >= 2) addKey(byTitle, pt, n.id);
+    }
+    // A body's first line counts as a title only when it is a heading (`# North Bed`): a plain first line ("Done",
+    // "Active") is text, and would make a status value look like a link.
+    const dt = computeDisplayTitle(n.content)?.trim();
+    if (dt && dt.length >= 2 && headingTitles(n.content).has(dt)) addKey(byTitle, dt.toLowerCase(), n.id);
+  }
+
+  const matchRecord = (raw: string, sourceId: string): string | null => {
+    if (raw.length < 1 || raw.length > 512) return null;
+    if (byId.has(raw)) return raw === sourceId ? null : raw;
+    const target = extractRefTarget(raw);
+    if (!target) return null;
+    const lower = target.toLowerCase();
+    const pathHits = byPath.get(lower);
+    if (pathHits) {
+      for (const id of pathHits) if (id !== sourceId) return id;
+      return null;
+    }
+    // Display-title match: guard against false positives (short strings, pure
+    // numbers/booleans, ambiguous titles shared by >1 record, and self-matches).
+    if (target.length < 2 || PURE_NUMBER_RE.test(target) || TITLE_IGNORE_WORDS.has(lower)) return null;
+    const titleHits = byTitle.get(lower);
+    if (titleHits && titleHits.size === 1) {
+      const [onlyId] = titleHits;
+      return onlyId !== sourceId ? onlyId! : null;
+    }
+    return null;
+  };
+
+  interface RefGapStat {
+    total: number;
+    hits: number;
+    targets: Set<string>;
+    sawScalar: boolean;
+    sawArray: boolean;
+  }
+  const stats = new Map<string, RefGapStat>();
+  const statOf = (key: string): RefGapStat => {
+    let st = stats.get(key);
+    if (!st) stats.set(key, (st = { total: 0, hits: 0, targets: new Set(), sawScalar: false, sawArray: false }));
+    return st;
+  };
+
+  for (const n of notes) {
+    if (!n.metadata || n.metadata === "") continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(n.metadata); } catch { continue; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string") {
+        if (value.length < 1 || value.length > 512) continue;
+        const st = statOf(key);
+        st.total++;
+        const hit = matchRecord(value, n.id);
+        if (hit) {
+          st.hits++;
+          st.sawScalar = true;
+          st.targets.add(hit);
+        }
+      } else if (Array.isArray(value) && value.length > 0 && value.every((x): x is string => typeof x === "string" && x.length >= 1 && x.length <= 512)) {
+        const st = statOf(key);
+        st.total++;
+        let elemHits = 0;
+        const matched: string[] = [];
+        for (const item of value) {
+          const hit = matchRecord(item, n.id);
+          if (hit) {
+            elemHits++;
+            matched.push(hit);
+          }
+        }
+        if (elemHits >= 1 && elemHits * 2 > value.length) {
+          st.hits++;
+          st.sawArray = true;
+          for (const id of matched) st.targets.add(id);
+        }
+      }
+    }
+  }
+
   const findings: DoctorFinding[] = [];
-  for (const r of rows) {
+  for (const [key, st] of stats) {
     // "Most": more than half the records holding text in this field, and at least two.
-    if (r.hits < 2 || r.hits * 2 <= r.total) continue;
-    const decl = declared.get(r.key) ?? [];
-    if (decl.some((d) => d.type === "reference")) continue;
-    const on = decl.length > 0 ? decl.map((d) => d.tag) : topTypeHolding(db, r.key, scopeIds, allowedTags);
+    if (st.hits < 2 || st.hits * 2 <= st.total) continue;
+    const decl = declared.get(key) ?? [];
+    if (decl.some((d) => d.type === "reference" || d.hasEnum)) continue;
+    const on = decl.length > 0 ? decl.map((d) => d.tag) : topTypeHolding(db, key, scopeIds, allowedTags);
+    const targetTypes = sharedTargetTypes(db, st.targets, allowedTags);
+    const specParts = ['type: "reference"'];
+    if (targetTypes.length > 0) specParts.push(`target_tags: ${JSON.stringify(targetTypes)}`);
+    if (st.sawArray && !st.sawScalar) specParts.push('cardinality: "many"');
+    const fieldSpec = `{${specParts.join(", ")}}`;
     const call = on.length > 0
-      ? `manage-types {tag: "${on[0]}", fields: {"${r.key}": {type: "reference"}}}${on.length > 1 ? ` (and on ${on.slice(1).join(", ")})` : ""}`
-      : `manage-types {tag: <the type its records carry>, fields: {"${r.key}": {type: "reference"}}}`;
+      ? `manage-types {tag: "${on[0]}", fields: {"${key}": ${fieldSpec}}}${on.length > 1 ? ` (and on ${on.slice(1).join(", ")})` : ""}`
+      : `manage-types {tag: <the type its records carry>, fields: {"${key}": ${fieldSpec}}}`;
     findings.push({
       type: "declared_reference_gap",
       severity: "info",
-      subject: r.key,
-      detail: `field "${r.key}" names another record in ${r.hits} of ${plural(r.total, "record")} that hold text in it, but it isn't declared a reference${allowedTags ? " on any type this pass can see" : ""}, so the vault keeps it as plain text: it isn't a link, renames don't follow it, and near and backlinks don't see it.`,
+      subject: key,
+      detail: `field "${key}" names another record in ${st.hits} of ${plural(st.total, "record")} that hold text in it, but it isn't declared a reference${allowedTags ? " on any type this pass can see" : ""}, so the vault keeps it as plain text: it isn't a link, renames don't follow it, and near and backlinks don't see it.`,
       remedy: `If it points at records, declare it a reference: ${call}.`,
     });
   }

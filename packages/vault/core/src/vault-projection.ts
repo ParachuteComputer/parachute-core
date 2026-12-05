@@ -436,12 +436,11 @@ export const ROLE_LINE =
  * cheap model read the Getting Started note in none of 36 runs.
  */
 export const SHAPE_BLOCK =
-  "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
-  "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
-  "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body: " +
-  '`fields: {status: "reading", rating: 4, birthday: "1990-03-14"}`; a new type\'s first record sets each field\'s ' +
-  "kind. A one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` adds a field " +
-  "or a status value.";
+  "One record per thing, at `Folder/Title` (`Books/Piranesi`; dated: `Journal/2026-11-02`). A session, a visit or a " +
+  "workout is its own record. Several of a kind (books, people, tasks) share a type in `types`, with their facts in " +
+  '`fields` as well as the body: `{status: "reading", rating: 4}`; a new type\'s first record sets each field\'s kind. ' +
+  '`tags` are sparse labels, not the type\'s name. A field pointing to another record is `type: "reference"`. A ' +
+  "one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` changes them.";
 
 /** Names the server itself uses: not what the person keeps. */
 const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);

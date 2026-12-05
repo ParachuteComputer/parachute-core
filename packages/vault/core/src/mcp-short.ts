@@ -55,7 +55,7 @@ const LINKS = {
 
 /** A type's field options, in its own schema (0.9.2: an AI that doesn't ask for help still sees all of them). */
 const FIELD_SPEC =
-  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference", enum?, indexed?, default?, required?, strict?, cardinality?, target_tags?}}. reference: points at a record (target_tags: its types). required: should be set (refused only if strict). strict: refuse a wrong value. cardinality "many": a list.';
+  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference", enum?, indexed?, default?, required?, strict?, cardinality?, target_tags?}}. Record links use type "reference" (target_tags: types). cardinality "many": list; strict refuses bad values.';
 
 export const SHORT_TOOLS: Record<string, ShortTool> = {
   "query-notes": {
@@ -123,8 +123,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     inputSchema: obj({
       content: str(),
       path: str('e.g. "Projects/Alder"'),
-      tags: { type: "array", items: { type: "string" } },
-      types: { type: "array", items: { type: "string" }, description: "Types; land with the tags" },
+      tags: { type: "array", items: { type: "string" }, description: "Sparse cross-cutting labels (separate from the type name)" },
+      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields (what the note is)" },
       metadata: { type: "object" },
       links: LINKS,
       created_at: str("ISO timestamp, default now"),
@@ -365,19 +365,26 @@ export const REFUSES_UNKNOWN_PARAMS: ReadonlySet<string> = new Set([
  * instead (`refused` words the message so). Names starting with `_` and the
  * account door's `vault` are always allowed.
  */
-export function unknownParams(tool: string, params: Record<string, unknown>, accepted: readonly string[], refused = false): ParamProblem[] {
+export function unknownParams(
+  tool: string,
+  params: Record<string, unknown>,
+  accepted: readonly string[],
+  refused = false,
+  action?: string,
+): ParamProblem[] {
   const known = new Set(accepted);
   const out: ParamProblem[] = [];
+  const validList = refused ? ` Accepted parameters${action ? ` for action "${action}"` : ""}: ${accepted.join(", ")}.` : "";
   for (const key of Object.keys(params ?? {})) {
     if (known.has(key) || key === "vault" || key.startsWith("_")) continue;
     const alias = PARAM_ALIASES[tool]?.[key];
     const near = alias && known.has(alias) ? alias : [...known].map((k) => [k, distance(key, k)] as const).sort((a, b) => a[1] - b[1]).find(([, d]) => d <= 2)?.[0];
     const fix = near ? ` Did you mean \`${near}\`?` : "";
     out.push({
-      message: `${tool} has no parameter \`${key}\`${refused ? "." : ", so it was ignored."}${fix} ${HELP(tool)}`,
+      message: `${tool} has no parameter \`${key}\`${refused ? "." : ", so it was ignored."}${fix}${validList} ${HELP(tool)}`,
       error_type: "unknown_parameter",
       field: key,
-      hint: near ? `use ${near}` : `see vault-info {help: "${tool}"}`,
+      hint: near ? `use ${near}` : refused ? `accepted: ${accepted.join(", ")}` : `see vault-info {help: "${tool}"}`,
     });
   }
   return out;
@@ -409,12 +416,14 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change the vault's types and tags. \`action\`: update (default: create or change one; \`fields\` and \`parent_names\` make it a type), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (drop unused indexed columns), migrate {tag, field, transform} (change a field's values, e.g. before a retype); both a dry run unless \`apply: true\`.`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`tag\`/\`name\` or batch \`types\`), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (columns), migrate {tag, field, transform} (dry-run unless \`apply: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "rename", "merge", "delete", "prune", "migrate"] },
-        tag: str(),
-        kind: { type: "string", enum: ["type", "tag"], description: "type: has fields/parents; tag: a flat label" },
+        tag: str("Type or tag name"),
+        name: str("Alias for tag"),
+        types: { type: "array", items: { type: "object" }, description: "Batch update items" },
+        kind: { type: "string", enum: ["type", "tag"], description: "type (fields) or tag (label)" },
         description: str(),
         fields: { type: "object", description: FIELD_SPEC },
         parent_names: { type: "array", items: { type: "string" } },

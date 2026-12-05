@@ -300,7 +300,7 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Filters AND. \`type\` includes subtypes (\`event\` finds \`event/meeting\`); \`tag\` is a label. \`${FIELDS}\` operators work on any field (indexed is fastest; others warn \`scan\`).
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names its types (existing types or new names); \`tags\` adds labels. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names what the record is (structured kind with fields); \`tags\` holds sparse cross-cutting labels (separate from the type name). If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.

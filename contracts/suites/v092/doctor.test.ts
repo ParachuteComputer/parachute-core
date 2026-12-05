@@ -44,6 +44,24 @@ describe("0.9.2 doctor additions", () => {
     must(mine.some((x) => /reference/.test(said({ ...x, type: undefined }))), `the finding doesn't say to declare it a reference: ${said(mine).slice(0, 300)}`);
   });
 
+  test("doctor also finds declared_reference_gap when values match record display titles (T-581)", async () => {
+    const r = runId("drt");
+    const field = `owner_${runId("f")}`;
+    const personType = runId("person");
+    const taskType = runId("task");
+    const p1 = `Elena ${r}`;
+    const p2 = `Marcus ${r}`;
+    must((await writer.post("/records", { body: `# ${p1}`, path: `${r}/People/${p1}`, types: [personType] })).status === 201, "setup: person 1");
+    must((await writer.post("/records", { body: `# ${p2}`, path: `${r}/People/${p2}`, types: [personType] })).status === 201, "setup: person 2");
+    for (let i = 0; i < 4; i++) {
+      must((await writer.post("/records", { body: "x", path: `${r}/Tasks/${i}`, types: [taskType], fields: { [field]: i % 2 ? p1 : p2 } })).status === 201, "setup: task");
+    }
+    const doc = await api.get("/doctor");
+    const mine = findings(doc.body).filter((x) => x.type === "declared_reference_gap" && said(x).includes(field));
+    must(mine.length > 0, `doctor: no title-matched reference-gap finding for ${field}`);
+    must(mine.some((x) => said(x).includes(personType)), `the remedy should suggest target_tags with ${personType}: ${said(mine).slice(0, 300)}`);
+  });
+
   test("doctor finds two type names one letter apart", async () => {
     // One letter deleted, so neither name contains the other and a finding must name both.
     const base = `ledger${runId("n")}`;

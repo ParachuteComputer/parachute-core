@@ -1,12 +1,22 @@
 /**
- * What write access may do with types (T-476, 11-30; type-write.ts): widen, never narrow. A permission rule, so it is
- * pinned here case by case; the doors' contracts (contracts/suites/mcp/write-types.test.ts, compat/types-write-rest)
- * pin it end to end.
+ * What write access may do with types (T-476; widened T-581; type-write.ts): all lossless cross-AI schema evolution
+ * for an unscoped owner write connection; destructive / lossy / security-fence changes stay admin, and a member of a
+ * shared vault changes nothing. Pinned here case by case; the doors' contracts (contracts/suites/mcp/write-types.test.ts,
+ * compat/types-write-rest, door/grow.test.ts) pin it end to end.
  */
 import { describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
-import { writeTypeProblem, writeMaySetVaultDescription, stampTypeCreator, typeCreator } from "./type-write.js";
+import {
+  writeTypeProblem,
+  writeRenameProblem,
+  writeMergeProblem,
+  writeDeleteProblem,
+  writeMigrateProblem,
+  writeMaySetVaultDescription,
+  stampTypeCreator,
+  typeCreator,
+} from "./type-write.js";
 import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
 
 const me = { by: "u1", via: "mcp" };
@@ -14,11 +24,11 @@ const me = { by: "u1", via: "mcp" };
 function vault() {
   const db = new Database(":memory:");
   new SqliteStore(db);
-  // `book`: someone else's type, with a status list and a description.
+  // `book`: someone else's type (e.g. created by another AI), with a status list and a description.
   db.prepare("INSERT INTO tags (name, description, fields, kind, created_by, created_via) VALUES ('book', 'A book', ?, 'type', 'u2', 'api')")
     .run(JSON.stringify({ status: { type: "string", enum: ["to-read", "reading", "read"] }, rating: { type: "string" } }));
-  // `topic`: a plain tag one record carries; `idle`: a plain tag none does; `capture`: the app's own.
-  for (const t of ["topic", "idle", "capture"]) db.prepare("INSERT INTO tags (name, kind) VALUES (?, 'tag')").run(t);
+  // `topic`: a plain tag one record carries; `idle`: a plain tag none does; `capture` & `guide`: reserved names.
+  for (const t of ["topic", "idle", "capture", "guide"]) db.prepare("INSERT INTO tags (name, kind) VALUES (?, 'tag')").run(t);
   db.prepare("INSERT INTO notes (id, content, created_at) VALUES ('n1', 'x', '2026-11-30')").run();
   db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'topic')").run();
   db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'capture')").run();
@@ -26,46 +36,122 @@ function vault() {
 }
 const may = (change: Record<string, unknown>, name = "book") => writeTypeProblem(vault(), name, change, me, false);
 
-describe("write may widen a type it didn't make", () => {
-  it("add a field", () => expect(may({ fields: { pages: { type: "number" } } })).toBeNull());
+describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
+  it("add a field to any type", () => expect(may({ fields: { pages: { type: "number" } } })).toBeNull());
   it("add values to a list, keeping every value", () =>
     expect(may({ fields: { status: { type: "string", enum: ["to-read", "reading", "read", "abandoned"] } } })).toBeNull());
-  it("give a description only when there is none", () => {
+  it("edit a type's description across AIs (not limited to creator)", () => {
     expect(may({ description: "A book" })).toBeNull();
-    expect(may({ description: "Something else" })?.needsAdmin).toBe(true);
+    expect(may({ description: "Books and monographs" })).toBeNull();
   });
-  it("make a plain tag in use a type, with no fields", () => {
+  it("edit a field's description across AIs", () => {
+    expect(may({ fields: { rating: { type: "string", description: "1 to 5 stars" } } })).toBeNull();
+  });
+  it("set/update parent_names across AIs (except protected parents)", () => {
+    expect(may({ parent_names: ["media"] })).toBeNull();
+    expect(may({ parent_names: null })).toBeNull();
+    expect(may({ parent_names: ["_default"] })?.needsAdmin).toBe(true);
+    expect(may({ parent_names: ["skill"] })?.needsAdmin).toBe(true);
+  });
+  it("promote a plain tag to a type (with or without non-binding fields), except reserved vault names", () => {
     expect(may({ kind: "type" }, "topic")).toBeNull();
     expect(may({ kind: "type", fields: {} }, "topic")).toBeNull();
+    expect(may({ kind: "type", fields: { summary: { type: "string" } } }, "topic")).toBeNull();
+    expect(may({ kind: "type" }, "idle")).toBeNull();
+    expect(may({ kind: "type" }, "capture")?.needsAdmin).toBe(true);
+    expect(may({ kind: "type" }, "guide")?.needsAdmin).toBe(true);
+    expect(may({ fields: { a: { type: "string" } } }, "topic")?.needsAdmin).toBe(true);
+  });
+  it("drop an unused enum value (0 records carry it), but refuse dropping an in-use enum value", () => {
+    const db = vault();
+    db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b1', 'Books/A', 'x', ?, '2026-12-01')")
+      .run(JSON.stringify({ status: "reading" }));
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book')").run();
+    // "to-read" is unused -> allowed to drop
+    expect(writeTypeProblem(db, "book", { fields: { status: { type: "string", enum: ["reading", "read"] } } }, me, false)).toBeNull();
+    // "reading" is in use -> stays admin
+    const used = writeTypeProblem(db, "book", { fields: { status: { type: "string", enum: ["to-read", "read"] } } }, me, false);
+    expect(used?.needsAdmin).toBe(true);
+    expect(used?.message).toContain('"reading"');
+    expect(used?.message).toMatch(/migrate/);
+  });
+  it("lossless field type conversion succeeds when every existing non-null value matches or resolves", () => {
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind) VALUES ('client', 'type')").run();
+    db.prepare("INSERT INTO notes (id, path, content, created_at) VALUES ('c1', 'Clients/Elena Ruiz', '# Elena Ruiz', '2026-12-01')").run();
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('c1', 'client')").run();
+    db.prepare("INSERT INTO tags (name, fields, kind) VALUES ('invoice', ?, 'type')")
+      .run(JSON.stringify({ client: { type: "string" }, issued: { type: "string" }, score: { type: "number" } }));
+    db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('inv1', 'Invoices/1', 'x', ?, '2026-12-01')")
+      .run(JSON.stringify({ client: "Elena Ruiz", issued: "2026-12-01", score: 5 }));
+    db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('inv2', 'Invoices/2', 'x', ?, '2026-12-01')")
+      .run(JSON.stringify({ client: null, issued: "2026-12-02", score: 4 }));
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('inv1', 'invoice'), ('inv2', 'invoice')").run();
+    // string -> reference (with target_tags) when every non-null value resolves to a client
+    expect(writeTypeProblem(db, "invoice", { fields: { client: { type: "reference", target_tags: ["client"] } } }, me, false)).toBeNull();
+    // string -> date when every non-null value is an ISO date
+    expect(writeTypeProblem(db, "invoice", { fields: { issued: { type: "date" } } }, me, false)).toBeNull();
+    // number -> integer when every non-null value is an integer
+    expect(writeTypeProblem(db, "invoice", { fields: { score: { type: "integer" } } }, me, false)).toBeNull();
+  });
+  it("lossy field type conversion stays admin, naming non-matching values and pointing to migrate", () => {
+    const db = vault();
+    db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b1', 'Books/A', 'x', ?, '2026-12-01')")
+      .run(JSON.stringify({ rating: "4 stars" }));
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book')").run();
+    const r = writeTypeProblem(db, "book", { fields: { rating: { type: "number" } } }, me, false);
+    expect(r?.needsAdmin).toBe(true);
+    expect(r?.message).toMatch(/kind of the field "rating"/);
+    expect(r?.message).toContain('"4 stars"');
+    expect(r?.message).toMatch(/migrate/);
+    // string -> reference with an unresolved value
+    const refBad = writeTypeProblem(db, "book", { fields: { rating: { type: "reference" } } }, me, false);
+    expect(refBad?.needsAdmin).toBe(true);
+    expect(refBad?.message).toContain('"4 stars"');
+    expect(refBad?.message).toMatch(/not found|resolve/);
+  });
+  it("rename, merge, migrate, and empty delete succeed for owner write; non-empty delete and protected targets stay admin", () => {
+    const db = vault();
+    expect(writeRenameProblem(db, "book", "volume", me, false)).toBeNull();
+    expect(writeRenameProblem(db, "skill", "other", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "_default", "other", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["topic"], "book", me, false)).toBeNull();
+    expect(writeMergeProblem(db, ["topic"], "skill", me, false)?.needsAdmin).toBe(true);
+    // Empty unused type/tag -> allowed
+    expect(writeDeleteProblem(db, "idle", me, false)).toBeNull();
+    // Non-empty type/tag -> stays admin, explaining record history
+    const delUsed = writeDeleteProblem(db, "topic", me, false);
+    expect(delUsed?.needsAdmin).toBe(true);
+    expect(delUsed?.message).toMatch(/record history/);
+    // Empty tag named as a parent -> stays admin
+    db.prepare("INSERT INTO tags (name, parent_names, kind) VALUES ('child', '[\"idle\"]', 'type')").run();
+    expect(writeDeleteProblem(db, "idle", me, false)?.needsAdmin).toBe(true);
+    // Migrate lossless transform -> allowed; protected field or overwrite -> admin
+    expect(writeMigrateProblem(db, "book", { field: "rating", transform: { kind: "to_int" } }, me, false)).toBeNull();
+    expect(writeMigrateProblem(db, "book", { field: "published", transform: { kind: "to_boolean" } }, me, false)?.needsAdmin).toBe(true);
+    expect(writeMigrateProblem(db, "book", { field: "rating", transform: { kind: "remap", map: { a: null } } }, me, false)?.needsAdmin).toBe(true);
+    expect(writeMigrateProblem(db, "skill", { field: "priority", transform: { kind: "to_int" } }, me, false)?.needsAdmin).toBe(true);
   });
 });
 
-describe("narrowing stays admin", () => {
-  it("drop a value from a list", () =>
-    expect(may({ fields: { status: { type: "string", enum: ["to-read", "read", "abandoned"] } } })?.message).toMatch(/Removing a value/));
-  it("change a field's kind, and the refusal says how to correct it", () => {
-    const r = may({ fields: { rating: { type: "number" } } });
-    expect(r?.needsAdmin).toBe(true);
-    expect(r?.message).toMatch(/kind of the field "rating"/);
-    expect(r?.message).toMatch(/connection with admin converts the values/);
-  });
-  it("change anything else about a field (a partial definition included)", () => {
+describe("narrowing and destructive operations stay admin", () => {
+  it("partial field definition dropping type or changing strict/indexed/required/default/cardinality stays admin", () => {
     expect(may({ fields: { status: { enum: ["to-read", "reading", "read", "x"] } } })?.needsAdmin).toBe(true);
-    expect(may({ fields: { rating: { type: "string", description: "stars" } } })?.needsAdmin).toBe(true);
+    expect(may({ fields: { rating: { type: "string", indexed: true } } })?.needsAdmin).toBe(true);
+    expect(may({ fields: { rating: { type: "string", strict: true } } })?.needsAdmin).toBe(true);
   });
   it("add a field that binds records already there", () => {
     for (const extra of [{ required: true }, { strict: true }, { indexed: true }]) {
       expect(may({ fields: { pages: { type: "number", ...extra } } })?.needsAdmin).toBe(true);
     }
   });
-  it("a plain tag: with fields, unused, or the app's own", () => {
-    expect(may({ kind: "type", fields: { a: { type: "string" } } }, "topic")?.message).toMatch(/second call/);
-    expect(may({ kind: "type" }, "idle")?.needsAdmin).toBe(true);
-    expect(may({ kind: "type" }, "capture")?.needsAdmin).toBe(true);
-    expect(may({ fields: { a: { type: "string" } } }, "topic")?.needsAdmin).toBe(true);
+  it("a tag-scoped writer gets none of it", () => {
+    expect(writeTypeProblem(vault(), "book", { fields: { pages: { type: "number" } } }, me, true)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(vault(), "book", "vol", me, true)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(vault(), ["topic"], "book", me, true)?.needsAdmin).toBe(true);
+    expect(writeDeleteProblem(vault(), "idle", me, true)?.needsAdmin).toBe(true);
+    expect(writeMigrateProblem(vault(), "book", { field: "rating", transform: { kind: "to_string" } }, me, true)?.needsAdmin).toBe(true);
   });
-  it("a tag-scoped writer gets none of it", () =>
-    expect(writeTypeProblem(vault(), "book", { fields: { pages: { type: "number" } } }, me, true)?.needsAdmin).toBe(true));
 });
 
 describe("review round 1: nothing write adds may bind or expose the person's records", () => {
@@ -92,11 +178,17 @@ describe("review round 1: nothing write adds may bind or expose the person's rec
     expect(writeTypeProblem(db, "book", { fields: { due: { type: "date", indexed: true } } }, me, false)).toBeNull();
     expect(writeTypeProblem(db, "book", { fields: { other: { type: "date", indexed: true } } }, me, false)?.needsAdmin).toBe(true);
   });
-  it("its own type: it may give a text field a first list; on another's type it may not", () => {
+  it("adding a first enum succeeds when all existing values conform (or on own non-strict field), and refuses when existing values fall outside", () => {
     const db = vault();
     db.prepare("INSERT INTO tags (name, fields, kind, created_by, created_via) VALUES ('film', ?, 'type', 'u1', 'mcp')").run(JSON.stringify({ status: { type: "string" } }));
     expect(writeTypeProblem(db, "film", { fields: { status: { type: "string", enum: ["want", "seen"] } } }, me, false)).toBeNull();
-    expect(may({ fields: { rating: { type: "string", enum: ["1", "2"] } } })?.needsAdmin).toBe(true);
+    // On another's type with no conflicting records: lossless -> allowed
+    expect(writeTypeProblem(db, "book", { fields: { rating: { type: "string", enum: ["1", "2"] } } }, me, false)).toBeNull();
+    // With a record holding "5" outside ["1", "2"]: stays admin
+    db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b2', 'Books/B', 'x', ?, '2026-12-01')")
+      .run(JSON.stringify({ rating: "5" }));
+    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b2', 'book')").run();
+    expect(writeTypeProblem(db, "book", { fields: { rating: { type: "string", enum: ["1", "2"] } } }, me, false)?.needsAdmin).toBe(true);
   });
   it("a field named like an Object property is a new field, and a #-name is the same name", () => {
     expect(may({ fields: { constructor: { type: "string" } } })).toBeNull();
@@ -125,7 +217,6 @@ describe("the vault's description", () => {
   it("the starter text a new or imported vault is given counts as none", () => {
     expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "A reading list")).toBe(true);
     expect(writeMaySetVaultDescription(IMPORTED_VAULT_DESCRIPTION, "A reading list")).toBe(true);
-    // Earlier wordings (before T-476 docs-pointer and before write-may-replace), which existing vaults may still carry
     expect(
       writeMaySetVaultDescription(
         'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
@@ -156,13 +247,14 @@ describe("the vault's description", () => {
 describe("a member changes nothing about the vault's shape", () => {
   const bo = { by: "u9", via: "key:parachute", member: true };
   const asBo = (change: Record<string, unknown>, name = "book") => writeTypeProblem(vault(), name, change, bo, false);
-  it("no new type, no field on a type, no description, no tag made a type: everything write may do is refused", () => {
+  it("no new type, no field on a type, no description, no tag made a type, no rename/merge/delete/migrate: everything write may do is refused", () => {
     for (const [change, name] of [
       [{ fields: { x: { type: "string" } } }, "film"],
       [{}, "film"],
       [{ fields: { pages: { type: "number" } } }, "book"],
       [{ fields: { status: { type: "string", enum: ["to-read", "reading", "read", "abandoned"] } } }, "book"],
       [{ description: "A book" }, "book"],
+      [{ parent_names: ["media"] }, "book"],
       [{ kind: "type" }, "topic"],
       [{ fields: { x: { type: "string", required: true, strict: true } } }, "applet"],
     ] as const) {
@@ -172,6 +264,10 @@ describe("a member changes nothing about the vault's shape", () => {
       // and the same change by the owner's own connection passes (so the refusal is the member's, not the change's)
       if (name !== "applet") expect(writeTypeProblem(vault(), name, change, me, false)).toBeNull();
     }
+    expect(writeRenameProblem(vault(), "book", "vol", bo, false)).toMatchObject({ needsAdmin: true, member: true });
+    expect(writeMergeProblem(vault(), ["topic"], "book", bo, false)).toMatchObject({ needsAdmin: true, member: true });
+    expect(writeDeleteProblem(vault(), "idle", bo, false)).toMatchObject({ needsAdmin: true, member: true });
+    expect(writeMigrateProblem(vault(), "book", { field: "rating", transform: { kind: "to_string" } }, bo, false)).toMatchObject({ needsAdmin: true, member: true });
   });
   it("a type the member's own stamp made before this rule is no longer theirs to extend", () => {
     const db = vault();
@@ -193,5 +289,4 @@ describe("the vault's description on a shared vault", () => {
     expect(writeMaySetVaultDescription(null, "x", { member: false })).toBe(true);
     expect(writeMaySetVaultDescription("Set by who knows", "Mine again", { member: false })).toBe(false);
   });
-
 });

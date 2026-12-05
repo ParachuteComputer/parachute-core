@@ -220,7 +220,21 @@ import {
 // usage.ts imports `assetsDir` from config.ts (neutral ground), so this import
 // of invalidateUsageCache does NOT form a cycle — routes.ts → usage.ts only.
 import { invalidateUsageCache } from "./usage.ts";
-import { MEMBER_HINT, stampTypeCreator, typeIsUndefined, writeTypeProblem, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY, type TypeChange } from "../core/src/type-write.ts";
+import {
+  MEMBER_HINT,
+  stampTypeCreator,
+  typeIsUndefined,
+  writeDeleteProblem,
+  writeMaySetVaultDescription,
+  writeMergeProblem,
+  writeMigrateProblem,
+  writeRenameProblem,
+  writeTypeProblem,
+  VAULT_DESCRIPTION_MEMBER,
+  VAULT_DESCRIPTION_WRITE_MAY,
+  type TypeChange,
+  type TypeRefusal,
+} from "../core/src/type-write.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
 // that import it from this module — mirror-deps, mirror-routes, server,
@@ -1139,16 +1153,40 @@ function linkOptFor(db: Database, tagScope: TagScopeCtx): { linkVisible?: (noteI
   return linkVisible ? { linkVisible } : {};
 }
 
+function typeWriteRefusal(problem: TypeRefusal): Response {
+  if (problem.member) {
+    return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
+  }
+  return problem.needsAdmin
+    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
+    : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
+}
+
 /**
  * Scope gap 6: the 409 for a tag change that alters who sees what, unless the
  * request says `?force=true` (src/tag-change-guard.ts). Null: go ahead.
+ * For write-only callers (`typeWriteOnly`), `force=true` never bypasses a fence:
+ * hitting a scoped key, private_tags, or published tag requires admin (403).
  */
-function tagChangeGuard(store: Store, url: URL, change: TagChange, tagScope: TagScopeCtx): Response | null {
-  if (forceFlag(url.searchParams.get("force"))) return null;
+function tagChangeGuard(store: Store, url: URL, change: TagChange, tagScope: TagScopeCtx, typeWriteOnly = false): Response | null {
+  if (!typeWriteOnly && forceFlag(url.searchParams.get("force"))) return null;
   const vaultName = getVaultNameForStore(store);
   if (!vaultName) return null; // a store outside the daemon (tests) has no keys or vault.yaml
   const refusal = tagChangeRefusal(vaultName, store, change, { scoped: tagScope.raw !== null });
-  return refusal ? json(refusal, 409) : null;
+  if (!refusal) return null;
+  if (typeWriteOnly) {
+    return json(
+      {
+        ...refusal,
+        error: "Forbidden",
+        error_type: "insufficient_scope",
+        required_scope: "vault:admin",
+        message: `This change needs admin. ${String(refusal.message).replace(/Check them[\s\S]*$/, "Overriding key tag-scopes, private_tags, or the published tag with force requires admin.")}`,
+      },
+      403,
+    );
+  }
+  return json(refusal, 409);
 }
 
 function ambiguityVisibilityFor(
@@ -4088,6 +4126,11 @@ export async function handleTags(
     if (typeof target !== "string" || target.length === 0) {
       return json({ error: "target must be a non-empty string", error_type: "invalid_request", field: "target" }, 400);
     }
+    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeMergeProblem(store.db, sources, target, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     // Tag-scope: every source AND the target must be inside the allowlist.
     // A merge that pulls notes out of a token's scope (or pushes notes into
     // it) is a privilege escalation; refuse the whole op.
@@ -4120,7 +4163,7 @@ export async function handleTags(
       );
     }
     // Scope gap 6: merging moves notes out of the sources' reach and into the target's.
-    const mergeRefusal = tagChangeGuard(store, url, { kind: "merge", sources: sources as string[], target }, tagScope);
+    const mergeRefusal = tagChangeGuard(store, url, { kind: "merge", sources: sources as string[], target }, tagScope, writeCtx.typeWriteOnly === true);
     if (mergeRefusal) return mergeRefusal;
     // T-476: never a type's records into skills (core skills.ts).
     const mergeRelabel = skillRelabel.refusal(() => skillRelabel.merge(store.db, sources, target));
@@ -4140,13 +4183,18 @@ export async function handleTags(
     if (typeof newName !== "string" || newName.length === 0) {
       return json({ error: "new_name must be a non-empty string", error_type: "invalid_request", field: "new_name" }, 400);
     }
+    const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+    if (writeCtx.typeWriteOnly) {
+      const problem = writeRenameProblem(store.db, oldName, newName, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     if (tagScope.allowed && (!tagScope.allowed.has(oldName) || !tagScope.allowed.has(newName))) {
       return tagScopeForbidden(tagScope.raw ?? []);
     }
     // Scope gap 6: renaming a name a live key's scope, private_tags or the
     // published tag uses changes who sees what; it needs `?force=true`.
     // (The vault#240 cascade rewrites only the vault's own legacy tokens table.)
-    const renameRefusal = tagChangeGuard(store, url, { kind: "rename", from: oldName, to: newName }, tagScope);
+    const renameRefusal = tagChangeGuard(store, url, { kind: "rename", from: oldName, to: newName }, tagScope, writeCtx.typeWriteOnly === true);
     if (renameRefusal) return renameRefusal;
     // Vault#240: rename now cascades to tokens.scoped_tags (and every
     // other surface). The old fail-closed token-reference check has been
@@ -4192,6 +4240,11 @@ export async function handleTags(
     if (tagScope.allowed) return tagScopeForbidden(tagScope.raw ?? []);
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    if (writeCtx.typeWriteOnly) {
+      const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+      const problem = writeMigrateProblem(store.db, mTag, body, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     try {
       const plan = await runMigrateRequest(store, mTag, body, {
         actor: writeCtx.actor ?? null,
@@ -4355,12 +4408,7 @@ export async function handleTags(
         if ((body as Record<string, unknown>)[k] !== undefined) change[k] = (body as Record<string, unknown>)[k];
       }
       const problem = writeTypeProblem(store.db, putTagName, change, typeWriter, tagScope.allowed !== null);
-      if (problem) {
-        if (problem.member) return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
-        return problem.needsAdmin
-          ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
-          : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
-      }
+      if (problem) return typeWriteRefusal(problem);
     }
     const typeWasUndefined = typeIsUndefined(store.db, putTagName);
 
@@ -4415,7 +4463,7 @@ export async function handleTags(
         return tagScopeForbidden(tagScope.raw);
       }
       if (parentsChange(store, putTagName, parents)) {
-        const reparentRefusal = tagChangeGuard(store, url, { kind: "reparent", tag: putTagName, parents }, tagScope);
+        const reparentRefusal = tagChangeGuard(store, url, { kind: "reparent", tag: putTagName, parents }, tagScope, writeCtx.typeWriteOnly === true);
         if (reparentRefusal) return reparentRefusal;
       }
     }
@@ -4606,6 +4654,11 @@ export async function handleTags(
 
   // DELETE /tags/:name — delete tag + identity row + remove from all notes
   if (req.method === "DELETE") {
+    if (writeCtx.typeWriteOnly) {
+      const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
+      const problem = writeDeleteProblem(store.db, tagName, typeWriter, tagScope.allowed !== null);
+      if (problem) return typeWriteRefusal(problem);
+    }
     if (tagScope.allowed && !tagScope.allowed.has(tagName)) {
       return tagScopeForbidden(tagScope.raw ?? []);
     }
@@ -4631,7 +4684,7 @@ export async function handleTags(
     // (vault#552). Query params, not a DELETE body, so the flag is visible
     // in access logs and works with any HTTP client without body support.
     // Scope gap 6: deleting a name a key, private_tags or the published tag uses.
-    const deleteRefusal = tagChangeGuard(store, url, { kind: "delete", tag: tagName }, tagScope);
+    const deleteRefusal = tagChangeGuard(store, url, { kind: "delete", tag: tagName }, tagScope, writeCtx.typeWriteOnly === true);
     if (deleteRefusal) return deleteRefusal;
     const cascade = parseBool(parseQuery(url, "cascade"), false);
     const detach = parseBool(parseQuery(url, "detach"), false);
