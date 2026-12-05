@@ -218,7 +218,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
 
   const token = byName.get("manage-token");
   if (token) {
-    out.push({ ...token, name: "manage-keys", description: token.description.replace('vault-info {help: "manage-token"}', 'vault-info {help: "manage-keys"}') });
+    out.push({ ...token, name: "manage-keys" });
   }
 
   const query = byName.get("query-notes");

@@ -152,6 +152,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   unknown_tag: "fix/unknown-type#no-type-by-that-name",
   applet_manifest: "build/make-an-applet",
   applet_id_taken: "build/make-an-applet",
+  invalid_applet_access: "build/make-an-applet",
   tag_kind: "fix/unknown-type#a-tag-not-a-type",
   schema_validation: "fix/unknown-type#a-field-doesnt-fit",
   retype_conflict: "fix/unknown-type#a-field-doesnt-fit",

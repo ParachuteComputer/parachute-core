@@ -1546,7 +1546,7 @@ function buildManageTokenTool(
     description:
       "Mint, list or revoke short-lived keys for this vault. mint: `scope` (e.g. \"vault:" + vaultName + ":read\"), " +
       "`ttl_seconds` (default 900, max 3600, or 90 days with `long_lived: true`), `name`, `description`. revoke: `name` or `jti`. " +
-      "Minted keys can't exceed yours. Every parameter: vault-info {help: \"manage-token\"}.",
+      "Minted keys can't exceed yours.",
     inputSchema: {
       type: "object",
       properties: {

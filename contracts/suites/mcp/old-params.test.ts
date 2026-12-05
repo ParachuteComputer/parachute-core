@@ -2,7 +2,7 @@
 // 0.9's tool list is short (mcp/budget: query-records under 1,500 tokens), so 28 parameters 0.8 listed are no longer
 // in it: 25 on query-notes and the three history-paging ones on doctor. The 2026-11-11 shadow (0.8 twin vs 0.9 on a
 // copy of a real home) flagged each one. They are not dropped: each is in the tool's full reference
-// (vault-info {help}), the short description says where to find them, and each is honoured, on query-notes (a
+// (vault-info {help}, which vault-info's own description names), and each is honoured, on query-notes (a
 // connector made on 0.8) and on query-records (a new chat) alike. changes-0.9.json says so in one row per tool.
 // Each check below is a call whose answer changes when the parameter is honoured, so a 0.9 that ignored or refused
 // one goes red. Made-up notes only.
