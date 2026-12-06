@@ -340,6 +340,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // T-476: the skill type's fields and defaults land on every skill (instructions every connected AI may follow).
   if (hasSkillType([name])) return needs(`Defining "${name}", the skill type,`);
   if (isSkillTypeName(db, name)) return needs(`Changing "${name}", a skill type,`);
+  // T-576 (P2-4): the app's and the vault's own types bind the records the app writes later, so nobody having defined
+  // one yet (no row, or a bare row: no fields, no maker) is no opening for write. Judged before the undefined branch
+  // below, which would otherwise let write define one, binding fields and all. A defined one takes a plain new field
+  // (below), as the contract says.
+  if (reservedName(name) && typeIsUndefined(db, name)) return needs(`Defining "${name}", a type the vault keeps for itself,`);
   if (Array.isArray(change.parent_names)) {
     for (const rawParent of change.parent_names) {
       if (typeof rawParent !== "string") return malformed("parent_names must be an array of tag name strings.");
@@ -376,7 +381,8 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   // A field binds when it can refuse or fill records already there or to come: required, strict, a default, a new
   // index. Write may bind only a type it made (or one nobody defined) whose records are all its own, and that no other
   // type names as a parent. Else a promoted tag, or a type the person's records carry, would take the person's records.
-  const mayBind = (undefinedType || own) && !parent && !othersRecords(db, name, writer);
+  // Never on a type the vault keeps for itself: its records are the app's (T-576).
+  const mayBind = (undefinedType || own) && !parent && !reservedName(name) && !othersRecords(db, name, writer);
   const bindingProblem = (fields: Record<string, unknown>): TypeRefusal | null => {
     if (mayBind) return null;
     for (const [field, spec] of Object.entries(fields)) {

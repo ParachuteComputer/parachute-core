@@ -59,7 +59,10 @@ types that single connection created):
    `schema_validation`); an admin's migrate still writes through a strict field and logs it. It never reaches a record
    that carries a skill or a type the vault keeps for itself. A type the vault keeps for itself (`applet`, `view`, …)
    takes a new field from write, as before, and nothing else: no delete, no rename away, no parents, no new description, no
-   change to a field it has, and it is never anyone's parent.
+   change to a field it has, no field that binds (`required`, `strict`, a `default`, a new index), and it is never anyone's
+   parent. One nobody has defined yet (no row, or a bare row: no fields, no maker) is not write's to define at all (T-576):
+   its records are the ones the app writes later. `theme` is not one of these names: the app keeps a person's look in its
+   own settings, and anything the vault keeps for itself starts with `parachute`, so `theme` is a person's own type.
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
