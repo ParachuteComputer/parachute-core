@@ -215,7 +215,10 @@ export function tagChangeGuard(store: Hierarchy, change: TagChange, source: TagH
       error: "Forbidden",
       error_type: "insufficient_scope",
       required_scope: scope,
-      message: `This change needs admin (the '${scope}' scope). ${String(refusal.message).replace(/(?:Check them|Repeat with force)[\s\S]*$/, "Only admin may override key tag-scopes, private_tags or the published tag, with force.")}`,
+      // A scoped pass's refusal names nothing (above), so it gets its own words; neither is told to repeat with force.
+      message: caller.scoped
+        ? `This change needs admin (the '${scope}' scope): a pass limited to tags can't rename, merge, delete or re-parent a tag, since that may change what other keys or settings reach.`
+        : `This change needs admin (the '${scope}' scope). ${String(refusal.message).replace(/Check them[\s\S]*$/, "Only admin may override key tag-scopes, private_tags or the published tag, with force.")}`,
       hint: "ask the vault owner to make this change, or to connect this AI with admin",
     },
   };

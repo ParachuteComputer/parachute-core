@@ -76,10 +76,10 @@ import { consumeFirstClientAutoApproveWindow } from "./hub-settings.ts";
 import { VAULT_VERBS, inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  MemberAdminError,
   REFRESH_GRACE_MS,
   RefreshTokenInsertError,
   type RefreshTokenRow,
-  MemberAdminError,
   VaultNameReservedError,
   findRefreshToken,
   findTokenRowByJti,

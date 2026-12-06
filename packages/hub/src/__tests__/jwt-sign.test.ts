@@ -837,6 +837,7 @@ describe("signAccessToken: the member claim", () => {
       approveClient(db, client.clientId);
       const refresh = signRefreshToken(db, { artifactGeneration: () => 0, jti: "bo-access-1", userId: bo.id, clientId: client.clientId, scopes: ["vault:shared:admin"] });
       db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES (?, 'shared', 'member', ?)").run(bo.id, new Date().toISOString());
+      const tokensBefore = JSON.stringify(db.query("SELECT * FROM tokens ORDER BY jti").all());
       const res = await handleToken(
         db,
         new Request("https://hub.example/oauth/token", {
@@ -849,6 +850,8 @@ describe("signAccessToken: the member claim", () => {
       expect(res.status).toBe(400);
       expect(body).toMatchObject({ error: "invalid_grant" });
       expect(body.error_description).toMatch(/member.*admin/);
+      // nothing minted, rotated or revoked
+      expect(JSON.stringify(db.query("SELECT * FROM tokens ORDER BY jti").all())).toBe(tokensBefore);
     } finally {
       cleanup();
     }
