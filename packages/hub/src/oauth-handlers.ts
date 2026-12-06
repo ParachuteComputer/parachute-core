@@ -79,6 +79,7 @@ import {
   REFRESH_GRACE_MS,
   RefreshTokenInsertError,
   type RefreshTokenRow,
+  MemberAdminError,
   VaultNameReservedError,
   findRefreshToken,
   findTokenRowByJti,
@@ -3316,7 +3317,7 @@ async function handleTokenAuthorizationCode(
       services,
     });
   } catch (err) {
-    if (err instanceof VaultNameReservedError || err instanceof GrantChangedError)
+    if (err instanceof VaultNameReservedError || err instanceof GrantChangedError || err instanceof MemberAdminError)
       return jsonResponse({ error: "invalid_grant", error_description: err.message }, 400);
     throw err;
   }
@@ -3585,7 +3586,7 @@ async function rotateAndRespond(
       services,
     });
   } catch (err) {
-    if (err instanceof VaultNameReservedError)
+    if (err instanceof VaultNameReservedError || err instanceof MemberAdminError)
       return jsonResponse({ error: "invalid_grant", error_description: err.message }, 400);
     throw err;
   }

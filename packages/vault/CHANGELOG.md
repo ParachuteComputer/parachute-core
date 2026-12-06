@@ -20,7 +20,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **Owner write defines no type the vault keeps for itself (T-576).** `applet`, `view`, `capture`, `component`,
   `publish`, `parachute…`, `guide` and names under them: one nobody has defined yet (no row, or a bare one) is admin's
   to define, and write never adds a binding field (`required`, `strict`, a `default`, a new index) to one. A defined
-  one still takes a plain new field. `theme` is not one of these names.
+  one still takes a plain new field. `theme` is not one of these names. A record under `guide/…` no longer declares
+  its type's fields either (only `guide` itself was kept out).
 
 ### Changed
 - **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no

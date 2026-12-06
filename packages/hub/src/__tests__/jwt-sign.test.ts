@@ -3,9 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeJwt, decodeProtectedHeader } from "jose";
+import { approveClient, registerClient } from "../clients.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { handleToken } from "../oauth-handlers.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  MemberAdminError,
   REFRESH_TOKEN_TTL_MS,
   RefreshTokenInsertError,
   TokenMintPrincipalGoneError,
@@ -813,11 +816,39 @@ describe("signAccessToken: the member claim", () => {
       db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES ('bo-id', 'shared', 'member', ?)").run(new Date().toISOString());
       const mint = (scopes: string[], vaultScope?: string[]) =>
         signAccessToken(db, { ...base, sub: "bo-id", scopes, ...(vaultScope ? { vaultScope } : {}) });
+      await expect(mint(["vault:shared:admin"])).rejects.toBeInstanceOf(MemberAdminError);
       await expect(mint(["vault:shared:admin"])).rejects.toThrow(/member.*admin/);
       await expect(mint(["vault:shared:write", "vault:shared:admin"])).rejects.toThrow(/member.*admin/);
       await expect(mint(["vault:admin"], ["shared"])).rejects.toThrow(/member.*admin/);
       // admin of a vault the member owns, beside a member write: signed
       expect(decodeJwt((await mint(["vault:shared:write", "vault:bos-own:admin"])).token).member).toEqual(["shared"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  // A refresh grant from before the person was made a member (it holds the vault's admin): the refresh is told to
+  // authorize again (invalid_grant), not a 500.
+  test("refreshing an admin grant of someone now a member answers invalid_grant", async () => {
+    const { db, cleanup } = makeDb();
+    try {
+      const bo = await createUser(db, "bo", "correct horse battery staple");
+      const client = registerClient(db, { redirectUris: ["https://client.example/cb"] }).client;
+      approveClient(db, client.clientId);
+      const refresh = signRefreshToken(db, { artifactGeneration: () => 0, jti: "bo-access-1", userId: bo.id, clientId: client.clientId, scopes: ["vault:shared:admin"] });
+      db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES (?, 'shared', 'member', ?)").run(bo.id, new Date().toISOString());
+      const res = await handleToken(
+        db,
+        new Request("https://hub.example/oauth/token", {
+          method: "POST",
+          body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh.token, client_id: client.clientId }),
+        }),
+        { issuer: "https://hub.example", loadServicesManifest: () => ({ services: [] }) },
+      );
+      const body = (await res.json()) as { error: string; error_description: string };
+      expect(res.status).toBe(400);
+      expect(body).toMatchObject({ error: "invalid_grant" });
+      expect(body.error_description).toMatch(/member.*admin/);
     } finally {
       cleanup();
     }

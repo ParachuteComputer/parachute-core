@@ -215,7 +215,7 @@ export function tagChangeGuard(store: Hierarchy, change: TagChange, source: TagH
       error: "Forbidden",
       error_type: "insufficient_scope",
       required_scope: scope,
-      message: `This change needs admin (the '${scope}' scope). ${String(refusal.message).replace(/Check them[\s\S]*$/, "Only admin may override key tag-scopes, private_tags or the published tag, with force.")}`,
+      message: `This change needs admin (the '${scope}' scope). ${String(refusal.message).replace(/(?:Check them|Repeat with force)[\s\S]*$/, "Only admin may override key tag-scopes, private_tags or the published tag, with force.")}`,
       hint: "ask the vault owner to make this change, or to connect this AI with admin",
     },
   };

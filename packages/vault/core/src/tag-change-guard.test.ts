@@ -54,6 +54,10 @@ describe("tagChangeGuard", () => {
     expect(r?.status).toBe(409);
     expect(JSON.stringify(r?.body)).not.toMatch(/family-ipad|secret|kept/);
     expect(tagChangeGuard(store, { kind: "rename", from: "free", to: "free2" }, holders, { ...admin, scoped: true, force: true })).toBeNull();
+    // a tag-scoped write pass: refused 403, and not told to repeat with force, which can't pass for it
+    const w = tagChangeGuard(store, { kind: "rename", from: "free", to: "free2" }, holders, { ...write, scoped: true, force: true });
+    expect(w?.status).toBe(403);
+    expect(String(w?.body.message)).not.toMatch(/repeat with force/i);
   });
 
   it("holders that can't be read refuse (fail closed)", () => {

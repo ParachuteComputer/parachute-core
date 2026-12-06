@@ -5,7 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
-import { fieldsFromRecords, kindOfValue } from "./type-declare.js";
+import { declaresFromRecords, fieldsFromRecords, kindOfValue } from "./type-declare.js";
 
 describe("the kind of a value", () => {
   it("text, number, date, yes/no; nothing for lists, objects and null", () => {
@@ -71,5 +71,16 @@ describe("fields from a type's records", () => {
     expect(fieldsFromRecords(store.db, "visit")).toEqual({ due: { type: "date" }, rank: { type: "integer" } });
     await store.createNote("b", { tags: ["trip"], metadata: { due: "next week", rank: 2.5 } });
     expect(fieldsFromRecords(store.db, "trip")).toEqual({});
+  });
+});
+
+// T-576: the vault's own names (`guide` and under it, `applet`, `parachute…`) never take fields from records.
+describe("a name the vault keeps declares nothing from records", () => {
+  it("guide, guide/x, applet/x, parachute-x stay as they are; a person's bare type declares", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (const name of ["guide", "guide/howto", "GUIDE/x", "applet/x", "parachute-x", "book"]) {
+      await store.upsertTagRecord(name, { kind: "type" });
+      expect(declaresFromRecords(store.db, name), name).toBe(name === "book");
+    }
   });
 });

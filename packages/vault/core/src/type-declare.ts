@@ -50,7 +50,8 @@ function fits(k: Kind, type: string, values: unknown[]): boolean {
 
 /** Is `name` a type whose fields the vault may declare from its records? */
 export function declaresFromRecords(db: Database, name: string): boolean {
-  if (!name || name.startsWith("_") || hasSkillType([name]) || reservedType(name) || name.toLowerCase() === "guide") return false;
+  // `guide` and names under it, as type-write.ts reservedName reads them (T-576 review: `guide/x` was missed).
+  if (!name || name.startsWith("_") || hasSkillType([name]) || reservedType(name) || /^guide(?:\/|$)/i.test(name)) return false;
   const t = getTagRecord(db, name);
   return !!t && t.kind === "type" && Object.keys(t.fields ?? {}).length === 0;
 }

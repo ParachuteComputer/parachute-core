@@ -9,7 +9,7 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 ## [Unreleased]
 
 ### Security
-- No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or `vault:admin` with that vault pinned); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`), so no mint path used to reach this.
+- No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws `MemberAdminError` when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or the bare `vault:admin`); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`); a refresh of an older admin grant for someone since made a member answers `invalid_grant` (authorize again), not a 500.
 
 ### Changed
 - A level refusal's step for the person names no box by its label (T-476 sims): "tick admin … under Grant additional access" was true of this hub's approval page and not of Parachute Cloud's, where an AI sent a person looking for it twice. `PERSON_STEPS.insufficient_scope` (the vault's copy is the same, held equal by `docs-links-parity.test.ts`) now says to choose admin on the approval page if it offers it, that a reconnect showing no page keeps the old level, and that a page with no admin choice can't give the connection admin.
