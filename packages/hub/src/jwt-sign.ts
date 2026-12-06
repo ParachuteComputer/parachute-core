@@ -154,6 +154,10 @@ export async function signAccessToken(
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
   const { member: _callers, ...extra } = opts.extraClaims ?? {};
   const memberOf = memberVaults(db, opts.sub, opts.scopes, opts.vaultScope);
+  // T-576 (P2-1): a member reads and writes and may not shape the vault; the vault runs its member checks only for
+  // callers without admin. So no token is a member and an admin of one vault (the vault refuses one at auth too).
+  const adminMember = memberOf.find((n) => opts.scopes.some((s) => s === `vault:${n}:admin` || s === "vault:admin"));
+  if (adminMember !== undefined) throw new Error(`refusing to sign a token that is a member of vault '${adminMember}' and carries its admin scope`);
   const token = await new SignJWT({
     ...extra,
     scope: opts.scopes.join(" "),

@@ -804,4 +804,22 @@ describe("signAccessToken: the member claim", () => {
       cleanup();
     }
   });
+  // T-576 (P2-1): a member token never carries admin on the vault it is a member of; the vault refuses one too.
+  test("a token that would be a member and admin of the same vault is never signed", async () => {
+    const { db, cleanup } = makeDb();
+    try {
+      const owner = await createUser(db, "ada", "correct horse battery staple");
+      db.prepare("INSERT INTO users (id, username, password_hash, created_at, updated_at) SELECT 'bo-id', 'bo', password_hash, created_at, updated_at FROM users WHERE id = ?").run(owner.id);
+      db.prepare("INSERT OR REPLACE INTO user_vaults (user_id, vault_name, role, created_at) VALUES ('bo-id', 'shared', 'member', ?)").run(new Date().toISOString());
+      const mint = (scopes: string[], vaultScope?: string[]) =>
+        signAccessToken(db, { ...base, sub: "bo-id", scopes, ...(vaultScope ? { vaultScope } : {}) });
+      await expect(mint(["vault:shared:admin"])).rejects.toThrow(/member.*admin/);
+      await expect(mint(["vault:shared:write", "vault:shared:admin"])).rejects.toThrow(/member.*admin/);
+      await expect(mint(["vault:admin"], ["shared"])).rejects.toThrow(/member.*admin/);
+      // admin of a vault the member owns, beside a member write: signed
+      expect(decodeJwt((await mint(["vault:shared:write", "vault:bos-own:admin"])).token).member).toEqual(["shared"]);
+    } finally {
+      cleanup();
+    }
+  });
 });
