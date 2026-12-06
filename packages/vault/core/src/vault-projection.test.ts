@@ -108,7 +108,7 @@ describe("the brief fits its budget on any vault (T-476 structsims)", () => {
     expect(md).toContain(SHAPE_BLOCK);
     expect(md).toContain("- Kept here: types kind-of-thing-number-00-long (100)");
     // Each list that gave way says where the rest is.
-    expect(md).toContain("60 tags with schemas (list-types lists them)");
+    expect(md).toContain("60 types with fields (list-types lists them)");
     expect(md).toContain("and 9 more (vault-info lists them all)");
   });
 
@@ -186,7 +186,7 @@ describe("the brief fits its budget on any vault (T-476 structsims)", () => {
     };
     const md = projectionToMarkdown(args(small));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("- 4 tags with schemas: book, person, task, trip");
+    expect(md).toContain("- 4 types with fields: book, person, task, trip");
     for (const [i, n] of ["book", "person", "task", "trip"].entries()) expect(md).toContain(`  - field_${i} (string; from #${n})`);
     expect(md).not.toContain("more (vault-info lists them all)");
     expect(md).toContain("folders Books/ (30), People/ (29)");
@@ -203,7 +203,7 @@ describe("the brief fits its budget on any vault (T-476 structsims)", () => {
     const md = projectionToMarkdown(args(p));
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
     expect(md).toContain("- Kept here: types book (20), person (19), task (18), trip (17), film (16); folders Books/ (30), People/ (29).");
-    expect(md).toContain("- 7 tags with schemas; not named above: recipe, plant");
+    expect(md).toContain("- 7 types with fields; not named above: recipe, plant");
     expect(md).toContain("  - and 6 more (vault-info lists them all)");
     expect(md.match(/\bperson \(19\)/g)).toHaveLength(1);
   });
@@ -333,8 +333,8 @@ describe("review round 2: the worst fixed configuration, and names (T-476 struct
     expect(md).toContain(ROLE_LINE);
     expect(md).toContain(SHAPE_BLOCK);
     expect(md).toContain(`- Kept here: types ${names[0]} (900000), and 2999 more. Read one before you add one: \`query-notes { type: "${names[0]}", limit: 3 }\`.`);
-    expect(md).toContain("- 987654 notes, 123456 tags total, 3000 with schemas");
-    expect(md).not.toContain("3000 tags with schemas (list-types lists them)");
+    expect(md).toContain("- 987654 notes, 123456 tags total, 3000 with fields");
+    expect(md).not.toContain("3000 types with fields (list-types lists them)");
     expect(md).toContain("- 50 indexed metadata fields; 3000 types with strict fields (a write that breaks one is REJECTED): vault-info lists them, list-types every type");
   });
 
@@ -416,5 +416,28 @@ describe("the guide pointer points at the live docs, never a record", () => {
     expect(md).toContain("## Start here");
     expect(md).toContain(GETTING_STARTED_DOCS_URL);
     expect(md).not.toContain('id: "Getting Started"');
+  });
+});
+
+describe("core coherence: applet brief wording and type(s) with fields (T-591/T-592)", () => {
+  test("LIVE_PAGE_BLOCK drops 'or an artifact if you can' and keeps live-page contract terms", () => {
+    const { LIVE_PAGE_BLOCK } = require("./vault-projection.ts") as typeof import("./vault-projection.ts");
+    expect(LIVE_PAGE_BLOCK).not.toContain("or an artifact if you can");
+    expect(LIVE_PAGE_BLOCK).toContain("an applet in the Parachute app");
+    expect(LIVE_PAGE_BLOCK).toContain("Refresh button");
+    expect(LIVE_PAGE_BLOCK).toContain("if_updated_at: record.updatedAt");
+    expect(LIVE_PAGE_BLOCK).toContain("{ refetchInterval: 30000 }");
+  });
+
+  test("declared type count says 'type(s) with fields', not 'tag(s) with schemas'", () => {
+    const one: VaultProjection = {
+      tags: [{ name: "book", description: "x", parents: [], effective_parents: [], fields: null, effective_fields: {}, relationships: null }],
+      indexed_fields: [],
+      query_hints: [],
+      map: { total_notes: 1, tags: [{ name: "book", count: 1, kind: "type" }], path_buckets: [], unfiled_notes: 0 },
+    };
+    const md = projectionToMarkdown({ vaultName: "home", description: null, projection: one });
+    expect(md).toContain("- 1 type with fields: book");
+    expect(md).not.toContain("tag with schemas");
   });
 });

@@ -427,8 +427,8 @@ function scanMixedTypeIndexedFields(
       type: "mixed_type_indexed_field",
       severity: "error",
       subject: f.field,
-      detail: `field "${f.field}" is indexed as ${f.sqliteType} but ${mismatches.length} note(s) carry a metadata."${f.field}" value of a disagreeing JSON type — the generated column's affinity coercion makes ordering/filtering across these rows inconsistent. Declared by: ${visibleDeclarers.join(", ") || "(no live declarer)"}. Example note(s): ${exemplars.join(", ")}${mismatches.length > exemplars.length ? ", …" : ""}`,
-      remedy: `backfill each listed note's metadata."${f.field}" to a value matching the declared type, or relax the field's declared type (manage-types) if the mixed values are intentional`,
+      detail: `field "${f.field}" is indexed as ${f.sqliteType} but ${mismatches.length} record(s) carry a fields."${f.field}" value of a disagreeing JSON type — the generated column's affinity coercion makes ordering/filtering across these rows inconsistent. Declared by: ${visibleDeclarers.join(", ") || "(no live declarer)"}. Example record(s): ${exemplars.join(", ")}${mismatches.length > exemplars.length ? ", …" : ""}`,
+      remedy: `backfill each listed record's fields."${f.field}" (update-record or manage-types {action: "migrate"}) to a value matching the declared type, or relax the field's declared type (manage-types) if the mixed values are intentional`,
     });
   }
   return findings;
@@ -453,9 +453,9 @@ function scanOrphanedIndexedFieldDeclarers(db: Database, allowedTags: Set<string
       severity: p.dropped ? "warning" : "info",
       subject: p.field,
       detail: p.dropped
-        ? `field "${p.field}" has NO surviving live declarer (dead: ${p.deadDeclarers.join(", ")}) — the generated column + index are stale and will be dropped on next prune (metadata values are never lost, only the index).`
-        : `field "${p.field}" has dead declarer tag(s) [${p.deadDeclarers.join(", ")}] still listed alongside live ones — cosmetic, no functional impact.`,
-      remedy: `run the prune-schema tool (apply: true) to drop the dead declarer(s)${p.dropped ? " and the now-unreferenced column/index" : ""}`,
+        ? `field "${p.field}" has NO surviving live declarer (dead: ${p.deadDeclarers.join(", ")}) — the generated column + index are stale and will be dropped on next prune (field values are never lost, only the index).`
+        : `field "${p.field}" has dead declarer type/tag(s) [${p.deadDeclarers.join(", ")}] still listed alongside live ones — cosmetic, no functional impact.`,
+      remedy: `run manage-types {action: "prune", apply: true} to drop the dead declarer(s)${p.dropped ? " and the now-unreferenced column/index" : ""}`,
     });
   }
   return findings;
@@ -534,8 +534,8 @@ function scanDeadTagMetadataReferences(
         type: "dead_tag_metadata_reference",
         severity: "info",
         subject: `metadata.${key}`,
-        detail: `${inScopeIds.length} note(s) carry metadata.${key} = "${value}", which matches no current tag — other notes' metadata.${key} values ARE live tags (e.g. "${liveValuesInScope[0]}"), suggesting "${value}" may be a stale reference to a tag that was renamed, merged, or deleted. Example note(s): ${exemplars.join(", ")}${inScopeIds.length > exemplars.length ? ", …" : ""}`,
-        remedy: `if "${value}" was renamed/merged/deleted, update these notes' metadata.${key} to the current tag name; if "${value}" was never a tag, ignore this finding`,
+        detail: `${inScopeIds.length} record(s) carry fields.${key} = "${value}", which matches no current tag — other records' fields.${key} values ARE live tags (e.g. "${liveValuesInScope[0]}"), suggesting "${value}" may be a stale reference to a tag that was renamed, merged, or deleted. Example record(s): ${exemplars.join(", ")}${inScopeIds.length > exemplars.length ? ", …" : ""}`,
+        remedy: `if "${value}" was renamed/merged/deleted, update these records' fields.${key} (update-record) to the current tag name; if "${value}" was never a tag, ignore this finding`,
         heuristic: true,
       });
     }
@@ -550,9 +550,9 @@ function scanDeletedNoteHistory(db: Database): DoctorFinding[] {
   if (stats.versions === 0) return [];
   return [{ type: "deleted_note_history", severity: "info",
     subject: `${stats.notes} deleted note(s)`,
-    detail: `${stats.versions} version row(s) retained for notes that no longer exist, holding ~${stats.bytes} bytes of blob content. Blobs shared with a live note's history are counted here as well, so this is an upper bound, not an exact figure.`
-      + (stats.overflow_tombstones > 0 ? ` ${stats.overflow_tombstones} of these are overflow tombstone(s): the note exceeded the 2 MB version ceiling, so its deletion, size and metadata were recorded but its content was not and cannot be restored.` : ``),
-    remedy: "Set `history.deleted_retention_days` in the vault's vault.yaml to sweep these automatically (null — the default — keeps them until an explicit erase), or erase one note's history permanently with DELETE /api/notes/<id>/versions.",
+    detail: `${stats.versions} version row(s) retained for records that no longer exist, holding ~${stats.bytes} bytes of blob content. Blobs shared with a live record's history are counted here as well, so this is an upper bound, not an exact figure.`
+      + (stats.overflow_tombstones > 0 ? ` ${stats.overflow_tombstones} of these are overflow tombstone(s): the record exceeded the 2 MB version ceiling, so its deletion, size and fields were recorded but its body was not and cannot be restored.` : ``),
+    remedy: "Erase one record's history permanently with `delete-record {id: \"<id>\", erase_history: true}` (an admin key limited to no tags; REST `GET /api/history/deleted` lists the ids). The vault's operator can sweep these automatically with `history.deleted_retention_days` in its config (null, the default, keeps them until an erase).",
   }];
 }
 
@@ -564,7 +564,7 @@ function scanHistoryStorage(db: Database): DoctorFinding[] {
   return [{ type: "history_storage", severity: "info",
     subject: `${s.whole_blobs + s.delta_blobs} history blob(s)`,
     detail: `${s.whole_bytes} byte(s) stored whole across ${s.whole_blobs} blob(s) and ${s.delta_bytes} byte(s) stored as fossil deltas across ${s.delta_blobs} blob(s). Largest histories by stored bytes: ${top.map(t => `${t.note_id} (${t.bytes} bytes, ${t.versions} versions)`).join(", ")}.`,
-    remedy: "Run POST /api/history/compact (vault:admin) to compact now, or set history.max_bytes_per_note in the vault's vault.yaml to bound per-note history. Turning history.compact_enabled off also stops max_bytes_per_note being enforced." }];
+    remedy: "History is compacted when the server first opens the vault, within a time budget, while `history.compact_enabled` is on. A vault admin can compact now with REST `POST /api/history/compact` (no MCP tool does), and the operator can bound each record's history with `history.max_bytes_per_note` in the vault's config." }];
 }
 function scanDeltaOrphans(db: Database): DoctorFinding[] {
   if (!historyTablesPresent(db)) return [];
@@ -573,7 +573,7 @@ function scanDeltaOrphans(db: Database): DoctorFinding[] {
   return [{ type: "history_delta_orphan", severity: "error",
     subject: `${s.orphan_deltas + s.unknown_encoding_blobs} unrecoverable history blob(s)`,
     detail: `${s.orphan_deltas} blob(s) are stored as fossil deltas whose base blob is missing or is itself a delta, and ${s.unknown_encoding_blobs} carry an encoding this version does not know how to read, so the versions referencing them cannot be reconstructed. Reading one answers 409 history_unrecoverable; listing versions still works.`,
-    remedy: "Erase the affected note's history with DELETE /api/notes/<id>/versions, or restore the vault database from backup. This is a corruption finding, not a retention setting." }];
+    remedy: "Erase the affected record's history, keeping the record, with REST `DELETE /api/notes/<id>/versions` (admin; no MCP tool erases history alone: `delete-record {erase_history: true}` deletes the record too), or restore the vault database from backup. This is a corruption finding, not a retention setting." }];
 }
 
 
@@ -587,8 +587,8 @@ function scanTagsUsedLikeTypes(db: Database): DoctorFinding[] {
     type: "tag_used_like_type" as const,
     severity: "info" as const,
     subject: t.name,
-    detail: `"${t.name}" is a plain tag on ${t.notes} notes; it may be a type (a kind of thing, with fields).`,
-    remedy: `If it is: manage-types {tag: "${t.name}", kind: "type"}. If it is a label, nothing to do.`,
+    detail: `"${t.name}" is a plain tag on ${t.notes} records; it may be a type (a kind of thing, with fields).`,
+    remedy: `If it is: manage-types {name: "${t.name}", kind: "type"}. If it is a label, nothing to do.`,
   }));
 }
 

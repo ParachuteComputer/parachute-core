@@ -23,7 +23,7 @@ import type { Database } from "bun:sqlite";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import pkg from "../package.json" with { type: "json" };
 import type { AccountApiDeps } from "./account-api.ts";
-import { callVaultModuleTool, FAN_OUT_TOOLS, listVaultModuleTools } from "./account-mcp-backend.ts";
+import { callVaultModuleTool, FAN_OUT_TOOLS, listVaultModuleTools, OLD_NAMES } from "./account-mcp-backend.ts";
 import {
   type AccountMcpPrincipal,
   type AccountToolContext,
@@ -338,7 +338,9 @@ async function callTool(
     }
   }
   const vaultTools = await listVaultModuleTools(ctx);
-  if (!vaultTools.some((t) => t.name === name)) return result(id, refusalResult(unknownToolRefusal(name)));
+  // a 0.8 name a write session's list leaves out (OLD_NAMES) is still a vault tool: the call goes on, and the vault
+  // answers it at the key's level there
+  if (!vaultTools.some((t) => t.name === name) && !OLD_NAMES.has(name)) return result(id, refusalResult(unknownToolRefusal(name)));
   try {
     const out = await callVaultModuleTool(name, args, ctx);
     if (FAN_OUT_TOOLS.has(name)) {
@@ -397,7 +399,7 @@ async function handleOne(m: JsonRpcMessage, ctx: AccountToolContext): Promise<Js
         return result(id, {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "parachute-account", version: "0.1.0" },
+          serverInfo: { name: "parachute-account", version: pkg.version },
           instructions: instructions(ctx),
         });
       }

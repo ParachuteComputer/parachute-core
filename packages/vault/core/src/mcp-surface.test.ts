@@ -162,4 +162,19 @@ describe("manage-types ergonomics (T-581)", () => {
     await expect(call(tools, "manage-types", { action: "delete", name: "project" })).rejects.toMatchObject({ error_type: "insufficient_scope" });
     await expect(call(tools, "manage-types", { action: "prune" })).rejects.toMatchObject({ error_type: "insufficient_scope" });
   });
+
+  test("slim create-record/update-record schemas expose extension, and manage-types leads with name (T-591/T-592)", () => {
+    const tools = surface();
+    const create = tools.find((t) => t.name === "create-record")!;
+    const update = tools.find((t) => t.name === "update-record")!;
+    const manage = tools.find((t) => t.name === "manage-types")!;
+    expect((create.inputSchema.properties as Record<string, unknown>)).toHaveProperty("extension");
+    expect((update.inputSchema.properties as Record<string, unknown>)).toHaveProperty("extension");
+    const manageProps = Object.keys(manage.inputSchema.properties as Record<string, unknown>);
+    expect(manageProps.indexOf("name")).toBeGreaterThan(-1);
+    expect(manageProps.indexOf("tag")).toBeGreaterThan(manageProps.indexOf("name"));
+    expect((manage.inputSchema.properties as Record<string, { description?: string }>).tag?.description).toMatch(/alias for name/i);
+    expect(manage.description).not.toMatch(/`tag`\/`name`/);
+    expect(manage.description).toContain("`name`");
+  });
 });

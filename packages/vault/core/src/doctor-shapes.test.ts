@@ -221,6 +221,42 @@ describe("near_names", () => {
   });
 });
 
+describe("doctor remedies use current MCP/record vocabulary (T-592)", () => {
+  it("orphaned_indexed_field_declarer points to manage-types prune, mixed_type_indexed_field uses record/fields, history avoids vault.yaml", async () => {
+    const { declareField } = await import("./indexed-fields.js");
+    // 1. orphaned_indexed_field_declarer
+    declareField(store.db, "ghost_field", "TEXT", "gone_type");
+    // 2. mixed_type_indexed_field
+    await store.upsertTagRecord("metric", { fields: { score: { type: "integer", indexed: true } } });
+    await store.createNote("m", { tags: ["metric"], metadata: { score: "not-an-int" } });
+    // 3. deleted_note_history & history_storage
+    const n = await store.createNote("v1", { path: "Temp/DeleteMe" });
+    await store.updateNote(n.id, { content: "v2" });
+    await store.deleteNote(n.id);
+
+    const report = await store.doctor();
+    const byType = new Map(report.findings.map((f) => [f.type, f]));
+
+    const orphan = byType.get("orphaned_indexed_field_declarer");
+    expect(orphan?.remedy).toContain('manage-types {action: "prune"');
+    expect(orphan?.remedy).not.toContain("prune-schema");
+
+    const mixed = byType.get("mixed_type_indexed_field");
+    expect(mixed?.detail).toContain("record(s)");
+    expect(mixed?.detail).toContain('fields."score"');
+    expect(mixed?.remedy).toContain("record");
+    expect(mixed?.remedy).not.toContain("metadata.");
+
+    const deleted = byType.get("deleted_note_history");
+    expect(deleted?.remedy).toContain("delete-record");
+    expect(deleted?.remedy).not.toContain("vault.yaml");
+    expect(deleted?.remedy).not.toContain("/api/notes/");
+
+    const storage = byType.get("history_storage");
+    expect(storage?.remedy).not.toContain("vault.yaml");
+  });
+});
+
 describe("which types a record is checked against (0.9.2)", () => {
   const warningsFor = async (tags: string[], metadata: Record<string, unknown>) => {
     const { validateNote, loadSchemaConfig } = await import("./schema-defaults.js");

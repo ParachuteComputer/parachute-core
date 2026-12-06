@@ -123,6 +123,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     inputSchema: obj({
       content: str(),
       path: str('e.g. "Projects/Alder"'),
+      extension: str('Default "md" (e.g. "tsx")'),
       tags: { type: "array", items: { type: "string" }, description: "Sparse cross-cutting labels (separate from the type name)" },
       types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields (what the note is)" },
       metadata: { type: "object" },
@@ -153,6 +154,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
         links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
         path: str("Rename to"),
+        extension: str(),
         if_updated_at: str(),
         if_body_rev: str(),
         force: bool(),
@@ -416,12 +418,12 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`tag\`/\`name\` or batch \`types\`), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (columns), migrate {tag, field, transform} (dry-run unless \`apply: true\`).`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "rename", "merge", "delete", "prune", "migrate"] },
-        tag: str("Type or tag name"),
-        name: str("Alias for tag"),
+        name: str("Type or tag name"),
+        tag: str("Alias for name"),
         types: { type: "array", items: { type: "object" }, description: "Batch update items" },
         kind: { type: "string", enum: ["type", "tag"], description: "type (fields) or tag (label)" },
         description: str(),

@@ -56,7 +56,7 @@ describe("doctor mixed_type_indexed_field × tag scope (vault#552 MUST-FIX 3)", 
     // The in-scope exemplar IS present (proves the finding is real, not empty).
     expect(serialized).toContain("mine-mm");
     // Count reflects the single in-scope mismatch, not both.
-    expect(finding!.detail).toContain("1 note(s)");
+    expect(finding!.detail).toContain("1 record(s)");
     expect(finding!.detail).toContain("Declared by: mine.");
   });
 

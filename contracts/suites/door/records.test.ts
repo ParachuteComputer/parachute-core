@@ -86,8 +86,8 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
       // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
       // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
-      // names the applet for every AI, the artifact for one that can make it
-      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app, or an artifact if you can:/);
+      // names the applet for every AI, and a live page in the chat only when asked (T-592)
+      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app; a live page if asked:/);
       // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
       expect(section).not.toMatch(/\ba list\b/);
       // no longer than the line it replaced (311 with the docs tool; a URL in its place is 15 more): the brief's budget

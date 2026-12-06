@@ -15,7 +15,7 @@
 
 import { createMcpHandler, isLegacyRequest, McpServer, ProtocolError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { SkillsExtension, type SkillSource } from "@modelcontextprotocol/server/ext/skills";
-import pkg from "../package.json" with { type: "json" };
+import { PARACHUTE_VERSION } from "../core/src/version.ts";
 import type { AppletViews, toolSurface } from "./mcp-http.ts";
 import { APPLET_URI_PREFIX, MCP_APP_MIME } from "./mcp-app.ts";
 
@@ -45,7 +45,7 @@ function modernHandler(): ReturnType<typeof createMcpHandler> {
       const door = ctx.authInfo?.extra?.[DOOR_KEY] as ModernDoor | undefined;
       if (!door) throw new Error("mcp-modern: request reached the handler without its door");
       const mcp = new McpServer(
-        { name: door.serverName, version: pkg.version },
+        { name: door.serverName, version: PARACHUTE_VERSION },
         { instructions: door.instruction, capabilities: { tools: {} } },
       );
       // Core's JSON Schemas are typed loosely (Record<string, unknown>); they are the same objects the 2025 path sends.

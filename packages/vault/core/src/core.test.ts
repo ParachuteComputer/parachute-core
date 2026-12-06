@@ -9313,7 +9313,7 @@ describe("vault projection (vault#271)", async () => {
 
     expect(md).toContain('You are connected to Parachute Vault "test"');
     expect(md).toContain("My vault");
-    expect(md).toContain("1 tag with schemas: person");
+    expect(md).toContain("1 type with fields: person");
     expect(md).toContain("Indexed metadata fields");
     expect(md).toContain("email");
     expect(md).toContain("#person");
@@ -9342,7 +9342,7 @@ describe("vault projection (vault#271)", async () => {
     });
 
     expect(md).toContain('Parachute Vault "fresh"');
-    expect(md).toContain("No tag schemas declared");
+    expect(md).toContain("No types declared yet");
     expect(md).toContain("No indexed metadata fields");
     expect(md).toContain("Querying");
   });

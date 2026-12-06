@@ -150,7 +150,7 @@ describe("the connect-time type list", () => {
     expect(names.join(", ").length).toBe(1500);
     const md = projectionToMarkdown({ vaultName: "v", projection: { tags: names.map((name) => ({ name, description: null, parents: [], effective_parents: [], fields: {}, effective_fields: {}, relationships: null })), indexed_fields: [], query_hints: [], map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 } } as any });
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
-    expect(md).toContain("100 tags with schemas");
+    expect(md).toContain("100 types with fields");
     expect(md).toContain("list-types lists them");
   });
 });

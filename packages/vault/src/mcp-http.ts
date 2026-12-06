@@ -36,7 +36,7 @@ import { withRefusalDocs, withWarningDocs, type DocsContext } from "../core/src/
 import { declaresFilesExtension, schemaForClient } from "../core/src/attachment/inline.ts";
 import { hasScopeForVault } from "./scopes.ts";
 import type { VaultVerb } from "./scopes.ts";
-import pkg from "../package.json" with { type: "json" };
+import { PARACHUTE_VERSION } from "../core/src/version.ts";
 
 /**
  * Required verb for an MCP tool. Reads `tool.requiredVerb` from the tool
@@ -130,7 +130,7 @@ export async function handleMcp(
   // the door offers resources; the applets themselves are read only when a request needs them, once per request.
   const view = viewHtml();
   const server = new Server(
-    { name: serverName, version: "0.1.0" },
+    { name: serverName, version: PARACHUTE_VERSION },
     {
       capabilities: view ? { tools: {}, resources: {} } : { tools: {} },
       instructions: instruction,
@@ -220,7 +220,7 @@ export function toolSurface(
   const approved = () => (applets ??= app && hasScopeForVault(auth.scopes, vaultName, "read")
     ? approvalKeys(app.bearer).then((keys) => approvedApplets(visibleTools, vaultName, keys, hubOrigins())).catch((err) => {
       // a lookup that fails costs the applets, never the vault's own tools: one server-log line, and no tiles this time
-      console.error(mcpToolErrorLine(`${OPEN_PREFIX}*`, err, pkg.version));
+      console.error(mcpToolErrorLine(`${OPEN_PREFIX}*`, err, PARACHUTE_VERSION));
       return [] as ApprovedApplet[];
     })
     : Promise.resolve([]));
@@ -264,7 +264,7 @@ export function toolSurface(
       const r = refusalOfError(err);
       if (r) return refusalResult(NOTE_TOOL_NAMES[name] ? recordRefusal(r) : r);
       // Nobody tagged this error, so it is a crash, not a refusal (audit L6-02): one server-log line, no arguments.
-      console.error(mcpToolErrorLine(name, err, pkg.version));
+      console.error(mcpToolErrorLine(name, err, PARACHUTE_VERSION));
       return refusalResult(internalRefusal(err));
     }
   }

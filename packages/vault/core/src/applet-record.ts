@@ -10,8 +10,9 @@
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take
  * what this file doesn't know. It checks only what has held since contract 2: the record's shape, the manifest's three
  * required keys (`access` may be left out, or empty: an applet that reads no folder), its known keys, and the shape of
- * `access`. One thing is refused instead: an `access` that isn't a list of `{vault, allow}` at all
- * ({@link appletAccessShapeProblem}), which no app reads. A manifest the app would run must never get the warning: src/applet-warning.test.ts holds the app's own
+ * `access`. The same warning carries {@link appletAdvice}: what the app runs but does wrong (T-591). One thing is refused instead: an `access` that isn't a list of `{vault, allow}` at all
+ * ({@link appletAccessShapeProblem}), which no app reads. A manifest the app would run must never get a problem
+ * ({@link appletProblems}): src/applet-warning.test.ts holds the app's own
  * shipped manifests' shapes to that. Pure; no store.
  */
 import type { QueryWarning } from "./query-warnings.ts";
@@ -25,6 +26,42 @@ const MANIFEST_KEYS = ["contract", "id", "name", "glyph", "note", "access", "rea
 const VERBS = ["read", "create", "update"];
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const code = (s: unknown) => `\`${String(s).replace(/[`\r\n\t]+/g, " ").slice(0, 40)}\``;
+
+/**
+ * The keys `vault.queryRecords({...})` reads in an applet (T-591). The app's kit (ParachuteComputer/parachute
+ * src/applet/kits/frameKit.ts) renames `fields`, `body`, `includeBody` and `includeFields` and hands the rest to
+ * `@openparachute/surface-client`'s `buildNotesQuery`, which reads its own camelCase keys and passes any other key
+ * with a string value through as a query parameter of `GET /api/notes`. So a key is read when it is one of those, or a
+ * parameter that route reads (`search`, or `path_prefix: "Tasks/"` as a string). Any other key is dropped (`type`,
+ * `folder`) or, with a value that isn't a string, makes the call throw (`include_body: true`).
+ */
+export const QUERY_RECORDS_KIT_KEYS: ReadonlySet<string> = new Set([
+  // the kit's record words
+  "fields", "body", "includeBody", "includeFields",
+  // buildNotesQuery
+  "tag", "tagMatch", "expand", "excludeTag", "hasTags", "hasLinks", "path", "pathPrefix", "extension", "metadata",
+  "date", "orderBy", "sort", "limit", "offset", "includeContent", "includeMetadata", "includeLinks",
+  "includeAttachments", "includeLinkCount", "linkCountDirection",
+]);
+
+/** GET /api/notes parameters the kit passes through, read only when their value is a string. */
+const QUERY_RECORDS_ROUTE_KEYS: ReadonlySet<string> = new Set([
+  "search", "search_mode", "cursor", "near_text", "semantic", "path_prefix", "exclude_path_prefix", "tag_match",
+  "exclude_tag", "has_tags", "has_links", "has_broken_links", "has_ambiguous_links", "order_by", "subtypes",
+  "created_by", "created_via", "last_updated_by", "last_updated_via", "expand_links", "expand_depth", "expand_mode",
+  "include_content", "include_metadata", "include_links", "include_attachments", "include_link_count",
+  "link_count_direction",
+]);
+
+/** The key meant, for a dropped one an AI commonly writes. */
+const QUERY_RECORDS_HINTS: Readonly<Record<string, string>> = {
+  folder: "pathPrefix",
+  prefix: "pathPrefix",
+  type: "tag",
+  types: "tag",
+  tags: "tag",
+  order: "sort",
+};
 
 export interface AppletRecordLike {
   tags?: readonly string[];
@@ -85,6 +122,270 @@ export function appletProblems(r: AppletRecordLike): string[] {
   return problems;
 }
 
+/**
+ * What the app runs but does wrong, in words (T-591): an applet that runs with part of it ignored. Kept apart from
+ * {@link appletProblems}, which decides whether the applet runs at all (app-links.ts offers only those): these never
+ * keep an applet from being offered. Empty when nothing is wrong, or it isn't an applet.
+ */
+export function appletAdvice(r: AppletRecordLike): string[] {
+  if (!(r.tags ?? []).includes(APPLET_TAG)) return [];
+  const advice: string[] = [];
+  const manifest = r.metadata?.applet;
+  if (plain(manifest)) {
+    const opens = opensReadProblem(manifest, r.metadata?.opens);
+    if (opens) advice.push(opens);
+  }
+  const ext = r.extension ?? "md";
+  if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string") {
+    const query = queryRecordsKeyProblem(r.content);
+    if (query) advice.push(query);
+  }
+  return advice;
+}
+
+/**
+ * The app ignores `fields.opens` unless every folder named in it is under a `"read"` grant in `fields.applet.access`
+ * (the rule app-links.ts `opensOf` reads; T-591: ChatGPT gave `Sessions/` only `"create"`).
+ */
+function opensReadProblem(manifest: Record<string, unknown>, opens: unknown): string | null {
+  if (!Array.isArray(opens) || opens.length === 0) return null;
+  const allow = Array.isArray(manifest.access) && plain(manifest.access[0]) && Array.isArray(manifest.access[0].allow)
+    ? manifest.access[0].allow
+    : [];
+  const reads = allow
+    .filter((rule): rule is { path: string; verbs: unknown[] } =>
+      plain(rule) && typeof rule.path === "string" && Array.isArray(rule.verbs) && rule.verbs.includes("read"))
+    .map((rule) => rule.path);
+  const missing: string[] = [];
+  for (const entry of opens) {
+    if (!plain(entry) || typeof entry.path !== "string" || !entry.path) continue;
+    if (!reads.some((r) => (entry.path as string).startsWith(r)) && !missing.includes(entry.path)) missing.push(entry.path);
+  }
+  if (!missing.length) return null;
+  return `\`fields.opens\` names ${missing.slice(0, 4).map(code).join(", ")}, which ${missing.length === 1 ? "has" : "have"} no \`"read"\` in \`fields.applet.access\`: the Parachute app ignores \`opens\` unless every folder in it is granted \`"read"\``;
+}
+
+const isIdentStart = (ch: string) => (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+const isIdentPart = (ch: string) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
+
+/** Advance past whitespace and JS/TS comments starting at `i`. */
+function skipWsAndComments(src: string, i: number): number {
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i]!;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { i++; continue; }
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/** Skip a single- or double-quoted string literal starting at its opening quote. */
+function skipString(src: string, i: number): number {
+  const quote = src[i]!;
+  const n = src.length;
+  i++;
+  while (i < n) {
+    const ch = src[i]!;
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === quote) return i + 1;
+    if (ch === "\n") return i; // a quote left open (JSX text) ends at the line
+    i++;
+  }
+  return n;
+}
+
+/** Skip a template literal starting at its opening backtick, handling nested `${...}` expressions. */
+function skipTemplate(src: string, i: number): number {
+  const n = src.length;
+  i++;
+  while (i < n) {
+    const ch = src[i]!;
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && src[i + 1] === "{") {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        i = skipWsAndComments(src, i);
+        if (i >= n) break;
+        const c = src[i]!;
+        if (c === "'" || c === '"') { i = skipString(src, i); continue; }
+        if (c === "`") { i = skipTemplate(src, i); continue; }
+        if (c === "{") depth++;
+        else if (c === "}") depth--;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return n;
+}
+
+/**
+ * Lightweight scan of TSX/JSX body for `queryRecords({ ... })` calls passing top-level keys outside
+ * {@link QUERY_RECORDS_KIT_KEYS}. Skips comments, strings, template literals, nested objects (like `fields: { ... }`),
+ * spreads, and computed keys so valid kit code never triggers a false positive.
+ */
+export function findUnknownQueryRecordsKeys(src: string): string[] {
+  const unknown: string[] = [];
+  const n = src.length;
+  let i = 0;
+  let prevWord = "";
+  let last = ""; // the last character that wasn't space or a comment
+  while (i < n) {
+    const next = skipWsAndComments(src, i);
+    if (next !== i) { i = next; continue; }
+    const ch = src[i]!;
+    // an apostrophe right after a letter or a closing tag is JSX text ("don't", "</b>'s"), not a string
+    if (ch === "'" && i > 0 && (isIdentPart(src[i - 1]!) || (src[i - 1] === ">" && src[i - 2] !== "="))) { i++; prevWord = ""; last = ch; continue; }
+    if (ch === "'" || ch === '"') { i = skipString(src, i); prevWord = ""; last = ch; continue; }
+    if (ch === "`") { i = skipTemplate(src, i); prevWord = ""; last = ch; continue; }
+    // a regular expression, where an expression starts (`.replace(/'/g, "")`): its quotes open no string
+    if (ch === "/" && (last === "" || "(,=:[!&|?{};+-*%~^".includes(last) || REGEX_AFTER.has(prevWord))) {
+      i = skipRegex(src, i); prevWord = ""; last = "/"; continue;
+    }
+    last = ch;
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentPart(src[i]!)) i++;
+      const word = src.slice(start, i);
+      if (word === "queryRecords" && prevWord !== "function") {
+        let j = skipWsAndComments(src, i);
+        // a type argument, queryRecords<Session>(...)
+        if (src[j] === "<") {
+          const close = src.indexOf(">", j);
+          if (close > 0 && !/[;(){}]/.test(src.slice(j + 1, close))) j = skipWsAndComments(src, close + 1);
+        }
+        if (src[j] === "(") {
+          j = skipWsAndComments(src, j + 1);
+          if (src[j] === "{") {
+            j = scanObjectLiteralKeys(src, j, unknown);
+            i = j;
+            prevWord = "";
+            continue;
+          }
+        }
+      }
+      prevWord = word;
+      continue;
+    }
+    if (ch !== ".") prevWord = "";
+    i++;
+  }
+  return unknown;
+}
+
+/** Words after which a `/` starts a regular expression, not a division. */
+const REGEX_AFTER: ReadonlySet<string> = new Set(["return", "typeof", "case", "do", "else", "in", "of", "yield", "await", "void", "delete", "new", "throw"]);
+
+/** Skip a regular expression literal at its opening `/`: to the closing `/` outside a class, or the line's end. */
+function skipRegex(src: string, i: number): number {
+  const n = src.length;
+  let inClass = false;
+  i++;
+  while (i < n && src[i] !== "\n") {
+    const ch = src[i]!;
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) return i + 1;
+    i++;
+  }
+  return i;
+}
+
+/** Scan top-level property names of the `{ ... }` literal at `openBrace`, pushing any key outside `QUERY_RECORDS_KIT_KEYS`. */
+function scanObjectLiteralKeys(src: string, openBrace: number, unknown: string[]): number {
+  const n = src.length;
+  let i = openBrace + 1;
+  while (i < n) {
+    i = skipWsAndComments(src, i);
+    if (i >= n) return n;
+    if (src[i] === "}") return i + 1;
+    if (src[i] === ",") { i++; continue; }
+
+    // Read one top-level entry: either `...spread`, `[computed]: val`, or `key: val` / shorthand `key`.
+    let key: string | null = null;
+    if (src[i] === "." && src[i + 1] === "." && src[i + 2] === ".") {
+      i += 3;
+    } else if (src[i] === "[") {
+      // Computed property key: cannot statically validate.
+    } else if (src[i] === "'" || src[i] === '"') {
+      const end = skipString(src, i);
+      key = src.slice(i + 1, Math.max(i + 1, end - 1));
+      i = end;
+    } else if (isIdentStart(src[i]!)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentPart(src[i]!)) i++;
+      key = src.slice(start, i);
+    }
+
+    if (key !== null) {
+      const afterKey = skipWsAndComments(src, i);
+      const sep = src[afterKey];
+      // a route parameter is read when its value is a string; a literal of another kind (`include_content: true`)
+      // makes the kit throw. A name or an expression may hold a string, so only a literal is named.
+      const literal = sep === ":" && /^(?:true|false|null|-?\d|\[|\{)/.test(src.slice(skipWsAndComments(src, afterKey + 1), afterKey + 64));
+      // raw `meta[field]` / `near[...]` filters are route parameters too (the client's way past what it models)
+      const route = QUERY_RECORDS_ROUTE_KEYS.has(key) || /^(?:meta|near)\[/.test(key);
+      const read = QUERY_RECORDS_KIT_KEYS.has(key) || (route && !literal);
+      if ((sep === ":" || sep === "," || sep === "}") && !read && !unknown.includes(key)) unknown.push(key);
+      i = afterKey;
+    }
+
+    // Advance to the next top-level `,` or the closing `}` of this object literal.
+    let depth = 0;
+    while (i < n) {
+      i = skipWsAndComments(src, i);
+      if (i >= n) return n;
+      const c = src[i]!;
+      if (c === "'" || c === '"') { i = skipString(src, i); continue; }
+      if (c === "`") { i = skipTemplate(src, i); continue; }
+      if (c === "{" || c === "(" || c === "[") { depth++; i++; continue; }
+      if (c === "}" || c === ")" || c === "]") {
+        if (depth === 0) return c === "}" ? i + 1 : i;
+        depth--;
+        i++;
+        continue;
+      }
+      if (c === "," && depth === 0) { i++; break; }
+      i++;
+    }
+  }
+  return n;
+}
+
+function queryRecordsKeyProblem(src: string): string | null {
+  const unknown = findUnknownQueryRecordsKeys(src);
+  if (!unknown.length) return null;
+  const named = unknown
+    .slice(0, 6)
+    .map((k) => {
+      // include_body: includeBody, the kit's own word for it
+      const camel = k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+      const meant = Object.hasOwn(QUERY_RECORDS_HINTS, k) ? QUERY_RECORDS_HINTS[k] : camel !== k && QUERY_RECORDS_KIT_KEYS.has(camel) ? camel : null;
+      return `${code(k)}${meant ? ` (use \`${meant}\`)` : ""}`;
+    });
+  return (
+    `the code calls \`queryRecords\` with ${unknown.length === 1 ? "a key" : "keys"} the kit doesn't read: ${named.join(", ")}; ` +
+    "it reads `pathPrefix`, `tag`, `fields`, `includeFields`, `includeBody`, `orderBy`, `sort`, `limit`, `offset`, `search`"
+  );
+}
+
 /** The actionable shape hint for `fields.applet.access` refusals (T-476, 12-04). */
 export const APPLET_ACCESS_HINT = '[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }] (or omit `access`)';
 
@@ -132,17 +433,23 @@ export function appletAccessShapeProblem(tags: unknown, metadata: unknown): stri
   return Array.isArray(access) && access.every(entry) ? null : "`access` is a list of `{vault, allow}`, each of `allow` a `{path, verbs}`";
 }
 
-/** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it. */
+/** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it or
+ *  running it whole ({@link appletAdvice}). */
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   const problems = appletProblems(r);
-  if (!problems.length) return null;
+  const advice = appletAdvice(r);
+  if (!problems.length && !advice.length) return null;
+  const all = [...problems, ...advice];
+  const lead = problems.length
+    ? `The Parachute app won't run this applet as written: ${problems.join("; ")}` + (advice.length ? `. Also, ${advice.join("; ")}` : "")
+    : `The Parachute app runs this applet, but ${advice.join("; ")}`;
   return {
     code: "applet_manifest",
     message:
-      `The Parachute app won't run this applet as written: ${problems.join("; ")}. Fix it with update-record` +
-      // the advice about the manifest only when something of the manifest is wrong (not the body, not the extension)
-      (problems.some((p) => !p.startsWith("the body") && !p.startsWith("`extension`")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
-    problems,
+      `${lead}. Fix it with update-record` +
+      // the advice about the manifest only when something of the manifest is wrong (not the code, not the extension)
+      (all.some((p) => !p.startsWith("the body") && !p.startsWith("the code") && !p.startsWith("`extension`")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
+    problems: all,
   };
 }
 
