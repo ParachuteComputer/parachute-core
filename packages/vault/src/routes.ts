@@ -86,7 +86,7 @@ import {
   type EmbeddingCapability,
 } from "./embedding/capability.ts";
 import { getSharedEmbeddingProvider, getVaultNameForStore } from "./vault-store.ts";
-import { forceFlag, parentsChange, tagChangeRefusal, type TagChange } from "./tag-change-guard.ts";
+import { boxTagHolders, forceFlag, parentsChange, tagChangeGuard as guardTagChange, type TagChange } from "./tag-change-guard.ts";
 import { loadSchemaConfig } from "../core/src/schema-defaults.ts";
 import {
   buildExpandVisibility,
@@ -1163,30 +1163,20 @@ function typeWriteRefusal(problem: TypeRefusal): Response {
 }
 
 /**
- * Scope gap 6: the 409 for a tag change that alters who sees what, unless the
- * request says `?force=true` (src/tag-change-guard.ts). Null: go ahead.
- * For write-only callers (`typeWriteOnly`), `force=true` never bypasses a fence:
- * hitting a scoped key, private_tags, or published tag requires admin (403).
+ * Scope gap 6: the one tag-change guard (core/src/tag-change-guard.ts), with this box's keys and vault.yaml as its
+ * holders. Null: go ahead. An admin's `?force=true` passes; a write-only caller (`typeWriteOnly`, the record door's
+ * owner write, T-581) never passes a fence, `force` or not, and hears 403 where admin hears 409.
  */
 function tagChangeGuard(store: Store, url: URL, change: TagChange, tagScope: TagScopeCtx, typeWriteOnly = false): Response | null {
-  if (!typeWriteOnly && forceFlag(url.searchParams.get("force"))) return null;
   const vaultName = getVaultNameForStore(store);
   if (!vaultName) return null; // a store outside the daemon (tests) has no keys or vault.yaml
-  const refusal = tagChangeRefusal(vaultName, store, change, { scoped: tagScope.raw !== null });
-  if (!refusal) return null;
-  if (typeWriteOnly) {
-    return json(
-      {
-        ...refusal,
-        error: "Forbidden",
-        error_type: "insufficient_scope",
-        required_scope: "vault:admin",
-        message: `This change needs admin. ${String(refusal.message).replace(/Check them[\s\S]*$/, "Overriding key tag-scopes, private_tags, or the published tag with force requires admin.")}`,
-      },
-      403,
-    );
-  }
-  return json(refusal, 409);
+  const refusal = guardTagChange(store, change, () => boxTagHolders(vaultName), {
+    admin: !typeWriteOnly,
+    scoped: tagScope.raw !== null,
+    force: forceFlag(url.searchParams.get("force")),
+    vaultName,
+  });
+  return refusal ? json(refusal.body, refusal.status) : null;
 }
 
 function ambiguityVisibilityFor(

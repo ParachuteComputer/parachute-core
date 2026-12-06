@@ -526,6 +526,46 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     expect(JSON.stringify((await op.get(`/tags/${enc(MINE)}`)).body?.parent_names ?? null)).not.toContain(OTHER);
   });
 
+  // T-576: one guard for every door (core tag-change-guard.ts). Only admin passes a fence with force; an owner write
+  // pass on the record door (T-581) is refused 403 insufficient_scope with force or without, never the 409 force clears.
+  test("a write pass's force never passes the fence; an admin's does (REST /api/types, MCP)", async () => {
+    const key = keyName(keyed);
+    const w = rest(s.vaultViaHub, await pass({ level: "write" }));
+    for (const [what, r] of [
+      ["renaming a key's tag", await w.post(`/types/${enc(KEPT)}/rename?force=true`, { new_name: `${KEPT}w` })],
+      ["merging into a key's tag", await w.post("/types/merge?force=true", { sources: [SPARE], target: KEPT })],
+      ["renaming a private tag", await w.post(`/types/${enc(PRIV)}/rename?force=true`, { new_name: `${PRIV}w` })],
+    ] as const) {
+      must(r.status === 403 && r.body?.error_type === "insufficient_scope", `/api/types: a write pass's force got past the fence ${what} (status ${r.status}): ${JSON.stringify(r.body).slice(0, 300)}`);
+    }
+    const wr = await w.post(`/types/${enc(KEPT)}/rename?force=true`, { new_name: `${KEPT}w` });
+    expect(JSON.stringify(wr.body)).toContain(key);
+    const wc = await mcp(`${s.vaultViaHub}/mcp`, await pass({ level: "write" }));
+    try {
+      const said = await wc.call("manage-types", { action: "rename", old_name: KEPT, new_name: `${KEPT}w`, force: true }).then(
+        (r) => ({ ok: JSON.stringify(r) }),
+        (e: { refusal?: Record<string, unknown>; message?: string }) => ({ refusal: e.refusal, message: e.message }),
+      );
+      must("refusal" in said && said.refusal?.error_type === "insufficient_scope", `MCP: a write pass's force got past the fence: ${JSON.stringify(said).slice(0, 300)}`);
+    } finally {
+      await wc.close();
+    }
+    expect((await op.get(`/tags/${enc(KEPT)}`)).status).toBe(200);
+    // an admin's force passes the same kind of fence (a tag of its own key, so the rest of this file keeps KEPT)
+    const LENT = `${R}lent`;
+    const lent = keyName(await pass({ level: "read", tags: [LENT] }));
+    await note(`${R}/g6/lent`, "lent", [LENT]);
+    const ac = await mcp(`${s.vaultViaHub}/mcp`, await pass({ level: "admin" }));
+    try {
+      const refusedSaid = await ac.call("rename-tag", { old_name: LENT, new_name: `${LENT}2` }).then((r) => JSON.stringify(r), (e) => (e as Error).message);
+      must(/force/.test(refusedSaid) && refusedSaid.includes(lent), `MCP: an admin renamed a key's tag without force: ${refusedSaid.slice(0, 300)}`);
+      await ac.call("rename-tag", { old_name: LENT, new_name: `${LENT}2`, force: true });
+    } finally {
+      await ac.close();
+    }
+    expect((await op.get(`/tags/${enc(`${LENT}2`)}`)).status).toBe(200);
+  });
+
   test("with force, the change goes through (positive control), and a tag no key names needs none", async () => {
     await note(`${R}/g6/free`, "a tag no key names", [`${R}free`]);
     expect((await op.post(`/tags/${enc(`${R}free`)}/rename`, { new_name: `${R}free2` })).status).toBe(200);

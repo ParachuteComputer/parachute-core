@@ -76,6 +76,7 @@ import { consumeFirstClientAutoApproveWindow } from "./hub-settings.ts";
 import { VAULT_VERBS, inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
+  MemberAdminError,
   REFRESH_GRACE_MS,
   RefreshTokenInsertError,
   type RefreshTokenRow,
@@ -3316,7 +3317,7 @@ async function handleTokenAuthorizationCode(
       services,
     });
   } catch (err) {
-    if (err instanceof VaultNameReservedError || err instanceof GrantChangedError)
+    if (err instanceof VaultNameReservedError || err instanceof GrantChangedError || err instanceof MemberAdminError)
       return jsonResponse({ error: "invalid_grant", error_description: err.message }, 400);
     throw err;
   }
@@ -3585,7 +3586,7 @@ async function rotateAndRespond(
       services,
     });
   } catch (err) {
-    if (err instanceof VaultNameReservedError)
+    if (err instanceof VaultNameReservedError || err instanceof MemberAdminError)
       return jsonResponse({ error: "invalid_grant", error_description: err.message }, 400);
     throw err;
   }

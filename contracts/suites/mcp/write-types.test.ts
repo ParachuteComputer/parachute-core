@@ -202,6 +202,35 @@ describe("mcp/write-types: write access may add a new type", () => {
     await c.close();
   });
 
+  // T-576 (P2-4): the app's and the vault's own types (`applet`, `view`, `capture`, `component`, `publish`,
+  // `parachute…`, `guide`, and names under them) bind the records the app writes later. Nobody defined one yet (or only
+  // its bare name exists) is no opening: write defines none of them, with or without binding fields. `theme` is not one
+  // of them (the look lives in the app's settings, and the vault keeps only `parachute…` names): a person's own name.
+  test("it may not define a type the vault keeps for itself, even one nobody has defined yet (T-576)", async () => {
+    const c = await writer();
+    const admin = await mcp(`${services().vaultViaHub}/mcp`, services().operatorToken);
+    const id = runId("r").toLowerCase();
+    const names = [`applet/${id}`, `view/${id}`, `capture/${id}`, `component/${id}`, `publish/${id}`, `parachute-${id}`, `guide/${id}`];
+    for (const name of names) {
+      await expect(c.call("manage-types", { tag: name, fields: { [field()]: { type: "string", required: true, default: "x" } } })).rejects.toThrow(/admin/);
+      await expect(c.call("manage-types", { tag: name, fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
+      await expect(c.call("manage-types", { tag: name, description: "mine now" })).rejects.toThrow(/admin/);
+      expect(Object.keys((await admin.call("list-types", { name }).catch(() => ({})))?.fields ?? {})).toEqual([]);
+    }
+    // a bare row (admin named it as a type, no fields, no maker, no records): the same
+    const bare = `applet/${id}-bare`;
+    await admin.call("manage-types", { tag: bare, kind: "type" });
+    await expect(c.call("manage-types", { tag: bare, fields: { [field()]: { type: "string", strict: true } } })).rejects.toThrow(/admin/);
+    // in a batch too
+    await expect(c.call("manage-types", { types: [{ tag: `view/${id}-b`, fields: { [field()]: { type: "string", default: "x" } } }] })).rejects.toThrow(/admin/);
+    // a name merely like one is a person's own
+    const theme = `theme/${id}`;
+    await c.call("manage-types", { tag: theme, fields: { [field()]: { type: "string" } } });
+    expect((await c.call("list-types", { name: theme })).kind).toBe("type");
+    await admin.close();
+    await c.close();
+  });
+
   test("it may widen a type someone else made, and narrowing it is refused as admin's (11-30; T-581)", async () => {
     const theirs = runId("theirs");
     const status = field();

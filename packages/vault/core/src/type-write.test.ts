@@ -285,6 +285,25 @@ describe("T-581 review round 4: the vault's own types stay its own", () => {
     db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('a1', 'topic')").run();
     return db;
   }
+  // T-576 (P2-4): nobody having defined one yet (no row, or a bare row) is no opening, and write never binds one.
+  it("write defines no reserved type nobody has defined, bare or absent, and binds none it has", () => {
+    const names = ["applet", "view", "capture", "component", "publish", "parachute-theme", "parachute", "guide", "applet/x", "guide/x"];
+    for (const name of names) {
+      for (const change of [{ fields: { s: { type: "string", required: true, default: "x" } } }, { fields: { s: { type: "string" } } }, { description: "mine" }, {}]) {
+        expect(writeTypeProblem(vault(), name, change, me, false)?.needsAdmin, `${name} ${JSON.stringify(change)}`).toBe(true);
+        const bare = vault();
+        bare.prepare("INSERT OR REPLACE INTO tags (name, kind) VALUES (?, 'type')").run(name);
+        expect(writeTypeProblem(bare, name, change, me, false)?.needsAdmin, `bare ${name} ${JSON.stringify(change)}`).toBe(true);
+      }
+    }
+    // a defined one the caller's own stamp made (before this rule) takes no binding field
+    const db = vault();
+    db.prepare("INSERT INTO tags (name, kind, fields, created_by, created_via) VALUES ('view', 'type', ?, ?, ?)").run(JSON.stringify({ a: { type: "string" } }), me.by, me.via);
+    expect(writeTypeProblem(db, "view", { fields: { b: { type: "string", strict: true } } }, me, false)?.needsAdmin).toBe(true);
+    expect(writeTypeProblem(db, "view", { fields: { b: { type: "string" } } }, me, false)).toBeNull();
+    // `theme` is a person's own name (the look is the app's setting; the vault keeps `parachute…` names)
+    expect(writeTypeProblem(vault(), "theme", { fields: { s: { type: "string", default: "dark" } } }, me, false)).toBeNull();
+  });
   it("rename from, parent onto, describe, reshape or migrate a reserved type needs admin; adding a field doesn't", () => {
     const db = withApplet();
     expect(writeRenameProblem(db, "applet", "apps", me, false)?.needsAdmin).toBe(true);

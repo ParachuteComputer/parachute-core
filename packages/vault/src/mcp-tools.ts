@@ -28,7 +28,7 @@ import {
   type VaultProjection,
 } from "../core/src/vault-projection.ts";
 import { readVaultConfig, servedDescription, writeVaultConfig } from "./config.ts";
-import { forceFlag, parentsChange, tagChangeRefusal, type TagChange } from "./tag-change-guard.ts";
+import { boxTagHolders, forceFlag, parentsChange, tagChangeGuard, type TagChange } from "./tag-change-guard.ts";
 import { stripTagHash } from "../core/src/tag-hierarchy.ts";
 import { getVaultStore } from "./vault-store.ts";
 import { hasScopeForVault, hasMigrateScopeForVault, parseScopes, validateMintedScopes, logStrictBypass } from "./scopes.ts";
@@ -548,26 +548,15 @@ function countUnknownParam(tool: string, field: string, refused = false): void {
  */
 function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped: boolean, isAdmin = true): void {
   const store = getVaultStore(vaultName);
-  // Scope gap 6: a rename, merge, delete or re-parent that changes what a live
-  // key, private_tags or the published tag reaches is refused unless the call
-  // passes `force: true` (admin only; non-admin write callers can never bypass
-  // a scope/private/published fence with `force: true`); the refusal names the
-  // keys (src/tag-change-guard.ts, the same check as the REST tag routes).
+  // Scope gap 6: a rename, merge, delete or re-parent that changes what a live key, private_tags or the published tag
+  // reaches is refused unless an admin call passes `force: true`; a non-admin write call never passes such a fence
+  // (403 insufficient_scope). One guard for REST, MCP and Cloud: core/src/tag-change-guard.ts.
   const guard = (name: string, change: (p: Record<string, any>) => TagChange | null) =>
     wrapReadTool(tools, name, async (orig, params) => {
       const p = (params ?? {}) as Record<string, any>;
-      const c = isAdmin && forceFlag(p.force) ? null : change(p);
-      const refusal = c && tagChangeRefusal(vaultName, store, c, { scoped });
-      if (refusal) {
-        if (!isAdmin) {
-          const msg = `Forbidden: this change needs the 'vault:${vaultName}:admin' scope. ${String(refusal.message).replace(/Check them[\s\S]*$/, "Overriding key tag-scopes, private_tags, or the published tag with force: true requires admin.")}`;
-          throw Object.assign(
-            new Error(msg),
-            { ...refusal, message: msg, error_type: "insufficient_scope", hint: "ask the vault owner to grant admin scope or run this change with admin" },
-          );
-        }
-        throw Object.assign(new Error(String(refusal.message)), refusal);
-      }
+      const c = change(p);
+      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
+      if (refusal) throw Object.assign(new Error(String(refusal.body.message)), refusal.body);
       return await orig(params);
     });
   guard("rename-tag", (p) => {

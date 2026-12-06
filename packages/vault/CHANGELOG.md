@@ -6,6 +6,23 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Security
+- **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
+  change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys
+  or grants, `private_tags`, the published tag) passed in. The box's REST tag routes and MCP tag tools call it with
+  `boxTagHolders` (hub keys, vault.yaml); Parachute Cloud can call the same function with its grants. An admin caller
+  without `force` hears `409 tag_in_use`; with `force` the change goes; a caller without admin hears `403
+  insufficient_scope`, `force` or not. The 403's words are now the same on REST and MCP (`required_scope` names
+  `vault:<name>:admin`).
+- **A token that is a member and an admin of one vault is refused (T-576).** The vault runs its member checks for
+  callers without admin, so a hub JWT whose `member` claim names this vault (or is `true`, or unreadable) and that
+  carries this vault's admin scope now fails authentication with 401, whatever minted it.
+- **Owner write defines no type the vault keeps for itself (T-576).** `applet`, `view`, `capture`, `component`,
+  `publish`, `parachute…`, `guide` and names under them: one nobody has defined yet (no row, or a bare one) is admin's
+  to define, and write never adds a binding field (`required`, `strict`, a `default`, a new index) to one. A defined
+  one still takes a plain new field. `theme` is not one of these names. A record under `guide/…` no longer declares
+  its type's fields either (only `guide` itself was kept out).
+
 ### Changed
 - **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no
   tag scope) may now, on MCP `manage-types` and REST `/api/types/*`, change any type in the vault, not only the ones it
