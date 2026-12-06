@@ -162,6 +162,7 @@ export default function A() {
     // a route parameter is read as a string; another literal makes the kit throw
     expect(said(`vault.queryRecords({ include_content: true, search: q })`)).toContain("`include_content` (use `includeContent`)");
     expect(said(`vault.queryRecords({ include_content: "true", order_by: field })`)).toBe("");
+    expect(said(`vault.queryRecords({ pathPrefix: "Tasks/", "meta[status]": "open", "meta[due][lt]": today })`)).toBe("");
     // an html applet's code isn't scanned
     expect(appletAdvice(record(m, { extension: "html", content: "<script>vault.queryRecords({ folder: 1 })</script>" }))).toEqual([]);
     // the worked examples the docs tool serves get no warning

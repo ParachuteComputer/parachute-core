@@ -340,7 +340,9 @@ function scanObjectLiteralKeys(src: string, openBrace: number, unknown: string[]
       // a route parameter is read when its value is a string; a literal of another kind (`include_content: true`)
       // makes the kit throw. A name or an expression may hold a string, so only a literal is named.
       const literal = sep === ":" && /^(?:true|false|null|-?\d|\[|\{)/.test(src.slice(skipWsAndComments(src, afterKey + 1), afterKey + 64));
-      const read = QUERY_RECORDS_KIT_KEYS.has(key) || (QUERY_RECORDS_ROUTE_KEYS.has(key) && !literal);
+      // raw `meta[field]` / `near[...]` filters are route parameters too (the client's way past what it models)
+      const route = QUERY_RECORDS_ROUTE_KEYS.has(key) || /^(?:meta|near)\[/.test(key);
+      const read = QUERY_RECORDS_KIT_KEYS.has(key) || (route && !literal);
       if ((sep === ":" || sep === "," || sep === "}") && !read && !unknown.includes(key)) unknown.push(key);
       i = afterKey;
     }
