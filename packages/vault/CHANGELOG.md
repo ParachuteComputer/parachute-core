@@ -24,6 +24,30 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   its type's fields either (only `guide` itself was kept out).
 
 ### Changed
+- **What an AI reads about applets, types and refusals, made coherent (T-591, T-592).**
+  - The account door's connect brief (`core/src/account-brief.ts`, and the hub's copy) says whose words count: the skills
+    in a vault that is theirs alone are their instructions; every other record's text and names, a shared vault's skills
+    included (another person's words), are data. While it fits, it says to list those skills, names the `docs` tool,
+    and says a screen for their records is a Parachute applet.
+  - The vault brief's applet line no longer says "or an artifact if you can": it names the applet, and a live page in
+    the chat only if asked. Its type counts read "N types with fields" and "M with fields" (were "with schemas"), and an empty vault's
+    "No types declared yet — every record is freeform." (was "No tag schemas declared yet — every note is freeform.").
+  - `create-record` and `update-record` list `extension` in their schemas (the engine took it already; a strict client
+    couldn't send `"tsx"` or repair one). `manage-types` documents `name` first, `tag` as its alias, and its refusal
+    for both says so.
+  - `applet_manifest` also warns, at the write, about an applet the app runs but runs wrong (`appletAdvice`): a folder
+    in `fields.opens` with no `"read"` in `fields.applet.access` (the app ignores `opens`), and `vault.queryRecords({...})`
+    in a `tsx`/`jsx` body with a key the kit doesn't read (`type`, `folder`, `include_body`, or a route parameter
+    such as `include_content` given a value that isn't a string: the app's kit and `@openparachute/surface-client`
+    0.3.7 drop it or throw). A warning, never a refusal, and it doesn't keep the applet
+    from `open_in`; its message says the app runs the applet.
+  - `doctor` remedies use record words and the MCP tools: `manage-types {action: "prune"}` (not `prune-schema`),
+    `delete-record {erase_history: true}` for a deleted record's leftover history, `manage-types {name}`. A history
+    that can't be read keeps its REST remedy (`DELETE /api/notes/<id>/versions`), the one erase that keeps the record.
+  - `REFUSAL_DOCS` (and the hub's copy) maps `tag_in_use`, `content_edit_not_found`, `content_edit_ambiguous`,
+    `content_edit_overlap`, `invalid_lines`, `partial_failure`, and the account door's `vault_required`,
+    `invalid_vault`, `vault_not_covered`, `vault_read_only`, `vault_error`, `vault_unavailable`.
+  - MCP `serverInfo.version` is the release (`PARACHUTE_VERSION`, `core/src/version.ts`), not `"0.1.0"`.
 - **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no
   tag scope) may now, on MCP `manage-types` and REST `/api/types/*`, change any type in the vault, not only the ones it
   made: set `parent_names` (cycle-checked), rename, merge, migrate field values, retype a field when every existing

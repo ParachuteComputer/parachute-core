@@ -285,3 +285,21 @@ describe("tools/list annotations follow the caller's level", () => {
     expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"], scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
   });
 });
+
+describe("MCP initialize reports real PARACHUTE_VERSION (T-592)", () => {
+  test("handleMcp serverInfo.version matches package.json, not hardcoded 0.1.0", async () => {
+    const req = new Request("http://localhost:1940/vault/v/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+      }),
+    });
+    const res: any = await (await handleMcp(req, () => [], "test-server", "v", fullAuth(), "")).json();
+    expect(res.result.serverInfo.version).toBe(pkg.version);
+    expect(res.result.serverInfo.version).not.toBe("0.1.0");
+  });
+});

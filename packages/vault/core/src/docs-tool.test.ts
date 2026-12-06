@@ -133,7 +133,7 @@ describe("the server instructions name the docs tool and the version", () => {
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
     // T-476 sims: the section opens with when to read the choosing page, and who builds which (a chat app with no
     // artifacts makes an applet): an AI that read "A Claude artifact reads with…" first took the line for Claude's only
-    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: an applet in the Parachute app, or an artifact if you can: `watchTool` on `query-records`');
+    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: an applet in the Parachute app; a live page if asked: `watchTool` on `query-records`');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {
@@ -353,6 +353,30 @@ describe("refusals and warnings point at their fix", () => {
     // every page the map names has an offline copy
     for (const topic of new Set(Object.values(REFUSAL_DOCS).map((t) => t.split("#")[0]!))) expect({ topic, body: typeof OFFLINE_PAGES[topic]?.body }).toEqual({ topic, body: "string" });
     expect(OFFLINE_PAGES["fix/refusals"]?.body).toBeString();
+  });
+  test("new refusal codes from PR #218 and /mcp account door are mapped in REFUSAL_DOCS (T-592)", () => {
+    for (const code of [
+      "applet_id_taken",
+      "invalid_applet_access",
+      "content_edit_not_found",
+      "content_edit_ambiguous",
+      "content_edit_overlap",
+      "invalid_lines",
+      "tag_in_use",
+      "partial_failure",
+      "vault_required",
+      "invalid_vault",
+      "vault_not_covered",
+      "vault_read_only",
+      "vault_error",
+      "vault_unavailable",
+    ]) {
+      expect(Object.hasOwn(REFUSAL_DOCS, code), `REFUSAL_DOCS should map ${code}`).toBe(true);
+    }
+    // each to its own section of parachute.computer#218
+    expect(REFUSAL_DOCS.invalid_content_edit).toBe("fix/refusals#an-edit-that-didnt-match");
+    expect(REFUSAL_DOCS.tag_in_use).toBe("fix/refusals#a-type-other-things-depend-on");
+    expect(REFUSAL_DOCS.vault_read_only).toBe("fix/refusals#the-one-address-for-all-vaults");
   });
   test("only the map's own keys: an error_type or code named like an object's own property gets the list page", () => {
     expect(withRefusalDocs(refused("constructor"), ctx).structuredContent!.docs).toBe("https://parachute.computer/docs/v/0.9/fix/refusals/");

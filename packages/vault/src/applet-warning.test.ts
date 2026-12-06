@@ -13,7 +13,8 @@ import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
 import type { AuthResult } from "./auth.ts";
-import { appletProblems, appletWarning } from "../core/src/applet-record.ts";
+import { appletAdvice, appletProblems, appletWarning } from "../core/src/applet-record.ts";
+import { openingApplets } from "../core/src/app-links.ts";
 
 const record = (applet: unknown, more: Record<string, unknown> = {}) => ({ tags: ["applet"], extension: "tsx", content: "export default () => null;", metadata: { applet } as Record<string, unknown>, ...more });
 
@@ -91,6 +92,84 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "ab" })).toMatch(/`glyph`/);
     for (const glyph of ["🍽", "☺", "❀", "⌂", "🧁", " ❀ ", "❀ ", "\u00a0❀"]) expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph })).toBe("");
     expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "👍🏽" })).toMatch(/`glyph` is one character \(one code point\)/);
+  });
+
+  // T-591: an applet the app runs but runs wrong is told so at the write, and is still offered (app-links.ts reads
+  // appletProblems only): `fields.opens` naming a folder without `"read"`, or `queryRecords({...})` with a key the
+  // kit drops or throws on.
+  const opener = (allow: unknown[], opensPath = "Sessions/") => ({
+    tags: ["applet"], extension: "tsx", content: "export default () => null;",
+    metadata: { applet: { contract: 2, id: "sessions", name: "Sessions", ...(allow.length ? { access: [{ vault: "here", allow }] } : {}) }, opens: [{ type: "session", path: opensPath }] },
+  });
+  test("an opens folder with no read grant is advice, not a problem; a read on it or its parent clears it", () => {
+    const broken = opener([{ path: "Sessions/", verbs: ["create"] }]);
+    expect(appletProblems(broken)).toEqual([]);
+    expect(appletAdvice(broken).join(" | ")).toMatch(/`fields\.opens` names `Sessions\/`, which has no `"read"`/);
+    const warn = appletWarning(broken);
+    expect(warn?.code).toBe("applet_manifest");
+    expect(warn?.message).toMatch(/^The Parachute app runs this applet, but `fields\.opens`/);
+    expect(warn?.message).toMatch(/whole `applet` object/);
+    expect(appletAdvice(opener([]))).toHaveLength(1);
+    expect(appletAdvice(opener([{ path: "Other/", verbs: ["read"] }]))).toHaveLength(1);
+    expect(appletAdvice(opener([{ path: "Sessions/", verbs: ["read", "create"] }]))).toEqual([]);
+    expect(appletAdvice(opener([{ path: "Work/", verbs: ["read"] }], "Work/Sessions/"))).toEqual([]);
+    expect(appletWarning(opener([{ path: "Sessions/", verbs: ["read", "create"] }]))).toBeNull();
+  });
+
+  test("queryRecords with a key the kit doesn't read is advice; the kit's keys and the route's string parameters are not", async () => {
+    const m = { contract: 2, id: "sessions", name: "Sessions", access: [{ vault: "here", allow: [{ path: "Sessions/", verbs: ["read"] }] }] };
+    const said = (content: string) => appletAdvice(record(m, { content })).join(" | ");
+    // include_body: true throws in the kit (a non-string unknown key); type and folder are dropped
+    const bad = `import { vault } from "parachute";\nexport default function A() { vault.queryRecords({ folder: "Sessions/", type: "session", include_body: true }); return null; }\n`;
+    expect(said(bad)).toContain("`folder` (use `pathPrefix`)");
+    expect(said(bad)).toContain("`type` (use `tag`)");
+    expect(said(bad)).toContain("`include_body` (use `includeBody`)");
+    expect(appletProblems(record(m, { content: bad }))).toEqual([]);
+    const warn = appletWarning(record(m, { content: bad }));
+    expect(warn?.message).toMatch(/^The Parachute app runs this applet, but the code calls `queryRecords`/);
+    expect(warn?.message).not.toMatch(/whole `applet` object/);
+    // and it is still offered to open what it opens
+    const opening = { id: "a1", ...record(m, { content: bad }), metadata: { applet: m, opens: [{ type: "session", path: "Sessions/" }] } };
+    expect(openingApplets([opening]).map((a) => a.id)).toEqual(["a1"]);
+    // a string passes through to GET /api/notes, which reads path_prefix
+    expect(said(`vault.queryRecords({ path_prefix: "Sessions/" })`)).toBe("");
+    // nested objects, template literals, comments and strings that mention queryRecords, spreads
+    const valid = `import { vault } from "parachute";
+// vault.queryRecords({ bogus_in_comment: true })
+const hint = "vault.queryRecords({ bogus_in_string: 1 })";
+export default function A() {
+  const sub = "2026", more = {};
+  vault.queryRecords({
+    pathPrefix: \`Sessions/\${sub}/\`,
+    fields: { status: "open", custom_nested_key: { eq: 1 } },
+    date: { field: "due", from: "2026-01-01" },
+    includeFields: true, includeBody: true, includeLinks: true,
+    orderBy: "due", sort: "desc", limit: Math.min(50, 100), offset: 0, search: "hello",
+    ...more,
+  });
+  return null;
+}
+`;
+    expect(said(valid)).toBe("");
+    // an apostrophe in JSX text doesn't hide a later call; a type argument doesn't either; a prototype name is a key
+    expect(said(`const A = () => <p>You don't have any yet</p>;\nvault.queryRecords({ folder: "Sessions/" });`)).toContain("`folder`");
+    expect(said(`vault.queryRecords<Session>({ type: "session" })`)).toContain("`type` (use `tag`)");
+    expect(said(`vault.queryRecords({ constructor: 1 })`)).toMatch(/`constructor`; it reads/);
+    // nor a quote in a regular expression, or after a closing tag
+    expect(said(`const clean = (s) => s.replace(/'/g, "");\nvault.queryRecords({ folder: "A/" });`)).toContain("`folder`");
+    expect(said(`const A = () => <p><b>Tom</b>'s list</p>;\nvault.queryRecords({ folder: "A/" });`)).toContain("`folder`");
+    expect(said(`const half = total / 2; const r = x / y;\nvault.queryRecords({ pathPrefix: "A/", limit: half });`)).toBe("");
+    // a route parameter is read as a string; another literal makes the kit throw
+    expect(said(`vault.queryRecords({ include_content: true, search: q })`)).toContain("`include_content` (use `includeContent`)");
+    expect(said(`vault.queryRecords({ include_content: "true", order_by: field })`)).toBe("");
+    // an html applet's code isn't scanned
+    expect(appletAdvice(record(m, { extension: "html", content: "<script>vault.queryRecords({ folder: 1 })</script>" }))).toEqual([]);
+    // the worked examples the docs tool serves get no warning
+    const { APPLET_EXAMPLES_LIST } = await import("../core/src/build-recipes.ts");
+    for (const ex of APPLET_EXAMPLES_LIST) {
+      const r = { tags: [...ex.record.tags], extension: ex.record.extension, content: ex.code, metadata: ex.record.fields as unknown as Record<string, unknown> };
+      expect(appletWarning(r), ex.title).toBeNull();
+    }
   });
 });
 

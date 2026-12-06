@@ -234,7 +234,7 @@ function toolsForMintedScope(scope: string): Array<{
     "request-attachment-download",
     "read-attachment",
   ];
-  const write = [...read, "create-note", "update-note", "delete-note", "request-attachment-upload", "add-attachment"];
+  const write = [...read, "create-note", "update-note", "delete-note", "manage-types", "request-attachment-upload", "add-attachment"];
   const admin = [
     ...write,
     "manage-token",
@@ -609,9 +609,10 @@ describe("account MCP — initialize + tools", () => {
       );
       expect(init.status).toBe(200);
       const initBody = (await init.json()) as {
-        result: { serverInfo: { name: string }; protocolVersion: string; instructions?: string };
+        result: { serverInfo: { name: string; version: string }; protocolVersion: string; instructions?: string };
       };
       expect(initBody.result.serverInfo.name).toBe("parachute-account");
+      expect(initBody.result.serverInfo.version).toBe((await import("../../package.json")).default.version);
       expect(initBody.result.protocolVersion).toBe("2025-11-25");
       // the connect brief is about the person's vaults, not tool plumbing (T-476; vault-words.test.ts has the rest)
       expect(initBody.result.instructions).toMatch(/It goes in the main vault, personal,/);
@@ -642,6 +643,22 @@ describe("account MCP — initialize + tools", () => {
       expect(qn?.inputSchema?.required ?? []).not.toContain("vault");
       // T-476: the vault lists add-attachment; this door doesn't (a file goes through the vault the AI connected to).
       expect(listBody.result.tools.map((t) => t.name)).not.toContain("add-attachment");
+      // T-592: owner write callers see manage-types on the box account door too (Core #230 opened lossless type evolution to write).
+      const writeToken = await bearer(h, ["account:self:vaults:personal:write"]);
+      const writeListed = await handleAccountMcp(bearerReq(writeToken, rpc("tools/list")), mcpDeps(h));
+      const writeNames = ((await writeListed.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+      expect(writeNames).toContain("manage-types");
+      expect(writeNames).not.toContain("add-attachment");
+      // ...and, for the budget, not the 0.8 names an admin or read session still sees (find-path, request-attachment-*)
+      const readToken = await bearer(h, ["account:self:vaults:personal:read"]);
+      const readListed = await handleAccountMcp(bearerReq(readToken, rpc("tools/list")), mcpDeps(h));
+      const readNames = ((await readListed.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+      for (const n of ["find-path", "request-attachment-upload", "request-attachment-download"]) {
+        expect(writeNames).not.toContain(n);
+        expect(names).toContain(n);
+      }
+      expect(readNames).toContain("find-path");
+      expect(readNames).toContain("request-attachment-download");
       // The catalog caveat is said once, on list-vaults, not on every proxied tool (the writer-list budget).
       expect(listBody.result.tools.find((t) => t.name === "list-vaults")?.description).toMatch(/Catalog caveat/);
       expect(qn?.description).not.toMatch(/Catalog caveat/);

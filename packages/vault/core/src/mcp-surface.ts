@@ -170,7 +170,7 @@ function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<
   if (obj.tag !== undefined) {
     if (typeof obj.tag !== "string" || stripTagHash(obj.tag) !== stripTagHash(obj.name)) {
       throw Object.assign(
-        new Error(`${label}: pass \`tag\` or \`name\`, not both with different values (\`name\` is an alias for \`tag\`).`),
+        new Error(`${label}: pass \`tag\` or \`name\`, not both with different values (\`tag\` is an alias for \`name\`).`),
         { error_type: "invalid_query", field: "name", hint: "pass tag or name, not both" },
       );
     }

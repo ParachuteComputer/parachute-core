@@ -51,6 +51,14 @@ describe.skipIf(!is091 || lacks("multi-vault-door"))("one multi-vault door", () 
       for (const t of ["create-vault", "grant-access", "revoke-access", "list-access", "invite-to-vault", "take-back-invite", "manage-token"]) expect(names).not.toContain(t);
       expect(tokens(forModel(tools))).toBeLessThanOrEqual(4000);
       fp("multivault/writer.tools", names);
+      // T-592: a write session changes types here as at the vault (owner write evolves types); for the budget its list
+      // leaves out the 0.8 names, and a call naming one still reaches the vault
+      if (!lacks("account-manage-types")) {
+        expect(names).toContain("manage-types");
+        for (const t of ["find-path", "request-attachment-upload", "request-attachment-download"]) expect(names).not.toContain(t);
+        const old = await c.refused("request-attachment-download", { vault: write, attachment_id: "no-such-attachment" });
+        expect(old?.error_type, JSON.stringify(old)).not.toBe("unknown_tool");
+      }
       const create = tools.find((t) => t.name === "create-record")!;
       expect((create.inputSchema as { required?: string[] }).required ?? []).toContain("vault");
       // `docs` touches no vault (T-476): no `vault` to name, and a call without one reaches a vault's docs tool (which

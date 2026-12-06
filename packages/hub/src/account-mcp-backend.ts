@@ -57,8 +57,14 @@ export interface ModuleMcpBackend {
  * like it, the budget leaves out the tools' MCP annotations, which the model never reads).
  * The catalog caveat (the list comes from one vault's live list) is said once, on list-vaults.
  */
-const VAULT_FIELD_REQUIRED = "Vault name (list-vaults shows them).";
-const VAULT_FIELD_FAN_OUT = "Vault name. Omit to query every vault you can read.";
+const VAULT_FIELD_REQUIRED = "Vault name";
+const VAULT_FIELD_FAN_OUT = "Vault name; omit for all vaults";
+
+/** The 0.8 names 0.9 lists as aliases until 1.0: vault core/src/mcp-short.ts TOOL_ALIASES (docs-links-parity.test.ts). */
+export const OLD_NAMES: ReadonlySet<string> = new Set([
+  "find-path", "update-tag", "rename-tag", "merge-tags", "delete-tag", "prune-schema",
+  "request-attachment-upload", "request-attachment-download", "manage-token",
+]);
 
 const listCache = new WeakMap<AccountToolContext, Promise<readonly ListedMcpTool[]>>();
 
@@ -302,7 +308,8 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
   const coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx));
   if (coverage.vaults.length === 0) return [];
   const candidates = schemaSourceCandidates(ctx, coverage.vaults);
-  const topRank = COMPOSED_VERB_RANK[verbForVault(ctx, candidates[0]!.name)];
+  const top = verbForVault(ctx, candidates[0]!.name);
+  const topRank = COMPOSED_VERB_RANK[top];
   for (const vault of candidates) {
     try {
       const result = await postVaultMcp(ctx, vault, verbForVault(ctx, vault.name), "tools/list");
@@ -317,14 +324,15 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
             !!t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string",
         )
         .filter((t) => !HUB_NATIVE_TOOL_NAMES.has(t.name))
-        // T-476: a vault lists manage-types to a write session (it may make a new type). This door keeps it to keys
-        // that hold admin, as before: its writer list fits a 4,000-token budget (contracts door/multivault), and an AI
-        // makes a type at the vault's own address.
-        .filter((t) => t.name !== "manage-types" || verbForVault(ctx, vault.name) === "admin")
-        // T-476: add-attachment (a file sent in the call) isn't listed here, for the same budget: an AI stores a file
-        // through the vault it was connected to, and Cloud's account door has no attachment tools. A call naming it
-        // still reaches the vault, which checks the write verb.
+        // T-476: add-attachment (a file sent in the call) isn't listed here, for the 4,000-token budget of a writer's
+        // list (contracts door/multivault): an AI stores a file through the vault it was connected to, and Cloud's
+        // account door has no attachment tools. A call naming it still reaches the vault, which checks the write verb.
         .filter((t) => t.name !== "add-attachment")
+        // T-592: a write session sees manage-types here as at the vault (Core #230: owner write evolves types). To keep
+        // that list in the same budget, a write session isn't shown the 0.8 names (each has a 0.9 tool that does the
+        // same: find-path is query-records, the request-attachment pair attachment-url); a call naming one still
+        // reaches the vault. A read or admin session's list is as before, aliases and all.
+        .filter((t) => top !== "write" || !OLD_NAMES.has(t.name))
         .map((t) => injectVaultSelector(COMPOSED_VERB_RANK[verbForVault(ctx, vault.name)] < topRank ? { ...t, annotations: undefined } : t));
     } catch {
       // Try the next covered vault (highest-verb first). Empty catch continues.

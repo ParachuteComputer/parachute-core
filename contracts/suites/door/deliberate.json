@@ -431,6 +431,24 @@
       "status": "deliberate",
       "owner": "T-476 links",
       "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
+    },
+    {
+      "id": "account-manage-types",
+      "keys": [
+        "has/account-manage-types"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "lacks": [
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "owner": "parachute-cloud's pin of core (T-592)",
+      "why": "A write session on the box's account door lists `manage-types`, as a vault's own address does since owner write evolves types, and for its 4,000-token budget leaves the 0.8 alias names out of its list (a call naming one still reaches the vault). The cloud doors list what their pinned core lists until they pin the core commit that made the change."
     }
   ]
 }
