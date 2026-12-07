@@ -24,6 +24,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   its type's fields either (only `guide` itself was kept out).
 
 ### Changed
+- **Every MCP tool has a title, and the record tools link their docs (T-573).** Claude's connector directory asked for
+  both. `tools/list` sends a plain name for each tool twice: `annotations.title` and the top-level `title` (MCP
+  2025-06-18), e.g. "Query records", "Vault info", "Query notes (deprecated)"; an applet's `open-<id>` tool uses the
+  applet's name. The titles live in the one table, `core/src/mcp-annotations.ts` (`TOOL_TITLES`), so every door sends
+  the same ones. `query-records`, `create-record`, `update-record` and their aliases `query-notes`, `create-note`,
+  `update-note` end with `Docs: https://parachute.computer/docs/build/reference/mcp/`. The 4,000-token budget counts
+  what the model reads, so it leaves the title out as it leaves the annotations out; to make room for the links, a few
+  parameter descriptions of `query-notes`/`query-records` and `create-note`/`create-record` are shorter.
 - **What an AI reads about applets, types and refusals, made coherent (T-591, T-592).**
   - The account door's connect brief (`core/src/account-brief.ts`, and the hub's copy) says whose words count: the skills
     in a vault that is theirs alone are their instructions; every other record's text and names, a shared vault's skills

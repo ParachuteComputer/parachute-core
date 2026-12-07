@@ -292,9 +292,13 @@ describe("tools/list annotations follow the caller's level", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     });
     const res: any = await (await handleMcp(req, tools, "test-server", "v", fullAuth(), "")).json();
-    const info = res.result.tools.find((t: { name: string }) => t.name === "vault-info");
-    expect(info?.title).toBe("Vault info");
-    expect(info?.annotations?.title).toBe("Vault info");
+    const listed: { name: string; title?: unknown; annotations?: { title?: unknown } }[] = res.result.tools;
+    expect(listed.length).toBeGreaterThan(0);
+    for (const t of listed) {
+      expect({ tool: t.name, title: typeof t.title === "string" && t.title.trim() !== "" && t.title !== t.name }).toEqual({ tool: t.name, title: true });
+      expect({ tool: t.name, same: t.annotations?.title }).toEqual({ tool: t.name, same: t.title });
+    }
+    expect(listed.find((t) => t.name === "vault-info")?.title).toBe("Vault info");
   });
 });
 

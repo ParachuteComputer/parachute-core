@@ -228,7 +228,7 @@
 {"key":"mcp/admin.tool.query-notes.words","value":"687b3e5be048ab1b"}
 {"key":"mcp/admin.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/admin.tool.query-records.present","value":true}
-{"key":"mcp/admin.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/admin.tool.query-records.schema","value":"1edf9f42f6925b8d"}
 {"key":"mcp/admin.tool.query-records.words","value":"648f8a04e18cf499"}
 {"key":"mcp/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/admin.tool.read-attachment.present","value":true}
@@ -326,7 +326,7 @@
 {"key":"mcp/read.tool.query-notes.words","value":"687b3e5be048ab1b"}
 {"key":"mcp/read.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/read.tool.query-records.present","value":true}
-{"key":"mcp/read.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/read.tool.query-records.schema","value":"1edf9f42f6925b8d"}
 {"key":"mcp/read.tool.query-records.words","value":"648f8a04e18cf499"}
 {"key":"mcp/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/read.tool.read-attachment.present","value":true}
@@ -413,7 +413,7 @@
 {"key":"mcp/write.tool.query-notes.words","value":"687b3e5be048ab1b"}
 {"key":"mcp/write.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/write.tool.query-records.present","value":true}
-{"key":"mcp/write.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/write.tool.query-records.schema","value":"1edf9f42f6925b8d"}
 {"key":"mcp/write.tool.query-records.words","value":"648f8a04e18cf499"}
 {"key":"mcp/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/write.tool.read-attachment.present","value":true}
