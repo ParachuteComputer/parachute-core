@@ -248,6 +248,7 @@ export default function Clients() { return <Page title="Clients" />; }`);
     // a declared function registers nothing
     expect(appletAdvice(withOpens(`function onOpen(r) { show(r); }\nlink.open(c);`))).toHaveLength(1);
     expect(appletAdvice(withOpens(`props.onOpen(c);\nlink.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`uni?.onOpen(show);\napp?.onOpen?.(show);\nlink.open(c);`))).toEqual([]);
   });
 });
 
