@@ -293,26 +293,33 @@ export function errorOut(err: unknown, tool = ""): unknown {
  * tool's description: contracts/suites/door/plain-descriptions.test.ts. */
 const LINK_LINE = "The reply's `link` opens it in the person's Parachute app.";
 
+/** Concise reference to the MCP API docs, carried on record/note read & write tools (T-573). */
+export const MCP_DOCS_URL = "https://parachute.computer/docs/build/reference/mcp/";
+const DOCS_REF = `Docs: ${MCP_DOCS_URL}`;
+const NOTE_ALIAS_DOCS: ReadonlySet<string> = new Set(["query-notes", "create-note", "update-note"]);
+
 /** The record tools' own descriptions: #21's short text with the 0.9 sentences, in record words. */
 export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
   "query-records": `Read records: one record, a list, a search, a link neighbourhood or path, counts, or history.
 - One: \`id\` (id, path or title); \`lines: {from, to}\` reads numbered lines and \`find\` matching ones (with \`body_rev\`). Lists omit ${BODY} unless \`include_${BODY}: true\`.
 - Filters AND. \`type\` includes subtypes (\`event\` finds \`event/meeting\`); \`tag\` is a label. \`${FIELDS}\` operators work on any field (indexed is fastest; others warn \`scan\`).
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
-- ${HYBRID_TEXT.line}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names what the record is (structured kind with fields); \`tags\` holds sparse cross-cutting labels (separate from the type name). If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE}`,
+- ${HYBRID_TEXT.line}
+${DOCS_REF}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names what the record is (structured kind with fields); \`tags\` holds sparse cross-cutting labels (separate from the type name). If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE} ${DOCS_REF}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
-- \`if_missing: "create"\` makes it if missing. ${LINK_LINE}`,
+- \`if_missing: "create"\` makes it if missing. ${LINK_LINE} ${DOCS_REF}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",
 };
 
-/** A deprecated note-named tool's description: one line, as #21's other aliases have. */
+/** A deprecated note-named tool's description: one line, as #21's other aliases have (with API docs URL on read/write aliases, T-573). */
 export function noteAliasDescription(noteTool: string): string {
-  return `Deprecated (gone in 1.0): use ${RECORD_TOOL_NAMES[noteTool]}.`;
+  const base = `Deprecated (gone in 1.0): use ${RECORD_TOOL_NAMES[noteTool]}.`;
+  return NOTE_ALIAS_DOCS.has(noteTool) ? `${base} ${DOCS_REF}` : base;
 }
 
 /**

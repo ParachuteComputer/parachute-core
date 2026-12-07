@@ -39,9 +39,11 @@ import { keyLevelOnVault } from "./key-level.ts";
 
 export interface ListedMcpTool {
   name: string;
+  /** Human-readable display title (MCP spec 2025-06-18), passed through from the vault (T-573). */
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** The vault's own MCP annotations (readOnlyHint …), passed through as the vault sent them (T-456). */
+  /** The vault's own MCP annotations (title, readOnlyHint …), passed through as the vault sent them (T-456, T-573). */
   annotations?: Record<string, unknown>;
 }
 
@@ -252,6 +254,7 @@ export const VAULT_AGNOSTIC_TOOLS: ReadonlySet<string> = new Set(["docs"]);
 
 function injectVaultSelector(tool: {
   name: string;
+  title?: unknown;
   description?: unknown;
   inputSchema?: unknown;
   annotations?: unknown;
@@ -277,11 +280,19 @@ function injectVaultSelector(tool: {
     if (!req.includes("vault")) schema.required = [...req, "vault"];
   }
   const description = typeof tool.description === "string" ? tool.description : tool.name;
-  const annotations =
+  const rawAnnotations =
     tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)
-      ? { annotations: tool.annotations as Record<string, unknown> }
-      : {};
-  return { name: tool.name, description, inputSchema: schema, ...annotations };
+      ? (tool.annotations as Record<string, unknown>)
+      : undefined;
+  const annotations = rawAnnotations ? { annotations: rawAnnotations } : {};
+  const rawTitle =
+    typeof tool.title === "string" && tool.title.length > 0
+      ? tool.title
+      : typeof rawAnnotations?.title === "string" && rawAnnotations.title.length > 0
+        ? rawAnnotations.title
+        : undefined;
+  const title = rawTitle ? { title: rawTitle } : {};
+  return { name: tool.name, ...title, description, inputSchema: schema, ...annotations };
 }
 
 /**
@@ -320,7 +331,7 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
       if (!tools) continue;
       return tools
         .filter(
-          (t): t is { name: string; description?: unknown; inputSchema?: unknown; annotations?: unknown } =>
+          (t): t is { name: string; title?: unknown; description?: unknown; inputSchema?: unknown; annotations?: unknown } =>
             !!t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string",
         )
         .filter((t) => !HUB_NATIVE_TOOL_NAMES.has(t.name))

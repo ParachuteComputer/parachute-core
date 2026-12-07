@@ -71,7 +71,7 @@
 {"key":"exit/file.pathless","value":{"name":"_unpathed/exit-fixture pathless note.md","text":"---\nid: <id>\ntags:\n  - exit/nested-tag\ncreated_at: <time>\nupdated_at: <time>\n---\nexit-fixture pathless note\n"}}
 {"key":"exit/file.vault.yaml.keys","value":["export_format_version","exported_at","name"]}
 {"key":"exit/http.headers","value":{"disposition":"attachment; filename=\"vault-<v>-<time>.tar\"","type":"application/x-tar"}}
-{"key":"files/add-attachment.annotations","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"files/add-attachment.annotations","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"files/add-attachment.refusal.digest","value":{"field":"file.digest","isError":true,"type":"digest_mismatch"}}
 {"key":"files/add-attachment.refusal.no-record","value":{"field":"record","isError":true,"type":"not_found"}}
 {"key":"files/add-attachment.refusal.size","value":{"field":"file.size","isError":true,"type":"size_mismatch"}}
@@ -154,111 +154,111 @@
 {"key":"mcp/admin.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/admin.server.name","value":"parachute-vault/<v>"}
 {"key":"mcp/admin.tool-count","value":27}
-{"key":"mcp/admin.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"mcp/admin.tool.add-attachment.present","value":true}
 {"key":"mcp/admin.tool.add-attachment.schema","value":"57a4ad1fb87584f3"}
 {"key":"mcp/admin.tool.add-attachment.words","value":"1c181e27044ae1c0"}
-{"key":"mcp/admin.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
 {"key":"mcp/admin.tool.attachment-url.present","value":true}
 {"key":"mcp/admin.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/admin.tool.attachment-url.words","value":"ee8c7e50e951388b"}
-{"key":"mcp/admin.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/admin.tool.create-note.present","value":true}
 {"key":"mcp/admin.tool.create-note.schema","value":"de54769232173731"}
-{"key":"mcp/admin.tool.create-note.words","value":"c7a3d13f388b612d"}
-{"key":"mcp/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.create-note.words","value":"41afe0fc9277e180"}
+{"key":"mcp/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"mcp/admin.tool.create-record.present","value":true}
-{"key":"mcp/admin.tool.create-record.schema","value":"e72be25672694e2c"}
-{"key":"mcp/admin.tool.create-record.words","value":"7d9b1bb884851c1e"}
-{"key":"mcp/admin.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.create-record.schema","value":"0f933cc20d2b3525"}
+{"key":"mcp/admin.tool.create-record.words","value":"14383e8aeaf65daa"}
+{"key":"mcp/admin.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
 {"key":"mcp/admin.tool.delete-note.present","value":true}
 {"key":"mcp/admin.tool.delete-note.schema","value":"2656caccbe8c4d2b"}
 {"key":"mcp/admin.tool.delete-note.words","value":"2413c995a101e2aa"}
-{"key":"mcp/admin.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete record"}}
 {"key":"mcp/admin.tool.delete-record.present","value":true}
 {"key":"mcp/admin.tool.delete-record.schema","value":"2656caccbe8c4d2b"}
 {"key":"mcp/admin.tool.delete-record.words","value":"0c9ad5a1f72c5345"}
-{"key":"mcp/admin.tool.delete-tag.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.delete-tag.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete tag (deprecated)"}}
 {"key":"mcp/admin.tool.delete-tag.present","value":true}
 {"key":"mcp/admin.tool.delete-tag.schema","value":"cd73381db2de3295"}
 {"key":"mcp/admin.tool.delete-tag.words","value":"e41c936afc6cc259"}
-{"key":"mcp/admin.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"mcp/admin.tool.docs.present","value":true}
 {"key":"mcp/admin.tool.docs.schema","value":"7e3411fe7a464e23"}
 {"key":"mcp/admin.tool.docs.words","value":"022b104bab7ee852"}
-{"key":"mcp/admin.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
 {"key":"mcp/admin.tool.doctor.present","value":true}
 {"key":"mcp/admin.tool.doctor.schema","value":"be7c2882c96356b3"}
 {"key":"mcp/admin.tool.doctor.words","value":"89fd6195eba3e677"}
-{"key":"mcp/admin.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Find link path (deprecated)"}}
 {"key":"mcp/admin.tool.find-path.present","value":true}
 {"key":"mcp/admin.tool.find-path.schema","value":"9067a8cde9db075a"}
 {"key":"mcp/admin.tool.find-path.words","value":"955bc40e10e0dd8d"}
-{"key":"mcp/admin.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
 {"key":"mcp/admin.tool.list-tags.present","value":true}
 {"key":"mcp/admin.tool.list-tags.schema","value":"f7bed7385a39f6ca"}
 {"key":"mcp/admin.tool.list-tags.words","value":"1cbc254a61400d75"}
-{"key":"mcp/admin.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
 {"key":"mcp/admin.tool.list-types.present","value":true}
 {"key":"mcp/admin.tool.list-types.schema","value":"cad3bd365285cdbc"}
 {"key":"mcp/admin.tool.list-types.words","value":"0f65df46d485ab21"}
-{"key":"mcp/admin.tool.manage-keys.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.manage-keys.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage keys"}}
 {"key":"mcp/admin.tool.manage-keys.present","value":true}
 {"key":"mcp/admin.tool.manage-keys.schema","value":"64e302cdc4abf04d"}
 {"key":"mcp/admin.tool.manage-keys.words","value":"7c5d6f11455938a8"}
-{"key":"mcp/admin.tool.manage-token.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.manage-token.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage tokens (deprecated)"}}
 {"key":"mcp/admin.tool.manage-token.present","value":true}
 {"key":"mcp/admin.tool.manage-token.schema","value":"64e302cdc4abf04d"}
 {"key":"mcp/admin.tool.manage-token.words","value":"fd0e248ccb987768"}
-{"key":"mcp/admin.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage types"}}
 {"key":"mcp/admin.tool.manage-types.present","value":true}
 {"key":"mcp/admin.tool.manage-types.schema","value":"8dc5f1836317b45b"}
 {"key":"mcp/admin.tool.manage-types.words","value":"7fa879b346e7505f"}
-{"key":"mcp/admin.tool.merge-tags.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.merge-tags.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Merge tags (deprecated)"}}
 {"key":"mcp/admin.tool.merge-tags.present","value":true}
 {"key":"mcp/admin.tool.merge-tags.schema","value":"17e70757685c08b1"}
 {"key":"mcp/admin.tool.merge-tags.words","value":"429334bfb520211c"}
-{"key":"mcp/admin.tool.prune-schema.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.prune-schema.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Prune schema (deprecated)"}}
 {"key":"mcp/admin.tool.prune-schema.present","value":true}
 {"key":"mcp/admin.tool.prune-schema.schema","value":"6ea05ec1efe9a075"}
 {"key":"mcp/admin.tool.prune-schema.words","value":"0cec33d777cda665"}
-{"key":"mcp/admin.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
 {"key":"mcp/admin.tool.query-notes.present","value":true}
 {"key":"mcp/admin.tool.query-notes.schema","value":"8e28370f1a8d9fb2"}
-{"key":"mcp/admin.tool.query-notes.words","value":"c23b0589544d1453"}
-{"key":"mcp/admin.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"mcp/admin.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/admin.tool.query-records.present","value":true}
-{"key":"mcp/admin.tool.query-records.schema","value":"0c6b2a719e95a5cd"}
-{"key":"mcp/admin.tool.query-records.words","value":"531617bbb9be0b74"}
-{"key":"mcp/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/admin.tool.query-records.words","value":"648f8a04e18cf499"}
+{"key":"mcp/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/admin.tool.read-attachment.present","value":true}
 {"key":"mcp/admin.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
 {"key":"mcp/admin.tool.read-attachment.words","value":"c034adf0cd5e438b"}
-{"key":"mcp/admin.tool.rename-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.rename-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Rename tag (deprecated)"}}
 {"key":"mcp/admin.tool.rename-tag.present","value":true}
 {"key":"mcp/admin.tool.rename-tag.schema","value":"c7668d8995009ba2"}
 {"key":"mcp/admin.tool.rename-tag.words","value":"af56666801381b61"}
-{"key":"mcp/admin.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/admin.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
 {"key":"mcp/admin.tool.request-attachment-download.present","value":true}
 {"key":"mcp/admin.tool.request-attachment-download.schema","value":"159f5180c1009931"}
 {"key":"mcp/admin.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
-{"key":"mcp/admin.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Request attachment upload URL (deprecated)"}}
 {"key":"mcp/admin.tool.request-attachment-upload.present","value":true}
 {"key":"mcp/admin.tool.request-attachment-upload.schema","value":"3d376f61fa6b1f09"}
 {"key":"mcp/admin.tool.request-attachment-upload.words","value":"25fd34ae86ee8b1a"}
-{"key":"mcp/admin.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
 {"key":"mcp/admin.tool.update-note.present","value":true}
 {"key":"mcp/admin.tool.update-note.schema","value":"61b18b092f1a5705"}
-{"key":"mcp/admin.tool.update-note.words","value":"3a6edfe93de8d847"}
-{"key":"mcp/admin.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.update-note.words","value":"bc8746fbb9ec0ee7"}
+{"key":"mcp/admin.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update record"}}
 {"key":"mcp/admin.tool.update-record.present","value":true}
 {"key":"mcp/admin.tool.update-record.schema","value":"bb3a11964af7f5fd"}
-{"key":"mcp/admin.tool.update-record.words","value":"e877c371cac98611"}
-{"key":"mcp/admin.tool.update-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.update-record.words","value":"3cca9e02b65c7220"}
+{"key":"mcp/admin.tool.update-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update tag (deprecated)"}}
 {"key":"mcp/admin.tool.update-tag.present","value":true}
 {"key":"mcp/admin.tool.update-tag.schema","value":"653b2b572f3922f7"}
 {"key":"mcp/admin.tool.update-tag.words","value":"a8f98f0ec27ac93c"}
-{"key":"mcp/admin.tool.vault-info.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/admin.tool.vault-info.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Vault info"}}
 {"key":"mcp/admin.tool.vault-info.present","value":true}
 {"key":"mcp/admin.tool.vault-info.schema","value":"530ff43b9f863786"}
 {"key":"mcp/admin.tool.vault-info.words","value":"57e59abe0d6c7f04"}
@@ -296,47 +296,47 @@
 {"key":"mcp/read.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/read.server.name","value":"parachute-vault/<v>"}
 {"key":"mcp/read.tool-count","value":11}
-{"key":"mcp/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Attachment upload/download URL"}}
 {"key":"mcp/read.tool.attachment-url.present","value":true}
 {"key":"mcp/read.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/read.tool.attachment-url.words","value":"ee8c7e50e951388b"}
-{"key":"mcp/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
+{"key":"mcp/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"mcp/read.tool.docs.present","value":true}
 {"key":"mcp/read.tool.docs.schema","value":"7e3411fe7a464e23"}
 {"key":"mcp/read.tool.docs.words","value":"022b104bab7ee852"}
-{"key":"mcp/read.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
 {"key":"mcp/read.tool.doctor.present","value":true}
 {"key":"mcp/read.tool.doctor.schema","value":"be7c2882c96356b3"}
 {"key":"mcp/read.tool.doctor.words","value":"89fd6195eba3e677"}
-{"key":"mcp/read.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Find link path (deprecated)"}}
 {"key":"mcp/read.tool.find-path.present","value":true}
 {"key":"mcp/read.tool.find-path.schema","value":"9067a8cde9db075a"}
 {"key":"mcp/read.tool.find-path.words","value":"955bc40e10e0dd8d"}
-{"key":"mcp/read.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
 {"key":"mcp/read.tool.list-tags.present","value":true}
 {"key":"mcp/read.tool.list-tags.schema","value":"f7bed7385a39f6ca"}
 {"key":"mcp/read.tool.list-tags.words","value":"1cbc254a61400d75"}
-{"key":"mcp/read.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
 {"key":"mcp/read.tool.list-types.present","value":true}
 {"key":"mcp/read.tool.list-types.schema","value":"cad3bd365285cdbc"}
 {"key":"mcp/read.tool.list-types.words","value":"0f65df46d485ab21"}
-{"key":"mcp/read.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
 {"key":"mcp/read.tool.query-notes.present","value":true}
 {"key":"mcp/read.tool.query-notes.schema","value":"8e28370f1a8d9fb2"}
-{"key":"mcp/read.tool.query-notes.words","value":"c23b0589544d1453"}
-{"key":"mcp/read.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"mcp/read.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/read.tool.query-records.present","value":true}
-{"key":"mcp/read.tool.query-records.schema","value":"0c6b2a719e95a5cd"}
-{"key":"mcp/read.tool.query-records.words","value":"531617bbb9be0b74"}
-{"key":"mcp/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/read.tool.query-records.words","value":"648f8a04e18cf499"}
+{"key":"mcp/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/read.tool.read-attachment.present","value":true}
 {"key":"mcp/read.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
 {"key":"mcp/read.tool.read-attachment.words","value":"c034adf0cd5e438b"}
-{"key":"mcp/read.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
 {"key":"mcp/read.tool.request-attachment-download.present","value":true}
 {"key":"mcp/read.tool.request-attachment-download.schema","value":"159f5180c1009931"}
 {"key":"mcp/read.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
-{"key":"mcp/read.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/read.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
 {"key":"mcp/read.tool.vault-info.present","value":true}
 {"key":"mcp/read.tool.vault-info.schema","value":"530ff43b9f863786"}
 {"key":"mcp/read.tool.vault-info.words","value":"57e59abe0d6c7f04"}
@@ -359,82 +359,82 @@
 {"key":"mcp/write.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/write.server.name","value":"parachute-vault/<v>"}
 {"key":"mcp/write.tool-count","value":20}
-{"key":"mcp/write.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"mcp/write.tool.add-attachment.present","value":true}
 {"key":"mcp/write.tool.add-attachment.schema","value":"57a4ad1fb87584f3"}
 {"key":"mcp/write.tool.add-attachment.words","value":"1c181e27044ae1c0"}
-{"key":"mcp/write.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
 {"key":"mcp/write.tool.attachment-url.present","value":true}
 {"key":"mcp/write.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/write.tool.attachment-url.words","value":"ee8c7e50e951388b"}
-{"key":"mcp/write.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/write.tool.create-note.present","value":true}
 {"key":"mcp/write.tool.create-note.schema","value":"de54769232173731"}
-{"key":"mcp/write.tool.create-note.words","value":"c7a3d13f388b612d"}
-{"key":"mcp/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.create-note.words","value":"41afe0fc9277e180"}
+{"key":"mcp/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"mcp/write.tool.create-record.present","value":true}
-{"key":"mcp/write.tool.create-record.schema","value":"e72be25672694e2c"}
-{"key":"mcp/write.tool.create-record.words","value":"7d9b1bb884851c1e"}
-{"key":"mcp/write.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.create-record.schema","value":"0f933cc20d2b3525"}
+{"key":"mcp/write.tool.create-record.words","value":"14383e8aeaf65daa"}
+{"key":"mcp/write.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
 {"key":"mcp/write.tool.delete-note.present","value":true}
 {"key":"mcp/write.tool.delete-note.schema","value":"2656caccbe8c4d2b"}
 {"key":"mcp/write.tool.delete-note.words","value":"2413c995a101e2aa"}
-{"key":"mcp/write.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete record"}}
 {"key":"mcp/write.tool.delete-record.present","value":true}
 {"key":"mcp/write.tool.delete-record.schema","value":"2656caccbe8c4d2b"}
 {"key":"mcp/write.tool.delete-record.words","value":"0c9ad5a1f72c5345"}
-{"key":"mcp/write.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true}}
+{"key":"mcp/write.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"mcp/write.tool.docs.present","value":true}
 {"key":"mcp/write.tool.docs.schema","value":"7e3411fe7a464e23"}
 {"key":"mcp/write.tool.docs.words","value":"022b104bab7ee852"}
-{"key":"mcp/write.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
 {"key":"mcp/write.tool.doctor.present","value":true}
 {"key":"mcp/write.tool.doctor.schema","value":"be7c2882c96356b3"}
 {"key":"mcp/write.tool.doctor.words","value":"89fd6195eba3e677"}
-{"key":"mcp/write.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Find link path (deprecated)"}}
 {"key":"mcp/write.tool.find-path.present","value":true}
 {"key":"mcp/write.tool.find-path.schema","value":"9067a8cde9db075a"}
 {"key":"mcp/write.tool.find-path.words","value":"955bc40e10e0dd8d"}
-{"key":"mcp/write.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
 {"key":"mcp/write.tool.list-tags.present","value":true}
 {"key":"mcp/write.tool.list-tags.schema","value":"f7bed7385a39f6ca"}
 {"key":"mcp/write.tool.list-tags.words","value":"1cbc254a61400d75"}
-{"key":"mcp/write.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
 {"key":"mcp/write.tool.list-types.present","value":true}
 {"key":"mcp/write.tool.list-types.schema","value":"cad3bd365285cdbc"}
 {"key":"mcp/write.tool.list-types.words","value":"0f65df46d485ab21"}
-{"key":"mcp/write.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage types"}}
 {"key":"mcp/write.tool.manage-types.present","value":true}
 {"key":"mcp/write.tool.manage-types.schema","value":"8dc5f1836317b45b"}
 {"key":"mcp/write.tool.manage-types.words","value":"7fa879b346e7505f"}
-{"key":"mcp/write.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
 {"key":"mcp/write.tool.query-notes.present","value":true}
 {"key":"mcp/write.tool.query-notes.schema","value":"8e28370f1a8d9fb2"}
-{"key":"mcp/write.tool.query-notes.words","value":"c23b0589544d1453"}
-{"key":"mcp/write.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"mcp/write.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
 {"key":"mcp/write.tool.query-records.present","value":true}
-{"key":"mcp/write.tool.query-records.schema","value":"0c6b2a719e95a5cd"}
-{"key":"mcp/write.tool.query-records.words","value":"531617bbb9be0b74"}
-{"key":"mcp/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.query-records.schema","value":"e81d2a87ef127640"}
+{"key":"mcp/write.tool.query-records.words","value":"648f8a04e18cf499"}
+{"key":"mcp/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/write.tool.read-attachment.present","value":true}
 {"key":"mcp/write.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
 {"key":"mcp/write.tool.read-attachment.words","value":"c034adf0cd5e438b"}
-{"key":"mcp/write.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true}}
+{"key":"mcp/write.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
 {"key":"mcp/write.tool.request-attachment-download.present","value":true}
 {"key":"mcp/write.tool.request-attachment-download.schema","value":"159f5180c1009931"}
 {"key":"mcp/write.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
-{"key":"mcp/write.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Request attachment upload URL (deprecated)"}}
 {"key":"mcp/write.tool.request-attachment-upload.present","value":true}
 {"key":"mcp/write.tool.request-attachment-upload.schema","value":"3d376f61fa6b1f09"}
 {"key":"mcp/write.tool.request-attachment-upload.words","value":"25fd34ae86ee8b1a"}
-{"key":"mcp/write.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
 {"key":"mcp/write.tool.update-note.present","value":true}
 {"key":"mcp/write.tool.update-note.schema","value":"61b18b092f1a5705"}
-{"key":"mcp/write.tool.update-note.words","value":"3a6edfe93de8d847"}
-{"key":"mcp/write.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false}}
+{"key":"mcp/write.tool.update-note.words","value":"bc8746fbb9ec0ee7"}
+{"key":"mcp/write.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update record"}}
 {"key":"mcp/write.tool.update-record.present","value":true}
 {"key":"mcp/write.tool.update-record.schema","value":"bb3a11964af7f5fd"}
-{"key":"mcp/write.tool.update-record.words","value":"e877c371cac98611"}
+{"key":"mcp/write.tool.update-record.words","value":"3cca9e02b65c7220"}
 {"key":"mcp/write.tool.vault-info.present","value":true}
 {"key":"mcp/write.tool.vault-info.schema","value":"530ff43b9f863786"}
 {"key":"mcp/write.tool.vault-info.words","value":"57e59abe0d6c7f04"}

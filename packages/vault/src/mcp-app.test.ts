@@ -48,6 +48,7 @@ describe("the MCP App's edges", () => {
     expect(t.description).toContain('"people"');
     expect(t.title).not.toMatch(/\n/);
     expect(t.title.length).toBeLessThanOrEqual(60);
+    expect(t.annotations.title).toBe(t.title);
     // nor in the line the model reads when it opens
     const result = await t.execute({});
     expect(JSON.stringify(t.resultContent!(result))).not.toContain("delete-record");

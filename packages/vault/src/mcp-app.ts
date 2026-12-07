@@ -27,7 +27,7 @@ import type { McpToolDef } from "../core/src/mcp.ts";
 import { getHubOrigin, getJwksOrigin, parseHubOrigins } from "./hub-jwt.ts";
 import { APPROVAL_FOLDER, APPROVAL_TAG, FOLDER_READ, MAX_FILES, approvedCode, codeHash, codeKindOf, componentImports, compositeHash, fileModule, fileName, filesFolder, filesOf, importsComponents, plainFile, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
-import { READ } from "../core/src/mcp-annotations.ts";
+import { READ, type McpToolAnnotations } from "../core/src/mcp-annotations.ts";
 import { mcpToolErrorLine } from "../core/src/mcp-error-log.ts";
 import pkg from "../package.json" with { type: "json" };
 
@@ -231,7 +231,7 @@ export const appletUri = (id: string) => `${APPLET_URI_PREFIX}${id}`;
 /** What `open-<id>` answers: one line for the model; the view gets the rest as structuredContent. */
 export type OpenResult = { text: string; vault: string; applet: { id: string } };
 
-export function openTool(a: ApprovedApplet, vaultName: string): McpToolDef & { title: string; annotations: typeof READ; _meta: Record<string, unknown>; resultContent: (r: unknown) => { type: "text"; text: string }[]; resultStructured: (r: unknown) => Record<string, unknown> } {
+export function openTool(a: ApprovedApplet, vaultName: string): McpToolDef & { title: string; annotations: McpToolAnnotations; _meta: Record<string, unknown>; resultContent: (r: unknown) => { type: "text"; text: string }[]; resultStructured: (r: unknown) => Record<string, unknown> } {
   const uri = appletUri(a.id);
   return {
     name: `${OPEN_PREFIX}${a.id}`,
@@ -241,7 +241,7 @@ export function openTool(a: ApprovedApplet, vaultName: string): McpToolDef & { t
     inputSchema: { type: "object", properties: {} },
     requiredVerb: "read",
     // it opens a view and changes nothing itself
-    annotations: READ,
+    annotations: { title: a.name, ...READ },
     resultContent: (r: unknown) => [{ type: "text", text: (r as OpenResult).text }],
     resultStructured: (r: unknown) => { const { text: _t, ...rest } = r as OpenResult; return rest; },
     _meta: {

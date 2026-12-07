@@ -1,6 +1,6 @@
 // The record translator (T-407): pure rules, so pinned here; the black-box behaviour is contracts/suites/mcp/records.test.ts.
 import { describe, expect, test } from "bun:test";
-import { BODY, FIELDS, addRecordTools, errorOut, noteAliasSchema, paramsIn, recordSchema, recordWords, resultOut } from "./mcp-records.ts";
+import { BODY, FIELDS, MCP_DOCS_URL, RECORD_DESCRIPTIONS, addRecordTools, errorOut, noteAliasDescription, noteAliasSchema, paramsIn, recordSchema, recordWords, resultOut } from "./mcp-records.ts";
 
 describe("record calls in", () => {
   test("record words become note words; a person's own field names are never touched", () => {
@@ -126,9 +126,20 @@ describe("addRecordTools", () => {
     expect(tools.map((t) => t.name)).toEqual(["query-records", "vault-info", "query-notes"]);
     expect(await tools[0]!.execute({ [`include_${BODY}`]: true })).toEqual([{ id: "1", [BODY]: "x", [FIELDS]: {} }]);
     expect(seen[0]).toEqual({ include_content: true });
-    expect(tools[2]!.description).toBe("Deprecated (gone in 1.0): use query-records.");
+    expect(tools[2]!.description).toBe(`Deprecated (gone in 1.0): use query-records. Docs: ${MCP_DOCS_URL}`);
     expect(await tools[2]!.execute({ include_content: true })).toEqual([{ id: "1", content: "x", metadata: {} }]);
     expect(used).toEqual(["new:query-records", "old:query-notes"]);
+  });
+
+  test("record and note read/write descriptions reference the MCP API docs URL (T-573)", () => {
+    for (const name of ["query-records", "create-record", "update-record"]) {
+      expect(RECORD_DESCRIPTIONS[name]).toContain(MCP_DOCS_URL);
+    }
+    for (const name of ["query-notes", "create-note", "update-note"]) {
+      expect(noteAliasDescription(name)).toContain(MCP_DOCS_URL);
+    }
+    expect(noteAliasDescription("delete-note")).toBe("Deprecated (gone in 1.0): use delete-record.");
+    expect(noteAliasDescription("list-tags")).toBe("Deprecated (gone in 1.0): use list-types.");
   });
 
   test("a note tool's error reaches the record door in record words", async () => {

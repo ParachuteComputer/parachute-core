@@ -14,7 +14,9 @@ import { accountToken, door, fp, lacks, mcp, rest } from "./_door.ts";
 
 const is091 = door().release === "0.9.1";
 const HINTS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const;
-type Tool = { name: string; annotations?: Record<string, unknown> };
+const MCP_DOCS_URL = "https://parachute.computer/docs/build/reference/mcp/";
+const DOCS_URL_TOOLS = ["query-records", "create-record", "update-record", "query-notes", "create-note", "update-note"] as const;
+type Tool = { name: string; title?: unknown; description?: string; annotations?: Record<string, unknown> };
 
 async function listed(level: "read" | "write" | "admin", opts: { url?: string; bearer?: string } = {}): Promise<Tool[]> {
   const c = await mcp(level, opts);
@@ -25,12 +27,18 @@ async function listed(level: "read" | "write" | "admin", opts: { url?: string; b
   }
 }
 
-/** Every tool carries the four hints as booleans, and none reaches past this door but `docs`, which reads the docs site
- *  (T-476) and says so. */
+/** Every tool carries the four hints as booleans, a human-readable `annotations.title` mirrored at top-level `title`
+ *  (T-573), and none reaches past this door but `docs`, which reads the docs site (T-476) and says so. */
 function expectHints(where: string, tools: Tool[]) {
   for (const t of tools) {
     const a = t.annotations ?? {};
     expect({ where, tool: t.name, hints: HINTS.map((h) => typeof a[h]) }).toEqual({ where, tool: t.name, hints: HINTS.map(() => "boolean") });
+    expect({
+      where,
+      tool: t.name,
+      hasTitle: typeof a.title === "string" && a.title.trim().length > 0 && a.title !== t.name,
+      topLevelMatches: t.title === a.title,
+    }).toEqual({ where, tool: t.name, hasTitle: true, topLevelMatches: true });
     expect({ where, tool: t.name, openWorld: a.openWorldHint }).toEqual({ where, tool: t.name, openWorld: t.name === "docs" });
     // A read-only tool destroys nothing; a removal is destructive.
     if (a.readOnlyHint) expect({ tool: t.name, destructive: a.destructiveHint }).toEqual({ tool: t.name, destructive: false });
@@ -114,8 +122,21 @@ describe.skipIf(!is091)("tools say what they do", () => {
     const vault = new Map((await listed("admin")).map((t) => [t.name, t]));
     for (const t of tools) {
       const own = vault.get(t.name);
-      if (own) expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: own.annotations });
+      if (own) {
+        expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: own.annotations });
+        expect({ tool: t.name, title: t.title }).toEqual({ tool: t.name, title: own.title });
+      }
     }
     fp("annotations/account.read-only.tools", tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).sort());
+  });
+
+  test("record and note read/write tools reference the MCP API docs URL (T-573)", async () => {
+    const write = await listed("write");
+    const byName = new Map(write.map((t) => [t.name, t]));
+    for (const name of DOCS_URL_TOOLS) {
+      const tool = byName.get(name);
+      expect(tool, `${name} listed for write`).toBeDefined();
+      expect(tool!.description ?? "", name).toContain(MCP_DOCS_URL);
+    }
   });
 });
