@@ -36,11 +36,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
     couldn't send `"tsx"` or repair one). `manage-types` documents `name` first, `tag` as its alias, and its refusal
     for both says so.
   - `applet_manifest` also warns, at the write, about an applet the app runs but runs wrong (`appletAdvice`): a folder
-    in `fields.opens` with no `"read"` in `fields.applet.access` (the app ignores `opens`), and `vault.queryRecords({...})`
-    in a `tsx`/`jsx` body with a key the kit doesn't read (`type`, `folder`, `include_body`, or a route parameter
+    in `fields.opens` with no `"read"` in `fields.applet.access` (the app ignores `opens`), `vault.queryRecords({...})`
+    in a `tsx`/`jsx` body with a key the kit doesn't read (`folder`, `prefix`, `include_body`, or a route parameter
     such as `include_content` given a value that isn't a string: the app's kit and `@openparachute/surface-client`
-    0.3.7 drop it or throw). A warning, never a refusal, and it doesn't keep the applet
-    from `open_in`; its message says the app runs the applet.
+    0.3.7 drop it or throw; `type` is read since the app's ParachuteComputer/parachute#337), and a `tsx`/`jsx` applet
+    whose `fields.opens` the app honours and whose code calls `link.open(...)` but never `onOpen(...)` (a tap on a
+    record it claims routes back into the applet and shows nothing; the app's `opens` rule now lives in
+    `applet-opens.ts`, shared with `open_in`). A warning, never a refusal, and it doesn't keep the applet from
+    `open_in`; its message says the app runs the applet.
   - `doctor` remedies use record words and the MCP tools: `manage-types {action: "prune"}` (not `prune-schema`),
     `delete-record {erase_history: true}` for a deleted record's leftover history, `manage-types {name}`. A history
     that can't be read keeps its REST remedy (`DELETE /api/notes/<id>/versions`), the one erase that keeps the record.

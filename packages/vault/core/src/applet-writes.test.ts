@@ -375,4 +375,31 @@ describe("a fields.applet.access the app can't read is refused at write time", (
     const nonApplet = await d.call("create-record", { path: "Notes/plain", body: "hi", fields: { applet: "not an object" } });
     expect([noAccess.extension, emptyAccess.extension, nonApplet.extension]).toEqual(["tsx", "tsx", "md"]);
   });
+
+  test("queryRecords({ type }) saves with no warning; opens + link.open without onOpen saves with non-blocking advice", async () => {
+    const d = door();
+    const withType = await d.call("create-record", {
+      path: "Applets/books",
+      tags: ["applet"],
+      body: 'import { vault } from "parachute";\nexport default function Books() { vault.queryRecords({ type: "book" }); return null; }\n',
+      fields: { applet: { ...manifest("books"), access: [{ vault: "here", allow: [{ path: "Books/", verbs: ["read"] }] }] } },
+    });
+    expect(withType.extension).toBe("tsx");
+    expect((withType.warnings ?? []).filter((w: any) => w.code === "applet_manifest")).toEqual([]);
+
+    const looping = await d.call("create-record", {
+      path: "Applets/clients",
+      tags: ["applet"],
+      body: 'import { link } from "parachute";\nexport default function Clients({ c }: any) { return <button onClick={() => link.open(c)} />; }\n',
+      fields: {
+        applet: { ...manifest("clients"), access: [{ vault: "here", allow: [{ path: "Clients/", verbs: ["read"] }] }] },
+        opens: [{ type: "client", path: "Clients/" }],
+      },
+    });
+    expect(looping.extension).toBe("tsx");
+    expect(d.rows().some((r) => r.id === looping.id)).toBe(true);
+    const w = (looping.warnings ?? []).find((x: any) => x.code === "applet_manifest");
+    expect(w).toBeDefined();
+    expect(w.message).toMatch(/`link\.open`[\s\S]*`onOpen`/);
+  });
 });
