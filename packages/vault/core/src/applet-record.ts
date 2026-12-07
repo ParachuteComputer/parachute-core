@@ -294,7 +294,8 @@ function walkCodeWords(
       continue;
     }
     last = ch;
-    if (ch !== ".") prevWord = "";
+    // `x.y` and `x?.y` keep `x` as the word before `y`
+    if (ch !== "." && !(ch === "?" && src[i + 1] === ".")) prevWord = "";
     i++;
   }
 }
