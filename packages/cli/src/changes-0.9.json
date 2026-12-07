@@ -795,7 +795,7 @@
    "old": "create-note {extension, summary} (parameters listed in tools/list)",
    "new": "the same parameters on create-note and create-record: extension (the file type: csv, yaml, json…) and, on a batch, summary: true for {created, ids, failed} in place of the notes",
    "action": "keep",
-   "reason": "0.8 listed both on create-note; 0.9 honours both on create-note and create-record (contracts/suites/mcp/old-params.test.ts). 0.9's short tool list leaves them out, on both names (the description budget); vault-info {help} lists them",
+   "reason": "0.8 listed both on create-note; 0.9 honours both on create-note and create-record (contracts/suites/mcp/old-params.test.ts). 0.9's short tool list leaves summary out, on both names (the description budget), and lists extension since 0.9.1 (#232: a strict client sends only listed parameters); vault-info {help} lists both",
    "since": "0.9",
    "removed_in": null,
    "state": "live"
@@ -805,7 +805,7 @@
    "old": "update-note {created_at, extension, include_content, include_links, state_transition} (parameters listed in tools/list)",
    "new": "the same parameters, by the same names, on update-note and update-record (update-record keeps the name include_content; query-records says include_body)",
    "action": "keep",
-   "reason": "0.8 listed all five on update-note (include_content too, the lean answer shape); 0.9 honours each on both names (contracts/suites/mcp/old-params.test.ts): created_at and extension are written, include_content: false drops the body from the answer, include_links adds the link set, state_transition commits once and conflicts on a stale from. vault-info {help} lists them",
+   "reason": "0.8 listed all five on update-note (include_content too, the lean answer shape); 0.9 honours each on both names (contracts/suites/mcp/old-params.test.ts): created_at and extension are written, include_content: false drops the body from the answer, include_links adds the link set, state_transition commits once and conflicts on a stale from. vault-info {help} lists them; the short tool list lists extension since 0.9.1 (#232) and leaves the other four out",
    "since": "0.9",
    "removed_in": null,
    "state": "live"
