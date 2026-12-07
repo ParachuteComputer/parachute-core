@@ -29,6 +29,9 @@ const WRITE_TOOLS: Record<string, string[]> = {
   "request-attachment-upload": ["segment_index"],
   "update-note": ["created_at", "extension", "include_content", "include_links", "state_transition"],
 };
+// Back in the short write tools on purpose (#232, T-592: a strict client sends only listed parameters, and an applet
+// needs `extension: "tsx"`). Still checked in the full reference and for being honoured; listed on all four names.
+const WRITE_LISTED_AGAIN = ["extension"];
 
 async function admin() {
   const s = services();
@@ -170,7 +173,7 @@ describe("mcp/old-params", () => {
     expect(missing).toEqual([]);
   });
 
-  test("the twelve are out of the short tool list but in vault-info {help}, on the old names and the new", async () => {
+  test("the twelve are in vault-info {help}, and all but extension out of the short tool list, on the old names and the new", async () => {
     const c = await admin();
     const listed = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, Object.keys((t.inputSchema as any).properties ?? {})]));
     const also: Record<string, string[]> = {
@@ -185,7 +188,8 @@ describe("mcp/old-params", () => {
       expect(Object.keys(help.parameters.properties)).toEqual(expect.arrayContaining(wanted));
       // If one comes back into the short list, its row of changes-0.9.json is out of date: update both.
       expect(listed[tool]).toBeDefined();
-      expect(wanted.filter((p) => listed[tool]!.includes(p))).toEqual([]);
+      expect(wanted.filter((p) => !WRITE_LISTED_AGAIN.includes(p) && listed[tool]!.includes(p))).toEqual([]);
+      expect(WRITE_LISTED_AGAIN.filter((p) => wanted.includes(p) && !listed[tool]!.includes(p))).toEqual([]);
     }
     // manage-types and attachment-url list each action's parameters under the tool it replaces.
     const acts = async (tool: string, action: string) => Object.keys((await c.call("vault-info", { help: tool })).actions[action].parameters.properties);
