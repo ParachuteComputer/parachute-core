@@ -12,6 +12,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws `MemberAdminError` when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or a bare `vault:admin` on a token that names or pins that vault); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`); a refresh of an older admin grant for someone since made a member answers `invalid_grant` (authorize again), not a 500.
 
 ### Changed
+- Every tool on the account door has a title (T-573): `annotations.title` and the top-level `title` ("List vaults",
+  "Create vault", "Grant vault access", "Revoke vault access", "List vault access", "Invite to vault", "Cancel vault
+  invite"); a vault tool it lists keeps the vault's title.
 - The account door lists `manage-types` to a write session, as the vault does since owner write evolves types (T-592).
   To keep a writer's list inside its 4,000-token budget, a write session is no longer shown the 0.8 alias names
   (`find-path`, `request-attachment-upload`, `request-attachment-download`; each has a 0.9 tool that does the same); a

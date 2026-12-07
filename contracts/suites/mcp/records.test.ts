@@ -153,11 +153,20 @@ describe("mcp/records", () => {
     const c = await session("write");
     const tools = (await c.client.listTools()).tools;
     const names = tools.map((t) => t.name);
+    const docsUrl = "https://parachute.computer/docs/build/reference/mcp/";
+    const docsTools = new Set(["query-records", "create-record", "update-record", "query-notes", "create-note", "update-note"]);
     for (const [old, fresh] of [["query-notes", "query-records"], ["create-note", "create-record"], ["update-note", "update-record"], ["delete-note", "delete-record"], ["list-tags", "list-types"]]) {
       expect(names.indexOf(fresh)).toBeGreaterThanOrEqual(0);
       expect(names.indexOf(old)).toBeGreaterThan(names.indexOf(fresh));
       const alias = tools.find((t) => t.name === old)!;
-      expect(alias.description).toBe(`Deprecated (gone in 1.0): use ${fresh}.`);
+      const expectedAlias = docsTools.has(old)
+        ? `Deprecated (gone in 1.0): use ${fresh}. Docs: ${docsUrl}`
+        : `Deprecated (gone in 1.0): use ${fresh}.`;
+      expect(alias.description).toBe(expectedAlias);
+      if (docsTools.has(fresh)) {
+        const rec = tools.find((t) => t.name === fresh)!;
+        expect(rec.description).toContain(docsUrl);
+      }
       // A 0.8 client still sees the parameters it knows (names and types; the descriptions moved to the record tool).
       if (old !== "list-tags") expect(Object.keys(alias.inputSchema.properties ?? {})).toContain(old === "delete-note" ? "id" : old === "query-notes" ? "include_content" : "content");
     }

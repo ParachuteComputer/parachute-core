@@ -284,6 +284,22 @@ describe("tools/list annotations follow the caller's level", () => {
     expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] }))?.readOnlyHint).toBe(false);
     expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"], scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
   });
+
+  test("tools/list emits both top-level title and annotations.title for every tool (T-573)", async () => {
+    const req = new Request("http://localhost:1940/vault/v/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const res: any = await (await handleMcp(req, tools, "test-server", "v", fullAuth(), "")).json();
+    const listed: { name: string; title?: unknown; annotations?: { title?: unknown } }[] = res.result.tools;
+    expect(listed.length).toBeGreaterThan(0);
+    for (const t of listed) {
+      expect({ tool: t.name, title: typeof t.title === "string" && t.title.trim() !== "" && t.title !== t.name }).toEqual({ tool: t.name, title: true });
+      expect({ tool: t.name, same: t.annotations?.title }).toEqual({ tool: t.name, same: t.title });
+    }
+    expect(listed.find((t) => t.name === "vault-info")?.title).toBe("Vault info");
+  });
 });
 
 describe("MCP initialize reports real PARACHUTE_VERSION (T-592)", () => {

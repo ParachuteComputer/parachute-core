@@ -12,8 +12,8 @@ const is091 = d.release === "0.9.1";
 const accountMcp = () => `${d.issuer}/account/mcp`;
 const bearer = async () => ({ authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" });
 const tokens = (x: unknown) => Math.ceil((typeof x === "string" ? x : JSON.stringify(x)).length / 4);
-// What the model reads of a tool list: not the tools' MCP annotations, which are for the client (mcp/budget).
-const forModel = (tools: { annotations?: unknown }[]) => tools.map(({ annotations: _client, ...t }) => t);
+// What the model reads of a tool list: not the tools' MCP annotations or display title, which are for the client (mcp/budget).
+const forModel = (tools: { annotations?: unknown; title?: unknown }[]) => tools.map(({ annotations: _client, title: _ui, ...t }) => t);
 const claimsOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString());
 const mint = async (body: unknown) =>
   safeFetch(`${d.issuer}/account/keys`, { method: "POST", headers: await bearer(), body: JSON.stringify(body) });

@@ -39,9 +39,11 @@ import { keyLevelOnVault } from "./key-level.ts";
 
 export interface ListedMcpTool {
   name: string;
+  /** Human-readable display title (MCP spec 2025-06-18), passed through from the vault (T-573). */
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** The vault's own MCP annotations (readOnlyHint …), passed through as the vault sent them (T-456). */
+  /** The vault's own MCP annotations (title, readOnlyHint …), passed through as the vault sent them (T-456, T-573). */
   annotations?: Record<string, unknown>;
 }
 
@@ -54,7 +56,7 @@ export interface ModuleMcpBackend {
 /**
  * The vault selector's words. Kept short: they ride on every proxied tool, and a writer's whole list through the
  * account door is held to the same 4,000-token budget as a per-vault door (contracts/suites/door/multivault.test.ts;
- * like it, the budget leaves out the tools' MCP annotations, which the model never reads).
+ * like it, the budget leaves out the tools' MCP annotations and display titles, which the model never reads).
  * The catalog caveat (the list comes from one vault's live list) is said once, on list-vaults.
  */
 const VAULT_FIELD_REQUIRED = "Vault name";
@@ -250,8 +252,15 @@ export const FAN_OUT_TOOLS: ReadonlySet<string> = new Set(["query-records", "que
  *  name, and answered by any vault the key covers. */
 export const VAULT_AGNOSTIC_TOOLS: ReadonlySet<string> = new Set(["docs"]);
 
+/** "find-path" → "Find path": a tool's name in words, when the vault sent no title. */
+function humanTitle(name: string): string {
+  const words = name.replace(/[-_]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : name;
+}
+
 function injectVaultSelector(tool: {
   name: string;
+  title?: unknown;
   description?: unknown;
   inputSchema?: unknown;
   annotations?: unknown;
@@ -277,11 +286,19 @@ function injectVaultSelector(tool: {
     if (!req.includes("vault")) schema.required = [...req, "vault"];
   }
   const description = typeof tool.description === "string" ? tool.description : tool.name;
-  const annotations =
+  const rawAnnotations =
     tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)
-      ? { annotations: tool.annotations as Record<string, unknown> }
-      : {};
-  return { name: tool.name, description, inputSchema: schema, ...annotations };
+      ? (tool.annotations as Record<string, unknown>)
+      : undefined;
+  // T-573: every listed tool has a title, at the top and in annotations. The vault's own, else (a vault from before
+  // titles) the name in words, as core's mcp-annotations.ts toolTitle does.
+  const title =
+    typeof tool.title === "string" && tool.title.length > 0
+      ? tool.title
+      : typeof rawAnnotations?.title === "string" && rawAnnotations.title.length > 0
+        ? rawAnnotations.title
+        : humanTitle(tool.name);
+  return { name: tool.name, title, description, inputSchema: schema, annotations: { ...rawAnnotations, title } };
 }
 
 /**
@@ -320,7 +337,7 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
       if (!tools) continue;
       return tools
         .filter(
-          (t): t is { name: string; description?: unknown; inputSchema?: unknown; annotations?: unknown } =>
+          (t): t is { name: string; title?: unknown; description?: unknown; inputSchema?: unknown; annotations?: unknown } =>
             !!t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string",
         )
         .filter((t) => !HUB_NATIVE_TOOL_NAMES.has(t.name))

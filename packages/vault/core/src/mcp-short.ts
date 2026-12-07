@@ -4,8 +4,8 @@
  * budget"). A writer session's whole tool list stays under 4,000 tokens,
  * `query-notes` under 1,500 and every other tool under 400; the contract
  * `contracts/suites/mcp/budget.test.ts` measures `tools/list` and fails over
- * budget. It counts what the model reads: not a tool's MCP annotations,
- * which are for the client (mcp-annotations.ts).
+ * budget. It counts what the model reads: not a tool's MCP annotations or
+ * its display `title` (T-573), which are for the client (mcp-annotations.ts).
  *
  * Nothing is lost: the full text and every parameter stay in
  * `MCP_TOOL_REFERENCE` (mcp-manifest.ts), which `vault-info { help: "<tool>" }`
@@ -22,7 +22,7 @@
  * mcp-records.ts, is pure too.
  */
 
-import { BODY, FIELDS } from "./mcp-records.js";
+import { BODY, FIELDS, MCP_DOCS_URL } from "./mcp-records.js";
 import { HYBRID_TEXT } from "./hybrid.js";
 import { FILE_INPUT, MAX_INLINE_ATTACHMENT_BYTES } from "./attachment/inline.js";
 
@@ -43,7 +43,7 @@ export interface ShortTool {
 
 const PATH_BETWEEN_REF: Schema = {
   ...obj({ source: str(), target: str(), max_depth: num() }, ["source", "target"]),
-  description: "The shortest link path between two notes, instead of notes",
+  description: "Shortest link path between two notes",
 };
 
 const LINKS = {
@@ -64,28 +64,28 @@ export const SHORT_TOOLS: Record<string, ShortTool> = {
 - Filters combine (AND). \`tag\` also matches subtypes (\`event\` finds \`event/meeting\`). \`metadata\` operators work on any field: an indexed one (vault-info lists them) is fastest, any other is read in full and the reply warns \`scan\`.
 - Returns an array of notes, or \`{notes, next_cursor?, warnings?}\` with \`cursor\` or warnings, or \`[{group, value}]\` with \`aggregate\`.
 - ${HYBRID_TEXT.line}
-Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too.`,
+Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj({
       id: str("One note by id, path or title"),
       tag: strs("Tag(s), subtypes included"),
       type: strs("Type(s), subtypes included"),
-      tag_match: { type: "string", enum: ["any", "all"], description: "With several tags: any (default) or all" },
-      exclude_tags: strs("Leave out notes with these tags"),
+      tag_match: { type: "string", enum: ["any", "all"], description: "any (default) or all" },
+      exclude_tags: strs("Exclude these tags"),
       path: str("Exact path"),
       path_prefix: str('e.g. "Projects/"'),
       search: str(HYBRID_TEXT.param),
       search_mode: { type: "string", enum: ["literal", "advanced", "hybrid"], description: HYBRID_TEXT.mode },
       metadata: { type: "object", description: "{field: value} or {field: {eq|ne|gt|gte|lt|lte|in|not_in|exists: v}}" },
-      since: str("What changed: updated_at on or after (ISO date)"),
-      date_from: str("created_at on or after (ISO date)"),
-      date_to: str("created_at before (ISO date, exclusive)"),
+      since: str("updated_at >= ISO date"),
+      date_from: str("created_at >= ISO date"),
+      date_to: str("created_at < ISO date"),
       date_filter: { ...obj({ field: str("created_at (default), updated_at, or an indexed date field"), from: str(), to: str("exclusive") }), description: "Date range on another field" },
       near: {
         ...obj(
           {
             note_id: str("Anchor note id, path or title"),
             depth: num("Hops, default 2, max 5"),
-            direction: { type: "string", enum: ["both", "inbound", "outbound"], description: "inbound = notes linking to it; outbound = notes it links to" },
+            direction: { type: "string", enum: ["both", "inbound", "outbound"], description: "inbound (to it) or outbound (from it)" },
             relationship: str("Only links of this relationship"),
           },
           ["note_id"],
@@ -101,10 +101,10 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
           },
           ["op"],
         ),
-        description: "Counts or sums per group instead of notes; other filters apply first",
+        description: "Group counts/sums (filters apply first)",
       },
       versions: { ...obj({ note_id: str(), version_ix: { type: "integer", description: "Read this version (0 = oldest)" } }, ["note_id"]), description: "A note's earlier versions" },
-      cursor: str('Changes since last call: "" first, then the returned next_cursor; an empty page means caught up'),
+      cursor: str('Sync cursor: "" first, then next_cursor (empty = caught up)'),
       sort: { type: "string", enum: ["asc", "desc"], description: "By created_at; search sorts by relevance unless set" },
       limit: num("Default 50"),
       offset: num(),
@@ -119,18 +119,18 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "create-note": {
-    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace.`,
+    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj({
       content: str(),
       path: str('e.g. "Projects/Alder"'),
       extension: str('Default "md" (e.g. "tsx")'),
-      tags: { type: "array", items: { type: "string" }, description: "Sparse cross-cutting labels (separate from the type name)" },
-      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields (what the note is)" },
+      tags: { type: "array", items: { type: "string" }, description: "Sparse labels (not types)" },
+      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields" },
       metadata: { type: "object" },
       links: LINKS,
       created_at: str("ISO timestamp, default now"),
       if_exists: { type: "string", enum: ["error", "ignore", "update", "replace"] },
-      notes: { type: "array", items: { type: "object" }, description: "Batch: each item takes the fields above" },
+      notes: { type: "array", items: { type: "object" }, description: "Batch items (same fields)" },
     }),
   },
 
@@ -139,7 +139,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
-- \`if_missing: "create"\` makes the note if missing.`,
+- \`if_missing: "create"\` makes the note if missing. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj(
       {
         id: str("Note id, path or title"),

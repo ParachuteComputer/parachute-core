@@ -228,12 +228,16 @@ export function toolSurface(
     // `meta`: the request's `_meta` (T-476: a file argument is marked `x-mcp-file` only for a client that declared the
     // file-transfer extension).
     list: async (meta?: unknown) => [
-      ...visibleTools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
-        annotations: toolAnnotations(t.name, level, describes), // T-456: a client can tell a read from a change (mcp-annotations.ts)
-      })),
+      ...visibleTools.map((t) => {
+        const annotations = toolAnnotations(t.name, level, describes); // T-456: a client can tell a read from a change (mcp-annotations.ts)
+        return {
+          name: t.name,
+          title: annotations.title,
+          description: t.description,
+          inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
+          annotations,
+        };
+      }),
       ...(await approved()).map((a) => {
         const t = openTool(a, vaultName);
         return { name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: t.annotations, _meta: t._meta };
