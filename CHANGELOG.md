@@ -42,12 +42,13 @@ now at theirs in `build/make-an-applet` (#232, #235). `tags.add` or `tags.remove
 is refused (`invalid_query`) instead of being misread (#229). `serverInfo.version` is the release, not `0.1.0` (#232).
 
 **Applets an AI writes open in the app.** A record an AI creates over MCP, tagged `applet`, with `fields.applet`, a
-body and no `extension`, is stored as `tsx` (or `html` for an HTML body), and a path ending `.tsx`, `.jsx` or `.html`
-becomes the extension; REST is unchanged (#228, #229). A second applet with an id one already has is refused
-(`applet_id_taken`, naming the one that holds it) (#228). An `access` the app can't read is refused at the write
-(`invalid_applet_access`) (#229). The `applet_manifest` warning now catches what the app would refuse or ignore: a glyph with a hidden selector (send `🍽`, not `🍽️`) (#226), a folder in `opens` with no
-read grant, a `queryRecords` key the kit drops (`type` is fine) (#232, #233), and `link.open` on an opened record with
-no `onOpen` handler (`uni?.onOpen(cb)` counts) (#233, #234).
+body and no `extension`, is stored as `tsx` (or `html` for an HTML body); one tagged `applet` at a path ending `.tsx`,
+`.jsx` or `.html` gets that extension. REST is unchanged (#228, #229). A second applet with an id one already has is
+refused (`applet_id_taken`, naming the one that holds it) (#228). An `access` the app can't read is refused at the
+write (`invalid_applet_access`) (#229). The `applet_manifest` warning now catches what the app would refuse or ignore:
+a glyph with a hidden selector (send `🍽`, not `🍽️`) (#226), a folder in `opens` with no read grant, a `queryRecords`
+key the kit drops (`type` is fine) (#232, #233), and `link.open` on an opened record with no `onOpen` handler
+(`uni?.onOpen(cb)` counts) (#233, #234).
 
 **What an AI reads agrees with what Parachute does.** Tool descriptions state facts and give the model no orders, and
 none points at `vault-info {help}` (ChatGPT flagged both as suspicious instructions) (#228, #229). The account door's
