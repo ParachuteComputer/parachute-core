@@ -35,7 +35,7 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       expect(w.message).toMatch(/won't run/);
       expect(w.problems.join(" ")).toMatch(/no `contract`, `id`/);
       expect(w.message).toMatch(/whole `applet` object/);
-      expect(w.docs).toMatch(/build\/make-an-applet/);
+      expect(w.docs).toMatch(/build\/make-an-applet\/#applet_manifest$/);
       fp("applets/warning.shape", shape(w));
 
       const whole = await c.call("update-record", { id: made.id, if_updated_at: cut.updatedAt, fields: { applet: { ...manifest(id), name: "Seed list" } } });
@@ -201,7 +201,7 @@ describe.skipIf(!is09)("applets: a write that leaves one the app can't run says 
       expect(badShape?.error_type, JSON.stringify(badShape)).toBe("invalid_applet_access");
       expect(badShape.field).toBe("fields.applet.access");
       expect(badShape.message).toMatch(/\{vault,\s*allow\}/);
-      expect(badShape.docs).toMatch(/build\/make-an-applet/);
+      expect(badShape.docs).toMatch(/build\/make-an-applet\/#invalid_applet_access$/);
 
       const notAList = await c.refused("create-record", {
         path: `Applets/${id}`,

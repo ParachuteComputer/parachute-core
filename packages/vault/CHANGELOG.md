@@ -50,6 +50,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   - `REFUSAL_DOCS` (and the hub's copy) maps `tag_in_use`, `content_edit_not_found`, `content_edit_ambiguous`,
     `content_edit_overlap`, `invalid_lines`, `partial_failure`, and the account door's `vault_required`,
     `invalid_vault`, `vault_not_covered`, `vault_read_only`, `vault_error`, `vault_unavailable`.
+    `applet_manifest`, `applet_id_taken` and `invalid_applet_access` point at their own sections of
+    `build/make-an-applet` (`#applet_manifest`, …), as the site's `/docs/index.json` does (T-601).
   - MCP `serverInfo.version` is the release (`PARACHUTE_VERSION`, `core/src/version.ts`), not `"0.1.0"`.
 - **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no
   tag scope) may now, on MCP `manage-types` and REST `/api/types/*`, change any type in the vault, not only the ones it
