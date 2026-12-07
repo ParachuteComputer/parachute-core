@@ -252,6 +252,12 @@ export const FAN_OUT_TOOLS: ReadonlySet<string> = new Set(["query-records", "que
  *  name, and answered by any vault the key covers. */
 export const VAULT_AGNOSTIC_TOOLS: ReadonlySet<string> = new Set(["docs"]);
 
+/** "find-path" → "Find path": a tool's name in words, when the vault sent no title. */
+function humanTitle(name: string): string {
+  const words = name.replace(/[-_]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : name;
+}
+
 function injectVaultSelector(tool: {
   name: string;
   title?: unknown;
@@ -284,15 +290,15 @@ function injectVaultSelector(tool: {
     tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)
       ? (tool.annotations as Record<string, unknown>)
       : undefined;
-  const annotations = rawAnnotations ? { annotations: rawAnnotations } : {};
-  const rawTitle =
+  // T-573: every listed tool has a title, at the top and in annotations. The vault's own, else (a vault from before
+  // titles) the name in words, as core's mcp-annotations.ts toolTitle does.
+  const title =
     typeof tool.title === "string" && tool.title.length > 0
       ? tool.title
       : typeof rawAnnotations?.title === "string" && rawAnnotations.title.length > 0
         ? rawAnnotations.title
-        : undefined;
-  const title = rawTitle ? { title: rawTitle } : {};
-  return { name: tool.name, ...title, description, inputSchema: schema, ...annotations };
+        : humanTitle(tool.name);
+  return { name: tool.name, title, description, inputSchema: schema, annotations: { ...rawAnnotations, title } };
 }
 
 /**

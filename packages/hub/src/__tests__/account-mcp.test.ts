@@ -1592,10 +1592,10 @@ describe("account MCP — vault module proxy", () => {
       const mixed = await bearer(h, ["account:self:vaults:beta:admin", "account:self:vaults:personal:read"], h.ownerId);
       const lower = await vaultInfo(mixed, "beta");
       expect(lower.vaultInfo).toBeDefined();
-      expect(lower.vaultInfo!.annotations).toBeUndefined();
+      expect(lower.vaultInfo!.annotations).toEqual({ title: "Vault info" }); // no hints; its title stays (T-573)
       expect(lower.listVaults!.annotations).toBeDefined(); // the hub's own tools keep theirs
       const even = await bearer(h, [HOST_ADMIN_SCOPE]);
-      expect((await vaultInfo(even, "beta")).vaultInfo!.annotations).toEqual(hints);
+      expect((await vaultInfo(even, "beta")).vaultInfo!.annotations).toEqual({ ...hints, title: "Vault info" }); // a vault without titles gets one from the name (T-573)
     } finally {
       h.cleanup();
     }
@@ -1643,6 +1643,24 @@ describe("account MCP — vault module proxy", () => {
         expect(typeof t.title, t.name).toBe("string");
         expect(String(t.title).trim().length, t.name).toBeGreaterThan(0);
         expect(t.annotations?.title, t.name).toBe(t.title);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a vault from before titles: its tools still go out titled, from the name (T-573)", async () => {
+    const h = await makeHarness();
+    try {
+      const token = await bearer(h, [HOST_ADMIN_SCOPE]);
+      const fetchImpl = (input: string | URL | Request, init?: RequestInit) =>
+        routeVaultMcp(input, init, { onList: ({ vault }) => ({ tools: toolsForMintedScope(`vault:${vault}:admin`) }) });
+      const listed = await handleAccountMcp(bearerReq(token, rpc("tools/list")), mcpDeps(h, { fetchImpl }));
+      const tools = ((await listed.json()) as { result: { tools: Array<{ name: string; title?: unknown; annotations?: Record<string, unknown> }> } }).result.tools;
+      expect(tools.find((t) => t.name === "query-notes")?.title).toBe("Query notes");
+      for (const t of tools) {
+        expect({ tool: t.name, titled: typeof t.title === "string" && t.title !== "" }).toEqual({ tool: t.name, titled: true });
+        expect({ tool: t.name, same: t.annotations?.title }).toEqual({ tool: t.name, same: t.title });
       }
     } finally {
       h.cleanup();

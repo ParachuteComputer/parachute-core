@@ -107,7 +107,7 @@ export function isQuestionShaped(raw: string): boolean {
  */
 export const HYBRID_TEXT = {
   // The line in a tool's description.
-  line: '`search`: 4+ word questions rank by keyword and meaning when the vault has meaning search with auto on (default); 1–3 words match exact terms (or some, warned). `search_mode: "literal"` requires every word.',
+  line: '`search`: 4+ word questions rank by keyword and meaning when the vault has meaning search with auto on (default); 1–3 words match exact terms (or some, warned). `search_mode: "literal"` asks for every word.',
   // The short schema's `search` parameter.
   param: "Title, content and field values. 1–3 words: notes with every word, else some (warned); a 4+ word question: keyword + meaning if the vault has meaning search (auto on)",
   mode: "hybrid: keyword + meaning, for questions in plain words",
