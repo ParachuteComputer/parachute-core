@@ -287,5 +287,21 @@
   "core": "$SCRATCH/cand-shape-build",
   "note": "sb-new, the vault given the starter description (this branch's words)",
   "describe": "This is a brand-new personal vault \u2014 just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note \u2014 it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it \u2014 so every future session, yours or another AI's, starts oriented."
+ },
+ "gpt-base": {
+  "core": "$SCRATCH/cand-gpt-base",
+  "note": "parachute-core next at 13f6498d: create-record says \"If no existing type fits what the record is, name a new type for it rather than using the nearest one. Give the person any `link`.\""
+ },
+ "gpt-facts": {
+  "core": "$SCRATCH/cand-gpt-facts",
+  "note": "uni/t476-chatgpt-core-polish: the same sentences as facts (\"`types` takes a new type name when no existing type fits. The reply's `link` opens it in the person's Parachute app.\")"
+ },
+ "gpt-facts2": {
+  "core": "$SCRATCH/cand-gpt-facts2",
+  "note": "gpt-facts, the type sentence saying what a new name does: \"When no existing type fits, a new name in `types` makes one, declaring the record's fields.\""
+ },
+ "gpt-facts3": {
+  "core": "$SCRATCH/cand-gpt-facts3",
+  "note": "gpt-facts, the type sentence keeping the old contrast as a statement: \"A record no existing type fits gets a new type in `types`, not the nearest one.\""
  }
 }

@@ -48,27 +48,119 @@ describe("mcp/write-types: write access may add a new type", () => {
     await c.close();
   });
 
-  test("on its own type it may not change or remove a field, set parents or relationships", async () => {
+  test("on its own type it may not change or remove a field, set relationships, prune, or delete a non-empty type", async () => {
     const c = await writer();
     const book = runId("book");
     const a = field();
     await c.call("manage-types", { tag: book, fields: { [a]: { type: "string" } } });
+    // Seed a record with a non-integer value so converting string -> integer is lossy and deleting `book` is non-empty.
+    await c.call("create-record", { path: runId("b"), types: [book], fields: { [a]: "not-an-int" } });
     await expect(c.call("manage-types", { tag: book, fields: { [a]: { type: "integer" } } })).rejects.toThrow(/admin/);
     await expect(c.call("manage-types", { tag: book, fields: { [a]: { type: "string", indexed: true } } })).rejects.toThrow(/admin/);
     await expect(c.call("manage-types", { tag: book, fields: null })).rejects.toThrow(/admin/);
-    await expect(c.call("manage-types", { tag: runId("child"), parent_names: [book] })).rejects.toThrow(/admin/);
     await expect(c.call("manage-types", { tag: runId("rel"), relationships: { cites: {} } })).rejects.toThrow(/admin/);
     for (const [action, args] of [
       ["delete", { tag: book }],
-      ["rename", { old_name: book, new_name: runId("other") }],
-      ["merge", { sources: [book], target: runId("other") }],
       ["prune", {}],
-      ["migrate", { tag: book, field: a, transform: { kind: "to_string" } }],
     ] as const) {
       await expect(c.call("manage-types", { action, ...args })).rejects.toThrow(/admin/);
     }
     const t = await c.call("list-types", { name: book });
     expect(t.fields[a].type).toBe("string");
+    await c.close();
+  });
+
+  test("owner write performs lossless cross-AI schema evolution: rename, merge, migrate, lossless retype, unused enum drop, empty delete, parent_names, name alias, and batch types (T-581)", async () => {
+    const c = await writer();
+    const client = runId("client");
+    const inv = runId("inv");
+    const draft = runId("draft");
+    const parent = runId("parent");
+    const clientField = field();
+    const amountField = field();
+    const statusField = field();
+
+    // Batch update using `name` alias and `parent_names`
+    const batch = await c.call("manage-types", {
+      types: [
+        { name: parent, kind: "type", description: "Base kind" },
+        { name: client, kind: "type", description: "Clients" },
+        {
+          name: inv,
+          parent_names: [parent],
+          fields: {
+            [clientField]: { type: "string" },
+            [amountField]: { type: "string" },
+            [statusField]: { type: "string", enum: ["draft", "sent", "void"] },
+          },
+        },
+        { name: draft, kind: "type", description: "Empty unused type" },
+      ],
+    });
+    expect(batch.updated).toBe(4);
+
+    // Seed records
+    const clientTitle = runId("Elena");
+    await c.call("create-record", { path: `Clients/${clientTitle}`, types: [client], body: `# ${clientTitle}` });
+    await c.call("create-record", {
+      path: runId("invrec"),
+      types: [inv],
+      fields: { [clientField]: clientTitle, [amountField]: "42", [statusField]: "sent" },
+    });
+
+    // Lossless string -> reference (with target_tags)
+    await c.call("manage-types", { name: inv, fields: { [clientField]: { type: "reference", target_tags: [client] } } });
+    expect((await c.call("list-types", { name: inv })).fields[clientField].type).toBe("reference");
+
+    // Drop unused enum value ("void"), keep in-use ("sent")
+    await c.call("manage-types", { name: inv, fields: { [statusField]: { type: "string", enum: ["draft", "sent"] } } });
+    expect((await c.call("list-types", { name: inv })).fields[statusField].enum).toEqual(["draft", "sent"]);
+
+    // Migrate string -> int, then lossless retype to integer
+    const dry = await c.call("manage-types", { action: "migrate", name: inv, field: amountField, transform: { kind: "to_int" } });
+    expect(dry.applied).toBe(false);
+    expect(dry.would_change).toBe(1);
+    const applied = await c.call("manage-types", { action: "migrate", name: inv, field: amountField, transform: { kind: "to_int" }, apply: true });
+    expect(applied.applied).toBe(true);
+    await c.call("manage-types", { name: inv, fields: { [amountField]: { type: "integer" } } });
+    expect((await c.call("list-types", { name: inv })).fields[amountField].type).toBe("integer");
+
+    // Empty delete succeeds
+    const del = await c.call("manage-types", { action: "delete", name: draft });
+    expect(del.deleted).toBe(true);
+
+    // Rename & merge succeed
+    const renamedName = runId("bill");
+    await c.call("manage-types", { action: "rename", old_name: inv, new_name: renamedName });
+    const extra = runId("extra");
+    await c.call("manage-types", { name: extra, description: "Extra" });
+    await c.call("manage-types", { action: "merge", sources: [extra], target: renamedName });
+    expect((await c.call("list-types", { name: renamedName })).fields[amountField].type).toBe("integer");
+
+    // Unknown-parameter refusal lists accepted parameters for the action
+    const unk = await c.call("manage-types", { action: "rename", old_name: renamedName, target: "x" }).then(() => null, (e: Error) => e.message);
+    expect(unk).toMatch(/Accepted parameters for action \\?"rename\\?": action, old_name, new_name/);
+    await c.close();
+  });
+
+  test("re-sending a field changed while adding one: the refusal says to send only the new field, and that lands (T-476 gptsim)", async () => {
+    const c = await writer();
+    const book = runId("book");
+    const [a, b] = [field(), field()];
+    await c.call("manage-types", { tag: book, fields: { [a]: { type: "string" } } });
+    // what GPT sent: every field again, one of them changed, to add one more
+    const refused = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", enum: ["x", "y"], indexed: true }, [b]: { type: "boolean" } } }).then(() => null, (e: Error) => e.message);
+    expect(refused).toMatch(/admin/);
+    expect(refused).toContain("to add a field, send only the new one");
+    expect(Object.keys((await c.call("list-types", { name: book })).fields)).not.toContain(b); // a refusal writes nothing
+    // a call that adds nothing new isn't told to send "only the new one"
+    const changeOnly = await c.call("manage-types", { tag: book, fields: { [a]: { type: "string", indexed: true } } }).then(() => null, (e: Error) => e.message);
+    expect(changeOnly).toMatch(/admin/);
+    expect(changeOnly).not.toContain("send only the new one");
+    await c.call("manage-types", { tag: book, fields: { [b]: { type: "boolean" } } });
+    const t = await c.call("list-types", { name: book });
+    expect(t.fields[a]).toEqual({ type: "string" });
+    expect(t.fields[b].type).toBe("boolean");
     await c.close();
   });
 
@@ -110,7 +202,36 @@ describe("mcp/write-types: write access may add a new type", () => {
     await c.close();
   });
 
-  test("it may widen a type someone else made, and narrowing it is refused as admin's (11-30)", async () => {
+  // T-576 (P2-4): the app's and the vault's own types (`applet`, `view`, `capture`, `component`, `publish`,
+  // `parachute…`, `guide`, and names under them) bind the records the app writes later. Nobody defined one yet (or only
+  // its bare name exists) is no opening: write defines none of them, with or without binding fields. `theme` is not one
+  // of them (the look lives in the app's settings, and the vault keeps only `parachute…` names): a person's own name.
+  test("it may not define a type the vault keeps for itself, even one nobody has defined yet (T-576)", async () => {
+    const c = await writer();
+    const admin = await mcp(`${services().vaultViaHub}/mcp`, services().operatorToken);
+    const id = runId("r").toLowerCase();
+    const names = [`applet/${id}`, `view/${id}`, `capture/${id}`, `component/${id}`, `publish/${id}`, `parachute-${id}`, `guide/${id}`];
+    for (const name of names) {
+      await expect(c.call("manage-types", { tag: name, fields: { [field()]: { type: "string", required: true, default: "x" } } })).rejects.toThrow(/admin/);
+      await expect(c.call("manage-types", { tag: name, fields: { [field()]: { type: "string" } } })).rejects.toThrow(/admin/);
+      await expect(c.call("manage-types", { tag: name, description: "mine now" })).rejects.toThrow(/admin/);
+      expect(Object.keys((await admin.call("list-types", { name }).catch(() => ({})))?.fields ?? {})).toEqual([]);
+    }
+    // a bare row (admin named it as a type, no fields, no maker, no records): the same
+    const bare = `applet/${id}-bare`;
+    await admin.call("manage-types", { tag: bare, kind: "type" });
+    await expect(c.call("manage-types", { tag: bare, fields: { [field()]: { type: "string", strict: true } } })).rejects.toThrow(/admin/);
+    // in a batch too
+    await expect(c.call("manage-types", { types: [{ tag: `view/${id}-b`, fields: { [field()]: { type: "string", default: "x" } } }] })).rejects.toThrow(/admin/);
+    // a name merely like one is a person's own
+    const theme = `theme/${id}`;
+    await c.call("manage-types", { tag: theme, fields: { [field()]: { type: "string" } } });
+    expect((await c.call("list-types", { name: theme })).kind).toBe("type");
+    await admin.close();
+    await c.close();
+  });
+
+  test("it may widen a type someone else made, and narrowing it is refused as admin's (11-30; T-581)", async () => {
     const theirs = runId("theirs");
     const status = field();
     const put = await operator().put(`/tags/${enc(theirs)}`, { description: "theirs", fields: { [status]: { type: "string", enum: ["a", "b"] } } });
@@ -119,18 +240,23 @@ describe("mcp/write-types: write access may add a new type", () => {
     const pages = field();
     await c.call("manage-types", { tag: theirs, fields: { [pages]: { type: "integer" } } });
     await c.call("manage-types", { tag: theirs, fields: { [status]: { type: "string", enum: ["a", "b", "c"] } } });
+    // Cross-AI description edit is lossless and succeeds
+    await c.call("manage-types", { tag: theirs, description: "updated across AIs" });
+    // Seed a record using status="b" and pages=10 so lossy retype and dropping in-use enum value stay admin
+    await c.call("create-record", { path: runId("r"), types: [theirs], fields: { [status]: "b", [pages]: 10 } });
     // a refusal (T-476: insufficient_scope, the person's step, the fix page), not a crash said as internal_error
     const r = await c.call("manage-types", { tag: theirs, fields: { [pages]: { type: "string" } } }).then(() => null, (e: { refusal?: Record<string, unknown> }) => e.refusal);
     expect(String(r?.message)).toMatch(/admin/);
-    expect(String(r?.message)).toMatch(/connection with admin converts the values/);
+    expect(String(r?.message)).toMatch(/migrate/);
     expect(r?.error_type).toBe("insufficient_scope");
     expect(String(r?.docs)).toMatch(/\/fix\/needs-admin\/#what-the-refusal-says$/);
     await expect(c.call("manage-types", { tag: theirs, fields: { [status]: { type: "string", enum: ["a"] } } })).rejects.toThrow(/admin/);
-    await expect(c.call("manage-types", { tag: theirs, description: "mine" })).rejects.toThrow(/admin/);
+    // Dropping unused "c" succeeds
+    await c.call("manage-types", { tag: theirs, fields: { [status]: { type: "string", enum: ["a", "b"] } } });
     const t = await c.call("list-types", { name: theirs });
     expect(t.fields[pages].type).toBe("integer");
-    expect(t.fields[status].enum).toEqual(["a", "b", "c"]);
-    expect(t.description).toBe("theirs");
+    expect(t.fields[status].enum).toEqual(["a", "b"]);
+    expect(t.description).toBe("updated across AIs");
     await c.close();
   });
 

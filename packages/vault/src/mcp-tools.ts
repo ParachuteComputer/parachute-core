@@ -28,7 +28,7 @@ import {
   type VaultProjection,
 } from "../core/src/vault-projection.ts";
 import { readVaultConfig, servedDescription, writeVaultConfig } from "./config.ts";
-import { forceFlag, parentsChange, tagChangeRefusal, type TagChange } from "./tag-change-guard.ts";
+import { boxTagHolders, forceFlag, parentsChange, tagChangeGuard, type TagChange } from "./tag-change-guard.ts";
 import { stripTagHash } from "../core/src/tag-hierarchy.ts";
 import { getVaultStore } from "./vault-store.ts";
 import { hasScopeForVault, hasMigrateScopeForVault, parseScopes, validateMintedScopes, logStrictBypass } from "./scopes.ts";
@@ -434,8 +434,9 @@ export function generateScopedMcpTools(
     },
   });
 
+  const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
   overrideVaultInfo(tools, vaultName, auth);
-  applyTagDependencyGuards(tools, vaultName, scoped);
+  applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
   applyTagScopeWrappers(tools, vaultName, auth, allowedHolder);
   // manage-token is server-only (needs token-store + auth context), so it
   // lives here rather than in core. Always appended to the surface; the
@@ -545,18 +546,17 @@ function countUnknownParam(tool: string, field: string, refused = false): void {
  * `tag_in_use_by_tokens` envelope (routes.ts's DELETE /tags/:name and
  * POST /tags/merge run the identical check).
  */
-function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped: boolean): void {
+function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped: boolean, isAdmin = true): void {
   const store = getVaultStore(vaultName);
-  // Scope gap 6: a rename, merge, delete or re-parent that changes what a live
-  // key, private_tags or the published tag reaches is refused unless the call
-  // passes `force: true`; the refusal names the keys (src/tag-change-guard.ts,
-  // the same check as the REST tag routes).
+  // Scope gap 6: a rename, merge, delete or re-parent that changes what a live key, private_tags or the published tag
+  // reaches is refused unless an admin call passes `force: true`; a non-admin write call never passes such a fence
+  // (403 insufficient_scope). One guard for REST, MCP and Cloud: core/src/tag-change-guard.ts.
   const guard = (name: string, change: (p: Record<string, any>) => TagChange | null) =>
     wrapReadTool(tools, name, async (orig, params) => {
       const p = (params ?? {}) as Record<string, any>;
-      const c = forceFlag(p.force) ? null : change(p);
-      const refusal = c && tagChangeRefusal(vaultName, store, c, { scoped });
-      if (refusal) throw Object.assign(new Error(String(refusal.message)), refusal);
+      const c = change(p);
+      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
+      if (refusal) throw Object.assign(new Error(String(refusal.body.message)), refusal.body);
       return await orig(params);
     });
   guard("rename-tag", (p) => {
@@ -573,7 +573,8 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
     return typeof tag === "string" ? { kind: "delete", tag } : null;
   });
   guard("update-tag", (p) => {
-    const tag = typeof p.tag === "string" ? stripTagHash(p.tag) : null;
+    const rawTag = p.tag ?? p.name;
+    const tag = typeof rawTag === "string" ? stripTagHash(rawTag) : null;
     if (!tag || p.parent_names === undefined) return null;
     const parents = Array.isArray(p.parent_names)
       ? p.parent_names.filter((x: unknown): x is string => typeof x === "string" && x.length > 0).map(stripTagHash)
@@ -1546,7 +1547,7 @@ function buildManageTokenTool(
     description:
       "Mint, list or revoke short-lived keys for this vault. mint: `scope` (e.g. \"vault:" + vaultName + ":read\"), " +
       "`ttl_seconds` (default 900, max 3600, or 90 days with `long_lived: true`), `name`, `description`. revoke: `name` or `jti`. " +
-      "Minted keys can't exceed yours. Every parameter: vault-info {help: \"manage-token\"}.",
+      "Minted keys can't exceed yours.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1928,10 +1929,10 @@ function listAction(vaultName: string, auth: AuthResult): Record<string, unknown
   return { action: "list", tokens };
 }
 
-/** The warnings a tag-scoped session may see: those that carry no tag or record information (`scan`, and how a hybrid search ran). */
+/** The warnings a tag-scoped session may see: those that carry no tag or record information (`scan`, how a hybrid search ran, and that a search fell back to any word). */
 function scopeSafeWarnings(warnings: unknown): { warnings?: unknown[] } {
   if (!Array.isArray(warnings)) return {};
   // `search_auto` and `semantic_unavailable` (hybrid search) say how the search ran, not what is in the vault.
-  const kept = warnings.filter((w) => ["scan", "search_auto", "semantic_unavailable"].includes((w as { code?: unknown } | null)?.code as string));
+  const kept = warnings.filter((w) => ["scan", "search_auto", "semantic_unavailable", "search_any_word"].includes((w as { code?: unknown } | null)?.code as string));
   return kept.length > 0 ? { warnings: kept } : {};
 }

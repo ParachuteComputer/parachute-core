@@ -34,8 +34,22 @@ import {
 } from "./mcp-short.js";
 import { refuseTypesInTags } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
-import { MEMBER_HINT, MEMBER_MAY, stampTypeCreator, typeIsUndefined, writeTypeProblem, WRITE_MAY, type TypeWriter } from "./type-write.js";
+import {
+  MEMBER_HINT,
+  MEMBER_MAY,
+  stampTypeCreator,
+  typeIsUndefined,
+  writeDeleteProblem,
+  writeMergeProblem,
+  writeMigrateProblem,
+  writeRenameProblem,
+  writeTypeProblem,
+  WRITE_MAY,
+  type TypeRefusal,
+  type TypeWriter,
+} from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
+import { MIGRATE_AS_WRITE } from "./migrate-tag-field.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
 export type Verb = "read" | "write" | "admin";
@@ -138,6 +152,64 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
   return { tool: ref.name, description: ref.description, parameters: ref.inputSchema };
 }
 
+const MAX_TYPE_BATCH = 500;
+const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind"] as const;
+const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "force"] as const;
+const NAME_ALIAS_ACTIONS = new Set(["update", "delete", "migrate", "rename"]);
+
+/** Normalize `name` as an alias for `tag` on manage-types; refuse cleanly when both are provided and differ. */
+function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<string, unknown> {
+  if (obj.name === undefined) return obj;
+  if (typeof obj.name !== "string") {
+    throw Object.assign(new Error(`${label}: \`name\` must be a string.`), {
+      error_type: "invalid_query",
+      field: "name",
+      hint: "pass a string type or tag name",
+    });
+  }
+  if (obj.tag !== undefined) {
+    if (typeof obj.tag !== "string" || stripTagHash(obj.tag) !== stripTagHash(obj.name)) {
+      throw Object.assign(
+        new Error(`${label}: pass \`tag\` or \`name\`, not both with different values (\`tag\` is an alias for \`name\`).`),
+        { error_type: "invalid_query", field: "name", hint: "pass tag or name, not both" },
+      );
+    }
+    const { name: _dup, ...kept } = obj;
+    return kept;
+  }
+  const { name: alias, ...rest } = obj;
+  return { ...rest, tag: alias };
+}
+
+function throwTypeRefusal(
+  toolName: string,
+  action: string,
+  vaultName: string,
+  verb: Verb,
+  problem: TypeRefusal,
+  opts: { field?: string; label?: string; index?: number } = {},
+): never {
+  const indexOpt = opts.index !== undefined ? { index: opts.index } : {};
+  if (!problem.needsAdmin) {
+    throw Object.assign(new Error(`${opts.label ?? toolName}: ${problem.message}`), {
+      error_type: "invalid_query",
+      field: opts.field ?? "tag",
+      ...indexOpt,
+    });
+  }
+  if (problem.member) {
+    throw Object.assign(new Error(`${toolName} {action: "${action}"}: ${problem.message}`), {
+      error_type: "insufficient_scope",
+      hint: MEMBER_HINT,
+      ...indexOpt,
+    });
+  }
+  throw Object.assign(
+    new Error(`Forbidden: ${opts.label ?? `${toolName} {action: "${action}"}`} needs the 'vault:${vaultName}:${verb}' scope. ${problem.message}`),
+    { error_type: "insufficient_scope", ...indexOpt },
+  );
+}
+
 /**
  * manage-types and attachment-url, built from the tools they fold (each action re-checks its own verb); find-path
  * folded into query-notes as `path_between`; `manage-token` relisted as `manage-keys`; the nine old names kept with
@@ -155,8 +227,9 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
       name,
       description: spec.description,
       inputSchema: spec.inputSchema,
-      // The least any action needs; each action re-checks its own verb below. manage-types: write may widen types
-      // (T-476, type-write.ts), so a write session lists it; every other action stays admin.
+      // The least any action needs; each action re-checks its own verb below. manage-types: owner write may perform
+      // lossless schema evolution (T-476, T-581, type-write.ts), so a write session lists it; prune and destructive
+      // changes stay admin.
       requiredVerb: name === "manage-types"
         ? "write"
         : folded.map((t) => (t!.requiredVerb ?? "write") as Verb).sort((a, b) => VERB_RANK[a] - VERB_RANK[b])[0]!,
@@ -171,21 +244,145 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           });
         }
         const verb = (target.requiredVerb ?? "write") as Verb;
-        const { action: _drop, ...rest } = params;
+        const { action: _drop, ...rawRest } = params;
+        const rest = name === "manage-types" && NAME_ALIAS_ACTIONS.has(action!)
+          ? normalizeTagAlias(rawRest, name)
+          : rawRest;
+
+        // T-581: batch form `types: [...]` on manage-types {action: "update"} (or omitted action).
+        if (name === "manage-types" && action === "update" && rest.types !== undefined) {
+          for (const k of SINGLE_TYPE_KEYS) {
+            if (rest[k] !== undefined) {
+              throw Object.assign(
+                new Error(`${name}: pass \`types\` for a batch update, or top-level \`${k}\` for one type, not both.`),
+                { error_type: "invalid_query", field: "types", hint: "put every type inside types: [...]" },
+              );
+            }
+          }
+          if (!Array.isArray(rest.types) || rest.types.length === 0) {
+            throw Object.assign(new Error(`${name}: \`types\` must be a non-empty array of type objects.`), {
+              error_type: "invalid_query",
+              field: "types",
+            });
+          }
+          if (rest.types.length > MAX_TYPE_BATCH) {
+            throw Object.assign(new Error(`${name}: \`types\` batch size ${rest.types.length} exceeds limit ${MAX_TYPE_BATCH}.`), {
+              code: "BATCH_TOO_LARGE",
+              error_type: "batch_too_large",
+              limit: MAX_TYPE_BATCH,
+              got: rest.types.length,
+            });
+          }
+          const needsWriteCheck = !!(opts.hasVerb && !opts.hasVerb(verb));
+          if (needsWriteCheck && opts.writer?.member === true) {
+            throw Object.assign(new Error(`${name} {action: "update"}: ${MEMBER_MAY}`), {
+              error_type: "insufficient_scope",
+              hint: MEMBER_HINT,
+            });
+          }
+          if (needsWriteCheck && !opts.hasVerb!("write")) {
+            throw Object.assign(
+              new Error(`Forbidden: ${name} {action: "update"} needs the 'vault:${opts.vaultName}:${verb}' scope.`),
+              { error_type: "insufficient_scope" },
+            );
+          }
+          const isScoped = opts.tagVisible !== undefined;
+          const topForce = rest.force;
+          const prepared: { tagName: string; itemRest: Record<string, unknown> }[] = [];
+          for (let i = 0; i < rest.types.length; i++) {
+            const rawItem = rest.types[i];
+            if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+              throw Object.assign(new Error(`${name}: types[${i}] must be an object.`), {
+                error_type: "invalid_query",
+                field: "types",
+                index: i,
+              });
+            }
+            const itemObj = rawItem as Record<string, unknown>;
+            const unknownItem = unknownParams(name, itemObj, BATCH_TYPE_ITEM_ACCEPTED, true, "update");
+            if (unknownItem.length > 0) {
+              const [first] = unknownItem;
+              throw Object.assign(new Error(`In types[${i}]: ${first!.message}`), {
+                error_type: "unknown_parameter",
+                field: `types[${i}].${first!.field}`,
+                hint: first!.hint,
+                index: i,
+              });
+            }
+            const itemNorm = normalizeTagAlias(itemObj, `${name} (types[${i}])`);
+            if (topForce !== undefined && itemNorm.force === undefined) itemNorm.force = topForce;
+            const itemTag = typeof itemNorm.tag === "string" ? stripTagHash(itemNorm.tag) : "";
+            if (!itemTag) {
+              throw Object.assign(new Error(`${name}: types[${i}] needs a name: \`tag\` (or \`name\`).`), {
+                error_type: "invalid_query",
+                field: "tag",
+                index: i,
+              });
+            }
+            if (needsWriteCheck) {
+              const problem = writeTypeProblem(opts.db, itemTag, itemNorm, opts.writer ?? null, isScoped);
+              if (problem) {
+                throwTypeRefusal(name, "update", opts.vaultName, verb, problem, {
+                  label: `${name} {action: "update"} (types[${i}] "${itemTag}")`,
+                  index: i,
+                });
+              }
+            }
+            prepared.push({ tagName: itemTag, itemRest: itemNorm });
+          }
+          const results: unknown[] = [];
+          for (const [i, { tagName, itemRest }] of prepared.entries()) {
+            // Checked again as it lands: an earlier item may have changed what this one does (a parent it just defined).
+            if (needsWriteCheck) {
+              const problem = writeTypeProblem(opts.db, tagName, itemRest, opts.writer ?? null, isScoped);
+              if (problem) {
+                throwTypeRefusal(name, "update", opts.vaultName, verb, problem, {
+                  label: `${name} {action: "update"} (types[${i}] "${tagName}"; ${i} before it landed)`,
+                  index: i,
+                });
+              }
+            }
+            const wasUndefined = typeIsUndefined(opts.db, tagName);
+            const r = await target.execute(itemRest);
+            stampTypeCreator(opts.db, tagName, opts.writer ?? null, wasUndefined);
+            results.push(r);
+          }
+          return { updated: results.length, types: results };
+        }
+
         const typeName = name === "manage-types" && action === "update" && typeof rest.tag === "string" ? stripTagHash(rest.tag) : null;
         if (opts.hasVerb && !opts.hasVerb(verb)) {
-          // Write access may widen types: a new type, a new field, more values in a list (docs/contracts/write-defines-types.md).
-          const writeMay = typeName !== null && verb === "admin" && opts.hasVerb("write");
-          const problem = writeMay ? writeTypeProblem(opts.db, typeName, rest, opts.writer ?? null, opts.tagVisible !== undefined) : null;
-          if (problem && !problem.needsAdmin) {
-            throw Object.assign(new Error(`${name}: ${problem.message}`), { error_type: "invalid_query", field: "tag" });
-          }
           // A member (T-476): the vault's shape is its owner's, and no level a member can be given changes that.
-          if (problem?.member || (opts.writer?.member === true && name === "manage-types")) {
-            throw Object.assign(new Error(`${name} {action: "${action}"}: ${problem?.message ?? MEMBER_MAY}`), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+          if (opts.writer?.member === true && name === "manage-types") {
+            throw Object.assign(new Error(`${name} {action: "${action}"}: ${MEMBER_MAY}`), { error_type: "insufficient_scope", hint: MEMBER_HINT });
           }
-          if (!writeMay || problem) {
-            const why = problem ? ` ${problem.message}` : name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY.replace(/\.$/, "")} (action update).` : "";
+          const isScoped = opts.tagVisible !== undefined;
+          const canWrite = name === "manage-types" && verb === "admin" && opts.hasVerb("write");
+          if (canWrite && action === "update") {
+            // Owner write may perform lossless schema evolution (docs/contracts/write-defines-types.md).
+            const writeMay = typeName !== null && verb === "admin" && opts.hasVerb("write");
+            if (!writeMay) {
+              throw Object.assign(new Error(`${name}: A type needs a name: \`tag\` (or \`name\`).`), { error_type: "invalid_query", field: "tag" });
+            }
+            const problem = writeMay ? writeTypeProblem(opts.db, typeName, rest, opts.writer ?? null, opts.tagVisible !== undefined) : null;
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem);
+          } else if (canWrite && action === "rename") {
+            const oldName = rest.old_name ?? rest.from ?? rest.tag;
+            const newName = rest.new_name ?? rest.to;
+            const problem = writeRenameProblem(opts.db, oldName, newName, opts.writer ?? null, isScoped);
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "old_name" });
+          } else if (canWrite && action === "merge") {
+            const problem = writeMergeProblem(opts.db, rest.sources, rest.target, opts.writer ?? null, isScoped);
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "sources" });
+          } else if (canWrite && action === "delete") {
+            const problem = writeDeleteProblem(opts.db, rest.tag, opts.writer ?? null, isScoped);
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
+          } else if (canWrite && action === "migrate") {
+            const problem = writeMigrateProblem(opts.db, rest.tag, rest, opts.writer ?? null, isScoped);
+            if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
+            (rest as Record<PropertyKey, unknown>)[MIGRATE_AS_WRITE] = true;
+          } else {
+            const why = name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY}` : "";
             // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.
             throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`), {
               error_type: "insufficient_scope",
@@ -218,7 +415,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
 
   const token = byName.get("manage-token");
   if (token) {
-    out.push({ ...token, name: "manage-keys", description: token.description.replace('vault-info {help: "manage-token"}', 'vault-info {help: "manage-keys"}') });
+    out.push({ ...token, name: "manage-keys" });
   }
 
   const query = byName.get("query-notes");
@@ -334,18 +531,41 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
       : door
         ? Object.keys((door.inputSchema.properties as object | undefined) ?? {})
         : folds
-          ? ["action", ...Object.values(folds).flatMap(takes), ...(tool.name === "attachment-url" ? ["record"] : [])]
+          ? [
+              "action",
+              ...Object.values(folds).flatMap(takes),
+              ...(tool.name === "attachment-url" ? ["record"] : []),
+              ...(tool.name === "manage-types" ? ["name", "types"] : []),
+            ]
           : RECORD_TOOL_NAMES[tool.name]
             ? takes(tool.name) // a relisted note tool: its old short schema too
             : acceptedParams(tool.name);
     if (!reference) continue;
     const accepted = [...new Set([...reference, ...Object.keys((tool.inputSchema as { properties?: object }).properties ?? {})])];
     const perAction = folds
-      ? Object.fromEntries(Object.entries(folds).map(([a, n]) => [a, ["action", ...takes(n), ...(n === "request-attachment-upload" ? ["record"] : [])]]))
+      ? Object.fromEntries(
+          Object.entries(folds).map(([a, n]) => [
+            a,
+            [
+              ...new Set([
+                "action",
+                ...takes(n),
+                ...(n === "request-attachment-upload" ? ["record"] : []),
+                ...(tool.name === "manage-types" && NAME_ALIAS_ACTIONS.has(a) ? ["name"] : []),
+                ...(tool.name === "manage-types" && a === "update" ? ["types"] : []),
+              ]),
+            ],
+          ]),
+        )
       : undefined;
-    const acceptedFor = (params: Record<string, unknown>) => {
+    const actionOf = (params: Record<string, unknown>): string | undefined => {
+      if (!perAction) return undefined;
       const action = params.action ?? (tool.name === "manage-types" ? "update" : undefined);
-      return (typeof action === "string" && perAction?.[action]) || accepted;
+      return typeof action === "string" && perAction[action] ? action : undefined;
+    };
+    const acceptedFor = (params: Record<string, unknown>) => {
+      const action = actionOf(params);
+      return (action && perAction?.[action]) || accepted;
     };
     const execute = tool.execute;
     tool.execute = async (params) => {
@@ -360,16 +580,19 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
       const nested = nestedParamProblem(tool.name, params ?? {});
       if (nested) throw Object.assign(new Error(nested.message), nested);
       const refuses = REFUSES_UNKNOWN_PARAMS.has(tool.name);
-      const unknown = unknownParams(tool.name, params ?? {}, acceptedFor(params ?? {}), refuses);
+      const action = actionOf(params ?? {});
+      const validList = acceptedFor(params ?? {});
+      const unknown = unknownParams(tool.name, params ?? {}, validList, refuses, action);
       if (unknown.length === 0) return execute(params);
       for (const u of unknown) opts.onUnknownParam?.(tool.name, u.field, refuses);
       if (refuses) {
         // Before anything runs, so nothing is written: every unknown name in one message, the first one's fix.
         const [first] = unknown;
+        const tail = `Accepted parameters${action ? ` for action "${action}"` : ""}: ${validList.join(", ")}. Every parameter: vault-info {help: "${tool.name}"}.`;
         const message =
           unknown.length === 1
             ? first!.message
-            : `${unknown.map((u) => u.message.replace(/ Every parameter:.*$/, "")).join(" ")} Every parameter: vault-info {help: "${tool.name}"}.`;
+            : `${unknown.map((u) => u.message.replace(/ Accepted parameters[\s\S]*$/, "")).join(" ")} ${tail}`;
         throw Object.assign(new Error(message), { error_type: "unknown_parameter", field: first!.field, hint: first!.hint });
       }
       let result: unknown;

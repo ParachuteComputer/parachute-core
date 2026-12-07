@@ -9,6 +9,8 @@
  * destructive. Two tools reach further with the connection's level, so their hints depend on it (`BY_LEVEL`):
  * `vault-info` sets the vault's description (text every AI connection's instructions carry): a writer one the vault
  * lacks (T-476, 11-30), an admin any; and `attachment-url` uploads for a writer; below that, each only reads.
+ * (For 1.0: setting the description moves to a write tool, so `vault-info` reads only at every level. ChatGPT asked
+ * before each `vault-info` on a new vault, 12-04; dropping `description` from it would break 0.9 callers. CHANGELOG.)
  *
  *   readOnlyHint     no call changes the vault
  *   destructiveHint  (changes only) a call can overwrite or remove what was there

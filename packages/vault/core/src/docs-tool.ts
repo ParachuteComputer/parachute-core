@@ -150,7 +150,9 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   attachments_not_included: "fix/file-too-large#on-parachute-cloud",
   tag_not_found: "fix/unknown-type#no-type-by-that-name",
   unknown_tag: "fix/unknown-type#no-type-by-that-name",
-  applet_manifest: "build/make-an-applet",
+  applet_manifest: "build/make-an-applet#applet_manifest",
+  applet_id_taken: "build/make-an-applet#applet_id_taken",
+  invalid_applet_access: "build/make-an-applet#invalid_applet_access",
   tag_kind: "fix/unknown-type#a-tag-not-a-type",
   schema_validation: "fix/unknown-type#a-field-doesnt-fit",
   retype_conflict: "fix/unknown-type#a-field-doesnt-fit",
@@ -168,6 +170,7 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   invalid_search_syntax: "fix/refusals#a-call-thats-not-right",
   cursor_invalid: "fix/refusals#a-call-thats-not-right",
   batch_too_large: "fix/refusals#a-call-thats-not-right",
+  invalid_lines: "fix/refusals#a-call-thats-not-right",
   path_conflict: "fix/refusals#a-name-thats-taken",
   target_exists: "fix/refusals#a-name-thats-taken",
   size_mismatch: "fix/refusals#a-file-that-didnt-arrive-whole",
@@ -175,6 +178,19 @@ export const REFUSAL_DOCS: Readonly<Record<string, string>> = {
   semantic_unavailable: "fix/refusals#search-by-meaning-is-off",
   plan_required: "fix/refusals#parachute-cloud-limits",
   internal_error: "fix/refusals#something-broke",
+  // parachute.computer#218 (T-591, T-592): the sections these codes have of their own
+  content_edit_not_found: "fix/refusals#an-edit-that-didnt-match",
+  content_edit_ambiguous: "fix/refusals#an-edit-that-didnt-match",
+  content_edit_overlap: "fix/refusals#an-edit-that-didnt-match",
+  invalid_content_edit: "fix/refusals#an-edit-that-didnt-match",
+  tag_in_use: "fix/refusals#a-type-other-things-depend-on",
+  partial_failure: "fix/refusals#a-batch-that-stopped-partway",
+  vault_required: "fix/refusals#the-one-address-for-all-vaults",
+  invalid_vault: "fix/refusals#the-one-address-for-all-vaults", // the box's word for vault_required
+  vault_not_covered: "fix/refusals#the-one-address-for-all-vaults",
+  vault_read_only: "fix/refusals#the-one-address-for-all-vaults",
+  vault_error: "fix/refusals#the-one-address-for-all-vaults",
+  vault_unavailable: "fix/refusals#the-one-address-for-all-vaults",
 };
 
 /** The fix page for a refusal or warning type. */

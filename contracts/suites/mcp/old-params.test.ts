@@ -2,7 +2,7 @@
 // 0.9's tool list is short (mcp/budget: query-records under 1,500 tokens), so 28 parameters 0.8 listed are no longer
 // in it: 25 on query-notes and the three history-paging ones on doctor. The 2026-11-11 shadow (0.8 twin vs 0.9 on a
 // copy of a real home) flagged each one. They are not dropped: each is in the tool's full reference
-// (vault-info {help}), the short description says where to find them, and each is honoured, on query-notes (a
+// (vault-info {help}, which vault-info's own description names), and each is honoured, on query-notes (a
 // connector made on 0.8) and on query-records (a new chat) alike. changes-0.9.json says so in one row per tool.
 // Each check below is a call whose answer changes when the parameter is honoured, so a 0.9 that ignored or refused
 // one goes red. Made-up notes only.
@@ -29,6 +29,9 @@ const WRITE_TOOLS: Record<string, string[]> = {
   "request-attachment-upload": ["segment_index"],
   "update-note": ["created_at", "extension", "include_content", "include_links", "state_transition"],
 };
+// Back in the short write tools on purpose (#232, T-592: a strict client sends only listed parameters, and an applet
+// needs `extension: "tsx"`). Still checked in the full reference and for being honoured; listed on all four names.
+const WRITE_LISTED_AGAIN = ["extension"];
 
 async function admin() {
   const s = services();
@@ -134,8 +137,10 @@ describe("mcp/old-params", () => {
       expect(t).not.toContain("orchard");
     }
 
-    // Search: `advanced` reads FTS syntax that the default (literal) escapes.
-    expect((await both({ search: "orchard OR gamma" })).paths).toEqual([]);
+    // Search: search_mode is read on both tools. Literal reads NOT as a word; no note holds all three, so it answers
+    // with the notes holding some (T-476 any-word fallback); advanced reads NOT as syntax and excludes "deep".
+    expect((await both({ search: "gamma NOT deep" })).paths).toEqual(["g"]);
+    expect((await both({ search: "gamma NOT deep", search_mode: "advanced" })).paths).toEqual([]);
     expect((await both({ search: "orchard OR gamma", search_mode: "advanced" })).paths).toEqual(["b", "g"]);
 
     // Semantic search is read, not ignored: near_text alone is answered with a warning naming semantic: true,
@@ -168,7 +173,7 @@ describe("mcp/old-params", () => {
     expect(missing).toEqual([]);
   });
 
-  test("the twelve are out of the short tool list but in vault-info {help}, on the old names and the new", async () => {
+  test("the twelve are in vault-info {help}, and all but extension out of the short tool list, on the old names and the new", async () => {
     const c = await admin();
     const listed = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, Object.keys((t.inputSchema as any).properties ?? {})]));
     const also: Record<string, string[]> = {
@@ -183,7 +188,8 @@ describe("mcp/old-params", () => {
       expect(Object.keys(help.parameters.properties)).toEqual(expect.arrayContaining(wanted));
       // If one comes back into the short list, its row of changes-0.9.json is out of date: update both.
       expect(listed[tool]).toBeDefined();
-      expect(wanted.filter((p) => listed[tool]!.includes(p))).toEqual([]);
+      expect(wanted.filter((p) => !WRITE_LISTED_AGAIN.includes(p) && listed[tool]!.includes(p))).toEqual([]);
+      expect(WRITE_LISTED_AGAIN.filter((p) => wanted.includes(p) && !listed[tool]!.includes(p))).toEqual([]);
     }
     // manage-types and attachment-url list each action's parameters under the tool it replaces.
     const acts = async (tool: string, action: string) => Object.keys((await c.call("vault-info", { help: tool })).actions[action].parameters.properties);

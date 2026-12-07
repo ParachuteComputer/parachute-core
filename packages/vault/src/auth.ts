@@ -745,6 +745,12 @@ function parseGrantFromPermissions(permissions: Record<string, unknown> | undefi
  * CLOSED with a 401 rather than widening to full-vault — see
  * `parseScopedTagsFromPermissions`.
  */
+/** Whether `scopes` grant admin on `vaultName` (on any vault when the call site names none). */
+function memberWithAdmin(scopes: string[], vaultName: string | undefined): boolean {
+  if (vaultName !== undefined) return hasScopeForVault(scopes, vaultName, "admin");
+  return scopes.some((s) => /^vault:(?:[^:]+:)?admin$/.test(s));
+}
+
 async function authenticateHubJwt(
   token: string,
   opts: { expectedAudience: string | null; vaultName?: string },
@@ -821,6 +827,14 @@ async function authenticateHubJwt(
     const payload = decodeJwt(token) as Record<string, unknown>;
     const key = parseKeyClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
+    // T-576 (P2-1): a member may not shape the vault, and the member checks run for callers without admin, so a
+    // token that is both would skip them. The hub never signs one (users.ts vaultVerbsForRole, jwt-sign.ts); a token
+    // that says both is a mint bug or a forgery and is refused here, before any handler reads it.
+    const member = parseMemberClaim(payload, opts.vaultName);
+    if (member && memberWithAdmin(claims.scopes, opts.vaultName)) {
+      console.warn("[auth] hub JWT rejected: token carries both a member claim and admin scope for this vault");
+      return { error: Response.json({ error: "Unauthorized", message: "token is a member of this vault and also carries its admin scope; a member token never carries admin" }, { status: 401 }) };
+    }
     if (key !== null) rememberKeyKind(key);
     return {
       permission,
@@ -855,7 +869,7 @@ async function authenticateHubJwt(
       key,
       // The key's plain name, signed beside it (write-stamp.ts parseKeyLabel): kept with its writes, shown only.
       key_label: key !== null ? parseKeyLabel(payload) : null,
-      member: parseMemberClaim(payload, opts.vaultName),
+      member,
       acts_for: actsFor,
       grant,
     };

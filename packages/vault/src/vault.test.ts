@@ -908,9 +908,9 @@ describe("scoped MCP wrapper", async () => {
     expect(md).toContain("Working notebook for the daily team.");
     // vault#274: stats line distinguishes total tag count (note-usage)
     // from schema-bearing count. One note tagged `person`, one tag
-    // overall, that one tag has a schema → "1 tag total, 1 with schemas".
-    expect(md).toContain("1 record, 1 tag total, 1 with schemas");
-    expect(md).toContain("1 tag with schemas: person");
+    // overall, that one tag has a schema → "1 tag total, 1 with fields".
+    expect(md).toContain("1 record, 1 tag total, 1 with fields");
+    expect(md).toContain("1 type with fields: person");
     expect(md).toContain("Indexed fields");
     expect(md).toContain("email");
     expect(md).toContain("#person");
@@ -938,13 +938,13 @@ describe("scoped MCP wrapper", async () => {
     expect(md).toContain(`Parachute Vault "${vaultName}"`);
     // vault#274: empty vault — no schemas, so the suffix is omitted.
     // 0 is plural per English convention. The not.toContain guard
-    // pins that "with schemas" doesn't leak through anywhere — when
+    // pins that "with fields" doesn't leak through anywhere — when
     // schemas exist it appears in two places (stats suffix + the
     // tags-with-schemas list line); on an empty vault both branches
     // are unreachable, so the phrase shouldn't appear at all.
     expect(md).toContain("0 records, 0 tags total");
-    expect(md).not.toContain("with schemas");
-    expect(md).toContain("No tag schemas declared");
+    expect(md).not.toContain("with fields");
+    expect(md).toContain("No types declared yet");
     expect(md).toContain("No indexed fields");
     // Refresh hints surface both pointers so the agent knows where to look.
     expect(md).toContain("vault-info");
@@ -1073,7 +1073,7 @@ describe("scoped MCP wrapper", async () => {
     const md = await getServerInstruction(vaultName);
     expect(md).toContain("task");
     expect(md).toContain("project");
-    expect(md).toContain("tags with schemas");
+    expect(md).toContain("types with fields");
     // Same for explicit auth with `scoped_tags: null`.
     const mdNullScoped = await getServerInstruction(vaultName, {
       permission: "full",

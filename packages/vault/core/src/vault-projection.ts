@@ -406,8 +406,8 @@ export const SKILLS_LINE =
  * It opens with when, not how (T-476 sims, 11-29: four made-up people on Cloud staging each asked for "something where
  * I can see my clients", "a thing that shows what's due"; an AI in a chat app with no artifacts read the old line as
  * Claude-only, built a static note or said it couldn't make a live screen, and built the applet only when asked a
- * second time). So the line says when to read the choosing page, names the applet first and for every AI, and the
- * artifact for an AI that can make one. It says "a screen", and no "list": a plain question ("who are my clients?")
+ * second time). So the line says when to read the choosing page and names the applet, for every AI; a live page in the
+ * chat only when asked (T-592: "or an artifact if you can" sent Claude to an in-chat artifact where an applet was meant). It says "a screen", and no "list": a plain question ("who are my clients?")
  * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
  * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
  * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
@@ -416,7 +416,7 @@ export const SKILLS_LINE =
  */
 export const LIVE_PAGE_BLOCK =
   "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
-  "Parachute app, or an artifact if you can: `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "Parachute app; a live page if asked: `watchTool` on `query-records`, a Refresh button, `update-record` " +
   "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 /**
@@ -436,12 +436,11 @@ export const ROLE_LINE =
  * cheap model read the Getting Started note in none of 36 runs.
  */
 export const SHAPE_BLOCK =
-  "One record per thing, at `Folder/Title` (`Books/Piranesi`; a dated thing starts with its date: " +
-  "`Journal/2026-11-02`). A session, a visit or a workout is its own record, not a paragraph in another. Several of " +
-  "a kind (books, people, tasks) get a type, and their facts go in fields as well as the body: " +
-  '`fields: {status: "reading", rating: 4, birthday: "1990-03-14"}`; a new type\'s first record sets each field\'s ' +
-  "kind. A one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` adds a field " +
-  "or a status value.";
+  "One record per thing, at `Folder/Title` (`Books/Piranesi`; dated: `Journal/2026-11-02`). A session, a visit or a " +
+  "workout is its own record. Several of a kind (books, people, tasks) share a type in `types`, with their facts in " +
+  '`fields` as well as the body: `{status: "reading", rating: 4}`; a new type\'s first record sets each field\'s kind. ' +
+  '`tags` are sparse labels, not the type\'s name. A field pointing to another record is `type: "reference"`. A ' +
+  "one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` changes them.";
 
 /** Names the server itself uses: not what the person keeps. */
 const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
@@ -737,7 +736,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
     const withSchemas = projection.tags.length;
     const noteLabel = noteCount === 1 ? "note" : "notes";
     const tagLabel = tagCount === 1 ? "tag" : "tags";
-    const tagSuffix = withSchemas > 0 ? `, ${withSchemas} with schemas` : "";
+    const tagSuffix = withSchemas > 0 ? `, ${withSchemas} with fields` : "";
     lines.push(w(`- ${noteCount} ${noteLabel}, ${tagCount} ${tagLabel} total${tagSuffix}`));
   } else {
     lines.push(w(`- (call \`vault-info { include_stats: true }\` for note/tag counts)`));
@@ -749,7 +748,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
   if (kept) lines.push(kept.line);
 
   if (projection.tags.length === 0) {
-    lines.push(w(`- No tag schemas declared yet — every note is freeform.`));
+    lines.push(w(`- No types declared yet — every record is freeform.`));
   } else {
     // 0.9.2: the most used first, and at most about 1,500 characters of them
     // (a vault with hundreds of types sent them all on every connect).
@@ -773,7 +772,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
     }
     const more = all.length - shown.length;
     const names = shown.join(", ") + (more > 0 ? `, and ${more} more (list-types lists them all)` : "");
-    const count = `- ${projection.tags.length} tag${projection.tags.length === 1 ? "" : "s"} with schemas`;
+    const count = `- ${projection.tags.length} type${projection.tags.length === 1 ? "" : "s"} with fields`;
     const left = plain.length < projection.tags.length; // some are named in "Kept here"
     // The last stage with a stats line above: that line already gives the count.
     if (!(fit >= LAST_FIT && stats)) lines.push(

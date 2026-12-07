@@ -13,7 +13,8 @@ import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
 import type { AuthResult } from "./auth.ts";
-import { appletProblems, appletWarning } from "../core/src/applet-record.ts";
+import { appletAdvice, appletProblems, appletWarning } from "../core/src/applet-record.ts";
+import { openingApplets } from "../core/src/app-links.ts";
 
 const record = (applet: unknown, more: Record<string, unknown> = {}) => ({ tags: ["applet"], extension: "tsx", content: "export default () => null;", metadata: { applet } as Record<string, unknown>, ...more });
 
@@ -79,6 +80,175 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
       expect(appletProblems(record(odd)).length).toBeGreaterThan(0);
     }
     expect(() => appletProblems({ tags: ["applet"], metadata: null })).not.toThrow();
+  });
+
+  // T-476 gptsim: GPT wrote "glyph": "🍽️" (U+1F37D and the variation selector U+FE0F). The app counts U+FE0F as hidden
+  // and refused the applet ("glyph must be one visible character"); the write said nothing.
+  test("a glyph, name or note with an emoji's hidden selector is named; the plain emoji is not", () => {
+    const said = (manifest: unknown) => appletProblems(record(manifest)).join(" | ");
+    expect(said({ contract: 2, id: "recipes", name: "Recipe Binder", glyph: "🍽️" })).toMatch(/`glyph` is one character.*U\+FE0F/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes ❤️" })).toMatch(/`name`.*nothing hidden/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes", note: "for the 🍽️ table" })).toMatch(/`note`/);
+    expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "ab" })).toMatch(/`glyph`/);
+    for (const glyph of ["🍽", "☺", "❀", "⌂", "🧁", " ❀ ", "❀ ", "\u00a0❀"]) expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph })).toBe("");
+    expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "👍🏽" })).toMatch(/`glyph` is one character \(one code point\)/);
+  });
+
+  // T-591: an applet the app runs but runs wrong is told so at the write, and is still offered (app-links.ts reads
+  // appletProblems only): `fields.opens` naming a folder without `"read"`, or `queryRecords({...})` with a key the
+  // kit drops or throws on.
+  const opener = (allow: unknown[], opensPath = "Sessions/") => ({
+    tags: ["applet"], extension: "tsx", content: "export default () => null;",
+    metadata: { applet: { contract: 2, id: "sessions", name: "Sessions", ...(allow.length ? { access: [{ vault: "here", allow }] } : {}) }, opens: [{ type: "session", path: opensPath }] },
+  });
+  test("an opens folder with no read grant is advice, not a problem; a read on it or its parent clears it", () => {
+    const broken = opener([{ path: "Sessions/", verbs: ["create"] }]);
+    expect(appletProblems(broken)).toEqual([]);
+    expect(appletAdvice(broken).join(" | ")).toMatch(/`fields\.opens` names `Sessions\/`, which has no `"read"`/);
+    const warn = appletWarning(broken);
+    expect(warn?.code).toBe("applet_manifest");
+    expect(warn?.message).toMatch(/^The Parachute app runs this applet, but `fields\.opens`/);
+    expect(warn?.message).toMatch(/whole `applet` object/);
+    expect(appletAdvice(opener([]))).toHaveLength(1);
+    expect(appletAdvice(opener([{ path: "Other/", verbs: ["read"] }]))).toHaveLength(1);
+    expect(appletAdvice(opener([{ path: "Sessions/", verbs: ["read", "create"] }]))).toEqual([]);
+    expect(appletAdvice(opener([{ path: "Work/", verbs: ["read"] }], "Work/Sessions/"))).toEqual([]);
+    expect(appletWarning(opener([{ path: "Sessions/", verbs: ["read", "create"] }]))).toBeNull();
+  });
+
+  test("queryRecords with a key the kit doesn't read is advice; the kit's keys (including type) and the route's string parameters are not", async () => {
+    const m = { contract: 2, id: "sessions", name: "Sessions", access: [{ vault: "here", allow: [{ path: "Sessions/", verbs: ["read"] }] }] };
+    const said = (content: string) => appletAdvice(record(m, { content })).join(" | ");
+    // `type` is natively supported by the kit (ParachuteComputer/parachute #337)
+    expect(said(`import { vault } from "parachute";\nexport default function A() { vault.queryRecords({ type: "book" }); return null; }\n`)).toBe("");
+    expect(said(`vault.queryRecords<Session>({ type: "session" })`)).toBe("");
+    // include_body: true throws in the kit (a non-string unknown key); folder and prefix are dropped
+    const bad = `import { vault } from "parachute";\nexport default function A() { vault.queryRecords({ folder: "Sessions/", prefix: "S/", include_body: true }); return null; }\n`;
+    expect(said(bad)).toContain("`folder` (use `pathPrefix`)");
+    expect(said(bad)).toContain("`prefix` (use `pathPrefix`)");
+    expect(said(bad)).toContain("`include_body` (use `includeBody`)");
+    expect(appletProblems(record(m, { content: bad }))).toEqual([]);
+    const warn = appletWarning(record(m, { content: bad }));
+    expect(warn?.message).toMatch(/^The Parachute app runs this applet, but the code calls `queryRecords`/);
+    expect(warn?.message).not.toMatch(/whole `applet` object/);
+    // and it is still offered to open what it opens
+    const opening = { id: "a1", ...record(m, { content: bad }), metadata: { applet: m, opens: [{ type: "session", path: "Sessions/" }] } };
+    expect(openingApplets([opening]).map((a) => a.id)).toEqual(["a1"]);
+    // a string passes through to GET /api/notes, which reads path_prefix
+    expect(said(`vault.queryRecords({ path_prefix: "Sessions/" })`)).toBe("");
+    // nested objects, template literals, comments and strings that mention queryRecords, spreads
+    const valid = `import { vault } from "parachute";
+// vault.queryRecords({ bogus_in_comment: true })
+const hint = "vault.queryRecords({ bogus_in_string: 1 })";
+export default function A() {
+  const sub = "2026", more = {};
+  vault.queryRecords({
+    type: "session",
+    pathPrefix: \`Sessions/\${sub}/\`,
+    fields: { status: "open", custom_nested_key: { eq: 1 } },
+    date: { field: "due", from: "2026-01-01" },
+    includeFields: true, includeBody: true, includeLinks: true,
+    orderBy: "due", sort: "desc", limit: Math.min(50, 100), offset: 0, search: "hello",
+    ...more,
+  });
+  return null;
+}
+`;
+    expect(said(valid)).toBe("");
+    // an apostrophe in JSX text doesn't hide a later call; a type argument doesn't either; a prototype name is a key
+    expect(said(`const A = () => <p>You don't have any yet</p>;\nvault.queryRecords({ folder: "Sessions/" });`)).toContain("`folder`");
+    expect(said(`vault.queryRecords<Session>({ folder: "Sessions/" })`)).toContain("`folder` (use `pathPrefix`)");
+    expect(said(`vault.queryRecords({ constructor: 1 })`)).toMatch(/`constructor`; it reads/);
+    // nor a quote in a regular expression, or after a closing tag
+    expect(said(`const clean = (s) => s.replace(/'/g, "");\nvault.queryRecords({ folder: "A/" });`)).toContain("`folder`");
+    expect(said(`const A = () => <p><b>Tom</b>'s list</p>;\nvault.queryRecords({ folder: "A/" });`)).toContain("`folder`");
+    expect(said(`const half = total / 2; const r = x / y;\nvault.queryRecords({ pathPrefix: "A/", limit: half });`)).toBe("");
+    // a route parameter is read as a string; another literal makes the kit throw
+    expect(said(`vault.queryRecords({ include_content: true, search: q })`)).toContain("`include_content` (use `includeContent`)");
+    expect(said(`vault.queryRecords({ include_content: "true", order_by: field })`)).toBe("");
+    expect(said(`vault.queryRecords({ pathPrefix: "Tasks/", "meta[status]": "open", "meta[due][lt]": today })`)).toBe("");
+    // an html applet's code isn't scanned
+    expect(appletAdvice(record(m, { extension: "html", content: "<script>vault.queryRecords({ folder: 1 })</script>" }))).toEqual([]);
+    // the worked examples the docs tool serves get no warning
+    const { APPLET_EXAMPLES_LIST } = await import("../core/src/build-recipes.ts");
+    for (const ex of APPLET_EXAMPLES_LIST) {
+      const r = { tags: [...ex.record.tags], extension: ex.record.extension, content: ex.code, metadata: ex.record.fields as unknown as Record<string, unknown> };
+      expect(appletWarning(r), ex.title).toBeNull();
+    }
+  });
+
+  // T-591 Round 2: an applet claiming `fields.opens` that calls `link.open(...)` without `onOpen` routes taps right
+  // back into itself and shows nothing. Non-blocking advice only: never refuses or hides the applet from `openingApplets`.
+  test("opens + link.open without onOpen emits non-blocking advice; valid combinations do not", () => {
+    const m = { contract: 2, id: "clients", name: "Clients", access: [{ vault: "here", allow: [{ path: "Clients/", verbs: ["read"] }] }] };
+    const opens = [{ type: "client", path: "Clients/" }];
+    const withOpens = (content: string, extra: Record<string, unknown> = {}) =>
+      ({ tags: ["applet"], extension: "tsx", content, metadata: { applet: m, opens }, ...extra });
+
+    const loopCode = `import { List, Page, link } from "parachute";
+export default function Clients({ items }: { items: { id: string; title: string }[] }) {
+  return <Page title="Clients"><List label="Clients" rows={items.map((c) => ({ key: c.id, title: c.title, onPress: () => link.open(c) }))} /></Page>;
+}`;
+    // 1. opens + link.open(...) + no onOpen -> warns, does NOT block or hide from appletProblems/openingApplets
+    const looping = withOpens(loopCode);
+    expect(appletProblems(looping)).toEqual([]);
+    expect(appletAdvice(looping)).toHaveLength(1);
+    expect(appletAdvice(looping)[0]).toMatch(/`link\.open`[\s\S]*`fields\.opens`[\s\S]*`onOpen`[\s\S]*Vault/);
+    const warn = appletWarning(looping);
+    expect(warn?.code).toBe("applet_manifest");
+    expect(warn?.message).toMatch(/^The Parachute app runs this applet, but the code calls `link\.open`/);
+    expect(warn?.message).not.toMatch(/whole `applet` object/);
+    expect(openingApplets([{ id: "c1", ...looping }]).map((a) => a.id)).toEqual(["c1"]);
+
+    // 2. opens + link.open(...) + onOpen present -> NO warning
+    const handled = withOpens(`import { link, onOpen } from "parachute";
+onOpen((rec) => console.log(rec));
+export default function Clients({ c }: any) { return <button onClick={() => link.open(c)} />; }`);
+    expect(appletAdvice(handled)).toEqual([]);
+    expect(appletWarning(handled)).toBeNull();
+
+    const appHandled = withOpens(`import { app, link } from "parachute";
+app.onOpen((rec) => console.log(rec));
+export default function Clients({ c }: any) { return <button onClick={() => link.open(c)} />; }`);
+    expect(appletAdvice(appHandled)).toEqual([]);
+    expect(appletWarning(appHandled)).toBeNull();
+
+    // 3. opens without link.open(...) -> NO warning
+    const noLinkOpen = withOpens(`import { Page } from "parachute";
+export default function Clients() { return <Page title="Clients" />; }`);
+    expect(appletAdvice(noLinkOpen)).toEqual([]);
+    expect(appletWarning(noLinkOpen)).toBeNull();
+
+    // 4. link.open(...) without opens (or empty opens) -> NO warning
+    expect(appletAdvice(record(m, { content: loopCode }))).toEqual([]);
+    expect(appletWarning(record(m, { content: loopCode }))).toBeNull();
+    expect(appletAdvice({ tags: ["applet"], extension: "tsx", content: loopCode, metadata: { applet: m, opens: [] } })).toEqual([]);
+
+    // Comments, strings, optional chaining, identifier boundaries, JSX apostrophes, and HTML applets
+    expect(appletAdvice(withOpens(`// link.open(c)\nconst s = "link.open(c)";\nexport default () => null;`))).toEqual([]);
+    expect(appletAdvice(withOpens(`unlink.open(c);\nlink.openModal(c);\nexport default () => null;`))).toEqual([]);
+    expect(appletAdvice(withOpens(`// TODO: add onOpen\nconst A = () => <p>Client's card</p>;\nlink.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`link?.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`link.open?.(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`<script>link.open(c)</script>`, { extension: "html" }))).toEqual([]);
+
+    // only a call registers a handler: an unused import or a component's own `onOpen` prop doesn't
+    expect(appletAdvice(withOpens(`import { link, onOpen } from "parachute";\n${loopCode}`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`const A = () => <Sheet onOpen={() => setOpen(true)} />;\nlink.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`useEffect(() => uni.onOpen(show), []);\nlink.open(c);`))).toEqual([]);
+    // someone else's `link` isn't the kit's
+    expect(appletAdvice(withOpens(`row.link.open(c);`))).toEqual([]);
+    // `opens` the app ignores (no "read" on its folder, or no folder entry): the tap opens in Vault, so only the read advice
+    const unread = { tags: ["applet"], extension: "tsx", content: loopCode, metadata: { applet: { ...m, access: [{ vault: "here", allow: [{ path: "Other/", verbs: ["read"] }] }] }, opens } };
+    expect(appletAdvice(unread)).toHaveLength(1);
+    expect(appletAdvice(unread)[0]).toMatch(/no `"read"`/);
+    expect(appletAdvice(withOpens(loopCode, { metadata: { applet: m, opens: ["Clients/"] } }))).toEqual([]);
+    // the app refuses an `opens` entry with no type, so it opens nothing and the tap goes to Vault
+    expect(appletAdvice(withOpens(loopCode, { metadata: { applet: m, opens: [{ path: "Clients/" }] } }))).toEqual([]);
+    // a declared function registers nothing
+    expect(appletAdvice(withOpens(`function onOpen(r) { show(r); }\nlink.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`props.onOpen(c);\nlink.open(c);`))).toHaveLength(1);
+    expect(appletAdvice(withOpens(`uni?.onOpen(show);\napp?.onOpen?.(show);\nlink.open(c);`))).toEqual([]);
   });
 });
 

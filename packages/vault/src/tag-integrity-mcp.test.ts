@@ -111,7 +111,7 @@ describe("rename-tag / merge-tags — tag-scope gating (vault#552)", () => {
     // reaches core — which correctly refuses because "mine-other" already
     // exists (rename never silently overwrites; that's what merge-tags is
     // for). Proves the wrapper isn't the thing blocking this, core is.
-    const tools = await toolsFor("journal", ["mine", "mine-other"]);
+    const tools = await toolsFor("journal", ["mine", "mine-other"], "admin");
     const renameTag = tools.find((t) => t.name === "rename-tag")!;
     let caught: any;
     try {
@@ -171,7 +171,7 @@ describe("delete-tag cascade/detach — MCP wrapper pass-through (vault#552)", (
     await store.upsertTagRecord("mine", { description: "root" });
     await store.upsertTagRecord("mine-child", { parent_names: ["mine"] });
 
-    const tools = await toolsFor("journal", ["mine"]); // "mine-child" is a descendant, also in-scope
+    const tools = await toolsFor("journal", ["mine"], "admin"); // "mine-child" is a descendant, also in-scope
     const deleteTag = tools.find((t) => t.name === "delete-tag")!;
 
     // `force`: since 0.9.1 a tag-scoped session confirms every delete (scope gap 6, tag-change-guard.ts).

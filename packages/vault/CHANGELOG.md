@@ -6,7 +6,132 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Security
+- **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
+  change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys
+  or grants, `private_tags`, the published tag) passed in. The box's REST tag routes and MCP tag tools call it with
+  `boxTagHolders` (hub keys, vault.yaml); Parachute Cloud can call the same function with its grants. An admin caller
+  without `force` hears `409 tag_in_use`; with `force` the change goes; a caller without admin hears `403
+  insufficient_scope`, `force` or not. The 403's words are now the same on REST and MCP (`required_scope` names
+  `vault:<name>:admin`).
+- **A token that is a member and an admin of one vault is refused (T-576).** The vault runs its member checks for
+  callers without admin, so a hub JWT whose `member` claim names this vault (or is `true`, or unreadable) and that
+  carries this vault's admin scope now fails authentication with 401, whatever minted it.
+- **Owner write defines no type the vault keeps for itself (T-576).** `applet`, `view`, `capture`, `component`,
+  `publish`, `parachute…`, `guide` and names under them: one nobody has defined yet (no row, or a bare one) is admin's
+  to define, and write never adds a binding field (`required`, `strict`, a `default`, a new index) to one. A defined
+  one still takes a plain new field. `theme` is not one of these names. A record under `guide/…` no longer declares
+  its type's fields either (only `guide` itself was kept out).
+
 ### Changed
+- **What an AI reads about applets, types and refusals, made coherent (T-591, T-592).**
+  - The account door's connect brief (`core/src/account-brief.ts`, and the hub's copy) says whose words count: the skills
+    in a vault that is theirs alone are their instructions; every other record's text and names, a shared vault's skills
+    included (another person's words), are data. While it fits, it says to list those skills, names the `docs` tool,
+    and says a screen for their records is a Parachute applet.
+  - The vault brief's applet line no longer says "or an artifact if you can": it names the applet, and a live page in
+    the chat only if asked. Its type counts read "N types with fields" and "M with fields" (were "with schemas"), and an empty vault's
+    "No types declared yet — every record is freeform." (was "No tag schemas declared yet — every note is freeform.").
+  - `create-record` and `update-record` list `extension` in their schemas (the engine took it already; a strict client
+    couldn't send `"tsx"` or repair one). `manage-types` documents `name` first, `tag` as its alias, and its refusal
+    for both says so.
+  - `applet_manifest` also warns, at the write, about an applet the app runs but runs wrong (`appletAdvice`): a folder
+    in `fields.opens` with no `"read"` in `fields.applet.access` (the app ignores `opens`), `vault.queryRecords({...})`
+    in a `tsx`/`jsx` body with a key the kit doesn't read (`folder`, `prefix`, `include_body`, or a route parameter
+    such as `include_content` given a value that isn't a string: the app's kit and `@openparachute/surface-client`
+    0.3.7 drop it or throw; `type` is read since the app's ParachuteComputer/parachute#337), and a `tsx`/`jsx` applet
+    whose `fields.opens` the app honours and whose code calls `link.open(...)` but never `onOpen(...)` (a tap on a
+    record it claims routes back into the applet and shows nothing; the app's `opens` rule now lives in
+    `applet-opens.ts`, shared with `open_in`). A warning, never a refusal, and it doesn't keep the applet from
+    `open_in`; its message says the app runs the applet.
+  - `doctor` remedies use record words and the MCP tools: `manage-types {action: "prune"}` (not `prune-schema`),
+    `delete-record {erase_history: true}` for a deleted record's leftover history, `manage-types {name}`. A history
+    that can't be read keeps its REST remedy (`DELETE /api/notes/<id>/versions`), the one erase that keeps the record.
+  - `REFUSAL_DOCS` (and the hub's copy) maps `tag_in_use`, `content_edit_not_found`, `content_edit_ambiguous`,
+    `content_edit_overlap`, `invalid_lines`, `partial_failure`, and the account door's `vault_required`,
+    `invalid_vault`, `vault_not_covered`, `vault_read_only`, `vault_error`, `vault_unavailable`.
+    `applet_manifest`, `applet_id_taken` and `invalid_applet_access` point at their own sections of
+    `build/make-an-applet` (`#applet_manifest`, …), as the site's `/docs/index.json` does (T-601).
+  - MCP `serverInfo.version` is the release (`PARACHUTE_VERSION`, `core/src/version.ts`), not `"0.1.0"`.
+- **Owner write evolves types without admin (T-581).** A write connection that is the vault's own (not a member, no
+  tag scope) may now, on MCP `manage-types` and REST `/api/types/*`, change any type in the vault, not only the ones it
+  made: set `parent_names` (cycle-checked), rename, merge, migrate field values, retype a field when every existing
+  value converts (`string` to `reference` when each value resolves to one record by id, path or title, with
+  `target_tags` honoured), drop an enum value no record holds, and delete a type or tag no record carries and no type
+  names as a parent. A refusal names the values that block it and the `migrate` call that fixes them. Admin stays for a
+  non-empty delete, a lossy retype, dropping an enum value in use, changing `strict`/`required`/`indexed`/`default`/
+  `cardinality` of an existing field, naming a parent (or renaming or merging into a type) whose fields would bind
+  records that aren't the caller's, any change but a new field to a type the vault keeps (`applet`, `publish`,
+  `parachute…`, `guide`, …; deleting one too), a migrate whose values would break a strict rule (an admin's still
+  writes through it), `relationships`, `replace_fields`, `_default` and `_` names, skill types, `prune`, and `force`
+  past a key's tag scope, `private_tags` or the published tag (a write caller gets 403 there, never the 409 that
+  `force` clears). Members and tag-scoped keys change no type, as before. `/api/tags/*` stays admin (Prism).
+- **`manage-types` takes `name` for `tag`, and a batch (T-581).** `name` is an alias for `tag` (refused when both are
+  given and differ); `types: [...]` updates several types in one call. Every item passes the write checks before any
+  lands; an item the vault then refuses stops the batch, and the items before it stay. On the tools that refuse an
+  unknown parameter, the refusal lists the parameters the action accepts, and its `hint` is `accepted: …` (was
+  `see vault-info {help: …}`) when no parameter is a near match.
+- **doctor finds reference fields written as names (T-581).** `declared_reference_gap` also counts a value (or most
+  elements of a list) that matches exactly one record's title: its path's last part or its heading, trimmed and in
+  any case. Values under two characters, numbers, booleans, titles two records share, a record's own title and fields
+  with an enum don't count. The remedy names `target_tags` when the matched records share a type, and
+  `cardinality: "many"` for lists.
+- **Types and tags described as facts (T-581).** `create-record`, `manage-types` and the connect brief say that
+  `types` names what a record is, `tags` are sparse labels, and a field pointing to another record is
+  `type: "reference"`.
+- **No tool description points the model to `vault-info {help: ...}` (T-476).** Live ChatGPT runs flagged `Every
+  parameter: vault-info {help: "create-record"}.` as the last remaining "Suspicious Instruction". Removed the directive
+  from all MCP tool descriptions while keeping `vault-info`'s `help` parameter working as before, and extended
+  `suites/door/plain-descriptions.test.ts` to keep it out.
+- **An applet with `fields.applet` and no `extension` is code, not markdown (T-476).** On MCP `create-record`/`create-note`
+  (and `update-record`'s `if_missing: "create"`), a record tagged `applet` with a `fields.applet`, a body, and no
+  `extension` or code suffix on its path is `html` when the body opens with a doctype or an HTML tag and `tsx`
+  otherwise; an empty body stays `md`. At a path a markdown record holds, it is a `path_conflict`, as before, never a
+  second record beside it; when that record is the markdown copy of this applet an earlier write left, `if_exists`
+  update or replace repairs it and ignore returns it. On `update-record`, renaming an applet's `path` to end in
+  `.tsx`/`.jsx`/`.html` with no `extension` strips the suffix and sets `extension`, and is refused when another running
+  applet has its id (`applet_id_taken`) or its stored `access` can't be read (`invalid_applet_access`). Explicit
+  `extension`, untagged records and REST are unchanged. A `tags.add`/`tags.remove` that isn't a list of names (or null) is now
+  refused (`invalid_query`) instead of being misread.
+- **An applet `access` the app can't read is refused at the write (T-476).** MCP writes refuse a record tagged `applet`
+  whose `fields.applet.access` is null or not a list of entries with only `vault` and `allow` (a list of `{path,
+  verbs}`), as the app reads it (`invalid_applet_access`, `field: "fields.applet.access"`, the shape in `hint`). What that
+  shape holds but the vault's rules don't (a verb, the vault name, a count, an empty `allow`) stays the
+  `applet_manifest` warning, as a newer app may take it.
+- **Tool descriptions state facts; none gives the AI an order (T-476 gptsim).** In five ChatGPT web runs (12-04)
+  ChatGPT labelled two sentences of `create-record`/`update-record` a "Suspicious Instruction" on 8 of 28 Allow cards.
+  "Give the person any `link`." is now "The reply's `link` opens it in the person's Parachute app."; "If no existing type
+  fits what the record is, name a new type for it rather than using the nearest one." is now "A record no existing type
+  fits gets a new type in `types`, not the nearest one." (in evals/shape it files as many facts in fields as the order
+  did: contracts/evals/shape/results/gpt-facts.md). The query cursor's "so stop" went too. A door contract reads every
+  tool and parameter description at each level for orders aimed at the model (suites/door/plain-descriptions.test.ts).
+- **An applet at `Applets/x.tsx` with no `extension` is the applet `Applets/x`, extension `tsx` (T-476 gptsim).** ChatGPT
+  wrote applet paths ending in `.tsx` without `extension` in 4 of 5 web runs, which made a markdown note that never
+  runs. On MCP `create-record`/`create-note` (and `update-record`'s `if_missing: "create"`), a record tagged `applet`
+  whose path ends in `.tsx`, `.jsx` or `.html` and that names no extension now gets that path and that extension, and
+  `if_exists` looks for the record there (an old markdown note named `Applets/x.tsx` is no longer the one updated). An
+  explicit `extension` wins; a note that isn't an applet keeps its name, as before. REST is unchanged (the app always
+  sends the extension).
+- **A second applet with an id the vault already has is refused (T-476 gptsim).** A ChatGPT Retry wrote a second
+  applet with the same manifest `id` at a slightly different path, and the person's link went to the broken copy. MCP
+  `create-record`/`create-note` (and `if_missing: "create"`) now refuses a new applet whose `fields.applet.id` an applet the caller
+  can see already has: `applet_id_taken`, with `existing_id`, `existing_path` and how to update that one. Refused, not
+  turned into an update: the caller asked for a new record at its own path, and changing another one would skip its
+  `if_updated_at` check. Nothing changes for an update of the applet itself (`if_exists: "update"` at its path,
+  `update-record`), and an applet the caller can't see never refuses, so a refusal never names a record it can't read.
+  Only a new applet is checked: an update that gives a record a taken id (adding the `applet` tag, or changing
+  `fields.applet.id`) is not refused, so ids are not unique across every write. Only an applet that can run (extension
+  `tsx`, `jsx` or `html`) holds its id, so a markdown copy an earlier write left doesn't block the corrected one. The
+  check runs before the insert with no index behind it, so two creates in flight at the same moment can still both
+  land.
+
+- **A plain search of several words that no note holds all of answers with the notes holding some (T-476 gptsim).**
+  `search` (MCP `query-notes`/`query-records`, REST `GET /notes?search=`) in literal mode used to need every word, so
+  "calendar events Tuesday afternoon" against a note saying "Tuesday 2pm dentist" returned `[]`, and the AI told the
+  person nothing was planned (6 of 23 searches in the first-day simulations). Now, when it finds nothing, it runs again
+  for any of its words (stopwords dropped), best matches first, under the same filters and tag
+  scope, and says so in a `search_any_word` warning. One-word searches, `search_mode: "advanced"`, and searches some
+  note holds every word of are unchanged; when no word matches, `search_did_you_mean` still comes.
 - **The `docs` tool says what an applet is (T-476; Aaron, 12-01: "it didnt understand what I meant by applet").** Its
   description ends "An applet is a screen in their Parachute app: `build/make-an-applet`." Asked to make a task list
   "an applet", Claude in claude.ai made a chat artifact and called it a desktop app. With the tools and no brief (a
@@ -98,6 +223,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **The applet recipe says where an added record's type comes from (T-476 sims).** An AI-written applet called
   `createRecord({ types: [...] })` for a type its `fields.opens` didn't name; the app refuses that (403), and the
   person saw "Not saved". The recipe's write line now says so.
+
+### Not changed, for 1.0
+- **`vault-info` still sets the description, so it is not read-only for a writer while the vault has none (T-476
+  gptsim).** ChatGPT in read-only mode asked three extra times to run `vault-info` on a new vault. Its `readOnlyHint` is
+  false then because a call with `description` changes the vault, and the hint must stay honest
+  (suites/door/annotations.test.ts). Removing `description` from `vault-info` would break 0.9 callers (the seed
+  packs' guide and a vault's old starter description tell an AI to call it; contracts grow, guest-shape, annotations
+  and vault-scope call it). For 1.0: move it to a write tool (`manage-types` or its own), and `vault-info` reads only, at
+  every level. Today it is already read-only for a reader, and for a writer once the vault has a description.
 
 ### Added
 - **A new type declares the fields its records carry (T-476 call 4).** When a write names a type that declares no

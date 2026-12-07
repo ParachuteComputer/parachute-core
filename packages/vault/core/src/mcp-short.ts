@@ -55,7 +55,7 @@ const LINKS = {
 
 /** A type's field options, in its own schema (0.9.2: an AI that doesn't ask for help still sees all of them). */
 const FIELD_SPEC =
-  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference", enum?, indexed?, default?, required?, strict?, cardinality?, target_tags?}}. reference: points at a record (target_tags: its types). required: should be set (refused only if strict). strict: refuse a wrong value. cardinality "many": a list.';
+  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference", enum?, indexed?, default?, required?, strict?, cardinality?, target_tags?}}. Record links use type "reference" (target_tags: types). cardinality "many": list; strict refuses bad values.';
 
 export const SHORT_TOOLS: Record<string, ShortTool> = {
   "query-notes": {
@@ -64,7 +64,7 @@ export const SHORT_TOOLS: Record<string, ShortTool> = {
 - Filters combine (AND). \`tag\` also matches subtypes (\`event\` finds \`event/meeting\`). \`metadata\` operators work on any field: an indexed one (vault-info lists them) is fastest, any other is read in full and the reply warns \`scan\`.
 - Returns an array of notes, or \`{notes, next_cursor?, warnings?}\` with \`cursor\` or warnings, or \`[{group, value}]\` with \`aggregate\`.
 - ${HYBRID_TEXT.line}
-Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too. ${HELP("query-notes")}`,
+Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too.`,
     inputSchema: obj({
       id: str("One note by id, path or title"),
       tag: strs("Tag(s), subtypes included"),
@@ -104,7 +104,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         description: "Counts or sums per group instead of notes; other filters apply first",
       },
       versions: { ...obj({ note_id: str(), version_ix: { type: "integer", description: "Read this version (0 = oldest)" } }, ["note_id"]), description: "A note's earlier versions" },
-      cursor: str('Changes since last call: "" first, then the returned next_cursor; an empty page means caught up, so stop'),
+      cursor: str('Changes since last call: "" first, then the returned next_cursor; an empty page means caught up'),
       sort: { type: "string", enum: ["asc", "desc"], description: "By created_at; search sorts by relevance unless set" },
       limit: num("Default 50"),
       offset: num(),
@@ -119,12 +119,13 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "create-note": {
-    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. ${HELP("create-note")}`,
+    description: `Create a note, or several with \`notes: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace.`,
     inputSchema: obj({
       content: str(),
       path: str('e.g. "Projects/Alder"'),
-      tags: { type: "array", items: { type: "string" } },
-      types: { type: "array", items: { type: "string" }, description: "Types; land with the tags" },
+      extension: str('Default "md" (e.g. "tsx")'),
+      tags: { type: "array", items: { type: "string" }, description: "Sparse cross-cutting labels (separate from the type name)" },
+      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields (what the note is)" },
       metadata: { type: "object" },
       links: LINKS,
       created_at: str("ISO timestamp, default now"),
@@ -138,7 +139,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
 - Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
-- \`if_missing: "create"\` makes the note if missing. ${HELP("update-note")}`,
+- \`if_missing: "create"\` makes the note if missing.`,
     inputSchema: obj(
       {
         id: str("Note id, path or title"),
@@ -153,6 +154,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
         links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
         path: str("Rename to"),
+        extension: str(),
         if_updated_at: str(),
         if_body_rev: str(),
         force: bool(),
@@ -175,7 +177,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "update-tag": {
-    description: `Create or update a tag: description, \`fields\` (metadata schema, merged) and \`parent_names\` (makes it a subtype, replaced). ${HELP("update-tag")}`,
+    description: `Create or update a tag: description, \`fields\` (metadata schema, merged) and \`parent_names\` (makes it a subtype, replaced).`,
     inputSchema: obj(
       {
         tag: str(),
@@ -236,7 +238,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   doctor: {
-    description: `Read-only check of types, tags and fields (dangling parents, cycles, a field holding two data types, a field that names records but isn't a reference, names one letter apart). Returns findings, each with a remedy; fixes nothing. ${HELP("doctor")}`,
+    description: `Read-only check of types, tags and fields (dangling parents, cycles, a field holding two data types, a field that names records but isn't a reference, names one letter apart). Returns findings, each with a remedy; fixes nothing.`,
     inputSchema: obj({ deep: bool("Also check history") }),
   },
 
@@ -249,7 +251,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "add-attachment": {
-    description: `A file onto a record, inline (\`file.data\` base64, \`file.digest\` SHA-256), when you can't reach this host; up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB. ${HELP("add-attachment")}`,
+    description: `A file onto a record, inline (\`file.data\` base64, \`file.digest\` SHA-256), when you can't reach this host; up to ${MAX_INLINE_ATTACHMENT_BYTES / 1024} KiB.`,
     inputSchema: obj(
       {
         record: str(),
@@ -365,19 +367,26 @@ export const REFUSES_UNKNOWN_PARAMS: ReadonlySet<string> = new Set([
  * instead (`refused` words the message so). Names starting with `_` and the
  * account door's `vault` are always allowed.
  */
-export function unknownParams(tool: string, params: Record<string, unknown>, accepted: readonly string[], refused = false): ParamProblem[] {
+export function unknownParams(
+  tool: string,
+  params: Record<string, unknown>,
+  accepted: readonly string[],
+  refused = false,
+  action?: string,
+): ParamProblem[] {
   const known = new Set(accepted);
   const out: ParamProblem[] = [];
+  const validList = refused ? ` Accepted parameters${action ? ` for action "${action}"` : ""}: ${accepted.join(", ")}.` : "";
   for (const key of Object.keys(params ?? {})) {
     if (known.has(key) || key === "vault" || key.startsWith("_")) continue;
     const alias = PARAM_ALIASES[tool]?.[key];
     const near = alias && known.has(alias) ? alias : [...known].map((k) => [k, distance(key, k)] as const).sort((a, b) => a[1] - b[1]).find(([, d]) => d <= 2)?.[0];
     const fix = near ? ` Did you mean \`${near}\`?` : "";
     out.push({
-      message: `${tool} has no parameter \`${key}\`${refused ? "." : ", so it was ignored."}${fix} ${HELP(tool)}`,
+      message: `${tool} has no parameter \`${key}\`${refused ? "." : ", so it was ignored."}${fix}${validList} ${HELP(tool)}`,
       error_type: "unknown_parameter",
       field: key,
-      hint: near ? `use ${near}` : `see vault-info {help: "${tool}"}`,
+      hint: near ? `use ${near}` : refused ? `accepted: ${accepted.join(", ")}` : `see vault-info {help: "${tool}"}`,
     });
   }
   return out;
@@ -409,12 +418,14 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change the vault's types and tags. \`action\`: update (default: create or change one; \`fields\` and \`parent_names\` make it a type), rename {old_name, new_name}, merge {sources, target}, delete {tag, detach?}, prune (drop unused indexed columns), migrate {tag, field, transform} (change a field's values, e.g. before a retype); both a dry run unless \`apply: true\`. ${HELP("manage-types")}`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "rename", "merge", "delete", "prune", "migrate"] },
-        tag: str(),
-        kind: { type: "string", enum: ["type", "tag"], description: "type: has fields/parents; tag: a flat label" },
+        name: str("Type or tag name"),
+        tag: str("Alias for name"),
+        types: { type: "array", items: { type: "object" }, description: "Batch update items" },
+        kind: { type: "string", enum: ["type", "tag"], description: "type (fields) or tag (label)" },
         description: str(),
         fields: { type: "object", description: FIELD_SPEC },
         parent_names: { type: "array", items: { type: "string" } },
@@ -433,7 +444,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
     folds: { update: "update-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
-    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`). ${HELP("attachment-url")}`,
+    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["upload", "download"] },

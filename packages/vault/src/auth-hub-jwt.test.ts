@@ -112,6 +112,8 @@ interface SignOpts {
    * malformed value to exercise the fail-closed path.
    */
   permissions?: unknown;
+  /** Top-level `member` claim (T-476 sharing): `true`, or the vault names the holder is a member of. */
+  member?: unknown;
 }
 
 async function signJwt(kp: Keypair, opts: SignOpts): Promise<string> {
@@ -123,6 +125,7 @@ async function signJwt(kp: Keypair, opts: SignOpts): Promise<string> {
   };
   if (opts.vaultScope !== undefined) payload.vault_scope = opts.vaultScope;
   if (opts.permissions !== undefined) payload.permissions = opts.permissions;
+  if (opts.member !== undefined) payload.member = opts.member;
   return await new SignJWT(payload)
     .setProtectedHeader({ alg: "RS256", kid: kp.kid })
     .setIssuer(opts.iss)
@@ -716,6 +719,49 @@ describe("authenticateVaultRequest — hub JWT tag-scoping (auth-unification C0)
 // longer JWT-shaped (skips authenticateHubJwt) and matches no surviving
 // credential, so it 401s. The hub JWT — the migration target — keeps working.
 // ---------------------------------------------------------------------------
+
+// T-576 (P2-1): a member reads and writes and may not shape the vault; the member checks run for callers without
+// admin. A token that says both would skip them, so the vault refuses it at authentication whatever minted it.
+describe("authenticateVaultRequest — member + admin fails closed (T-576)", () => {
+  const cases: { label: string; scope: string; member: unknown }[] = [
+    { label: "member: true + vault:journal:admin", scope: "vault:journal:admin", member: true },
+    { label: "member: [journal] + vault:journal:admin", scope: "vault:journal:read vault:journal:admin", member: ["journal"] },
+    { label: "member: unreadable + vault:journal:admin", scope: "vault:journal:admin", member: "yes" },
+  ];
+  for (const c of cases) {
+    test(`${c.label} → 401`, async () => {
+      seedVault("journal");
+      const token = await signJwt(kp, { iss: fixture.origin, aud: "vault.journal", scope: c.scope, member: c.member });
+      const result = await authenticateVaultRequest(bearer(token), readVaultConfig("journal")!);
+      expect("error" in result).toBe(true);
+      if ("error" in result) {
+        expect(result.error.status).toBe(401);
+        expect(((await result.error.json()) as { message: string }).message).toMatch(/member.*admin/);
+      }
+    });
+  }
+
+  test("member of journal with write → member, not refused", async () => {
+    seedVault("journal");
+    const token = await signJwt(kp, { iss: fixture.origin, aud: "vault.journal", scope: "vault:journal:write", member: ["journal"] });
+    const result = await authenticateVaultRequest(bearer(token), readVaultConfig("journal")!);
+    expect("error" in result).toBe(false);
+    if (!("error" in result)) expect(result.member).toBe(true);
+  });
+
+  test("admin of journal, member only of another vault → owner admin, not refused", async () => {
+    seedVault("journal");
+    const token = await signJwt(kp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:admin vault:shared:write",
+      member: ["shared"],
+    });
+    const result = await authenticateVaultRequest(bearer(token), readVaultConfig("journal")!);
+    expect("error" in result).toBe(false);
+    if (!("error" in result)) expect(result.member).toBe(false);
+  });
+});
 
 describe("pvt_* DROP (vault#282 Stage 2 — unvalidatable)", () => {
   test("a pvt_* bearer is 401-rejected on the per-vault hub-JWT surface", async () => {
