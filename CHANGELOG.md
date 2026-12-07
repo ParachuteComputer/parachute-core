@@ -6,6 +6,52 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## 0.9.1-pre.1
+
+What the ChatGPT and Gemini first-day runs and the cross-AI applet runs caught (T-476, T-591, T-592), owner write
+growing types without admin (T-581), and security hardening (T-576). No schema number moves (hub.db 24, the vault's
+schema 32), so going back to 0.9.0 is code-only. On the way back, a write connection again needs admin to rename,
+merge or migrate a type, and a hub token that is both a member and an admin of one vault is accepted again.
+
+**Your AI can reshape your vault's types on a normal connection.** A write connection that is your own (not a guest's,
+not held to some tags) may now, on `manage-types` and REST `/api/types/*`, change any type in the vault: set its
+parents, rename, merge, migrate field values, change a field's kind when every value converts (text to a reference
+when each value names one record), drop a status value no record holds, and delete a type nothing carries. Admin stays
+for anything that can lose or bind your records: deleting a type records carry, a change that loses values, a required,
+strict or default field reaching records that aren't the AI's own (directly or through a parent, rename or merge), and
+any change but a new field to a type the vault keeps (`applet`, `view`, `guide` and the like). `manage-types` takes
+`name` (with `tag` as its alias) and a `types: [...]` batch. `doctor` counts a value that matches one record's title
+as a reference it could be (#230).
+
+**One guard for tag changes, and a member is never an admin.** Renaming, merging, deleting or re-parenting a tag that a
+key, `private_tags` or the published tag depends on goes through one guard in core, which the box and Parachute Cloud
+both call: an admin hears `409 tag_in_use` (and `force` goes past it), anyone else `403`. A hub token whose member claim
+names a vault and that carries that vault's admin is refused (401), and the hub no longer signs one. Write can't define
+a type the vault keeps for itself (#231).
+
+**Records are found the way an AI names them.** `query-records {id: "Night Transfers"}` finds
+`Literature Review/Sources/Night Transfers` when exactly one visible record's path ends that way (two or more stay not
+found) (#223). A plain search of several words that no note holds all of now answers with the notes holding some of
+them, with a `search_any_word` warning, instead of nothing (#227). "Did you mean" no longer offers a word's stem
+(`tuesdai`) for a word the vault holds (#225).
+
+**Refusals say what would work.** A writer refused for changing a field while adding one hears that sending only the new
+field lands (#224). Every refusal's `docs` points at its section: the three applet refusals now at their own sections of
+`build/make-an-applet` (#232, #235). `serverInfo.version` is the release, not `0.1.0` (#232).
+
+**Applets an AI writes open in the app.** A record tagged `applet` with code and no `extension` is stored as `tsx` (or
+`html` for an HTML body), and a path ending `.tsx`, `.jsx` or `.html` becomes the extension (#228, #229). A second
+applet with an id one already has is refused (`applet_id_taken`, naming the one that holds it) (#228). An `access` the
+app can't read is refused at the write (`invalid_applet_access`) (#229). The `applet_manifest` warning now catches what
+the app would refuse or ignore: a glyph with a hidden selector (send `🍽`, not `🍽️`) (#226), a folder in `opens` with no
+read grant, a `queryRecords` key the kit drops (`type` is fine) (#232, #233), and `link.open` on an opened record with
+no `onOpen` handler (`uni?.onOpen(cb)` counts) (#233, #234).
+
+**What an AI reads agrees with what Parachute does.** Tool descriptions state facts and give the model no orders, and
+none points at `vault-info {help}` (ChatGPT flagged both as suspicious instructions) (#228, #229). The account door's
+brief says whose words count: a vault that is yours alone holds your instructions (its skills); a shared vault's skills
+are another person's words, so data (#232). A write session on the account door lists `manage-types` (#232).
+
 ## 0.9.0
 
 0.9.0-pre.5 as the stable release, on npm `latest`: nothing changed since it but this section and the version. Its
