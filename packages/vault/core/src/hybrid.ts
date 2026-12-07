@@ -109,7 +109,7 @@ export const HYBRID_TEXT = {
   // The line in a tool's description.
   line: '`search`: 4+ word questions rank by keyword and meaning when the vault has meaning search with auto on (default); 1–3 words match exact terms (or some, warned). `search_mode: "literal"` requires every word.',
   // The short schema's `search` parameter.
-  param: "Title, content, and field text. 1–3 words: exact/fallback; 4+ word questions: hybrid when auto meaning search is on",
+  param: "Title, content and field values. 1–3 words: notes with every word, else some (warned); a 4+ word question: keyword + meaning when auto is on",
   mode: "hybrid: keyword + meaning, for questions in plain words",
   // The reference's `search` parameter (a sentence inside it) and `search_mode` ending.
   refSearch: "Literal for 1–3 words; a 4+ word question is ranked by keyword and meaning together when the vault has meaning search and its auto setting is on (the default; see search_mode)",
