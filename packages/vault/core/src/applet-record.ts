@@ -17,6 +17,7 @@
  */
 import type { QueryWarning } from "./query-warnings.ts";
 import { normalizePath } from "./paths.js";
+import { opensOf } from "./applet-opens.js";
 
 export const APPLET_TAG = "applet";
 /** What an applet's code may be (the record's extension). */
@@ -29,15 +30,16 @@ const code = (s: unknown) => `\`${String(s).replace(/[`\r\n\t]+/g, " ").slice(0,
 
 /**
  * The keys `vault.queryRecords({...})` reads in an applet (T-591). The app's kit (ParachuteComputer/parachute
- * src/applet/kits/frameKit.ts) renames `fields`, `body`, `includeBody` and `includeFields` and hands the rest to
- * `@openparachute/surface-client`'s `buildNotesQuery`, which reads its own camelCase keys and passes any other key
+ * src/applet/kits/frameKit.ts) renames `type`, `fields`, `body`, `includeBody` and `includeFields` and hands the rest
+ * to `@openparachute/surface-client`'s `buildNotesQuery`, which reads its own camelCase keys and passes any other key
  * with a string value through as a query parameter of `GET /api/notes`. So a key is read when it is one of those, or a
- * parameter that route reads (`search`, or `path_prefix: "Tasks/"` as a string). Any other key is dropped (`type`,
- * `folder`) or, with a value that isn't a string, makes the call throw (`include_body: true`).
+ * parameter that route reads (`search`, or `path_prefix: "Tasks/"` as a string). `type` is read since the app's
+ * ParachuteComputer/parachute#337 (frameKit.ts `withType`). Any other key is dropped (`folder`,
+ * `prefix`) or, with a value that isn't a string, makes the call throw (`include_body: true`).
  */
 export const QUERY_RECORDS_KIT_KEYS: ReadonlySet<string> = new Set([
   // the kit's record words
-  "fields", "body", "includeBody", "includeFields",
+  "type", "fields", "body", "includeBody", "includeFields",
   // buildNotesQuery
   "tag", "tagMatch", "expand", "excludeTag", "hasTags", "hasLinks", "path", "pathPrefix", "extension", "metadata",
   "date", "orderBy", "sort", "limit", "offset", "includeContent", "includeMetadata", "includeLinks",
@@ -57,8 +59,7 @@ const QUERY_RECORDS_ROUTE_KEYS: ReadonlySet<string> = new Set([
 const QUERY_RECORDS_HINTS: Readonly<Record<string, string>> = {
   folder: "pathPrefix",
   prefix: "pathPrefix",
-  type: "tag",
-  types: "tag",
+  types: "type",
   tags: "tag",
   order: "sort",
 };
@@ -139,6 +140,8 @@ export function appletAdvice(r: AppletRecordLike): string[] {
   if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string") {
     const query = queryRecordsKeyProblem(r.content);
     if (query) advice.push(query);
+    const opensLoop = opensLinkOpenProblem(r.metadata, r.content);
+    if (opensLoop) advice.push(opensLoop);
   }
   return advice;
 }
@@ -240,6 +243,31 @@ function skipTemplate(src: string, i: number): number {
  */
 export function findUnknownQueryRecordsKeys(src: string): string[] {
   const unknown: string[] = [];
+  walkCodeWords(src, (word, end, prevWord) => {
+    if (word !== "queryRecords" || prevWord === "function") return;
+    let j = skipWsAndComments(src, end);
+    // a type argument, queryRecords<Session>(...)
+    if (src[j] === "<") {
+      const close = src.indexOf(">", j);
+      if (close > 0 && !/[;(){}]/.test(src.slice(j + 1, close))) j = skipWsAndComments(src, close + 1);
+    }
+    if (src[j] !== "(") return;
+    j = skipWsAndComments(src, j + 1);
+    if (src[j] === "{") return scanObjectLiteralKeys(src, j, unknown);
+  });
+  return unknown;
+}
+
+/**
+ * Walk the code of a TSX/JSX body, calling `visit` for each identifier with where it ends, the identifier before it
+ * (kept across a `.`, so `function queryRecords` and `x.y` are seen) and the last character before it that wasn't
+ * space or a comment. Comments, strings, template literals and regular expressions are skipped, so a word in text is
+ * never visited. When `visit` returns a position, the walk goes on from there.
+ */
+function walkCodeWords(
+  src: string,
+  visit: (word: string, end: number, prevWord: string, prevChar: string) => number | void,
+): void {
   const n = src.length;
   let i = 0;
   let prevWord = "";
@@ -256,36 +284,19 @@ export function findUnknownQueryRecordsKeys(src: string): string[] {
     if (ch === "/" && (last === "" || "(,=:[!&|?{};+-*%~^".includes(last) || REGEX_AFTER.has(prevWord))) {
       i = skipRegex(src, i); prevWord = ""; last = "/"; continue;
     }
-    last = ch;
     if (isIdentStart(ch)) {
       const start = i;
       i++;
       while (i < n && isIdentPart(src[i]!)) i++;
       const word = src.slice(start, i);
-      if (word === "queryRecords" && prevWord !== "function") {
-        let j = skipWsAndComments(src, i);
-        // a type argument, queryRecords<Session>(...)
-        if (src[j] === "<") {
-          const close = src.indexOf(">", j);
-          if (close > 0 && !/[;(){}]/.test(src.slice(j + 1, close))) j = skipWsAndComments(src, close + 1);
-        }
-        if (src[j] === "(") {
-          j = skipWsAndComments(src, j + 1);
-          if (src[j] === "{") {
-            j = scanObjectLiteralKeys(src, j, unknown);
-            i = j;
-            prevWord = "";
-            continue;
-          }
-        }
-      }
-      prevWord = word;
+      const resume = visit(word, i, prevWord, last);
+      if (typeof resume === "number") { i = resume; prevWord = ""; last = src[i - 1] ?? ""; } else { prevWord = word; last = src[i - 1]!; }
       continue;
     }
+    last = ch;
     if (ch !== ".") prevWord = "";
     i++;
   }
-  return unknown;
 }
 
 /** Words after which a `/` starts a regular expression, not a division. */
@@ -382,7 +393,56 @@ function queryRecordsKeyProblem(src: string): string | null {
     });
   return (
     `the code calls \`queryRecords\` with ${unknown.length === 1 ? "a key" : "keys"} the kit doesn't read: ${named.join(", ")}; ` +
-    "it reads `pathPrefix`, `tag`, `fields`, `includeFields`, `includeBody`, `orderBy`, `sort`, `limit`, `offset`, `search`"
+    "it reads `pathPrefix`, `type`, `tag`, `fields`, `includeFields`, `includeBody`, `orderBy`, `sort`, `limit`, `offset`, `search`"
+  );
+}
+
+/**
+ * Whether a TSX/JSX body calls the kit's `link.open(...)` and never calls `onOpen(...)` (`onOpen(cb)`, or
+ * `uni.onOpen(cb)` in older code). A word named `onOpen` that isn't called (an unused import, a component's own
+ * `onOpen` prop, `function onOpen`, `props.onOpen()`) registers no handler, so it doesn't count; nor does
+ * `row.link.open(...)`, someone else's `link`. A heuristic: a namespace import (`p.link.open`), a renamed import, an
+ * object method named `onOpen` and words in JSX text aren't told apart.
+ */
+function callsLinkOpenWithoutOnOpen(src: string): boolean {
+  // the position after a `.` or `?.` at `j`, or -1
+  const member = (j: number) => {
+    j = skipWsAndComments(src, j);
+    if (src[j] === "?" && src[j + 1] === ".") return skipWsAndComments(src, j + 2);
+    return src[j] === "." ? skipWsAndComments(src, j + 1) : -1;
+  };
+  // a call starts at `j`: `(` or `?.(`
+  const call = (j: number) => {
+    j = skipWsAndComments(src, j);
+    return src[j] === "(" || (src[j] === "?" && src[j + 1] === "." && src[j + 2] === "(");
+  };
+  let linkOpen = false;
+  let handler = false;
+  walkCodeWords(src, (word, end, prevWord, prevChar) => {
+    // the kit's own `onOpen(cb)`, or `uni.onOpen(cb)` / `app.onOpen(cb)`; not `props.onOpen()`, someone else's
+    const kits = prevChar !== "." || prevWord === "uni" || prevWord === "app";
+    if (word === "onOpen" && prevWord !== "function" && kits && call(end)) handler = true;
+    if (word === "link" && prevChar !== ".") {
+      const j = member(end);
+      if (j >= 0 && src.startsWith("open", j) && !isIdentPart(src[j + 4] ?? "") && call(j + 4)) linkOpen = true;
+    }
+  });
+  return linkOpen && !handler;
+}
+
+/**
+ * An applet whose `fields.opens` the app honours and whose code calls `link.open(...)` with no `onOpen` handler: the
+ * app routes a tap on one of those records back into the applet, which shows nothing (T-591 round 2: Gemini's client
+ * board). Only when the app honours `opens` (applet-opens.ts `opensOf`, the app's own rule); otherwise the tap opens
+ * in Vault, and {@link opensReadProblem} says why when a `"read"` grant is what's missing.
+ */
+function opensLinkOpenProblem(metadata: Record<string, unknown> | null | undefined, src: string): string | null {
+  if (!opensOf({ metadata }).length) return null;
+  if (!callsLinkOpenWithoutOnOpen(src)) return null;
+  return (
+    "the code calls `link.open` while `fields.opens` is set, with no `onOpen` handler: tapping one of those records " +
+    "routes back into this applet — add an `onOpen` handler to display the opened record, or drop `fields.opens` if " +
+    "taps should open in Vault instead"
   );
 }
 
