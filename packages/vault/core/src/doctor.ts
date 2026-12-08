@@ -61,7 +61,8 @@
  * history checks keep their queries in history.ts and read storage stats once.
  * A tag-scoped run loads scope from `note_tags` in batched queries, not one
  * query per note. On a synthetic 15,000-record, 750 MB vault (150,000
- * versions, 60 indexed fields) a full run takes about 0.5 s; it took 3.6 s.
+ * versions, 60 indexed fields) an unscoped run takes about 0.6 s (it took
+ * 4.0 s) and a wide scoped run about 0.2 s (it took 3.6 s).
  *
  * Tag-scope (vault#552): pass `allowedTags` (the caller's EXPANDED
  * allowlist, e.g. from `expandTokenTagScope`) to restrict every finding to
@@ -246,8 +247,8 @@ function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnap
 }
 
 /** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
-function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, { tag: string; type?: string; hasEnum?: boolean }[]> {
-  const out = new Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>();
+function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, DeclaredFieldInfo[]> {
+  const out = new Map<string, DeclaredFieldInfo[]>();
   const rows = db.prepare("SELECT name, fields FROM tags WHERE fields IS NOT NULL").all() as { name: string; fields: string }[];
   for (const r of rows) {
     if (allowedTags && !allowedTags.has(r.name)) continue;
@@ -553,8 +554,8 @@ export interface MixedTypeIndexedFieldRow {
  * (`jsValueToSqliteJsonType`, against the same `EXPECTED_JSON_TYPES`), and
  * asks SQLite's `json_type` only for an exemplar's real-vs-integer label.
  * The two agree except on metadata with a duplicate key, which JSON.parse
- * reads last-wins and `json_type` reads first-wins; `doctor-perf.test.ts`
- * checks them against each other.
+ * reads last-wins and `json_type` first-wins (writes through the store never
+ * produce one); `doctor-perf.test.ts` checks them on `1.0`, `1` and `null`.
  */
 export function findMixedTypeIndexedFieldNotes(
   db: Database,
@@ -767,7 +768,6 @@ interface NoteScanResult {
   indexedTrackers: IndexedFieldTracker[];
   deadMeta: Map<string, DeadMetaBucket>;
   fieldStats: FieldStat[];
-  liveNoteIds: Set<string>;
   byId: Set<string>;
   byPath: Map<string, Set<string>>;
   byTitle: Map<string, Set<string>>;
@@ -822,7 +822,7 @@ function scanNotesSinglePass(
   const byTitle = new Map<string, Set<string>>();
   const refCandidates = new Map<string, RefCandidateList>();
   const undeclaredKeyTypeCounts = new Map<string, Map<string, number>>();
-  const typeSortName = new Map<string, Map<string, string>>();
+  const minIdByJsonType = new Map<string, Map<string, string>>();
 
   // Keys that can never trigger `declared_reference_gap`.
   const skipRefKeys = new Set<string>();
@@ -839,7 +839,6 @@ function scanNotesSinglePass(
       indexedTrackers,
       deadMeta,
       fieldStats: [],
-      liveNoteIds: byId,
       byId,
       byPath,
       byTitle,
@@ -942,13 +941,11 @@ function scanNotesSinglePass(
           const jt = jsValueToSqliteJsonType(value);
           const t = DATA_TYPE[jt] ?? jt;
           st.types.set(t, (st.types.get(t) ?? 0) + 1);
-          // Remember the smallest json_type name per data type: the old GROUP BY key, type order (see below).
-          let names = typeSortName.get(key);
-          if (!names) typeSortName.set(key, (names = new Map()));
-          const prevName = names.get(t);
-          if (prevName === undefined || jt < prevName) names.set(t, jt);
-          const prevEx = st.examples.get(t);
-          if (prevEx === undefined || id < prevEx) st.examples.set(t, id);
+          // Smallest record id per json_type; the data type's example is picked below.
+          let minIds = minIdByJsonType.get(key);
+          if (!minIds) minIdByJsonType.set(key, (minIds = new Map()));
+          const prevId = minIds.get(jt);
+          if (prevId === undefined || id < prevId) minIds.set(jt, id);
           st.records++;
         }
 
@@ -984,20 +981,26 @@ function scanNotesSinglePass(
     }
   }
 
-  // Keep the order the findings had when this was SQL (`GROUP BY j.key, j.type`): fields by name, and a field's data
-  // types by json_type name, so ties among equal counts list the same way.
+  // Keep what this was as SQL (`GROUP BY j.key, j.type`, MIN(id)): fields by name; a field's data types in the order
+  // of their first json_type name, so ties among equal counts list the same way; and as a data type's example, the
+  // smallest id of that first json_type (an integer's before a real's). A number written `1.0` or `1e5` counts as an
+  // integer here and as a real in SQLite, which can only change which record is the example.
   const byName = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
   const fieldStats = [...fieldStatsByKey.values()].sort((a, b) => byName(a.key, b.key));
   for (const st of fieldStats) {
-    const names = typeSortName.get(st.key)!;
-    st.types = new Map([...st.types].sort(([a], [b]) => byName(names.get(a)!, names.get(b)!)));
+    const firstJsonType = new Map<string, string>();
+    for (const jt of [...minIdByJsonType.get(st.key)!.keys()].sort(byName)) {
+      const t = DATA_TYPE[jt] ?? jt;
+      if (!firstJsonType.has(t)) firstJsonType.set(t, jt);
+    }
+    st.types = new Map([...st.types].sort(([a], [b]) => byName(firstJsonType.get(a)!, firstJsonType.get(b)!)));
+    for (const [t, jt] of firstJsonType) st.examples.set(t, minIdByJsonType.get(st.key)!.get(jt)!);
   }
 
   return {
     indexedTrackers,
     deadMeta,
     fieldStats,
-    liveNoteIds: byId,
     byId,
     byPath,
     byTitle,

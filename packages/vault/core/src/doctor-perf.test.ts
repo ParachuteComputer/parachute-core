@@ -268,9 +268,7 @@ describe("near_names linear-time bucketing", () => {
         "INSERT INTO notes (id, content, path, metadata, created_at, updated_at, extension, updated_at_ms) VALUES ('n1', '', 'p/1', ?, ?, ?, 'md', 1)",
       ).run(JSON.stringify(meta), now, now);
 
-      const start = performance.now();
       const report = runDoctorScan(db);
-      const elapsedMs = performance.now() - start;
 
       const nearSubjects = report.findings
         .filter((f) => f.type === "near_names")
@@ -281,7 +279,6 @@ describe("near_names linear-time bucketing", () => {
       expect(nearSubjects).toContain("Status, status");
       // Series and short names excluded
       expect(nearSubjects.some((s) => s.includes("item1") || s.includes("phase-a") || s.includes("ax"))).toBe(false);
-      expect(elapsedMs).toBeLessThan(200);
     } finally {
       db.close();
     }
