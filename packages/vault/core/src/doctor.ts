@@ -79,7 +79,7 @@ import { loadSchemaConfig } from "./schema-defaults.js";
 import { listIndexedFields, findUnusedIndexedFields, pruneOrphanedIndexedFields, INDEXED_FIELD_LIMIT, type IndexedField } from "./indexed-fields.js";
 import { tagKinds, typeKindReport } from "./tag-kind.js";
 import { pathTitle } from "./paths.js";
-import { DISPLAY_TITLE_MAX_LEN, skipLeadingFrontmatter } from "./display-title.js";
+import { computeDisplayTitle } from "./display-title.js";
 import { IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
 
 /**
@@ -313,7 +313,7 @@ function loadScopeAndTypes(
   const admitsUntagged = noteTagsInScope ? noteTagsInScope([]) : false;
   const fieldShapesScopeSet = new Set<string>();
 
-  if (allowedTags.size === 0 && !admitsUntagged) {
+  if (allowedTags.size === 0 && !noteTagsInScope) {
     return { generalScopeSet: fieldShapesScopeSet, generalScopeFn: null, fieldShapesScopeSet, noteTypes, tagCounts };
   }
 
@@ -343,76 +343,36 @@ function loadScopeAndTypes(
     };
   }
 
-  // Custom `noteTagsInScope` predicate (e.g. private-tags deny in server layer).
+  // Custom `noteTagsInScope` predicate (the server's `noteWithinTagScope`). It can admit a note that carries no tag
+  // in `allowedTags` (an orphan sub-tag under a granted root; an untagged note when it admits those), so run it on
+  // every note's tags, read in one query. The field-shape checks also need an allowed tag on the note.
   const tagsByNote = new Map<string, string[]>();
-  if (!admitsUntagged) {
-    // Production path (`noteWithinTagScope`): untagged notes are never admitted, so
-    // only fetch full tag sets for candidate notes carrying at least one allowed tag.
-    if (allowedTags.size > 0) {
-      const stmt = db.prepare(
-        `SELECT nt.note_id, nt.tag_name FROM note_tags nt
-         WHERE nt.note_id IN (SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`,
-      );
-      for (const r of iterateRows<{ note_id: string; tag_name: string }>(stmt, jsonEachParam([...allowedTags]))) {
-        let list = tagsByNote.get(r.note_id);
-        if (!list) tagsByNote.set(r.note_id, (list = []));
-        list.push(r.tag_name);
-      }
-    }
-    for (const [noteId, tags] of tagsByNote) {
-      if (!noteTagsInScope(tags)) continue;
-      fieldShapesScopeSet.add(noteId);
-      for (const t of tags) {
-        if (!allowedTypeNames.has(t)) continue;
-        let list = noteTypes.get(noteId);
-        if (!list) noteTypes.set(noteId, (list = []));
-        list.push(t);
-        tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
-      }
-    }
-    return {
-      generalScopeSet: fieldShapesScopeSet,
-      generalScopeFn: null,
-      fieldShapesScopeSet,
-      noteTypes,
-      tagCounts,
-    };
-  }
-
-  // Edge case: custom predicate admits untagged notes (e.g. `(tags) => !tags.includes("secret")`).
-  // Load all note_tags once (1 query) so every membership test is O(1) in memory.
-  for (const r of iterateRows<{ note_id: string; tag_name: string }>(
-    db.prepare("SELECT note_id, tag_name FROM note_tags"),
-  )) {
+  for (const r of iterateRows<{ note_id: string; tag_name: string }>(db.prepare("SELECT note_id, tag_name FROM note_tags"))) {
     let list = tagsByNote.get(r.note_id);
     if (!list) tagsByNote.set(r.note_id, (list = []));
     list.push(r.tag_name);
   }
-  const generalDenied = new Set<string>();
+  const admitted = new Set<string>();
+  const denied = new Set<string>();
   for (const [noteId, tags] of tagsByNote) {
-    const admitted = noteTagsInScope(tags);
-    if (!admitted) {
-      generalDenied.add(noteId);
+    if (!noteTagsInScope(tags)) {
+      denied.add(noteId);
       continue;
     }
-    if (tags.some((t) => allowedTags.has(t))) {
-      fieldShapesScopeSet.add(noteId);
-      for (const t of tags) {
-        if (!allowedTypeNames.has(t)) continue;
-        let list = noteTypes.get(noteId);
-        if (!list) noteTypes.set(noteId, (list = []));
-        list.push(t);
-        tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
-      }
+    admitted.add(noteId);
+    if (!tags.some((t) => allowedTags.has(t))) continue;
+    fieldShapesScopeSet.add(noteId);
+    for (const t of tags) {
+      if (!allowedTypeNames.has(t)) continue;
+      let list = noteTypes.get(noteId);
+      if (!list) noteTypes.set(noteId, (list = []));
+      list.push(t);
+      tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
     }
   }
-  return {
-    generalScopeSet: null,
-    generalScopeFn: (id: string) => !generalDenied.has(id),
-    fieldShapesScopeSet,
-    noteTypes,
-    tagCounts,
-  };
+  return admitsUntagged
+    ? { generalScopeSet: null, generalScopeFn: (id: string) => !denied.has(id), fieldShapesScopeSet, noteTypes, tagCounts }
+    : { generalScopeSet: admitted, generalScopeFn: null, fieldShapesScopeSet, noteTypes, tagCounts };
 }
 
 // ---------------------------------------------------------------------------
@@ -587,10 +547,14 @@ export interface MixedTypeIndexedFieldRow {
  * `json_type(metadata, ?)` returns NULL when the key is absent — those notes
  * simply don't declare the field and aren't a mismatch.
  *
- * Extracted (vault#553 Decision D) so the SAME detection query backs both
- * the `mixed_type_indexed_field` doctor finding AND the `migrateToV24`
- * startup migration's poison scan — one source of truth for "what counts as
- * mismatched," so a fix to one can't silently diverge from the other.
+ * Extracted (vault#553 Decision D) for the `migrateToV24` startup
+ * migration's poison scan. Since T-624 the doctor finding no longer runs this
+ * query per field: it classifies each value in its one pass over `notes`
+ * (`jsValueToSqliteJsonType`, against the same `EXPECTED_JSON_TYPES`), and
+ * asks SQLite's `json_type` only for an exemplar's real-vs-integer label.
+ * The two agree except on metadata with a duplicate key, which JSON.parse
+ * reads last-wins and `json_type` reads first-wins; `doctor-perf.test.ts`
+ * checks them against each other.
  */
 export function findMixedTypeIndexedFieldNotes(
   db: Database,
@@ -813,38 +777,13 @@ interface NoteScanResult {
 }
 
 /**
- * Compute a note's heading-backed display title in a single pass, matching
- * `const dt = computeDisplayTitle(content)?.trim(); dt && dt.length >= 2 && headingTitles(content).has(dt)`
- * without double-splitting `content` or allocating a `Set` of every heading.
+ * A note's display title when it is also one of its headings (`# North Bed`): a plain first line ("Done",
+ * "Active") is text, and would make a status value look like a link.
  */
-function extractHeadingDisplayTitle(content: string | null): string | null {
-  if (!content || content.indexOf("#") === -1) return null;
-  const lines = content.split("\n");
-  const startIndex = skipLeadingFrontmatter(lines);
-  let dt: string | null = null;
-  let firstLineIdx = -1;
-  for (let i = startIndex; i < lines.length; i++) {
-    const stripped = lines[i]!.replace(/^#{1,6}\s*/, "").trim();
-    if (stripped === "") continue;
-    firstLineIdx = i;
-    if (stripped.length <= DISPLAY_TITLE_MAX_LEN) {
-      dt = stripped;
-    } else {
-      const codePoints = Array.from(stripped);
-      dt = (codePoints.length > DISPLAY_TITLE_MAX_LEN
-        ? codePoints.slice(0, DISPLAY_TITLE_MAX_LEN).join("")
-        : stripped).trim();
-    }
-    break;
-  }
+function headingDisplayTitle(content: string | null): string | null {
+  const dt = computeDisplayTitle(content)?.trim();
   if (!dt || dt.length < 2) return null;
-  // Fast path: 99% of titled notes have `# Title` on the first non-empty line itself.
-  const firstHeading = /^#{1,6}\s+(.*)$/.exec(lines[firstLineIdx]!);
-  if (firstHeading && firstHeading[1]!.trim() === dt) return dt;
-  for (let i = 0; i < lines.length; i++) {
-    if (i === firstLineIdx) continue;
-    const line = lines[i]!;
-    if (line.charCodeAt(0) !== 35 /* '#' */) continue;
+  for (const line of content!.split("\n")) {
     const m = /^#{1,6}\s+(.*)$/.exec(line);
     if (m && m[1]!.trim() === dt) return dt;
   }
@@ -954,7 +893,7 @@ function scanNotesSinglePass(
         const pt = pathTitle(row.path).trim().toLowerCase();
         if (pt.length >= 2) addLookupKey(byTitle, pt, id);
       }
-      const dt = extractHeadingDisplayTitle(row.content);
+      const dt = headingDisplayTitle(row.content);
       if (dt) addLookupKey(byTitle, dt.toLowerCase(), id);
     }
 

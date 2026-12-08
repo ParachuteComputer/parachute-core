@@ -115,3 +115,24 @@ describe("doctor dead_tag_metadata_reference × tag scope (vault#552 MUST-FIX 4)
     expect(serialized).toContain("theirs-dead");
   });
 });
+
+describe("doctor × a scope predicate that admits notes without an allowed tag (T-624)", () => {
+  // The server's predicate (`noteWithinTagScope`) admits a note whose only tag is an orphan sub-tag under a granted
+  // root (`health/food`, not in the expanded allowlist). The vault-wide scans must run it on that note too.
+  const byRoot = (tags: string[]) => tags.some((t) => t === "health" || t.startsWith("health/"));
+
+  beforeEach(async () => {
+    await store.upsertTagRecord("health", { fields: { n: { type: "integer", indexed: true } } });
+    await store.createNote("root note", { id: "root-note", tags: ["health"], metadata: { kind: "health" } });
+    await store.createNote("orphan sub-tag note", { id: "orphan-note", tags: ["health/food"], metadata: { kind: "ghost", n: "bad" } });
+  });
+
+  it("reports dead-tag and mixed-type findings on a note the predicate admits through an orphan sub-tag", async () => {
+    const report = await store.doctor({ allowedTags: new Set(["health"]), noteTagsInScope: byRoot });
+    const dead = report.findings.find((f) => f.type === "dead_tag_metadata_reference");
+    expect(dead?.detail).toContain('"ghost"');
+    expect(dead?.detail).toContain("orphan-note");
+    const mixed = report.findings.find((f) => f.type === "mixed_type_indexed_field");
+    expect(mixed?.detail).toContain("orphan-note");
+  });
+});
