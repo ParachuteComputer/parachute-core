@@ -1,7 +1,7 @@
 // Growing a vault's types with write access (T-476, Aaron 11-30; packages/vault/docs/contracts/write-defines-types.md).
 // An AI on a normal (write) connection keeps a vault's types growing; anything that can lose something stays admin.
 // Over MCP and REST on a vault of its own (its description starts unset), five things:
-//   1. write may set the vault's description while it has none; replacing it is refused, with what write may do;
+//   1. the vault's description is strictly admin-only (MCP `update-vault` and REST `PATCH /api/vault`); write is refused even when blank, and `vault-info` is read-only (T-573);
 //   2. write may add a field to a type someone else made, and add values to a field's list;
 //   3. changing a field's kind is refused, and the refusal says how to correct it;
 //   4. write may make a plain tag it already uses into a type, with no fields;
@@ -17,7 +17,7 @@ const open = async (level: "read" | "write" | "admin") => mcp(level, { url: mcpU
 const typeOf = async (c: Awaited<ReturnType<typeof mcp>>, t: string) => c.call("list-types", { name: t });
 const kinds = (fields: Record<string, { type: string }>) => Object.fromEntries(Object.entries(fields ?? {}).map(([k, v]) => [k, v.type]));
 
-describe.skipIf(!is09)("grow: write access widens types and sets a missing description; a new type declares its fields", () => {
+describe.skipIf(!is09)("grow: write access widens types; vault description is admin-only; a new type declares its fields", () => {
   beforeAll(async () => {
     const made = await safeFetch(`${d.issuer}/account/vaults`, { method: "POST", headers: await owner(), body: JSON.stringify({ name }) });
     expect(made.status).toBe(201);
@@ -26,21 +26,44 @@ describe.skipIf(!is09)("grow: write access widens types and sets a missing descr
     await safeFetch(`${d.issuer}/account/vaults/${name}`, { method: "DELETE", headers: await owner(), body: JSON.stringify({ confirm: name }) });
   });
 
-  test("the vault's description: write sets it while it has none, and may not replace it (MCP and REST)", async () => {
+  test("the vault's description is admin-only: write is refused on MCP and REST even when blank; admin updates and clears via update-vault", async () => {
     const w = await open("write");
+    const a = await open("admin");
     try {
-      await w.call("vault-info", { description: "A reading list and a garden." });
+      // Write cannot set a blank description via vault-info or update-vault.
+      expect((await w.tools()).find((t) => t.name === "update-vault")).toBeUndefined();
+      const viaInfo = await w.refused("vault-info", { description: "A reading list and a garden." });
+      expect(viaInfo?.error_type).toBe("invalid_query");
+      expect(String(viaInfo?.message)).toMatch(/update-vault/i);
+      const viaUpdate = await w.refused("update-vault", { description: "A reading list and a garden." });
+      expect(viaUpdate?.error_type).toBe("unknown_tool");
+      expect((await w.call("vault-info", {})).description).toBeNull();
+
+      // Write cannot set a blank description over REST PATCH /api/vault either.
+      const rBlank = await rest("write", name).patch("/vault", { description: "Set over REST." });
+      expect(rBlank.status).toBe(403);
+      fp("grow/refusal.rest-description-replace", refusal(rBlank));
+
+      // Admin succeeds via update-vault (sets and clears).
+      const updated = await a.call("update-vault", { description: "A reading list and a garden." });
+      expect(updated).toEqual({ name, description: "A reading list and a garden." });
       expect((await w.call("vault-info", {})).description).toBe("A reading list and a garden.");
+
+      // Write still cannot replace an existing description on MCP or REST.
       const again = await w.refused("vault-info", { description: "Something else." });
-      expect(again?.error_type).toBe("insufficient_scope");
-      expect(String(again?.message)).toContain("set the vault's description while it has none");
+      expect(again?.error_type).toBe("invalid_query");
       fp("grow/refusal.mcp-description-replace", { type: again?.error_type, keys: Object.keys(again ?? {}).sort() });
+      const rReplace = await rest("write", name).patch("/vault", { description: "Replaced over REST." });
+      expect(rReplace.status).toBe(403);
+
+      // Admin can clear it with null.
+      const cleared = await a.call("update-vault", { description: null });
+      expect(cleared).toEqual({ name, description: null });
+      expect((await w.call("vault-info", {})).description).toBeNull();
     } finally {
       await w.close();
+      await a.close();
     }
-    const r = await rest("write", name).patch("/vault", { description: "Replaced over REST." });
-    expect(r.status).toBe(403);
-    fp("grow/refusal.rest-description-replace", refusal(r));
   });
 
   test("a type someone else made: write adds a field and a value to its list; a kind change is refused with the fix", async () => {

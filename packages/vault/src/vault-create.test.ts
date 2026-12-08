@@ -585,4 +585,25 @@ describe("vault create — default internal live mirror", () => {
     expect(existsSync(mirrorConfigPath(home, "legacy"))).toBe(false);
     expect(existsSync(mirrorRepoPath(home, "legacy"))).toBe(false);
   });
+
+  test("create with --description persists the vault description in vault.yaml and --json output (T-573)", () => {
+    const { exitCode, stdout } = runCli(
+      ["create", "described", "--description", "  Field notes and reading list  ", "--json"],
+      { PARACHUTE_HOME: home },
+    );
+    expect(exitCode).toBe(0);
+    const payload = JSON.parse(stdout.trim());
+    expect(payload.name).toBe("described");
+    expect(payload.description).toBe("Field notes and reading list");
+    const yaml = readFileSync(payload.paths.vault_config, "utf-8");
+    expect(yaml).toContain("Field notes and reading list");
+  });
+
+  test("a --description that looks like a flag is the description, not the flag (T-573)", () => {
+    const { exitCode, stdout } = runCli(["create", "flaglike", "--description", "--mint", "--json"], { PARACHUTE_HOME: home });
+    expect(exitCode).toBe(0);
+    const payload = JSON.parse(stdout.trim());
+    expect(payload.description).toBe("--mint");
+    expect(payload.token_guidance).toContain("No token minted"); // read as `--mint`, it would try to mint one
+  });
 });

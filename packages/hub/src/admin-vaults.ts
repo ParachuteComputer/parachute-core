@@ -338,7 +338,7 @@ async function orchestrate(
   manifestPath: string,
   name: string,
   runCommand: (cmd: readonly string[]) => Promise<RunResult>,
-  opts: { noMirror?: boolean; bare?: boolean } = {},
+  opts: { noMirror?: boolean; bare?: boolean; description?: string } = {},
 ): Promise<OrchestrateOk | OrchestrateError> {
   const vaultRegistered = findService("parachute-vault", manifestPath) !== undefined;
   // `--no-mirror` opts this create out of the default internal live mirror
@@ -356,10 +356,15 @@ async function orchestrate(
         "--json",
         ...(opts.noMirror ? ["--no-mirror"] : []),
         ...(opts.bare ? ["--bare"] : []),
+        // One token, so a description that starts with `--` can't be read as the flag's absent value (T-573).
+        ...(opts.description !== undefined ? [`--description=${opts.description}`] : []),
       ]
     : ["parachute", "install", "vault"];
   if (!vaultRegistered && opts.bare) {
     return { ok: false, status: 409, message: "a bare vault needs the vault module installed first (parachute install vault)" };
+  }
+  if (!vaultRegistered && opts.description !== undefined) {
+    return { ok: false, status: 409, message: "a vault description at creation needs the vault module installed first (parachute install vault)" };
   }
   let result: RunResult;
   try {
@@ -457,6 +462,8 @@ export async function provisionVault(
     defaultMirror?: string;
     /** No welcome or guide notes (`parachute-vault create --bare`; 0.9.1, T-414). Since T-476 the default too. */
     bare?: boolean;
+    /** Optional vault description passed through to `parachute-vault create --description` (T-573). */
+    description?: string;
   },
 ): Promise<ProvisionVaultResult> {
   const manifestPath = deps.manifestPath ?? SERVICES_MANIFEST_PATH;
@@ -495,6 +502,7 @@ export async function provisionVault(
   const result = await orchestrate(manifestPath, name, runCommand, {
     noMirror: deps.defaultMirror === "off",
     ...(deps.bare ? { bare: true } : {}),
+    ...(deps.description !== undefined ? { description: deps.description } : {}),
   });
   if (!result.ok) {
     return { ok: false, status: result.status, message: result.message };
@@ -506,6 +514,14 @@ export async function provisionVault(
       ok: false,
       status: 409,
       message: `vault "${name}" was created, but the installed vault module doesn't support bare and seeded it; update the vault module`,
+    };
+  }
+  // The same for a description (T-573): a vault module older than 0.9.1 drops `--description`, so the vault has none.
+  if (deps.description !== undefined && (result.createJson as { description?: unknown } | null)?.description !== deps.description) {
+    return {
+      ok: false,
+      status: 409,
+      message: `vault "${name}" was created without its description: the installed vault module doesn't support one; set it in the Parachute app or update the vault module`,
     };
   }
 

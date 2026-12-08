@@ -60,11 +60,12 @@ const DOCS_URL = "https://parachute.computer/docs/";
  * with a current picture of the vault.
  *
  * Cloud's vault sets it on a new vault; a box leaves a new vault's description
- * blank. type-write.ts reads it to know starter text a write connection may
- * replace. Not wired into `applySeedPack` — a description is vault metadata.
+ * blank (or sets one passed at creation time). Not wired into `applySeedPack`
+ * — a description is vault metadata, updated in the Parachute app or via the
+ * admin-only `update-vault` tool.
  */
 export const DEFAULT_VAULT_DESCRIPTION =
-  'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+  'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, the vault description can be updated in the Parachute app (or via `update-vault` with admin access) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
 
 /**
  * The `vault-info` description a vault gets when it was **imported/restored** —
@@ -73,7 +74,31 @@ export const DEFAULT_VAULT_DESCRIPTION =
  * text with a current picture.
  */
 export const IMPORTED_VAULT_DESCRIPTION =
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-types, read a sample, and use the `docs` tool (https://parachute.computer/docs/) if you need a reference. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.';
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-types, read a sample, and use the `docs` tool (https://parachute.computer/docs/) if you need a reference. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, the vault description can be updated in the Parachute app (or via `update-vault` with admin access) with a current picture.';
+
+/**
+ * The starter texts earlier releases gave a vault (parachute-vault #545, #584; 0.9.1-pre.1), word for word. Each tells
+ * an AI to set the description with `vault-info { description }`, which T-573 refuses, so a vault that still carries
+ * one is served the current wording instead (`currentStarterDescription`). Matched whole, never by their first words:
+ * a person who edited one has a description of their own.
+ */
+const PREVIOUS_STARTER_DESCRIPTIONS: readonly string[] = [
+  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" }) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
+  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" }) with a current picture.",
+  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
+  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture.",
+  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.',
+  'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
+  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-types, read a sample, and use the `docs` tool (https://parachute.computer/docs/) if you need a reference. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.',
+];
+
+/** A description as served: an earlier release's starter text becomes today's (new or imported); anything else as is. */
+export function currentStarterDescription(v: string): string {
+  const t = v.trim();
+  if (!PREVIOUS_STARTER_DESCRIPTIONS.includes(t)) return v;
+  return t.startsWith("This vault was imported") ? IMPORTED_VAULT_DESCRIPTION : DEFAULT_VAULT_DESCRIPTION;
+}
 
 // ---------------------------------------------------------------------------
 // Pack shape
@@ -425,10 +450,9 @@ what's already there.
 
 ### Close the loop: describe the vault
 
-When the first real structure lands, update the vault description —
-\`vault-info { description: "..." }\` (write access may set it while the vault has
-none or only its starter text; replacing a real one needs admin) — so every future
-session (yours or another AI's) starts oriented: what this vault is for, its main tags, its conventions.
+When the first real structure lands, update the vault description in the
+Parachute app (or via \`update-vault { description: "..." }\` with admin access) —
+so every future session (yours or another AI's) starts oriented: what this vault is for, its main tags, its conventions.
 The default description says "brand-new vault"; once that stops being true,
 replace it. Keep it a few sentences (the projection carries the schema detail,
 and this note carries the richer conventions — see "Adapt this note"). Bringing
@@ -463,11 +487,10 @@ those names, with \`content\` for \`body\` and \`metadata\` for \`fields\`:
 - **Write:** \`create-record\` / \`update-record\` / \`delete-record\` — author
   records, single or batch, with their \`types\`, \`tags\` and \`fields\`;
   \`manage-types\` to **make a new type** and **grow any type** (add a field,
-  add a value to a status list, make a tag you use into a type); and
-  \`vault-info { description }\` while the vault has none or only its starter text.
+  add a value to a status list, make a tag you use into a type).
 - **Admin:** the rest of \`manage-types\` (change or remove fields, change a
-  field's kind, parents, rename, merge, delete, prune, migrate), replacing the
-  vault's description, \`manage-keys\` (mint scoped child keys).
+  field's kind, parents, rename, merge, delete, prune, migrate), \`update-vault\`
+  (set or clear the vault's description), \`manage-keys\` (mint scoped child keys).
 
 \`[[wikilinks]]\` in a record's body auto-link to the record at that path — use
 them freely; they resolve even if the target is created later.

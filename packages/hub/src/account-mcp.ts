@@ -333,6 +333,9 @@ const listVaultsTool: AccountMcpTool = {
   },
 };
 
+/** The longest description `create-vault` takes (T-573). */
+const MAX_VAULT_DESCRIPTION = 10_000;
+
 const createVaultTool: AccountMcpTool = {
   name: "create-vault",
   annotations: { title: "Create vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -346,6 +349,11 @@ const createVaultTool: AccountMcpTool = {
         type: "string",
         description: "The vault name (lowercase letters, numbers, hyphens, and underscores).",
       },
+      description: {
+        type: "string",
+        description: "Optional description for the new vault (included in AI connections' initialize instructions).",
+        maxLength: 10_000,
+      },
     },
     required: ["name"],
     additionalProperties: false,
@@ -357,11 +365,32 @@ const createVaultTool: AccountMcpTool = {
         "This connection was not granted permission to create vaults.",
       );
     }
+    let description: string | undefined;
+    if (args.description !== undefined) {
+      if (typeof args.description !== "string") {
+        throw new AccountToolError(
+          "invalid_description",
+          "description must be a string.",
+        );
+      }
+      const trimmed = args.description.trim();
+      // Every AI connection's instructions carry it, and it reaches the vault CLI as one argument: keep it short.
+      if (trimmed.length > MAX_VAULT_DESCRIPTION) {
+        throw new AccountToolError(
+          "invalid_description",
+          `description is ${trimmed.length} characters; at most ${MAX_VAULT_DESCRIPTION}.`,
+        );
+      }
+      if (trimmed.length > 0) {
+        description = trimmed;
+      }
+    }
     const rawName = typeof args.name === "string" ? args.name : "";
     const provisioned = await provisionVault(rawName, {
       db: ctx.db,
       issuer: ctx.issuer,
       manifestPath: ctx.manifestPath,
+      ...(description !== undefined ? { description } : {}),
       ...(ctx.runCommand ? { runCommand: ctx.runCommand } : {}),
     });
     if (!provisioned.ok) {
@@ -380,7 +409,11 @@ const createVaultTool: AccountMcpTool = {
     if (!provisioned.created) {
       throw new AccountToolError("vault_taken", "That vault name is already taken.");
     }
-    return { name: provisioned.entry.name, url: provisioned.entry.url };
+    return {
+      name: provisioned.entry.name,
+      url: provisioned.entry.url,
+      ...(description !== undefined ? { description } : {}),
+    };
   },
 };
 

@@ -9,14 +9,14 @@ import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
 import { mayWriteSkills } from "../core/src/skills.ts";
-import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
+import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
 import type { McpToolDef, GenerateMcpToolsOpts } from "../core/src/mcp.ts";
 import { mergeTypesIntoTags } from "../core/src/tag-kind.ts";
 import { recordWords } from "../core/src/mcp-records.ts";
-import { shapeRecordSurface } from "../core/src/mcp-surface.ts";
+import { shapeRecordSurface, vaultInfoDescriptionRefusal } from "../core/src/mcp-surface.ts";
 import { countName } from "./name-usage.ts";
 import { getNote, getNoteTags, getVaultMap, getVaultStats } from "../core/src/notes.ts";
 import { narrowLinkWarningsForVisibility } from "../core/src/wikilinks.ts";
@@ -435,7 +435,8 @@ export function generateScopedMcpTools(
   });
 
   const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
-  overrideVaultInfo(tools, vaultName, auth);
+  overrideVaultInfo(tools, vaultName);
+  overrideUpdateVault(tools, vaultName, auth);
   applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
   applyTagScopeWrappers(tools, vaultName, auth, allowedHolder);
   // manage-token is server-only (needs token-store + auth context), so it
@@ -1296,70 +1297,18 @@ function wrapReadTool(
 function overrideVaultInfo(
   tools: McpToolDef[],
   vaultName: string,
-  auth: AuthResult | undefined,
 ): void {
   const vaultInfo = tools.find((t) => t.name === "vault-info");
   if (!vaultInfo) return;
 
   vaultInfo.execute = async (params) => {
-    // Each refusal carries its error_type: the door answers it as an isError refusal (core/src/mcp-refusal.ts), in
-    // band, as these always were (before one way to refuse, T-476, a tagged throw became a JSON-RPC error, so these
-    // were left untagged and logged as crashes).
+    // T-573: vault-info is strictly read-only at every level. Refuse `description` cleanly
+    // (defense-in-depth alongside core mcp-surface.ts) so no caller can mutate state here.
+    if (params.description !== undefined) throw vaultInfoDescriptionRefusal();
+
     // `help` is answered by the 0.9 surface (core mcp-surface.ts) before this runs.
     const config = readVaultConfig(vaultName);
     if (!config) throw Object.assign(new Error(`Vault "${vaultName}" not found`), { error_type: "not_found" });
-
-    if (params.description !== undefined) {
-      // Secondary scope check: vault-info is read-gated so read-only callers
-      // can fetch stats, but mutating the vault description requires admin
-      // for THIS vault (was `write` — tightened by the write/admin re-tier:
-      // writing the vault's own description/config is curation, same class
-      // as update-tag et al, not content authorship). Without this, a
-      // vault:read OR vault:write token could bypass the outer gate by
-      // passing `description` to a tool the outer gate considers read-only.
-      // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
-      const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
-      const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
-      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, { member: auth?.member === true });
-      if (!writeMay && auth?.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
-        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
-      }
-      if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
-        const tail = writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
-        throw Object.assign(new Error(
-          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.${tail}`,
-        ), { error_type: "insufficient_scope" });
-      }
-      // T-419 (audit L3-01): the description is vault-wide (every AI
-      // connection's `initialize` carries it), so a tag-scoped admin session
-      // can't set it either. Same refusal as REST PATCH /api/vault.
-      if (auth.scoped_tags !== null) {
-        throw Object.assign(new Error(
-          `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
-        ), { error_type: "tag_scope_violation" });
-      }
-      // vault#669: runtime type guard — the `as string` cast below was a
-      // compile-time claim guarding nothing, so a write/admin caller could
-      // persist a non-string `description` (or crash serializeVaultConfig
-      // with `description.split is not a function`) and poison the NEXT
-      // MCP `initialize` (projectionToMarkdown's `description.trim()`).
-      // Reject non-string/non-null here as a structured invalid-params
-      // error: a duck-typed `error_type` throw, which the door answers as an
-      // isError refusal with its fields (core/src/mcp-refusal.ts) — the
-      // same shape core's own validation leaves take, no new error family. `null` stays legal: it clears the
-      // description. Cross-door parity with cloud#263 (closes the bun
-      // half of cloud#87).
-      if (params.description !== null && typeof params.description !== "string") {
-        throw Object.assign(new Error("description must be a string or null"), {
-          error_type: "invalid_description",
-          field: "description",
-          got: params.description,
-          hint: "pass a string, or null to clear the description",
-        });
-      }
-      config.description = params.description as string | null;
-      writeVaultConfig(config);
-    }
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
@@ -1401,6 +1350,65 @@ function overrideVaultInfo(
     }
 
     return result;
+  };
+}
+
+function overrideUpdateVault(
+  tools: McpToolDef[],
+  vaultName: string,
+  auth: AuthResult | undefined,
+): void {
+  const updateVault = tools.find((t) => t.name === "update-vault");
+  if (!updateVault) return;
+
+  updateVault.execute = async (params) => {
+    // T-573: defense-in-depth alongside mcp-http.ts visibility filtering. Only
+    // unscoped, non-member admin connections may set or clear the vault description.
+    if (auth?.member === true) {
+      throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+    }
+    if (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.`,
+        ),
+        { error_type: "insufficient_scope" },
+      );
+    }
+    // T-419 (audit L3-01): the description is vault-wide (every AI
+    // connection's `initialize` carries it), so a tag-scoped admin session
+    // can't set it either. Same refusal as REST PATCH /api/vault.
+    if (auth.scoped_tags !== null) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
+        ),
+        { error_type: "tag_scope_violation" },
+      );
+    }
+
+    const config = readVaultConfig(vaultName);
+    if (!config) throw Object.assign(new Error(`Vault "${vaultName}" not found`), { error_type: "not_found" });
+
+    // vault#669: runtime type guard — reject non-string/non-null so a caller
+    // cannot persist a non-string description and poison the next MCP initialize.
+    // `null` stays legal: it clears the description.
+    if (params.description !== null && typeof params.description !== "string") {
+      throw Object.assign(new Error("description must be a string or null"), {
+        error_type: "invalid_description",
+        field: "description",
+        got: params.description,
+        hint: "pass a string, or null to clear the description",
+      });
+    }
+
+    config.description = params.description;
+    writeVaultConfig(config);
+
+    return {
+      name: config.name,
+      description: servedDescription(config.name, config.description) ?? null,
+    };
   };
 }
 

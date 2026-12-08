@@ -755,8 +755,18 @@
    "old": "vault-info",
    "new": "vault-info",
    "action": "keep",
-   "reason": "shaped by daily use; names and arguments unchanged",
+   "reason": "shaped by daily use; only reads since 0.9.1 (the description moved to update-vault)",
    "since": "0.9",
+   "removed_in": null,
+   "state": "live"
+  },
+  {
+   "kind": "mcp-tool",
+   "old": "vault-info {description}",
+   "new": "update-vault {description}",
+   "action": "move",
+   "reason": "no tool both reads and writes (T-573): vault-info only reads; an admin sets or clears the description with update-vault, and vault-info refuses `description`",
+   "since": "0.9.1",
    "removed_in": null,
    "state": "live"
   },
@@ -975,7 +985,7 @@
    "old": "create-vault (account door)",
    "new": "manage-keys / admin API",
    "action": "keep",
-   "reason": "kept in 0.9; folds into grants at 1.0",
+   "reason": "kept in 0.9 (takes an optional description since 0.9.1); folds into grants at 1.0",
    "since": "0.9",
    "removed_in": null,
    "state": "live"

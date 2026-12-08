@@ -471,6 +471,17 @@ export function byToolOrder<T extends { name: string }>(tools: T[]): T[] {
  * record tool answers with its note tool's full reference in record words, and the query hints name the record
  * tools. Everything else vault-info returns keeps its shape.
  */
+/**
+ * `vault-info` only reads (T-573): a call that still passes `description` (0.9.0 set it that way) is refused, pointing
+ * at `update-vault`, rather than having the param ignored as unknown.
+ */
+export function vaultInfoDescriptionRefusal(): Error {
+  return Object.assign(
+    new Error("vault-info only reads and takes no `description`. An admin connection sets it with `update-vault`; the person can set it in the Parachute app."),
+    { error_type: "invalid_query", field: "description", hint: "update-vault (admin), or the Parachute app" },
+  );
+}
+
 function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void {
   const info = tools.find((t) => t.name === "vault-info");
   if (!info) return;
@@ -478,11 +489,9 @@ function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
   const names = tools.map((t) => t.name);
   const reference = (name: string) => toolHelp(name, names, opts.doorTool);
   info.execute = async (params) => {
+    if (params?.description !== undefined) throw vaultInfoDescriptionRefusal();
     const help = params?.help;
     if (help !== undefined) {
-      if (params.description !== undefined && params.description !== null) {
-        throw Object.assign(new Error("vault-info: pass help or description, not both."), { error_type: "invalid_query", field: "help", hint: "two calls" });
-      }
       const name = String(help);
       const noteTool = NOTE_TOOL_NAMES[name];
       if (noteTool) {

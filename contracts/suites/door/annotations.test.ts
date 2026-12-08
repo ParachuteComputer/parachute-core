@@ -4,9 +4,9 @@
 // setting still asked before every read (2026-11-12 session, evidence in the p09-lock repo). So each listed tool
 // carries all four hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint), and they are honest: a client
 // may skip asking for a read-only tool, so a tool is read-only only if nothing this connection may call on it changes
-// the vault. A tool that needs more than read to see is never read-only. Two tools reach further with the level, and
-// their hints follow it: vault-info sets the vault's description for an admin (text every AI connection's
-// instructions carry), and attachment-url uploads for a writer. The checks lean on what the door shows and does
+// the vault. A tool that needs more than read to see is never read-only. `vault-info` is strictly read-only at every
+// level (T-573); `update-vault` is the admin-only tool for changing the vault description; `attachment-url` uploads
+// for a writer and only downloads for a reader. The checks lean on what the door shows and does
 // (which tools each level sees, which calls it refuses), not on a copy of the table.
 // Red before T-456: no tool carried annotations (`tools/list` had none).
 import { describe, expect, test } from "bun:test";
@@ -65,37 +65,61 @@ describe.skipIf(!is091)("tools say what they do", () => {
     fp("annotations/destructive.tools", admin.filter((t) => t.annotations?.destructiveHint).map((t) => t.name).sort());
   });
 
-  test("a tool's hints follow what the connection can do with it: vault-info changes the vault for a writer (a missing description) and an admin, attachment-url for a writer", async () => {
+  test("vault-info is strictly read-only at every level; update-vault is admin-only; attachment-url follows write access", async () => {
     const hint = (tools: Tool[], name: string) => tools.find((t) => t.name === name)?.annotations?.readOnlyHint;
     const [read, write, admin] = [await listed("read"), await listed("write"), await listed("admin")];
     const before = (await rest("read").get("/vault")).body.description;
-    // An admin may set it, and the next connection's instructions carry it: so for an admin it is not read-only.
+
+    // T-573: vault-info is strictly read-only at read, write, AND admin.
+    for (const [level, tools] of [["read", read], ["write", write], ["admin", admin]] as const) {
+      const vi = tools.find((t) => t.name === "vault-info");
+      expect(vi?.annotations, `vault-info@${level}`).toEqual({
+        title: "Vault info",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+
+    // T-573: update-vault is listed ONLY for admin, marked destructive + idempotent.
+    expect(read.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(write.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(admin.find((t) => t.name === "update-vault")?.annotations).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+
+    // An admin changes the description via update-vault, and vault-info refuses description even for admin.
     const a = await mcp("admin");
     try {
-      await a.call("vault-info", { description: "set by an admin" });
+      const viRefused = await a.call("vault-info", { description: "should not work" }).then(() => null, (e: Error) => e.message);
+      expect(viRefused).toMatch(/update-vault/i);
+      expect((await rest("read").get("/vault")).body.description).toBe(before);
+
+      await a.call("update-vault", { description: "set by an admin" });
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
-      // Now a writer can't change it, so for a writer listing tools now vault-info only reads (T-456: no ask per call).
-      expect(hint(await listed("write"), "vault-info")).toBe(true);
-      // A writer may set it only while there is none (T-476, 11-30): replacing it is refused.
+
+      // A writer can call neither vault-info {description} nor update-vault.
       const w = await mcp("write");
       try {
-        const refused = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
-        expect(refused).toMatch(/admin/);
+        const refusedInfo = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
+        expect(refusedInfo).toMatch(/update-vault/i);
+        const refusedUpdate = await w.call("update-vault", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
+        expect(refusedUpdate).toMatch(/Unknown tool|admin/i);
       } finally {
         await w.close();
       }
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
     } finally {
-      await a.call("vault-info", { description: before ?? null }).catch(() => {}); // later files read the door's description
+      await a.call("update-vault", { description: before ?? null }).catch(() => {}); // later files read the door's description
       await a.close();
     }
     expect((await rest("read").get("/vault")).body.description).toBe(before);
-    // Listed before: a writer may set the description while the vault has none, so then it is a change for a writer.
-    // (A new vault's starter text counts as none: Cloud gives one; it starts with one of these two phrases.)
-    const own = typeof before === "string" && before.trim() !== "" && !/^(This is a brand-new personal vault|This vault was imported —)/.test(before);
-    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: own, read: true });
-    if (!own) expect(write.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-    expect(admin.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+
     // A reader is refused an upload ticket, so attachment-url only downloads for it; a writer's adds a file.
     const r = await mcp("read");
     try {

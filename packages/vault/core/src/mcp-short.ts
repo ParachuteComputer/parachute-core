@@ -213,8 +213,13 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "vault-info": {
-    description: "The vault's description, types and their fields, indexed fields, and counts (`include_stats`). `help: \"<tool>\"` returns a tool's full reference. `description` sets it.",
-    inputSchema: obj({ include_stats: bool(), help: str("A tool name"), description: str() }),
+    description: 'The vault\'s description, types and their fields, indexed fields, and counts (`include_stats`). `help: "<tool>"` returns a tool\'s full reference.',
+    inputSchema: obj({ include_stats: bool(), help: str("A tool name") }),
+  },
+
+  "update-vault": {
+    description: "Set or clear the vault's description (`description: string | null`). The description is included in every AI connection's initialize instructions.",
+    inputSchema: obj({ description: { oneOf: [{ type: "string" }, { type: "null" }], description: "New vault description, or null to clear it" } }, ["description"]),
   },
 
   "prune-schema": {
@@ -355,6 +360,7 @@ export const REFUSES_UNKNOWN_PARAMS: ReadonlySet<string> = new Set([
   "attachment-url",
   "add-attachment",
   "manage-keys",
+  "update-vault",
 ]);
 
 /**
@@ -488,7 +494,7 @@ export function aliasDescription(tool: string): string {
 /** The order tools/list sends: the eleven (record tools first, T-407), then the aliases, note-named ones first. */
 export const TOOL_ORDER = [
   "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor",
-  "read-attachment", "add-attachment", "attachment-url", "manage-types", "manage-keys",
+  "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys",
   "query-notes", "create-note", "update-note", "delete-note", "list-tags",
   ...Object.keys(TOOL_ALIASES),
 ];

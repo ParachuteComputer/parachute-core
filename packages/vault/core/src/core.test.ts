@@ -2606,6 +2606,7 @@ describe("MCP tools", async () => {
     expect(names).toContain("delete-tag");
     expect(names).toContain("find-path");
     expect(names).toContain("vault-info");
+    expect(names).toContain("update-vault");
     // prune-schema (admin) — drops orphaned indexed-field columns whose
     // declaring tags are gone. The gitcoin orphaned-fields fix.
     expect(names).toContain("prune-schema");
@@ -2631,7 +2632,7 @@ describe("MCP tools", async () => {
     // migrate-field (0.9.2): manage-types {action: "migrate"}; the server
     // layer leaves it out of tools/list (mcp-short.ts FOLD_ONLY).
     expect(names).toContain("migrate-field");
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(15);
   });
 
   it("create-note tool works", async () => {

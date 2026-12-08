@@ -3397,7 +3397,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     },
 
     // =====================================================================
-    // 9. vault-info — get/update vault description + stats
+    // 9. vault-info — read-only vault projection + stats
     // =====================================================================
     {
       name: "vault-info",
@@ -3405,6 +3405,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // This is a placeholder — vault-info needs access to vault config,
         // which is only available in the server layer (mcp-tools.ts).
         return { error: "vault-info must be configured by the server layer", error_type: "not_configured" };
+      },
+    },
+
+    // =====================================================================
+    // 9b. update-vault — set or clear vault description (admin-only, T-573)
+    // =====================================================================
+    {
+      name: "update-vault",
+      execute: () => {
+        // This is a placeholder — update-vault needs access to vault config,
+        // which is only available in the server layer (mcp-tools.ts).
+        return { error: "update-vault must be configured by the server layer", error_type: "not_configured" };
       },
     },
 

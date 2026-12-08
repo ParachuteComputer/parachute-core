@@ -25,10 +25,34 @@ describe("mcp-annotations (T-456, T-573)", () => {
         expect(ann?.title, `${name}@${level}`).toBe(TOOL_TITLES[name]!);
       }
     }
-    expect(toolAnnotations("vault-info", "read").title).toBe("Vault info");
-    expect(toolAnnotations("vault-info", "write", true).title).toBe("Vault info");
-    expect(toolAnnotations("vault-info", "write", false).title).toBe("Vault info");
-    expect(toolAnnotations("vault-info", "admin", true).title).toBe("Vault info");
+    expect(toolAnnotations("vault-info", "read")).toEqual({
+      title: "Vault info",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(toolAnnotations("vault-info", "write")).toEqual({
+      title: "Vault info",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(toolAnnotations("vault-info", "admin")).toEqual({
+      title: "Vault info",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(toolAnnotations("update-vault", "admin")).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
     expect(toolAnnotations("attachment-url", "read").title).toBe("Attachment upload/download URL");
     expect(toolAnnotations("attachment-url", "write").title).toBe("Attachment upload/download URL");
 

@@ -24,9 +24,21 @@ describe("vault-info {help}", () => {
       expect(typeof r.description, t.name).toBe("string");
     }
   });
-  test("help and description together are refused, so a description is never dropped", async () => {
+  test("vault-info refuses description cleanly (read-only, points at update-vault / Parachute app)", async () => {
     const tools = surface();
-    await expect(call(tools, "vault-info", { help: "query-records", description: "x" })).rejects.toMatchObject({ error_type: "invalid_query", field: "help" });
+    await expect(call(tools, "vault-info", { description: "x" })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+      hint: expect.stringMatching(/update-vault/i),
+    });
+    await expect(call(tools, "vault-info", { description: null })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+    });
+    await expect(call(tools, "vault-info", { help: "query-records", description: "x" })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+    });
   });
   test("an unknown name is refused with the tools as tools/list names them", () => {
     let err: { error_type?: string; message?: string } = {};

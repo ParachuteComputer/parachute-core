@@ -261,28 +261,52 @@ describe("note mutation tools require an id (vault#705)", () => {
   }
 });
 
-// T-456: a tool's MCP annotations follow what the connection can do with it. vault-info sets the vault-wide
-// description only for an admin with no tag scope (mcp-tools.ts refuses a tag-scoped one), so for a tag-scoped admin
-// it must not say it changes things, and for a plain admin it must not say read-only.
+// T-456, T-573: a tool's MCP annotations follow what the connection can do with it.
+// `vault-info` is strictly read-only at every level; `update-vault` is listed only
+// for unscoped non-member admin connections.
 describe("tools/list annotations follow the caller's level", () => {
   const tools = () => [
     { name: "vault-info", description: "d", inputSchema: { type: "object", properties: {} }, requiredVerb: "read" as const, execute: () => ({}) },
+    { name: "update-vault", description: "d", inputSchema: { type: "object", properties: {} }, requiredVerb: "admin" as const, execute: () => ({}) },
   ];
-  async function vaultInfoHints(auth: AuthResult): Promise<Record<string, unknown> | undefined> {
+  async function listedTools(auth: AuthResult): Promise<Array<{ name: string; title?: unknown; annotations?: Record<string, unknown> }>> {
     const req = new Request("http://localhost:1940/vault/v/mcp", {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     });
     const res: any = await (await handleMcp(req, tools, "test-server", "v", auth, "")).json();
-    return res.result.tools.find((t: { name: string }) => t.name === "vault-info")?.annotations;
+    return res.result.tools;
   }
 
-  test("an admin's vault-info is a change, and a writer's (it may set a missing description, T-476); a tag-scoped key's is read-only", async () => {
-    expect((await vaultInfoHints(fullAuth()))?.readOnlyHint).toBe(false);
-    expect((await vaultInfoHints({ ...fullAuth(), scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
-    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] }))?.readOnlyHint).toBe(false);
-    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"], scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
+  test("vault-info is strictly read-only at every level; update-vault is listed only for unscoped non-member admin", async () => {
+    const admin = await listedTools(fullAuth());
+    const scopedAdmin = await listedTools({ ...fullAuth(), scoped_tags: ["work"] });
+    const memberAdmin = await listedTools({ ...fullAuth(), member: true });
+    const writer = await listedTools({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] });
+    const reader = await listedTools({ ...fullAuth(), scopes: ["vault:v:read"] });
+
+    for (const list of [admin, scopedAdmin, memberAdmin, writer, reader]) {
+      expect(list.find((t) => t.name === "vault-info")?.annotations).toEqual({
+        title: "Vault info",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+
+    expect(admin.find((t) => t.name === "update-vault")?.annotations).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(scopedAdmin.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(memberAdmin.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(writer.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(reader.find((t) => t.name === "update-vault")).toBeUndefined();
   });
 
   test("tools/list emits both top-level title and annotations.title for every tool (T-573)", async () => {
