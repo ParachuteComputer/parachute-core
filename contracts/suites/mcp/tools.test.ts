@@ -8,7 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import { mcp, pass, runId, safeFetch, services } from "../lib.ts";
 
-const ELEVEN = ["query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types", "manage-keys"];
+const ELEVEN = ["query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys"];
 // A writer sees manage-types (T-476, mcp/write-types): it may make a new type; every other action is admin's.
 const WRITER = ["query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types"];
 const READER = ["query-records", "list-types", "vault-info", "docs", "doctor", "read-attachment", "attachment-url"];

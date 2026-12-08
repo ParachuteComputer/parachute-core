@@ -735,7 +735,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_audio_retention` | 400 | `field`, `got`, `hint` | `config.audio_retention` isn't one of `keep`, `until_transcribed`, `never`. |
 | `invalid_auto_transcribe` | 400 | `field`, `got`, `hint` | `config.auto_transcribe.enabled` isn't a boolean. |
 | `invalid_search_auto_hybrid` | 400 | `field`, `got`, `hint` | `config.search.auto_hybrid` isn't `true`, `false` or `null`. A `PATCH` body carrying `config.search` from a non-admin is `403 insufficient_scope`. |
-| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault, unless it sets a description the vault lacks (or replaces only its starter text) with write (T-476). |
+| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault (since 0.9.1 with no exception for write, T-573). |
 | `tag_scope_violation` | 403 | `scoped_tags` | The token is tag-scoped. Description and config are vault-wide, so a tag-scoped token can't PATCH here at any verb. |
 
 ### Storage upload/serve
@@ -2778,17 +2778,16 @@ stayed vault-wide and named hidden tags and note ids). The same holds for the
 bare vault root, `/.parachute/usage` counts, MCP `vault-info`
 `include_stats` and the counts line of the MCP connect-time instructions.
 
-#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config` and a first `description`, `vault:admin` to replace one and for `config.search`
+#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config`, `vault:admin` for `description` and `config.search`
 Update the description and/or nested `config` fields. Only the fields you
 pass are changed; omitted fields are left alone.
 
 - A body carrying `description` needs `vault:admin`, the same rule as MCP
-  `vault-info`: the description is the text every MCP `initialize` hands every
-  AI connection, so editing it is curation. One exception (T-476, 11-30): a
-  write token may set a non-empty description while the vault has none, or has
-  only the starter text a new or imported vault is given. Otherwise a write
-  token gets `403 insufficient_scope` with `required_scope: "vault:admin"` and
-  nothing in the body is applied.
+  `update-vault`: the description is the text every MCP `initialize` hands every
+  AI connection, so editing it is curation. A write token gets
+  `403 insufficient_scope` with `required_scope: "vault:admin"` and nothing in
+  the body is applied. (0.9.1-pre.1 let write set one the vault lacked; T-573
+  dropped that.)
 - A member of a shared vault (a token carrying `member`, T-476) never sets the
   description: `403 insufficient_scope` whose `message` and `hint` name the
   vault's owner (`docs/contracts/write-defines-types.md`, "A member of a
@@ -3146,7 +3145,7 @@ enforced inside the MCP layer; the same `vault:read` / `vault:write` /
 |---|---|
 | `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `request-attachment-download`¹ |
 | `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹, `add-attachment`² |
-| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update; write may set one the vault lacks, T-476) |
+| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `update-vault` (set or clear the description, T-573) |
 
 ¹ Conditionally appended (vault#611) — present only when the door wires an
 attachment-ticket provider. Always true on bun's server and on cloud. See

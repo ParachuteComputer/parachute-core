@@ -3,11 +3,11 @@
 //
 // - L3-01 (scope gap #3): `PATCH /api/vault` needed only write, so any write pass could rewrite the description
 //   every AI connection receives in its MCP `initialize` instructions. Now a body that carries `description` (any
-//   value, null included) needs admin, the same rule as MCP `vault-info` ("description edits are curation"); since
-//   T-476 (11-30) but one: write may set a description while the vault has none (door/grow.test.ts). A body
-//   with only `config` stays at write: the Notes app connects with read+write and PATCHes
-//   `{config:{audio_retention}}` from Settings and the capture screen. A tag-scoped pass is refused either way
-//   (description and config are vault-wide), and so is a tag-scoped `vault-info` description update.
+//   value, null included) always needs unscoped non-member admin, the same rule as MCP `update-vault` (T-573;
+//   `vault-info` is strictly read-only). A body with only `config` stays at write: the Notes app connects with
+//   read+write and PATCHes `{config:{audio_retention}}` from Settings and the capture screen. A tag-scoped pass is
+//   refused either way (description and config are vault-wide), and a tag-scoped admin session neither sees nor can
+//   call `update-vault`.
 // - L3-10 #2: the `truncated` warning was decided before the tag-scope filter, so a scoped reader learned whether
 //   hidden notes matched a filter. Now it is decided on what the reader gets back.
 // - L3-10 #5: stats (the bare vault root, `/.parachute/usage`, `GET /api/vault?include_stats`, MCP `vault-info`
@@ -135,17 +135,28 @@ describe("PATCH /api/vault: description is admin, config stays write, tag-scoped
     expect((await vaultNow()).description).toBe(before.description);
   });
 
-  test("MCP vault-info: a tag-scoped admin session can't set the description", async () => {
+  test("MCP update-vault: a tag-scoped admin session doesn't see it and can't set the description", async () => {
     const c = await mcp(`${s.vaultViaHub}/mcp`, await scopedAdmin([MINE]));
-    let refused = false;
+    let updateRefused = false;
+    let infoRefused = false;
+    let listed = false;
     try {
-      await c.call("vault-info", { description: `${R} scoped mcp text` });
-    } catch {
-      refused = true;
+      listed = (await c.client.listTools()).tools.some((t) => t.name === "update-vault");
+      try {
+        await c.call("update-vault", { description: `${R} scoped mcp text` });
+      } catch {
+        updateRefused = true;
+      }
+      try {
+        await c.call("vault-info", { description: `${R} scoped mcp text` });
+      } catch {
+        infoRefused = true;
+      }
     } finally {
       await c.close();
     }
-    must(refused && (await vaultNow()).description === before.description, "a tag-scoped admin session changed the vault description through vault-info");
+    must(!listed, "a tag-scoped admin session saw update-vault in tools/list");
+    must(updateRefused && infoRefused && (await vaultNow()).description === before.description, "a tag-scoped admin session changed the vault description over MCP");
   });
 });
 

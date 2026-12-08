@@ -308,7 +308,7 @@ describe("must-fix 2: private_tags parsing", () => {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "vault-info", arguments: { description: "edited" } } }),
+        params: { name: "update-vault", arguments: { description: "edited" } } }),
     }), V, authFor(null));
     const body = await res.json() as any;
     expect(body.result.isError).toBe(true);

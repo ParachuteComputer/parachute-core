@@ -1423,9 +1423,9 @@ export async function route(
   if (req.method === "GET" && apiSubpath === "/writers") return handleWriters(req, store, tagScope);
   if (apiPath === "/find-path") return handleFindPath(req, store, tagScope);
   if (apiPath === "/vault") {
-    // PATCH /api/vault (T-419, audit L3-01). The description is the text every
+    // PATCH /api/vault (T-419, audit L3-01; T-573). The description is the text every
     // MCP `initialize` hands every AI connection, so editing it is curation and
-    // needs admin, the same rule as MCP `vault-info` (src/mcp-tools.ts). A body
+    // needs unscoped non-member admin, the same rule as MCP `update-vault` (src/mcp-tools.ts). A body
     // with only `config` stays at write: the Notes app connects with
     // read+write and PATCHes `{config:{audio_retention}}` from Settings and the
     // capture screen, so admin-only PATCH would break it for every Notes user.
@@ -1434,7 +1434,7 @@ export async function route(
     // it can't see).
     if (req.method === "PATCH" && tagScope.raw !== null) return tagScopedVaultWideForbidden(tagScope.raw);
     // handleVault parses the body (once, under its size cap) and refuses a
-    // description edit unless this is null (admin).
+    // description edit unless this is null (admin; a member token never carries admin, auth.ts).
     const descriptionForbidden = hasScopeForVault(auth.scopes, vaultName, "admin")
       ? null
       : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true);

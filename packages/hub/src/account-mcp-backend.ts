@@ -318,9 +318,9 @@ export function schemaSourceCandidates(
 }
 
 // The tools' annotations come with this list, from the covered vault where the key's level is highest, so a key that
-// is admin anywhere sees vault-info as a change (the safe side). If that vault's list fails and a vault where the key
-// holds less answers, its hints would say read-only for a tool the key can still change on the other vault, so they
-// are dropped: with no hints a client treats every tool as a change.
+// can write anywhere sees `attachment-url` as a change (the safe side). If that vault's list fails and a vault where
+// the key holds less answers, its hints would say read-only for a tool the key can still change on the other vault, so
+// they are dropped: with no hints a client treats every tool as a change.
 async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly ListedMcpTool[]> {
   const coverage = resolveCoverage(ctx.db, ctx.principal, installedVaults(ctx));
   if (coverage.vaults.length === 0) return [];

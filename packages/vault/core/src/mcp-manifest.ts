@@ -696,22 +696,35 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
     },
     {
       name: "vault-info",
-      // `read` so vault:read callers can fetch stats. The
-      // description-update branch performs an inner ADMIN-check (see
-      // overrideVaultInfo in src/mcp-tools.ts) — do not promote this to
-      // `admin` or read-only callers lose the stats projection. Was an
-      // inner write-check pre-this-PR; writing the vault's own
-      // description/config is curation, not content, so it moved to the
-      // same admin tier as the other structure-curation tools (update-tag
-      // et al) — see the `generateMcpTools` doc comment above.
+      // Strictly read-only at every level (T-573). Setting or clearing the
+      // vault's description lives on the admin-only `update-vault` tool.
       requiredVerb: "read",
-      description: "Get a comprehensive vault projection: name, description, `coordinates` (this vault's own REST/MCP URL templates — `{name, base_url, rest_api, mcp}`, always present), tags-with-schemas (own + effective parents/fields per #270 inheritance), indexed metadata fields catalog, query hints, `map` (front-door structural orientation, always present — see below), and (when docs are enabled) a `getting_started` docs URL (`https://parachute.computer/docs/`). Pass `include_stats: true` to add note/tag/link counts and the monthly distribution as a `stats` field. Pass `description` to update the vault description (changes how AI agents behave in future sessions) — requires the `vault:admin` scope for this vault even though the tool itself is read-gated (vault#555 originally required `vault:write` here; a later PR tightened it to `vault:admin` since a description edit is curation, not content — a `vault:read`-or-`vault:write`-only caller passing `description` gets a `Forbidden` rejection, not a silent no-op). Call this anytime mid-session to refresh schema context. NOTE (vault#555): the stats `tagCount` counts only tags at least one note currently carries (`COUNT(DISTINCT tag_name)` over note-tag memberships) — `list-tags`'s row count can run higher because it also lists zero-membership tags (an identity row from a declared schema or a since-untagged tag). Neither is wrong; they answer different questions. `map` — `{ total_notes, tags: [{name, count}], path_buckets: [{name, count}], unfiled_notes }` — is a compact, counts-only structural rollup (no content) meant to orient a fresh reader in this ONE call, no `include_stats` needed: every tag currently in use with its membership count, and every top-level path segment (the text before the first `/`) with how many notes live under it, plus how many notes carry no path at all. For a tag-scoped token, `map.tags`/`map.path_buckets`/`map.total_notes`/`map.unfiled_notes` cover only notes reachable through an in-scope tag — same confidentiality posture as the `tags`/`indexed_fields` catalogs above.",
+      description: "Get a comprehensive read-only vault projection: name, description, `coordinates` (this vault's own REST/MCP URL templates — `{name, base_url, rest_api, mcp}`, always present), tags-with-schemas (own + effective parents/fields per #270 inheritance), indexed metadata fields catalog, query hints, `map` (front-door structural orientation, always present — see below), and (when docs are enabled) a `getting_started` docs URL (`https://parachute.computer/docs/`). Pass `include_stats: true` to add note/tag/link counts and the monthly distribution as a `stats` field. Call this anytime mid-session to refresh schema context. Changing the vault description is done through the admin-only `update-vault` tool or the Parachute app. NOTE (vault#555): the stats `tagCount` counts only tags at least one note currently carries (`COUNT(DISTINCT tag_name)` over note-tag memberships) — `list-tags`'s row count can run higher because it also lists zero-membership tags (an identity row from a declared schema or a since-untagged tag). Neither is wrong; they answer different questions. `map` — `{ total_notes, tags: [{name, count}], path_buckets: [{name, count}], unfiled_notes }` — is a compact, counts-only structural rollup (no content) meant to orient a fresh reader in this ONE call, no `include_stats` needed: every tag currently in use with its membership count, and every top-level path segment (the text before the first `/`) with how many notes live under it, plus how many notes carry no path at all. For a tag-scoped token, `map.tags`/`map.path_buckets`/`map.total_notes`/`map.unfiled_notes` cover only notes reachable through an in-scope tag — same confidentiality posture as the `tags`/`indexed_fields` catalogs above.",
       inputSchema: {
         type: "object",
         properties: {
           include_stats: { type: "boolean", description: "Include note count, tag count, attachment/link counts, and the monthly note distribution (default: false)" },
-          description: { type: "string", description: "If provided, updates the vault description" },
         },
+      },
+      // execute is overridden in mcp-tools.ts where vault config is available
+      condition: "core",
+    },
+    {
+      name: "update-vault",
+      // `admin` — vault description is handed to every AI connection on
+      // initialize, so updating or clearing it is vault-wide admin curation
+      // (unscoped, non-member admin only; T-573).
+      requiredVerb: "admin",
+      description: "Set or clear the vault description (`description: string | null`). The vault description is handed to every AI connection in its initialize instructions, so updating it requires unscoped `vault:admin` access (never read, write, tag-scoped keys, or shared-vault members). Pass a string to set the description, or `null` to clear it. Returns `{ name, description }`.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          description: {
+            oneOf: [{ type: "string" }, { type: "null" }],
+            description: "The new vault description, or null to clear it",
+          },
+        },
+        required: ["description"],
       },
       // execute is overridden in mcp-tools.ts where vault config is available
       condition: "core",

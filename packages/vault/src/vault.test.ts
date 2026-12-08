@@ -627,7 +627,7 @@ describe("deeper link queries", async () => {
 describe("MCP tools", async () => {
   test("generates the consolidated tool set", () => {
     const tools = generateMcpTools(store);
-    expect(tools.length).toBe(14);
+    expect(tools.length).toBe(15);
 
     const names = tools.map((t) => t.name);
     expect(names).toContain("query-notes");
@@ -639,6 +639,7 @@ describe("MCP tools", async () => {
     expect(names).toContain("delete-tag");
     expect(names).toContain("find-path");
     expect(names).toContain("vault-info");
+    expect(names).toContain("update-vault");
     // prune-schema (admin) — drops orphaned indexed-field columns.
     expect(names).toContain("prune-schema");
     // rename-tag / merge-tags (vault#552) — MCP parity with the pre-existing
@@ -7763,7 +7764,7 @@ describe("stateless MCP transport", async () => {
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:read scope is refused", async () => {
+  test("tools/call of vault-info with description arg is refused at read, write, and admin (read-only tool, T-573)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -7776,131 +7777,143 @@ describe("stateless MCP transport", async () => {
       description: "original description",
     });
 
-    const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "vault-info",
-          arguments: { description: "hijacked description" },
+    for (const [label, auth] of [
+      ["read", { permission: "read" as const, scopes: ["vault:read"], legacyDerived: false, scoped_tags: null }],
+      ["write", { permission: "full" as const, scopes: ["vault:read", "vault:write"], legacyDerived: false, scoped_tags: null }],
+      ["admin", { permission: "full" as const, scopes: ["vault:read", "vault:write", "vault:admin"], legacyDerived: false, scoped_tags: null }],
+    ] as const) {
+      const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "accept": "application/json, text/event-stream",
         },
-      }),
-    });
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "vault-info",
+            arguments: { description: `attempted by ${label}` },
+          },
+        }),
+      });
 
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "read",
-      scopes: ["vault:read"],
-      legacyDerived: false,
-      scoped_tags: null,
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json() as any;
-    // The tool call must surface as an error (isError: true) and mention
-    // the required scope — the inner guard fired even though the outer tool
-    // gate allowed read-only callers through for stats.
-    expect(body.result.isError).toBe(true);
-    expect(body.result.content[0].text).toContain("vault:admin");
-    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
-
-    // And critically: the vault description must NOT have been mutated.
-    const cfg = readVaultConfig(vaultName);
-    expect(cfg?.description).toBe("original description");
+      const res = await handleScopedMcp(req, vaultName, auth);
+      expect(res.status).toBe(200);
+      const body = await res.json() as any;
+      expect(body.result.isError).toBe(true);
+      expect(body.result.structuredContent.error_type).toBe("invalid_query");
+      expect(body.result.structuredContent.field).toBe("description");
+      expect(body.result.content[0].text).toContain("update-vault");
+      expect(readVaultConfig(vaultName)?.description).toBe("original description");
+    }
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:write scope is refused (re-tier: description-write now needs admin)", async () => {
+  test("tools/call of update-vault with vault:read or vault:write scope is refused (not listed, admin-only)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-write-${Date.now()}`;
+    const vaultName = `scope-update-vault-write-${Date.now()}`;
     writeVaultConfig({
       name: vaultName,
       api_keys: [],
       created_at: new Date().toISOString(),
-      description: "original",
+      description: null,
     });
 
-    const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "vault-info",
-          arguments: { description: "updated via write scope" },
+    for (const scopes of [["vault:read"], ["vault:read", "vault:write"]]) {
+      const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "accept": "application/json, text/event-stream",
         },
-      }),
-    });
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "update-vault",
+            arguments: { description: "updated without admin" },
+          },
+        }),
+      });
 
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "full",
-      scopes: ["vault:read", "vault:write"],
-      legacyDerived: false,
-      scoped_tags: null,
-    });
+      const res = await handleScopedMcp(req, vaultName, {
+        permission: "full",
+        scopes,
+        legacyDerived: false,
+        scoped_tags: null,
+      });
 
-    expect(res.status).toBe(200);
-    const body = await res.json() as any;
-    // Was `isError: false` pre-re-tier — a plain vault:write session could
-    // update the vault's own description. Now needs vault:admin.
-    expect(body.result.isError).toBe(true);
-    expect(body.result.content[0].text).toContain("vault:admin");
-    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
-    expect(readVaultConfig(vaultName)?.description).toBe("original");
+      expect(res.status).toBe(200);
+      const body = await res.json() as any;
+      expect(body.result.isError).toBe(true);
+      expect(body.result.structuredContent.error_type).toBe("unknown_tool");
+      expect(readVaultConfig(vaultName)?.description ?? null).toBeNull();
+    }
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg from a tag-scoped admin is refused as tag_scope_violation", async () => {
+  test("tools/call of update-vault from a tag-scoped admin or member is refused (and defense-in-depth throws directly)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
+    const { generateScopedMcpTools } = await import("./mcp-tools.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-tagadmin-${Date.now()}`;
+    const vaultName = `scope-update-vault-tagadmin-${Date.now()}`;
     writeVaultConfig({ name: vaultName, api_keys: [], created_at: new Date().toISOString(), description: "original" });
+
+    const scopedAuth = {
+      permission: "full" as const,
+      scopes: ["vault:read", "vault:write", "vault:admin"],
+      legacyDerived: false,
+      scoped_tags: ["work"],
+    };
     const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json", "accept": "application/json, text/event-stream" },
       body: JSON.stringify({
         jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "vault-info", arguments: { description: "updated by a tag-scoped admin" } },
+        params: { name: "update-vault", arguments: { description: "updated by a tag-scoped admin" } },
       }),
     });
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "full",
-      scopes: ["vault:read", "vault:write", "vault:admin"],
-      legacyDerived: false,
-      scoped_tags: ["work"],
-    } as any);
+    const res = await handleScopedMcp(req, vaultName, scopedAuth as any);
     const body = await res.json() as any;
     expect(body.error).toBeUndefined();
     expect(body.result.isError).toBe(true);
-    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation");
+    expect(body.result.structuredContent.error_type).toBe("unknown_tool");
+    expect(readVaultConfig(vaultName)?.description).toBe("original");
+
+    // Defense-in-depth: invoking the tool directly bypasses mcp-http's visibleTools filter and still refuses.
+    const scopedDirect = generateScopedMcpTools(vaultName, scopedAuth as any).find((t) => t.name === "update-vault")!;
+    await expect(scopedDirect.execute({ description: "direct scoped" })).rejects.toMatchObject({ error_type: "tag_scope_violation" });
+
+    const memberAuth = {
+      permission: "full" as const,
+      scopes: ["vault:read", "vault:write", "vault:admin"],
+      legacyDerived: false,
+      scoped_tags: null,
+      member: true,
+    };
+    const memberDirect = generateScopedMcpTools(vaultName, memberAuth as any).find((t) => t.name === "update-vault")!;
+    await expect(memberDirect.execute({ description: "direct member" })).rejects.toMatchObject({ error_type: "insufficient_scope" });
     expect(readVaultConfig(vaultName)?.description).toBe("original");
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:admin scope is allowed", async () => {
+  test("tools/call of update-vault with description arg and vault:admin scope is allowed", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-admin-${Date.now()}`;
+    const vaultName = `scope-update-vault-admin-${Date.now()}`;
     writeVaultConfig({
       name: vaultName,
       api_keys: [],
@@ -7919,7 +7932,7 @@ describe("stateless MCP transport", async () => {
         id: 1,
         method: "tools/call",
         params: {
-          name: "vault-info",
+          name: "update-vault",
           arguments: { description: "updated via admin scope" },
         },
       }),
@@ -7935,26 +7948,24 @@ describe("stateless MCP transport", async () => {
     expect(res.status).toBe(200);
     const body = await res.json() as any;
     expect(body.result.isError).toBeFalsy();
+    expect(JSON.parse(body.result.content[0].text)).toEqual({ name: vaultName, description: "updated via admin scope" });
     expect(readVaultConfig(vaultName)?.description).toBe("updated via admin scope");
 
     closeAllStores();
   });
 
-  // vault#669: the MCP door's `description` write had no runtime type check
-  // (an `as string` cast), so a write/admin caller could persist a non-string
-  // and poison the next `initialize` (serverInstruction's `description.trim()`
-  // throws → -32603 INTERNAL, the first frame, unrepairable in-session — the
-  // bun half of cloud#87). The guard rejects non-string/non-null as an
-  // isError refusal (`error_type: invalid_description`, `field: description`),
-  // the same shape every other MCP refusal takes. `null` still clears.
-  describe("vault-info description type guard (vault#669 / cloud#87)", () => {
+  // vault#669 / T-573: `update-vault`'s `description` write runtime-guards
+  // non-string/non-null values so a caller cannot persist a non-string and
+  // poison the next `initialize`. Rejects as an isError refusal
+  // (`error_type: invalid_description`, `field: description`). `null` still clears.
+  describe("update-vault description type guard (vault#669 / cloud#87 / T-573)", () => {
     for (const [label, value] of [
       ["a number", 123],
       ["an object", { text: "nope" }],
       ["an array", ["a", "b"]],
       ["a boolean", true],
     ] as const) {
-      test(`tools/call vault-info with ${label} description → isError invalid_description refusal, nothing persisted`, async () => {
+      test(`tools/call update-vault with ${label} description → isError invalid_description refusal, nothing persisted`, async () => {
         const { handleScopedMcp } = await import("./mcp-http.ts");
         const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
         const { closeAllStores } = await import("./vault-store.ts");
@@ -7977,7 +7988,7 @@ describe("stateless MCP transport", async () => {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: "vault-info", arguments: { description: value } },
+            params: { name: "update-vault", arguments: { description: value } },
           }),
         });
 
@@ -8031,7 +8042,7 @@ describe("stateless MCP transport", async () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "vault-info", arguments: { description: 123 } },
+          params: { name: "update-vault", arguments: { description: 123 } },
         }),
       });
       const poisonRes = await handleScopedMcp(poisonReq, vaultName, admin as any);
@@ -8080,7 +8091,7 @@ describe("stateless MCP transport", async () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "vault-info", arguments: { description: null } },
+          params: { name: "update-vault", arguments: { description: null } },
         }),
       });
 
@@ -8095,6 +8106,7 @@ describe("stateless MCP transport", async () => {
       const body = await res.json() as any;
       expect(body.error).toBeUndefined();
       expect(body.result.isError).toBeFalsy();
+      expect(JSON.parse(body.result.content[0].text)).toEqual({ name: vaultName, description: null });
       // Cleared — readVaultConfig returns null (or undefined) for a cleared
       // description, never the old string.
       expect(readVaultConfig(vaultName)?.description ?? null).toBeNull();
@@ -8289,8 +8301,9 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("delete-note");
   });
 
-  test("vault:admin sees all 27 (13 tools + 14 aliases) including manage-token + prune-schema + the tag-schema tools + all four attachment tools", async () => {
+  test("vault:admin sees all 28 (14 tools + 14 aliases) including update-vault + manage-token + prune-schema + the tag-schema tools + all four attachment tools", async () => {
     const names = await listToolNames(["vault:read", "vault:write", "vault:admin"]);
+    expect(names).toContain("update-vault");
     expect(names).toContain("manage-token");
     expect(names).toContain("prune-schema");
     expect(names).toContain("doctor");
@@ -8305,10 +8318,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("manage-types");
     expect(names).toContain("manage-keys");
     expect(names).toContain("docs");
-    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
+    expect(names.length).toBe(28); // 14 tools + 14 aliases (T-407: five note-named; T-476: add-attachment, docs; T-573: update-vault)
   });
 
-  test("legacy-derived full token sees all 27 (back-compat)", async () => {
+  test("legacy-derived full token sees all 28 (back-compat)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -8342,7 +8355,8 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     const body = await res.json() as any;
     const names: string[] = body.result.tools.map((t: any) => t.name);
     expect(names).toContain("docs");
-    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
+    expect(names).toContain("update-vault");
+    expect(names.length).toBe(28); // 14 tools + 14 aliases (T-407: five note-named; T-476: add-attachment, docs; T-573: update-vault)
     expect(names).toContain("manage-token");
     expect(names).toContain("prune-schema");
     expect(names).toContain("doctor");
@@ -8480,22 +8494,27 @@ describe("MCP write/admin re-tier — scope enforcement at the tools/call layer"
     closeAllStores();
   });
 
-  test("vault:write is DENIED the vault-info description write (now admin-tier)", async () => {
+  test("vault:write is DENIED both vault-info {description} and update-vault (admin-only, T-573)", async () => {
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
     const vaultName = `retier-write-vaultinfo-${Date.now()}`;
     writeVaultConfig({ name: vaultName, api_keys: [], created_at: new Date().toISOString(), description: "orig" });
 
-    const result = await callTool(vaultName, ["vault:read", "vault:write"], "vault-info", { description: "nope" });
-    expect(result.result?.isError).toBe(true);
-    expect(result.result.content[0].text).toContain("vault:admin");
+    const viaInfo = await callTool(vaultName, ["vault:read", "vault:write"], "vault-info", { description: "nope" });
+    expect(viaInfo.result?.isError).toBe(true);
+    expect(viaInfo.result.content[0].text).toContain("update-vault");
+    expect(readVaultConfig(vaultName)?.description).toBe("orig");
+
+    const viaUpdate = await callTool(vaultName, ["vault:read", "vault:write"], "update-vault", { description: "nope" });
+    expect(viaUpdate.result?.isError).toBe(true);
+    expect(viaUpdate.result.structuredContent?.error_type).toBe("unknown_tool");
     expect(readVaultConfig(vaultName)?.description).toBe("orig");
 
     closeAllStores();
   });
 
-  test("vault:admin CAN do all of the above — create-note, rename/merge/delete/update-tag, doctor, and the vault-info description write", async () => {
+  test("vault:admin CAN do all of the above — create-note, rename/merge/delete/update-tag, doctor, and update-vault", async () => {
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { getVaultStore, closeAllStores } = await import("./vault-store.ts");
 
@@ -8517,8 +8536,8 @@ describe("MCP write/admin re-tier — scope enforcement at the tools/call layer"
     const doctor = await callTool(vaultName, ADMIN, "doctor", {});
     expect(doctor.result?.isError).toBeFalsy();
 
-    const vinfo = await callTool(vaultName, ADMIN, "vault-info", { description: "updated via admin" });
-    expect(vinfo.result?.isError).toBeFalsy();
+    const vupd = await callTool(vaultName, ADMIN, "update-vault", { description: "updated via admin" });
+    expect(vupd.result?.isError).toBeFalsy();
     expect(readVaultConfig(vaultName)?.description).toBe("updated via admin");
 
     const merge = await callTool(vaultName, ADMIN, "merge-tags", { sources: ["b"], target: "a" });

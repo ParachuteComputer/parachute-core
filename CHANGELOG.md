@@ -14,6 +14,12 @@ without admin, and security hardening. No schema number moves (hub.db 24, the va
 migrate, change a field's kind or delete a type, and may again define a type the vault keeps for itself; a hub token
 that is both a member and an admin of one vault is signed and accepted again.
 
+**`vault-info` only reads; an admin sets the vault's description with `update-vault` (T-573).** ChatGPT's directory
+review flagged `vault-info`, which could also set the description every AI connection is handed. Now no tool both
+reads and writes: `vault-info` refuses `description` and is marked read-only at every level, and only an admin
+connection with no tag scope sees `update-vault`. Write can no longer set a missing description (MCP or REST). The
+account door's `create-vault` takes an optional `description`.
+
 **Your AI can reshape your vault's types on a normal connection.** A write connection that is your own (not a guest's,
 not held to some tags) may now, on `manage-types` and REST `/api/types/*`, change any type in the vault: set its
 parents, rename, merge, migrate field values, change a field's kind when every value converts (text to a reference

@@ -26,8 +26,8 @@
 {"key":"account/vaults.item.url","value":"string"}
 {"key":"account/vaults.item.version","value":"string"}
 {"key":"account/vaults.reply.envelope","value":["vaults"]}
-{"key":"annotations/account.read-only.tools","value":["docs","doctor","find-path","list-access","list-tags","list-types","list-vaults","query-notes","query-records","read-attachment","request-attachment-download"]}
-{"key":"annotations/destructive.tools","value":["add-attachment","create-note","create-record","delete-note","delete-record","delete-tag","manage-keys","manage-token","manage-types","merge-tags","prune-schema","rename-tag","update-note","update-record","update-tag","vault-info"]}
+{"key":"annotations/account.read-only.tools","value":["docs","doctor","find-path","list-access","list-tags","list-types","list-vaults","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
+{"key":"annotations/destructive.tools","value":["add-attachment","create-note","create-record","delete-note","delete-record","delete-tag","manage-keys","manage-token","manage-types","merge-tags","prune-schema","rename-tag","update-note","update-record","update-tag","update-vault"]}
 {"key":"annotations/read-only.tools","value":["attachment-url","docs","doctor","find-path","list-tags","list-types","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
 {"key":"app-links/open-in.shape","value":[{"applet":"string","link":"string"}]}
 {"key":"app-links/record.link","value":"<app>/v/<vault>/n/<id>"}
@@ -98,7 +98,7 @@
 {"key":"files/upload.txt","value":{"status":201}}
 {"key":"grow/refusal.binding-field","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
 {"key":"grow/refusal.kind-change","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
-{"key":"grow/refusal.mcp-description-replace","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
+{"key":"grow/refusal.mcp-description-replace","value":{"keys":["docs","error_type","field","hint","message"],"type":"invalid_query"}}
 {"key":"grow/refusal.rest-description-replace","value":{"error":"Forbidden","hint":null,"keys":["error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}
 {"key":"grow/reply.fields-declared","value":{"keys":["code","fields","message","type"]}}
 {"key":"has/account-manage-types","value":true}
@@ -153,7 +153,7 @@
 {"key":"mcp/admin.capabilities","value":["resources","tools"]}
 {"key":"mcp/admin.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/admin.server.name","value":"parachute-vault/<v>"}
-{"key":"mcp/admin.tool-count","value":27}
+{"key":"mcp/admin.tool-count","value":28}
 {"key":"mcp/admin.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"mcp/admin.tool.add-attachment.present","value":true}
 {"key":"mcp/admin.tool.add-attachment.schema","value":"57a4ad1fb87584f3"}
@@ -258,10 +258,14 @@
 {"key":"mcp/admin.tool.update-tag.present","value":true}
 {"key":"mcp/admin.tool.update-tag.schema","value":"653b2b572f3922f7"}
 {"key":"mcp/admin.tool.update-tag.words","value":"a8f98f0ec27ac93c"}
-{"key":"mcp/admin.tool.vault-info.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Vault info"}}
+{"key":"mcp/admin.tool.update-vault.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Update vault"}}
+{"key":"mcp/admin.tool.update-vault.present","value":true}
+{"key":"mcp/admin.tool.update-vault.schema","value":"0748c207b15074df"}
+{"key":"mcp/admin.tool.update-vault.words","value":"8f3952f785241898"}
+{"key":"mcp/admin.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
 {"key":"mcp/admin.tool.vault-info.present","value":true}
-{"key":"mcp/admin.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/admin.tool.vault-info.words","value":"57e59abe0d6c7f04"}
+{"key":"mcp/admin.tool.vault-info.schema","value":"d53cf168e94c729b"}
+{"key":"mcp/admin.tool.vault-info.words","value":"c54c645e22aebb49"}
 {"key":"mcp/cold.challenge","value":"Bearer resource_metadata=\"<door>/vault/<v>/.well-known/oauth-protected-resource\""}
 {"key":"mcp/create-note.result.shape","value":{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","link":"string","metadata":{"n":"number"},"path":"string","tags":["string"],"types":[],"updatedAt":"string"}}
 {"key":"mcp/list-tags.item.shape","value":{"count":"number","expanded_count":"number","kind":"string","name":"string"}}
@@ -338,8 +342,8 @@
 {"key":"mcp/read.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
 {"key":"mcp/read.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
 {"key":"mcp/read.tool.vault-info.present","value":true}
-{"key":"mcp/read.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/read.tool.vault-info.words","value":"57e59abe0d6c7f04"}
+{"key":"mcp/read.tool.vault-info.schema","value":"d53cf168e94c729b"}
+{"key":"mcp/read.tool.vault-info.words","value":"c54c645e22aebb49"}
 {"key":"mcp/refusal.blind-update","value":{"hint":"4173c86cffc0aa4a","isError":true,"keys":["docs","error_type","hint","message","note_id","path"],"type":"precondition_required"}}
 {"key":"mcp/refusal.message-is-plain","value":true}
 {"key":"mcp/refusal.path-taken","value":{"isError":true,"keys":["docs","error_type","message","path"],"type":"path_conflict"}}
@@ -435,9 +439,10 @@
 {"key":"mcp/write.tool.update-record.present","value":true}
 {"key":"mcp/write.tool.update-record.schema","value":"bb3a11964af7f5fd"}
 {"key":"mcp/write.tool.update-record.words","value":"3cca9e02b65c7220"}
+{"key":"mcp/write.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
 {"key":"mcp/write.tool.vault-info.present","value":true}
-{"key":"mcp/write.tool.vault-info.schema","value":"530ff43b9f863786"}
-{"key":"mcp/write.tool.vault-info.words","value":"57e59abe0d6c7f04"}
+{"key":"mcp/write.tool.vault-info.schema","value":"d53cf168e94c729b"}
+{"key":"mcp/write.tool.vault-info.words","value":"c54c645e22aebb49"}
 {"key":"multivault/consent.scope","value":["account:self:vaults:<A>:read","account:self:vaults:<B>:write"]}
 {"key":"multivault/key.mint.keys","value":["created_at","expires_at","last_used_at","name","revoked_at","scopes","status","token","vaults"]}
 {"key":"multivault/query.fan-out.keys","value":["results","vaults_queried"]}
@@ -448,7 +453,7 @@
 {"key":"records/mcp.list-types.shape","value":{"count":"number","created_at":"string","description":"null","expanded_count":"number","fields":{"door_trip_miles":{"indexed":"boolean","type":"string"}},"kind":"string","name":"string","parent_names":"null","relationships":"null","updated_at":"string"}}
 {"key":"records/mcp.manage-types","value":{"created_at":"string","fields":{"door_trip_miles":{"indexed":"boolean","type":"string"}},"kind":"string","tag":"string","updated_at":"string"}}
 {"key":"records/mcp.old-word-beside-new","value":{"refused":true,"type":"invalid_query"}}
-{"key":"records/mcp.order","value":["query-records","create-record","update-record","delete-record","list-types","vault-info","docs","doctor","read-attachment","add-attachment","attachment-url","manage-types","query-notes","create-note","update-note","delete-note","list-tags","find-path","update-tag","rename-tag","merge-tags","delete-tag","prune-schema","request-attachment-upload","request-attachment-download"]}
+{"key":"records/mcp.order","value":["query-records","create-record","update-record","delete-record","list-types","vault-info","docs","doctor","read-attachment","add-attachment","attachment-url","manage-types","update-vault","query-notes","create-note","update-note","delete-note","list-tags","find-path","update-tag","rename-tag","merge-tags","delete-tag","prune-schema","request-attachment-upload","request-attachment-download"]}
 {"key":"records/mcp.query-records.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"content":"string","door_trip_miles":"number"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]}}}
 {"key":"records/rest.create.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"city":"string"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]},"warnings":"undefined"}}
 {"key":"records/rest.create.status","value":201}

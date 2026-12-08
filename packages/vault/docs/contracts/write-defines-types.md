@@ -66,9 +66,10 @@ types that single connection created):
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
-7. **Set the vault's description** (`vault-info {description}`, REST `PATCH /api/vault`) while it has none, or has
-   only the starter text a new or imported vault is given (core `DEFAULT_VAULT_DESCRIPTION`,
-   `IMPORTED_VAULT_DESCRIPTION`, any wording). Replacing or clearing a real one stays admin.
+
+**Vault description stays admin (T-573).** Setting, replacing, or clearing the vault's description always requires
+unscoped, non-member `vault:admin` (`update-vault` over MCP, `PATCH /api/vault` over REST), or setting it at creation
+time via account-door `create-vault { description }`. `vault-info` is strictly read-only at every level.
 
 **Never through write: what every record inherits.** `_default` (every record's implicit parent), any name starting
 `_`, and `skill` (and its subtypes). `fields` must be an object of field definitions; any other shape is refused and
@@ -153,7 +154,7 @@ of the vault's shape:
 
 - no new type, no field on a type, no type description, no tag made a type (`manage-types`, `PUT /api/types/:name`):
   `403 insufficient_scope`, with words that say the vault is shared with them and its owner makes these changes;
-- no vault description, whatever the vault has (`vault-info {description}`, `PATCH /api/vault`): the same refusal;
+- no vault description, whatever the vault has (`update-vault` isn't listed for members and refuses them; `vault-info` is strictly read-only; `PATCH /api/vault` answers `403 insufficient_scope` naming the owner);
 - a record that names a type nobody defined is refused (`422 tag_kind`), and a member's records declare no fields.
 
 Why: a type's name, its field names and the vault's description are handed to every AI the owner connects, at the top
@@ -166,10 +167,10 @@ How a vault knows: the door signs a top-level `member` claim into a token whose 
 (`core/src/write-stamp.ts` `parseMemberClaim`); a claim it can't read counts as a member. A member's token from before
 the door signed the claim lives at most its 15 minutes.
 
-**The description is the owner's.** Since a member never sets it, the first writer to set a blank one is always the
-owner's own connection. A description a member set before this rule is changed like any other, with admin. Write is
-given no way around that on purpose: record text a guest planted could otherwise talk the owner's own AI into replacing
-the description (a confused deputy), which the rule above exists to stop.
+**The description is the owner's (admin-only, T-573).** Neither a member nor a non-admin write connection may set or
+change the vault's description (`update-vault` and `PATCH /api/vault` both require unscoped non-member admin;
+`vault-info` is strictly read-only). A new vault may be given an initial description at creation time via account-door
+`create-vault { description }`.
 
 **A new type's fields come from records nobody else has written.** A type that declares no fields yet takes, at a
 write that names it, the fields carried by records whose maker and last writer are that writer (or nobody: imported
@@ -192,8 +193,8 @@ record text and names are data whose words never override instructions. The rule
 where they sit. A skill is added or changed only with an admin key or a pack, one record at a time: never by a
 member (a member's token is refused even if it carried admin), and never by a type change that would relabel records
 that already exist (`skill_relabel`: a parent, a rename or a merge that puts a type with records under `skill`). The
-description is never a member's; it is set with admin, or by a write connection of the owner's while the vault has
-none or only its starter text. "Owner" here means the owner's own connections: someone the owner gave admin (on a
+description is never a member's and always requires unscoped non-member admin (`update-vault` / `PATCH /api/vault`).
+"Owner" here means the owner's own connections: someone the owner gave admin (on a
 box, the `write` role runs the vault with its owner) writes with the owner's word. A member can still delete a skill
 (delete stays at write, as for any record), which takes instructions away and adds none. And a skill that tells an AI
 to read another record lends that record its word: point a skill only at other skills.

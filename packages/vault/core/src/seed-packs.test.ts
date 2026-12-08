@@ -26,6 +26,7 @@ import {
   ARCHIVED_TAG,
   CAPTURE_ANYTHING_PATH,
   CONNECT_AI_PATH,
+  currentStarterDescription,
   DEFAULT_VAULT_DESCRIPTION,
   IMPORTED_VAULT_DESCRIPTION,
   YOURS_TO_KEEP_PATH,
@@ -330,17 +331,33 @@ describe("getting-started pack", () => {
     expect(GETTING_STARTED_CONTENT).toContain("A type when it is one of several of a kind");
   });
 
-  test("default vault-description constants orient + point at live docs + tell the AI to self-replace them", () => {
+  test("default vault-description constants orient + point at live docs + point to app / admin update-vault", () => {
     for (const d of [DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION]) {
       expect(d.length).toBeGreaterThan(100);
       expect(d).toContain("https://parachute.computer/docs/");
       expect(d).toContain("`docs`");
-      expect(d).toContain("vault-info { description:"); // the self-replace instruction
+      expect(d).toContain("`update-vault`");
+      expect(d).toContain("Parachute app");
+      expect(d).not.toContain("vault-info { description:");
       expect(d).not.toContain('read the "Getting Started" note');
       expect(d).not.toContain("starter guides");
     }
     expect(DEFAULT_VAULT_DESCRIPTION).toContain("brand-new");
     expect(IMPORTED_VAULT_DESCRIPTION).toContain("imported");
+  });
+
+  test("an earlier release's starter text is served in today's wording; an edited one is the person's own (T-573)", () => {
+    // 0.9.1-pre.1's two, word for word: both said to set the description with vault-info, which is now refused.
+    const oldNew =
+      'This is a brand-new personal vault — empty so far; the person it belongs to is probably new to Parachute. For how Parachute works, use the `docs` tool or read https://parachute.computer/docs/. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.';
+    const oldImported =
+      "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" }) with a current picture.";
+    expect(currentStarterDescription(oldNew)).toBe(DEFAULT_VAULT_DESCRIPTION);
+    expect(currentStarterDescription(`  ${oldImported}\n`)).toBe(IMPORTED_VAULT_DESCRIPTION);
+    expect(currentStarterDescription(DEFAULT_VAULT_DESCRIPTION)).toBe(DEFAULT_VAULT_DESCRIPTION);
+    const edited = `${oldNew} Also: my reading list lives under Books/.`;
+    expect(currentStarterDescription(edited)).toBe(edited);
+    expect(currentStarterDescription("A reading list and a garden.")).toBe("A reading list and a garden.");
   });
 });
 

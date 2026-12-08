@@ -13,11 +13,9 @@ import {
   writeMergeProblem,
   writeDeleteProblem,
   writeMigrateProblem,
-  writeMaySetVaultDescription,
   stampTypeCreator,
   typeCreator,
 } from "./type-write.js";
-import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
 
 const me = { by: "u1", via: "mcp" };
 
@@ -347,39 +345,6 @@ describe("review round 2: a write key never becomes the maker of a type the pers
   });
 });
 
-describe("the vault's description", () => {
-  it("write may set one while there is none", () => {
-    expect(writeMaySetVaultDescription(null, "A reading list and projects")).toBe(true);
-    expect(writeMaySetVaultDescription("  ", "x")).toBe(true);
-  });
-  it("the starter text a new or imported vault is given counts as none", () => {
-    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "A reading list")).toBe(true);
-    expect(writeMaySetVaultDescription(IMPORTED_VAULT_DESCRIPTION, "A reading list")).toBe(true);
-    expect(
-      writeMaySetVaultDescription(
-        'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
-        "x",
-      ),
-    ).toBe(true);
-    expect(
-      writeMaySetVaultDescription(
-        'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
-        "x",
-      ),
-    ).toBe(true);
-  });
-  it("a description that only starts like the starter text is the person's (review round 1)", () => {
-    expect(writeMaySetVaultDescription("This is a brand-new personal vault for my family. Never share the Health folder.", "x")).toBe(false);
-    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION + " And my own note.", "x")).toBe(false);
-  });
-  it("changing or clearing one stays admin", () => {
-    expect(writeMaySetVaultDescription("Mine", "Yours")).toBe(false);
-    expect(writeMaySetVaultDescription(null, null)).toBe(false);
-    expect(writeMaySetVaultDescription(null, "  ")).toBe(false);
-    expect(writeMaySetVaultDescription(null, 5)).toBe(false);
-  });
-});
-
 // T-476, the fresh-eyes review's finding 2: a member (someone the owner let in to write) may not shape the vault. A
 // permission rule, pinned case by case; the door contract (contracts/suites/door/guest-shape.test.ts) pins it end to end.
 describe("a member changes nothing about the vault's shape", () => {
@@ -414,17 +379,5 @@ describe("a member changes nothing about the vault's shape", () => {
   });
   it("a malformed call is still told it is malformed", () => {
     expect(asBo({}, "")).toMatchObject({ needsAdmin: false });
-  });
-});
-
-describe("the vault's description on a shared vault", () => {
-  it("a member never sets it: not a blank one, not the starter text, not a real one", () => {
-    expect(writeMaySetVaultDescription(null, "x", { member: true })).toBe(false);
-    expect(writeMaySetVaultDescription(DEFAULT_VAULT_DESCRIPTION, "x", { member: true })).toBe(false);
-    expect(writeMaySetVaultDescription("Theirs", "x", { member: true })).toBe(false);
-  });
-  it("the owner's own write connection keeps the rule it had: a blank or starter one, never a real one", () => {
-    expect(writeMaySetVaultDescription(null, "x", { member: false })).toBe(true);
-    expect(writeMaySetVaultDescription("Set by who knows", "Mine again", { member: false })).toBe(false);
   });
 });

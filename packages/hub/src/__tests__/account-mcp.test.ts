@@ -118,8 +118,9 @@ function readGrantAttribution(
   );
 }
 
-function vaultCreateJson(name: string): string {
+function vaultCreateJson(name: string, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({
+    ...extra,
     name,
     token: `hubjwt.${name}.access`,
     paths: {
@@ -874,6 +875,144 @@ describe("account MCP — create-vault", () => {
       h.cleanup();
     }
   });
+
+  test("optional description is trimmed, passed to provisionVault, and returned (T-573)", async () => {
+    const h = await makeHarness(["default"]);
+    try {
+      const token = await bearer(h, [ACCOUNT_VAULTS_SCOPE]);
+      const seenCmds: Array<readonly string[]> = [];
+      const runCommand = async (cmd: readonly string[]) => {
+        seenCmds.push(cmd);
+        upsertService(
+          {
+            name: "parachute-vault",
+            port: 4101,
+            paths: ["/vault/default", "/vault/garden"],
+            health: "/health",
+            version: "0.9.1",
+          },
+          h.manifestPath,
+        );
+        // The CLI echoes the description it stored, as `parachute-vault create --json` does.
+        return { exitCode: 0, stdout: vaultCreateJson("garden", { description: "Seasonal planting notes and seed inventory." }), stderr: "" };
+      };
+      const res = await handleAccountMcp(
+        bearerReq(
+          token,
+          rpc("tools/call", {
+            name: "create-vault",
+            arguments: { name: "garden", description: "  Seasonal planting notes and seed inventory.  " },
+          }),
+        ),
+        mcpDeps(h, { runCommand }),
+      );
+      expect(res.status).toBe(200);
+      const payload = parseTool(
+        (await res.json()) as { result: { content: Array<{ text: string }> } },
+      ) as Record<string, unknown>;
+      expect(payload).toEqual({
+        name: "garden",
+        url: `${ISSUER}/vault/garden`,
+        description: "Seasonal planting notes and seed inventory.",
+      });
+      expect(seenCmds).toHaveLength(1);
+      expect(seenCmds[0]).toEqual([
+        "parachute-vault",
+        "create",
+        "garden",
+        "--json",
+        "--description=Seasonal planting notes and seed inventory.",
+      ]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a vault module that drops --description: the vault is made, and create-vault says it has no description (T-573)", async () => {
+    const h = await makeHarness(["default"]);
+    try {
+      const token = await bearer(h, [ACCOUNT_VAULTS_SCOPE]);
+      const runCommand = async (_cmd: readonly string[]) => {
+        upsertService(
+          { name: "parachute-vault", port: 4101, paths: ["/vault/default", "/vault/oldcli"], health: "/health", version: "0.9.0" },
+          h.manifestPath,
+        );
+        return { exitCode: 0, stdout: vaultCreateJson("oldcli"), stderr: "" }; // no `description` echoed back
+      };
+      const res = await handleAccountMcp(
+        bearerReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "oldcli", description: "Garden notes" } })),
+        mcpDeps(h, { runCommand }),
+      );
+      const body = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+      expect(body.result?.isError).toBe(true);
+      expect(body.result?.content?.[0]?.text).toContain("without its description");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a description over 10,000 characters is refused before anything runs (T-573)", async () => {
+    const h = await makeHarness(["default"]);
+    try {
+      const token = await bearer(h, [ACCOUNT_VAULTS_SCOPE]);
+      let ran = false;
+      const res = await handleAccountMcp(
+        bearerReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "long", description: "x".repeat(10_001) } })),
+        mcpDeps(h, { runCommand: async () => { ran = true; return { exitCode: 1, stdout: "", stderr: "" }; } }),
+      );
+      const body = (await res.json()) as { result?: { isError?: boolean; structuredContent?: { error_type?: string } } };
+      expect(body.result?.isError).toBe(true);
+      expect(body.result?.structuredContent?.error_type).toBe("invalid_description");
+      expect(ran).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("whitespace-only description is omitted; non-string description is refused with invalid_description (T-573)", async () => {
+    const h = await makeHarness(["default"]);
+    try {
+      const token = await bearer(h, [ACCOUNT_VAULTS_SCOPE]);
+      const seenCmds: Array<readonly string[]> = [];
+      const runCommand = async (cmd: readonly string[]) => {
+        seenCmds.push(cmd);
+        upsertService(
+          {
+            name: "parachute-vault",
+            port: 4101,
+            paths: ["/vault/default", "/vault/blankdesc"],
+            health: "/health",
+            version: "0.9.1",
+          },
+          h.manifestPath,
+        );
+        return { exitCode: 0, stdout: vaultCreateJson("blankdesc"), stderr: "" };
+      };
+
+      for (const bad of [123, null, true, { text: "no" }, ["no"]]) {
+        const res = await handleAccountMcp(
+          bearerReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "bad", description: bad } })),
+          mcpDeps(h, { runCommand }),
+        );
+        const body = (await res.json()) as { result?: { isError?: boolean; structuredContent?: { error_type?: string } } };
+        expect(body.result?.isError).toBe(true);
+        expect(body.result?.structuredContent?.error_type).toBe("invalid_description");
+      }
+      expect(seenCmds).toHaveLength(0);
+
+      const blankRes = await handleAccountMcp(
+        bearerReq(token, rpc("tools/call", { name: "create-vault", arguments: { name: "blankdesc", description: "   " } })),
+        mcpDeps(h, { runCommand }),
+      );
+      const blankPayload = parseTool(
+        (await blankRes.json()) as { result: { content: Array<{ text: string }> } },
+      ) as Record<string, unknown>;
+      expect(blankPayload).toEqual({ name: "blankdesc", url: `${ISSUER}/vault/blankdesc` });
+      expect(seenCmds).toEqual([["parachute-vault", "create", "blankdesc", "--json"]]);
+    } finally {
+      h.cleanup();
+    }
+  });
 });
 
 describe("account MCP — query-notes", () => {
@@ -1572,8 +1711,8 @@ describe("account MCP — vault module proxy", () => {
   });
 
   test("schema-source fallback: a lower vault's hints are dropped, an equal one's kept (T-456)", async () => {
-    // The vault's list carries MCP annotations. vault-info is read-only below admin, so a key that is admin on beta
-    // and read on personal must not take personal's "read-only" when beta is down: vault-info still changes beta.
+    // The vault's list carries MCP annotations. A key that is admin on beta and read on personal must not
+    // take personal's read-only hints when beta is down (e.g. `attachment-url` still uploads on beta).
     const hints = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
     const listWith = (fail: string) => (input: string | URL | Request, init?: RequestInit) =>
       routeVaultMcp(input, init, {

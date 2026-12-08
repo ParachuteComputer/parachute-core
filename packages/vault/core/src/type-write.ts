@@ -30,7 +30,6 @@ import { getTagRecord, listTagSchemas, VALID_FIELD_TYPES } from "./tag-schemas.j
 import { DEFAULT_TAG_NAME, getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
-import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
 import { chunkForInClause } from "./sql-in.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
 import { loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
@@ -759,47 +758,5 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
     .run(writer.by, writer.via, name);
 }
 
-/**
- * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none, or
- * only the starter text a new or imported vault is given.
- * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
- * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
- *
- * A member of a shared vault never sets it (`member`; T-476, the fresh-eyes review's finding 2): it is the owner's.
- * So the first writer to set a blank one is always the owner's own connection. A description a member set before
- * this rule is changed like any other, with admin: write is given no way around that, because record text a guest
- * planted could then talk the owner's own AI into replacing the description (the review's confused deputy).
- */
-export function writeMaySetVaultDescription(current: unknown, next: unknown, who: { member?: boolean } = {}): boolean {
-  const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
-  if (who.member === true) return false;
-  return (blank(current) || isStarterDescription(current)) && typeof next === "string" && !blank(next);
-}
-
-/**
- * The text a vault starts with (seed-packs.ts DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION, in any of their
- * wordings so far, whole) counts as no description: it asks to be replaced with a picture of the vault.
- */
-export function isStarterDescription(v: unknown): boolean {
-  if (typeof v !== "string") return false;
-  const t = v.trim();
-  return t === DEFAULT_VAULT_DESCRIPTION || t === IMPORTED_VAULT_DESCRIPTION || PREVIOUS_STARTER_DESCRIPTIONS.includes(t);
-}
-
-/**
- * The starter texts earlier releases gave a vault (parachute-vault #545, #584), word for word: a vault keeps the one it
- * was given. Matched whole, never by their first words: a person who edited one has a description of their own.
- */
-const PREVIOUS_STARTER_DESCRIPTIONS: readonly string[] = [
-  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" }) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
-  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" }) with a current picture.",
-  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
-  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture.",
-  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.',
-];
-
-/** What a write caller is told when it may not change the vault's description. */
-export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none, or only its starter text.";
-/** What a member is told. */
+/** What a member is told when attempting to change the vault's description. */
 export const VAULT_DESCRIPTION_MEMBER = "This vault is shared with you: its description is its owner's to set.";

@@ -6,11 +6,9 @@
  * consequential write: its "Allow read-only tools" setting then still asks before each read. The hints are honest
  * rather than generous: a client may skip asking for a read-only tool, so a tool is read-only only if no call this
  * connection may make can change the vault. `create-*` can overwrite (`if_exists: "replace"`), so it counts as
- * destructive. Two tools reach further with the connection's level, so their hints depend on it (`BY_LEVEL`):
- * `vault-info` sets the vault's description (text every AI connection's instructions carry): a writer one the vault
- * lacks (T-476, 11-30), an admin any; and `attachment-url` uploads for a writer; below that, each only reads.
- * (For 1.0: setting the description moves to a write tool, so `vault-info` reads only at every level. ChatGPT asked
- * before each `vault-info` on a new vault, 12-04; dropping `description` from it would break 0.9 callers. CHANGELOG.)
+ * destructive. One tool reaches further with the connection's level, so its hints depend on it (`BY_LEVEL`):
+ * `attachment-url` uploads for a writer and only downloads for a reader. `vault-info` is strictly read-only at every
+ * level (T-573); setting or clearing the vault's description moved to the admin-only `update-vault` tool.
  *
  *   title            human-readable display name (MCP spec 2025-03-26+ `annotations.title`, also mirrored at top-level `title`, T-573)
  *   readOnlyHint     no call changes the vault
@@ -50,6 +48,7 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
   "delete-record": "Delete record",
   "list-types": "List types",
   "vault-info": "Vault info",
+  "update-vault": "Update vault",
   docs: "Parachute docs",
   doctor: "Check vault health",
   "read-attachment": "Read attachment",
@@ -91,7 +90,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, McpToolAnnotations>> = {
   "query-notes": withTitle("query-notes", READ),
   "list-types": withTitle("list-types", READ),
   "list-tags": withTitle("list-tags", READ),
-  "vault-info": withTitle("vault-info", READ), // an admin's: BY_LEVEL
+  "vault-info": withTitle("vault-info", READ),
   doctor: withTitle("doctor", READ),
   "read-attachment": withTitle("read-attachment", READ),
   "find-path": withTitle("find-path", READ),
@@ -118,6 +117,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, McpToolAnnotations>> = {
   "migrate-field": withTitle("migrate-field", CHANGE),
   "manage-keys": withTitle("manage-keys", CHANGE), // revokes keys
   "manage-token": withTitle("manage-token", CHANGE),
+  "update-vault": withTitle("update-vault", REMOVE), // sets or clears the vault description (admin-only, idempotent)
 };
 
 /** A connection's level on the vault: the highest verb it holds there. */
@@ -125,23 +125,14 @@ export type McpLevel = "read" | "write" | "admin";
 
 /** Where a tool's reach depends on the level, the hints at the levels that differ from its entry above. */
 export const BY_LEVEL: Readonly<Record<string, Partial<Record<McpLevel, McpToolAnnotations>>>> = {
-  // `description`: a writer may set one the vault lacks (it overwrites nothing); an admin replaces it. The same call
-  // again changes nothing more.
-  "vault-info": {
-    write: { title: TOOL_TITLES["vault-info"]!, readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    admin: { title: TOOL_TITLES["vault-info"]!, readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  },
   // A reader is refused the upload, so it can only download.
   "attachment-url": { read: withTitle("attachment-url", READ) },
 };
 
 /**
  * A tool's annotations for a connection at `level`, or the cautious default for a name the table doesn't know (a
- * change that can overwrite). `describes`: may this connection set the vault's description now? A tag-scoped key never
- * may, and a writer only while the vault has none (type-write.ts writeMaySetVaultDescription); when it may not,
- * vault-info only reads for it, so a client needn't ask before each call (T-456).
+ * change that can overwrite).
  */
-export function toolAnnotations(name: string, level: McpLevel, describes = level !== "read"): McpToolAnnotations {
-  if (!describes && name === "vault-info") return TOOL_ANNOTATIONS[name]!;
+export function toolAnnotations(name: string, level: McpLevel): McpToolAnnotations {
   return BY_LEVEL[name]?.[level] ?? TOOL_ANNOTATIONS[name] ?? withTitle(name, CHANGE);
 }

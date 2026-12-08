@@ -225,13 +225,11 @@ import {
   stampTypeCreator,
   typeIsUndefined,
   writeDeleteProblem,
-  writeMaySetVaultDescription,
   writeMergeProblem,
   writeMigrateProblem,
   writeRenameProblem,
   writeTypeProblem,
   VAULT_DESCRIPTION_MEMBER,
-  VAULT_DESCRIPTION_WRITE_MAY,
   type TypeChange,
   type TypeRefusal,
 } from "../core/src/type-write.ts";
@@ -4825,7 +4823,7 @@ export function descriptionNeedsAdmin(vaultName: string, grantedScopes: string[]
     {
       error: "Forbidden",
       error_type: "insufficient_scope",
-      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').${what === "the vault description" ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : ""}`,
+      message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').`,
       required_scope: SCOPE_ADMIN,
       granted_scopes: grantedScopes,
     },
@@ -4917,9 +4915,8 @@ export async function handleVault(
     };
     let dirty = false;
 
-    // T-476 (11-30): PATCH needs write, so a caller here without admin holds write; it may set a description the vault
-    // lacks (type-write.ts). Changing or clearing one stays admin.
-    if (body.description !== undefined && descriptionForbidden && !writeMaySetVaultDescription(vaultConfig.description, body.description, { member: who.member === true })) {
+    // T-573: changing or setting the vault description always requires unscoped non-member admin.
+    if (body.description !== undefined && descriptionForbidden) {
       return descriptionForbidden();
     }
 

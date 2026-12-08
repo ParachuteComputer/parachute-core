@@ -1032,6 +1032,26 @@ async function cmd2fa(args: string[]) {
 }
 
 async function cmdCreate(args: string[]) {
+  // `--description <text>` or `--description=<text>` (T-573; the hub's account-door `create-vault` passes the second):
+  // the vault's description from the start. Taken out of argv before any other flag is read, so a description that
+  // looks like a flag (`--mint`, `--token`) is never read as one.
+  let description: string | undefined;
+  {
+    const rest: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.startsWith("--description=")) description = a.slice("--description=".length);
+      else if (a === "--description") {
+        if (i + 1 >= args.length) {
+          console.error("--description requires a value.");
+          process.exit(1);
+        }
+        description = args[++i]!;
+      } else rest.push(a);
+    }
+    args = rest;
+    description = description?.trim() || undefined;
+  }
   // --json: emit a single machine-readable object on stdout instead of the
   // human-friendly multi-line print. Designed for orchestrators (the hub's
   // POST /vaults shells out to this CLI and parses stdout). Errors still go
@@ -1093,7 +1113,7 @@ async function cmdCreate(args: string[]) {
   }
   const name = positional[0];
   if (!name) {
-    console.error("Usage: parachute-vault create <name> [--json] [--no-mirror] [--bare]");
+    console.error("Usage: parachute-vault create <name> [--json] [--no-mirror] [--bare] [--description <text>]");
     process.exit(1);
   }
 
@@ -1121,6 +1141,7 @@ async function cmdCreate(args: string[]) {
   const credential = await createVault(name, {
     ...(noMirror ? { enableMirror: false } : {}),
     ...(mintVerb ? { mintVerb } : {}),
+    ...(description !== undefined ? { description } : {}),
   });
 
   // `--token <bearer>` paste path: the operator supplied their own bearer
@@ -1185,6 +1206,7 @@ async function cmdCreate(args: string[]) {
       // T-414: says the vault was made bare, so the hub can tell this CLI honoured `--bare` (an older one drops
       // unknown flags and seeds anyway).
       ...(bare ? { bare: true } : {}),
+      ...(description !== undefined ? { description } : {}),
     };
     console.log(JSON.stringify(payload));
     return;
@@ -4904,6 +4926,8 @@ interface CreateVaultOptions {
    * test host.
    */
   which?: (cmd: string) => string | null;
+  /** Optional vault description written into vault.yaml at creation time (T-573). */
+  description?: string;
 }
 
 /**
@@ -4945,6 +4969,7 @@ async function createVault(
     name,
     api_keys: [],
     created_at: new Date().toISOString(),
+    ...(opts.description !== undefined ? { description: opts.description } : {}),
   };
   writeVaultConfig(config);
 
@@ -5260,8 +5285,9 @@ Setup:
   parachute --version                      Print the installed version (alias: -v, version)
 
 Vaults:
-  parachute-vault create <name> [--json] [--no-mirror] [--bare] [--mint [--scope read|write]] [--token <bearer>]
+  parachute-vault create <name> [--json] [--no-mirror] [--bare] [--mint [--scope read|write]] [--token <bearer>] [--description <text>]
                                            Create a new vault (--json: emit { name, token, paths, set_as_default }).
+                                           --description: the vault's description from the start (every AI connection reads it).
                                            --bare: kept for compatibility (all new vaults start empty).
                                            Default auth is per-user OAuth — NO token is minted; connect with
                                            "claude mcp add --transport http parachute-<name> <endpoint>" and sign in

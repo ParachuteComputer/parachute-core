@@ -32,6 +32,7 @@ import { homedir } from "os";
 import { join } from "path";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync } from "fs";
 import crypto from "node:crypto";
+import { currentStarterDescription } from "../core/src/seed-packs.ts";
 
 import {
   // vault#400: only the PARSE side is used here now — to detect a legacy
@@ -1889,9 +1890,13 @@ export function setVaultOverrides(overrides: Map<string, { description?: string 
   for (const [name, o] of overrides) servedOverrides.set(name, o);
 }
 
-/** The description a vault serves: parachute.yaml's if it sets one, else the stored one (vault.yaml). */
+/**
+ * The description a vault serves: parachute.yaml's if it sets one, else the stored one (vault.yaml). A starter text an
+ * earlier release stored is served in today's wording (T-573: the old ones say to set it with `vault-info`).
+ */
 export function servedDescription(name: string, stored: string | null | undefined): string | undefined {
-  return servedOverrides.get(name)?.description ?? stored ?? undefined;
+  const served = servedOverrides.get(name)?.description ?? stored ?? undefined;
+  return served === undefined ? undefined : currentStarterDescription(served);
 }
 
 export class UnreadablePrivateTagsError extends Error {

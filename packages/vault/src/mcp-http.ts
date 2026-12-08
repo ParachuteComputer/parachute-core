@@ -18,8 +18,6 @@
 import { NOTE_TOOL_NAMES } from "../core/src/mcp-records.ts";
 import { recordErrorData } from "../core/src/mcp-surface.ts";
 import { toolAnnotations } from "../core/src/mcp-annotations.ts";
-import { writeMaySetVaultDescription } from "../core/src/type-write.ts";
-import { readVaultConfig } from "./config.ts";
 import { mcpCallResult } from "../core/src/mcp-result.ts";
 import { internalRefusal, refusalOfError, refusalResult, unknownToolRefusal, type McpRefusal } from "../core/src/mcp-refusal.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -203,15 +201,17 @@ export function toolSurface(
   // requiring `admin`, callers without admin don't see it at all — the AI
   // never knows it could mint child tokens, eliminating that escalation
   // vector by listing.
-  const visibleTools = mcpTools.filter((t) =>
-    hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t)),
-  );
+  const tagScoped = auth.scoped_tags != null;
+  const isMember = auth.member === true;
+  const visibleTools = mcpTools.filter((t) => {
+    if (!hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t))) return false;
+    // T-573: update-vault is unscoped, non-member admin only (never listed for read, write, tag-scoped, or members).
+    if (t.name === "update-vault" && (tagScoped || isMember)) return false;
+    return true;
+  });
 
-  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). Whether it may set
-  // the vault's description now (toolAnnotations' `describes`): never with a tag scope; a writer while there is none.
-  const tagScoped = (auth.scoped_tags?.length ?? 0) > 0;
+  // The caller's level here: `attachment-url` uploads for a writer and only downloads for a reader (mcp-annotations.ts BY_LEVEL).
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") && !tagScoped ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  const describes = !tagScoped && (level === "admin" || (level === "write" && writeMaySetVaultDescription(readVaultConfig(vaultName)?.description, "a description", { member: auth.member === true })));
   // The level that decides what is listed (a tag-scoped admin sees manage-keys): what an unknown tool's refusal says
   // the caller has (T-476), so it never tells an admin to ask for admin.
   const listed = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
@@ -229,7 +229,7 @@ export function toolSurface(
     // file-transfer extension).
     list: async (meta?: unknown) => [
       ...visibleTools.map((t) => {
-        const annotations = toolAnnotations(t.name, level, describes); // T-456: a client can tell a read from a change (mcp-annotations.ts)
+        const annotations = toolAnnotations(t.name, level); // T-456: a client can tell a read from a change (mcp-annotations.ts)
         return {
           name: t.name,
           title: annotations.title,

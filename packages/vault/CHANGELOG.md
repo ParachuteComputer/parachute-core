@@ -30,6 +30,15 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   compact-state sample is one query. On a synthetic 15,000-record, 750 MB vault an unscoped run takes 0.6 s (was 4.0 s)
   and a scoped run 0.2 s (was 3.6 s). Findings are unchanged, except that a scoped run's `dead_tag_metadata_reference`
   may quote a different live tag as its example.
+- **`vault-info` only reads; an admin sets the description with `update-vault` (T-573).** ChatGPT's directory review
+  flagged `vault-info` (marked not destructive, yet it set the description every AI connection is handed). No tool now
+  both reads and writes. `vault-info` takes no `description` and is read-only at every level; a call that passes one
+  is refused (`invalid_query`) and pointed at `update-vault`. `update-vault {description: string | null}` (title
+  "Update vault"; destructive, idempotent) is listed and callable only for an admin connection with no tag scope.
+  Write may no longer set a missing description, on MCP or on REST `PATCH /api/vault` (`writeMaySetVaultDescription`
+  is gone). A starter description an earlier release stored, which says to use `vault-info { description }`, is served
+  in today's wording. `parachute-vault create --description <text>` sets one at creation, and the account door's
+  `create-vault` takes an optional `description` (it refuses, 409, if the installed vault module drops it).
 - **Every MCP tool has a title, and the record tools link their docs (T-573).** Claude's connector directory asked for
   both. `tools/list` sends a plain name for each tool twice: `annotations.title` and the top-level `title` (MCP
   2025-06-18), e.g. "Query records", "Vault info", "Query notes (deprecated)"; an applet's `open-<id>` tool uses the
@@ -205,11 +214,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   make, nothing that binds the person's records: `required`, `strict`, a `default` or a new index only where every
   record of the type is the caller's; never `published` or a `_` name), add values to a field's `enum` (every old value kept), give a type a
   description it lacks, and make a plain tag some record carries into a type (`kind: "type"`, no fields in that call).
-  It may set the vault's description (MCP `vault-info {description}`, REST `PATCH /api/vault`) while the vault has
-  none or only its starter text. Removing or changing a field, changing its kind, dropping an `enum` value, replacing
+  It could also set a missing vault description, until T-573 (above) made the description admin-only. Removing or changing a field, changing its kind, dropping an `enum` value, replacing
   a description, parents, relationships, rename, merge, delete, prune and migrate stay admin; a refused kind change says
-  how to correct one. `PUT /api/tags/:name` stays admin. `vault-info` is no longer read-only for a writer in its MCP
-  annotations (a tag-scoped key's still is). Contract: `docs/contracts/write-defines-types.md`; pinned by
+  how to correct one. `PUT /api/tags/:name` stays admin. Contract: `docs/contracts/write-defines-types.md`; pinned by
   `contracts/suites/door/grow.test.ts` on both doors.
 - **The brief's Shape block says a new type's first record sets each field's kind, and that `manage-types` adds a
   field or a status value (T-476).** Paid for in the 800-token budget by the coordinates block no longer repeating the
