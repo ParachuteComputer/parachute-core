@@ -24,6 +24,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   its type's fields either (only `guide` itself was kept out).
 
 ### Changed
+- **doctor finishes on a large vault (T-624).** It timed out on a 14,500-record, 750 MB vault: each indexed field
+  scanned every record, a tag-scoped run looked up each note's tags with its own query, and the compact-state check ran
+  200 queries. The per-note checks now share one pass over `notes`, scope loads in batched `note_tags` queries, and the
+  compact-state sample is one query. On a synthetic 15,000-record, 750 MB vault an unscoped run takes 0.6 s (was 4.0 s)
+  and a scoped run 0.2 s (was 3.6 s). Findings are unchanged, except that a scoped run's `dead_tag_metadata_reference`
+  may quote a different live tag as its example.
 - **Every MCP tool has a title, and the record tools link their docs (T-573).** Claude's connector directory asked for
   both. `tools/list` sends a plain name for each tool twice: `annotations.title` and the top-level `title` (MCP
   2025-06-18), e.g. "Query records", "Vault info", "Query notes (deprecated)"; an applet's `open-<id>` tool uses the
