@@ -29,6 +29,19 @@ const testDir = join(
   tmpdir(),
   `vault-routing-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
+// Save what this file overrides so afterAll can hand it back: a later file in the
+// same `bun test` process otherwise inherits a PARACHUTE_HOME this file deletes.
+const prevEnv = {
+  PARACHUTE_HOME: process.env.PARACHUTE_HOME,
+  PARACHUTE_HUB_ORIGIN: process.env.PARACHUTE_HUB_ORIGIN,
+  PARACHUTE_HUB_JWKS_ORIGIN: process.env.PARACHUTE_HUB_JWKS_ORIGIN,
+};
+function restoreEnv(saved: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
 process.env.PARACHUTE_HOME = testDir;
 
 // Dynamic import after env override so modules pick up the tmp dir.
@@ -191,8 +204,8 @@ beforeEach(() => {
 afterAll(() => {
   clearVaultStoreCache();
   hubServer?.stop(true);
-  delete process.env.PARACHUTE_HUB_ORIGIN;
-  delete process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+  // Hand the next file in this process back the env it had, before the dir goes.
+  restoreEnv(prevEnv);
   if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
 });
 

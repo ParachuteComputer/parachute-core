@@ -26,6 +26,19 @@ const testDir = join(
   tmpdir(),
   `vault-triggers-api-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
+// Save what this file overrides so afterAll can hand it back: a later file in the
+// same `bun test` process otherwise inherits a PARACHUTE_HOME this file deletes.
+const prevEnv = {
+  PARACHUTE_HOME: process.env.PARACHUTE_HOME,
+  PARACHUTE_HUB_ORIGIN: process.env.PARACHUTE_HUB_ORIGIN,
+  PARACHUTE_HUB_JWKS_ORIGIN: process.env.PARACHUTE_HUB_JWKS_ORIGIN,
+};
+function restoreEnv(saved: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
 process.env.PARACHUTE_HOME = testDir;
 
 const { route } = await import("./routing.ts");
@@ -161,8 +174,8 @@ afterAll(() => {
   clearVaultStoreCache();
   hubServer?.stop(true);
   webhookServer?.stop(true);
-  delete process.env.PARACHUTE_HUB_ORIGIN;
-  delete process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+  // Hand the next file in this process back the env it had, before the dir goes.
+  restoreEnv(prevEnv);
   if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
 });
 
