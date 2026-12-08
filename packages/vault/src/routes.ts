@@ -110,7 +110,7 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
-import { skillRelabel } from "../core/src/skills.ts";
+import { isSkillTags, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
 import { findTokensReferencingTag } from "./token-store.ts";
 
 /**
@@ -1621,6 +1621,7 @@ async function handleNotesBase(
     PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
+    if (e && e.code === "SKILL_NEEDS_ADMIN") return conflictResponse(e)!;
     throw e;
   }
 }
@@ -1638,6 +1639,7 @@ async function handleNotesInner(
   const url = new URL(req.url);
   const method = req.method;
   const db = store.db;
+  const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
 
   // ---- Collection routes (no ID in path) ----
   if (subpath === "") {
@@ -2751,6 +2753,7 @@ async function handleNotesInner(
             ...linkOptFor(db, tagScope),
             actor: writeCtx.actor,
             via: writeCtx.via,
+            skillAuthority: callerSkillAuthority,
           });
         }
 
@@ -2763,11 +2766,11 @@ async function handleNotesInner(
         }
 
         if (incomingTags.length > 0) {
-          await store.tagNote(result.id, incomingTags);
+          await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority });
           // Redundant with the outer batch loop's applySchemaDefaults (this
           // note isn't in `noMutateIds` — only "ignore" hits are), but harmless
           // (idempotent) — kept so the update/replace branch is self-contained.
-          await applySchemaDefaults(store, db, [result.id], incomingTags);
+          await applySchemaDefaults(store, db, [result.id], incomingTags, callerSkillAuthority);
         }
 
         if (item.links) {
@@ -2839,6 +2842,7 @@ async function handleNotesInner(
               // Write-attribution (vault#298) — REST batch create.
               actor: writeCtx.actor,
               via: writeCtx.via,
+              skillAuthority: callerSkillAuthority,
             });
           } catch (err: any) {
             // Race backstop (vault#555): a concurrent writer's INSERT
@@ -2967,7 +2971,7 @@ async function handleNotesInner(
         // backfills defaults of the note's other tags, hidden ones included.
         if (tagScope.raw !== null && existedMap.get(note.id) === true) continue;
         if (note.tags?.length) {
-          for (const id of await applySchemaDefaults(store, db, [note.id], note.tags)) {
+          for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
             mutatedIds.add(id);
           }
         }
@@ -3135,6 +3139,7 @@ async function handleNotesInner(
             transcribe_status: "pending" as const,
             transcribe_requested_at: new Date().toISOString(),
             transcribe_origin: (explicitOptIn ? "legacy" : "auto") as "legacy" | "auto",
+            ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
             ...(validSegment ? { segment_index: segIdx } : {}),
           }
         : transcribeUnavailable
@@ -3153,7 +3158,7 @@ async function handleNotesInner(
           : undefined;
       if (transcribeUnavailable) warnNoTranscriptionProvider();
 
-      const attachment = await store.addAttachment(note.id, body.path, body.mimeType, attMeta);
+      const attachment = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
 
       if (explicitOptIn) {
         const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
@@ -3161,6 +3166,7 @@ async function handleNotesInner(
           await store.updateNote(note.id, {
             metadata: { ...noteMeta, transcribe_stub: true },
             skipUpdatedAt: true,
+            skillAuthority: callerSkillAuthority,
           });
         }
       }
@@ -3187,7 +3193,7 @@ async function handleNotesInner(
       if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
-      const result = await store.deleteAttachment(note.id, attId);
+      const result = await store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority });
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
       // Unlink the storage file only if no other attachment still references
       // the same path. Best-effort: the row is already gone, so a missing
@@ -3232,7 +3238,7 @@ async function handleNotesInner(
     if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
-    return handleRetryTranscription(store, note, vault);
+    return handleRetryTranscription(store, note, vault, callerSkillAuthority);
   }
 
   const verMatch = sub.match(/^\/versions\/([^/]+)$/);
@@ -3269,7 +3275,7 @@ async function handleNotesInner(
         return json({ versions: versions.map(row => projectHistoryProvenance(projectHistoryRow(row), tagScope.allowed !== null)), total });
       }
       if (method === "DELETE") {
-        const result = await store.eraseNoteHistory(id);
+        const result = await store.eraseNoteHistory(id, { skillAuthority: callerSkillAuthority });
         return json({ erased: true, id, versions_deleted: result.versionsDeleted, blobs_deleted: result.blobsDeleted });
       }
     } else if (importMatch && method === "GET") {
@@ -3318,6 +3324,7 @@ async function handleNotesInner(
         const restored = await store.restoreNoteVersion(id, storageIndex, {
           actor: writeCtx.actor, via: writeCtx.via,
           ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
+          skillAuthority: callerSkillAuthority,
         });
         let validated: any = attachValidationStatus(store, db, restored, buildExpandVisibility(tagScope.allowed, tagScope.raw));
         validated = scrubNoteTagsByScope(validated, tagScope.allowed, tagScope.raw);
@@ -3483,6 +3490,7 @@ async function handleNotesInner(
             // Write-attribution (vault#298) — REST upsert-create branch.
             actor: writeCtx.actor,
             via: writeCtx.via,
+            skillAuthority: callerSkillAuthority,
           };
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
@@ -3492,9 +3500,9 @@ async function handleNotesInner(
             metadata: createOpts.metadata,
             defaultTags: createOpts.tags,
           }, tagScope);
-          const created = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope) });
+          const created = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
           if (tagsArr.length > 0) {
-            await applySchemaDefaults(store, db, [created.id], tagsArr);
+            await applySchemaDefaults(store, db, [created.id], tagsArr, callerSkillAuthority);
           }
           // vault#321 F2 — apply `links.add` on the create branch.
           // MCP's create-on-missing branch already did this
@@ -3860,7 +3868,7 @@ async function handleNotesInner(
         // `skipUpdatedAt` isn't set, so this still issues a real UPDATE.
         updates.actor = writeCtx.actor;
         updates.via = writeCtx.via;
-        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), maySkills: writeCtx.maySkills === true });
+        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
       }
 
       // --- Remove links (after core UPDATE; conflict would have thrown already) ---
@@ -3870,11 +3878,11 @@ async function handleNotesInner(
 
       // Tags
       if (body.tags?.add?.length) {
-        await store.tagNote(note.id, body.tags.add);
-        await applySchemaDefaults(store, db, [note.id], body.tags.add);
+        await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority });
+        await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
       }
       if (body.tags?.remove?.length) {
-        await store.untagNote(note.id, body.tags.remove);
+        await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority });
       }
 
       // Add links. `unresolved_link` / `ambiguous_link` warnings (vault#555,
@@ -3998,10 +4006,10 @@ async function handleNotesInner(
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
     if (erase === "true") {
-      const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via });
+      const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
       return json({ deleted: true, id: note.id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
     }
-    await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via });
+    await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
     return json({ deleted: true, id: note.id });
   }
 
@@ -5339,13 +5347,14 @@ async function handleRetryTranscription(
   store: Store,
   note: Note,
   vault: string,
+  skillAuthority: SkillAuthority,
 ): Promise<Response> {
   const meta = (note.metadata as Record<string, unknown> | undefined) ?? {};
 
   // Legacy in-body memo: no `transcript_status` frontmatter. The note owns
   // the failed audio attachment directly; there's no sibling transcript note.
   if (typeof meta.transcript_status !== "string") {
-    return handleRetryLegacyInBody(store, note, vault);
+    return handleRetryLegacyInBody(store, note, vault, skillAuthority);
   }
 
   if (meta.transcript_status !== "failed") {
@@ -5405,11 +5414,14 @@ async function handleRetryTranscription(
   attMeta.transcribe_status = "pending";
   attMeta.transcribe_requested_at = new Date().toISOString();
   attMeta.transcribe_origin = "auto";
+  // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
+  if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+  else delete attMeta.transcribe_skill_authority;
   delete attMeta.transcribe_backoff_until;
   delete attMeta.transcribe_error;
   delete attMeta.transcribe_error_code;
   delete attMeta.transcribe_attempts;
-  await store.setAttachmentMetadata(attachment.id, attMeta);
+  await store.setAttachmentMetadata(attachment.id, attMeta, { skillAuthority });
 
   // Kick the worker for an event-driven re-run (no 30s sweep wait). The
   // worker re-reads the row + processes immediately. If the worker isn't
@@ -5462,6 +5474,7 @@ async function handleRetryLegacyInBody(
   store: Store,
   note: Note,
   vault: string,
+  skillAuthority: SkillAuthority,
 ): Promise<Response> {
   const attachments = await store.getAttachments(note.id);
   const failed = attachments.find((a) => {
@@ -5504,11 +5517,14 @@ async function handleRetryLegacyInBody(
   attMeta.transcribe_status = "pending";
   attMeta.transcribe_requested_at = new Date().toISOString();
   attMeta.transcribe_origin = "legacy";
+  // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
+  if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+  else delete attMeta.transcribe_skill_authority;
   delete attMeta.transcribe_backoff_until;
   delete attMeta.transcribe_error;
   delete attMeta.transcribe_error_code;
   delete attMeta.transcribe_attempts;
-  await store.setAttachmentMetadata(failed.id, attMeta);
+  await store.setAttachmentMetadata(failed.id, attMeta, { skillAuthority });
 
   // Re-arm the stub on the note. The worker's legacy success path gates on
   // `transcribe_stub === true` and CLEARED it when it wrote the failure
@@ -5528,12 +5544,16 @@ async function handleRetryLegacyInBody(
     ...((current.metadata as Record<string, unknown> | undefined) ?? {}),
     transcribe_stub: true,
   });
+  // T-641: a skill's body never takes a transcript (the worker skips it; the words stay on the attachment), so its
+  // stub is not re-armed: nothing would clear it.
+  const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
   try {
-    try {
+    if (!isSkill) try {
       await store.updateNote(note.id, {
         metadata: restampStub(note),
         skipUpdatedAt: true,
         if_updated_at: note.updatedAt,
+        skillAuthority,
       });
     } catch (err: any) {
       if (!err || err.code !== "CONFLICT") throw err;
@@ -5549,6 +5569,7 @@ async function handleRetryLegacyInBody(
         metadata: restampStub(fresh),
         skipUpdatedAt: true,
         if_updated_at: fresh.updatedAt,
+        skillAuthority,
       });
     }
   } catch (err: any) {

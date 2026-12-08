@@ -318,6 +318,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           ...update,
           skipUpdatedAt: true,
           if_updated_at: note.updatedAt,
+          skillAuthority: "caller-may-not",
         });
         return;
       } catch (err: any) {
@@ -338,6 +339,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           ...reUpdate,
           skipUpdatedAt: true,
           if_updated_at: fresh.updatedAt,
+          skillAuthority: "caller-may-not",
         });
         return;
       } catch (err: any) {
@@ -361,6 +363,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       await store.updateNote(latest.id, {
         ...finalUpdate,
         skipUpdatedAt: true,
+        skillAuthority: "caller-may-not",
       });
     } catch (err) {
       logger.error(`[transcribe] ${op}: failed to apply to note ${noteId}:`, err);
@@ -500,6 +503,29 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // vs. the legacy stub-patching path (Lens flow). Auto-write notes also
     // surface failures so the user can retry from the transcript note.
     const isAutoOrigin = meta.transcribe_origin === "auto";
+    // T-641: the uploader's skill standing, stamped on the attachment by the door at upload (never from the caller's
+    // body). It governs this attachment's own status writes; note body writes above always pass "caller-may-not", so a
+    // recording never writes into a skill's instructions.
+    const attSkillAuthority = meta.transcribe_skill_authority === "caller-may" ? "caller-may" as const : "caller-may-not" as const;
+    // A recording on a skill from someone without skill standing (attached before T-641, or before the record became
+    // a skill) is not transcribed: mark it failed so it leaves the pending queue (the sweep reads the oldest 50) and
+    // the provider is never called for it. This one status write is the server recording its own refusal, so it goes
+    // below the door; an admin's retry re-arms it with the admin's standing.
+    if (attSkillAuthority === "caller-may-not") {
+      const owner = await store.getNote(fresh.noteId);
+      if (owner && isSkillTags(owner.tags, skillTypeNames(store.db))) {
+        const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+        await store.setAttachmentMetadata(attachment.id, {
+          ...meta,
+          transcribe_status: "failed",
+          transcribe_error: why,
+          transcribe_error_code: "skill_needs_admin",
+        }, { skillAuthority: "owner-below-door" });
+        // As every auto failure: a failed transcript note, which is where a retry starts from (and keeps it auto).
+        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined);
+        return;
+      }
+    }
     // Voice W2: when this attachment is one segment of a longer recording
     // (client-set `segment_index`), the legacy in-body path targets this
     // part's markers instead of the bare ones. Undefined for un-segmented
@@ -522,7 +548,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         ...meta,
         transcribe_status: "failed",
         transcribe_error: "audio file not found",
-      });
+      }, { skillAuthority: attSkillAuthority });
       if (isAutoOrigin) {
         await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined);
       } else {
@@ -585,7 +611,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
           ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
-        });
+        }, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
           await writeFailureTranscriptNote(store, attachment, errMsg, apiErr?.code, undefined);
         } else {
@@ -609,7 +635,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         transcribe_attempts: nextAttempts,
         transcribe_backoff_until: backoffUntil,
         transcribe_error: errMsg,
-      });
+      }, { skillAuthority: attSkillAuthority });
       return;
     }
 
@@ -706,7 +732,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
-    await store.setAttachmentMetadata(attachment.id, doneMeta);
+    await store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
 
     // Retention: drop the file but keep the row so the transcript stays
     // addressable. "until_transcribed" and "never" both unlink on success.

@@ -11,8 +11,11 @@
  * connections: admin, which the owner may have given to someone who runs the vault with them.
  *
  * Pure: no door imports, so a box and the cloud door hold the same rule. The write check runs in the engine's one
- * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. The tag ops that
- * could turn records into skills or back (rename, merge, delete a type) already need admin at both doors.
+ * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. Under it, every
+ * store write that can make, change or remove a record, its tags, versions or files takes a required `skillAuthority`
+ * (T-641, below), so a path that skips the door's check (delete, forget, restore, attachments, triggers, transcription)
+ * is refused in the store. The tag ops that could turn records into skills or back (rename, merge, delete a type)
+ * need admin at both doors and are checked there, not in the store.
  *
  * A record whose path lies under another skill record's path is a file of that skill (`Skills/brand/voice`, a `voice.md`
  * beside `Skills/brand`'s SKILL.md), so a skill's files are skill records too and the one type check covers them.
@@ -41,6 +44,30 @@ export class SkillWriteError extends Error {
     super(`Only an admin key can ${what}: ${WHY}.`);
     this.name = "SkillWriteError";
   }
+}
+
+/**
+ * Caller standing for mutating skill records (T-641, K0). Required — with NO default — on every `Store` method that
+ * creates, updates, deletes, forgets, erases history, tags/untags, restores a version, or adds/removes/edits an
+ * attachment on a record, so TypeScript forces every call site to choose explicitly:
+ * - `"caller-may"` — caller holds unscoped `admin` (may create/edit/delete/attach/restore/tag skills).
+ * - `"caller-may-not"` — caller is write-only, shared-vault member, tag-scoped, or a background worker/trigger
+ *   acting on untrusted input (any mutation touching a skill record or adding a skill type/tag is refused).
+ * - `"owner-below-door"` — explicit server-side owner operations below the door: seed packs, imports, backup restore, CLI.
+ */
+export type SkillAuthority = "caller-may" | "caller-may-not" | "owner-below-door";
+
+/**
+ * Does `authority` permit mutating a skill record? Only `"caller-may"` or `"owner-below-door"`.
+ * Accepts `undefined` at runtime so untyped callers that omit the parameter fail closed.
+ */
+export function allowsSkillWrite(authority: SkillAuthority | undefined): boolean {
+  return authority === "caller-may" || authority === "owner-below-door";
+}
+
+/** Map a door's boolean `maySkills` standing into a caller `SkillAuthority`. */
+export function skillAuthorityFromMay(maySkills: boolean | undefined): "caller-may" | "caller-may-not" {
+  return maySkills === true ? "caller-may" : "caller-may-not";
 }
 
 /**

@@ -57,7 +57,7 @@ test("v31 migration backfills deleted and live history once and preserves bodies
   db.query("UPDATE history_compact_state SET refused=1").run();
   initSchema(db);
   expect(state(n.id)?.refused).toBe(1);
-  await store.eraseNoteHistory(n.id);
+  await store.eraseNoteHistory(n.id, { skillAuthority: "caller-may" });
   expect(state(n.id)).toBeNull();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });

@@ -49,7 +49,7 @@ import { keyLevelOnVault, levelSatisfies } from "./key-level.ts";
 import type { KeyClaim } from "./keys.ts";
 import { inviteToVault, nameOnVault, openInvites, takeBackInvite } from "./share-invites.ts";
 import { getUserById, isHubAdmin, vaultVerbsForUserVault } from "./users.ts";
-import { sharedWith, wordsFor } from "./vault-words.ts";
+import { ownsShared, sharedWith, wordsFor } from "./vault-words.ts";
 
 /** Hub account sentinel — account ≡ box. */
 export const HUB_ACCOUNT_ID = "self";
@@ -299,7 +299,9 @@ export function briefRows(ctx: AccountToolContext, coverage: Coverage = resolveC
   const rows = coverage.vaults.flatMap((v) => {
     const level = keyLevelOnVault(ctx.db, ctx.principal, v.name);
     if (level === null) return [];
-    return [{ name: v.name, level, ...sharedWith(ctx.db, ctx.principal.userId, v.name, now), for: words.get(v.name)?.for ?? null }];
+    const s = sharedWith(ctx.db, ctx.principal.userId, v.name, now);
+    // T-641: a shared vault is theirs only while nobody else there may write its skills (vault-words.ts ownsShared).
+    return [{ name: v.name, level, ...s, owned: !s.shared || ownsShared(ctx.db, ctx.principal.userId, v.name, now), for: words.get(v.name)?.for ?? null }];
   });
   const hint = [...words].find(([, w]) => w.main)?.[0] ?? null;
   const main = mainOf(rows, hint);

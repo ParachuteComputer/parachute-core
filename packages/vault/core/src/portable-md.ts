@@ -2679,7 +2679,7 @@ async function importVaultReplay(
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE });
       if (batch.length === 0) break;
       for (const note of batch) {
-        await store.deleteNote(note.id, { captureHistory: false });
+        await store.deleteNote(note.id, { captureHistory: false, skillAuthority: "owner-below-door" });
         stats.notes_wiped++;
       }
       // A retry into a half-imported vault wipes thousands of notes: chunk it too.
@@ -3025,13 +3025,14 @@ async function importVaultReplay(
         ...(path !== undefined ? { path } : {}),
         ...(metadata ? { metadata } : {}),
         extension,
+        skillAuthority: "owner-below-door",
       });
       // Tags: delete existing, re-tag with imported set.
       if (existing.tags && existing.tags.length > 0) {
-        await store.untagNote(id, existing.tags);
+        await store.untagNote(id, existing.tags, { skillAuthority: "owner-below-door" });
       }
       if (tags && tags.length > 0) {
-        await store.tagNote(id, tags);
+        await store.tagNote(id, tags, { skillAuthority: "owner-below-door" });
       }
       stats.notes_updated++;
     } else {
@@ -3045,6 +3046,7 @@ async function importVaultReplay(
         // Step 6's syncAllWikilinks resolves every note once all exist; doing
         // it here too misses on each forward reference (T-318).
         deferWikilinkSync: true,
+        skillAuthority: "owner-below-door",
       });
       stats.notes_created++;
     }
@@ -3053,7 +3055,7 @@ async function importVaultReplay(
     //      updated_at (may differ if the note was edited).
     //   2. update path bumped updated_at to now(); we want to peg it back to
     //      the exported value.
-    await store.restoreNoteTimestamps(id, created_at, updated_at);
+    await store.restoreNoteTimestamps(id, created_at, updated_at, { skillAuthority: "owner-below-door" });
   }
 
   // 3b. Drain remaining sidecars (vault#330 S2). Any entry still in
@@ -3133,6 +3135,7 @@ async function importVaultReplay(
         att.path,
         att.mime_type,
         att.metadata,
+        { skillAuthority: "owner-below-door" },
       );
 
       // File copy: from sidecar to assetsDir. Source uses the EXPORTED

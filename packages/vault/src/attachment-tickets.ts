@@ -17,7 +17,7 @@
  */
 
 import { getGrant, grantState } from "../core/src/grants.ts";
-import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync } from "fs";
+import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSync } from "fs";
 import { join, normalize } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
 import type { AttachmentTicket, AttachmentTicketProvider } from "../core/src/attachment/tickets.ts";
@@ -275,7 +275,15 @@ async function handleUploadSpend(
     );
   }
 
-  const attachment = await storeTicketUpload(ticket, buffer, vaultName, store);
+  let attachment: Attachment;
+  try {
+    attachment = await storeTicketUpload(ticket, buffer, vaultName, store);
+  } catch (e: any) {
+    if (e && e.code === "SKILL_NEEDS_ADMIN") {
+      return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+    }
+    throw e;
+  }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
   // attach) — the spend response is the attachment row itself, so the
@@ -376,6 +384,7 @@ export async function storeTicketUpload(
   // vault#643 — same honesty as the REST path: enabled-but-unconfigured is a
   // misconfiguration, not a silent no-op.
   const transcribeUnavailable = !explicitOptIn && autoDecision.kind === "unavailable";
+  const skillAuthority = ticket.skillAuthority ?? "caller-may-not";
   const attMeta: Record<string, unknown> = {
     original_name: originalName,
     size: bytes.length,
@@ -384,6 +393,7 @@ export async function storeTicketUpload(
     attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = explicitOptIn ? "legacy" : "auto";
+    if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     // Per-segment slots (voice W2) — already validated at mint (the ticket
     // only carries `segmentIndex` when it passed the integer->=0 check), so
     // just thread it through onto the attachment row's metadata.
@@ -405,7 +415,13 @@ export async function storeTicketUpload(
     warnNoTranscriptionProvider();
   }
 
-  const attachment = await store.addAttachment(noteId, relativePath, mimeType, attMeta);
+  let attachment: Attachment;
+  try {
+    attachment = await store.addAttachment(noteId, relativePath, mimeType, attMeta, { skillAuthority });
+  } catch (err) {
+    try { unlinkSync(join(dir, filename)); } catch {}
+    throw err;
+  }
 
   if (explicitOptIn) {
     const note = await store.getNote(noteId);
@@ -415,6 +431,7 @@ export async function storeTicketUpload(
         await store.updateNote(noteId, {
           metadata: { ...noteMeta, transcribe_stub: true },
           skipUpdatedAt: true,
+          skillAuthority,
         });
       }
     }
