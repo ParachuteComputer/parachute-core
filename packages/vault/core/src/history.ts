@@ -663,10 +663,15 @@ export function historyStorageStats(db: Database) {
   const stats = { whole_blobs: 0, whole_bytes: 0, delta_blobs: 0, delta_bytes: 0, orphan_deltas: 0, unknown_encoding_blobs: 0 };
   if (!historyTablesPresent(db))
     return stats;
-  const groups = db.prepare("SELECT encoding, COUNT(*) AS n, COALESCE(SUM(byte_size),0) AS bytes FROM note_blobs GROUP BY encoding").all() as {
+  const groups = db.prepare(`SELECT d.encoding, COUNT(*) AS n, COALESCE(SUM(d.byte_size),0) AS bytes,
+    COALESCE(SUM(CASE WHEN d.encoding IN ('fossil-delta', 'fossil-delta-z')
+      AND (d.delta_of IS NULL OR NOT EXISTS (SELECT 1 FROM note_blobs b WHERE b.hash = d.delta_of AND ${wholeSql("b")}))
+      THEN 1 ELSE 0 END), 0) AS orphan_deltas
+    FROM note_blobs d GROUP BY d.encoding`).all() as {
     encoding: string | null;
     n: number;
     bytes: number;
+    orphan_deltas: number;
   }[];
   for (const g of groups) {
     if (isWhole(g.encoding)) {
@@ -676,14 +681,11 @@ export function historyStorageStats(db: Database) {
     else if (isDelta(g.encoding)) {
       stats.delta_blobs += g.n;
       stats.delta_bytes += g.bytes;
+      stats.orphan_deltas += g.orphan_deltas;
     }
     else
       stats.unknown_encoding_blobs += g.n;
   }
-  stats.orphan_deltas = (db.prepare(`SELECT COUNT(*) AS n FROM note_blobs d WHERE d.encoding IN ('fossil-delta', 'fossil-delta-z')
-  AND (d.delta_of IS NULL OR NOT EXISTS (SELECT 1 FROM note_blobs b WHERE b.hash = d.delta_of AND ${wholeSql("b")}))`).get() as {
-    n: number;
-  }).n;
   return stats;
 }
 export function topNotesByHistoryBytes(db: Database, limit: number): {

@@ -54,8 +54,14 @@
  *     `warning` over it. The report also carries `indexed_fields:
  *     {count, limit}` on unscoped runs.
  *
- *   The three 0.9.2 scans read every record's metadata once each (json_each);
- *   timed at 94k records, about 0.6 s and 0.5 s on a box.
+ * Performance (T-624): the per-note checks (`mixed_type_indexed_field`,
+ * `dead_tag_metadata_reference`, `mixed_type_field`, `declared_reference_gap`,
+ * `near_names`) share one streaming pass over `notes`, one JSON.parse per
+ * record. Before, each indexed field cost its own scan of every record. The
+ * history checks keep their queries in history.ts and read storage stats once.
+ * A tag-scoped run loads scope from `note_tags` in batched queries, not one
+ * query per note. On a synthetic 15,000-record, 750 MB vault (150,000
+ * versions, 60 indexed fields) a full run takes about 0.5 s; it took 3.6 s.
  *
  * Tag-scope (vault#552): pass `allowedTags` (the caller's EXPANDED
  * allowlist, e.g. from `expandTokenTagScope`) to restrict every finding to
@@ -65,29 +71,24 @@
  * out-of-scope activity.
  */
 
-import { historyTablesPresent, deletedHistoryStats, historyStorageStats, topNotesByHistoryBytes } from "./history.js";
-import { readCompactState, type CompactState } from "./history-compact-state.js";
 import { Database } from "bun:sqlite";
+import { historyTablesPresent, deletedHistoryStats, historyStorageStats, topNotesByHistoryBytes, readBlobContent, HistoryDeltaOrphanError } from "./history.js";
+import { readCompactStates, type CompactState } from "./history-compact-state.js";
 import { loadTagHierarchy, findHierarchyCycles, nearName } from "./tag-hierarchy.js";
-import { listIndexedFields, countIndexedFields, findUnusedIndexedFields, INDEXED_FIELD_LIMIT } from "./indexed-fields.js";
-import { pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import { loadSchemaConfig } from "./schema-defaults.js";
-import { readBlobContent, hashContent, HistoryDeltaOrphanError } from "./history.js";
-import { typeKindReport, KIND_SQL } from "./tag-kind.js";
+import { listIndexedFields, findUnusedIndexedFields, pruneOrphanedIndexedFields, INDEXED_FIELD_LIMIT, type IndexedField } from "./indexed-fields.js";
+import { tagKinds, typeKindReport } from "./tag-kind.js";
 import { pathTitle } from "./paths.js";
-import { computeDisplayTitle } from "./display-title.js";
-import { chunkForInClause } from "./sql-in.js";
+import { DISPLAY_TITLE_MAX_LEN, skipLeadingFrontmatter } from "./display-title.js";
+import { IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
 
-function scanCompactStateDrift(db: Database): DoctorFinding[] {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_compact_state'").get()) return [];
-  const sample = db.prepare("SELECT note_id,versions,stored,live FROM history_compact_state ORDER BY stored DESC LIMIT 200").all() as CompactState[];
-  const drift = sample.filter(row => {
-    const actual = readCompactState(db, row.note_id);
-    return !actual || actual.versions !== row.versions || actual.stored !== row.stored || actual.live !== row.live;
-  }).length;
-  return drift ? [{ type: "history_compact_state_drift", severity: "warning", subject: "history compaction scheduling hints",
-    detail: `${drift} of ${sample.length} sampled hint rows differ from history. Sample is bounded to the 200 largest hints; this is not a full audit.`,
-    remedy: "Investigate missed history-write refreshes. Self-hosted: history rebuild-state --vault <name>. Cloud: deploy a core-pin migration that rebuilds hints; no operator repair API. This scan does not repair them." }] : [];
+/**
+ * Stream rows via `stmt.iterate()` when the SQLite driver supports it (bun:sqlite),
+ * keeping peak RAM bounded; fall back to `stmt.all()` on minimal shims.
+ */
+function iterateRows<T>(stmt: ReturnType<Database["prepare"]>, ...params: unknown[]): Iterable<T> {
+  const s = stmt as unknown as { iterate?: (...args: unknown[]) => Iterable<T>; all: (...args: unknown[]) => T[] };
+  return typeof s.iterate === "function" ? s.iterate(...params) : s.all(...params);
 }
 
 export interface HistoryAuditPage {
@@ -108,9 +109,9 @@ export function auditHistoryBlobs(db: Database, after = "", maxBlobs = 100, budg
   const page: HistoryAuditPage = { checked: 0, corrupt: 0, examples: [], complete: true, next_after: null };
   if (!historyTablesPresent(db)) return page;
   const start = performance.now();
-  const rows = db.prepare("SELECT hash FROM note_blobs WHERE hash > ? ORDER BY hash LIMIT ?").all(after, maxBlobs + 1) as { hash: string }[];
+  const stmt = db.prepare("SELECT hash FROM note_blobs WHERE hash > ? ORDER BY hash LIMIT ?");
   let cursor = after;
-  for (const row of rows) {
+  for (const row of iterateRows<{ hash: string }>(stmt, after, maxBlobs + 1)) {
     if (page.checked >= maxBlobs || (page.checked > 0 && performance.now() - start >= budgetMs)) {
       page.complete = false;
       page.next_after = cursor;
@@ -118,8 +119,8 @@ export function auditHistoryBlobs(db: Database, after = "", maxBlobs = 100, budg
     }
     let damaged = false;
     try {
-      const body = readBlobContent(db, row.hash);
-      damaged = body === null || hashContent(body) !== row.hash;
+      // readBlobContent checks the body's hash against row.hash itself (identity_mismatch).
+      damaged = readBlobContent(db, row.hash) === null;
     } catch (error) {
       // Operational database failures must abort, not masquerade as corruption.
       if (!(error instanceof HistoryDeltaOrphanError)) throw error;
@@ -203,51 +204,245 @@ export interface DoctorScanOpts {
 /** Cap on exemplar note IDs embedded in a finding's `detail` (vault#552 — keep report bodies bounded). */
 const MAX_EXEMPLARS = 5;
 
-/**
- * Build a per-note in-scope predicate for a tag-scoped doctor run (vault#552
- * auth fold). A note is in-scope per `noteTagsInScope` (the server's
- * `noteWithinTagScope`, which applies the private-tags deny — vault#766),
- * else iff at least one of its tags is in `allowedTags`; an unscoped run (`allowedTags === null`) treats every note
- * as in-scope. Caches each note's tag lookup so repeated checks across scans
- * cost one query per note. Shared by the mixed-type-indexed-field and
- * dead-tag-metadata scans, both of which query notes vault-wide and must NOT
- * surface an out-of-scope note id (or count, or exemplar) to a scoped caller.
- */
-function makeNoteInScope(
+/** Threshold for using PK-indexed `IN (json_each(?))` vs streaming full scan of `notes` on scoped runs. */
+const SCOPED_INDEX_LOOKUP_LIMIT = 2000;
+
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+// ---------------------------------------------------------------------------
+// Tag facts the per-note scans need (the tags table is small; read it once).
+// ---------------------------------------------------------------------------
+
+interface DeclaredFieldInfo {
+  tag: string;
+  type?: string;
+  hasEnum?: boolean;
+}
+
+interface TagSnapshot {
+  allTags: Set<string>;
+  /** Types (effective kind, `tag-kind.ts`) within `allowedTags` when scoped, in `tags` row order. */
+  allowedTypeNames: Set<string>;
+  /** Keys declared as an enum on ANY tag's schema (vault#570), vault-wide. */
+  enumFieldKeys: Set<string>;
+  declared: Map<string, DeclaredFieldInfo[]>;
+}
+
+function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnapshot {
+  const kinds = tagKinds(db);
+  const allowedTypeNames = new Set<string>();
+  for (const [name, kind] of kinds) {
+    if (kind === "type" && (!allowedTags || allowedTags.has(name))) allowedTypeNames.add(name);
+  }
+  // Schema-declared enum fields (vault#570): a metadata key declared as an enum on ANY tag's schema is a closed,
+  // schema-governed vocabulary, skipped by the dead-tag heuristic (see the module doc comment above).
+  const enumFieldKeys = new Set<string>();
+  for (const fields of loadSchemaConfig(db).tagToFields.values()) {
+    for (const [key, spec] of Object.entries(fields)) {
+      if (Array.isArray(spec.enum) && spec.enum.length > 0) enumFieldKeys.add(key);
+    }
+  }
+  return { allTags: new Set(kinds.keys()), allowedTypeNames, enumFieldKeys, declared: declaredFields(db, allowedTags) };
+}
+
+/** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
+function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, { tag: string; type?: string; hasEnum?: boolean }[]> {
+  const out = new Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>();
+  const rows = db.prepare("SELECT name, fields FROM tags WHERE fields IS NOT NULL").all() as { name: string; fields: string }[];
+  for (const r of rows) {
+    if (allowedTags && !allowedTags.has(r.name)) continue;
+    let fields: unknown;
+    try { fields = JSON.parse(r.fields); } catch { continue; }
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) continue;
+    for (const [k, spec] of Object.entries(fields as Record<string, any>)) {
+      const list = out.get(k) ?? [];
+      list.push({
+        tag: r.name,
+        type: typeof spec?.type === "string" ? spec.type : undefined,
+        ...(Array.isArray(spec?.enum) && spec.enum.length > 0 ? { hasEnum: true } : {}),
+      });
+      out.set(k, list);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Batched scope + type membership loader (zero N+1 queries on note_tags).
+// ---------------------------------------------------------------------------
+
+interface ScopeAndTypes {
+  /** Null when unscoped; otherwise exact set of in-scope note IDs (or null if `admitsUntagged` is true). */
+  generalScopeSet: Set<string> | null;
+  /** Exact predicate for general scans when `admitsUntagged` is true (uncommon test predicates). */
+  generalScopeFn: ((id: string) => boolean) | null;
+  /** Null when unscoped; otherwise exact set of note IDs visible to field-shape scans. */
+  fieldShapesScopeSet: Set<string> | null;
+  /** Per-note allowed `type` tags (kind === 'type' and within `allowedTags`). */
+  noteTypes: Map<string, string[]>;
+  /** Tag -> note count (all tags on unscoped runs; allowed types within fieldShapesScope on scoped runs). */
+  tagCounts: Map<string, number>;
+}
+
+function loadScopeAndTypes(
   db: Database,
   allowedTags: Set<string> | null,
-  noteTagsInScope?: (tags: string[]) => boolean,
-): (id: string) => boolean {
-  if (!allowedTags) return () => true;
-  const admit = noteTagsInScope ?? ((tags: string[]) => tags.some((t) => allowedTags.has(t)));
-  const cache = new Map<string, boolean>();
-  return (id: string): boolean => {
-    const cached = cache.get(id);
-    if (cached !== undefined) return cached;
-    const tags = (db.query("SELECT tag_name FROM note_tags WHERE note_id = ?").all(id) as { tag_name: string }[]).map((r) => r.tag_name);
-    const inScope = admit(tags);
-    cache.set(id, inScope);
-    return inScope;
+  noteTagsInScope: ((tags: string[]) => boolean) | undefined,
+  allowedTypeNames: Set<string>,
+): ScopeAndTypes {
+  const noteTypes = new Map<string, string[]>();
+  const tagCounts = new Map<string, number>();
+
+  if (allowedTags === null) {
+    for (const r of iterateRows<{ name: string; n: number }>(
+      db.prepare("SELECT tag_name AS name, COUNT(*) AS n FROM note_tags GROUP BY tag_name"),
+    )) {
+      tagCounts.set(r.name, r.n);
+    }
+    if (allowedTypeNames.size > 0) {
+      const stmt = db.prepare(`SELECT note_id, tag_name FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+      for (const r of iterateRows<{ note_id: string; tag_name: string }>(stmt, jsonEachParam([...allowedTypeNames]))) {
+        let list = noteTypes.get(r.note_id);
+        if (!list) noteTypes.set(r.note_id, (list = []));
+        list.push(r.tag_name);
+      }
+    }
+    return { generalScopeSet: null, generalScopeFn: null, fieldShapesScopeSet: null, noteTypes, tagCounts };
+  }
+
+  const admitsUntagged = noteTagsInScope ? noteTagsInScope([]) : false;
+  const fieldShapesScopeSet = new Set<string>();
+
+  if (allowedTags.size === 0 && !admitsUntagged) {
+    return { generalScopeSet: fieldShapesScopeSet, generalScopeFn: null, fieldShapesScopeSet, noteTypes, tagCounts };
+  }
+
+  if (!noteTagsInScope) {
+    // Default scoped rule: a note is in-scope iff it carries at least one tag in `allowedTags`.
+    const allowedParam = jsonEachParam([...allowedTags]);
+    const stmt = db.prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+    for (const r of iterateRows<{ note_id: string }>(stmt, allowedParam)) {
+      fieldShapesScopeSet.add(r.note_id);
+    }
+    if (allowedTypeNames.size > 0 && fieldShapesScopeSet.size > 0) {
+      const typeStmt = db.prepare(`SELECT note_id, tag_name FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+      for (const r of iterateRows<{ note_id: string; tag_name: string }>(typeStmt, jsonEachParam([...allowedTypeNames]))) {
+        if (!fieldShapesScopeSet.has(r.note_id)) continue;
+        let list = noteTypes.get(r.note_id);
+        if (!list) noteTypes.set(r.note_id, (list = []));
+        list.push(r.tag_name);
+        tagCounts.set(r.tag_name, (tagCounts.get(r.tag_name) ?? 0) + 1);
+      }
+    }
+    return {
+      generalScopeSet: fieldShapesScopeSet,
+      generalScopeFn: null,
+      fieldShapesScopeSet,
+      noteTypes,
+      tagCounts,
+    };
+  }
+
+  // Custom `noteTagsInScope` predicate (e.g. private-tags deny in server layer).
+  const tagsByNote = new Map<string, string[]>();
+  if (!admitsUntagged) {
+    // Production path (`noteWithinTagScope`): untagged notes are never admitted, so
+    // only fetch full tag sets for candidate notes carrying at least one allowed tag.
+    if (allowedTags.size > 0) {
+      const stmt = db.prepare(
+        `SELECT nt.note_id, nt.tag_name FROM note_tags nt
+         WHERE nt.note_id IN (SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`,
+      );
+      for (const r of iterateRows<{ note_id: string; tag_name: string }>(stmt, jsonEachParam([...allowedTags]))) {
+        let list = tagsByNote.get(r.note_id);
+        if (!list) tagsByNote.set(r.note_id, (list = []));
+        list.push(r.tag_name);
+      }
+    }
+    for (const [noteId, tags] of tagsByNote) {
+      if (!noteTagsInScope(tags)) continue;
+      fieldShapesScopeSet.add(noteId);
+      for (const t of tags) {
+        if (!allowedTypeNames.has(t)) continue;
+        let list = noteTypes.get(noteId);
+        if (!list) noteTypes.set(noteId, (list = []));
+        list.push(t);
+        tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      }
+    }
+    return {
+      generalScopeSet: fieldShapesScopeSet,
+      generalScopeFn: null,
+      fieldShapesScopeSet,
+      noteTypes,
+      tagCounts,
+    };
+  }
+
+  // Edge case: custom predicate admits untagged notes (e.g. `(tags) => !tags.includes("secret")`).
+  // Load all note_tags once (1 query) so every membership test is O(1) in memory.
+  for (const r of iterateRows<{ note_id: string; tag_name: string }>(
+    db.prepare("SELECT note_id, tag_name FROM note_tags"),
+  )) {
+    let list = tagsByNote.get(r.note_id);
+    if (!list) tagsByNote.set(r.note_id, (list = []));
+    list.push(r.tag_name);
+  }
+  const generalDenied = new Set<string>();
+  for (const [noteId, tags] of tagsByNote) {
+    const admitted = noteTagsInScope(tags);
+    if (!admitted) {
+      generalDenied.add(noteId);
+      continue;
+    }
+    if (tags.some((t) => allowedTags.has(t))) {
+      fieldShapesScopeSet.add(noteId);
+      for (const t of tags) {
+        if (!allowedTypeNames.has(t)) continue;
+        let list = noteTypes.get(noteId);
+        if (!list) noteTypes.set(noteId, (list = []));
+        list.push(t);
+        tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      }
+    }
+  }
+  return {
+    generalScopeSet: null,
+    generalScopeFn: (id: string) => !generalDenied.has(id),
+    fieldShapesScopeSet,
+    noteTypes,
+    tagCounts,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
 
 export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport {
   const allowedTags = opts?.allowedTags ?? null;
   if (opts?.deep && allowedTags !== null) throw new Error("deep history audit requires an unrestricted session");
-  // Vault-wide, so unscoped runs only; read once for the finding and the report.
-  const indexedCount = allowedTags === null ? countIndexedFields(db) : null;
+
+  const tags = loadTagSnapshot(db, allowedTags);
+  const indexedFields = listIndexedFields(db);
+  const indexedCount = allowedTags === null ? indexedFields.length : null;
+  const scope = loadScopeAndTypes(db, allowedTags, opts?.noteTagsInScope, tags.allowedTypeNames);
+
+  // Single streaming pass over `notes` computing mixed-type indexed fields,
+  // dead-tag metadata references, field stats, and reference-gap inputs.
+  const noteScan = scanNotesSinglePass(db, allowedTags, tags, indexedFields, scope);
+
   const findings: DoctorFinding[] = [
     ...scanDanglingParentNames(db, allowedTags),
     ...scanParentNamesCycles(db, allowedTags),
-    ...scanMixedTypeIndexedFields(db, allowedTags, opts?.noteTagsInScope),
+    ...buildMixedTypeIndexedFindings(db, noteScan.indexedTrackers, allowedTags),
     ...scanOrphanedIndexedFieldDeclarers(db, allowedTags),
-    ...scanDeadTagMetadataReferences(db, allowedTags, opts?.noteTagsInScope),
-    ...(allowedTags === null ? scanDeletedNoteHistory(db) : []),
-    ...(allowedTags === null ? scanHistoryStorage(db) : []),
-    ...(allowedTags === null ? scanDeltaOrphans(db) : []),
-    ...(allowedTags === null ? scanCompactStateDrift(db) : []),
+    ...buildDeadTagMetadataFindings(noteScan.deadMeta),
+    ...(allowedTags === null ? scanHistoryHealth(db) : []),
     ...(allowedTags === null ? scanTagsUsedLikeTypes(db) : []),
-    ...scanFieldShapes(db, allowedTags, opts?.noteTagsInScope),
+    ...buildMixedTypeFieldFindings(noteScan.fieldStats, indexedFields, tags.declared, allowedTags),
+    ...buildReferenceGapFindings(noteScan, tags.declared, scope.noteTypes, allowedTags),
+    ...buildNearNameFindings(noteScan.fieldStats, tags.declared, tags.allowedTypeNames, scope.tagCounts),
     ...(indexedCount !== null ? scanIndexedFieldLimit(db, indexedCount) : []),
   ];
 
@@ -358,6 +553,23 @@ const EXPECTED_JSON_TYPES: Record<string, Set<string>> = {
   TEXT: new Set(["text"]),
 };
 
+/** A field's data type as a person names it; JSON's integer and real are both a number. */
+const DATA_TYPE: Record<string, string> = {
+  text: "string", integer: "number", real: "number", true: "boolean", false: "boolean", array: "array", object: "object",
+};
+
+/** Map a parsed JSON value to its SQLite `json_type()` vocabulary. */
+function jsValueToSqliteJsonType(val: unknown): string {
+  if (val === null) return "null";
+  switch (typeof val) {
+    case "string": return "text";
+    case "boolean": return val ? "true" : "false";
+    case "number": return Number.isInteger(val) ? "integer" : "real";
+    case "object": return Array.isArray(val) ? "array" : "object";
+    default: return "null";
+  }
+}
+
 /** One vault-wide-scan result row from {@link findMixedTypeIndexedFieldNotes}. */
 export interface MixedTypeIndexedFieldRow {
   id: string;
@@ -370,10 +582,10 @@ export interface MixedTypeIndexedFieldRow {
  * disagrees with `sqliteType` (the field's declared indexed storage class —
  * "INTEGER" or "TEXT"). Returns `[]` for an unknown `sqliteType` or when
  * nothing mismatches. UNSCOPED — no tag-scope filtering (that's the caller's
- * job; see `scanMixedTypeIndexedFields` below for the tag-scoped doctor
- * finding, and `migrateToV24` in `core/src/schema.ts` for the unscoped
- * migration consumer). `json_type(metadata, ?)` returns NULL when the key is
- * absent — those notes simply don't declare the field and aren't a mismatch.
+ * job; see `runDoctorScan` for the tag-scoped doctor finding, and
+ * `migrateToV24` in `core/src/schema.ts` for the unscoped migration consumer).
+ * `json_type(metadata, ?)` returns NULL when the key is absent — those notes
+ * simply don't declare the field and aren't a mismatch.
  *
  * Extracted (vault#553 Decision D) so the SAME detection query backs both
  * the `mixed_type_indexed_field` doctor finding AND the `migrateToV24`
@@ -388,46 +600,56 @@ export function findMixedTypeIndexedFieldNotes(
   const expected = EXPECTED_JSON_TYPES[sqliteType];
   if (!expected) return []; // unknown sqlite_type — nothing to compare against
   const path = `$."${field}"`;
-  const rows = db
+  const expectedSql = [...expected].map((t) => `'${t}'`).join(", ");
+  return db
     .prepare(
-      `SELECT id, json_type(metadata, ?) as jt FROM notes WHERE metadata IS NOT NULL AND metadata != '' AND json_valid(metadata)`,
+      `SELECT id, jt FROM (
+        SELECT id, json_type(metadata, ?) AS jt
+        FROM notes
+        WHERE metadata IS NOT NULL AND metadata != '' AND json_valid(metadata)
+      ) WHERE jt IS NOT NULL AND jt NOT IN (${expectedSql})`,
     )
-    .all(path) as { id: string; jt: string | null }[];
-  return rows.filter((r): r is MixedTypeIndexedFieldRow => r.jt !== null && !expected.has(r.jt));
+    .all(path) as MixedTypeIndexedFieldRow[];
 }
 
-function scanMixedTypeIndexedFields(
+interface IndexedFieldTracker {
+  field: IndexedField;
+  expected: Set<string>;
+  count: number;
+  exemplars: { id: string; jt: string; checkSqlType: boolean }[];
+}
+
+function buildMixedTypeIndexedFindings(
   db: Database,
+  trackers: IndexedFieldTracker[],
   allowedTags: Set<string> | null,
-  noteTagsInScope?: (tags: string[]) => boolean,
 ): DoctorFinding[] {
   const findings: DoctorFinding[] = [];
-  const noteInScope = makeNoteInScope(db, allowedTags, noteTagsInScope);
-  for (const f of listIndexedFields(db)) {
-    if (allowedTags && !f.declarerTags.some((t) => allowedTags.has(t))) continue;
+  let exactTypeStmt: ReturnType<Database["prepare"]> | null = null;
 
-    const rows = findMixedTypeIndexedFieldNotes(db, f.field, f.sqliteType);
-    if (rows.length === 0) continue;
-
-    // Tag-scope (vault#552 auth fold): the note query above is vault-wide —
-    // filter mismatches to IN-SCOPE notes so a scoped caller never sees an
-    // out-of-scope note id (nor a count/exemplar reflecting one). If every
-    // mismatch is on an out-of-scope note, the finding is dropped entirely.
-    const mismatches = rows.filter((r) => noteInScope(r.id));
-    if (mismatches.length === 0) continue;
-
-    // Also generalize the "Declared by" list to in-scope declarers only —
-    // the field can be co-declared by an out-of-scope tag whose name must
-    // not leak (the caller sees this field only via its in-scope declarer).
+  for (const tr of trackers) {
+    if (tr.count === 0) continue;
+    const f = tr.field;
     const visibleDeclarers = allowedTags
       ? f.declarerTags.filter((t) => allowedTags.has(t))
       : f.declarerTags;
-    const exemplars = mismatches.slice(0, MAX_EXEMPLARS).map((r) => `${r.id} (${r.jt})`);
+    const exemplars = tr.exemplars.map((ex) => {
+      let jt = ex.jt;
+      if (ex.checkSqlType) {
+        // Distinguish JSON `1.0` ("real") from `1` ("integer") via SQLite's json_type on the <=5 exemplars.
+        if (!exactTypeStmt) {
+          exactTypeStmt = db.prepare("SELECT json_type(metadata, ?) AS jt FROM notes WHERE id = ?");
+        }
+        const row = exactTypeStmt.get(`$."${f.field}"`, ex.id) as { jt: string | null } | null;
+        if (row?.jt) jt = row.jt;
+      }
+      return `${ex.id} (${jt})`;
+    });
     findings.push({
       type: "mixed_type_indexed_field",
       severity: "error",
       subject: f.field,
-      detail: `field "${f.field}" is indexed as ${f.sqliteType} but ${mismatches.length} record(s) carry a fields."${f.field}" value of a disagreeing JSON type — the generated column's affinity coercion makes ordering/filtering across these rows inconsistent. Declared by: ${visibleDeclarers.join(", ") || "(no live declarer)"}. Example record(s): ${exemplars.join(", ")}${mismatches.length > exemplars.length ? ", …" : ""}`,
+      detail: `field "${f.field}" is indexed as ${f.sqliteType} but ${tr.count} record(s) carry a fields."${f.field}" value of a disagreeing JSON type — the generated column's affinity coercion makes ordering/filtering across these rows inconsistent. Declared by: ${visibleDeclarers.join(", ") || "(no live declarer)"}. Example record(s): ${exemplars.join(", ")}${tr.count > exemplars.length ? ", …" : ""}`,
       remedy: `backfill each listed record's fields."${f.field}" (update-record or manage-types {action: "migrate"}) to a value matching the declared type, or relax the field's declared type (manage-types) if the mixed values are intentional`,
     });
   }
@@ -465,76 +687,21 @@ function scanOrphanedIndexedFieldDeclarers(db: Database, allowedTags: Set<string
 // E. metadata values equal to a tag name that no longer exists (heuristic)
 // ---------------------------------------------------------------------------
 
-function scanDeadTagMetadataReferences(
-  db: Database,
-  allowedTags: Set<string> | null,
-  noteTagsInScope?: (tags: string[]) => boolean,
-): DoctorFinding[] {
-  const liveTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
-  );
+interface DeadMetaBucket {
+  firstLive: string | null;
+  dead: Map<string, { count: number; exemplars: string[] }>;
+}
 
-  // Schema-declared enum fields (vault#570) — a metadata key declared as an
-  // enum on ANY tag's schema is a closed, schema-governed vocabulary; skip
-  // it from this heuristic entirely so the enum's own values coincidentally
-  // colliding with an unrelated live tag name can't drag its OTHER
-  // legitimate values into a false "stale tag reference" finding (see the
-  // module doc comment above).
-  const enumFieldKeys = new Set<string>();
-  for (const fields of loadSchemaConfig(db).tagToFields.values()) {
-    for (const [key, spec] of Object.entries(fields)) {
-      if (Array.isArray(spec.enum) && spec.enum.length > 0) enumFieldKeys.add(key);
-    }
-  }
-
-  const rows = db
-    .prepare("SELECT id, metadata FROM notes WHERE metadata IS NOT NULL AND metadata != ''")
-    .all() as { id: string; metadata: string }[];
-
-  // key -> value -> note ids carrying that (key, value) pair.
-  const byKey = new Map<string, Map<string, string[]>>();
-  for (const row of rows) {
-    let parsed: unknown;
-    try { parsed = JSON.parse(row.metadata); } catch { continue; }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (enumFieldKeys.has(key)) continue;
-      if (typeof value !== "string" || value.length === 0) continue;
-      let valueMap = byKey.get(key);
-      if (!valueMap) { valueMap = new Map(); byKey.set(key, valueMap); }
-      let ids = valueMap.get(value);
-      if (!ids) { ids = []; valueMap.set(value, ids); }
-      ids.push(row.id);
-    }
-  }
-
-  // Tag-scope (vault#552 auth fold): a note is in-scope iff at least one of
-  // its tags is in `allowedTags` (unscoped → every note in-scope).
-  const noteInScope = makeNoteInScope(db, allowedTags, noteTagsInScope);
-
+function buildDeadTagMetadataFindings(deadMeta: Map<string, DeadMetaBucket>): DoctorFinding[] {
   const findings: DoctorFinding[] = [];
-  for (const [key, valueMap] of byKey) {
-    // Signal: does this metadata key hold tag-shaped values on IN-SCOPE
-    // notes? Computed over in-scope notes ONLY (not vault-wide) so the
-    // example live value quoted in `detail` can never leak an out-of-scope
-    // tag name — a scoped caller must not learn a tag exists just because a
-    // note it can't see uses it as a metadata value. Only flag mismatches
-    // under a key that demonstrably holds tag-shaped values in-scope.
-    const liveValuesInScope = [...valueMap.entries()]
-      .filter(([v, ids]) => liveTags.has(v) && ids.some(noteInScope))
-      .map(([v]) => v);
-    if (liveValuesInScope.length === 0) continue;
-
-    for (const [value, noteIds] of valueMap) {
-      if (liveTags.has(value)) continue;
-      const inScopeIds = noteIds.filter(noteInScope);
-      if (inScopeIds.length === 0) continue;
-      const exemplars = inScopeIds.slice(0, MAX_EXEMPLARS);
+  for (const [key, bucket] of deadMeta) {
+    if (bucket.firstLive === null) continue;
+    for (const [value, info] of bucket.dead) {
       findings.push({
         type: "dead_tag_metadata_reference",
         severity: "info",
         subject: `metadata.${key}`,
-        detail: `${inScopeIds.length} record(s) carry fields.${key} = "${value}", which matches no current tag — other records' fields.${key} values ARE live tags (e.g. "${liveValuesInScope[0]}"), suggesting "${value}" may be a stale reference to a tag that was renamed, merged, or deleted. Example record(s): ${exemplars.join(", ")}${inScopeIds.length > exemplars.length ? ", …" : ""}`,
+        detail: `${info.count} record(s) carry fields.${key} = "${value}", which matches no current tag — other records' fields.${key} values ARE live tags (e.g. "${bucket.firstLive}"), suggesting "${value}" may be a stale reference to a tag that was renamed, merged, or deleted. Example record(s): ${info.exemplars.join(", ")}${info.count > info.exemplars.length ? ", …" : ""}`,
         remedy: `if "${value}" was renamed/merged/deleted, update these records' fields.${key} (update-record) to the current tag name; if "${value}" was never a tag, ignore this finding`,
         heuristic: true,
       });
@@ -543,9 +710,34 @@ function scanDeadTagMetadataReferences(
   return findings;
 }
 
+// ---------------------------------------------------------------------------
+// F. History health (unscoped only). Storage stats are read once and feed two
+//    findings; the compact-state sample is checked in one batched query.
+// ---------------------------------------------------------------------------
+
+type HistoryStorageStats = ReturnType<typeof historyStorageStats>;
+
+function scanHistoryHealth(db: Database): DoctorFinding[] {
+  if (!historyTablesPresent(db)) return [];
+  const s = historyStorageStats(db);
+  return [...scanDeletedNoteHistory(db), ...scanHistoryStorage(db, s), ...scanDeltaOrphans(s), ...scanCompactStateDrift(db)];
+}
+
+function scanCompactStateDrift(db: Database): DoctorFinding[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_compact_state'").get()) return [];
+  const sample = db.prepare("SELECT note_id,versions,stored,live FROM history_compact_state ORDER BY stored DESC LIMIT 200").all() as CompactState[];
+  const actual = readCompactStates(db, sample.map((row) => row.note_id));
+  const drift = sample.filter(row => {
+    const a = actual.get(row.note_id);
+    return !a || a.versions !== row.versions || a.stored !== row.stored || a.live !== row.live;
+  }).length;
+  return drift ? [{ type: "history_compact_state_drift", severity: "warning", subject: "history compaction scheduling hints",
+    detail: `${drift} of ${sample.length} sampled hint rows differ from history. Sample is bounded to the 200 largest hints; this is not a full audit.`,
+    remedy: "Investigate missed history-write refreshes. Self-hosted: history rebuild-state --vault <name>. Cloud: deploy a core-pin migration that rebuilds hints; no operator repair API. This scan does not repair them." }] : [];
+}
+
 /** Deleted rows have no tags to authorize against; callers omit this for scoped sessions. */
 function scanDeletedNoteHistory(db: Database): DoctorFinding[] {
-  if (!historyTablesPresent(db)) return [];
   const stats = deletedHistoryStats(db);
   if (stats.versions === 0) return [];
   return [{ type: "deleted_note_history", severity: "info",
@@ -556,9 +748,7 @@ function scanDeletedNoteHistory(db: Database): DoctorFinding[] {
   }];
 }
 
-function scanHistoryStorage(db: Database): DoctorFinding[] {
-  if (!historyTablesPresent(db)) return [];
-  const s = historyStorageStats(db);
+function scanHistoryStorage(db: Database, s: HistoryStorageStats): DoctorFinding[] {
   if (s.whole_blobs + s.delta_blobs === 0) return [];
   const top = topNotesByHistoryBytes(db, 5);
   return [{ type: "history_storage", severity: "info",
@@ -566,9 +756,7 @@ function scanHistoryStorage(db: Database): DoctorFinding[] {
     detail: `${s.whole_bytes} byte(s) stored whole across ${s.whole_blobs} blob(s) and ${s.delta_bytes} byte(s) stored as fossil deltas across ${s.delta_blobs} blob(s). Largest histories by stored bytes: ${top.map(t => `${t.note_id} (${t.bytes} bytes, ${t.versions} versions)`).join(", ")}.`,
     remedy: "History is compacted when the server first opens the vault, within a time budget, while `history.compact_enabled` is on. A vault admin can compact now with REST `POST /api/history/compact` (no MCP tool does), and the operator can bound each record's history with `history.max_bytes_per_note` in the vault's config." }];
 }
-function scanDeltaOrphans(db: Database): DoctorFinding[] {
-  if (!historyTablesPresent(db)) return [];
-  const s = historyStorageStats(db);
+function scanDeltaOrphans(s: HistoryStorageStats): DoctorFinding[] {
   if (s.orphan_deltas + s.unknown_encoding_blobs === 0) return [];
   return [{ type: "history_delta_orphan", severity: "error",
     subject: `${s.orphan_deltas + s.unknown_encoding_blobs} unrecoverable history blob(s)`,
@@ -593,107 +781,303 @@ function scanTagsUsedLikeTypes(db: Database): DoctorFinding[] {
 }
 
 // ---------------------------------------------------------------------------
-// 0.9.2: field shapes (mixed data types, the reference gap, near names)
+// Single streaming pass over `notes`: feeds indexed-field mismatch scan,
+// dead-tag metadata heuristic, field-shape stats, and reference-gap inputs.
 // ---------------------------------------------------------------------------
-
-/** A field's data type as a person names it; JSON's integer and real are both a number. */
-const DATA_TYPE: Record<string, string> = {
-  text: "string", integer: "number", real: "number", true: "boolean", false: "boolean", array: "array", object: "object",
-};
 
 interface FieldStat {
   key: string;
   /** data type → number of records holding it */
   types: Map<string, number>;
-  /** data type → one record id holding it */
+  /** data type → smallest record id holding it */
   examples: Map<string, string>;
   records: number;
 }
 
+interface RefCandidateList {
+  ids: string[];
+  vals: (string | string[])[];
+}
+
+interface NoteScanResult {
+  indexedTrackers: IndexedFieldTracker[];
+  deadMeta: Map<string, DeadMetaBucket>;
+  fieldStats: FieldStat[];
+  liveNoteIds: Set<string>;
+  byId: Set<string>;
+  byPath: Map<string, Set<string>>;
+  byTitle: Map<string, Set<string>>;
+  refCandidates: Map<string, RefCandidateList>;
+  /** Undeclared key → (allowed type name → count of in-scope notes holding `key` and carrying that type). */
+  undeclaredKeyTypeCounts: Map<string, Map<string, number>>;
+}
+
 /**
- * The ids of the notes a scoped doctor run may see, as a JSON array for
- * `json_each`, or null for an unscoped run. Candidates are the notes holding
- * an allowed tag; the server's predicate then applies the private-tag deny.
+ * Compute a note's heading-backed display title in a single pass, matching
+ * `const dt = computeDisplayTitle(content)?.trim(); dt && dt.length >= 2 && headingTitles(content).has(dt)`
+ * without double-splitting `content` or allocating a `Set` of every heading.
  */
-function inScopeIdsJson(
+function extractHeadingDisplayTitle(content: string | null): string | null {
+  if (!content || content.indexOf("#") === -1) return null;
+  const lines = content.split("\n");
+  const startIndex = skipLeadingFrontmatter(lines);
+  let dt: string | null = null;
+  let firstLineIdx = -1;
+  for (let i = startIndex; i < lines.length; i++) {
+    const stripped = lines[i]!.replace(/^#{1,6}\s*/, "").trim();
+    if (stripped === "") continue;
+    firstLineIdx = i;
+    if (stripped.length <= DISPLAY_TITLE_MAX_LEN) {
+      dt = stripped;
+    } else {
+      const codePoints = Array.from(stripped);
+      dt = (codePoints.length > DISPLAY_TITLE_MAX_LEN
+        ? codePoints.slice(0, DISPLAY_TITLE_MAX_LEN).join("")
+        : stripped).trim();
+    }
+    break;
+  }
+  if (!dt || dt.length < 2) return null;
+  // Fast path: 99% of titled notes have `# Title` on the first non-empty line itself.
+  const firstHeading = /^#{1,6}\s+(.*)$/.exec(lines[firstLineIdx]!);
+  if (firstHeading && firstHeading[1]!.trim() === dt) return dt;
+  for (let i = 0; i < lines.length; i++) {
+    if (i === firstLineIdx) continue;
+    const line = lines[i]!;
+    if (line.charCodeAt(0) !== 35 /* '#' */) continue;
+    const m = /^#{1,6}\s+(.*)$/.exec(line);
+    if (m && m[1]!.trim() === dt) return dt;
+  }
+  return null;
+}
+
+function addLookupKey(map: Map<string, Set<string>>, key: string, id: string): void {
+  let set = map.get(key);
+  if (!set) map.set(key, (set = new Set()));
+  set.add(id);
+}
+
+function scanNotesSinglePass(
   db: Database,
   allowedTags: Set<string> | null,
-  noteTagsInScope?: (tags: string[]) => boolean,
-): string | null {
-  if (!allowedTags) return null;
-  const inScope = makeNoteInScope(db, allowedTags, noteTagsInScope);
-  const ids = (db
-    .prepare("SELECT DISTINCT note_id AS id FROM note_tags WHERE tag_name IN (SELECT value FROM json_each(?))")
-    .all(JSON.stringify([...allowedTags])) as { id: string }[]).map((r) => r.id).filter(inScope);
-  return JSON.stringify(ids);
-}
-
-const META_ROWS = `FROM notes n, json_each(n.metadata) j
-  WHERE n.metadata IS NOT NULL AND n.metadata != '' AND json_valid(n.metadata) AND json_type(n.metadata) = 'object'`;
-
-function fieldStats(db: Database, scopeIds: string | null): FieldStat[] {
-  const scope = scopeIds === null ? "" : " AND n.id IN (SELECT value FROM json_each(?))";
-  const rows = db
-    .prepare(`SELECT j.key AS key, j.type AS type, COUNT(*) AS c, MIN(n.id) AS ex ${META_ROWS} AND j.type != 'null'${scope} GROUP BY j.key, j.type`)
-    .all(...(scopeIds === null ? [] : [scopeIds])) as { key: string; type: string; c: number; ex: string }[];
-  const byKey = new Map<string, FieldStat>();
-  for (const r of rows) {
-    let st = byKey.get(r.key);
-    if (!st) byKey.set(r.key, (st = { key: r.key, types: new Map(), examples: new Map(), records: 0 }));
-    const t = DATA_TYPE[r.type] ?? r.type;
-    st.types.set(t, (st.types.get(t) ?? 0) + r.c);
-    if (!st.examples.has(t)) st.examples.set(t, r.ex);
-    st.records += r.c;
+  tags: TagSnapshot,
+  indexedFields: IndexedField[],
+  scope: ScopeAndTypes,
+): NoteScanResult {
+  // Prepare mixed-type-indexed-field trackers (in `listIndexedFields` order).
+  const indexedTrackers: IndexedFieldTracker[] = [];
+  const indexedByName = new Map<string, IndexedFieldTracker>();
+  for (const f of indexedFields) {
+    if (allowedTags && !f.declarerTags.some((t) => allowedTags.has(t))) continue;
+    const expected = EXPECTED_JSON_TYPES[f.sqliteType];
+    if (!expected) continue;
+    const tracker: IndexedFieldTracker = { field: f, expected, count: 0, exemplars: [] };
+    indexedTrackers.push(tracker);
+    indexedByName.set(f.field, tracker);
   }
-  return [...byKey.values()];
-}
 
-/** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
-function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, { tag: string; type?: string; hasEnum?: boolean }[]> {
-  const out = new Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>();
-  const rows = db.prepare("SELECT name, fields FROM tags WHERE fields IS NOT NULL").all() as { name: string; fields: string }[];
-  for (const r of rows) {
-    if (allowedTags && !allowedTags.has(r.name)) continue;
-    let fields: unknown;
-    try { fields = JSON.parse(r.fields); } catch { continue; }
-    if (!fields || typeof fields !== "object" || Array.isArray(fields)) continue;
-    for (const [k, spec] of Object.entries(fields as Record<string, any>)) {
-      const list = out.get(k) ?? [];
-      list.push({
-        tag: r.name,
-        type: typeof spec?.type === "string" ? spec.type : undefined,
-        ...(Array.isArray(spec?.enum) && spec.enum.length > 0 ? { hasEnum: true } : {}),
-      });
-      out.set(k, list);
+  const deadMeta = new Map<string, DeadMetaBucket>();
+  const fieldStatsByKey = new Map<string, FieldStat>();
+  const byId = new Set<string>();
+  const byPath = new Map<string, Set<string>>();
+  const byTitle = new Map<string, Set<string>>();
+  const refCandidates = new Map<string, RefCandidateList>();
+  const undeclaredKeyTypeCounts = new Map<string, Map<string, number>>();
+  const typeSortName = new Map<string, Map<string, string>>();
+
+  // Keys that can never trigger `declared_reference_gap`.
+  const skipRefKeys = new Set<string>();
+  for (const [k, decls] of tags.declared) {
+    if (decls.some((d) => d.type === "reference" || d.hasEnum)) skipRefKeys.add(k);
+  }
+
+  const { generalScopeSet, generalScopeFn, fieldShapesScopeSet, noteTypes } = scope;
+  const isUnscoped = allowedTags === null;
+
+  // Short-circuit when a scoped run can see zero notes.
+  if (!isUnscoped && generalScopeSet !== null && generalScopeSet.size === 0) {
+    return {
+      indexedTrackers,
+      deadMeta,
+      fieldStats: [],
+      liveNoteIds: byId,
+      byId,
+      byPath,
+      byTitle,
+      refCandidates,
+      undeclaredKeyTypeCounts,
+    };
+  }
+
+  // Choose PK-indexed lookup for narrow scoped runs (<=2000 notes) vs streaming full scan.
+  const useIndexedScopeQuery = !isUnscoped && generalScopeSet !== null && generalScopeSet.size <= SCOPED_INDEX_LOOKUP_LIMIT;
+  const rows: Iterable<{ id: string; path: string | null; content: string | null; metadata: string | null }> = useIndexedScopeQuery
+    ? iterateRows(
+        db.prepare(`SELECT id, path, substr(content, 1, 2000) AS content, metadata FROM notes WHERE id IN ${IN_VIA_JSON_EACH} ORDER BY rowid`),
+        jsonEachParam([...generalScopeSet]),
+      )
+    : iterateRows(db.prepare("SELECT id, path, substr(content, 1, 2000) AS content, metadata FROM notes"));
+
+  const hasIndexed = indexedByName.size > 0;
+  const liveTags = tags.allTags;
+  const enumFieldKeys = tags.enumFieldKeys;
+  const declared = tags.declared;
+
+  for (const row of rows) {
+    const id = row.id;
+    const inGeneral = isUnscoped
+      ? true
+      : generalScopeSet !== null
+        ? (useIndexedScopeQuery ? true : generalScopeSet.has(id))
+        : generalScopeFn!(id);
+    const inShapes = isUnscoped
+      ? true
+      : (generalScopeSet === fieldShapesScopeSet ? inGeneral : fieldShapesScopeSet!.has(id));
+
+    if (!inGeneral && !inShapes) continue;
+
+    // Parse metadata JSON at most once per note.
+    let parsed: Record<string, unknown> | null = null;
+    if (row.metadata && row.metadata !== "") {
+      try {
+        const v = JSON.parse(row.metadata);
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          parsed = v as Record<string, unknown>;
+        }
+      } catch {}
+    }
+
+    if (inShapes) {
+      byId.add(id);
+      if (row.path) {
+        addLookupKey(byPath, row.path.toLowerCase(), id);
+        const pt = pathTitle(row.path).trim().toLowerCase();
+        if (pt.length >= 2) addLookupKey(byTitle, pt, id);
+      }
+      const dt = extractHeadingDisplayTitle(row.content);
+      if (dt) addLookupKey(byTitle, dt.toLowerCase(), id);
+    }
+
+    if (!parsed) continue;
+
+    const nTypes = inShapes ? noteTypes.get(id) : undefined;
+
+    for (const [key, value] of Object.entries(parsed)) {
+      // 1. General-scope checks: mixed_type_indexed_field + dead_tag_metadata_reference
+      if (inGeneral) {
+        if (hasIndexed) {
+          const tracker = indexedByName.get(key);
+          if (tracker) {
+            const jt = jsValueToSqliteJsonType(value);
+            if (!tracker.expected.has(jt)) {
+              tracker.count++;
+              if (tracker.exemplars.length < MAX_EXEMPLARS) {
+                tracker.exemplars.push({ id, jt, checkSqlType: typeof value === "number" });
+              }
+            }
+          }
+        }
+        if (typeof value === "string" && value.length > 0 && !enumFieldKeys.has(key)) {
+          let bucket = deadMeta.get(key);
+          if (!bucket) deadMeta.set(key, (bucket = { firstLive: null, dead: new Map() }));
+          if (liveTags.has(value)) {
+            if (bucket.firstLive === null) bucket.firstLive = value;
+          } else {
+            let info = bucket.dead.get(value);
+            if (!info) {
+              info = { count: 1, exemplars: [id] };
+              bucket.dead.set(value, info);
+            } else {
+              info.count++;
+              if (info.exemplars.length < MAX_EXEMPLARS) info.exemplars.push(id);
+            }
+          }
+        }
+      }
+
+      // 2. Field-shapes checks: fieldStats + referenceGaps candidates + undeclared topType counts
+      if (inShapes) {
+        if (value !== null) {
+          let st = fieldStatsByKey.get(key);
+          if (!st) fieldStatsByKey.set(key, (st = { key, types: new Map(), examples: new Map(), records: 0 }));
+          const jt = jsValueToSqliteJsonType(value);
+          const t = DATA_TYPE[jt] ?? jt;
+          st.types.set(t, (st.types.get(t) ?? 0) + 1);
+          // Remember the smallest json_type name per data type: the old GROUP BY key, type order (see below).
+          let names = typeSortName.get(key);
+          if (!names) typeSortName.set(key, (names = new Map()));
+          const prevName = names.get(t);
+          if (prevName === undefined || jt < prevName) names.set(t, jt);
+          const prevEx = st.examples.get(t);
+          if (prevEx === undefined || id < prevEx) st.examples.set(t, id);
+          st.records++;
+        }
+
+        if (!skipRefKeys.has(key)) {
+          if (typeof value === "string") {
+            if (value.length >= 1 && value.length <= 512) {
+              let cand = refCandidates.get(key);
+              if (!cand) refCandidates.set(key, (cand = { ids: [], vals: [] }));
+              cand.ids.push(id);
+              cand.vals.push(value);
+            }
+          } else if (
+            Array.isArray(value) &&
+            value.length > 0 &&
+            value.every((x): x is string => typeof x === "string" && x.length >= 1 && x.length <= 512)
+          ) {
+            let cand = refCandidates.get(key);
+            if (!cand) refCandidates.set(key, (cand = { ids: [], vals: [] }));
+            cand.ids.push(id);
+            cand.vals.push(value);
+          }
+        }
+
+        // Exact mirror of `topTypeHolding`: any JSON value (including null) counts when `key` is undeclared.
+        if (nTypes && !declared.has(key) && !/["\\]/.test(key)) {
+          let counts = undeclaredKeyTypeCounts.get(key);
+          if (!counts) undeclaredKeyTypeCounts.set(key, (counts = new Map()));
+          for (const typeName of nTypes) {
+            counts.set(typeName, (counts.get(typeName) ?? 0) + 1);
+          }
+        }
+      }
     }
   }
-  return out;
+
+  // Keep the order the findings had when this was SQL (`GROUP BY j.key, j.type`): fields by name, and a field's data
+  // types by json_type name, so ties among equal counts list the same way.
+  const byName = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  const fieldStats = [...fieldStatsByKey.values()].sort((a, b) => byName(a.key, b.key));
+  for (const st of fieldStats) {
+    const names = typeSortName.get(st.key)!;
+    st.types = new Map([...st.types].sort(([a], [b]) => byName(names.get(a)!, names.get(b)!)));
+  }
+
+  return {
+    indexedTrackers,
+    deadMeta,
+    fieldStats,
+    liveNoteIds: byId,
+    byId,
+    byPath,
+    byTitle,
+    refCandidates,
+    undeclaredKeyTypeCounts,
+  };
 }
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+// ---------------------------------------------------------------------------
+// 0.9.2: field shapes (mixed data types, the reference gap, near names)
+// ---------------------------------------------------------------------------
 
-function scanFieldShapes(
-  db: Database,
-  allowedTags: Set<string> | null,
-  noteTagsInScope?: (tags: string[]) => boolean,
-): DoctorFinding[] {
-  const scopeIds = inScopeIdsJson(db, allowedTags, noteTagsInScope);
-  const stats = fieldStats(db, scopeIds);
-  const declared = declaredFields(db, allowedTags);
-  return [
-    ...mixedTypeFields(db, stats, declared, allowedTags),
-    ...referenceGaps(db, scopeIds, declared, allowedTags),
-    ...nearNames(db, stats, declared, allowedTags, scopeIds),
-  ];
-}
-
-function mixedTypeFields(
-  db: Database,
+function buildMixedTypeFieldFindings(
   stats: FieldStat[],
-  declared: Map<string, { tag: string; type?: string }[]>,
+  indexedFields: IndexedField[],
+  declared: Map<string, DeclaredFieldInfo[]>,
   allowedTags: Set<string> | null,
 ): DoctorFinding[] {
-  const indexed = new Set(listIndexedFields(db).map((f) => f.field));
+  const indexed = new Set(indexedFields.map((f) => f.field));
   const findings: DoctorFinding[] = [];
   for (const st of stats) {
     if (st.types.size < 2 || indexed.has(st.key)) continue;
@@ -728,92 +1112,34 @@ function extractRefTarget(raw: string): string {
 }
 
 /** Types (kind === 'type', within `allowedTags` if scoped) carried by EVERY record in `targetIds`. */
-function sharedTargetTypes(db: Database, targetIds: ReadonlySet<string>, allowedTags: Set<string> | null): string[] {
+function sharedTargetTypesInMemory(targetIds: ReadonlySet<string>, noteTypes: Map<string, string[]>): string[] {
   if (targetIds.size === 0) return [];
-  const ids = Array.from(targetIds);
-  const byNote = new Map<string, Set<string>>();
-  for (const chunk of chunkForInClause(ids)) {
-    const placeholders = chunk.map(() => "?").join(", ");
-    const rows = db
-      .prepare(
-        `SELECT nt.note_id AS note_id, nt.tag_name AS tag_name FROM note_tags nt JOIN tags t ON t.name = nt.tag_name
-         WHERE nt.note_id IN (${placeholders}) AND ${KIND_SQL} = 'type'`,
-      )
-      .all(...chunk) as { note_id: string; tag_name: string }[];
-    for (const r of rows) {
-      if (allowedTags && !allowedTags.has(r.tag_name)) continue;
-      let set = byNote.get(r.note_id);
-      if (!set) byNote.set(r.note_id, (set = new Set()));
-      set.add(r.tag_name);
-    }
-  }
   let common: Set<string> | null = null;
-  for (const id of ids) {
-    const types = byNote.get(id);
-    if (!types || types.size === 0) return [];
+  for (const id of targetIds) {
+    const types = noteTypes.get(id);
+    if (!types || types.length === 0) return [];
     if (common === null) {
       common = new Set(types);
     } else {
-      for (const t of common) if (!types.has(t)) common.delete(t);
+      const typeSet = types.length <= 4 ? null : new Set(types);
+      for (const t of common) {
+        if (typeSet ? !typeSet.has(t) : !types.includes(t)) common.delete(t);
+      }
       if (common.size === 0) return [];
     }
   }
   return common ? [...common].sort() : [];
 }
 
-/** The text of every markdown heading line in `content`, trimmed. */
-function headingTitles(content: string | null): Set<string> {
-  const out = new Set<string>();
-  for (const line of (content ?? "").split("\n")) {
-    const m = /^#{1,6}\s+(.*)$/.exec(line);
-    if (m) out.add(m[1]!.trim());
-  }
-  return out;
-}
-
-function referenceGaps(
-  db: Database,
-  scopeIds: string | null,
-  declared: Map<string, { tag: string; type?: string; hasEnum?: boolean }[]>,
+function buildReferenceGapFindings(
+  scan: NoteScanResult,
+  declared: Map<string, DeclaredFieldInfo[]>,
+  noteTypes: Map<string, string[]>,
   allowedTags: Set<string> | null,
 ): DoctorFinding[] {
-  // A value (scalar string or string array element) names another record when it
-  // is that record's id, path (any case, as wikilinks resolve), `[[path]]`, or
-  // unique display title (case-insensitive trimmed exact match of path basename
-  // or content displayTitle). A scoped run only indexes and counts records it
-  // may see, so neither counts nor remedies can reveal a hidden record or type.
-  const scopeClause = scopeIds === null ? "" : " WHERE id IN (SELECT value FROM json_each(?))";
-  const notes = db
-    // Only the head of a body: a title is its first heading, and a large vault shouldn't be read whole into memory.
-    .prepare(`SELECT id, path, substr(content, 1, 2000) AS content, metadata FROM notes${scopeClause}`)
-    .all(...(scopeIds === null ? [] : [scopeIds])) as {
-      id: string;
-      path: string | null;
-      content: string | null;
-      metadata: string | null;
-    }[];
-  if (notes.length === 0) return [];
+  if (scan.byId.size === 0 || scan.refCandidates.size === 0) return [];
 
-  const byId = new Set<string>();
-  const byPath = new Map<string, Set<string>>();
-  const byTitle = new Map<string, Set<string>>();
-  const addKey = (map: Map<string, Set<string>>, key: string, id: string) => {
-    let set = map.get(key);
-    if (!set) map.set(key, (set = new Set()));
-    set.add(id);
-  };
-  for (const n of notes) {
-    byId.add(n.id);
-    if (n.path) {
-      addKey(byPath, n.path.toLowerCase(), n.id);
-      const pt = pathTitle(n.path).trim().toLowerCase();
-      if (pt.length >= 2) addKey(byTitle, pt, n.id);
-    }
-    // A body's first line counts as a title only when it is a heading (`# North Bed`): a plain first line ("Done",
-    // "Active") is text, and would make a status value look like a link.
-    const dt = computeDisplayTitle(n.content)?.trim();
-    if (dt && dt.length >= 2 && headingTitles(n.content).has(dt)) addKey(byTitle, dt.toLowerCase(), n.id);
-  }
+  const { byId, byPath, byTitle, refCandidates, undeclaredKeyTypeCounts } = scan;
 
   const matchRecord = (raw: string, sourceId: string): string | null => {
     if (raw.length < 1 || raw.length > 512) return null;
@@ -837,68 +1163,70 @@ function referenceGaps(
     return null;
   };
 
-  interface RefGapStat {
-    total: number;
-    hits: number;
-    targets: Set<string>;
-    sawScalar: boolean;
-    sawArray: boolean;
-  }
-  const stats = new Map<string, RefGapStat>();
-  const statOf = (key: string): RefGapStat => {
-    let st = stats.get(key);
-    if (!st) stats.set(key, (st = { total: 0, hits: 0, targets: new Set(), sawScalar: false, sawArray: false }));
-    return st;
-  };
+  const findings: DoctorFinding[] = [];
+  for (const [key, cand] of refCandidates) {
+    const total = cand.ids.length;
+    if (total < 2) continue;
 
-  for (const n of notes) {
-    if (!n.metadata || n.metadata === "") continue;
-    let parsed: unknown;
-    try { parsed = JSON.parse(n.metadata); } catch { continue; }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    let hits = 0;
+    let sawScalar = false;
+    let sawArray = false;
+    const targets = new Set<string>();
+
+    for (let i = 0; i < total; i++) {
+      const sourceId = cand.ids[i]!;
+      const value = cand.vals[i]!;
       if (typeof value === "string") {
-        if (value.length < 1 || value.length > 512) continue;
-        const st = statOf(key);
-        st.total++;
-        const hit = matchRecord(value, n.id);
+        const hit = matchRecord(value, sourceId);
         if (hit) {
-          st.hits++;
-          st.sawScalar = true;
-          st.targets.add(hit);
+          hits++;
+          sawScalar = true;
+          targets.add(hit);
         }
-      } else if (Array.isArray(value) && value.length > 0 && value.every((x): x is string => typeof x === "string" && x.length >= 1 && x.length <= 512)) {
-        const st = statOf(key);
-        st.total++;
+      } else {
         let elemHits = 0;
         const matched: string[] = [];
         for (const item of value) {
-          const hit = matchRecord(item, n.id);
+          const hit = matchRecord(item, sourceId);
           if (hit) {
             elemHits++;
             matched.push(hit);
           }
         }
         if (elemHits >= 1 && elemHits * 2 > value.length) {
-          st.hits++;
-          st.sawArray = true;
-          for (const id of matched) st.targets.add(id);
+          hits++;
+          sawArray = true;
+          for (const id of matched) targets.add(id);
         }
       }
     }
-  }
 
-  const findings: DoctorFinding[] = [];
-  for (const [key, st] of stats) {
     // "Most": more than half the records holding text in this field, and at least two.
-    if (st.hits < 2 || st.hits * 2 <= st.total) continue;
+    if (hits < 2 || hits * 2 <= total) continue;
+
     const decl = declared.get(key) ?? [];
-    if (decl.some((d) => d.type === "reference" || d.hasEnum)) continue;
-    const on = decl.length > 0 ? decl.map((d) => d.tag) : topTypeHolding(db, key, scopeIds, allowedTags);
-    const targetTypes = sharedTargetTypes(db, st.targets, allowedTags);
+    let on: string[];
+    if (decl.length > 0) {
+      on = decl.map((d) => d.tag);
+    } else {
+      const counts = undeclaredKeyTypeCounts.get(key);
+      let bestName: string | null = null;
+      let bestCount = -1;
+      if (counts) {
+        for (const [name, c] of counts) {
+          if (c > bestCount || (c === bestCount && (bestName === null || name < bestName))) {
+            bestName = name;
+            bestCount = c;
+          }
+        }
+      }
+      on = bestName !== null ? [bestName] : [];
+    }
+
+    const targetTypes = sharedTargetTypesInMemory(targets, noteTypes);
     const specParts = ['type: "reference"'];
     if (targetTypes.length > 0) specParts.push(`target_tags: ${JSON.stringify(targetTypes)}`);
-    if (st.sawArray && !st.sawScalar) specParts.push('cardinality: "many"');
+    if (sawArray && !sawScalar) specParts.push('cardinality: "many"');
     const fieldSpec = `{${specParts.join(", ")}}`;
     const call = on.length > 0
       ? `manage-types {tag: "${on[0]}", fields: {"${key}": ${fieldSpec}}}${on.length > 1 ? ` (and on ${on.slice(1).join(", ")})` : ""}`
@@ -907,46 +1235,101 @@ function referenceGaps(
       type: "declared_reference_gap",
       severity: "info",
       subject: key,
-      detail: `field "${key}" names another record in ${st.hits} of ${plural(st.total, "record")} that hold text in it, but it isn't declared a reference${allowedTags ? " on any type this pass can see" : ""}, so the vault keeps it as plain text: it isn't a link, renames don't follow it, and near and backlinks don't see it.`,
+      detail: `field "${key}" names another record in ${hits} of ${plural(total, "record")} that hold text in it, but it isn't declared a reference${allowedTags ? " on any type this pass can see" : ""}, so the vault keeps it as plain text: it isn't a link, renames don't follow it, and near and backlinks don't see it.`,
       remedy: `If it points at records, declare it a reference: ${call}.`,
     });
   }
   return findings;
 }
 
-/**
- * The type most of the records holding `key` carry (none when they carry no
- * type). A scoped run looks only at in-scope records and names only an
- * allowed type: a record it sees may also carry a type it may not.
- */
-function topTypeHolding(db: Database, key: string, scopeIds: string | null, allowedTags: Set<string> | null): string[] {
-  if (/["\\]/.test(key)) return [];
-  const scope = scopeIds === null || allowedTags === null
-    ? ""
-    : " AND n.id IN (SELECT value FROM json_each(?)) AND nt.tag_name IN (SELECT value FROM json_each(?))";
-  const row = db
-    .prepare(`SELECT nt.tag_name AS name, COUNT(*) AS c FROM notes n JOIN note_tags nt ON nt.note_id = n.id JOIN tags t ON t.name = nt.tag_name
-      WHERE json_valid(n.metadata) AND json_type(n.metadata, '$."' || ? || '"') IS NOT NULL AND ${KIND_SQL} = 'type'${scope}
-      GROUP BY nt.tag_name ORDER BY c DESC LIMIT 1`)
-    .get(...(scopeIds === null || allowedTags === null ? [key] : [key, scopeIds, JSON.stringify([...allowedTags])])) as { name: string } | null;
-  return row ? [row.name] : [];
-}
-
 const MAX_NEAR_NAMES = 25;
 
-function nearNames(
-  db: Database,
+/**
+ * Find all pairs `(sorted[i], sorted[k])` (`i < k`) with `nearName(a, b) === true`
+ * in O(M * L) time via 1-edit-distance bucketing (exact match + single-char deletion
+ * + same-length single-position wildcard) instead of O(M^2 * L^2) pairwise Levenshtein.
+ */
+function findNearNamePairs(
+  list: { name: string; c: number }[],
+): { a: { name: string; c: number }; b: { name: string; c: number } }[] {
+  const sorted = list
+    .filter((item) => item.name.length >= 3)
+    .sort((p, q) => p.name.length - q.name.length || (p.name < q.name ? -1 : 1));
+  if (sorted.length < 2) return [];
+
+  const exactBuckets = new Map<string, number[]>();
+  const subBuckets = new Map<string, number[]>();
+  const lowers: string[] = new Array(sorted.length);
+
+  for (let i = 0; i < sorted.length; i++) {
+    const low = sorted[i]!.name.toLowerCase();
+    lowers[i] = low;
+    let exact = exactBuckets.get(low);
+    if (!exact) exactBuckets.set(low, (exact = []));
+    exact.push(i);
+    for (let p = 0; p < low.length; p++) {
+      const key = `${p}\u0000${low.slice(0, p)}${low.slice(p + 1)}`;
+      let sub = subBuckets.get(key);
+      if (!sub) subBuckets.set(key, (sub = []));
+      sub.push(i);
+    }
+  }
+
+  // Collect deduplicated candidate pairs keyed by (minIdx, maxIdx).
+  const candidateNeighbors = new Map<number, Set<number>>();
+  const addCandidate = (i: number, k: number) => {
+    const lo = i < k ? i : k;
+    const hi = i < k ? k : i;
+    let set = candidateNeighbors.get(lo);
+    if (!set) candidateNeighbors.set(lo, (set = new Set()));
+    set.add(hi);
+  };
+
+  // 1. Exact lowercase matches (case-only difference)
+  for (const idxs of exactBuckets.values()) {
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) addCandidate(idxs[a]!, idxs[b]!);
+    }
+  }
+  // 2. Same-length 1-char substitutions
+  for (const idxs of subBuckets.values()) {
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) addCandidate(idxs[a]!, idxs[b]!);
+    }
+  }
+  // 3. Length diff = 1 (deleting 1 char from longer string yields shorter string)
+  for (let i = 0; i < sorted.length; i++) {
+    const low = lowers[i]!;
+    if (low.length <= 3) continue;
+    for (let p = 0; p < low.length; p++) {
+      const del = low.slice(0, p) + low.slice(p + 1);
+      const matches = exactBuckets.get(del);
+      if (!matches) continue;
+      for (const j of matches) addCandidate(j, i);
+    }
+  }
+
+  const out: { a: { name: string; c: number }; b: { name: string; c: number } }[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const neighbors = candidateNeighbors.get(i);
+    if (!neighbors) continue;
+    const sortedNeighbors = [...neighbors].sort((x, y) => x - y);
+    for (const k of sortedNeighbors) {
+      if (nearName(sorted[i]!.name, sorted[k]!.name)) {
+        out.push({ a: sorted[i]!, b: sorted[k]! });
+      }
+    }
+  }
+  return out;
+}
+
+function buildNearNameFindings(
   stats: FieldStat[],
-  declared: Map<string, { tag: string; type?: string }[]>,
-  allowedTags: Set<string> | null,
-  scopeIds: string | null,
+  declared: Map<string, DeclaredFieldInfo[]>,
+  allowedTypeNames: Set<string>,
+  tagCounts: Map<string, number>,
 ): DoctorFinding[] {
-  // A scoped run counts only the records it may see (a private co-tag hides one).
-  const inScope = scopeIds === null ? "" : " AND nt.note_id IN (SELECT value FROM json_each(?))";
-  const typeRows = db
-    .prepare(`SELECT t.name AS name, (SELECT COUNT(*) FROM note_tags nt WHERE nt.tag_name = t.name${inScope}) AS c FROM tags t WHERE ${KIND_SQL} = 'type'`)
-    .all(...(scopeIds === null ? [] : [scopeIds])) as { name: string; c: number }[];
-  const types = typeRows.filter((r) => !allowedTags || allowedTags.has(r.name)).map((r) => ({ name: r.name, c: r.c }));
+  const types = [...allowedTypeNames].map((name) => ({ name, c: tagCounts.get(name) ?? 0 }));
   const fieldUse = new Map<string, number>();
   for (const st of stats) fieldUse.set(st.key, st.records);
   for (const k of declared.keys()) if (!fieldUse.has(k)) fieldUse.set(k, 0);
@@ -954,11 +1337,8 @@ function nearNames(
 
   const pairs: { kind: "type" | "field"; a: { name: string; c: number }; b: { name: string; c: number } }[] = [];
   for (const [kind, list] of [["type", types], ["field", fields]] as const) {
-    const sorted = [...list].sort((p, q) => p.name.length - q.name.length || (p.name < q.name ? -1 : 1));
-    for (let i = 0; i < sorted.length; i++) {
-      for (let k = i + 1; k < sorted.length && sorted[k]!.name.length - sorted[i]!.name.length <= 1; k++) {
-        if (nearName(sorted[i]!.name, sorted[k]!.name)) pairs.push({ kind, a: sorted[i]!, b: sorted[k]! });
-      }
+    for (const pair of findNearNamePairs(list)) {
+      pairs.push({ kind, ...pair });
     }
   }
   pairs.sort((p, q) => q.a.c + q.b.c - (p.a.c + p.b.c));
@@ -982,4 +1362,3 @@ function nearNames(
   }
   return findings;
 }
-
