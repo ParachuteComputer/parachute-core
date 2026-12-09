@@ -326,7 +326,6 @@ export class BunSqliteStore implements Store {
 
     const metadata = note.metadata ?? {};
     const prior = priorMetadata ?? {};
-    let outbound: ReturnType<typeof linkOps.getLinks> | undefined; // read once, for a restore's top-up
 
     for (const [fieldName, { spec }] of resolution.mergedFields) {
       if (spec.type !== "reference") continue;
@@ -340,31 +339,9 @@ export class BunSqliteStore implements Store {
       }
 
       if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it. A restore (T-655 D7) puts it back in step, as for a changed
-        // value, with two differences: a link already to the right record is kept (with its metadata), and nothing
-        // about a record the caller can't see is touched. If the value names a hidden record, the field is left as
-        // it is; links under the field's name to hidden records always stay.
-        if (rebuild && typeof nextValue === "string" && nextValue.trim() !== "") {
-          const held = resolveLinkTargetDetailed(this.db, nextValue);
-          if (!(held.resolved && linkVisible && !linkVisible(held.note_id!))) {
-            outbound ??= linkOps.getLinks(this.db, note.id, { direction: "outbound" });
-            clearQueuedLink(this.db, note.id, fieldName);
-            clearAmbiguousLink(this.db, note.id, fieldName);
-            for (const l of outbound) {
-              if (l.relationship !== fieldName || (held.resolved && l.targetId === held.note_id)) continue;
-              if (linkVisible && !linkVisible(l.targetId)) continue;
-              linkOps.deleteLink(this.db, note.id, l.targetId, fieldName);
-            }
-            if (held.resolved) {
-              if (!outbound.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
-                linkOps.createLink(this.db, note.id, held.note_id!, fieldName);
-              }
-            } else {
-              const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
-              if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
-            }
-          }
-        }
+        // unchanged — link (if any) already reflects it. A restore (T-655 D7) puts it back in step through the
+        // array reconcile, as a one-item set (see syncReferenceFieldArrayLinks).
+        if (rebuild) this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible, true);
         continue;
       }
 
@@ -464,7 +441,7 @@ export class BunSqliteStore implements Store {
     nextValue: unknown,
     priorValue: unknown,
     linkVisible?: (noteId: string) => boolean,
-    /** T-655 D7: a restore with the same membership still makes any missing link, and removes nothing. */
+    /** T-655 D7: a restore puts the field's links back in step even when the membership is the same. */
     rebuild = false,
   ): void {
     const nextSet = referenceValueToSet(nextValue);
@@ -472,6 +449,11 @@ export class BunSqliteStore implements Store {
 
     const sameMembership = setsEqual(nextSet, priorSet);
     if (sameMembership && !rebuild) return; // same membership — nothing to do
+    if (sameMembership) {
+      // A restore's pass (T-655 D7): stale queue and ambiguity rows go; the values below queue or record again.
+      clearQueuedLink(this.db, noteId, fieldName);
+      clearAmbiguousLink(this.db, noteId, fieldName);
+    }
 
     // Resolve the ENTIRE next-set (queuing misses) → the target ids the
     // field's edges under this relationship should point at right now.

@@ -186,7 +186,7 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     expect(targets).toEqual([alpha.id]);
   });
 
-  it("a scoped restore whose value names a hidden record deletes nothing and queues nothing", async () => {
+  it("a scoped restore whose value names a hidden record neither links nor queues it", async () => {
     await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
     const hidden = await store.createNote("secret", { path: "Projects/Alpha", tags: ["private"] });
     const visible = await store.createNote("open", { path: "Projects/Open" });
@@ -198,7 +198,7 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     const v = (await store.listNoteVersions(task.id)).at(-1)!;
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
     expect((await store.getNote(task.id))?.content).toBe("do it");
-    expect(meta(task.id, visible.id, "project")).toEqual({ by: "hand" });
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === visible.id)).toBe(false); // a visible stray goes
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
     expect(queuedFor(task.id)).toEqual([]);
   });
@@ -247,5 +247,46 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     const out = linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => `${l.relationship}->${l.targetId}`);
     expect(out).toEqual([`lead->${ada.id}`]);
     expect(queuedFor(task.id)).toEqual(["People/Gone"]);
+  });
+
+  it("a scoped restore keeps an in-step link whose value is ambiguous only beyond the caller's scope", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const seen = await store.createNote("# Alpha\nopen", { path: "Projects/A1" });
+    await store.createNote("# Alpha\nsecret", { path: "Projects/A2", tags: ["private"] });
+    const a2 = (await store.getNoteByPath("Projects/A2"))!;
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Alpha" } });
+    await store.createLink(task.id, seen.id, "project", { since: 2024 });
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== a2.id });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    expect(meta(task.id, seen.id, "project")).toEqual({ since: 2024 });
+  });
+
+  it("a restore clears a stray link under a field that is empty on both sides", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const x = await store.createNote("x", { path: "Projects/X" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"] });
+    await store.createLink(task.id, x.id, "project");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" })).toEqual([]);
+  });
+
+  it("a scoped restore whose value names a hidden record still drops a visible stray", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const hidden = await store.createNote("secret", { path: "Projects/Alpha", tags: ["private"] });
+    const v1 = await store.createNote("open", { path: "Projects/Open" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    await store.createLink(task.id, v1.id, "project");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    const out = linkOps.getLinks(db, task.id, { direction: "outbound" });
+    expect(out.some((l) => l.targetId === v1.id)).toBe(false);
+    expect(out.some((l) => l.targetId === hidden.id)).toBe(true); // made by the unscoped create; the scoped restore leaves it
   });
 });
