@@ -3869,6 +3869,45 @@ export function getVaultMap(
     };
   }
 
+  if (excludeTags.length > 0) {
+    const exPh = excludeTags.map(() => "?").join(",");
+    const visibleCte = `WITH visible AS (SELECT id FROM notes WHERE id NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh})))`;
+    const totalRow = db
+      .prepare(`${visibleCte} SELECT COUNT(*) as c FROM visible`)
+      .get(...excludeTags) as { c: number };
+    const tagRows = db
+      .prepare(
+        `${visibleCte}
+         SELECT nt.tag_name AS name, COUNT(*) AS count
+         FROM note_tags nt JOIN visible v ON v.id = nt.note_id
+         GROUP BY nt.tag_name
+         ORDER BY count DESC, name ASC`,
+      )
+      .all(...excludeTags) as { name: string; count: number }[];
+    const bucketRows = db
+      .prepare(
+        `${visibleCte}
+         SELECT ${pathBucketExpr("n.path")} AS name, COUNT(*) AS count
+         FROM notes n JOIN visible v ON v.id = n.id
+         WHERE n.path IS NOT NULL
+         GROUP BY name
+         ORDER BY count DESC, name ASC`,
+      )
+      .all(...excludeTags) as { name: string; count: number }[];
+    const unfiledRow = db
+      .prepare(
+        `${visibleCte}
+         SELECT COUNT(*) as c FROM notes n JOIN visible v ON v.id = n.id WHERE n.path IS NULL`,
+      )
+      .get(...excludeTags) as { c: number };
+    return {
+      total_notes: totalRow.c,
+      tags: withKinds(db, tagRows),
+      path_buckets: bucketRows,
+      unfiled_notes: unfiledRow.c,
+    };
+  }
+
   const totalRow = db.prepare("SELECT COUNT(*) as c FROM notes").get() as { c: number };
 
   const tagRows = db

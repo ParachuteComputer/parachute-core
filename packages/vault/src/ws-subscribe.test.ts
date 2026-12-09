@@ -56,6 +56,8 @@ async function fakeAuth(req: Request, _cfg: VaultConfig): Promise<{ error: Respo
       return mk(["vault:read"], ["work/eng"]);
     case "scoped-sales":
       return mk(["vault:read"], ["work/sales"]); // a DIFFERENT tag-scope
+    case "pinned-none": // same verb, no tag scope, but follows none of the vault's skills (T-641 K2)
+      return { ...mk(["vault:read"]), skills_pin: "none" };
     case "forbidden":
       return { error: Response.json({ error: "Forbidden" }, { status: 403 }) };
     default:
@@ -382,6 +384,18 @@ describe("WS live-query — tag-scope isolation (per-agent boundary)", () => {
     h.send({ type: "auth", token: "scoped-eng" });
     await h.readSnapshot();
     h.send({ type: "auth", token: "readonly" }); // scoped_tags null, still vault:read
+    expect((await h.waitClose()).code).toBe(4403);
+  });
+
+  it("re-auth that CHANGES the skills pin (unpinned → \"none\", same verb) → 4403", async () => {
+    // The subscription's skill visibility is frozen at register; only this check stops an
+    // unpinned socket from streaming skill text to a token that may no longer see it.
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe`);
+    await h.ready();
+    h.send({ type: "auth", token: "readonly" });
+    await h.readSnapshot();
+    h.send({ type: "auth", token: "pinned-none" });
     expect((await h.waitClose()).code).toBe(4403);
   });
 

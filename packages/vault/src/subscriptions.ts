@@ -67,7 +67,7 @@ import type { DeletedNoteRef, HookEvent, NoteHookPayload } from "../core/src/hoo
 import { defaultHookRegistry } from "../core/src/hooks.ts";
 import { toNoteIndex } from "../core/src/notes.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
-import { expandTokenTagScopeNow, noteWithinTagScope, scrubNoteTagsByScope } from "./tag-scope.ts";
+import { expandTokenTagScopeNow, noteVisibleWithSkillsPin, noteWithinTagScope, scrubNoteTagsByScope } from "./tag-scope.ts";
 import type { LiveMatcher } from "../core/src/live-match.ts";
 
 /** Default per-vault concurrent-subscription cap. Over it → 503. */
@@ -125,6 +125,8 @@ interface Subscription {
   /** The grant the subscriber's token is under (docs/SPEC-1.0-grants.md §4.1: ending the grant closes the socket):
    *  checked before every event, and closed at once by `closeGrant`. Null for a credential with no grant. */
   readonly grant: string | null;
+  /** T-641 K2: token's `permissions.skills_pin` — hides live skill events when pin does not match live skillsRev. */
+  readonly skillsPin: string | null;
 }
 
 /** WebSocket message: `{ type: <event>, ...data }` — the event name becomes the
@@ -235,6 +237,8 @@ export class SubscriptionManager {
     countsTowardCap?: boolean;
     /** The token's grant id (`AuthResult.grant`), when it is under one. */
     grant?: string | null;
+    /** T-641 K2: the token's `permissions.skills_pin`, when pinned. */
+    skillsPin?: string | null;
   }): SubscriptionHandle | null {
     const countsTowardCap = args.countsTowardCap ?? true;
     const current = this.countForVault(args.vaultName);
@@ -248,7 +252,7 @@ export class SubscriptionManager {
       tagScopeAllowed: args.tagScopeAllowed,
       tagScopeRaw: args.tagScopeRaw,
       sink: args.sink,
-      held: args.tagScopeRaw === null ? null : new Set(args.heldIds ?? []),
+      held: args.tagScopeRaw === null && !args.skillsPin ? null : new Set(args.heldIds ?? []),
       lean: args.lean ?? false,
       tracksFlush: args.tracksFlush ?? true,
       countsTowardCap,
@@ -256,6 +260,7 @@ export class SubscriptionManager {
       maxBuffered: args.maxBuffered ?? DEFAULT_MAX_BUFFERED_EVENTS,
       closed: false,
       grant: args.grant ?? null,
+      skillsPin: args.skillsPin ?? null,
     };
     this.subs.add(sub);
     if (countsTowardCap) this.perVaultCount.set(args.vaultName, current + 1);
@@ -368,7 +373,7 @@ export class SubscriptionManager {
         // never held. A ref without tags (the note was already gone) reaches
         // unscoped subs only.
         const ref = payload as DeletedNoteRef;
-        if (held?.has(ref.id) || noteWithinTagScope({ id: ref.id, tags: ref.tags ?? [] } as Note, sub.tagScopeAllowed, sub.tagScopeRaw)) {
+        if (held?.has(ref.id) || noteVisibleWithSkillsPin(store.db, { id: ref.id, tags: ref.tags ?? [] } as Note, sub.tagScopeAllowed, sub.tagScopeRaw, sub.skillsPin)) {
           this.emit(sub, "remove", { id: ref.id });
         }
         held?.delete(ref.id);
@@ -380,7 +385,7 @@ export class SubscriptionManager {
       // `remove{id}` for an out-of-scope note would leak its UUID to a token
       // that could never have held it (M2).
       const note = payload as Note;
-      const inScope = noteWithinTagScope(note, sub.tagScopeAllowed, sub.tagScopeRaw);
+      const inScope = noteVisibleWithSkillsPin(store.db, note, sub.tagScopeAllowed, sub.tagScopeRaw, sub.skillsPin);
       const matches = sub.matcher.match(note) && inScope;
 
       if (matches) {

@@ -44,6 +44,15 @@ writes a skill. Packs, imports and the CLI install skills as before. The account
 three kinds of vault apart: theirs alone, theirs and shared (their skills still count; others' notes are data), and
 someone else's (its notes and guides are not standing orders).
 
+**A shared vault's working rules reach a member's AI only as the member read them (T-641).** `GET /api/skills` gives
+the vault's skills and their revision `rev` in one read. A pass for one vault may carry `permissions.skills_pin`: the vault then
+shows its skills only while their revision still equals the pin, and with `"none"` never. When the owner changes a
+skill, a pinned pass sees no skill anywhere (by id, lists, search, links, files, the Skills extension, live
+subscriptions, export) until it is minted with the new revision, and it sees no version history. An owner's write may
+carry `if_skills_rev` and is refused (409 `skills_changed`) when a skill changed since that read; a write that touches
+a skill answers with `skills_rev_after`. The account door's brief can say, on a shared vault's row, that the person
+follows its working rules or that they changed since the person read them.
+
 **Records are found the way an AI names them.** `query-records {id: "Night Transfers"}` finds
 `Literature Review/Sources/Night Transfers` when exactly one visible record's path ends that way (two or more stay not
 found) (#223). A plain search of several words that no note holds all of now answers with the notes holding some of

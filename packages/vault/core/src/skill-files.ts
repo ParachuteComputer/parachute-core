@@ -11,7 +11,9 @@
 import { GIVE_THE_LINK } from "./app-links.ts";
 import type { VaultProjection, ProjectionTag } from "./vault-projection.ts";
 import { byteLength } from "./history.ts";
-import { hasSkillType } from "./skills.ts";
+import { hasSkillType, skillName } from "./skills.ts";
+/** A record path's last segment as a skill name (`Skills/Brand Design` → `brand-design`); it lives in skills.ts now. */
+export { skillName };
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
 import { appletExamples, appletRecipe, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";
 
@@ -39,18 +41,6 @@ export interface VaultSkill {
   name: string;
   /** Relative file path → text. Always has `SKILL.md`. */
   files: Record<string, string>;
-}
-
-/** A record path's last segment as a skill name: `Skills/Brand Design` → `brand-design`. */
-export function skillName(path: string): string {
-  const last = path.split("/").pop() ?? "";
-  return last
-    .normalize("NFKD")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64)
-    .replace(/-+$/g, "");
 }
 
 /**

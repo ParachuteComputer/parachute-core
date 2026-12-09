@@ -665,6 +665,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
 | `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` (or `current_body_rev`, `your_body_rev`) | `if_updated_at` didn't match the note's current `updated_at`, or `if_body_rev` didn't match its current `body_rev` — someone (or a machine write) changed it first. Re-read and retry. |
+| `skills_changed` | 409 | `expected_skills_rev`, `current_skills_rev` | A write's `if_skills_rev` didn't match the vault's skills revision: a skill changed since that read (T-641). Re-read `GET /api/skills` and retry. A pass whose `skills_pin` withholds skills gets no `current_skills_rev`. |
 | `transition_conflict` | 409 | `note_id`, `path`, `field`, `expected_from`, `to`, `current` | `state_transition`'s compare-and-set: the field's CURRENT value didn't equal `from`. Distinct vocabulary from `conflict` — a value mismatch, not a stale `updated_at` token. |
 | `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). |
 | `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note sharing a path but differing extension. Pass `extension` to disambiguate, or use the candidate's ID. |
@@ -2688,6 +2689,24 @@ the report can't reveal whether a hidden path exists.
 tags/fields/notes — the report is re-run with the caller's expanded
 allowlist rather than filtered after the fact, so aggregate `summary`
 counts never reflect out-of-scope activity.
+
+### Shared working rules (`GET /api/skills`, `skills_pin`) — T-641
+
+- `GET /vault/{name}/api/skills` (`vault:read`; refused for a pass held to some tags) returns
+  `{rev, skills: [{id, path, name, hash, fields, body, links, updated_at, last_updated_by}]}` from one read, so the
+  revision shown is the revision pinned. `rev` is a SHA-256 over every record of type `skill` (and its subtypes):
+  body, fields, path, extension, types, outgoing links and files. It moves on any such change, never on a read or on other records.
+  `hash` is one skill's part of it, for marking New, Changed and Removed.
+- A hub pass may carry `permissions.skills_pin`: `"none"` or a `rev`, on a pass whose scopes name exactly one vault
+  (the hub refuses it on any other). While the vault's `rev` equals the pin, the
+  pass sees skills as usual; with `"none"` or a stale pin every skill record is hidden on every read surface (by id
+  and path, lists and counts, search, links, `near`, files and tickets, the MCP Skills extension, live
+  subscriptions, export), and `GET /api/skills` answers 403 `skills_withheld`. A pinned pass reads no version
+  history. A malformed pin is refused (401), never read as no pin. A pinned pass mints only passes with the same pin
+  or `"none"`.
+- A write that may change a skill (create, update, delete, restore, a file on a skill) accepts `if_skills_rev`
+  (body or query) and is refused with `skills_changed` (409) when it doesn't match. A write that touched a skill
+  answers with `skills_rev_after` (and the header `X-Parachute-Skills-Rev-After`), computed in the same transaction.
 
 ### Export
 

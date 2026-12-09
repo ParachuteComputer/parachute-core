@@ -203,3 +203,15 @@ export function refuseSkillWrite(
   if (wasSkill) throw new SkillWriteError("take the skill type off a record");
   if (isSkill) throw new SkillWriteError("make a record a skill");
 }
+
+/** Slugify a record path's last segment into an Agent Skills name (`Skills/Style Guide` → `style-guide`). */
+export function skillName(path: string): string {
+  const last = path.split("/").pop() ?? "";
+  return last
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+}

@@ -66,7 +66,7 @@ import {
   vaultScopeName,
 } from "./scope-explanations.ts";
 import { getUserById, resolveUser } from "./users.ts";
-import { bearerPermissionsProblem, carriedPermissions, ENFORCED_PERMISSION_KEYS, HUB_SET_PERMISSION_KEYS, scopedAdminProblem, scopedTagsWiderThanMinter, unknownPermissionKeys } from "./permissions-claim.ts";
+import { bearerPermissionsProblem, carriedPermissions, ENFORCED_PERMISSION_KEYS, HUB_SET_PERMISSION_KEYS, scopedAdminProblem, scopedTagsWiderThanMinter, skillsPinProblem, skillsPinWiderThanMinter, unknownPermissionKeys } from "./permissions-claim.ts";
 import { KEY_NAME_RE, ownerOf } from "./keys.ts";
 
 // Re-export `canGrant` so existing importers (and the symmetric revoke path)
@@ -482,6 +482,8 @@ export async function handleApiMintToken(req: Request, deps: ApiMintTokenDeps): 
     // Scope gap 4: a tag limit narrows read and write, never admin.
     const scopedAdmin = scopedAdminProblem(scopes, permissionsClaim);
     if (scopedAdmin !== null) return jsonError(400, "invalid_scope", scopedAdmin);
+    const badSkillsPin = skillsPinProblem(permissionsClaim, scopes);
+    if (badSkillsPin !== null) return jsonError(400, "invalid_request", badSkillsPin);
     permissionsCanonical = JSON.stringify(permissionsClaim);
   }
   // The write stamp (ROADMAP 0.9.1): a pass minted by a named key carries that key's name and on-behalf-of prefix
@@ -518,10 +520,12 @@ export async function handleApiMintToken(req: Request, deps: ApiMintTokenDeps): 
     permissionsCanonical = JSON.stringify(permissionsClaim);
   }
 
-  // Never wider than the bearer, tags included (fix 13): the scope checks
+  // Never wider than the bearer, tags and skills_pin included (fix 13, T-641 K2): the scope checks
   // above attenuate scope strings only.
   const widerTags = scopedTagsWiderThanMinter(bearerPermissions, permissionsClaim);
   if (widerTags !== null) return jsonError(400, "invalid_scope", widerTags);
+  const widerSkillsPin = skillsPinWiderThanMinter(bearerPermissions, permissionsClaim);
+  if (widerSkillsPin !== null) return jsonError(400, "invalid_scope", widerSkillsPin);
 
   // Derive the `vault_scope` pin. Collect the set of vault names `<N>` from
   // every requested `vault:<N>:<verb>` scope that was authorized via a

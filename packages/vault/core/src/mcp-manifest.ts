@@ -361,6 +361,10 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
             enum: ["error", "ignore", "update", "replace"],
             description: "What to do when `path` already names an existing note (vault#555). See the tool description for the full contract of each mode. Default \"error\" — unchanged path_conflict behavior.",
           },
+          if_skills_rev: {
+            type: "string",
+            description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match.",
+          },
           summary: {
             type: "boolean",
             description: "Batch calls only (a `notes` array): return a compact `{created, ids, failed}` shape instead of N full note objects. See the tool description. Ignored on a single-note call.",
@@ -425,6 +429,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           created_at: { type: "string", description: "New created_at timestamp" },
           if_updated_at: { type: "string", description: "Optimistic concurrency check: the note's `updatedAt` as you last read it. Rejects with a conflict error if the note has been modified since. Required unless `force: true` is set, the call is `append`/`prepend`-only, or a body-only edit carries `if_body_rev`." },
           if_body_rev: { type: "string", description: "Body-revision concurrency check (core #200): the `body_rev` returned by a `lines`/`find` read or a prior edit reply. Rejects with a `conflict` error if the body changed since — including machine writes (transcripts, triggers) that leave `updatedAt` untouched. Required for line-number edits (`{from, to, text}`); `force` and `if_updated_at` alone don't cover them." },
+          if_skills_rev: { type: "string", description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match." },
           force: { type: "boolean", description: "Waive the *requirement to supply* `if_updated_at` and run the update unconditionally. Use only for bulk migrations or scripted writes where concurrency is known-safe. Note: this does not override an `if_updated_at` you actually pass — if you supply both, the precondition still applies and a mismatch returns a conflict error." },
           if_missing: { type: "string", enum: ["fail", "create"], description: "What to do when the note (by `id`/path) doesn't exist. `\"fail\"` (default) — error, current behavior. `\"create\"` — create the note from this same payload (content/path/tags/metadata become the create fields; the response carries `created: true`). Skips the `if_updated_at` precondition on the create branch (nothing to conflict with). Idempotent for sync loops that don't know ahead of time whether the note exists. See vault#309." },
           state_transition: {
@@ -546,6 +551,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           id: { type: "string", description: "Note ID, path, or (fallback, only when id/path both miss and exactly one note matches) its H1 title" },
           ids: { type: "array", items: { type: "string" }, description: "Several notes (IDs or paths), instead of `id`; up to 500" },
           erase_history: { type: "boolean", description: "Also erase every saved version, so the vault can't restore the note (default false; a git mirror or backup keeps its own copy). Needs admin scope. Takes only an exact id or path." },
+          if_skills_rev: { type: "string", description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match." },
         },
       },
       condition: "core",

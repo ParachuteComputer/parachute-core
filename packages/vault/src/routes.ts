@@ -56,7 +56,7 @@ import {
 } from "../core/src/wikilinks.ts";
 import { transactionAsync } from "../core/src/txn.ts";
 import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
-import { getNote, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
+import { getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
   parseContentRange,
@@ -90,12 +90,19 @@ import { boxTagHolders, forceFlag, parentsChange, tagChangeGuard as guardTagChan
 import { loadSchemaConfig } from "../core/src/schema-defaults.ts";
 import {
   buildExpandVisibility,
+  buildNoteVisibility,
+  doctorNoteTagsPredicate,
+  doctorScopeWithSkillsPin,
   filterHydratedLinksByTagScope,
+  filterHydratedLinksByVisibility,
   filterNotesByTagScope,
+  filterNotesByVisibility,
+  noteVisibleWithSkillsPin,
   noteWithinTagScope,
+  scrubTagCountsForHiddenSkills,
   scrubTagCountsForPrivateTags,
   scopedCountFilter,
-  doctorNoteTagsPredicate,
+  scopedCountFilterWithSkillsPin,
   scopeQueryTags,
   scrubIndexedFieldConflictError,
   scrubNotesTagsByScope,
@@ -104,6 +111,7 @@ import {
   scrubReferencingTagsByScope,
   scrubTagFieldViolationsByScope,
   scrubValidationStatusByScope,
+  tagScopedVaultWideForbidden,
   tagScopeForbidden,
   tagsWithinScope,
   projectTagUpdate,
@@ -111,7 +119,19 @@ import {
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
 import { isSkillTags, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
+import {
+  buildSkillsSnapshot,
+  computeSkillsRev,
+  isValidIfSkillsRev,
+  queryAsksForSkills,
+  SKILLS_PIN_NONE,
+  SkillsConflictError,
+  skillsHiddenForPin,
+  withSerializedAsyncTxn,
+  withSkillsPrecondition,
+} from "../core/src/skills-rev.ts";
 import { findTokensReferencingTag } from "./token-store.ts";
+import type { AuthResult } from "./auth.ts";
 
 /**
  * Tag-scope context threaded through handlers. `allowed` is the
@@ -126,9 +146,12 @@ export type TagScopeCtx = {
   /**
    * Under a grant (docs/SPEC-1.0-grants.md §4.1): a version is visible only if the types it had *then* are granted,
    * and a version with no recorded types is hidden from every narrow grant. Versions don't record types yet (core
-   * #114/#115), so a grant sees no history: a version list is empty and a version answers as missing.
+   * #114/#115), so a grant sees no history: a version list is empty and a version answers as missing. A skills pin
+   * (T-641 K2) sees none either, as a past version may hold skill text the member never read.
    */
   noHistory?: boolean;
+  /** T-641 K2: `permissions.skills_pin` ("none" or 64-char sha256 hex). Null/undefined = unpinned. */
+  skillsPin?: string | null;
 };
 
 const NO_TAG_SCOPE: TagScopeCtx = { allowed: null, raw: null };
@@ -159,7 +182,32 @@ export type WriteCtx = {
   member?: boolean;
 };
 
-const vis = (t: TagScopeCtx) => { const v = buildExpandVisibility(t.allowed, t.raw); return v ? { isVisible: v } : undefined; };
+const vis = (db: Database, t: TagScopeCtx) => {
+  const v = buildNoteVisibility(db, t.allowed, t.raw, t.skillsPin);
+  return v ? { isVisible: v } : undefined;
+};
+const skillsAreHidden = (db: Database, t: TagScopeCtx): boolean => Boolean(t.skillsPin && skillsHiddenForPin(db, t.skillsPin));
+const noteIdIsSkill = (db: Database, noteId: string): boolean => isSkillTags(getNoteTags(db, noteId), skillTypeNames(db));
+const invalidIfSkillsRevResponse = () =>
+  json(
+    {
+      error: "if_skills_rev must be a non-empty string",
+      error_type: "invalid_request",
+      field: "if_skills_rev",
+      hint: "pass the rev returned by GET /api/skills",
+    },
+    400,
+  );
+const skillsWithheldResponse = () =>
+  json(
+    {
+      error: "Forbidden",
+      error_type: "skills_withheld",
+      withheld: true,
+      message: "This vault's working rules are withheld for this token until its skills_pin matches the current revision.",
+    },
+    403,
+  );
 
 const NO_WRITE_CTX: WriteCtx = { actor: null, via: null };
 
@@ -179,7 +227,7 @@ function gateStrictWrite(
   enforceStrictWrite(store, shape, {
     maySkills: writeCtx.maySkills === true,
     ...(tagScope.raw !== null ? { mayChangePublished: mayPublish(store, tagScope) } : {}),
-    isVisible: buildExpandVisibility(tagScope.allowed, tagScope.raw),
+    isVisible: buildNoteVisibility(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
     bypass: writeCtx.bypassStrict === true,
     onBypass: (violations: ValidationWarning[]) => {
       logStrictBypass({
@@ -278,6 +326,19 @@ function conflictResponse(e: any): Response | null {
         note_id: e.note_id,
         message: e.message,
         hint: "re-read the note's lines (GET) and retry with its current `body_rev`",
+      },
+      409,
+    );
+  }
+  if (e && e.code === "SKILLS_CHANGED") {
+    return json(
+      {
+        error: "Conflict",
+        error_type: "skills_changed",
+        message: e.message,
+        ...(e.current_skills_rev !== undefined ? { current_skills_rev: e.current_skills_rev } : {}),
+        ...(e.expected_skills_rev !== undefined ? { expected_skills_rev: e.expected_skills_rev } : {}),
+        hint: e.hint,
       },
       409,
     );
@@ -1181,12 +1242,14 @@ function ambiguityVisibilityFor(
   db: Database,
   tagScope: TagScopeCtx,
 ): ((noteId: string) => boolean) | undefined {
-  if (tagScope.raw === null) return undefined;
+  if (tagScope.raw === null && !tagScope.skillsPin) return undefined;
   return (noteId: string) =>
-    noteWithinTagScope(
+    noteVisibleWithSkillsPin(
+      db,
       { id: noteId, tags: getNoteTags(db, noteId) } as Note,
       tagScope.allowed,
       tagScope.raw,
+      tagScope.skillsPin,
     );
 }
 
@@ -1258,13 +1321,14 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
 
+  const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const queryOpts: QueryOpts = {
     tags,
     tagMatch: (parseQuery(url, "tag_match") as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
     expand,
     excludeTags: parseQueryList(url, "exclude_tag"),
     hasTags: parseBoolOrUndef(parseQuery(url, "has_tags")),
-    hasLinks: linkOps.sqlHasLinks(parseBoolOrUndef(parseQuery(url, "has_links")), tagScope.raw !== null),
+    hasLinks: linkOps.sqlHasLinks(parseBoolOrUndef(parseQuery(url, "has_links")), hasVisibilityFilter),
     // Presence filter on dangling outbound wikilinks/structured links
     // (vault#555) — see core/src/types.ts QueryOpts.hasBrokenLinks.
     // vault#239: for a TAG-SCOPED reader NEITHER polarity is safe to push
@@ -1275,7 +1339,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // `narrowByVisibleBrokenness`. Identity for an unscoped reader.
     hasBrokenLinks: sqlHasBrokenLinks(
       parseBoolOrUndef(parseQuery(url, "has_broken_links")),
-      tagScope.raw !== null,
+      hasVisibilityFilter,
     ),
     // Presence filter on AMBIGUOUS outbound links — a target that matched ≥2
     // notes (vault#581) — see core/src/types.ts QueryOpts.hasAmbiguousLinks.
@@ -1285,7 +1349,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // `narrowByVisibleAmbiguity` on the reader's own visible sub-vault.
     hasAmbiguousLinks: sqlHasAmbiguousLinks(
       parseBoolOrUndef(parseQuery(url, "has_ambiguous_links")),
-      tagScope.raw !== null,
+      hasVisibilityFilter,
     ),
     path: parseQuery(url, "path") ?? undefined,
     pathPrefix: parseQuery(url, "path_prefix") ?? undefined,
@@ -1442,7 +1506,7 @@ function parseExpandParams(
       MAX_EXPAND_DEPTH,
     ),
   );
-  const isVisible = buildExpandVisibility(tagScope.allowed, tagScope.raw);
+  const isVisible = buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   return { ctx: { db, mode, expanded: new Set(), ...(isVisible ? { isVisible } : {}) }, depth };
 }
 
@@ -1621,7 +1685,7 @@ async function handleNotesBase(
     PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
-    if (e && e.code === "SKILL_NEEDS_ADMIN") return conflictResponse(e)!;
+    if (e && (e.code === "SKILL_NEEDS_ADMIN" || e.code === "SKILLS_CHANGED")) return conflictResponse(e)!;
     throw e;
   }
 }
@@ -1635,10 +1699,10 @@ async function handleNotesInner(
   writeCtx: WriteCtx = NO_WRITE_CTX,
 ): Promise<Response> {
   // Path resolution sees only what the pass can read (an ambiguous path never names a hidden note).
-  const scopeVisible = buildExpandVisibility(tagScope.allowed, tagScope.raw);
+  const db = store.db;
+  const scopeVisible = buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   const url = new URL(req.url);
   const method = req.method;
-  const db = store.db;
   const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(writeCtx.maySkills);
 
   // ---- Collection routes (no ID in path) ----
@@ -1655,7 +1719,7 @@ async function handleNotesInner(
         // Tag-scope: a token can't see what its allowlist excludes. Surface
         // as 404 (not 403) — the existence of the note is itself information
         // we shouldn't leak across the scope boundary.
-        if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+        if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           return json({ error: "Note not found", error_type: "not_found", id }, 404);
         }
         const includeContent = parseBool(parseQuery(url, "include_content"), true);
@@ -1680,10 +1744,12 @@ async function handleNotesInner(
           // Tag-scope: drop links whose neighbor is out of scope so the
           // hydrated sourceNote/targetNote summaries can't leak out-of-scope
           // ids/paths/tags. No-op for unscoped tokens.
-          result.links = filterHydratedLinksByTagScope(
+          result.links = filterHydratedLinksByVisibility(
+            db,
             linkOps.getLinksHydrated(db, note.id),
             tagScope.allowed,
             tagScope.raw,
+            tagScope.skillsPin,
           );
         }
         if (parseBool(parseQuery(url, "include_broken_links"), false)) {
@@ -1780,7 +1846,7 @@ async function handleNotesInner(
           const semanticResult = await store.semanticSearch(nearText, {
             ...parsed.queryOpts,
             cursor: undefined,
-            visible: buildExpandVisibility(tagScope.allowed, tagScope.raw),
+            visible: buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
           });
           // `scan` (0.9.2): a metadata operator or date_filter on a field that isn't indexed.
           const semanticWarnings: QueryWarning[] = [...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter })];
@@ -1789,7 +1855,7 @@ async function handleNotesInner(
               embeddingsPendingWarning(semanticResult.pendingCount, semanticResult.totalCandidates),
             );
           }
-          let filtered = filterNotesByTagScope(semanticResult.notes, tagScope.allowed, tagScope.raw);
+          let filtered = filterNotesByVisibility(db, semanticResult.notes, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
           // Apply the same scoped presence filters as the structured list.
           filtered = narrowByVisibleAmbiguity(
             db,
@@ -1966,7 +2032,7 @@ async function handleNotesInner(
               cursor: undefined,
               orderBy: undefined,
               // Fix 8: a scoped pass's answer is ranked over what it can see.
-              visible: buildExpandVisibility(tagScope.allowed, tagScope.raw),
+              visible: buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
             };
             if (mode === "hybrid") {
               // T-461: keyword + meaning, fused by rank: the same call MCP makes (core/src/store.ts hybridSearch), so
@@ -2032,7 +2098,7 @@ async function handleNotesInner(
           // across the scope boundary. Unlike the MCP path, REST enforces
           // tag-scope inline (no post-hoc wrapper to strip it for us), so
           // the gate has to live here explicitly.
-          if (rawResults.length === 0 && tagScope.allowed === null) {
+          if (rawResults.length === 0 && tagScope.allowed === null && !skillsAreHidden(db, tagScope)) {
             const suggestion = computeSearchDidYouMean(db, search);
             if (suggestion) {
               searchWarnings.push(searchDidYouMeanWarning(search, suggestion));
@@ -2042,7 +2108,7 @@ async function handleNotesInner(
         // Tag-scope: drop any result the token isn't permitted to see. Filter
         // happens after the store query so an empty post-filter list still
         // returns 200 [] (consistent with "no matches"), not 403.
-        let results = filterNotesByTagScope(rawResults, tagScope.allowed, tagScope.raw);
+        let results = filterNotesByVisibility(db, rawResults, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
         // Apply the same scoped presence filters as the structured list.
         results = narrowByVisibleAmbiguity(
           db,
@@ -2177,7 +2243,7 @@ async function handleNotesInner(
         const anchor = await resolveNote(store, nearNoteId, scopeVisible);
         if (!anchor) return json({ error: "Anchor note not found", error_type: "not_found", note_id: nearNoteId }, 404);
         // Tag-scope: anchor must itself be visible to this token.
-        if (!noteWithinTagScope(anchor, tagScope.allowed, tagScope.raw)) {
+        if (!noteVisibleWithSkillsPin(db, anchor, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           return json({ error: "Anchor note not found", error_type: "not_found", note_id: nearNoteId }, 404);
         }
         const nearSpec: linkOps.NearSpec = {
@@ -2206,12 +2272,14 @@ async function handleNotesInner(
         // but the wall makes it redundant for the `near[]` result set.
         // Unscoped tokens (`tagScope.raw === null`) install no predicate → the
         // FULL graph is walked exactly as before, behavior unchanged.
-        const isTraversable = tagScope.raw
+        const isTraversable = tagScope.raw !== null || Boolean(tagScope.skillsPin)
           ? (id: string) =>
-              noteWithinTagScope(
+              noteVisibleWithSkillsPin(
+                db,
                 { id, tags: getNoteTags(db, id) } as Note,
                 tagScope.allowed,
                 tagScope.raw,
+                tagScope.skillsPin,
               )
           : undefined;
         queryOpts.ids = [...linkOps.resolveNearScope(db, anchor.id, nearSpec, isTraversable)];
@@ -2243,17 +2311,18 @@ async function handleNotesInner(
           let rows;
           // Before the scoped branch, which lists the matches (a scan) and then aggregates their ids.
           assertNoAggregateScan(db, queryOpts);
-          if (tagScope.raw === null) {
+          // A pin that matches hides nothing, so it keeps the one-query path.
+          if (tagScope.raw === null && !skillsAreHidden(db, tagScope)) {
             rows = await store.aggregateNotes({ ...queryOpts, aggregate: aggregateParsed.aggregate });
           } else {
-            // Tag-scoped: filter to visible notes FIRST — fetch every note
+            // Tag-scoped or skills-pinned: filter to visible notes FIRST — fetch every note
             // the OTHER filters match (unpaginated, same `limit: 1000000`
             // "get everything" convention core's `syncAllWikilinks` uses),
-            // narrow via the SAME `filterNotesByTagScope` every other read
+            // narrow via the SAME visibility filter every other read
             // path applies, THEN aggregate over just that visible id set
             // (reusing the `ids` filter `near` already pushes into SQL).
             const allMatches = await store.queryNotes({ ...queryOpts, limit: 1000000, offset: 0 });
-            let visible = filterNotesByTagScope(allMatches, tagScope.allowed, tagScope.raw);
+            let visible = filterNotesByVisibility(db, allMatches, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
             // vault#581 auth review: a rollup over `has_ambiguous_links` is
             // the same oracle as the note-level filter — a non-zero count
             // still reveals the collision — so re-decide each note's
@@ -2348,7 +2417,7 @@ async function handleNotesInner(
           // Scope gap 2: a scoped page and its cursor follow only notes the caller may see.
           const page = await store.queryNotesPaged(
             queryOpts,
-            tagScope.raw === null ? undefined : (n) => noteWithinTagScope(n, tagScope.allowed, tagScope.raw),
+            buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
           );
           results = page.notes;
           nextCursor = page.next_cursor;
@@ -2392,7 +2461,7 @@ async function handleNotesInner(
       // Tag-scope: drop any result outside the allowlist before shaping
       // output. Same semantics as the search path — empty result is 200 [],
       // not 403.
-      results = filterNotesByTagScope(results, tagScope.allowed, tagScope.raw);
+      results = filterNotesByVisibility(db, results, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
       // vault#581 auth review — `has_ambiguous_links` must answer on the
       // reader's OWN sub-vault: the SQL filter counts a persisted row even
       // when the notes that collided are invisible, which would let a scoped
@@ -2482,7 +2551,7 @@ async function handleNotesInner(
                 path: n.path,
                 tags: n.tags,
                 metadata: n.metadata as Record<string, unknown> | undefined,
-              }, vis(tagScope)),
+              }, vis(db, tagScope)),
               tagScope.allowed,
               tagScope.raw,
             ),
@@ -2540,6 +2609,13 @@ async function handleNotesInner(
         );
       }
 
+      const withheldHeader = skillsAreHidden(db, tagScope) && queryAsksForSkills(db, queryOpts.tags);
+      const maybeWithheld = (res: Response): Response => {
+        if (!withheldHeader) return res;
+        const h = new Headers(res.headers);
+        h.set("X-Parachute-Skills-Withheld", "true");
+        return new Response(res.body, { status: res.status, headers: h });
+      };
       if (includeLinks || includeBrokenLinks || includeAmbiguousLinks || includeAttachments) {
         // Whole-page link hydration in a constant number of queries — the
         // per-note variant cost (1 link query + 1 summary query + N tag
@@ -2562,10 +2638,12 @@ async function handleNotesInner(
           const enriched: any = { ...n };
           if (linksByNote) {
             // Tag-scope: strip out-of-scope-neighbor links (no-op unscoped).
-            enriched.links = filterHydratedLinksByTagScope(
+            enriched.links = filterHydratedLinksByVisibility(
+              db,
               linksByNote.get(n.id) ?? [],
               tagScope.allowed,
               tagScope.raw,
+              tagScope.skillsPin,
             );
           }
           if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
@@ -2579,21 +2657,21 @@ async function handleNotesInner(
         // Warnings (vault#550): inline on the envelope, header either way
         // (see jsonWithWarnings).
         if (cursorMode) {
-          return jsonWithWarnings(
+          return maybeWithheld(jsonWithWarnings(
             { notes: enrichedOut, next_cursor: nextCursor, ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}) },
             queryWarnings,
-          );
+          ));
         }
-        return jsonWithWarnings(enrichedOut, queryWarnings);
+        return maybeWithheld(jsonWithWarnings(enrichedOut, queryWarnings));
       }
 
       if (cursorMode) {
-        return jsonWithWarnings(
+        return maybeWithheld(jsonWithWarnings(
           { notes: output, next_cursor: nextCursor, ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}) },
           queryWarnings,
-        );
+        ));
       }
-      return jsonWithWarnings(output, queryWarnings);
+      return maybeWithheld(jsonWithWarnings(output, queryWarnings));
     }
 
     // POST /notes — create (single or batch)
@@ -2711,7 +2789,7 @@ async function handleNotesInner(
         // unscoped tokens (tagScope.raw === null → always true). The throw
         // propagates to runBatch's PATH_CONFLICT catch → 409 path_conflict,
         // byte-identical to a genuine conflict (leaks nothing about WHY).
-        if (!noteWithinTagScope(existingNote, tagScope.allowed, tagScope.raw)) {
+        if (!noteVisibleWithSkillsPin(db, existingNote, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           throw new PathConflictError(existingNote.path ?? "");
         }
         if (mode === "ignore") {
@@ -2905,9 +2983,65 @@ async function handleNotesInner(
           }
         }
       };
+      const rawIfSkillsRev = body.if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
+      if (rawIfSkillsRev !== undefined && !isValidIfSkillsRev(rawIfSkillsRev)) return invalidIfSkillsRevResponse();
+      const ifSkillsRev = rawIfSkillsRev as string | undefined;
+      const hideSkills = skillsAreHidden(db, tagScope);
+      if (ifSkillsRev !== undefined && hideSkills) {
+        return conflictResponse(new SkillsConflictError(ifSkillsRev))!;
+      }
+      const skillTypesBeforeCreate = skillTypeNames(db);
+      // An upsert onto an existing skill's path changes that skill even when the item names no skill type.
+      const overwritesSkill = (it: any): boolean => {
+        if ((it?.if_exists !== "update" && it?.if_exists !== "replace") || typeof it?.path !== "string") return false;
+        const normalized = normalizePath(it.path);
+        const existing = normalized ? getNoteByPath(db, normalized, (it.extension as string | undefined) ?? "md") : null;
+        return existing !== null && isSkillTags(existing.tags, skillTypesBeforeCreate);
+      };
+      const mayTouchSkillCreate =
+        ifSkillsRev !== undefined || items.some((it: any) => isSkillTags(it?.tags, skillTypesBeforeCreate) || overwritesSkill(it));
+      let skillsRevBeforeCreate: string | null = null;
+      let skillsRevAfterCreate: string | null = null;
+      let mutatedIds = new Set<string>();
+      const runCreateAll = async () => {
+        if (ifSkillsRev !== undefined) {
+          const cur = computeSkillsRev(db);
+          skillsRevBeforeCreate = cur;
+          if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
+        } else if (mayTouchSkillCreate && !hideSkills) {
+          skillsRevBeforeCreate = computeSkillsRev(db);
+        }
+        await runBatch();
+        // Apply tag schema defaults, then re-read the notes whose metadata was
+        // actually default-filled so the response reflects the final on-disk
+        // state (the `created` entries were read before `applySchemaDefaults`
+        // ran). Mirrors the MCP create-note path (vault#316). Batched re-read
+        // (`getNotes` = one `WHERE id IN (...)`), skipped when no defaults
+        // applied so the common no-defaults path adds zero extra reads.
+        mutatedIds = new Set<string>();
+        for (const note of created) {
+          // "ignore" hits (vault#555) promise ZERO mutation, including
+          // schema-default backfill of a since-added default the existing
+          // note predates — skip them entirely.
+          if (noMutateIds.has(note.id)) continue;
+          // A scoped session's update of an existing note applied the defaults of
+          // the tags it brought (checked, in the existing-note branch); it never
+          // backfills defaults of the note's other tags, hidden ones included.
+          if (tagScope.raw !== null && existedMap.get(note.id) === true) continue;
+          if (note.tags?.length) {
+            for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
+              mutatedIds.add(id);
+            }
+          }
+        }
+        if (ifSkillsRev !== undefined || (mayTouchSkillCreate && !hideSkills)) {
+          skillsRevAfterCreate = computeSkillsRev(db);
+        }
+      };
       try {
-        await (batched ? transactionAsync(db, runBatch) : runBatch());
+        await (mayTouchSkillCreate ? withSerializedAsyncTxn(db, runCreateAll) : batched ? transactionAsync(db, runCreateAll) : runCreateAll());
       } catch (e: any) {
+        if (e && e.code === "SKILLS_CHANGED") return conflictResponse(e)!;
         // T-476: a write key making a skill (core skills.ts) — the same 403 as an update's (conflictResponse).
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
@@ -2954,28 +3088,6 @@ async function handleNotesInner(
         throw e;
       }
 
-      // Apply tag schema defaults, then re-read the notes whose metadata was
-      // actually default-filled so the response reflects the final on-disk
-      // state (the `created` entries were read before `applySchemaDefaults`
-      // ran). Mirrors the MCP create-note path (vault#316). Batched re-read
-      // (`getNotes` = one `WHERE id IN (...)`), skipped when no defaults
-      // applied so the common no-defaults path adds zero extra reads.
-      const mutatedIds = new Set<string>();
-      for (const note of created) {
-        // "ignore" hits (vault#555) promise ZERO mutation, including
-        // schema-default backfill of a since-added default the existing
-        // note predates — skip them entirely.
-        if (noMutateIds.has(note.id)) continue;
-        // A scoped session's update of an existing note applied the defaults of
-        // the tags it brought (checked, in the existing-note branch); it never
-        // backfills defaults of the note's other tags, hidden ones included.
-        if (tagScope.raw !== null && existedMap.get(note.id) === true) continue;
-        if (note.tags?.length) {
-          for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
-            mutatedIds.add(id);
-          }
-        }
-      }
       const refreshed =
         mutatedIds.size === 0
           ? created
@@ -2993,7 +3105,7 @@ async function handleNotesInner(
       // attached ONLY for items whose `if_exists` actually engaged — the
       // default "error" path's response shape is untouched.
       const final = refreshed.map((n) => {
-        const validated = attachValidationStatus(store, db, n, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+        const validated = attachValidationStatus(store, db, n, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
         const warnings = narrowWriteWarnings(db, linkWarningsByNote.get(n.id) ?? [], tagScope);
         const existed = existedMap.get(n.id);
         let out: any = validated;
@@ -3015,23 +3127,37 @@ async function handleNotesInner(
         return out;
       });
 
+      const includeSkillsRevAfter =
+        !hideSkills &&
+        skillsRevAfterCreate !== null &&
+        (ifSkillsRev !== undefined ||
+          skillsRevAfterCreate !== skillsRevBeforeCreate ||
+          refreshed.some((n) => isSkillTags(n.tags, skillTypeNames(db))));
+      const skillsHeaders = includeSkillsRevAfter ? { "X-Parachute-Skills-Rev-After": skillsRevAfterCreate! } : undefined;
+
       // Batch summary (vault#555) — compact shape instead of N full note
       // objects. Batch-only (a `notes` array); `summary` is ignored on a
       // single-note POST. Mirrors the MCP create-note tool exactly.
       if (body.notes && body.summary === true) {
-        return json(
+        return Response.json(
           {
             created: final.filter((n: any) => n.existed !== true).length,
             ids: final.map((n: any) => n.id),
             // Reserved for future partial-batch-failure reporting — a batch
             // create is all-or-nothing today, so this is always empty.
             failed: [] as unknown[],
+            ...(includeSkillsRevAfter ? { skills_rev_after: skillsRevAfterCreate } : {}),
           },
-          201,
+          { status: 201, headers: skillsHeaders },
         );
       }
 
-      return json(body.notes ? final : final[0], 201);
+      const payload = body.notes
+        ? final
+        : includeSkillsRevAfter && final[0]
+          ? { ...final[0], skills_rev_after: skillsRevAfterCreate }
+          : final[0];
+      return Response.json(payload, { status: 201, headers: skillsHeaders });
     }
 
     return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
@@ -3049,7 +3175,7 @@ async function handleNotesInner(
     if (method === "POST") {
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
-      if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+      if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
       const parsedBody = await parseJsonBody(req);
@@ -3158,28 +3284,43 @@ async function handleNotesInner(
           : undefined;
       if (transcribeUnavailable) warnNoTranscriptionProvider();
 
-      const attachment = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
-
-      if (explicitOptIn) {
-        const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-        if (noteMeta.transcribe_stub !== true) {
-          await store.updateNote(note.id, {
-            metadata: { ...noteMeta, transcribe_stub: true },
-            skipUpdatedAt: true,
-            skillAuthority: callerSkillAuthority,
-          });
+      const rawAttIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
+      if (rawAttIfSkillsRev !== undefined && !isValidIfSkillsRev(rawAttIfSkillsRev)) return invalidIfSkillsRevResponse();
+      const attIfSkillsRev = rawAttIfSkillsRev as string | undefined;
+      const attHideSkills = skillsAreHidden(db, tagScope);
+      if (attIfSkillsRev !== undefined && attHideSkills) return conflictResponse(new SkillsConflictError(attIfSkillsRev))!;
+      const noteIsSkill = isSkillTags(note.tags, skillTypeNames(db));
+      const { result: attachment, skills_rev_after: attRevAfter } = await withSkillsPrecondition(db, attIfSkillsRev, noteIsSkill, async () => {
+        const att = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
+        if (explicitOptIn) {
+          const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+          if (noteMeta.transcribe_stub !== true) {
+            await store.updateNote(note.id, {
+              metadata: { ...noteMeta, transcribe_stub: true },
+              skipUpdatedAt: true,
+              skillAuthority: callerSkillAuthority,
+            });
+          }
         }
-      }
-
-      return json(attachment, 201);
+        return att;
+      });
+      const includeAttRev = attRevAfter !== undefined && !attHideSkills && (attIfSkillsRev !== undefined || noteIsSkill);
+      return Response.json(
+        includeAttRev ? { ...attachment, skills_rev_after: attRevAfter } : attachment,
+        { status: 201, headers: includeAttRev ? { "X-Parachute-Skills-Rev-After": attRevAfter } : undefined },
+      );
     }
     if (method === "GET") {
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
-      if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+      if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
-      return json(await store.getAttachments(note.id));
+      const atts = await store.getAttachments(note.id);
+      if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
+        return json({ error: "Not found", error_type: "not_found" }, 404);
+      }
+      return json(atts);
     }
     return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
   }
@@ -3190,10 +3331,18 @@ async function handleNotesInner(
     if (method === "DELETE") {
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
-      if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+      if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
-      const result = await store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority });
+      const rawDelAttIfSkillsRev = url.searchParams.get("if_skills_rev") ?? undefined;
+      if (rawDelAttIfSkillsRev !== undefined && !isValidIfSkillsRev(rawDelAttIfSkillsRev)) return invalidIfSkillsRevResponse();
+      const delAttIfSkillsRev = rawDelAttIfSkillsRev as string | undefined;
+      const delAttHideSkills = skillsAreHidden(db, tagScope);
+      if (delAttIfSkillsRev !== undefined && delAttHideSkills) return conflictResponse(new SkillsConflictError(delAttIfSkillsRev))!;
+      const delAttIsSkill = isSkillTags(note.tags, skillTypeNames(db));
+      const { result, skills_rev_after: delAttRevAfter } = await withSkillsPrecondition(db, delAttIfSkillsRev, delAttIsSkill, async () =>
+        store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority }),
+      );
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
       // Unlink the storage file only if no other attachment still references
       // the same path. Best-effort: the row is already gone, so a missing
@@ -3205,7 +3354,11 @@ async function handleNotesInner(
           try { unlinkSync(filePath); } catch {}
         }
       }
-      return new Response(null, { status: 204 });
+      const includeDelAttRev = delAttRevAfter !== undefined && !delAttHideSkills && (delAttIfSkillsRev !== undefined || delAttIsSkill);
+      return new Response(null, {
+        status: 204,
+        headers: includeDelAttRev ? { "X-Parachute-Skills-Rev-After": delAttRevAfter } : undefined,
+      });
     }
     return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
   }
@@ -3235,7 +3388,7 @@ async function handleNotesInner(
     if (!vault) return json({ error: "Vault context required", error_type: "invalid_request" }, 400);
     const note = await resolveNote(store, idOrPath, scopeVisible);
     if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
-    if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+    if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
     return handleRetryTranscription(store, note, vault, callerSkillAuthority);
@@ -3253,10 +3406,11 @@ async function handleNotesInner(
     } else {
       note = await resolveNote(store, idOrPath, scopeVisible);
     }
-    if (note && !noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+    if (note && !noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
-    if (!note && (tagScope.raw !== null || !isNoteIdShape(idOrPath) ||
+    // Fail closed for a deleted note under a skills pin: with no live tags, nothing shows it wasn't a skill.
+    if (!note && (tagScope.raw !== null || Boolean(tagScope.skillsPin) || !isNoteIdShape(idOrPath) ||
       !(await store.listNoteVersions(idOrPath, { limit: 1 })).length)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
@@ -3305,6 +3459,11 @@ async function handleNotesInner(
       if (!parsed.ok) return parsed.response;
       const body = parsed.body;
       if (body.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
+      const rawRestoreIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
+      if (rawRestoreIfSkillsRev !== undefined && !isValidIfSkillsRev(rawRestoreIfSkillsRev)) return invalidIfSkillsRevResponse();
+      const restoreIfSkillsRev = rawRestoreIfSkillsRev as string | undefined;
+      const restoreHideSkills = skillsAreHidden(db, tagScope);
+      if (restoreIfSkillsRev !== undefined && restoreHideSkills) return conflictResponse(new SkillsConflictError(restoreIfSkillsRev))!;
       let selector: ReturnType<typeof parseHistorySelector>;
       try { selector = parseHistorySelector(body); } catch {
         return json({ error: "Invalid history selector", error_type: "invalid_request" }, 400);
@@ -3321,19 +3480,31 @@ async function handleNotesInner(
           wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
           wasTags: note?.tags,
         }, tagScope);
-        const restored = await store.restoreNoteVersion(id, storageIndex, {
-          actor: writeCtx.actor, via: writeCtx.via,
-          ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
-          skillAuthority: callerSkillAuthority,
-        });
-        let validated: any = attachValidationStatus(store, db, restored, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+        const restoreWasSkill = note ? isSkillTags(note.tags, skillTypeNames(db)) : false;
+        const { result: restored, skills_rev_after: restoreRevAfter } = await withSkillsPrecondition(db, restoreIfSkillsRev, restoreWasSkill, async () =>
+          store.restoreNoteVersion(id, storageIndex, {
+            actor: writeCtx.actor, via: writeCtx.via,
+            ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
+            skillAuthority: callerSkillAuthority,
+          }),
+        );
+        let validated: any = attachValidationStatus(store, db, restored, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
         validated = scrubNoteTagsByScope(validated, tagScope.allowed, tagScope.raw);
         if (validated.validation_status) {
           const vs = scrubValidationStatusByScope(validated.validation_status, tagScope.allowed, tagScope.raw);
           if (vs === undefined) { const { validation_status: _d, ...rest } = validated; validated = rest; }
           else validated = { ...validated, validation_status: vs };
         }
-        return json({ ...validated, restored_from: "import_ix" in selector ? selector : selector.version_ix, recreated: !note });
+        const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
+        return Response.json(
+          {
+            ...validated,
+            restored_from: "import_ix" in selector ? selector : selector.version_ix,
+            recreated: !note,
+            ...(includeRestoreRev ? { skills_rev_after: restoreRevAfter } : {}),
+          },
+          { status: 200, headers: includeRestoreRev ? { "X-Parachute-Skills-Rev-After": restoreRevAfter } : undefined },
+        );
       } catch (e: any) {
         if ("import_ix" in selector && e?.code === "HISTORY_UNRECOVERABLE" && e.origin !== "git-import") e = new ImportedHistoryUnrecoverableError(id, selector.import_ix, e.reason);
         const r = conflictResponse(e);
@@ -3350,7 +3521,7 @@ async function handleNotesInner(
   if (method === "GET") {
     const note = await resolveNote(store, idOrPath, scopeVisible);
     if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
-    if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+    if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
     const includeContent = parseBool(parseQuery(url, "include_content"), true);
@@ -3389,7 +3560,7 @@ async function handleNotesInner(
           path: note.path,
           tags: note.tags,
           metadata: note.metadata as Record<string, unknown> | undefined,
-        }, vis(tagScope)),
+        }, vis(db, tagScope)),
         tagScope.allowed,
         tagScope.raw,
       );
@@ -3416,10 +3587,12 @@ async function handleNotesInner(
     result = filterMetadata(result, parseIncludeMetadata(url));
     if (parseBool(parseQuery(url, "include_links"), false)) {
       // Tag-scope: drop out-of-scope-neighbor links (no-op unscoped).
-      result.links = filterHydratedLinksByTagScope(
+      result.links = filterHydratedLinksByVisibility(
+        db,
         linkOps.getLinksHydrated(db, note.id),
         tagScope.allowed,
         tagScope.raw,
+        tagScope.skillsPin,
       );
     }
     if (parseBool(parseQuery(url, "include_attachments"), false)) {
@@ -3449,6 +3622,11 @@ async function handleNotesInner(
       if (folded instanceof Response) return folded;
       const body = folded as any;
       if (body.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
+      const rawPatchIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
+      if (rawPatchIfSkillsRev !== undefined && !isValidIfSkillsRev(rawPatchIfSkillsRev)) return invalidIfSkillsRevResponse();
+      const patchIfSkillsRev = rawPatchIfSkillsRev as string | undefined;
+      const patchHideSkills = skillsAreHidden(db, tagScope);
+      if (patchIfSkillsRev !== undefined && patchHideSkills) return conflictResponse(new SkillsConflictError(patchIfSkillsRev))!;
       if (body.if_body_rev !== undefined && !isValidIfBodyRev(body.if_body_rev)) return invalidIfBodyRevResponse();
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (!note) {
@@ -3500,10 +3678,14 @@ async function handleNotesInner(
             metadata: createOpts.metadata,
             defaultTags: createOpts.tags,
           }, tagScope);
-          const created = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
-          if (tagsArr.length > 0) {
-            await applySchemaDefaults(store, db, [created.id], tagsArr, callerSkillAuthority);
-          }
+          const createWasSkill = isSkillTags(tagsArr, skillTypeNames(db));
+          const { result: created, skills_rev_after: upsertRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, createWasSkill, async () => {
+            const c = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
+            if (tagsArr.length > 0) {
+              await applySchemaDefaults(store, db, [c.id], tagsArr, callerSkillAuthority);
+            }
+            return c;
+          });
           // vault#321 F2 — apply `links.add` on the create branch.
           // MCP's create-on-missing branch already did this
           // (`core/src/mcp.ts` if_missing=create block); the REST side
@@ -3544,7 +3726,7 @@ async function handleNotesInner(
           const scopedCreateWarnings = narrowWriteWarnings(db, createWarnings, tagScope);
           const final = await store.getNote(created.id);
           if (!final) return json({ error: "Note disappeared", error_type: "internal_error" }, 500);
-          let validated: any = attachValidationStatus(store, db, final, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+          let validated: any = attachValidationStatus(store, db, final, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
           if (scopedCreateWarnings.length > 0) validated.warnings = scopedCreateWarnings;
           // Tag-scope (vault#568): scrub the echoed note so create-then-read
           // returns the SAME shape. Since G2 a scoped token can't add an
@@ -3558,21 +3740,24 @@ async function handleNotesInner(
             if (vs === undefined) { const { validation_status: _d, ...rest } = validated; validated = rest; }
             else validated = { ...validated, validation_status: vs };
           }
+          const includeUpsertRev = upsertRevAfter !== undefined && !patchHideSkills && (patchIfSkillsRev !== undefined || createWasSkill);
+          const upsertHeaders = includeUpsertRev ? { "X-Parachute-Skills-Rev-After": upsertRevAfter } : undefined;
           const includeContentResp = body.include_content !== false;
-          if (includeContentResp) return json({ ...validated, created: true });
+          if (includeContentResp) return Response.json({ ...validated, created: true, ...(includeUpsertRev ? { skills_rev_after: upsertRevAfter } : {}) }, { status: 200, headers: upsertHeaders });
           const lean: any = toNoteIndex(validated);
           const vs = (validated as any).validation_status;
           if (vs !== undefined) lean.validation_status = vs;
           if (scopedCreateWarnings.length > 0) lean.warnings = scopedCreateWarnings;
           lean.created = true;
-          return json(lean);
+          if (includeUpsertRev) lean.skills_rev_after = upsertRevAfter;
+          return Response.json(lean, { status: 200, headers: upsertHeaders });
         }
         throw new NotFoundError(`Note not found: "${idOrPath}"`);
       }
       // Tag-scope: existing note must be in scope. Mirror the read-side
       // 404-not-403 stance — a token can't see (and therefore can't
       // discover-then-modify) notes outside its allowlist.
-      if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+      if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         throw new NotFoundError(`Note not found: "${idOrPath}"`);
       }
       // Tag-scope: post-update tag set must still satisfy scope. Compute
@@ -3859,50 +4044,59 @@ async function handleNotesInner(
       const contentChanged = updates.content !== undefined
         || updates.append !== undefined
         || updates.prepend !== undefined;
-      if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
-        // Write-attribution (vault#298) — REST update. Stamp the most-recent-
-        // write columns on the same UPDATE that bumps updated_at. `updates`
-        // may carry no core fields at all (a pure tag/link mutation) — that's
-        // fine: `noteOps.updateNote` unconditionally SETs
-        // `updated_at`/`last_updated_by`/`last_updated_via` whenever
-        // `skipUpdatedAt` isn't set, so this still issues a real UPDATE.
-        updates.actor = writeCtx.actor;
-        updates.via = writeCtx.via;
-        await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
-      }
+      const skillTypesBeforePatch = skillTypeNames(db);
+      const patchTouchedSkill =
+        patchIfSkillsRev !== undefined ||
+        isSkillTags(note.tags, skillTypesBeforePatch) ||
+        isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
+        isSkillTags(body.tags?.remove, skillTypesBeforePatch);
+      const { result: linkWarnings, skills_rev_after: patchRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
+        if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
+          // Write-attribution (vault#298) — REST update. Stamp the most-recent-
+          // write columns on the same UPDATE that bumps updated_at. `updates`
+          // may carry no core fields at all (a pure tag/link mutation) — that's
+          // fine: `noteOps.updateNote` unconditionally SETs
+          // `updated_at`/`last_updated_by`/`last_updated_via` whenever
+          // `skipUpdatedAt` isn't set, so this still issues a real UPDATE.
+          updates.actor = writeCtx.actor;
+          updates.via = writeCtx.via;
+          await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
+        }
 
-      // --- Remove links (after core UPDATE; conflict would have thrown already) ---
-      for (const { targetId, relationship } of resolvedLinksToRemove) {
-        await store.deleteLink(note.id, targetId, relationship);
-      }
+        // --- Remove links (after core UPDATE; conflict would have thrown already) ---
+        for (const { targetId, relationship } of resolvedLinksToRemove) {
+          await store.deleteLink(note.id, targetId, relationship);
+        }
 
-      // Tags
-      if (body.tags?.add?.length) {
-        await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority });
-        await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
-      }
-      if (body.tags?.remove?.length) {
-        await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority });
-      }
+        // Tags
+        if (body.tags?.add?.length) {
+          await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority });
+          await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
+        }
+        if (body.tags?.remove?.length) {
+          await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority });
+        }
 
-      // Add links. `unresolved_link` / `ambiguous_link` warnings (vault#555,
-      // vault#570) — a target that doesn't resolve is queued for lazy
-      // resolution (backfills automatically when a matching note is created
-      // later); a target matching ≥2 notes is neither linked nor queued.
-      // Never silently dropped.
-      const linkWarnings: QueryWarning[] = [];
-      if (body.links?.add) {
-        for (const link of body.links.add as { target: string; relationship: string; metadata?: Record<string, unknown> }[]) {
-          const outcome = resolveOrQueueLink(db, note.id, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
-          if (outcome.status === "resolved") {
-            await store.createLink(note.id, outcome.note_id, link.relationship, link.metadata);
-          } else if (outcome.status === "ambiguous") {
-            linkWarnings.push(ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
-          } else {
-            linkWarnings.push(unresolvedLinkWarning(link.target, link.relationship));
+        // Add links. `unresolved_link` / `ambiguous_link` warnings (vault#555,
+        // vault#570) — a target that doesn't resolve is queued for lazy
+        // resolution (backfills automatically when a matching note is created
+        // later); a target matching ≥2 notes is neither linked nor queued.
+        // Never silently dropped.
+        const warnings: QueryWarning[] = [];
+        if (body.links?.add) {
+          for (const link of body.links.add as { target: string; relationship: string; metadata?: Record<string, unknown> }[]) {
+            const outcome = resolveOrQueueLink(db, note.id, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
+            if (outcome.status === "resolved") {
+              await store.createLink(note.id, outcome.note_id, link.relationship, link.metadata);
+            } else if (outcome.status === "ambiguous") {
+              warnings.push(ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
+            } else {
+              warnings.push(unresolvedLinkWarning(link.target, link.relationship));
+            }
           }
         }
-      }
+        return warnings;
+      });
 
       // Response shape: full Note (back-compat default) or lean NoteIndex
       // (vault#285 friction point 2.response — opt-out for callers making
@@ -3921,7 +4115,7 @@ async function handleNotesInner(
       if (contentChanged) {
         linkWarnings.push(...getContentWikilinkWarnings(db, note.id, updatedNote.content, linkOptFor(db, tagScope).linkVisible));
       }
-      let validated: any = attachValidationStatus(store, db, updatedNote, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+      let validated: any = attachValidationStatus(store, db, updatedNote, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
       // Tag-scope (vault#568): the update response echoes the STORED note, so
       // without this a scoped caller could recover a co-tagged note's full tag
       // set with a no-op PATCH — the read-path scrub would be trivially
@@ -3947,10 +4141,12 @@ async function handleNotesInner(
         // Tag-scope: strip out-of-scope-neighbor links from the echoed set
         // (no-op unscoped). A write token tag-scoped to #work mustn't learn
         // about a #personal note it happened to link to.
-        validated.links = filterHydratedLinksByTagScope(
+        validated.links = filterHydratedLinksByVisibility(
+          db,
           linkOps.getLinksHydrated(db, updatedNote.id),
           tagScope.allowed,
           tagScope.raw,
+          tagScope.skillsPin,
         );
       }
       const scopedLinkWarnings = narrowWriteWarnings(db, linkWarnings, tagScope);
@@ -3965,7 +4161,9 @@ async function handleNotesInner(
       // sync-loop callers using `if_missing: "create"` can distinguish
       // the two branches without a separate query (vault#309). The
       // create-branch response above carries `created: true`.
-      if (includeContentResp) return json({ ...validated, created: false, ...edited });
+      const includePatchRev = patchRevAfter !== undefined && !patchHideSkills && (patchTouchedSkill || isSkillTags(updatedNote.tags, skillTypeNames(db)));
+      const patchHeaders = includePatchRev ? { "X-Parachute-Skills-Rev-After": patchRevAfter } : undefined;
+      if (includeContentResp) return Response.json({ ...validated, created: false, ...edited, ...(includePatchRev ? { skills_rev_after: patchRevAfter } : {}) }, { status: 200, headers: patchHeaders });
       const lean: any = toNoteIndex(validated);
       const vs = (validated as any).validation_status;
       if (vs !== undefined) lean.validation_status = vs;
@@ -3975,7 +4173,8 @@ async function handleNotesInner(
       if (scopedLinkWarnings.length > 0) lean.warnings = scopedLinkWarnings;
       lean.created = false;
       Object.assign(lean, edited);
-      return json(lean);
+      if (includePatchRev) lean.skills_rev_after = patchRevAfter;
+      return Response.json(lean, { status: 200, headers: patchHeaders });
     } catch (e: any) {
       const r = conflictResponse(e);
       if (r) return r;
@@ -4002,15 +4201,28 @@ async function handleNotesInner(
     if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
     // Tag-scope: can't delete what you can't read. 404 (not 403) for the
     // same no-leak reason as the read paths.
-    if (!noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
+    if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
-    if (erase === "true") {
-      const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
-      return json({ deleted: true, id: note.id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
-    }
-    await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
-    return json({ deleted: true, id: note.id });
+    const rawDelIfSkillsRev = url.searchParams.get("if_skills_rev") ?? undefined;
+    if (rawDelIfSkillsRev !== undefined && !isValidIfSkillsRev(rawDelIfSkillsRev)) return invalidIfSkillsRevResponse();
+    const delIfSkillsRev = rawDelIfSkillsRev as string | undefined;
+    const delHideSkills = skillsAreHidden(db, tagScope);
+    if (delIfSkillsRev !== undefined && delHideSkills) return conflictResponse(new SkillsConflictError(delIfSkillsRev))!;
+    const delIsSkill = isSkillTags(note.tags, skillTypeNames(db));
+    const { result: delPayload, skills_rev_after: delRevAfter } = await withSkillsPrecondition(db, delIfSkillsRev, delIsSkill, async () => {
+      if (erase === "true") {
+        const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
+        return { deleted: true, id: note.id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } };
+      }
+      await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
+      return { deleted: true, id: note.id };
+    });
+    const includeDelRev = delRevAfter !== undefined && !delHideSkills && (delIfSkillsRev !== undefined || delIsSkill);
+    return Response.json(
+      includeDelRev ? { ...delPayload, skills_rev_after: delRevAfter } : delPayload,
+      { status: 200, headers: includeDelRev ? { "X-Parachute-Skills-Rev-After": delRevAfter } : undefined },
+    );
   }
 
   return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
@@ -4045,7 +4257,9 @@ export async function handleTags(
         return json({ error: "Tag not found", error_type: "tag_not_found", tag: singleTag }, 404);
       }
       const allTags = await store.listTags();
-      const found = allTags.find((t) => t.name === singleTag);
+      // T-641 K2: a pin that withholds skills takes them off the counts here too.
+      const listed = allTags.find((t) => t.name === singleTag);
+      const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
       const record = await store.getTagRecord(singleTag);
       // vault#550 — a tag with no identity row AND no notes carrying it
       // isn't a legitimate (if empty) tag; it's a typo or a tag from a
@@ -4083,9 +4297,10 @@ export async function handleTags(
     }
 
     const tags = await store.listTags();
-    const filtered = tagScope.allowed
+    const afterPrivate = tagScope.allowed
       ? await scrubTagCountsForPrivateTags(store, tags.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
       : tags;
+    const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
     if (parseBool(parseQuery(url, "include_schema"), false)) {
       const records = new Map(
         (await store.listTagRecords()).map((r) => [r.tag, r] as const),
@@ -4331,7 +4546,9 @@ export async function handleTags(
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: tagName }, 404);
     }
     const allTags = await store.listTags();
-    const found = allTags.find((t) => t.name === tagName);
+    // T-641 K2: a pin that withholds skills takes them off the counts here too.
+    const listed = allTags.find((t) => t.name === tagName);
+    const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
     const record = await store.getTagRecord(tagName);
     // vault#550 — see the `?tag=` form above for the rationale (no
     // identity row + no memberships = not a real tag, not a legitimate
@@ -4737,26 +4954,26 @@ export async function handleFindPath(
 
   const db = store.db;
   try {
-    const sourceNote = await resolveNote(store, source, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+    const pathVisible = buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+    const sourceNote = await resolveNote(store, source, pathVisible);
     if (!sourceNote) return json({ error: `Note not found: "${source}"`, error_type: "not_found", note_id: source }, 404);
-    if (!noteWithinTagScope(sourceNote, tagScope.allowed, tagScope.raw)) {
+    if (!noteVisibleWithSkillsPin(db, sourceNote, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: `Note not found: "${source}"`, error_type: "not_found", note_id: source }, 404);
     }
-    const targetNote = await resolveNote(store, target, buildExpandVisibility(tagScope.allowed, tagScope.raw));
+    const targetNote = await resolveNote(store, target, pathVisible);
     if (!targetNote) return json({ error: `Note not found: "${target}"`, error_type: "not_found", note_id: target }, 404);
-    if (!noteWithinTagScope(targetNote, tagScope.allowed, tagScope.raw)) {
+    if (!noteVisibleWithSkillsPin(db, targetNote, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: `Note not found: "${target}"`, error_type: "not_found", note_id: target }, 404);
     }
     const maxDepth = Math.min(parseInt10(parseQuery(url, "max_depth")) ?? 5, 10);
 
-    // Tag-scope on the *path* itself: every intermediate hop must also be
-    // within scope. A reachable target via an out-of-scope hop is not a
-    // permitted answer — surface as "no path" (null).
+    // Tag-scope / skills_pin on the *path* itself: every intermediate hop must also be
+    // visible. A reachable target via a hidden hop is not a permitted answer — surface as "no path" (null).
     const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth });
-    if (result && tagScope.allowed) {
+    if (result && (tagScope.allowed || tagScope.skillsPin)) {
       for (const id of result.path) {
         const hop = await store.getNote(id);
-        if (!hop || !noteWithinTagScope(hop, tagScope.allowed, tagScope.raw)) {
+        if (!hop || !noteVisibleWithSkillsPin(db, hop, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           return json(null);
         }
       }
@@ -4906,10 +5123,13 @@ export async function handleVault(
     // unscoped rollup — see `getVaultMap`'s doc comment for why).
     // One filter for map and stats: a scoped caller's stats count only the
     // notes it can see, the same set as map (vault#766, T-419).
-    const countScope = tagScope.raw === null ? undefined : scopedCountFilter(store, tagScope.allowed);
+    const countScope = scopedCountFilterWithSkillsPin(store, tagScope.allowed, tagScope.skillsPin);
     result.map = getVaultMap(store.db, countScope);
     if (parseBool(parseQuery(url, "include_stats"), false)) {
       result.stats = await store.getVaultStats(countScope);
+    }
+    if (skillsAreHidden(store.db, tagScope)) {
+      result.skills_withheld = true;
     }
     return json(result);
   }
@@ -5051,8 +5271,8 @@ export function handleUnresolvedWikilinks(
   const db = store.db;
   const result = listUnresolvedWikilinks(db, limit);
 
-  // Unscoped token → return as-is (unchanged behavior).
-  if (tagScope.raw === null) return Response.json(result);
+  // Unscoped and unpinned token → return as-is (unchanged behavior).
+  if (tagScope.raw === null && !tagScope.skillsPin) return Response.json(result);
 
   // Tag-scope confidentiality (security review): each unresolved row carries
   // a `source_id` (+ `source_path`) plus the raw `target_path` wikilink
@@ -5060,10 +5280,11 @@ export function handleUnresolvedWikilinks(
   // within the token's tag scope — otherwise we'd leak out-of-scope note IDs
   // and the wikilink target strings those notes contain. Filter the page and
   // recompute `count` from the filtered set so the aggregate total of
-  // out-of-scope rows doesn't leak either.
+  // out-of-scope rows doesn't leak either. (T-641 K2: a skills_pin's withheld
+  // skills count as out of scope too.)
   const inScope = (row: { source_id: string }): boolean => {
     const note = getNote(db, row.source_id);
-    return note !== null && noteWithinTagScope(note, tagScope.allowed, tagScope.raw);
+    return note !== null && noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
   };
   const filtered = result.unresolved.filter(inScope);
 
@@ -5112,14 +5333,16 @@ export async function handleDoctor(
   const q = new URL(req.url).searchParams;
   if (q.has("deep") && !["true", "false"].includes(q.get("deep")!)) return json({ error: "deep must be true or false" }, 400);
   const deep = q.get("deep") === "true";
-  if (deep && tagScope.allowed !== null) return json({ error: "deep history audit requires an unrestricted session" }, 403);
+  // A skills pin reads no history (TagScopeCtx.noHistory), so it gets no history audit either.
+  if (deep && (tagScope.allowed !== null || Boolean(tagScope.skillsPin))) return json({ error: "deep history audit requires an unrestricted session" }, 403);
   const after = q.get("history_after") ?? undefined;
   const maxBlobs = q.has("history_max_blobs") ? Number(q.get("history_max_blobs")) : undefined;
   const budgetMs = q.has("history_budget_ms") ? Number(q.get("history_budget_ms")) : undefined;
   if ((after !== undefined && !/^[a-f0-9]{64}$/.test(after)) ||
       (maxBlobs !== undefined && (!Number.isInteger(maxBlobs) || maxBlobs < 1 || maxBlobs > 500)) ||
       (budgetMs !== undefined && (!Number.isInteger(budgetMs) || budgetMs < 1 || budgetMs > 1000))) return json({ error: "invalid history audit bounds or cursor" }, 400);
-  const report = await store.doctor({ allowedTags: tagScope.allowed, noteTagsInScope: doctorNoteTagsPredicate(tagScope.allowed, tagScope.raw), deep, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
+  const scope = doctorScopeWithSkillsPin(store.db, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+  const report = await store.doctor({ allowedTags: scope?.allowedTags ?? null, ...(scope ? { noteTagsInScope: scope.noteTagsInScope } : {}), deep, history_after: after, history_max_blobs: maxBlobs, history_budget_ms: budgetMs });
   return json(report);
 }
 
@@ -5855,18 +6078,56 @@ export async function handleStorage(
     // 404 (not 403) on out-of-scope / no-owning-row, matching the
     // note-level surfaces — don't create an existence oracle that confirms
     // "this path exists but you can't see it."
-    if (tagScope.raw !== null) {
+    if (tagScope.raw !== null || Boolean(tagScope.skillsPin)) {
       const rows = await store.getAttachmentsByPath(reqPath);
-      let allowed = false;
-      for (const att of rows) {
-        const note = await store.getNote(att.noteId);
-        if (note && noteWithinTagScope(note, tagScope.allowed, tagScope.raw)) {
-          allowed = true;
-          break;
+      const owningVisible = async (): Promise<boolean> => {
+        for (const att of rows) {
+          const note = await store.getNote(att.noteId);
+          if (note && noteVisibleWithSkillsPin(store.db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
+            return true;
+          }
         }
-      }
-      if (!allowed) {
+        return false;
+      };
+      if (!(await owningVisible())) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
+      }
+      // TOCTOU barrier for skills_pin: when a skill record owns the file, read the requested bytes into memory and
+      // re-verify visibility AFTER the read, so a concurrent skill edit landing during disk I/O cannot slip skill
+      // attachment bytes into the response. Any other file streams as below.
+      const skillOwned = Boolean(tagScope.skillsPin) && rows.some((att) => noteIdIsSkill(store.db, att.noteId));
+      if (skillOwned) {
+        const stat = statSync(filePath);
+        const ext = extname(filePath).toLowerCase();
+        const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+        const total = stat.size;
+        const bunFile = Bun.file(filePath);
+        const range = parseByteRangeHeader(req.headers.get("range"), total);
+        const buf = range ? await bunFile.slice(range.start, range.end + 1).arrayBuffer() : await bunFile.arrayBuffer();
+        if (!(await owningVisible())) {
+          return json({ error: "Not found", error_type: "not_found" }, 404);
+        }
+        if (range) {
+          const { start, end } = range;
+          return new Response(buf, {
+            status: 206,
+            headers: {
+              "Content-Type": contentType,
+              "Content-Length": String(end - start + 1),
+              "Content-Range": `bytes ${start}-${end}/${total}`,
+              "Accept-Ranges": "bytes",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
+        }
+        return new Response(buf, {
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(total),
+            "Accept-Ranges": "bytes",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
       }
     }
 
@@ -5936,7 +6197,7 @@ function removeWikilinkBrackets(content: string, targetPath: string): string {
  * scoped pass gets the same 404 as /history/compact. `limit` (default 100, max 1000) and `offset`.
  */
 export async function handleDeletedNotes(req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
-  if (tagScope.raw !== null) return json({ error: "Not found", error_type: "not_found" }, 404);
+  if (tagScope.raw !== null || skillsAreHidden(store.db, tagScope)) return json({ error: "Not found", error_type: "not_found" }, 404);
   const url = new URL(req.url);
   const num = (name: string, dflt: number) => {
     const raw = url.searchParams.get(name);
@@ -5960,6 +6221,34 @@ export async function handleDeletedNotes(req: Request, store: Store, tagScope: T
 export async function handleWriters(_req: Request, store: Store, tagScope: TagScopeCtx = NO_TAG_SCOPE): Promise<Response> {
   if (tagScope.raw !== null) return json({ writers: [] });
   return json({ writers: await store.listKeyNames() });
+}
+
+/**
+ * `GET /api/skills` (T-641 K2): atomic snapshot `{ rev, skills: [{ id, path, name, hash, fields, body, links,
+ * updated_at, last_updated_by }] }` so a client cannot display one revision and pin another.
+ *
+ * - Read-level endpoint (`routing.ts` checks `vault:read`).
+ * - Refused (403 `tag_scope_violation`) for any tag-limited key (`scoped_tags !== null`).
+ * - Refused (403 `skills_withheld`, `withheld: true`) for any token carrying a `skills_pin` of `"none"` or one
+ *   that does not match the snapshot's atomic `rev` — zero bytes of skill text, zero live `rev` leaked.
+ */
+export function handleSkills(req: Request, store: Store, auth: Pick<AuthResult, "scoped_tags" | "skills_pin">): Response {
+  if (req.method !== "GET") {
+    return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+  }
+  if (auth.scoped_tags !== null) {
+    return tagScopedVaultWideForbidden(auth.scoped_tags);
+  }
+  const snapshot = buildSkillsSnapshot(store.db);
+  if (auth.skills_pin) {
+    if (auth.skills_pin === SKILLS_PIN_NONE || auth.skills_pin !== snapshot.rev) {
+      return skillsWithheldResponse();
+    }
+  }
+  return Response.json(snapshot, {
+    status: 200,
+    headers: { "Cache-Control": "no-store" },
+  });
 }
 
 /** POST /api/history/compact — unscoped administrators; absent bounds are unbounded. */

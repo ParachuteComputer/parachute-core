@@ -9,6 +9,7 @@ import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
 import { mayWriteSkills } from "../core/src/skills.ts";
+import { queryAsksForSkills, skillsHiddenForPin } from "../core/src/skills-rev.ts";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
@@ -36,11 +37,17 @@ import type { AuthResult } from "./auth.ts";
 import { refineMcpVia } from "./auth.ts";
 import { KEY_NAME_RE, ON_BEHALF_PARAM, resolveBy } from "../core/src/write-stamp.ts";
 import {
+  buildNoteVisibility,
   expandTokenTagScope,
+  scrubTagCountsForHiddenSkills,
   scrubTagCountsForPrivateTags,
   scopedCountFilter,
+  scopedCountFilterWithSkillsPin,
   doctorNoteTagsPredicate,
+  doctorScopeWithSkillsPin,
   filterHydratedLinksByTagScope,
+  filterHydratedLinksByVisibility,
+  noteVisibleWithSkillsPin,
   noteWithinTagScope,
   tagScopeVisibility,
   scopeQueryTagParam,
@@ -200,11 +207,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
   let projection: VaultProjection;
 
   const docsOrigin = boxDocs().origin;
+  const skillsPin = auth?.skills_pin ?? null;
   if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
     const allowed = await expandTokenTagScope(store, auth.scoped_tags);
-    // vault#766: the brief's counts (stats line, map) must not include notes
-    // a private tag hides from this token — build them scope-aware.
-    const countScope = scopedCountFilter(store, allowed);
+    // vault#766 + T-641 K2: the brief's counts (stats line, map) must not include notes
+    // a private tag or withheld skills_pin hides from this token — build them scope-aware.
+    const countScope = scopedCountFilterWithSkillsPin(store, allowed, skillsPin);
     projection = buildVaultProjection(store.db, {
       includeStats: true,
       countScope,
@@ -213,7 +221,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
-    projection = buildVaultProjection(store.db, { includeStats: true, docsOrigin });
+    const countScope = scopedCountFilterWithSkillsPin(store, null, skillsPin);
+    projection = buildVaultProjection(store.db, {
+      includeStats: true,
+      ...(countScope ? { countScope, statsScope: countScope } : {}),
+      docsOrigin,
+    });
   }
   return projection;
 }
@@ -276,10 +289,12 @@ export function generateScopedMcpTools(
   // the allowlist is ready. Core stays scope-unaware: it only receives the
   // plain closure. Unscoped sessions pass no predicate (unchanged path).
   const scoped = Boolean(auth?.scoped_tags && auth.scoped_tags.length > 0);
+  const skillsPin = auth?.skills_pin ?? null;
+  const hasVisibility = scoped || Boolean(skillsPin);
   const allowedHolder: { value: Set<string> | null } = { value: null };
   const rawTags = scoped ? auth!.scoped_tags : null;
-  const expandVisibility = scoped
-    ? (note: Note) => noteWithinTagScope(note, allowedHolder.value, rawTags)
+  const expandVisibility = hasVisibility
+    ? (note: Note) => noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)
     : undefined;
 
   // Tag-scope for `query-notes`'s `aggregate` mode (top new-feature ask
@@ -290,9 +305,24 @@ export function generateScopedMcpTools(
   // above — reads the resolved allowlist safely because the query-notes
   // wrapper always awaits `getAllowed()` before invoking core's (synchronous
   // use of this) execute. Unscoped sessions install no predicate → the
-  // aggregate runs core's fast direct-SQL path.
-  const aggregateVisibility = scoped
-    ? tagScopeVisibility(() => ({ allowed: allowedHolder.value, rawRoots: rawTags }))
+  // aggregate runs core's fast direct-SQL path. (T-641 K2: also hides skills
+  // a skills_pin withholds.)
+  const aggregateVisibility = hasVisibility
+    ? (() => {
+        const pred = ((note: Note) =>
+          noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)) as import("../core/src/notes.ts").NoteVisible;
+        if (scoped) {
+          pred.byTag = (tag: string) => {
+            const base = tagScopeVisibility(() => ({ allowed: allowedHolder.value, rawRoots: rawTags })).byTag!(tag);
+            if (skillsPin && skillsHiddenForPin(store.db, skillsPin)) {
+              const skillPred = buildNoteVisibility(store.db, allowedHolder.value, rawTags, skillsPin);
+              if (skillPred?.byTag) return skillPred.byTag(tag);
+            }
+            return base;
+          };
+        }
+        return pred;
+      })()
     : undefined;
 
   // Tag-scope hop-guard for `near[]` (vault#439): a per-note predicate the
@@ -302,12 +332,15 @@ export function generateScopedMcpTools(
   // (which fills the holder) before core's execute runs the BFS, so the
   // allowlist is ready by the time this fires. Looks up each candidate note's
   // tags by id (sync, core-native). Unscoped sessions install no predicate.
-  const nearTraversable = scoped
+  // (T-641 K2: also hides skills a skills_pin withholds.)
+  const nearTraversable = hasVisibility
     ? (noteId: string) =>
-        noteWithinTagScope(
+        noteVisibleWithSkillsPin(
+          store.db,
           { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
           allowedHolder.value,
           rawTags,
+          skillsPin,
         )
     : undefined;
 
@@ -320,12 +353,14 @@ export function generateScopedMcpTools(
   // id, tags looked up sync + core-native); core narrows each row's
   // candidates through it. Unscoped sessions install no predicate, so the
   // persisted counts and the SQL filter answer directly, unchanged.
-  const ambiguityVisible = scoped
+  const ambiguityVisible = hasVisibility
     ? (noteId: string) =>
-        noteWithinTagScope(
+        noteVisibleWithSkillsPin(
+          store.db,
           { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
           allowedHolder.value,
           rawTags,
+          skillsPin,
         )
     : undefined;
 
@@ -339,8 +374,8 @@ export function generateScopedMcpTools(
   // SAME shared `allowedHolder` the create-note wrapper's `getAllowed()`
   // populates before core's execute runs. Unscoped sessions install no
   // predicate (unchanged). Same closure as `expandVisibility`.
-  const ifExistsVisible = scoped
-    ? (note: Note) => noteWithinTagScope(note, allowedHolder.value, rawTags)
+  const ifExistsVisible = hasVisibility
+    ? (note: Note) => noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)
     : undefined;
 
   // Write-attribution (vault#298). Every write through an MCP session arrives
@@ -377,10 +412,10 @@ export function generateScopedMcpTools(
   // own async execute — see its doc comment in generateMcpTools for why
   // this doesn't need the shared allowedHolder machinery the OTHER
   // predicates above do).
-  const ticketNoteVisible = scoped
+  const ticketNoteVisible = hasVisibility
     ? async (note: Note) => {
-        const allowed = await expandTokenTagScope(store, rawTags);
-        return noteWithinTagScope(note, allowed, rawTags);
+        const allowed = scoped ? await expandTokenTagScope(store, rawTags) : null;
+        return noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin);
       }
     : undefined;
   const ticketUrlBase = req
@@ -403,6 +438,7 @@ export function generateScopedMcpTools(
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
     // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
     maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
+    ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
@@ -418,7 +454,9 @@ export function generateScopedMcpTools(
       provider: getSharedAttachmentTicketProvider(),
       vaultName,
       urlBase: ticketUrlBase,
-      ...(ticketNoteVisible ? { noteVisible: ticketNoteVisible, scopedTags: rawTags! } : {}),
+      ...(ticketNoteVisible ? { noteVisible: ticketNoteVisible } : {}),
+      ...(scoped ? { scopedTags: rawTags! } : {}),
+      ...(skillsPin ? { skillsPin } : {}),
       ...(auth?.grant ? { grant: auth.grant } : {}),
       // add-attachment (T-476): the bytes come in the call and are stored by the ticket spend's own writer.
       storeUpload: (ticket, bytes) => storeTicketUpload(ticket, bytes, vaultName, store),
@@ -648,11 +686,14 @@ function applyTagScopeWrappers(
   auth: AuthResult | undefined,
   allowedHolder?: { value: Set<string> | null },
 ): void {
-  if (!auth || !auth.scoped_tags || auth.scoped_tags.length === 0) return;
+  const scoped = Boolean(auth?.scoped_tags && auth.scoped_tags.length > 0);
+  const skillsPin = auth?.skills_pin ?? null;
+  if (!auth || (!scoped && !skillsPin)) return;
   const store = getVaultStore(vaultName);
   // Lazy: only build the expanded allowlist on first tool call.
   let allowedPromise: Promise<Set<string> | null> | null = null;
   const getAllowed = (): Promise<Set<string> | null> => {
+    if (!scoped) return Promise.resolve(null);
     if (!allowedPromise) {
       allowedPromise = expandTokenTagScope(store, auth.scoped_tags).then((a) => {
         // Publish the resolved allowlist into the shared holder so the
@@ -667,7 +708,10 @@ function applyTagScopeWrappers(
     }
     return allowedPromise;
   };
-  const rawTags = auth.scoped_tags;
+  const rawTags = scoped ? auth.scoped_tags : null;
+  const isVisible = (note: Note, allowed: Set<string> | null = allowedHolder?.value ?? null): boolean =>
+    noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin);
+  const skillsHiddenNow = (): boolean => Boolean(skillsPin && skillsHiddenForPin(store.db, skillsPin));
 
   // Apply every scope scrub a returned note needs, in one place:
   //
@@ -693,22 +737,22 @@ function applyTagScopeWrappers(
   // keys off `rawTags` (non-null here) for the actual scope check.
   const scrubNoteForScope = (n: any): any => {
     // 0.9.2: a near_name warning on a new type names an existing type; keep it only when that type is in scope.
-    if (n && Array.isArray(n.warnings)) {
+    if (scoped && n && Array.isArray(n.warnings)) {
       const allowed = allowedHolder?.value ?? null;
       n.warnings = n.warnings.filter((w: any) => w?.code !== "near_name" || w?.kind !== "type" || (allowed !== null && allowed.has(w.nearest)));
     }
     if (n && Array.isArray(n.links)) {
-      n.links = filterHydratedLinksByTagScope(n.links, allowedHolder?.value ?? null, rawTags);
+      n.links = filterHydratedLinksByVisibility(store.db, n.links, allowedHolder?.value ?? null, rawTags, skillsPin);
     }
-    if (n && n.validation_status) {
+    if (scoped && n && n.validation_status) {
       const scrubbed = scrubValidationStatusByScope(n.validation_status, allowedHolder?.value ?? null, rawTags);
       if (scrubbed === undefined) delete n.validation_status;
       else n.validation_status = scrubbed;
     }
-    const out = scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
+    const out = scoped ? scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags) : n;
     // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
     // (the co-tag rule above: a reply names only tags in scope).
-    if (out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
+    if (scoped && out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
       out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
       if (out.warnings.length === 0) delete out.warnings;
     }
@@ -734,10 +778,12 @@ function applyTagScopeWrappers(
     const scrubbed = scrubNoteForScope(n);
     if (!scrubbed || !Array.isArray(scrubbed.warnings)) return scrubbed;
     const visible = (noteId: string) =>
-      noteWithinTagScope(
+      noteVisibleWithSkillsPin(
+        store.db,
         { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
         allowedHolder?.value ?? null,
         rawTags,
+        skillsPin,
       );
     const warnings = narrowLinkWarningsForVisibility(store.db, scrubbed.warnings, visible);
     if (warnings.length === 0) {
@@ -800,18 +846,26 @@ function applyTagScopeWrappers(
 
   wrapReadTool(tools, "query-notes", async (orig, params) => {
     const allowed = await getAllowed();
+    const visPred = (n: Note) => isVisible(n, allowed);
+    const hiddenSkills = skillsHiddenNow();
     // Check history visibility before materialisation can throw a content error.
     const historyId = (params as any)?.versions?.note_id;
-    if (allowed && typeof historyId === "string") {
+    if ((allowed || skillsPin) && typeof historyId === "string") {
       // Resolve among visible notes only, like every other reference: a
       // hidden note at the path never shadows a visible one (path.ext,
       // title). Whatever doesn't resolve — missing, or matching only hidden
       // notes — gets one answer (vault#738's shape, echoing the caller's own
       // ref), so the response never tells the two apart.
-      const note = resolveNote(store.db, historyId, (n) => noteWithinTagScope(n, allowed, rawTags));
-      if (!note) return { error: "Note not found", error_type: "not_found", id: historyId };
+      const note = resolveNote(store.db, historyId, visPred);
+      if (!note) {
+        // Scoped or pinned, a deleted note (no live tags to check) fails closed.
+        if (allowed || skillsPin) return { error: "Note not found", error_type: "not_found", id: historyId };
+      } else if (!visPred(note)) {
+        return { error: "Note not found", error_type: "not_found", id: historyId };
+      }
       // Under a grant no version is visible until versions record their types (routes.ts TagScopeCtx.noHistory).
-      if (auth?.grant) {
+      // Nor under a skills pin (T-641 K2): a past version may hold skill text the member never read.
+      if (auth?.grant || skillsPin) {
         const v = (params as any).versions;
         if (v.version_ix !== undefined || v.import_ix !== undefined || v.origin !== undefined) return { error: "Version not found", error_type: "not_found", id: historyId };
         return { versions: [], total: 0 };
@@ -823,11 +877,11 @@ function applyTagScopeWrappers(
     // Incompatible aggregate/versions combinations still reach core's loud
     // parameter validation before any single-note lookup.
     const singleRef = (params as any)?.id;
-    if (allowed && typeof singleRef === "string" && singleRef
+    if ((allowed || skillsPin) && typeof singleRef === "string" && singleRef
         && (params as any).aggregate === undefined && !(params as any).versions) {
       try {
-        const note = resolveNote(store.db, singleRef, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined);
-        if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
+        const note = resolveNote(store.db, singleRef, visPred);
+        if (!note || !visPred(note)) {
           return { error: "Note not found", error_type: "not_found", id: singleRef };
         }
       } catch (e: any) {
@@ -843,15 +897,26 @@ function applyTagScopeWrappers(
     // Anchor must itself be visible (mirrors REST): otherwise a near walk
     // rooted at a hidden note would count/return visible notes beneath it.
     const nearRef = (params as any)?.near?.note_id;
-    if (allowed && typeof nearRef === "string") {
+    if ((allowed || skillsPin) && typeof nearRef === "string") {
       let anchor: Note | null = null;
-      try { anchor = resolveNote(store.db, nearRef, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined); } catch { anchor = null; }
-      if (!anchor || !noteWithinTagScope(anchor, allowed, rawTags)) {
+      try { anchor = resolveNote(store.db, nearRef, visPred); } catch { anchor = null; }
+      if (!anchor || !visPred(anchor)) {
         return { error: "Anchor note not found", error_type: "not_found", note_id: nearRef };
       }
     }
-    const result = await orig(scopeQueryTagParams(params, allowed));
-    if (!allowed) return result;
+    // T-641 K2: explicit query for skill records while skills_pin withholds them returns empty + one withheld indicator.
+    if (
+      hiddenSkills &&
+      singleRef === undefined &&
+      !(params as any)?.versions &&
+      (params as any)?.aggregate === undefined &&
+      queryAsksForSkills(store.db, (params as any)?.type, (params as any)?.tag)
+    ) {
+      return { notes: [], withheld: true };
+    }
+    const result = await orig(allowed ? scopeQueryTagParams(params, allowed) : params);
+    const hiddenAfter = skillsHiddenNow();
+    if (!allowed && !skillsPin) return result;
     // `aggregate` mode returns `[{group, value}]` rollup rows — no `.tags`
     // to post-filter (and `noteWithinTagScope` would wrongly drop every
     // row, since an absent `.tags` reads as "out of scope"). WHICH NOTES
@@ -871,7 +936,7 @@ function applyTagScopeWrappers(
     // still fall through to the per-note scope filter below.
     if ((params as any).aggregate && Array.isArray(result) && result.every(isAggregateRow)) {
       const groupBy = (params as any).aggregate?.group_by;
-      if (groupBy === "tag" && Array.isArray(result)) {
+      if (allowed && groupBy === "tag" && Array.isArray(result)) {
         return result.filter(
           (r: any) => typeof r?.group === "string" && tagVisibleInScope(r.group, allowed, rawTags),
         );
@@ -884,14 +949,17 @@ function applyTagScopeWrappers(
       || ("version_ix" in result && "error" in result)
     )) {
       const id = (params as any).versions.note_id;
-      const note = resolveNote(store.db, id, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined);
-      if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
+      const note = resolveNote(store.db, id, visPred);
+      if ((!note && (allowed || hiddenAfter)) || (note && !visPred(note))) {
         return { error: "Note not found", error_type: "not_found", id };
       }
-      if ("versions" in result && Array.isArray(result.versions)) {
-        return { ...result, versions: result.versions.map(row => projectHistoryProvenance(row, true)) };
+      if (allowed) {
+        if ("versions" in result && Array.isArray(result.versions)) {
+          return { ...result, versions: result.versions.map(row => projectHistoryProvenance(row, true)) };
+        }
+        return projectHistoryProvenance(result, true);
       }
-      return projectHistoryProvenance(result, true);
+      return result;
     }
     // Possible response shapes (vault#550 added the `warnings` variants):
     //   - Array (legacy list, no cursor, no warnings)
@@ -901,7 +969,7 @@ function applyTagScopeWrappers(
     //   - `{...note}` with `id`+`tags` (single-note by id)
     if (Array.isArray(result)) {
       return result
-        .filter((n: any) => noteWithinTagScope(n, allowed, rawTags))
+        .filter((n: any) => visPred(n))
         .map(scrubNoteForScope);
     }
     if (
@@ -913,11 +981,10 @@ function applyTagScopeWrappers(
       const r = result as { notes: any[]; next_cursor?: string | null; warnings?: unknown };
       return {
         notes: r.notes
-          .filter((n: any) => noteWithinTagScope(n, allowed, rawTags))
+          .filter((n: any) => visPred(n))
           .map(scrubNoteForScope),
         ...("next_cursor" in r ? { next_cursor: r.next_cursor } : {}),
         // `scan` is kept: it names only the caller's own fields (0.9.2).
-        ...scopeSafeWarnings(r.warnings),
         // Every other warning is intentionally DROPPED for a tag-scoped session: core's
         // `collectUnknownTagWarnings` (core/src/query-warnings.ts) resolves
         // `did_you_mean` against the FULL vault-wide tag catalog, which
@@ -926,14 +993,15 @@ function applyTagScopeWrappers(
         // boundary" stance this file takes everywhere else (see
         // docs/contracts/tag-scoped-tokens.md). Unscoped sessions keep
         // `warnings` untouched via the `!allowed` early return above.
+        ...(allowed || hiddenAfter ? scopeSafeWarnings(r.warnings) : (r.warnings ? { warnings: r.warnings } : {})),
       };
     }
     if (result && typeof result === "object" && "id" in result && "tags" in result) {
-      return noteWithinTagScope(result as any, allowed, rawTags)
-        ? scrubNoteForScope(result)
+      return visPred(result as any)
         // vault#738: echo the caller's own reference, never the resolved
         // ULID — otherwise a path/title lookup is an existence oracle that
         // also hands back the out-of-scope note's canonical id.
+        ? scrubNoteForScope(result)
         : { error: "Note not found", error_type: "not_found", id: (params as any).id ?? null };
     }
     return result;
@@ -941,7 +1009,6 @@ function applyTagScopeWrappers(
 
   wrapReadTool(tools, "list-tags", async (orig, params) => {
     const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
     // Single-tag detail (`{tag}` param) — the non-array shape the old
     // wrapper silently passed through, which leaked BOTH the full record of
     // an existing out-of-scope tag (vault#560) AND, post-#550, a vault-wide
@@ -949,23 +1016,35 @@ function applyTagScopeWrappers(
     // enforcement layer for tag scope on this tool; core's list-tags stays
     // scope-unaware by architecture (same division as every other wrapper
     // in this file).
-    const singleTag = typeof (params as any).tag === "string" ? ((params as any).tag as string) : null;
-    if (singleTag !== null && !allowed.has(singleTag)) {
-      // Out-of-scope name — whether the tag exists or not. Same
-      // "tag_not_found, no leak" shape as the REST handlers' early-return,
-      // and deliberately NO did_you_mean (any suggestion would be computed
-      // vault-wide). Short-circuits BEFORE core runs, so the full record /
-      // suggestion is never even computed.
-      return { error: "Tag not found", error_type: "tag_not_found", tag: singleTag };
+    if (!allowed && !skillsPin) return await orig(params);
+    if (allowed) {
+      const singleTag = typeof (params as any).tag === "string" ? ((params as any).tag as string) : null;
+      if (singleTag !== null && !allowed.has(singleTag)) {
+        // Out-of-scope name — whether the tag exists or not. Same
+        // "tag_not_found, no leak" shape as the REST handlers' early-return,
+        // and deliberately NO did_you_mean (any suggestion would be computed
+        // vault-wide). Short-circuits BEFORE core runs, so the full record /
+        // suggestion is never even computed.
+        return { error: "Tag not found", error_type: "tag_not_found", tag: singleTag };
+      }
     }
     const result = await orig(params);
     if (Array.isArray(result)) {
-      return await scrubTagCountsForPrivateTags(store, result.filter((t: any) => allowed.has(t.name)), allowed);
+      const afterScope = allowed
+        ? await scrubTagCountsForPrivateTags(store, result.filter((t: any) => allowed.has(t.name)), allowed)
+        : result;
+      return await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
+    }
+    // T-641 K2: one tag's detail carries counts too; a pin that withholds skills takes them off.
+    if (skillsPin && result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
+      const [scrubbed] = await scrubTagCountsForHiddenSkills(store, [result as any], skillsPin, allowed);
+      return scrubbed;
     }
     // In-scope single-tag miss (nonexistent but allowlisted name): core's
     // tag_not_found may carry a vault-wide `did_you_mean` — keep it only
     // when the suggestion itself is inside the allowlist.
     if (
+      allowed &&
       result &&
       typeof result === "object" &&
       (result as any).error_type === "tag_not_found" &&
@@ -980,20 +1059,21 @@ function applyTagScopeWrappers(
 
   wrapReadTool(tools, "find-path", async (orig, params) => {
     const allowed = await getAllowed();
+    const visPred = (n: Note) => isVisible(n, allowed);
     let result: unknown;
     try {
       result = await orig(params);
     } catch (e: any) {
       // An end the session can't see doesn't resolve (resolveVisibility); it
       // reads as "no path", the same as a path through a hidden note.
-      if (allowed && e?.error_type === "not_found") return null;
+      if ((allowed || skillsPin) && e?.error_type === "not_found") return null;
       throw e;
     }
-    if (!allowed || !result || typeof result !== "object" || !("path" in result)) return result;
+    if ((!allowed && !skillsPin) || !result || typeof result !== "object" || !("path" in result)) return result;
     const ids = (result as any).path as string[];
     for (const id of ids) {
       const note = await store.getNote(id);
-      if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
+      if (!note || !visPred(note)) {
         return null;
       }
     }
@@ -1013,20 +1093,23 @@ function applyTagScopeWrappers(
   wrapReadTool(tools, "vault-info", async (orig, params) => {
     const allowed = await getAllowed();
     const result = await orig(params);
-    if (!allowed || !result || typeof result !== "object") return result;
+    const hidden = skillsHiddenNow();
+    if ((!allowed && !hidden) || !result || typeof result !== "object") return result;
     const r = result as Record<string, unknown> & Partial<VaultProjection>;
-    const partial: VaultProjection = {
-      tags: Array.isArray(r.tags) ? r.tags : [],
-      indexed_fields: Array.isArray(r.indexed_fields) ? r.indexed_fields : [],
-      query_hints: Array.isArray(r.query_hints) ? r.query_hints : [],
-      // Unused by filterProjectionByScope (map is handled separately below,
-      // via a live recompute) — a placeholder to satisfy VaultProjection's
-      // shape.
-      map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 },
-    };
-    const filtered = filterProjectionByScope(partial, allowed);
-    r.tags = filtered.tags;
-    r.indexed_fields = filtered.indexed_fields;
+    if (allowed) {
+      const partial: VaultProjection = {
+        tags: Array.isArray(r.tags) ? r.tags : [],
+        indexed_fields: Array.isArray(r.indexed_fields) ? r.indexed_fields : [],
+        query_hints: Array.isArray(r.query_hints) ? r.query_hints : [],
+        // Unused by filterProjectionByScope (map is handled separately below,
+        // via a live recompute) — a placeholder to satisfy VaultProjection's
+        // shape.
+        map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 },
+      };
+      const filtered = filterProjectionByScope(partial, allowed);
+      r.tags = filtered.tags;
+      r.indexed_fields = filtered.indexed_fields;
+    }
     // `map` (front-door structural rollup): post-hoc filtering the unscoped
     // aggregate isn't possible for path-bucket counts (they need per-note
     // tag membership, not just a tag-name allowlist over a precomputed
@@ -1035,9 +1118,11 @@ function applyTagScopeWrappers(
     // vault#766: `scopedCountFilter` also drops notes hidden by a private
     // tag (deny wins) and zeroes everything for a fail-closed scope.
     // T-419: stats count the same visible notes as map (one filter for both).
-    const countScope = r.map || r.stats ? scopedCountFilter(store, allowed) : undefined;
-    if (r.map) r.map = getVaultMap(store.db, countScope);
-    if (r.stats) r.stats = getVaultStats(store.db, countScope);
+    // (T-641 K2: the count filter also drops skills a skills_pin withholds.)
+    const countScope = r.map || r.stats ? scopedCountFilterWithSkillsPin(store, allowed, skillsPin) : undefined;
+    if (r.map && countScope) r.map = getVaultMap(store.db, countScope);
+    if (r.stats && countScope) r.stats = getVaultStats(store.db, countScope);
+    if (hidden) r.skills_withheld = true;
     return r;
   });
 
@@ -1054,19 +1139,21 @@ function applyTagScopeWrappers(
   const forbidden = (msg: string): unknown => ({
     error: "Forbidden",
     error_type: "tag_scope_violation",
-    message: `${msg} (token tag-allowlist: ${rawTags.join(", ")})`,
-    scoped_tags: rawTags,
+    message: `${msg}${rawTags ? ` (token tag-allowlist: ${rawTags.join(", ")})` : ""}`,
+    ...(rawTags ? { scoped_tags: rawTags } : {}),
   });
 
   // migrate (0.9.2) rewrites every record carrying the type, including ones
-  // outside the allowlist, and its plan lists them: vault-wide, refused.
-  wrapReadTool(tools, "migrate-field", async () => {
-    throw Object.assign(new Error("Forbidden: migrate changes every record of a type, beyond this pass's tags"), forbidden("migrate changes every record of the type, including ones outside the allowlist") as object);
-  });
+  // outside the allowlist, and its plan lists them: vault-wide, refused for tag-scoped sessions.
+  if (scoped) {
+    wrapReadTool(tools, "migrate-field", async () => {
+      throw Object.assign(new Error("Forbidden: migrate changes every record of a type, beyond this pass's tags"), forbidden("migrate changes every record of the type, including ones outside the allowlist") as object);
+    });
+  }
 
   wrapReadTool(tools, "create-note", async (orig, params) => {
     const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
+    if (!allowed) return scrubWriteResult(await orig(params));
     // Single or batch shape: `{notes: [...]}` is the batch form (mirrors HTTP).
     const items = Array.isArray((params as any).notes)
       ? (params as any).notes
@@ -1094,7 +1181,6 @@ function applyTagScopeWrappers(
 
   wrapReadTool(tools, "update-note", async (orig, params) => {
     const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
     const items = Array.isArray((params as any).notes)
       ? (params as any).notes
       : [params];
@@ -1103,12 +1189,15 @@ function applyTagScopeWrappers(
       const id = (item as any).id ?? (item as any).note_id;
       if (!id) continue;
       const existing = await store.getNote(id as string);
-      if (!existing || !noteWithinTagScope(existing, allowed, rawTags)) {
+      if (existing && !isVisible(existing, allowed)) {
         return { error: "Note not found", error_type: "not_found", id };
       }
-      const { projected, added, removed } = projectTagUpdate(existing.tags, (item as any).tags?.add, (item as any).tags?.remove);
-      if (!tagsWithinScope(projected, allowed, rawTags, added, removed)) {
-        return forbidden("update-note: post-update tag set must satisfy the token's allowlist");
+      if (allowed) {
+        if (!existing) return { error: "Note not found", error_type: "not_found", id };
+        const { projected, added, removed } = projectTagUpdate(existing.tags, (item as any).tags?.add, (item as any).tags?.remove);
+        if (!tagsWithinScope(projected, allowed, rawTags, added, removed)) {
+          return forbidden("update-note: post-update tag set must satisfy the token's allowlist");
+        }
       }
     }
     // vault#568 — scrub the echoed note(s). Without this a no-op update-note
@@ -1122,11 +1211,10 @@ function applyTagScopeWrappers(
 
   wrapReadTool(tools, "delete-note", async (orig, params) => {
     const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
     const id = (params as any).id ?? (params as any).note_id;
     if (id) {
       const existing = await store.getNote(id as string);
-      if (!existing || !noteWithinTagScope(existing, allowed, rawTags)) {
+      if ((allowed && !existing) || (existing && !isVisible(existing, allowed))) {
         return { error: "Note not found", error_type: "not_found", id };
       }
     }
@@ -1261,9 +1349,11 @@ function applyTagScopeWrappers(
   // aggregate counts (findings summary) never reflect out-of-scope data.
   wrapReadTool(tools, "doctor", async (orig, params) => {
     const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
+    if (params.deep && skillsPin) return forbidden("deep history audit requires an unrestricted session");
+    const scope = doctorScopeWithSkillsPin(store.db, allowed, rawTags, skillsPin);
+    if (!scope) return await orig(params);
     if (params.deep) return forbidden("deep history audit requires an unrestricted session");
-    return runDoctorScan(store.db, { allowedTags: allowed, noteTagsInScope: doctorNoteTagsPredicate(allowed, rawTags) });
+    return runDoctorScan(store.db, scope);
   });
 
   // Every tool resolves an id/path/title through `resolveVisibility`
@@ -1750,12 +1840,15 @@ async function mintAction(
   // `vault:<name>:<verb>` form hub's attenuation guard requires. Tag-scoping
   // (when the caller is tag-scoped) rides along as `permissions.scoped_tags`
   // so the minted hub JWT carries the same restriction — vault enforces it on
-  // read via C0 (vault#403). Unscoped callers omit `permissions`.
+  // read via C0 (vault#403). A skills pin rides along the same way (T-641 K2:
+  // the hub refuses a pinned minter's pass without it). Unscoped, unpinned
+  // callers omit `permissions`.
   const narrowedScopes = requested.map((s) => narrowScopeForVault(s, vaultName));
-  const permissions =
-    auth.scoped_tags && auth.scoped_tags.length > 0
-      ? { scoped_tags: auth.scoped_tags }
-      : undefined;
+  const carried = {
+    ...(auth.scoped_tags && auth.scoped_tags.length > 0 ? { scoped_tags: auth.scoped_tags } : {}),
+    ...(auth.skills_pin ? { skills_pin: auth.skills_pin } : {}),
+  };
+  const permissions = Object.keys(carried).length > 0 ? carried : undefined;
 
   const minted = await mintHubJwt({
     hubOrigin: hub.url,

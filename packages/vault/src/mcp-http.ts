@@ -27,6 +27,8 @@ import { APPLET_URI_PREFIX, MCP_APP_MIME, OPEN_PREFIX, appletUri, approvalKeys, 
 import { boxDocs, generateScopedMcpTools, getServerInstruction, scopedProjection } from "./mcp-tools.ts";
 import { handleModernMcp, isLegacyRequest } from "./mcp-modern.ts";
 import { vaultSkillSource } from "./mcp-skills.ts";
+import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
+import { getVaultStore } from "./vault-store.ts";
 import type { AuthResult } from "./auth.ts";
 import type { McpToolDef } from "../core/src/mcp.ts";
 import { mcpToolErrorLine } from "../core/src/mcp-error-log.ts";
@@ -92,6 +94,7 @@ export async function handleScopedMcp(
       vaultName,
       projection: () => scopedProjection(vaultName, auth),
       queryRecords: tools.byName("query-records"),
+      ...(auth.skills_pin ? { isWithheld: () => skillsHiddenForPin(getVaultStore(vaultName).db, auth.skills_pin) } : {}),
     });
     return handleModernMcp(req, { serverName, instruction, tools, skills, views: view ? appletViews(tools, view, vaultName) : undefined }, parsedBody);
   }

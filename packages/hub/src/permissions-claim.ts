@@ -15,7 +15,55 @@
  * errs closed.
  */
 
-export const ENFORCED_PERMISSION_KEYS: readonly string[] = ["scoped_tags", "principal_pubkey"];
+export const ENFORCED_PERMISSION_KEYS: readonly string[] = ["scoped_tags", "principal_pubkey", "skills_pin"];
+
+const SKILLS_PIN_RE = /^[0-9a-f]{64}$/;
+const isValidSkillsPin = (v: unknown): v is string => v === "none" || (typeof v === "string" && SKILLS_PIN_RE.test(v));
+
+/**
+ * Why `permissions.skills_pin` can't be signed, or null when absent or fine. A pin is one vault's skills revision, so
+ * the pass must name exactly one vault (`vault:<name>:<verb>` scopes only): on any other vault the pin would never
+ * match and would hide that vault's skills.
+ */
+export function skillsPinProblem(permissions: Record<string, unknown> | undefined, scopes: readonly string[] = []): string | null {
+  if (!permissions || !("skills_pin" in permissions) || permissions.skills_pin === undefined) return null;
+  if (!isValidSkillsPin(permissions.skills_pin)) {
+    return 'permissions.skills_pin must be "none" or a 64-character lowercase SHA-256 hex digest';
+  }
+  const vaultScopes = scopes.filter((s) => s.startsWith("vault:"));
+  const names = new Set(vaultScopes.map((s) => /^vault:([^:]+):[^:]+$/.exec(s)?.[1] ?? "*"));
+  if (names.size !== 1 || names.has("*")) {
+    return "permissions.skills_pin is one vault's skills revision: mint it on a pass whose scopes name exactly one vault (vault:<name>:<verb>)";
+  }
+  return null;
+}
+
+/**
+ * Why a pass carrying `minterPermissions` may not mint a pass asking for `askedPermissions.skills_pin`,
+ * or null when it may (T-641 K2 attenuation — a pinned minter may never mint a wider or unpinned pass).
+ */
+export function skillsPinWiderThanMinter(
+  minterPermissions: unknown,
+  askedPermissions: Record<string, unknown> | undefined,
+): string | null {
+  const held =
+    minterPermissions && typeof minterPermissions === "object" && !Array.isArray(minterPermissions)
+      ? (minterPermissions as Record<string, unknown>).skills_pin
+      : undefined;
+  if (held === undefined) return null;
+  if (!isValidSkillsPin(held)) return "the minting pass's permissions.skills_pin is malformed";
+  const asked = askedPermissions?.skills_pin;
+  if (!isValidSkillsPin(asked)) {
+    return `a pass pinned with skills_pin=${JSON.stringify(held)} can only mint passes carrying the same skills_pin or "none"`;
+  }
+  if (held === "none" && asked !== "none") {
+    return 'a pass with permissions.skills_pin="none" can only mint passes with permissions.skills_pin="none"';
+  }
+  if (asked !== held && asked !== "none") {
+    return `permissions.skills_pin (${JSON.stringify(asked)}) does not match the minting pass's pin (${JSON.stringify(held)})`;
+  }
+  return null;
+}
 
 /**
  * Keys the vault enforces that only the hub sets, from the key being minted, never from a request (the write stamp,

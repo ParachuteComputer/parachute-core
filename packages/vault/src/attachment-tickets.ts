@@ -30,7 +30,7 @@ import {
   warnNoTranscriptionProvider,
 } from "./auto-transcribe.ts";
 import { invalidateUsageCache } from "./usage.ts";
-import { expandTokenTagScope, noteWithinTagScope } from "./tag-scope.ts";
+import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope } from "./tag-scope.ts";
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -184,10 +184,11 @@ async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId:
     const g = db ? getGrant(db, ticket.grant) : null;
     if (!g || grantState(g) !== "in_force") return false;
   }
-  if (!ticket.scopedTags) return true;
+  if (!ticket.scopedTags && !ticket.skillsPin) return true;
   const note = await store.getNote(noteId);
   if (!note) return false;
-  return noteWithinTagScope(note, await expandTokenTagScope(store, ticket.scopedTags), ticket.scopedTags);
+  const allowed = ticket.scopedTags ? await expandTokenTagScope(store, ticket.scopedTags) : null;
+  return noteVisibleWithSkillsPin(store.db, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null);
 }
 
 function ticketNotFound(): Response {
@@ -321,6 +322,10 @@ async function handleDownloadSpend(
 
   const stat = statSync(filePath);
   const fileBuffer = readFileSync(filePath);
+  // TOCTOU barrier (T-641 K2): re-verify visibility AFTER reading bytes from disk.
+  if (ticket.skillsPin && !(await ticketNoteInScope(store, ticket, attachment.noteId))) {
+    return ticketNotFound();
+  }
   return new Response(fileBuffer, {
     status: 200,
     headers: {
