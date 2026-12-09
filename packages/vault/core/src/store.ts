@@ -316,9 +316,9 @@ export class BunSqliteStore implements Store {
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
     /**
-     * T-655 D7 (a restore): clear each reference field's links and make them again from the current values, rather
-     * than touching only the values that changed. A link that went out of step with its field while the value stayed
-     * the same comes back, and a field the restored version lacks loses its link.
+     * T-655 D7 (a restore): changed values sync as usual, and a value that stayed the same but has no link gets its
+     * link made again (resolved with `linkVisible`, like any write). Links already there are left as they are, with
+     * their metadata, as are links added by hand under the field's name.
      */
     rebuild = false,
   ): void {
@@ -326,26 +326,28 @@ export class BunSqliteStore implements Store {
     if (resolution.mergedFields.size === 0) return;
 
     const metadata = note.metadata ?? {};
-    const prior = rebuild ? {} : (priorMetadata ?? {});
+    const prior = priorMetadata ?? {};
 
     for (const [fieldName, { spec }] of resolution.mergedFields) {
       if (spec.type !== "reference") continue;
-
-      if (rebuild) {
-        linkOps.deleteLinksBySourceRelationship(this.db, note.id, fieldName);
-        clearQueuedLink(this.db, note.id, fieldName);
-        clearAmbiguousLink(this.db, note.id, fieldName);
-      }
 
       const nextValue = metadata[fieldName];
       const priorValue = prior[fieldName];
 
       if (Array.isArray(nextValue) || Array.isArray(priorValue)) {
-        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible);
+        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible, rebuild);
         continue;
       }
 
-      if (nextValue === priorValue) continue; // unchanged — link (if any) already reflects it
+      if (nextValue === priorValue) {
+        // unchanged — link (if any) already reflects it; a restore makes a missing one again (T-655 D7).
+        if (rebuild && typeof nextValue === "string" && nextValue.trim() !== ""
+          && !linkOps.getLinks(this.db, note.id, { direction: "outbound" }).some((l) => l.relationship === fieldName)) {
+          const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
+          if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
+        }
+        continue;
+      }
 
       // Re-establish this field's link from scratch: drop whatever it
       // previously pointed at (a resolved link, and/or a queued forward-ref)
@@ -440,11 +442,14 @@ export class BunSqliteStore implements Store {
     nextValue: unknown,
     priorValue: unknown,
     linkVisible?: (noteId: string) => boolean,
+    /** T-655 D7: a restore with the same membership still makes any missing link, and removes nothing. */
+    rebuild = false,
   ): void {
     const nextSet = referenceValueToSet(nextValue);
     const priorSet = referenceValueToSet(priorValue);
 
-    if (setsEqual(nextSet, priorSet)) return; // same membership — nothing to do
+    const sameMembership = setsEqual(nextSet, priorSet);
+    if (sameMembership && !rebuild) return; // same membership — nothing to do
 
     // Resolve the ENTIRE next-set (queuing misses) → the target ids the
     // field's edges under this relationship should point at right now.
@@ -469,6 +474,7 @@ export class BunSqliteStore implements Store {
     // for why deleting by resolved TARGET, not by re-resolved raw value, is
     // what fixes the rename / ambiguous / aliasing corners).
     for (const link of existing) {
+      if (sameMembership) break; // a restore's top-up: add only
       if (link.relationship !== fieldName) continue;
       if (!desiredTargetIds.has(link.targetId)) {
         linkOps.deleteLink(this.db, noteId, link.targetId, fieldName);
@@ -1364,7 +1370,7 @@ export class BunSqliteStore implements Store {
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
     if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
@@ -1387,6 +1393,7 @@ export class BunSqliteStore implements Store {
         historyOp: "restore",
         skillAuthority: opts?.skillAuthority,
         standing: opts?.standing,
+        ...(opts.linkVisible ? { linkVisible: opts.linkVisible } : {}),
       });
     }
     const tomb = latestTombstone(this.db, id);
@@ -1423,11 +1430,11 @@ export class BunSqliteStore implements Store {
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
-      if (note.content) syncWikilinks(this.db, id, note.content);
+      if (note.content) syncWikilinks(this.db, id, note.content, opts.linkVisible);
       // T-655 D7: a deleted record's links went with it; its reference fields bring theirs back, as a create does.
       // Today a restored deleted record comes back without its types (versions don't record them), so it has no
       // reference fields yet and this finds none; it takes effect once versions carry types.
-      this.syncReferenceFieldLinks(note, undefined);
+      this.syncReferenceFieldLinks(note, undefined, opts.linkVisible);
       if (note.path) resolveUnresolvedWikilinks(this.db, note.path, id);
       refreshCompactState(this.db, id);
       return { ...note, updatedAt: now };

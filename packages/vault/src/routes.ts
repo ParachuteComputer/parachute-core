@@ -3567,6 +3567,7 @@ async function handleNotesInner(
             ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
             skillAuthority: callerSkillAuthority,
             standing: writeCtx.standing,
+            ...linkOptFor(db, tagScope),
           }),
         );
         let validated: any = attachValidationStatus(store, db, restored, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
@@ -5210,7 +5211,7 @@ export async function handleFindPath(
       ? (id: string) => noteVisibleWithSkillsPin(db, { id, tags: getNoteTags(db, id) } as Note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)
       : undefined;
     const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth, ...(isTraversable ? { isTraversable } : {}) });
-    if (result && (tagScope.allowed || tagScope.skillsPin)) {
+    if (result && scoped) {
       for (const id of result.path) {
         const hop = await store.getNote(id);
         if (!hop || !noteVisibleWithSkillsPin(db, hop, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {

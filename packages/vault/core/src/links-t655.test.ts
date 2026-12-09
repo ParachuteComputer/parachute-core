@@ -132,4 +132,32 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     expect((await store.getNote(task.id))?.content).toBe("do it");
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
   });
+
+  it("a restore keeps the metadata on reference links it didn't need to touch, and links added by hand", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
+    const proj = await store.createNote("the project", { path: "Projects/Alpha" });
+    const ada = await store.createNote("Ada", { path: "People/Ada" });
+    const bo = await store.createNote("Bo", { path: "People/Bo" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha", people: ["People/Ada"] } });
+    await store.createLink(task.id, proj.id, "project", { since: 2024 });
+    await store.createLink(task.id, ada.id, "people", { role: "lead" });
+    await store.createLink(task.id, bo.id, "people", { by: "hand" });
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect(meta(task.id, proj.id, "project")).toEqual({ since: 2024 });
+    expect(meta(task.id, ada.id, "people")).toEqual({ role: "lead" });
+    expect(meta(task.id, bo.id, "people")).toEqual({ by: "hand" });
+  });
+
+  it("a restore makes a missing reference link only to a record the restoring caller may see", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const hidden = await store.createNote("secret", { path: "Projects/Alpha", tags: ["private"] });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    await store.deleteLink(task.id, hidden.id, "project");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
+  });
 });
