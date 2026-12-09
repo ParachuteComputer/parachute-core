@@ -315,11 +315,6 @@ export class BunSqliteStore implements Store {
     priorMetadata: Record<string, unknown> | undefined,
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
-    /**
-     * T-655 D7 (a restore): changed values sync as usual, and a value that stayed the same is checked against its
-     * links and put back in step, within what the caller may see (see the unchanged-value branch below).
-     */
-    rebuild = false,
   ): void {
     const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: note.tags ?? [] });
     if (resolution.mergedFields.size === 0) return;
@@ -334,16 +329,11 @@ export class BunSqliteStore implements Store {
       const priorValue = prior[fieldName];
 
       if (Array.isArray(nextValue) || Array.isArray(priorValue)) {
-        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible, rebuild);
+        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible);
         continue;
       }
 
-      if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it. A restore (T-655 D7) puts it back in step through the
-        // array reconcile, as a one-item set (see syncReferenceFieldArrayLinks).
-        if (rebuild) this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible, true);
-        continue;
-      }
+      if (nextValue === priorValue) continue; // unchanged — link (if any) already reflects it
 
       // Re-establish this field's link from scratch: drop whatever it
       // previously pointed at (a resolved link, and/or a queued forward-ref)
@@ -430,10 +420,7 @@ export class BunSqliteStore implements Store {
    *
    * Two sets that are IDENTICAL (regardless of original order/duplicates in
    * either array) short-circuit to a no-op — mirrors the scalar path's
-   * unchanged-value fast path. On a restore (`rebuild`, T-655 D7) they don't:
-   * the field's links are put back in step (a link already there keeps its
-   * metadata), and a record the caller can't see is neither linked, unlinked
-   * nor queued.
+   * unchanged-value fast path.
    */
   private syncReferenceFieldArrayLinks(
     noteId: string,
@@ -441,19 +428,11 @@ export class BunSqliteStore implements Store {
     nextValue: unknown,
     priorValue: unknown,
     linkVisible?: (noteId: string) => boolean,
-    /** T-655 D7: a restore puts the field's links back in step even when the membership is the same. */
-    rebuild = false,
   ): void {
     const nextSet = referenceValueToSet(nextValue);
     const priorSet = referenceValueToSet(priorValue);
 
-    const sameMembership = setsEqual(nextSet, priorSet);
-    if (sameMembership && !rebuild) return; // same membership — nothing to do
-    if (sameMembership) {
-      // A restore's pass (T-655 D7): stale queue and ambiguity rows go; the values below queue or record again.
-      clearQueuedLink(this.db, noteId, fieldName);
-      clearAmbiguousLink(this.db, noteId, fieldName);
-    }
+    if (setsEqual(nextSet, priorSet)) return; // same membership — nothing to do
 
     // Resolve the ENTIRE next-set (queuing misses) → the target ids the
     // field's edges under this relationship should point at right now.
@@ -469,8 +448,6 @@ export class BunSqliteStore implements Store {
           desiredTargetIds.add(held.note_id!);
           continue;
         }
-        // T-655 D7: a restore's top-up doesn't queue a record the caller can't see (it exists; it isn't a forward ref).
-        if (sameMembership && held.resolved && !linkVisible(held.note_id!)) continue;
       }
       const outcome = resolveOrQueueLink(this.db, noteId, value, fieldName, linkVisible);
       if (outcome.status === "resolved") desiredTargetIds.add(outcome.note_id);
@@ -481,8 +458,6 @@ export class BunSqliteStore implements Store {
     // what fixes the rename / ambiguous / aliasing corners).
     for (const link of existing) {
       if (link.relationship !== fieldName) continue;
-      // A restore's pass over the same membership (T-655 D7) leaves links to records the caller can't see.
-      if (sameMembership && linkVisible && !linkVisible(link.targetId)) continue;
       if (!desiredTargetIds.has(link.targetId)) {
         linkOps.deleteLink(this.db, noteId, link.targetId, fieldName);
       }
@@ -1148,9 +1123,8 @@ export class BunSqliteStore implements Store {
       // Reference-field auto-link sync (vault#typed-reference-field). Only
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
-      // A restore (T-655 D7) also puts unchanged values' links back in step (see syncReferenceFieldLinks).
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible, updates.historyOp === "restore");
+        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible);
       }
 
       refreshCompactState(this.db, id);
@@ -1400,6 +1374,7 @@ export class BunSqliteStore implements Store {
         historyOp: "restore",
         skillAuthority: opts?.skillAuthority,
         standing: opts?.standing,
+        // A restore resolves links with the restoring key's scope, as any write does (T-655 Phase 0 follow-up).
         ...(opts.linkVisible ? { linkVisible: opts.linkVisible } : {}),
       });
     }
@@ -1438,7 +1413,7 @@ export class BunSqliteStore implements Store {
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
       if (note.content) syncWikilinks(this.db, id, note.content, opts.linkVisible);
-      // T-655 D7: a deleted record's links went with it; its reference fields bring theirs back, as a create does.
+      // A deleted record's links went with it; its reference fields bring theirs back, as a create does (T-655 D7).
       // Today a restored deleted record comes back without its types (versions don't record them), so it has no
       // reference fields yet and this finds none; it takes effect once versions carry types.
       this.syncReferenceFieldLinks(note, undefined, opts.linkVisible);
