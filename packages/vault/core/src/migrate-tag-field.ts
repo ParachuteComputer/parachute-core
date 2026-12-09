@@ -506,7 +506,7 @@ export async function migrateTagField(
       },
     );
 
-    await store.updateNote(note.id, { metadata: nextMeta, actor, via });
+    await store.updateNote(note.id, { metadata: nextMeta, actor, via, skillAuthority: opts.asWrite === true ? "caller-may-not" : "caller-may" });
   }
 
   return { ...baseResult, applied: true };

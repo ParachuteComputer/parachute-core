@@ -89,7 +89,7 @@ import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
-import { refuseSkillWrite, skillRelabel, skillTypeNames } from "./skills.js";
+import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
 
@@ -981,6 +981,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
    * Called immediately before `store.createNote` / `store.updateNote` so a
    * rejection leaves the note untouched.
    */
+  const callerSkillAuthority: SkillAuthority = skillAuthorityFromMay(opts?.maySkills);
+
   const enforceStrict = (shape: {
     path?: string | null;
     tags?: string[];
@@ -2078,6 +2080,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               // set here, `date`-field normalization inside store.updateNote
               // would miss a field newly declared by an incoming tag.
               tagsForSchemaResolution: [...projectedTags],
+              skillAuthority: callerSkillAuthority,
             });
           }
 
@@ -2091,13 +2094,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
 
           if (incomingTags.length > 0) {
-            await store.tagNote(result.id, incomingTags);
+            await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority });
             // Note: applySchemaDefaults also runs in the outer batch loop for
             // this note (it's not in `noMutateIds` — only "ignore" hits are),
             // so this inline call is redundant. Harmless (idempotent — fills
             // only still-missing fields), kept so the update/replace branch is
             // self-contained; left un-gated to avoid coupling to the outer loop.
-            await applySchemaDefaults(store, db, [result.id], incomingTags);
+            await applySchemaDefaults(store, db, [result.id], incomingTags, callerSkillAuthority);
           }
 
           if (item.links) {
@@ -2190,6 +2193,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 actor: writeActor,
                 via: writeVia,
                 ...linkOpt,
+                skillAuthority: callerSkillAuthority,
               });
             } catch (err) {
               // Race backstop (vault#555): a concurrent writer's INSERT
@@ -2280,7 +2284,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // backfills defaults of the note's other tags, hidden ones included.
           if (ifExistsVisible && existedMap.get(note.id) === true) continue;
           if (note.tags && note.tags.length > 0) {
-            for (const id of await applySchemaDefaults(store, db, [note.id], note.tags)) {
+            for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
               mutatedIds.add(id);
             }
           }
@@ -2512,6 +2516,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   // this an MCP-driven upsert-create wrote NULL attribution.
                   actor: writeActor,
                   via: writeVia,
+                  skillAuthority: callerSkillAuthority,
                 };
                 const content = (item.content as string | undefined) ?? "";
                 // Strict-schema gate (vault#299) — the if_missing:"create"
@@ -2526,8 +2531,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   metadata: createOpts.metadata,
                   defaultTags: createOpts.tags,
                 });
-                const created = await store.createNote(content, { ...createOpts, ...linkOpt });
-                await applySchemaDefaults(store, db, [created.id], created.tags ?? []);
+                const created = await store.createNote(content, { ...createOpts, ...linkOpt, skillAuthority: callerSkillAuthority });
+                await applySchemaDefaults(store, db, [created.id], created.tags ?? [], callerSkillAuthority);
                 // Defer links.add resolution to the second pass (vault#555)
                 // — same reasoning as create-note.
                 const linksAdd = (item.links as any)?.add as { target: string; relationship: string; metadata?: Record<string, unknown> }[] | undefined;
@@ -2857,7 +2862,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               // `skipUpdatedAt` isn't set, so this still issues a real UPDATE
               // (not the true no-op/precondition-only branch, which only fires
               // when the caller passes ZERO fields AND no mutation is pending).
-              result = await store.updateNote(note.id, { ...updates, ...linkOpt, maySkills: opts?.maySkills === true });
+              result = await store.updateNote(note.id, { ...updates, ...linkOpt, skillAuthority: callerSkillAuthority });
             } else {
               result = note;
             }
@@ -2870,11 +2875,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // --- Tags ---
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
             if (tagsOp?.add?.length) {
-              await store.tagNote(note.id, tagsOp.add);
-              await applySchemaDefaults(store, db, [note.id], tagsOp.add);
+              await store.tagNote(note.id, tagsOp.add, { skillAuthority: callerSkillAuthority });
+              await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority);
             }
             if (tagsOp?.remove?.length) {
-              await store.untagNote(note.id, tagsOp.remove);
+              await store.untagNote(note.id, tagsOp.remove, { skillAuthority: callerSkillAuthority });
             }
 
             // --- Add links (deferred to the second pass — vault#555) ---
@@ -3059,14 +3064,22 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             missing,
           });
         }
+        if (!allowsSkillWrite(callerSkillAuthority)) {
+          const skillTypes = skillTypeNames(db);
+          for (const id of targets) {
+            if (isSkillTags(noteOps.getNoteTags(db, id), skillTypes)) {
+              throw new SkillWriteError("remove a skill");
+            }
+          }
+        }
         const results: Record<string, unknown>[] = [];
         for (const id of targets) {
           try {
             if (erase) {
-              const r = await store.forgetNote(id, { actor: writeActor, via: writeVia });
+              const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
               results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
             } else {
-              await store.deleteNote(id, { actor: writeActor, via: writeVia });
+              await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
               results.push({ deleted: true, id });
             }
           } catch (err) {
@@ -3540,6 +3553,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // scope-gated tool in this file).
             throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "note" });
           }
+          if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
+            throw new SkillWriteError("add an attachment to a skill");
+          }
 
           const ext = sanitizeAttachmentExtension(filename);
           if (BLOCKED_ATTACHMENT_EXTENSIONS.has(ext)) {
@@ -3580,6 +3596,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             ...(validSegment ? { segmentIndex: segIdx } : {}),
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
             ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
+            skillAuthority: callerSkillAuthority,
           };
           await ticketSeam.provider.put(ticket);
 
@@ -3683,6 +3700,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (ticketSeam.noteVisible && !(await ticketSeam.noteVisible(note))) {
           throw structuredError(`Note not found: "${noteRef}"`, { error_type: "not_found", field: "record" });
         }
+        if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
+          throw new SkillWriteError("add an attachment to a skill");
+        }
         const typed = file.mimeType.split(";")[0]!.trim().toLowerCase();
         // Active content is refused by its type as well as by its name: `text/html` named `a.txt` too.
         const blockedType = BLOCKED_ATTACHMENT_MIME_EXTENSIONS[typed];
@@ -3724,6 +3744,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           transcribe: params.transcribe === true,
           ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
           ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
+          skillAuthority: callerSkillAuthority,
         };
         const attachment = await storeUpload(ticket, file.bytes);
         return {
@@ -3949,7 +3970,13 @@ export function schemaDefaultsFor(db: Database, tags: string[]): Record<string, 
   return defaults;
 }
 
-export async function applySchemaDefaults(store: Store, db: Database, noteIds: string[], tags: string[]): Promise<string[]> {
+export async function applySchemaDefaults(
+  store: Store,
+  db: Database,
+  noteIds: string[],
+  tags: string[],
+  skillAuthority: SkillAuthority,
+): Promise<string[]> {
   const schemas = tagSchemaOps.getTagSchemaMap(db);
   if (Object.keys(schemas).length === 0) return [];
 
@@ -3981,6 +4008,7 @@ export async function applySchemaDefaults(store: Store, db: Database, noteIds: s
     await store.updateNote(noteId, {
       metadata: { ...existing, ...missing },
       skipUpdatedAt: true,
+      skillAuthority,
     });
     mutated.push(noteId);
   }

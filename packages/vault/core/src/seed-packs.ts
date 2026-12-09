@@ -1226,6 +1226,7 @@ export async function applySeedPack(
         path: note.path,
         tags: note.tags,
         metadata: note.metadata,
+        skillAuthority: "owner-below-door",
       });
     } catch (err) {
       // Lost a check-then-create race (vault#527). The `getNoteByPath` above

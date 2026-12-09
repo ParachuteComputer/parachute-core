@@ -37,6 +37,7 @@ import { getVaultNameForStore } from "./vault-store.ts";
 import { assetsDir } from "./routes.ts";
 import { appendContextPart, fetchContextEntries, type ContextPayload } from "./context.ts";
 import { offlineFetchInit, outboundAllowed } from "./offline.ts";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 
 const DEFAULT_TIMEOUT = 60_000;
 
@@ -411,13 +412,21 @@ export function registerTriggers(
           return;
         }
 
+        // T-641 K0: a trigger has no skill standing (its webhook answers from outside the vault), so a skill record is never
+        // claimed, sent or written; the store would refuse each write anyway. Skipped quietly: not a failure.
+        if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
+          logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+          return;
+        }
+
         const pendingAt = new Date().toISOString();
 
-        // Phase 1: claim
+        // Phase 1: claim (T-641 K0: triggers never have skill-write standing; store refuses skills).
         try {
           await store.updateNote(note.id, {
             metadata: { ...existingMeta, [pendingKey]: pendingAt },
             skipUpdatedAt: true,
+            skillAuthority: "caller-may-not",
           });
         } catch (err) {
           logger.error(`[trigger:${trigger.name}] failed to claim note ${note.id}:`, err);
@@ -475,6 +484,7 @@ export function registerTriggers(
                 [`${trigger.name}_skipped_reason`]: webhookResult.skipped_reason,
               },
               skipUpdatedAt: true,
+              skillAuthority: "caller-may-not",
             });
           } catch (err) {
             logger.error(`[trigger:${trigger.name}] failed to mark note ${note.id} as skipped:`, err);
@@ -487,7 +497,7 @@ export function registerTriggers(
           // Add attachments first
           if (webhookResult.attachments?.length) {
             for (const att of webhookResult.attachments) {
-              await store.addAttachment(note.id, att.path, att.mimeType, att.meta);
+              await store.addAttachment(note.id, att.path, att.mimeType, att.meta, { skillAuthority: "caller-may-not" });
             }
           }
 
@@ -504,6 +514,7 @@ export function registerTriggers(
               [renderedKey]: new Date().toISOString(),
             },
             skipUpdatedAt: true,
+            skillAuthority: "caller-may-not",
           });
         } catch (err) {
           logger.error(`[trigger:${trigger.name}] failed to apply webhook result for note ${note.id}:`, err);

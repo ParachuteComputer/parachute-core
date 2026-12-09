@@ -157,12 +157,13 @@ export async function upsertTranscriptNote(
       metadata: built.metadata,
       // Preserve the original created_at; the retry doesn't reset it.
       skipUpdatedAt: false,
+      skillAuthority: "caller-may-not",
     });
     // Re-apply tags via tagNote — updateNote() doesn't accept a tags field
     // (the engine treats tag mutation as a separate op). tagNote upserts
     // existing tags (no duplicates), so it's safe to call even when tags
     // are unchanged from the prior write.
-    await store.tagNote(existing.id, built.tags);
+    await store.tagNote(existing.id, built.tags, { skillAuthority: "caller-may-not" });
     const updated = await store.getNote(existing.id);
     return updated ?? existing;
   }
@@ -171,6 +172,7 @@ export async function upsertTranscriptNote(
     tags: built.tags,
     metadata: built.metadata,
     created_at: built.createdAt,
+    skillAuthority: "caller-may-not",
   });
   // Materialize the transcript-of relation as a typed link too, so graph
   // queries (find-path, neighborhood) surface the transcript without

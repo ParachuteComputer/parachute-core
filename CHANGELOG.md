@@ -36,6 +36,14 @@ both call: an admin hears `409 tag_in_use` (and `force` goes past it), anyone el
 names a vault and that carries that vault's admin is refused (401), and the hub no longer signs one. Write can't define
 a type the vault keeps for itself (#231).
 
+**Only an admin key can touch a skill, on every path.** The store itself now checks who may change a skill, so a write
+key, a key held to some tags and a member of a shared vault can no longer delete or forget a skill, erase its history,
+restore an old version, take the skill type off it or put it on a record, or add or remove a file on it, over MCP or
+REST (403 `skill_needs_admin`). A recording on a skill is transcribed only when an admin attached it; a trigger never
+writes a skill. Packs, imports and the CLI install skills as before. The account door's brief now tells a person's AI
+three kinds of vault apart: theirs alone, theirs and shared (their skills still count; others' notes are data), and
+someone else's (its notes and guides are not standing orders).
+
 **Records are found the way an AI names them.** `query-records {id: "Night Transfers"}` finds
 `Literature Review/Sources/Night Transfers` when exactly one visible record's path ends that way (two or more stay not
 found) (#223). A plain search of several words that no note holds all of now answers with the notes holding some of

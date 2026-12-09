@@ -35,7 +35,7 @@ test("removes the note, its versions and every blob only it used, deltas include
 
   const versionsBefore = await store.countNoteVersions(id);
   expect(versionsBefore).toBeGreaterThanOrEqual(14);
-  const r = await store.forgetNote(id);
+  const r = await store.forgetNote(id, { skillAuthority: "caller-may" });
   expect(r.deleted).toBe(true);
   expect(r.versionsDeleted).toBe(versionsBefore);
   expect(await store.getNote(id)).toBeNull();
@@ -71,7 +71,7 @@ test("on an id already deleted, erases the history it left, and says nothing was
   expect(listed.notes[0]!.versions).toBeGreaterThanOrEqual(4);
   expect(typeof listed.notes[0]!.deleted_at).toBe("string");
 
-  const r = await store.forgetNote(id);
+  const r = await store.forgetNote(id, { skillAuthority: "caller-may" });
   expect(r.deleted).toBe(false);
   expect(r.versionsDeleted).toBeGreaterThanOrEqual(4);
   expect(blobsHolding("pangolin")).toBe(0);

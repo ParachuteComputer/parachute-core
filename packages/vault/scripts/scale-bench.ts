@@ -122,7 +122,7 @@ async function benchSize(n: number): Promise<void> {
     const BATCH = 2000;
     const seed = await time("seed (bulk createNotes)", async () => {
       for (let off = 0; off < inputs.length; off += BATCH) {
-        await store.createNotes(inputs.slice(off, off + BATCH));
+        await store.createNotes(inputs.slice(off, off + BATCH), { skillAuthority: "owner-below-door" });
       }
     });
     timings.push({ ...seed.timing, detail: `${n} notes in batches of ${BATCH}` });
@@ -131,7 +131,7 @@ async function benchSize(n: number): Promise<void> {
     const att = await time("seed attachments (~5%)", async () => {
       let c = 0;
       for (let i = 0; i < n; i += 20) {
-        await store.addAttachment(`note-${i}`, `assets/note-${i}.png`, "image/png");
+        await store.addAttachment(`note-${i}`, `assets/note-${i}.png`, "image/png", undefined, { skillAuthority: "owner-below-door" });
         c++;
       }
       return c;

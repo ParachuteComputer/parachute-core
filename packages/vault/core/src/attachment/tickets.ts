@@ -15,6 +15,8 @@
  * the wire shape or the error taxonomy.
  */
 
+import type { SkillAuthority } from "../skills.js";
+
 export type AttachmentTicketKind = "upload" | "download";
 
 /**
@@ -56,6 +58,8 @@ export interface AttachmentTicket {
   scopedTags?: string[];
   /** The minting session's grant (docs/SPEC-1.0-grants.md §4.1): a ticket is spent only while that grant is in force. */
   grant?: string;
+  /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
+  skillAuthority?: SkillAuthority;
 }
 
 /**

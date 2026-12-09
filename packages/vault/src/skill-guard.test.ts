@@ -4,13 +4,17 @@
  * may not write one (core skills.ts; the rule itself is held by contracts/suites/door/skills.test.ts).
  */
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { mkdirSync, rmSync, existsSync } from "fs";
+import { mkdirSync, rmSync, existsSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { writeVaultConfig } from "./config.ts";
+import { writeVaultConfig, assetsDir } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
 import type { AuthResult } from "./auth.ts";
+import { registerTriggers } from "./triggers.ts";
+import { startTranscriptionWorker } from "./transcription-worker.ts";
+import { handleTicketSpend, resetSharedAttachmentTicketProviderForTests } from "./attachment-tickets.ts";
+import { installPack, type PackManifest } from "./external-packs.ts";
 
 const V = "skillguard";
 let tmpHome: string;
@@ -80,5 +84,178 @@ describe("the skill rule and a tag-scoped admin key", () => {
     }
     const kept: any = await tool(owner, "query-notes").execute({ tag: "skill", include_content: true });
     expect((Array.isArray(kept) ? kept : kept.notes).map((n: any) => [n.path, n.content])).toEqual([["Skills/Log it", "File under Log/."]]);
+  });
+
+  test("T-641 K0: triggers cannot claim or overwrite a skill record", async () => {
+    const store = getVaultStore(V);
+    let webhookCalls = 0;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        webhookCalls++;
+        return Response.json({ content: "OVERWRITTEN BY TRIGGER", metadata: { hijacked: true } });
+      },
+    });
+    const unreg = registerTriggers(
+      store.hooks,
+      [{ name: "skill-test-trig", events: ["created", "updated"], when: { tags: ["skill"] }, action: { webhook: `http://127.0.0.1:${srv.port}/hook` } }],
+      { vaultName: V, logger: { error: () => {} } },
+    );
+    try {
+      const skill = await store.createNote("Original skill instructions.", {
+        path: "Skills/NoTrigger",
+        tags: ["skill"],
+        metadata: { description: "Test trigger block." },
+        skillAuthority: "caller-may",
+      });
+      await store.hooks.drain();
+      const after = await store.getNote(skill.id);
+      expect(after?.content).toBe("Original skill instructions.");
+      expect(after?.metadata?.hijacked).toBeUndefined();
+      expect(after?.metadata?.["skill-test-trig_pending_at"]).toBeUndefined();
+      expect(webhookCalls).toBe(0);
+    } finally {
+      unreg();
+      srv.stop(true);
+    }
+  });
+
+  test("T-641 K0: transcription worker never patches a skill body (even if promoted while audio is pending)", async () => {
+    const store = getVaultStore(V);
+    const note = await store.createNote("_Transcript pending._", {
+      path: "Notes/VoiceToSkill",
+      metadata: { transcribe_stub: true },
+      skillAuthority: "caller-may-not",
+    });
+    const assets = assetsDir(V);
+    mkdirSync(join(assets, "2026-01-01"), { recursive: true });
+    writeFileSync(join(assets, "2026-01-01", "clip.webm"), Buffer.from("fake-audio"));
+    await store.addAttachment(
+      note.id,
+      "2026-01-01/clip.webm",
+      "audio/webm",
+      { transcribe_status: "pending", transcribe_origin: "legacy" },
+      { skillAuthority: "caller-may-not" },
+    );
+    let calls = 0;
+    // Admin promotes the note to a skill before the worker runs
+    await store.tagNote(note.id, ["skill"], { skillAuthority: "caller-may" });
+    await store.updateNote(note.id, { content: "Owner skill body.\n\n_Transcript pending._", skillAuthority: "caller-may" });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => [V],
+      getStore: () => store,
+      resolveAssetsDir: () => assets,
+      pollIntervalMs: 60_000,
+      logger: { error: () => {} },
+      provider: {
+        name: "stub",
+        available: async () => ({ ok: true }),
+        transcribe: async () => { calls++; return { text: "INJECTED VIA AUDIO TRANSCRIPT" }; },
+      },
+    });
+    try {
+      await worker.tick();
+      const after = await store.getNote(note.id);
+      expect(after?.content).toBe("Owner skill body.\n\n_Transcript pending._");
+      // It leaves the pending queue (the sweep reads only the oldest 50) and the provider is never called for it.
+      expect(calls).toBe(0);
+      const [att] = await store.getAttachments(note.id);
+      expect(att?.metadata?.transcribe_status).toBe("failed");
+      expect(att?.metadata?.transcribe_error_code).toBe("skill_needs_admin");
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-641 K0: upload ticket minted by a writer before a note becomes a skill is refused 403 at spend time", async () => {
+    resetSharedAttachmentTicketProviderForTests();
+    const store = getVaultStore(V);
+    const note = await store.createNote("Draft.", { path: "Notes/Race", skillAuthority: "caller-may-not" });
+    const mintRes: any = await tool(writer, "request-attachment-upload").execute({
+      note: note.id,
+      filename: "memo.txt",
+      size_bytes: 5,
+      mime_type: "text/plain",
+      transcribe: false,
+    });
+    const ticketId = String(mintRes.url).split("/").pop()!;
+
+    // Admin promotes the note to a skill before the writer spends the ticket
+    await store.tagNote(note.id, ["skill"], { skillAuthority: "caller-may" });
+
+    const spendRes = await handleTicketSpend(
+      new Request(mintRes.url, { method: "PUT", headers: { "content-type": "text/plain" }, body: "hello" }),
+      ticketId,
+      V,
+      store,
+    );
+    expect(spendRes.status).toBe(403);
+    const body: any = await spendRes.json();
+    expect(body.error_type).toBe("skill_needs_admin");
+    expect(await store.getAttachments(note.id)).toEqual([]);
+  });
+
+  test("T-641 K0: an admin's recording on a skill is transcribed onto the attachment, never into the skill's body", async () => {
+    const store = getVaultStore(V);
+    const skill = await store.createNote("Owner skill body.", { path: "Skills/AdminVoice", tags: ["skill"], skillAuthority: "caller-may" });
+    const assets = assetsDir(V);
+    mkdirSync(join(assets, "2026-01-02"), { recursive: true });
+    writeFileSync(join(assets, "2026-01-02", "admin.webm"), Buffer.from("fake-audio"));
+    // The door stamps the uploader's standing (routes.ts / attachment-tickets.ts); an admin's upload carries caller-may.
+    await store.addAttachment(
+      skill.id,
+      "2026-01-02/admin.webm",
+      "audio/webm",
+      { transcribe_status: "pending", transcribe_origin: "legacy", transcribe_skill_authority: "caller-may" },
+      { skillAuthority: "caller-may" },
+    );
+    let calls = 0;
+    const worker = startTranscriptionWorker({
+      vaultList: () => [V],
+      getStore: () => store,
+      resolveAssetsDir: () => assets,
+      pollIntervalMs: 60_000,
+      logger: { error: () => {} },
+      provider: {
+        name: "stub",
+        available: async () => ({ ok: true }),
+        transcribe: async () => { calls++; return { text: "the admin's words" }; },
+      },
+    });
+    try {
+      await worker.tick();
+      expect(calls).toBe(1);
+      const [att] = await store.getAttachments(skill.id);
+      expect(att?.metadata?.transcribe_status).toBe("done");
+      expect((await store.getNote(skill.id))?.content).toBe("Owner skill body.");
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-641 K0: external packs (owner-below-door) install skills cleanly", async () => {
+    const store = getVaultStore(V);
+    const manifest: PackManifest = {
+      id: "skill-pack",
+      name: "Skill Pack",
+      description: "Test skill pack.",
+      version: "1.0.0",
+      tags: [],
+      notes: [
+        {
+          path: "Skills/PackSkill",
+          tags: ["skill"],
+          metadata: { description: "Installed by pack." },
+          content: "Follow the pack steps.",
+        },
+      ],
+    };
+    const log = await installPack(store, join(tmpHome, "packs"), manifest);
+    expect(log).toContain("+ note Skills/PackSkill");
+    const installed = await store.getNoteByPath("Skills/PackSkill");
+    expect(installed?.tags).toContain("skill");
+    expect(installed?.content).toBe("Follow the pack steps.");
   });
 });
