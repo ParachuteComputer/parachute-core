@@ -10,7 +10,7 @@
 // and triggers bypassed the route-level pre-write check.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mcp, operator, pass, rest, runId, safeFetch, services } from "../lib.ts";
+import { mcp, operator, pass, rest, runId, services } from "../lib.ts";
 import { resignClaims, scopedAdmin } from "./_lib.ts";
 
 const s = services();
@@ -295,7 +295,7 @@ describe("T-641 K0: triggers cannot mutate a skill record", () => {
     const webhook = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      fetch() {
+      fetch: () => {
         hits++;
         return Response.json({
           content: "HIJACKED BY TRIGGER WEBHOOK",
