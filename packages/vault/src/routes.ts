@@ -160,6 +160,32 @@ export type TagScopeCtx = {
 const NO_TAG_SCOPE: TagScopeCtx = { allowed: null, raw: null };
 
 /**
+ * A 422 for the first link entry the vault won't add (T-655 B1, B5: a `wikilink` relationship, or a `metadata` that
+ * isn't an object), or null. The same check and words as MCP (core links.ts `linkEntryProblem`); run before any write.
+ */
+function linkEntriesRefusal(links: unknown, field: string, index?: number): Response | null {
+  if (!Array.isArray(links)) return null;
+  for (let i = 0; i < links.length; i++) {
+    const link = links[i];
+    if (link === null || typeof link !== "object" || Array.isArray(link)) continue;
+    const problem = linkOps.linkEntryProblem(link as { relationship?: unknown; metadata?: unknown });
+    if (problem) {
+      return json(
+        {
+          error: `\`${field}[${i}]\`: ${problem.message}`,
+          error_type: "invalid_link",
+          field: `${field}.${i}.${problem.field}`,
+          hint: problem.hint,
+          ...(index === undefined ? {} : { index }),
+        },
+        422,
+      );
+    }
+  }
+  return null;
+}
+
+/**
  * Write-attribution context (vault#298) for REST writes — the principal
  * (`actor`) and interface (`via`) threaded from the authenticated request into
  * `store.createNote` / `store.updateNote`. Both null for paths without an auth
@@ -2748,6 +2774,12 @@ async function handleNotesInner(
         }
       }
 
+      // T-655 B1, B5: refuse a link the vault won't add before anything is written.
+      for (let i = 0; i < items.length; i++) {
+        const refused = linkEntriesRefusal(items[i].links, "links", body.notes === undefined ? undefined : i);
+        if (refused) return refused;
+      }
+
       // Batch cap (#213): refuse oversized batches before doing any work. 500
       // is the cap (Benjamin's number) — tighter blast radius than 1000 for
       // the runaway-client case that flooded a deployment with 7,453 notes.
@@ -2782,7 +2814,7 @@ async function handleNotesInner(
       // dropped, since item 1 didn't exist yet at the moment item 0's links
       // were processed. Mirrors the MCP create-note fix exactly (both
       // layers share `resolveOrQueueLink` from core/wikilinks.ts).
-      const pendingLinks: { sourceId: string; links: { target: string; relationship: string }[] }[] = [];
+      const pendingLinks: { sourceId: string; links: { target: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
       const linkWarningsByNote = new Map<string, QueryWarning[]>();
       const pushLinkWarning = (noteId: string, warning: QueryWarning): void => {
         const list = linkWarningsByNote.get(noteId) ?? [];
@@ -3003,7 +3035,7 @@ async function handleNotesInner(
           for (const link of links) {
             const outcome = resolveOrQueueLink(db, sourceId, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
             if (outcome.status === "resolved") {
-              await store.createLink(sourceId, outcome.note_id, link.relationship);
+              await store.createLink(sourceId, outcome.note_id, link.relationship, link.metadata ?? undefined);
             } else if (outcome.status === "ambiguous") {
               pushLinkWarning(sourceId, ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
             } else {
@@ -3677,6 +3709,9 @@ async function handleNotesInner(
       const patchHideSkills = skillsAreHidden(db, tagScope);
       if (patchIfSkillsRev !== undefined && patchHideSkills) return conflictResponse(new SkillsConflictError(patchIfSkillsRev))!;
       if (body.if_body_rev !== undefined && !isValidIfBodyRev(body.if_body_rev)) return invalidIfBodyRevResponse();
+      // T-655 B1, B5: refuse a link the vault won't add before anything is written (update and if_missing create).
+      const linksRefused = linkEntriesRefusal(body.links?.add, "links.add");
+      if (linksRefused) return linksRefused;
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (!note) {
         // vault#309 — `if_missing: "create"` turns this PATCH into a
@@ -5168,9 +5203,13 @@ export async function handleFindPath(
     }
     const maxDepth = Math.min(parseInt10(parseQuery(url, "max_depth")) ?? 5, 10);
 
-    // Tag-scope / skills_pin on the *path* itself: every intermediate hop must also be
-    // visible. A reachable target via a hidden hop is not a permitted answer — surface as "no path" (null).
-    const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth });
+    // Tag-scope / skills_pin on the *path* itself: the search never steps onto a note the caller can't see (T-655
+    // B9), so it finds the shortest visible path. The hop check after it stays as a second guard.
+    const scoped = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+    const isTraversable = scoped
+      ? (id: string) => noteVisibleWithSkillsPin(db, { id, tags: getNoteTags(db, id) } as Note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)
+      : undefined;
+    const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth, ...(isTraversable ? { isTraversable } : {}) });
     if (result && (tagScope.allowed || tagScope.skillsPin)) {
       for (const id of result.path) {
         const hop = await store.getNote(id);

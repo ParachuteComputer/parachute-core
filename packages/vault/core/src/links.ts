@@ -3,6 +3,47 @@ import type { Link, NoteSummary, HydratedLink } from "./types.js";
 import { getNoteTagsForNotes, getNoteTypesForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
 
+/**
+ * The relationship name a body `[[wikilink]]` writes. Only the body sync (wikilinks.ts) creates it; a structured
+ * `links` entry naming it is refused (T-655 B5), so a wikilink row always has a `[[...]]` in the body behind it.
+ */
+export const WIKILINK_RELATIONSHIP = "wikilink";
+
+/** True when `relationship` is the reserved body-link name, in any case or with spaces around it (T-655 B5). */
+export function isReservedRelationship(relationship: unknown): boolean {
+  return typeof relationship === "string" && relationship.trim().toLowerCase() === WIKILINK_RELATIONSHIP;
+}
+
+/**
+ * What is wrong with a structured link entry a caller asked to add, or null when it's fine (T-655 B1, B5). Shared by
+ * MCP and REST so both doors refuse the same things in the same words. Checks only what the doors used to let
+ * through: a reserved `wikilink` relationship, and a `metadata` that isn't an object.
+ */
+export function linkEntryProblem(link: { relationship?: unknown; metadata?: unknown }): { field: "relationship" | "metadata"; message: string; hint: string } | null {
+  if (isReservedRelationship(link.relationship)) {
+    return {
+      field: "relationship",
+      message: "`wikilink` is reserved for [[...]] links written in a record's body.",
+      hint: "write [[Target]] in the content for a body link, or name what this link means (e.g. \"mentions\", \"part-of\")",
+    };
+  }
+  const m = link.metadata;
+  if (m !== undefined && m !== null && (typeof m !== "object" || Array.isArray(m))) {
+    return {
+      field: "metadata",
+      message: "a link's `metadata` must be an object.",
+      hint: '"metadata": {"page": 12}',
+    };
+  }
+  return null;
+}
+
+/**
+ * Add a link, or update the one that's already there (T-655 B2). A link is one row per (source, target,
+ * relationship). When that row exists, a non-empty `metadata` is merged into its metadata, one level deep, and a key
+ * set to null is removed; an omitted or empty `metadata` leaves the row as it was. A new link stores its metadata
+ * without the null keys.
+ */
 export function createLink(
   db: Database,
   sourceId: string,
@@ -11,17 +52,40 @@ export function createLink(
   metadata?: Record<string, unknown>,
 ): Link {
   const now = new Date().toISOString();
-  const metadataJson = metadata ? JSON.stringify(metadata) : "{}";
-
-  db.prepare(
-    `INSERT OR IGNORE INTO links (source_id, target_id, relationship, metadata, created_at)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(sourceId, targetId, relationship, metadataJson, now);
-
-  const row = db.prepare(
+  const select = db.prepare(
     `SELECT * FROM links WHERE source_id = ? AND target_id = ? AND relationship = ?`,
-  ).get(sourceId, targetId, relationship) as LinkRow;
+  );
+  const hasMetadata = metadata !== undefined && metadata !== null && Object.keys(metadata).length > 0;
+  const existing = hasMetadata ? (select.get(sourceId, targetId, relationship) as LinkRow | null) : null;
+
+  if (existing) {
+    let current: Record<string, unknown> = {};
+    if (existing.metadata) {
+      try {
+        const parsed = JSON.parse(existing.metadata);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) current = parsed;
+      } catch {}
+    }
+    const merged = withoutNulls({ ...current, ...metadata });
+    db.prepare(
+      `UPDATE links SET metadata = ? WHERE source_id = ? AND target_id = ? AND relationship = ?`,
+    ).run(JSON.stringify(merged), sourceId, targetId, relationship);
+  } else {
+    const metadataJson = hasMetadata ? JSON.stringify(withoutNulls(metadata!)) : "{}";
+    db.prepare(
+      `INSERT OR IGNORE INTO links (source_id, target_id, relationship, metadata, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(sourceId, targetId, relationship, metadataJson, now);
+  }
+
+  const row = select.get(sourceId, targetId, relationship) as LinkRow;
   return rowToLink(row);
+}
+
+function withoutNulls(o: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(o)) if (v !== null) out[k] = v;
+  return out;
 }
 
 export function deleteLink(
@@ -596,14 +660,20 @@ function hydratePathResult(db: Database, path: string[], relationships: string[]
 /**
  * Find a path between two notes in the link graph.
  * Returns the sequence of note IDs from source to target, or null if no path exists.
+ *
+ * `isTraversable` is the same wall `traverseLinks` takes: a note that fails it is never stepped onto, so the search
+ * finds the shortest path that stays inside what the caller may see. Checking hops after an unwalled search (as the
+ * doors did before T-655 B9) let a hidden short-cut turn a visible longer path into null, which told a scoped caller
+ * that a hidden bridge existed. The two ends are not passed through it; the caller checks them.
  */
 export function findPath(
   db: Database,
   sourceId: string,
   targetId: string,
-  opts?: { max_depth?: number },
+  opts?: { max_depth?: number; isTraversable?: (noteId: string) => boolean },
 ): FindPathResult | null {
   const maxDepth = opts?.max_depth ?? 5;
+  const isTraversable = opts?.isTraversable;
 
   if (sourceId === targetId) {
     return hydratePathResult(db, [sourceId], []);
@@ -634,6 +704,7 @@ export function findPath(
 
       for (const neighbor of neighbors) {
         if (visited.has(neighbor.id)) continue;
+        if (isTraversable && neighbor.id !== targetId && !isTraversable(neighbor.id)) continue;
         visited.set(neighbor.id, { parent: currentId, relationship: neighbor.rel });
         nextFrontier.push(neighbor.id);
 

@@ -136,7 +136,7 @@ export function buildTranscriptNote(input: TranscriptNoteInput): {
  * Create or update the transcript note at `<attachmentPath>.transcript.md`.
  *
  * - If no note exists at that path, creates one with the standard shape,
- *   establishes a `transcript_of` link to the attachment-owning note, and
+ *   establishes a `transcript-of` link to the attachment-owning note, and
  *   returns the new note.
  * - If a transcript note already exists (retry path), overwrites its content
  *   + metadata in place, preserves the existing note id, and returns the
@@ -176,12 +176,14 @@ export async function upsertTranscriptNote(
   });
   // Materialize the transcript-of relation as a typed link too, so graph
   // queries (find-path, neighborhood) surface the transcript without
-  // walking frontmatter. The relation is named "transcript_of" so it
-  // matches the frontmatter scalar; if the target note has been deleted
-  // by the time we get here (race during retry), skip silently — the
-  // frontmatter scalar still carries the relation for query-by-path.
+  // walking frontmatter. The link is "transcript-of", kebab-case like every
+  // other relationship name (T-655 B13); the `transcript_of` field beside it
+  // holds the audio's attachment path, not a reference, so it makes no link
+  // of its own. If the target note has been deleted by the time we get here
+  // (race during retry), skip silently — the frontmatter scalar still
+  // carries the relation for query-by-path.
   try {
-    await store.createLink(created.id, input.attachmentNoteId, "transcript_of");
+    await store.createLink(created.id, input.attachmentNoteId, "transcript-of");
   } catch {
     // Target may be missing or the link constraint may reject — failure
     // here doesn't invalidate the transcript itself, which is still
