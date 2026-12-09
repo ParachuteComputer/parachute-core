@@ -340,26 +340,28 @@ export class BunSqliteStore implements Store {
       }
 
       if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it. A restore (T-655 D7) checks it is in step:
-        // - the value names a record the caller may see: the field links to that record only. The link is made if
-        //   it's missing (one already there keeps its metadata); links under the field's name to other records the
-        //   caller can see go. Links to records it can't see stay.
-        // - the value names a record the caller can't see: nothing is touched or queued.
-        // - the value names no one record: it is queued (or recorded as ambiguous) again, as any write does.
+        // unchanged — link (if any) already reflects it. A restore (T-655 D7) puts it back in step, as for a changed
+        // value, with two differences: a link already to the right record is kept (with its metadata), and nothing
+        // about a record the caller can't see is touched. If the value names a hidden record, the field is left as
+        // it is; links under the field's name to hidden records always stay.
         if (rebuild && typeof nextValue === "string" && nextValue.trim() !== "") {
           const held = resolveLinkTargetDetailed(this.db, nextValue);
-          if (!held.resolved) {
-            const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
-            if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
-          } else if (!linkVisible || linkVisible(held.note_id!)) {
+          if (!(held.resolved && linkVisible && !linkVisible(held.note_id!))) {
             outbound ??= linkOps.getLinks(this.db, note.id, { direction: "outbound" });
+            clearQueuedLink(this.db, note.id, fieldName);
+            clearAmbiguousLink(this.db, note.id, fieldName);
             for (const l of outbound) {
-              if (l.relationship !== fieldName || l.targetId === held.note_id) continue;
+              if (l.relationship !== fieldName || (held.resolved && l.targetId === held.note_id)) continue;
               if (linkVisible && !linkVisible(l.targetId)) continue;
               linkOps.deleteLink(this.db, note.id, l.targetId, fieldName);
             }
-            if (!outbound.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
-              linkOps.createLink(this.db, note.id, held.note_id!, fieldName);
+            if (held.resolved) {
+              if (!outbound.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
+                linkOps.createLink(this.db, note.id, held.note_id!, fieldName);
+              }
+            } else {
+              const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
+              if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
             }
           }
         }
@@ -452,8 +454,9 @@ export class BunSqliteStore implements Store {
    * Two sets that are IDENTICAL (regardless of original order/duplicates in
    * either array) short-circuit to a no-op — mirrors the scalar path's
    * unchanged-value fast path. On a restore (`rebuild`, T-655 D7) they don't:
-   * a missing link is made, nothing is removed, and a record the caller can't
-   * see is neither linked nor queued.
+   * the field's links are put back in step (a link already there keeps its
+   * metadata), and a record the caller can't see is neither linked, unlinked
+   * nor queued.
    */
   private syncReferenceFieldArrayLinks(
     noteId: string,
@@ -495,8 +498,9 @@ export class BunSqliteStore implements Store {
     // for why deleting by resolved TARGET, not by re-resolved raw value, is
     // what fixes the rename / ambiguous / aliasing corners).
     for (const link of existing) {
-      if (sameMembership) break; // a restore's top-up: add only
       if (link.relationship !== fieldName) continue;
+      // A restore's pass over the same membership (T-655 D7) leaves links to records the caller can't see.
+      if (sameMembership && linkVisible && !linkVisible(link.targetId)) continue;
       if (!desiredTargetIds.has(link.targetId)) {
         linkOps.deleteLink(this.db, noteId, link.targetId, fieldName);
       }

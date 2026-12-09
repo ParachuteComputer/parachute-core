@@ -24,9 +24,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
   `transcript_of` links stay as they are.
 - **A restore puts reference-field links back in step** with the restored values. A field the restore changes syncs
-  as any update does. For a value that stayed the same: a missing link is made again (one already there keeps its
-  metadata); a single value's links to other records go; a value that names no record is queued again. All of it
-  within the restoring key's scope: a record it can't see is not linked, unlinked or queued.
+  as any update does, and so does a value that stayed the same, except that a link already to the right record is
+  kept with its metadata. All of it within the restoring key's scope: a record it can't see is not linked, unlinked
+  or queued.
 
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,

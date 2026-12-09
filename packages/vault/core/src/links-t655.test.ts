@@ -138,7 +138,7 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
   });
 
-  it("a restore keeps the metadata on reference links it didn't need to touch, and links added by hand", async () => {
+  it("a restore keeps the metadata on reference links already in step, and drops strays under the field's name", async () => {
     await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
     const proj = await store.createNote("the project", { path: "Projects/Alpha" });
     const ada = await store.createNote("Ada", { path: "People/Ada" });
@@ -153,7 +153,9 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     expect((await store.getNote(task.id))?.content).toBe("do it");
     expect(meta(task.id, proj.id, "project")).toEqual({ since: 2024 });
     expect(meta(task.id, ada.id, "people")).toEqual({ role: "lead" });
-    expect(meta(task.id, bo.id, "people")).toEqual({ by: "hand" });
+    // The field owns its name: a link under it to a record the value doesn't name goes, as on a membership change.
+    expect(meta(task.id, bo.id, "people")).toBeUndefined();
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === bo.id)).toBe(false);
   });
 
   it("a restore makes a missing reference link only to a record the restoring caller may see", async () => {
@@ -216,16 +218,34 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
   });
 
   it("a scoped restore leaves a link to a record the caller can't see", async () => {
-    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
     const open = await store.createNote("open", { path: "Projects/Open" });
     const hidden = await store.createNote("secret", { path: "Projects/Secret", tags: ["private"] });
-    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Open" } });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Open", people: ["Projects/Open"] } });
     await store.createLink(task.id, hidden.id, "project", { by: "owner" });
+    await store.createLink(task.id, hidden.id, "people", { by: "owner" });
     const edited = await store.updateNote(task.id, { content: "do it now" });
     const v = (await store.listNoteVersions(task.id)).at(-1)!;
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
     expect((await store.getNote(task.id))?.content).toBe("do it");
     expect(meta(task.id, hidden.id, "project")).toEqual({ by: "owner" });
+    expect(meta(task.id, hidden.id, "people")).toEqual({ by: "owner" });
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === open.id)).toBe(true);
+  });
+
+  it("a restore clears a stale link under a value that names no record, and stale queue rows under one that does", async () => {
+    await store.upsertTagSchema("task", { fields: { owner: { type: "reference" }, lead: { type: "reference" } } });
+    const b = await store.createNote("b", { path: "People/B" });
+    const ada = await store.createNote("Ada", { path: "People/Ada" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { owner: "People/Gone", lead: "People/Ada" } });
+    await store.createLink(task.id, b.id, "owner"); // out of step: the value names no record
+    db.prepare("INSERT OR IGNORE INTO unresolved_wikilinks (source_id, target_path, relationship) VALUES (?, ?, ?)").run(task.id, "People/Old", "lead");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    const out = linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => `${l.relationship}->${l.targetId}`);
+    expect(out).toEqual([`lead->${ada.id}`]);
+    expect(queuedFor(task.id)).toEqual(["People/Gone"]);
   });
 });
