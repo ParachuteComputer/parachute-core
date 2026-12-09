@@ -1035,6 +1035,11 @@ function applyTagScopeWrappers(
         : result;
       return await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
     }
+    // T-641 K2: one tag's detail carries counts too; a pin that withholds skills takes them off.
+    if (skillsPin && result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
+      const [scrubbed] = await scrubTagCountsForHiddenSkills(store, [result as any], skillsPin, allowed);
+      return scrubbed;
+    }
     // In-scope single-tag miss (nonexistent but allowlisted name): core's
     // tag_not_found may carry a vault-wide `did_you_mean` — keep it only
     // when the suggestion itself is inside the allowlist.

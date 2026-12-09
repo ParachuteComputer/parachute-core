@@ -109,6 +109,19 @@ function rollbackAfterCommitFrame(db: TxnCapableDb): void {
   const frames = afterCommitFrames.get(db);
   frames?.pop();
   if (!frames || frames.length === 0) afterCommitFrames.delete(db);
+  rollbackCounts.set(db, (rollbackCounts.get(db) ?? 0) + 1);
+}
+
+/** Rollbacks seen per connection, outermost and savepoint alike, on every backend. */
+const rollbackCounts = new WeakMap<TxnCapableDb, number>();
+
+/**
+ * Where a connection stands, for a cache of something read from it (skills-rev.ts): whether a transaction is open,
+ * and how many rollbacks it has seen. A rollback undoes writes without moving SQLite's `total_changes()`, so a value
+ * read inside a transaction stays good only while this count stands still.
+ */
+export function txnState(db: TxnCapableDb): { open: boolean; rollbacks: number } {
+  return { open: (afterCommitFrames.get(db)?.length ?? 0) > 0, rollbacks: rollbackCounts.get(db) ?? 0 };
 }
 
 /**

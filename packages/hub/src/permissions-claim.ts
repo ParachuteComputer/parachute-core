@@ -20,11 +20,22 @@ export const ENFORCED_PERMISSION_KEYS: readonly string[] = ["scoped_tags", "prin
 const SKILLS_PIN_RE = /^[0-9a-f]{64}$/;
 const isValidSkillsPin = (v: unknown): v is string => v === "none" || (typeof v === "string" && SKILLS_PIN_RE.test(v));
 
-/** Why `permissions.skills_pin` is malformed, or null when absent/valid. */
-export function skillsPinProblem(permissions: Record<string, unknown> | undefined): string | null {
+/**
+ * Why `permissions.skills_pin` can't be signed, or null when absent or fine. A pin is one vault's skills revision, so
+ * the pass must name exactly one vault (`vault:<name>:<verb>` scopes only): on any other vault the pin would never
+ * match and would hide that vault's skills.
+ */
+export function skillsPinProblem(permissions: Record<string, unknown> | undefined, scopes: readonly string[] = []): string | null {
   if (!permissions || !("skills_pin" in permissions) || permissions.skills_pin === undefined) return null;
-  if (isValidSkillsPin(permissions.skills_pin)) return null;
-  return 'permissions.skills_pin must be "none" or a 64-character lowercase SHA-256 hex digest';
+  if (!isValidSkillsPin(permissions.skills_pin)) {
+    return 'permissions.skills_pin must be "none" or a 64-character lowercase SHA-256 hex digest';
+  }
+  const vaultScopes = scopes.filter((s) => s.startsWith("vault:"));
+  const names = new Set(vaultScopes.map((s) => /^vault:([^:]+):[^:]+$/.exec(s)?.[1] ?? "*"));
+  if (names.size !== 1 || names.has("*")) {
+    return "permissions.skills_pin is one vault's skills revision: mint it on a pass whose scopes name exactly one vault (vault:<name>:<verb>)";
+  }
+  return null;
 }
 
 /**

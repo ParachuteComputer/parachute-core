@@ -45,7 +45,7 @@ three kinds of vault apart: theirs alone, theirs and shared (their skills still 
 someone else's (its notes and guides are not standing orders).
 
 **A shared vault's working rules reach a member's AI only as the member read them (T-641).** `GET /api/skills` gives
-the vault's skills and their revision `rev` in one read. A pass may carry `permissions.skills_pin`: the vault then
+the vault's skills and their revision `rev` in one read. A pass for one vault may carry `permissions.skills_pin`: the vault then
 shows its skills only while their revision still equals the pin, and with `"none"` never. When the owner changes a
 skill, a pinned pass sees no skill anywhere (by id, lists, search, links, files, the Skills extension, live
 subscriptions, export) until it is minted with the new revision, and it sees no version history. An owner's write may

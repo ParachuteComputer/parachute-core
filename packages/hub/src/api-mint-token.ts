@@ -482,7 +482,7 @@ export async function handleApiMintToken(req: Request, deps: ApiMintTokenDeps): 
     // Scope gap 4: a tag limit narrows read and write, never admin.
     const scopedAdmin = scopedAdminProblem(scopes, permissionsClaim);
     if (scopedAdmin !== null) return jsonError(400, "invalid_scope", scopedAdmin);
-    const badSkillsPin = skillsPinProblem(permissionsClaim);
+    const badSkillsPin = skillsPinProblem(permissionsClaim, scopes);
     if (badSkillsPin !== null) return jsonError(400, "invalid_request", badSkillsPin);
     permissionsCanonical = JSON.stringify(permissionsClaim);
   }

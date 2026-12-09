@@ -12,7 +12,7 @@ import { canonicalJson } from "./history-import.js";
 import { isSkillTags, skillName, skillTypeNames } from "./skills.js";
 import { chunkForInClause } from "./sql-in.js";
 import { stripTagHash } from "./tag-hierarchy.js";
-import { transaction, transactionAsync } from "./txn.js";
+import { transactionAsync, txnState } from "./txn.js";
 
 /** Explicit sentinel meaning "follow no shared working rules": hides every skill record unconditionally. */
 export const SKILLS_PIN_NONE = "none";
@@ -32,6 +32,8 @@ export interface SkillCanonicalEntry {
   fields: Record<string, unknown>;
   types: string[];
   attachments: string[];
+  /** Outbound links, as `GET /api/skills` returns them: a link the owner adds or drops is a change too. */
+  links: Array<{ target_id: string; relationship: string; metadata: Record<string, unknown> }>;
 }
 
 export interface SkillSnapshotLink {
@@ -227,6 +229,22 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
     }
   }
 
+  const linksByNote = new Map<string, SkillCanonicalEntry["links"]>();
+  for (const chunk of chunkForInClause(liveIds)) {
+    const ph = chunk.map(() => "?").join(", ");
+    const rows = db
+      .prepare(`SELECT source_id, target_id, relationship, metadata FROM links WHERE source_id IN (${ph})`)
+      .all(...chunk) as { source_id: string; target_id: string; relationship: string; metadata: string | null }[];
+    for (const r of rows) {
+      let list = linksByNote.get(r.source_id);
+      if (!list) {
+        list = [];
+        linksByNote.set(r.source_id, list);
+      }
+      list.push({ target_id: r.target_id, relationship: r.relationship, metadata: parseJsonObject(r.metadata) });
+    }
+  }
+
   return noteRows.map((row) => {
     const body = row.content ?? "";
     const fields = parseJsonObject(row.metadata);
@@ -250,6 +268,9 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
       fields,
       types,
       attachments,
+      links: (linksByNote.get(row.id) ?? []).sort(
+        (a, b) => asciiCompare(a.target_id, b.target_id) || asciiCompare(a.relationship, b.relationship),
+      ),
     };
     const hash = hashContent(canonicalJson(entry));
     return { row, body, fields, entry, hash };
@@ -258,7 +279,7 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
 
 /**
  * Deterministic SHA-256 hex digest over canonical JSON of every skill record (`type: "skill"` and its subtypes),
- * sorted by `id`. Sensitive to body (even when `updated_at` is unchanged), fields, path, extension, types/tags,
+ * sorted by `id`. Sensitive to body (even when `updated_at` is unchanged), fields, path, extension, types/tags, outbound links,
  * attachments, and add/delete; insensitive to non-skill edits and reads.
  */
 export function computeSkillsRev(db: Database): string {
@@ -280,15 +301,16 @@ const stateCache = new WeakMap<Database, SkillState>();
 
 /**
  * What identifies the database's content right now: `data_version` moves on another connection's commit and
- * `total_changes()` on any write of this one, so a read never moves it and every write does. Null inside an open
- * transaction (it may still roll back) or when the backend lacks either, and then nothing is remembered.
+ * `total_changes()` on any write of this one, so a read never moves it and every write does. A rollback undoes writes
+ * without moving `total_changes()`, so the key also carries the connection's rollback count, and is marked while a
+ * transaction is open. Null when the backend lacks either query, and then nothing is remembered.
  */
 function contentKey(db: Database): string | null {
-  if ((db as { inTransaction?: boolean }).inTransaction) return null;
   try {
     const { data_version } = db.query("PRAGMA data_version").get() as { data_version: number };
     const { c } = db.query("SELECT total_changes() AS c").get() as { c: number };
-    return `${data_version}:${c}`;
+    const txn = txnState(db);
+    return `${txn.open ? "txn:" : ""}${txn.rollbacks}:${data_version}:${c}`;
   } catch {
     return null;
   }

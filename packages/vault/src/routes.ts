@@ -2311,7 +2311,8 @@ async function handleNotesInner(
           let rows;
           // Before the scoped branch, which lists the matches (a scan) and then aggregates their ids.
           assertNoAggregateScan(db, queryOpts);
-          if (tagScope.raw === null && !tagScope.skillsPin) {
+          // A pin that matches hides nothing, so it keeps the one-query path.
+          if (tagScope.raw === null && !skillsAreHidden(db, tagScope)) {
             rows = await store.aggregateNotes({ ...queryOpts, aggregate: aggregateParsed.aggregate });
           } else {
             // Tag-scoped or skills-pinned: filter to visible notes FIRST — fetch every note
@@ -3480,7 +3481,7 @@ async function handleNotesInner(
           wasTags: note?.tags,
         }, tagScope);
         const restoreWasSkill = note ? isSkillTags(note.tags, skillTypeNames(db)) : false;
-        const { result: restored, skills_rev_after: restoreRevAfter } = await withSkillsPrecondition(db, restoreIfSkillsRev, true, async () =>
+        const { result: restored, skills_rev_after: restoreRevAfter } = await withSkillsPrecondition(db, restoreIfSkillsRev, restoreWasSkill, async () =>
           store.restoreNoteVersion(id, storageIndex, {
             actor: writeCtx.actor, via: writeCtx.via,
             ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
@@ -4256,7 +4257,9 @@ export async function handleTags(
         return json({ error: "Tag not found", error_type: "tag_not_found", tag: singleTag }, 404);
       }
       const allTags = await store.listTags();
-      const found = allTags.find((t) => t.name === singleTag);
+      // T-641 K2: a pin that withholds skills takes them off the counts here too.
+      const listed = allTags.find((t) => t.name === singleTag);
+      const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
       const record = await store.getTagRecord(singleTag);
       // vault#550 — a tag with no identity row AND no notes carrying it
       // isn't a legitimate (if empty) tag; it's a typo or a tag from a
@@ -4543,7 +4546,9 @@ export async function handleTags(
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: tagName }, 404);
     }
     const allTags = await store.listTags();
-    const found = allTags.find((t) => t.name === tagName);
+    // T-641 K2: a pin that withholds skills takes them off the counts here too.
+    const listed = allTags.find((t) => t.name === tagName);
+    const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
     const record = await store.getTagRecord(tagName);
     // vault#550 — see the `?tag=` form above for the rationale (no
     // identity row + no memberships = not a real tag, not a legitimate

@@ -71,8 +71,13 @@ describe("skills_pin validation and attenuation (T-641 K2)", () => {
   test("skillsPinProblem accepts absent, none, and 64 lowercase hex; rejects malformed values", () => {
     expect(skillsPinProblem(undefined)).toBeNull();
     expect(skillsPinProblem({})).toBeNull();
-    expect(skillsPinProblem({ skills_pin: "none" })).toBeNull();
-    expect(skillsPinProblem({ skills_pin: hashA })).toBeNull();
+    const one = ["vault:shared:read", "vault:shared:write"];
+    expect(skillsPinProblem({ skills_pin: "none" }, one)).toBeNull();
+    expect(skillsPinProblem({ skills_pin: hashA }, one)).toBeNull();
+    // A pin is one vault's revision: a pass that reaches more than one vault, or every vault, can't carry it.
+    expect(skillsPinProblem({ skills_pin: hashA }, ["vault:shared:read", "vault:mine:read"])).toContain("exactly one vault");
+    expect(skillsPinProblem({ skills_pin: hashA }, ["vault:read"])).toContain("exactly one vault");
+    expect(skillsPinProblem({ skills_pin: "none" }, [])).toContain("exactly one vault");
     for (const bad of [null, "", "NONE", "A".repeat(64), "a".repeat(63), "z".repeat(64), 42, [], {}]) {
       expect(skillsPinProblem({ skills_pin: bad })).not.toBeNull();
     }

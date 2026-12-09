@@ -131,14 +131,19 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
     const snapWithSub = buildSkillsSnapshot(db);
     expect(snapWithSub.skills.map((s) => s.id).sort()).toEqual([skill.id, subSkill.id].sort());
 
-    // 9. Links from skill appear in snapshot (sorted)
+    // 9. Links from skill appear in snapshot (sorted), and move the revision
+    const revBeforeLink = computeSkillsRev(db);
     await store.createLink(skill.id, regular.id, "references");
+    const revWithLink = computeSkillsRev(db);
+    expect(revWithLink).not.toBe(revBeforeLink);
     const snapWithLinks = buildSkillsSnapshot(db);
     const skillItem = snapWithLinks.skills.find((s) => s.id === skill.id)!;
     expect(skillItem.links).toEqual([{ target_id: regular.id, target_path: "Notes/Regular", relationship: "references" }]);
 
     // 10. Delete skill -> rev changes (back to empty when all skills deleted)
     await store.deleteNote(subSkill.id, { skillAuthority: "caller-may" });
+    expect(computeSkillsRev(db)).not.toBe(revWithLink);
+    await store.deleteLink(skill.id, regular.id, "references");
     expect(computeSkillsRev(db)).toBe(revAfterTag);
     await store.deleteNote(skill.id, { skillAuthority: "caller-may" });
     expect(computeSkillsRev(db)).toBe(emptyRev);
@@ -270,10 +275,36 @@ describe("skillsRev is remembered only while the database is unchanged", () => {
         }),
       ).rejects.toThrow("abort");
       expect(computeSkillsRev(a.db)).toBe(afterOther);
+
+      // The same again, then a new transaction reads the revision before it writes: it must see the real one.
+      await expect(
+        withSkillsPrecondition(a.db, undefined, true, async () => {
+          await a.updateNote(skill.id, { content: "Rule v4, never kept.", skillAuthority: "caller-may" });
+          computeSkillsRev(a.db);
+          throw new Error("abort");
+        }),
+      ).rejects.toThrow("abort");
+      const next = await withSkillsPrecondition(a.db, afterOther, true, async () => "checked inside");
+      expect(next.result).toBe("checked inside");
       a.db.close();
       b.db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("a link added to or dropped from a skill moves skillsRev; a link to it from another record doesn't", async () => {
+  const store = new SqliteStore(new Database(":memory:"));
+  const skill = await store.createNote("Rule.", { path: "Skills/Rule", tags: ["skill"], skillAuthority: "caller-may" });
+  const other = await store.createNote("Other.", { path: "Notes/Other", skillAuthority: "caller-may" });
+  const r0 = computeSkillsRev(store.db);
+  await store.createLink(other.id, skill.id, "mentions");
+  expect(computeSkillsRev(store.db)).toBe(r0);
+  await store.createLink(skill.id, other.id, "follow");
+  const r1 = computeSkillsRev(store.db);
+  expect(r1).not.toBe(r0);
+  await store.deleteLink(skill.id, other.id, "follow");
+  expect(computeSkillsRev(store.db)).toBe(r0);
+  store.db.close();
 });

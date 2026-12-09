@@ -948,4 +948,20 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
     expect(out.skills_rev_after).toBe(computeSkillsRev(store.db));
     expect(out.skills_rev_after).not.toBe(before);
   });
+
+  test("one tag's detail doesn't count skills a pin withholds", async () => {
+    const store = getVaultStore(V);
+    for (const i of [1, 2, 3]) {
+      await store.createNote(`Rule ${i}.`, { path: `Skills/C${i}`, tags: ["skill"], metadata: { description: "r" }, skillAuthority: "caller-may" });
+    }
+    const none = await mintJwt({ permissions: { skills_pin: "none" }, member: true });
+    for (const path of ["/api/tags?tag=skill", "/api/tags/skill"]) {
+      const body: any = await (await api(path, none)).json();
+      expect(body.count, path).toBe(0);
+      expect(body.expanded_count, path).toBe(0);
+    }
+    const tools = generateScopedMcpTools(V, pinnedAuth("none"));
+    const detail: any = await tools.find((t) => t.name === "list-tags")!.execute({ tag: "skill" });
+    expect(detail.count).toBe(0);
+  });
 });

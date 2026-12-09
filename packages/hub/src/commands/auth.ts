@@ -270,7 +270,8 @@ notice. \`--ttl\` will be removed in a future release.
 beyond OAuth scope (e.g. \`--permissions '{"scoped_tags":["health"]}'\`
 limits the pass to notes tagged health or under it). Carried in the JWT
 as the \`permissions\` claim. Only the keys a vault enforces are accepted
-(scoped_tags, principal_pubkey); any other key is refused, so a pass is
+(scoped_tags, principal_pubkey, and skills_pin: "none" or a 64-hex skills
+revision from GET /api/skills); any other key is refused, so a pass is
 never silently wider than asked.
 
 Every mint writes a row to the hub's token registry (one source of
@@ -1281,7 +1282,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
         console.error(`parachute auth mint-token: ${scopedAdmin}`);
         return 1;
       }
-      const badSkillsPin = skillsPinProblem(parsed as Record<string, unknown>);
+      const badSkillsPin = skillsPinProblem(parsed as Record<string, unknown>, scopes);
       if (badSkillsPin !== null) {
         console.error(`parachute auth mint-token: ${badSkillsPin}`);
         return 1;

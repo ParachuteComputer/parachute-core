@@ -2695,9 +2695,10 @@ counts never reflect out-of-scope activity.
 - `GET /vault/{name}/api/skills` (`vault:read`; refused for a pass held to some tags) returns
   `{rev, skills: [{id, path, name, hash, fields, body, links, updated_at, last_updated_by}]}` from one read, so the
   revision shown is the revision pinned. `rev` is a SHA-256 over every record of type `skill` (and its subtypes):
-  body, fields, path, extension, types and files. It moves on any such change, never on a read or on other records.
+  body, fields, path, extension, types, outgoing links and files. It moves on any such change, never on a read or on other records.
   `hash` is one skill's part of it, for marking New, Changed and Removed.
-- A hub pass may carry `permissions.skills_pin`: `"none"` or a `rev`. While the vault's `rev` equals the pin, the
+- A hub pass may carry `permissions.skills_pin`: `"none"` or a `rev`, on a pass whose scopes name exactly one vault
+  (the hub refuses it on any other). While the vault's `rev` equals the pin, the
   pass sees skills as usual; with `"none"` or a stale pin every skill record is hidden on every read surface (by id
   and path, lists and counts, search, links, `near`, files and tickets, the MCP Skills extension, live
   subscriptions, export), and `GET /api/skills` answers 403 `skills_withheld`. A pinned pass reads no version
