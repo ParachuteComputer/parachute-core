@@ -143,8 +143,9 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     await store.createLink(task.id, ada.id, "people", { role: "lead" });
     await store.createLink(task.id, bo.id, "people", { by: "hand" });
     const edited = await store.updateNote(task.id, { content: "do it now" });
-    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!; // the oldest: the record before "do it now"
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
     expect(meta(task.id, proj.id, "project")).toEqual({ since: 2024 });
     expect(meta(task.id, ada.id, "people")).toEqual({ role: "lead" });
     expect(meta(task.id, bo.id, "people")).toEqual({ by: "hand" });
@@ -156,12 +157,13 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
     await store.deleteLink(task.id, hidden.id, "project");
     const edited = await store.updateNote(task.id, { content: "do it now" });
-    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!; // the oldest: the record before "do it now"
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
   });
 
-  it("a restore puts right a reference link that points at the wrong record", async () => {
+  it("a restore makes the link the value names even when another link holds the field's name", async () => {
     await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
     const alpha = await store.createNote("a", { path: "Projects/Alpha" });
     const beta = await store.createNote("b", { path: "Projects/Beta" });
@@ -169,9 +171,29 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     await store.deleteLink(task.id, alpha.id, "project");
     await store.createLink(task.id, beta.id, "project");
     const edited = await store.updateNote(task.id, { content: "do it now" });
-    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!; // the oldest: the record before "do it now"
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    // The link the value names comes back; the other one is left (a restore only adds for an unchanged value).
     const targets = linkOps.getLinks(db, task.id, { direction: "outbound" }).filter((l) => l.relationship === "project").map((l) => l.targetId);
-    expect(targets).toEqual([alpha.id]);
+    expect(targets.sort()).toEqual([alpha.id, beta.id].sort());
+  });
+
+  it("a scoped restore whose value names a hidden record deletes nothing and queues nothing", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const hidden = await store.createNote("secret", { path: "Projects/Alpha", tags: ["private"] });
+    const visible = await store.createNote("open", { path: "Projects/Open" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    await store.deleteLink(task.id, hidden.id, "project");
+    await store.createLink(task.id, visible.id, "project", { by: "hand" });
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    expect(meta(task.id, visible.id, "project")).toEqual({ by: "hand" });
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
+    // The forward-ref queue is made on first use; absent or empty, nothing was queued.
+    const queued = (() => { try { return (db.prepare("SELECT COUNT(*) AS n FROM unresolved_wikilinks WHERE source_id = ?").get(task.id) as { n: number }).n; } catch { return 0; } })();
+    expect(queued).toBe(0);
   });
 });

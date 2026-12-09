@@ -316,9 +316,9 @@ export class BunSqliteStore implements Store {
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
     /**
-     * T-655 D7 (a restore): changed values sync as usual. For a value that stayed the same, a link already in step
-     * with it is left as it is, with its metadata, and so are other links under the field's name; a missing or
-     * wrong link is made again (resolved with `linkVisible`, like any write).
+     * T-655 D7 (a restore): changed values sync as usual. For a value that stayed the same, the restore only adds:
+     * the link to the record the value names, when it's missing and the caller may see that record. It deletes
+     * nothing, so a link to another record under the field's name stays too.
      */
     rebuild = false,
   ): void {
@@ -327,6 +327,7 @@ export class BunSqliteStore implements Store {
 
     const metadata = note.metadata ?? {};
     const prior = priorMetadata ?? {};
+    let outbound: ReturnType<typeof linkOps.getLinks> | undefined; // read once, for a restore's top-up
 
     for (const [fieldName, { spec }] of resolution.mergedFields) {
       if (spec.type !== "reference") continue;
@@ -340,13 +341,19 @@ export class BunSqliteStore implements Store {
       }
 
       if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it. A restore checks (T-655 D7): when the field's link to the
-        // record its value names is there, it's left alone, metadata and all; otherwise (missing, or pointing at
-        // another record) the link is made again below, as for a changed value.
-        if (!rebuild || typeof nextValue !== "string" || nextValue.trim() === "") continue;
-        const held = resolveLinkTargetDetailed(this.db, nextValue);
-        if (held.resolved && linkOps.getLinks(this.db, note.id, { direction: "outbound" })
-          .some((l) => l.relationship === fieldName && l.targetId === held.note_id)) continue;
+        // unchanged — link (if any) already reflects it. A restore (T-655 D7) only adds: when the value names one
+        // record the caller may see and the field has no link to it, that link is made. Nothing is deleted, so links
+        // already there keep their metadata, whoever made them and whether or not the caller can see them.
+        if (rebuild && typeof nextValue === "string" && nextValue.trim() !== "") {
+          const held = resolveLinkTargetDetailed(this.db, nextValue);
+          if (held.resolved && (!linkVisible || linkVisible(held.note_id!))) {
+            outbound ??= linkOps.getLinks(this.db, note.id, { direction: "outbound" });
+            if (!outbound.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
+              linkOps.createLink(this.db, note.id, held.note_id!, fieldName);
+            }
+          }
+        }
+        continue;
       }
 
       // Re-establish this field's link from scratch: drop whatever it

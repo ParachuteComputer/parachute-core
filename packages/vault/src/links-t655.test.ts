@@ -201,7 +201,7 @@ describe("D7: a scoped key's restore resolves in its own scope", () => {
     const task = await store.createNote("do it", { path: "Tasks/One", tags: ["work"], metadata: { project: "Projects/Alpha" } });
     await store.deleteLink(task.id, hidden.id, "project");
     const edited = await store.updateNote(task.id, { content: "do it now" });
-    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!; // the oldest: the record before "do it now"
     const scope: TagScopeCtx = { allowed: new Set(["work"]), raw: ["work"] };
     const res = await handleNotes(
       new Request(`${BASE}/notes/${task.id}/restore`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version_ix: v.version_ix, if_updated_at: edited.updatedAt }) }),
