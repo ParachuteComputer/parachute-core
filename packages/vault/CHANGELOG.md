@@ -24,7 +24,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
   `transcript_of` links stay as they are.
 - **A restore rebuilds reference-field links** from the restored values: a link that went missing while the field
-  kept its value comes back, and a field the restored version lacks loses its link.
+  kept its value comes back, and a field the restored version lacks loses its link. A link added by hand under a reference
+  field's name is cleared by a restore, as a changed scalar value already did.
 
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
