@@ -4293,6 +4293,12 @@ async function handleNotesInner(
 //        POST /api/tags/:name/rename
 // ---------------------------------------------------------------------------
 
+/**
+ * Requests the record door built for `/api/types…` (records-rest.ts). handleTags answers those in the types space:
+ * types only, no `kind`. A set of request objects rather than a query flag, so no client can choose the space.
+ */
+export const TYPES_SPACE_REQUESTS = new WeakSet<Request>();
+
 export async function handleTags(
   req: Request,
   store: Store,
@@ -4301,7 +4307,7 @@ export async function handleTags(
   writeCtx: WriteCtx = NO_WRITE_CTX,
 ): Promise<Response> {
   const url = new URL(req.url);
-  const isTypesSpace = parseQuery(url, "_types_space") === "1";
+  const isTypesSpace = TYPES_SPACE_REQUESTS.has(req);
 
   // POST /types/:name/promote — Schema 34 (§2.2): promote a plain tag to a type in one transaction.
   const promoteMatch = subpath.match(/^\/([^/]+)\/promote$/);

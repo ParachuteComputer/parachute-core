@@ -633,6 +633,7 @@ export class BunSqliteStore implements Store {
     nextTypes: string[];
     nextPlainTags: string[];
     nextPath?: string | null;
+    nextExtension?: string | null;
     nextMetadata?: Record<string, unknown>;
     skillAuthority: SkillAuthority | undefined;
     standing?: BuiltinWriteStanding;
@@ -700,8 +701,9 @@ export class BunSqliteStore implements Store {
             );
           }
           if (isScoped) {
+            // No type name: the record may carry a type this key can't see, and the refusal must not reveal it.
             throw new BuiltinRecordError(
-              `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} ${target.type} records.`,
+              `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} this record: it is a Parachute app record, and those need an unscoped key.`,
               { error_type: "builtin_class_forbidden", status: 403 },
             );
           }
@@ -845,12 +847,20 @@ export class BunSqliteStore implements Store {
       if (val === undefined || val === null || val === "") continue;
       const rows = this.db
         .prepare(
-          `SELECT n.id, n.path, n.metadata
+          `SELECT n.id, n.path, n.extension, n.metadata
              FROM notes n JOIN record_types rt ON rt.note_id = n.id
             WHERE rt.type_name = ? AND n.id != ?`,
         )
-        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; metadata: string | null }[];
+        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
+      const finalExt = params.nextExtension !== undefined ? params.nextExtension : (params.existing?.extension ?? "md");
       for (const row of rows) {
+        if (typeName === "parachute/applet") {
+          // T-476: only an applet that can run holds its slug. A markdown copy an earlier write left never opens and
+          // must not block the corrected write; the record at this very path and extension is path_conflict's to refuse.
+          if (!["tsx", "jsx", "html"].includes((row.extension ?? "md").toLowerCase())) continue;
+          const here = finalPath ? normalizePath(finalPath) : null;
+          if (here && row.path === here && (row.extension ?? "md") === (finalExt ?? "md")) continue;
+        }
         let m: Record<string, unknown> = {};
         try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
         if (m[field] !== val) continue;
@@ -893,6 +903,7 @@ export class BunSqliteStore implements Store {
       nextTypes: incomingTypes,
       nextPlainTags: incomingPlainTags,
       nextPath: opts?.path ?? null,
+      nextExtension: opts?.extension ?? null,
       nextMetadata: opts?.metadata ?? {},
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
@@ -1023,6 +1034,7 @@ export class BunSqliteStore implements Store {
         nextTypes: projTypes,
         nextPlainTags: projPlain,
         nextPath: updates.path !== undefined ? updates.path : existingForGuard.path,
+        nextExtension: updates.extension !== undefined ? updates.extension : existingForGuard.extension,
         nextMetadata: updates.metadata ?? existingForGuard.metadata ?? {},
         skillAuthority: updates.skillAuthority,
         standing: updates.standing,

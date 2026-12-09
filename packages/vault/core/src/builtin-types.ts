@@ -94,7 +94,7 @@ export interface BuiltinDef {
 }
 
 /** Highest app level whose registry fields this engine knows (§2.5). Records with `needs` above this are stored with unknown fields kept + warned. */
-export const ENGINE_APP_LEVEL = 12;
+export const ENGINE_APP_LEVEL = 16;
 
 export const APPLET_BLOB_KEYS = ["contract", "id", "name", "glyph", "note", "access", "reach", "search", "screens"] as const;
 export const COMPONENT_BLOB_KEYS = ["contract", "id", "name", "glyph", "note", "props", "access"] as const;
@@ -115,20 +115,25 @@ const ACCESS_FIELD: StructuredFieldSpec = {
       type: "object",
       many: true,
       key: ["path"],
+      // the app's manifest.ts also reads `type` and `own` (Uni-style sealed manifests carry `own: false`)
       fields: {
         path: { type: "string", required: true },
         verbs: { type: "string", many: true, enum: ["read", "create", "update"] },
+        type: { type: "string" },
+        own: { type: "boolean" },
       },
     },
   },
 };
 
 const THEME_FIELDS: Readonly<Record<string, StructuredFieldSpec>> = {
-  look: { type: "string", enum: ["paper", "ink"], since: 1 },
+  // v1 themes say almanac/book/daylight, which the app still reads, so no enum here
+  look: { type: "string", since: 1 },
   scheme: { type: "string", enum: ["system", "light", "dark"], since: 1 },
   accent: { type: "string", since: 1 },
   corners: { type: "string", enum: ["sharp", "soft", "round"], since: 1 },
-  density: { type: "string", enum: ["compact", "regular", "roomy"], since: 1 },
+  // v1: comfortable/spacious, still read by the app
+  density: { type: "string", since: 1 },
   motion: { type: "string", enum: ["flowing", "still"], since: 1 },
   daylight: { type: "boolean", since: 1 },
   fonts: {
@@ -177,7 +182,14 @@ export const BUILTINS: readonly BuiltinDef[] = [
           path: { type: "string" },
         },
       },
-      screens: { type: "string", many: true, since: 1 },
+      // the app's manifest.ts: a list of {id, name} (spec §4.3 said string; the app is the authority on its shapes)
+      screens: {
+        type: "object",
+        many: true,
+        key: ["id"],
+        since: 1,
+        fields: { id: { type: "string", required: true }, name: { type: "string", required: true } },
+      },
       opens: {
         type: "object",
         many: true,
@@ -206,16 +218,19 @@ export const BUILTINS: readonly BuiltinDef[] = [
         ask: true,
         gate: true,
         since: 1,
+        // The app's services.ts reads more per kind (publish kinds, private {kind, d, t}, rooms, approvals {from},
+        // notify {…}, an http service's approve/join): its identity is checked here, the rest is the app's to judge.
+        open: true,
         fields: {
           id: { type: "string", required: true },
           kind: { type: "string", required: true, enum: ["nostr-relay", "http"] },
           url: { type: "string", required: true },
-          publish: { type: "string", many: true },
-          media: { type: "boolean" },
-          private: { type: "string", many: true },
-          rooms: { type: "boolean" },
-          approvals: { type: "boolean" },
-          notify: { type: "boolean" },
+          publish: { type: "json" },
+          media: { type: "json" },
+          private: { type: "json" },
+          rooms: { type: "json" },
+          approvals: { type: "json" },
+          notify: { type: "json" },
           auth: { type: "string" },
         },
       },
@@ -242,14 +257,8 @@ export const BUILTINS: readonly BuiltinDef[] = [
         fields: {
           id: { type: "string", required: true },
           name: { type: "string", required: true },
-          from: {
-            type: "object",
-            required: true,
-            fields: {
-              service: { type: "string", required: true },
-              feed: { type: "string" },
-            },
-          },
+          // a service signal {service, feed?} or a vault signal {vault, path, type?, others?} (the app's signals.ts)
+          from: { type: "object", required: true, open: true },
           via: { type: "string" },
         },
       },
@@ -272,7 +281,8 @@ export const BUILTINS: readonly BuiltinDef[] = [
           screen: { type: "string", required: true },
         },
       },
-      pick: { type: "string", enum: ["one"], ask: true, gate: true, since: 1 },
+      // the app ignores a value it doesn't know (discovery.ts), so no enum
+      pick: { type: "string", ask: true, gate: true, since: 1 },
       needs: { type: "integer", since: 1 },
       copied_from: {
         type: "object",
@@ -375,13 +385,16 @@ export const BUILTINS: readonly BuiltinDef[] = [
           type: { type: "string", required: true },
           hub: { type: "string" },
           vault: { type: "string", required: true },
-          applet: { type: "string", required: true },
+          // null: open in the vault itself (the app's bundles.ts)
+          applet: { type: "string" },
         },
       },
       keep: { type: "json", since: 1 },
       security: {
         type: "object",
         since: 1,
+        // an older record's `approve` is `code` before levels existed (the app's levelRules.ts)
+        open: true,
         fields: {
           approvals: { type: "string", enum: ["none", "unlock", "passcode"] },
           code: { type: "string", enum: ["none", "unlock", "passcode"] },
@@ -399,11 +412,8 @@ export const BUILTINS: readonly BuiltinDef[] = [
           applets: { type: "string", many: true },
         },
       },
-      theme: {
-        type: "object",
-        since: 1,
-        fields: THEME_FIELDS,
-      },
+      // a theme written by an older app keeps v1 keys (`appearance`, `tokens`) the app still reads
+      theme: { type: "object", since: 1, open: true, fields: THEME_FIELDS },
       live: {
         type: "object",
         since: 1,
@@ -486,7 +496,9 @@ export const BUILTINS: readonly BuiltinDef[] = [
     openTopLevel: true,
     body: "Markdown instructions for connected AIs.",
     fields: {
-      description: { type: "string", required: true, since: 1 },
+      // what clients list and match a task against; a skill without one isn't listed (T-476), and a skill's
+      // supporting file (`Skills/brand/voice` under `Skills/brand`) has none, so it isn't required
+      description: { type: "string", since: 1 },
       name: { type: "string", since: 1 },
     },
   },
@@ -539,7 +551,14 @@ export const BUILTINS: readonly BuiltinDef[] = [
           applet: { type: "string", required: true },
         },
       },
-      hidden_vaults: { type: "string", many: true, since: 1 },
+      // the app's vaultPick.ts: a list of {hub, vault}
+      hidden_vaults: {
+        type: "object",
+        many: true,
+        open: true,
+        since: 1,
+        fields: { hub: { type: "string" }, vault: { type: "string" } },
+      },
     },
   },
   {

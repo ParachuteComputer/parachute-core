@@ -3,7 +3,8 @@
  * The door contracts (contracts/suites/door/applets.test.ts) hold what a write's reply says; these hold the two rules a
  * black box can't reach cheaply: a manifest the Parachute app runs gets no warning (the shapes below are the app's own
  * shipped manifests' shapes: no `access`, an empty one, several folders, every optional key), and a key limited to some
- * tags isn't told a record carries an `applet` tag it can't see.
+ * tags isn't told a record carries a `parachute/applet` type it can't see (schema 34: the manifest's keys are flat in
+ * `fields`, `id` renamed `slug`).
  */
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, rmSync, existsSync } from "fs";
@@ -276,15 +277,23 @@ function tool(vaultName: string, name: string, scopedTags: string[] | null = nul
 }
 
 describe("applet_manifest: a key limited to some tags", () => {
-  test("isn't told about an `applet` tag it can't see; a key that sees it, and an unscoped one, are", async () => {
+  // Schema 34 (spec §2.4, §4.3): the applet is the built-in type `parachute/applet`; a scope names it exactly. The record
+  // is a markdown note (no code extension), so the app can't run it and the warning has something to say.
+  test("isn't told about a `parachute/applet` type it can't see; a key that sees it, and an unscoped one, are", async () => {
     writeVaultConfig({ name: "v", api_keys: [], created_at: new Date().toISOString() });
     const store = getVaultStore("v");
-    const made = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task", "applet"] });
-    const scoped: any = await tool("v", "update-note", ["task"]).execute({ id: made.id, content: "Sow in April.", force: true });
-    expect(scoped.tags).toEqual(["task"]);
-    expect(JSON.stringify(scoped)).not.toContain("applet");
-    const sees: any = await tool("v", "update-note", ["task", "applet"]).execute({ id: made.id, content: "Sow in May.", force: true });
-    expect(sees.warnings).toEqual([expect.objectContaining({ code: "applet_manifest" })]);
+    const made = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task"], types: ["parachute/applet"], metadata: { contract: 2, slug: "marigold", name: "Marigold" } } as any);
+    // a tag-scoped key may not write a builder-class record (spec §6.2), so the write is refused; its read and its
+    // refusal still never name the type it can't see
+    const read: any = await tool("v", "query-notes", ["task"]).execute({ id: made.id });
+    expect(read.tags).toEqual(["task"]);
+    expect(JSON.stringify(read)).not.toContain("applet");
+    const scoped = await (tool("v", "update-note", ["task"]).execute({ id: made.id, content: "Sow in April.", force: true }) as Promise<unknown>).then(() => null, (e) => e as { error_type?: string; message?: string });
+    expect(scoped?.error_type).toBe("builtin_class_forbidden");
+    expect(JSON.stringify({ ...scoped, message: scoped?.message })).not.toContain("applet");
+    // a key that sees the type is tag-scoped too: refused the same way (it was told the warning before schema 34)
+    const sees = await (tool("v", "update-note", ["task", "parachute/applet"]).execute({ id: made.id, content: "Sow in May.", force: true }) as Promise<unknown>).then(() => null, (e) => e as { error_type?: string });
+    expect(sees?.error_type).toBe("builtin_class_forbidden");
     const open: any = await tool("v", "update-note").execute({ id: made.id, content: "Sow in June.", force: true });
     expect(open.warnings).toEqual([expect.objectContaining({ code: "applet_manifest" })]);
   });

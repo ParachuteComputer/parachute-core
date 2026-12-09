@@ -986,7 +986,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   // and folded into every create/update the tools perform.
   const writeActor = opts?.writeContext?.actor ?? null;
   const writeVia = opts?.writeContext?.via ?? null;
-  const writeStanding: BuiltinWriteStanding = opts?.standing ?? {
+  // A uniqueness refusal names the record holding the value, so only records this session may see count
+  // (as refuseTakenAppletId keeps them).
+  const visibleNote = ambiguityVisible ? (n: Note) => ambiguityVisible(n.id) : undefined;
+  const baseStanding: BuiltinWriteStanding = opts?.standing ?? {
     admin: opts?.maySkills === true,
     scoped: opts?.declareTypeFields === false,
     member: opts?.member === true,
@@ -995,6 +998,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     actor: writeActor,
     via: writeVia,
   };
+  const writeStanding: BuiltinWriteStanding =
+    visibleNote && !baseStanding.isVisible ? { ...baseStanding, isVisible: visibleNote } : baseStanding;
   const strictBypass = opts?.strictBypass === true;
   const onStrictBypass = opts?.onStrictBypass;
 

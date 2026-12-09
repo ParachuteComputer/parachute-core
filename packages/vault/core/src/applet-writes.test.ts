@@ -334,7 +334,6 @@ describe("a fields.access the app can't read is refused at write time", () => {
       ["wrong vault name", [{ vault: "other", allow: [{ path: "Sorin/", verbs: ["read"] }] }], /always `"here"`/],
       ["multiple vault entries", [{ vault: "here", allow: [{ path: "A/", verbs: ["read"] }] }, { vault: "here", allow: [{ path: "B/", verbs: ["read"] }] }], /one entry/],
       ["path without trailing slash", [{ vault: "here", allow: [{ path: "Sorin", verbs: ["read"] }] }], /ending in `\/`/],
-      ["verb delete", [{ vault: "here", allow: [{ path: "Sorin/", verbs: ["read", "delete"] }] }], /`delete`/],
     ];
     for (const [label, access, pattern] of warned) {
       const id = label.replace(/[^a-z0-9]+/gi, "-").toLowerCase();
@@ -342,6 +341,12 @@ describe("a fields.access the app can't read is refused at write time", () => {
       const w = (r.warnings ?? []).find((x: any) => x.code === "applet_manifest");
       expect((w?.problems ?? []).join(" | "), label).toMatch(pattern);
     }
+    // a verb outside read/create/update was a warning; the registry declares `verbs` an enum, so since schema 34 the
+    // write is refused (spec §4.3), naming where
+    const del = await refusal(d.call("create-record", { path: "Applets/verb-delete", types: APPLET, body: CODE, fields: { ...manifest("verb-delete"), access: [{ vault: "here", allow: [{ path: "Sorin/", verbs: ["read", "delete"] }] }] } }));
+    expect((del as any)?.code).toBe("SCHEMA_VALIDATION");
+    expect(del?.message).toContain("access[0].allow[0].verbs[1]");
+    expect(d.rows().some((r) => r.path === "Applets/verb-delete")).toBe(false);
     // not an applet (no `parachute/applet` type): a field like any other, not refused
     const other = await d.call("create-record", { path: "Notes/about", body: "hi", fields: { contract: 2, slug: "x", access: "public" } });
     expect(other.extension).toBe("md");

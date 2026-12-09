@@ -10,7 +10,7 @@
 import { recordsAnswerOut, recordsBodyIn, recordsQueryIn, type RecordsRefusal, type RecordsRoute } from "../core/src/rest-records.ts";
 import { foldTypeFilter, refuseTypesInTags } from "../core/src/tag-kind.ts";
 import type { Store } from "../core/src/types.ts";
-import { headOf, withValidators, type TagScopeCtx } from "./routes.ts";
+import { headOf, TYPES_SPACE_REQUESTS, withValidators, type TagScopeCtx } from "./routes.ts";
 import { tagVisibleInScope } from "./tag-scope.ts";
 
 const refusal = (r: RecordsRefusal) => Response.json(r.body, { status: r.status });
@@ -45,10 +45,6 @@ export async function handleRecordsRest(
   const query = recordsQueryIn(route.kind, url.searchParams);
   if (!(query instanceof URLSearchParams)) return refusal(query);
 
-  // Schema 34: mark `/api/types` requests so handleTags knows this is the types space (no `kind` column, types only).
-  if (route.kind === "types") {
-    query.set("_types_space", "1");
-  }
 
   // ?type= / ?exclude_type= on the list: validated via foldTypeFilter (matching ANY listed type, refusing plain tags
   // and absent old plain names, translating legacy `parachute-*` with warning) and forwarded directly to `QueryOpts.types`.
@@ -123,7 +119,11 @@ export async function handleRecordsRest(
     }
   }
 
-  const res = await run(new Request(twinUrl.toString(), { method: req.method, headers, body }));
+  const twin = new Request(twinUrl.toString(), { method: req.method, headers, body });
+  // Schema 34: `/api/types` answers types only. Marked on the request object, not in the query, so a client
+  // calling `/api/tags?…` can't switch spaces.
+  if (route.kind === "types") TYPES_SPACE_REQUESTS.add(twin);
+  const res = await run(twin);
   if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
   const answer = await res.json();
   // Schema 34: `/api/types` returns types without the retired `kind` column.
