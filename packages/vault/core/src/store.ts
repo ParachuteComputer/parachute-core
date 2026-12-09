@@ -72,6 +72,30 @@ import { QueryError } from "./query-operators.js";
 import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
 import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
+import {
+  BuiltinRecordError,
+  builtinOf,
+  builtinsIn,
+  isBuiltinType,
+  pathMatchesPinned,
+  pinnedTrustTypeForPath,
+  reshape,
+  typedOf,
+  type BuiltinDef,
+} from "./builtin-types.js";
+
+/** Caller standing for store-level built-in write-class enforcement (§6.2). */
+export interface BuiltinWriteStanding {
+  admin?: boolean;
+  scoped?: boolean;
+  member?: boolean;
+  shell?: boolean;
+  requireShellClaim?: boolean;
+  actor?: string | null;
+  via?: string | null;
+  /** Optional visibility predicate for `unique` field checks so a scoped caller never sees out-of-scope records. */
+  isVisible?: (note: Note) => boolean;
+}
 
 /**
  * Normalize a `type: "reference"` field value (scalar OR array — see
@@ -231,7 +255,7 @@ export class BunSqliteStore implements Store {
         if (!target || !opts.isVisible(target)) return { status: "unresolved" };
       }
       const rows = this.db
-        .prepare("SELECT tag_name FROM note_tags WHERE note_id = ?")
+        .prepare("SELECT name AS tag_name FROM record_names WHERE note_id = ?")
         .all(hit.note_id) as { tag_name: string }[];
       return { status: "resolved", tags: rows.map((r) => r.tag_name) };
     });
@@ -507,7 +531,7 @@ export class BunSqliteStore implements Store {
     for (const chunk of chunkForInClause(tagSet)) {
       const placeholders = chunk.map(() => "?").join(", ");
       const rows = this.db.prepare(
-        `SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${placeholders})`,
+        `SELECT DISTINCT note_id FROM record_types WHERE type_name IN (${placeholders})`,
       ).all(...chunk) as { note_id: string }[];
       for (const r of rows) idSet.add(r.note_id);
     }
@@ -589,12 +613,256 @@ export class BunSqliteStore implements Store {
   ): void {
     if (allowsSkillWrite(authority)) return;
     const skillTypes = skillTypeNames(this.db);
-    if (isSkillTags(noteOps.getNoteTags(this.db, noteId), skillTypes)) {
+    if (isSkillTags(noteOps.getNoteTypes(this.db, noteId), skillTypes)) {
       throw new SkillWriteError(what);
     }
-    // A deleted record's history doesn't say whether it was a skill, so erasing it fails closed.
     if (opts?.failClosedIfHistoryWithoutLiveNote && !noteOps.getNote(this.db, noteId) && countNoteVersions(this.db, noteId) > 0) {
       throw new SkillWriteError("erase a deleted record's history (it may have been a skill)");
+    }
+  }
+
+  /**
+   * Store-level built-in write-class and shape enforcement (§6.2).
+   * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
+   * Bypassed only for explicit `"owner-below-door"` operations (imports, seed packs, CLI).
+   */
+  private assertBuiltinWriteRules(params: {
+    op: "create" | "update" | "delete" | "retype";
+    noteId?: string;
+    existing?: Note | null;
+    nextTypes: string[];
+    nextPlainTags: string[];
+    nextPath?: string | null;
+    nextMetadata?: Record<string, unknown>;
+    skillAuthority: SkillAuthority | undefined;
+    standing?: BuiltinWriteStanding;
+  }): void {
+    if (params.skillAuthority === "owner-below-door") return;
+    const st = params.standing;
+    const isAdmin = st?.admin ?? (params.skillAuthority === "caller-may");
+    const isScoped = st?.scoped === true;
+    const isMember = st?.member === true;
+    const hasShell = st?.shell === true;
+    const requireShell = st?.requireShellClaim === true;
+
+    const existingTypes = params.existing?.types ?? [];
+    const existingMeta = params.existing?.metadata ?? {};
+    const existingBuiltin = typedOf(existingTypes);
+    const nextBuiltins = builtinsIn(params.nextTypes);
+
+    // Rule 0 (§4.1): at most one `parachute/*` type per record
+    if (nextBuiltins.length > 1) {
+      throw new BuiltinRecordError(
+        `A record can carry at most one parachute/* built-in type (got ${nextBuiltins.map((b) => b.type).join(", ")}).`,
+        { error_type: "multiple_builtin_types", status: 400, field: "types" },
+      );
+    }
+    const nextBuiltin = nextBuiltins[0] ?? null;
+
+    // Resolve effective class for a built-in (for `parachute/held`, class is that of `was`, §4.2)
+    const effectiveBuiltin = (b: BuiltinDef | null, meta: Record<string, unknown>): BuiltinDef | null => {
+      if (!b) return null;
+      if (b.type === "parachute/held" && typeof meta.was === "string") {
+        return builtinOf(meta.was) ?? b;
+      }
+      return b;
+    };
+
+    const isCreator = (): boolean => {
+      if (!params.existing || !st) return false;
+      if (st.actor && st.via) {
+        return params.existing.createdBy === st.actor && params.existing.createdVia === st.via;
+      }
+      if (st.actor) return params.existing.createdBy === st.actor;
+      return false;
+    };
+
+    const checkClass = (target: BuiltinDef, action: "write" | "remove"): void => {
+      switch (target.cls) {
+        case "admin":
+          if (!allowsSkillWrite(params.skillAuthority)) {
+            throw new SkillWriteError(action === "remove" ? "remove a skill" : "write a skill");
+          }
+          return;
+        case "open":
+          if (action === "remove" && isMember && !isCreator()) {
+            throw new BuiltinRecordError(
+              `Only the owner or the writer who created this ${target.type} record may delete or untype it.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          return;
+        case "builder":
+          if (isMember) {
+            throw new BuiltinRecordError(
+              `A member of a shared vault cannot ${action === "remove" ? "delete or untype" : "write"} ${target.type} records.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          if (isScoped) {
+            throw new BuiltinRecordError(
+              `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} ${target.type} records.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          if (action === "remove" && !isAdmin && !isCreator()) {
+            throw new BuiltinRecordError(
+              `Deleting or untyping ${target.type} requires an admin key or the key that created it.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          return;
+        case "shell":
+          if (requireShell) {
+            if (!hasShell) {
+              throw new BuiltinRecordError(
+                `Writing ${target.type} requires a Parachute app token with the shell claim. Sign in again if your app holds an older token.`,
+                { error_type: "shell_claim_required", status: 403, hint: "sign in again from the Parachute app" },
+              );
+            }
+            if (isMember && target.type !== "parachute/applet-settings") {
+              throw new BuiltinRecordError(
+                `A shared-vault member's Parachute app may write parachute/applet-settings, not ${target.type}.`,
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+          }
+          return;
+        case "trust":
+          if (requireShell) {
+            if (!hasShell) {
+              throw new BuiltinRecordError(
+                `Writing ${target.type} requires a Parachute app token with the shell claim. Sign in again if your app holds an older token.`,
+                { error_type: "shell_claim_required", status: 403, hint: "sign in again from the Parachute app" },
+              );
+            }
+            if (isMember) {
+              throw new BuiltinRecordError(
+                `A member of a shared vault cannot write ${target.type} trust records.`,
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+          }
+          return;
+      }
+    };
+
+    // Class enforcement on existing built-in (deleting, removing, or modifying)
+    if (existingBuiltin) {
+      const effExisting = effectiveBuiltin(existingBuiltin, existingMeta)!;
+      const removing = params.op === "delete" || !nextBuiltin || nextBuiltin.type !== existingBuiltin.type;
+      // Repairing a held record by swapping parachute/held -> was counts as a write on `was`, not a delete
+      const repairingHeld = existingBuiltin.type === "parachute/held" && nextBuiltin?.type === existingMeta.was;
+      checkClass(effExisting, removing && !repairingHeld ? "remove" : "write");
+    }
+
+    // Class enforcement on target built-in (creating or adding)
+    if (nextBuiltin && params.op !== "delete") {
+      const effNext = effectiveBuiltin(nextBuiltin, params.nextMetadata ?? existingMeta)!;
+      checkClass(effNext, "write");
+    }
+
+    if (params.op === "delete") return;
+
+    const finalPath = params.nextPath !== undefined ? params.nextPath : (params.existing?.path ?? null);
+    const finalMeta = params.nextMetadata ?? existingMeta;
+
+    // Shape Rule 1 (§6.2): Pinned trust paths (both directions!)
+    if (nextBuiltin?.pinned && !pathMatchesPinned(nextBuiltin.pinned, finalPath)) {
+      const expected = "exact" in nextBuiltin.pinned ? nextBuiltin.pinned.exact : `${nextBuiltin.pinned.prefix}...`;
+      throw new BuiltinRecordError(
+        `${nextBuiltin.type} must live at "${expected}" (got "${finalPath ?? ""}").`,
+        { error_type: "pinned_path_mismatch", status: 422, field: "path" },
+      );
+    }
+    const pinnedTypeAtPath = pinnedTrustTypeForPath(finalPath);
+    if (pinnedTypeAtPath) {
+      const isHeldForIt = nextBuiltin?.type === "parachute/held" && finalMeta.was === pinnedTypeAtPath;
+      if (nextBuiltin?.type !== pinnedTypeAtPath && !isHeldForIt) {
+        throw new BuiltinRecordError(
+          `Path "${finalPath}" is reserved for ${pinnedTypeAtPath} trust records.`,
+          { error_type: "pinned_path_mismatch", status: 422, field: "path" },
+        );
+      }
+    }
+
+    // Shape Rule 3 (§6.2): Trust records carry no other type, no tags, and no undeclared fields
+    if (nextBuiltin?.cls === "trust") {
+      const extraTypes = params.nextTypes.filter((t) => t !== nextBuiltin.type);
+      if (extraTypes.length > 0) {
+        throw new BuiltinRecordError(
+          `Trust record ${nextBuiltin.type} cannot carry other types (${extraTypes.join(", ")}).`,
+          { error_type: "trust_record_shape", status: 422, field: "types" },
+        );
+      }
+      if (params.nextPlainTags.length > 0) {
+        throw new BuiltinRecordError(
+          `Trust record ${nextBuiltin.type} cannot carry tags (${params.nextPlainTags.join(", ")}).`,
+          { error_type: "trust_record_shape", status: 422, field: "tags" },
+        );
+      }
+      for (const k of Object.keys(finalMeta)) {
+        if (!(k in nextBuiltin.fields)) {
+          throw new BuiltinRecordError(
+            `Trust record ${nextBuiltin.type} cannot carry undeclared field "${k}".`,
+            { error_type: "trust_record_shape", status: 422, field: k },
+          );
+        }
+      }
+    }
+
+    // Shape Rule 2 (§6.2): Singletons (`parachute/settings`, `parachute/keys`)
+    if (nextBuiltin?.singleton) {
+      const conflict = this.db
+        .prepare("SELECT note_id FROM record_types WHERE type_name = ? AND note_id != ? LIMIT 1")
+        .get(nextBuiltin.type, params.noteId ?? "") as { note_id: string } | null;
+      if (conflict) {
+        throw new BuiltinRecordError(
+          `Only one ${nextBuiltin.type} record may exist in a vault (existing record id: ${conflict.note_id}).`,
+          { error_type: "singleton_conflict", status: 409, field: "types" },
+        );
+      }
+    }
+
+    // Shape Rule 2 (§6.2 & §2.5): Unique scalar fields (`slug`, `subject`, or user-declared `unique: true`)
+    const uniqueFieldsToCheck: { typeName: string; field: string }[] = [];
+    if (nextBuiltin) {
+      for (const [fname, fspec] of Object.entries(nextBuiltin.fields)) {
+        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: nextBuiltin.type, field: fname });
+      }
+    }
+    const schemaCfg = this.getSchemaConfig();
+    for (const t of params.nextTypes) {
+      if (isBuiltinType(t)) continue;
+      const fields = schemaCfg.tagToFields.get(t);
+      if (!fields) continue;
+      for (const [fname, fspec] of Object.entries(fields)) {
+        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: t, field: fname });
+      }
+    }
+    for (const { typeName, field } of uniqueFieldsToCheck) {
+      const val = finalMeta[field];
+      if (val === undefined || val === null || val === "") continue;
+      const rows = this.db
+        .prepare(
+          `SELECT n.id, n.path, n.metadata
+             FROM notes n JOIN record_types rt ON rt.note_id = n.id
+            WHERE rt.type_name = ? AND n.id != ?`,
+        )
+        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; metadata: string | null }[];
+      for (const row of rows) {
+        let m: Record<string, unknown> = {};
+        try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
+        if (m[field] !== val) continue;
+        if (st?.isVisible) {
+          const other = noteOps.getNote(this.db, row.id);
+          if (!other || !st.isVisible(other)) continue;
+        }
+        throw new BuiltinRecordError(
+          `Another ${typeName} record already uses ${field}="${String(val)}".`,
+          { error_type: "unique_conflict", status: 409, field },
+        );
+      }
     }
   }
 
@@ -608,17 +876,29 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; skillAuthority: SkillAuthority }): Promise<Note> {
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+    const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
-      refuseSkillWrite({ tags: opts?.tags }, false, skillTypeNames(this.db));
+      refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
     }
-    // Normalize `date`-typed field values to canonical UTC ISO form BEFORE
-    // the write (vault#date-field-type — mixed-offset TEXT-compare
-    // corruption). COPY-ON-WRITE (round 2) — reassign the local `opts`
-    // binding from the returned value rather than mutating the caller's
-    // object; see `normalizeDateFields`'s doc comment.
+    // Determine effective types vs plain tags for built-in store enforcement
+    const incomingTypes = [...new Set([
+      ...(opts?.types ?? []).map(stripTagHash).filter(Boolean),
+      ...(opts?.tags ?? []).map(stripTagHash).filter((t) => t && isBuiltinType(t)),
+    ])];
+    const incomingPlainTags = (opts?.tags ?? []).map(stripTagHash).filter((t) => t && !incomingTypes.includes(t));
+    this.assertBuiltinWriteRules({
+      op: "create",
+      noteId: opts?.id,
+      nextTypes: incomingTypes,
+      nextPlainTags: incomingPlainTags,
+      nextPath: opts?.path ?? null,
+      nextMetadata: opts?.metadata ?? {},
+      skillAuthority: opts?.skillAuthority,
+      standing: opts?.standing,
+    });
     if (opts?.metadata) {
-      const normalized = normalizeDateFields(this.getSchemaConfig(), { tags: opts.tags, metadata: opts.metadata });
+      const normalized = normalizeDateFields(this.getSchemaConfig(), { tags: allIncomingNames, metadata: opts.metadata });
       if (normalized !== opts.metadata) opts = { ...opts, metadata: normalized };
     }
 
@@ -719,6 +999,8 @@ export class BunSqliteStore implements Store {
       tagsForSchemaResolution?: string[];
       /** T-641 K0: required caller standing for skill writes (no default). Also governs rename cascades into skills. */
       skillAuthority: SkillAuthority;
+      /** T-643 §6.2: caller standing for store-level built-in write-class enforcement. */
+      standing?: BuiltinWriteStanding;
       /**
        * Scope gap 1: which notes a tag-scoped writer may see. A `[[wikilink]]`
        * or reference-field value naming a note outside that set resolves as
@@ -729,6 +1011,23 @@ export class BunSqliteStore implements Store {
   ): Promise<Note> {
     const maySkills = allowsSkillWrite(updates?.skillAuthority);
     if (!maySkills) this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+    const existingForGuard = noteOps.getNote(this.db, id);
+    if (existingForGuard) {
+      const projNames = updates.tagsForSchemaResolution ?? existingForGuard.tags ?? [];
+      const projTypes = projNames.filter((n) => isBuiltinType(n) || (existingForGuard.types ?? []).includes(n));
+      const projPlain = projNames.filter((n) => !projTypes.includes(n));
+      this.assertBuiltinWriteRules({
+        op: "update",
+        noteId: id,
+        existing: existingForGuard,
+        nextTypes: projTypes,
+        nextPlainTags: projPlain,
+        nextPath: updates.path !== undefined ? updates.path : existingForGuard.path,
+        nextMetadata: updates.metadata ?? existingForGuard.metadata ?? {},
+        skillAuthority: updates.skillAuthority,
+        standing: updates.standing,
+      });
+    }
     const linkVisible = updates.linkVisible;
     if (linkVisible) {
       const { linkVisible: _drop, ...rest } = updates;
@@ -1038,19 +1337,29 @@ export class BunSqliteStore implements Store {
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority }): Promise<Note> {
-    if (noteOps.getNote(this.db, id)) {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+    const liveNote = noteOps.getNote(this.db, id);
+    if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
       const v = getVersion(this.db, id, versionIx);
       if (!v) throw new HistoryNotFoundError(id, versionIx);
       if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
       if (opts.if_updated_at === undefined) throw new HistoryPreconditionRequiredError(id);
+      // §8.2: restoring a pre-v34 version reshapes it through `reshape(record)` first!
+      const reshaped = reshape({
+        types: liveNote.types ?? [],
+        tags: noteOps.getNotePlainTags(this.db, id),
+        fields: v.metadata ?? {},
+        path: v.path ?? liveNote.path ?? null,
+        extension: v.extension ?? liveNote.extension ?? null,
+      });
       return await this.updateNote(id, {
-        content: v.content!, metadata: v.metadata, extension: v.extension ?? undefined,
+        content: v.content!, metadata: reshaped.fields, extension: v.extension ?? undefined,
         actor: opts.actor ?? null, via: opts.via ?? null,
         ...(opts.if_updated_at !== undefined ? { if_updated_at: opts.if_updated_at } : {}),
         historyOp: "restore",
         skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
       });
     }
     const tomb = latestTombstone(this.db, id);
@@ -1059,15 +1368,32 @@ export class BunSqliteStore implements Store {
     if (!v) throw new HistoryNotFoundError(id, versionIx);
     if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
     if (opts.if_updated_at !== undefined) throw new noteOps.ConflictError(id, tomb.path, null, opts.if_updated_at);
+    // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
+    const reshapedDeleted = reshape({
+      types: [],
+      tags: [],
+      fields: v.metadata ?? {},
+      path: tomb.path ?? null,
+      extension: v.extension ?? null,
+    });
+    this.assertBuiltinWriteRules({
+      op: "create",
+      noteId: id,
+      nextTypes: reshapedDeleted.types,
+      nextPlainTags: reshapedDeleted.tags,
+      nextPath: tomb.path ?? null,
+      nextMetadata: reshapedDeleted.fields,
+      skillAuthority: opts?.skillAuthority,
+      standing: opts?.standing,
+    });
     return this.transaction(() => {
       const note = noteOps.createNote(this.db, v.content!, {
-        id, path: tomb.path ?? undefined, metadata: v.metadata,
+        id, path: tomb.path ?? undefined, metadata: reshapedDeleted.fields,
+        types: reshapedDeleted.types, tags: reshapedDeleted.tags,
         extension: v.extension ?? undefined, created_at: v.created_at ?? tomb.superseded_at,
         actor: opts.actor ?? null, via: opts.via ?? null,
       });
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
-      // Put back now is a change made now (T-476): createNote set updated_at to the old created_at, so a reader asking
-      // what changed since (a sync, a "what changed" view) never saw the note come back.
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
       if (note.content) syncWikilinks(this.db, id, note.content);
@@ -1104,32 +1430,43 @@ export class BunSqliteStore implements Store {
   async listKeyNames() { return listKeyNames(this.db); }
   rememberWriter(key: StampKey, label: string | null) { rememberWriter(this.db, key, label); }
 
-  async forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
+  async forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
     const existing = noteOps.getNote(this.db, id);
     const erased = this.transaction(() => {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill", { failClosedIfHistoryWithoutLiveNote: true });
-      if (existing) this.deleteNoteRows(id, existing, { ...opts, captureHistory: false });
+      if (existing) {
+        this.assertBuiltinWriteRules({
+          op: "delete",
+          noteId: id,
+          existing,
+          nextTypes: [],
+          nextPlainTags: [],
+          skillAuthority: opts?.skillAuthority,
+          standing: opts?.standing,
+        });
+        this.deleteNoteRows(id, existing, { ...opts, captureHistory: false });
+      }
       return eraseNoteVersions(this.db, id);
     });
     if (existing) this.afterDelete(id, existing);
     return { deleted: existing !== null, ...erased };
   }
 
-  async deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority }): Promise<void> {
-    // Read before delete so we can invalidate config caches on the way out
-    // AND so the post-delete hook dispatch carries the minimum payload
-    // ({ id, path }). The full note can't be reconstructed post-delete —
-    // by design, hooks subscribing to "deleted" receive a DeletedNoteRef,
-    // not a Note.
+  async deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, id);
-    // LB6: re-queue inbound wikilink edges BEFORE the FK cascade drops the
-    // `links` rows, so recreating a note at this path/title auto-heals the
-    // edge instead of leaving every referencing note's `[[link]]` dead until
-    // it's individually re-saved. See requeueInboundWikilinksForDelete's doc
-    // comment for why this must run pre-delete and what it deliberately
-    // excludes (typed `links`, not just wikilinks).
     this.transaction(() => {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill");
+      if (existing) {
+        this.assertBuiltinWriteRules({
+          op: "delete",
+          noteId: id,
+          existing,
+          nextTypes: [],
+          nextPlainTags: [],
+          skillAuthority: opts?.skillAuthority,
+          standing: opts?.standing,
+        });
+      }
       this.deleteNoteRows(id, existing, opts);
     });
     this.afterDelete(id, existing);
@@ -1423,26 +1760,98 @@ export class BunSqliteStore implements Store {
     return { notes, meaning: meaningNotes ? "ok" : "unavailable", meaningReason, pendingCount, totalCandidates };
   }
 
-  // ---- Tags ----
+  // ---- Tags & Types ----
 
-  async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void> {
+  async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       const skillTypes = skillTypeNames(this.db);
-      const wasTags = noteOps.getNoteTags(this.db, noteId);
       refuseSkillWrite({ wasTags, tags: [...wasTags, ...tags] }, false, skillTypes);
+    }
+    if (existing) {
+      const stripped = tags.map(stripTagHash).filter(Boolean);
+      const nextTypes = [...new Set([...(existing.types ?? []), ...stripped.filter((t) => isBuiltinType(t))])];
+      const nextPlain = [...new Set([...noteOps.getNotePlainTags(this.db, noteId), ...stripped.filter((t) => !nextTypes.includes(t))])];
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: nextPlain,
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
     }
     noteOps.tagNote(this.db, noteId, tags);
   }
 
-  async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void> {
+  async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
+    const removing = new Set(tags.map((t) => stripTagHash(t).toLowerCase()));
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       const skillTypes = skillTypeNames(this.db);
-      const wasTags = noteOps.getNoteTags(this.db, noteId);
-      const removing = new Set(tags.map((t) => stripTagHash(t).toLowerCase()));
       const nextTags = wasTags.filter((t) => !removing.has(stripTagHash(t).toLowerCase()));
       refuseSkillWrite({ wasTags, tags: nextTags }, false, skillTypes);
     }
+    if (existing) {
+      const nextTypes = (existing.types ?? []).filter((t) => !removing.has(t.toLowerCase()));
+      const nextPlain = noteOps.getNotePlainTags(this.db, noteId).filter((t) => !removing.has(t.toLowerCase()));
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: nextPlain,
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
     noteOps.untagNote(this.db, noteId, tags);
+  }
+
+  async typeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTypes = existing?.types ?? noteOps.getNoteTypes(this.db, noteId);
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ wasTags: wasTypes, tags: [...wasTypes, ...types] }, false, skillTypeNames(this.db));
+    }
+    if (existing) {
+      const nextTypes = [...new Set([...wasTypes, ...types.map(stripTagHash).filter(Boolean)])];
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: noteOps.getNotePlainTags(this.db, noteId),
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
+    noteOps.typeNote(this.db, noteId, types);
+  }
+
+  async untypeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTypes = existing?.types ?? noteOps.getNoteTypes(this.db, noteId);
+    const removing = new Set(types.map((t) => stripTagHash(t).toLowerCase()));
+    const nextTypes = wasTypes.filter((t) => !removing.has(t.toLowerCase()));
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ wasTags: wasTypes, tags: nextTypes }, false, skillTypeNames(this.db));
+    }
+    if (existing) {
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: noteOps.getNotePlainTags(this.db, noteId),
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
+    noteOps.untypeNote(this.db, noteId, types);
   }
 
   async expandTagsWithDescendants(tags: string[]): Promise<Set<string>> {
@@ -1463,6 +1872,32 @@ export class BunSqliteStore implements Store {
 
   async listTags(): Promise<{ name: string; count: number; expanded_count: number }[]> {
     return noteOps.listTags(this.db);
+  }
+
+  async listPlainTags(): Promise<{ name: string; count: number; description?: string }[]> {
+    return noteOps.listPlainTags(this.db);
+  }
+
+  async listTypes(opts?: { includeHidden?: boolean; builtin?: boolean; hiddenOnly?: boolean }) {
+    return noteOps.listTypes(this.db, opts);
+  }
+
+  async promoteTagToType(name: string): Promise<{ promoted: boolean; records_moved: number }> {
+    const res = noteOps.promoteTagToType(this.db, name);
+    if (res.promoted) {
+      this._tagHierarchy = null;
+      this._schemaConfig = null;
+    }
+    return res;
+  }
+
+  async deletePlainTag(name: string): Promise<{ deleted: boolean; notes_untagged: number }> {
+    const res = noteOps.deletePlainTag(this.db, name);
+    if (res.deleted) {
+      this._tagHierarchy = null;
+      this.hooks.dispatchTag("deleted", name, this);
+    }
+    return res;
   }
 
   async deleteTag(name: string, opts?: noteOps.DeleteTagOpts): Promise<noteOps.DeleteTagResult> {
@@ -1769,6 +2204,7 @@ export class BunSqliteStore implements Store {
       fields?: Record<string, tagSchemaOps.TagFieldSchema> | null;
       relationships?: tagSchemaOps.TagRelationshipMap | null;
       parent_names?: string[] | null;
+      hidden?: boolean;
       kind?: "type" | "tag";
     },
   ) {
@@ -1879,7 +2315,7 @@ export class BunSqliteStore implements Store {
       result = this.transaction(() => {
         const record = tagSchemaOps.upsertTagRecord(this.db, tag, patch);
 
-        if (patch.fields !== undefined) {
+        if (patch.fields !== undefined && !isBuiltinType(tag)) {
           // Release first (0.9.2 ceiling): a write that swaps one indexed
           // field for another frees its column before the new one is counted
           // against INDEXED_FIELD_LIMIT. The two sets are disjoint, so the

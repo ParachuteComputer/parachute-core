@@ -6,17 +6,28 @@ import { transaction } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { ensureRelationshipColumn } from "./wikilinks.js";
 import { rebuildCompactState } from "./history-compact-state.js";
-import { recordTagKinds } from "./tag-kind.js";
 import { ensureKeyNames } from "./key-names.js";
+import {
+  BUILTINS,
+  builtinOf,
+  builtinsIn,
+  isBuiltinType,
+  isLegacyParachuteName,
+  isReservedParachuteName,
+  pathMatchesPinned,
+  pinnedTrustTypeForPath,
+  reshape,
+  typedOf,
+  validateBuiltinRecord,
+} from "./builtin-types.js";
 
-export const SCHEMA_VERSION = 32;
+export const SCHEMA_VERSION = 34;
 /**
- * The newest schema this engine can open (T-460). Above SCHEMA_VERSION only for a schema whose new data this engine
- * already reads: 33 stores version bodies compressed (blob-codec.ts), which this engine reads but doesn't write. So
- * rolling back from the engine that writes 33 to this one still opens and reads every vault. Such a vault is opened
- * as it is: no migration runs and no older stamp is written over it.
+ * The newest schema this engine can open (T-460). Schema 33 stored compressed version bodies (blob-codec.ts);
+ * schema 34 splits `types` and `record_types` from `tags`, registers Parachute's 15 built-in `parachute/*` types,
+ * and reshapes platform records (T-643). Older engines refuse schema 34 via NewerSchemaError.
  */
-export const READABLE_SCHEMA_VERSION = 33;
+export const READABLE_SCHEMA_VERSION = 34;
 
 function migrateToV32(db: Database): void {
     const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_compact_state'").get();
@@ -58,16 +69,10 @@ function ensureRevisionKeyKind(db: Database): void {
  * backfilled: a type made before has no stamp, and stays admin's to change.
  */
 function ensureTagCreators(db: Database): void {
-  if (!hasColumn(db, "tags", "created_by")) db.exec("ALTER TABLE tags ADD COLUMN created_by TEXT");
-  if (!hasColumn(db, "tags", "created_via")) db.exec("ALTER TABLE tags ADD COLUMN created_via TEXT");
-}
-
-function ensureTagKinds(db: Database): void {
-  const added = !hasColumn(db, "tags", "kind");
-  if (added) db.exec("ALTER TABLE tags ADD COLUMN kind TEXT");
-  const counts = recordTagKinds(db);
-  const existing = (db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number }).n > 0;
-  if (added && existing) console.error(`[vault] tags now carry a kind (types and tags): ${counts.types} types, ${counts.tags} tags`);
+  if (hasTable(db, "tags")) {
+    if (!hasColumn(db, "tags", "created_by")) db.exec("ALTER TABLE tags ADD COLUMN created_by TEXT");
+    if (!hasColumn(db, "tags", "created_via")) db.exec("ALTER TABLE tags ADD COLUMN created_via TEXT");
+  }
 }
 
 
@@ -199,42 +204,55 @@ CREATE TABLE IF NOT EXISTS notes (
   updated_at_ms INTEGER
 );
 
--- Tags: first-class identity carrying schema, hierarchy, and typed-link
--- declarations. One row per tag; no notes-as-config sidecars for these
--- concerns. See docs/contracts/tag-data-model.md.
---
--- description    — human-readable blurb (markdown).
--- fields         — JSON: indexed metadata field declarations per
---                  query-operators.md. Replaces v6-era tag_schemas.fields.
--- relationships  — JSON: opaque relationship-vocabulary map. Keys are
---                  relationship names; values are arbitrary JSON the declaring
---                  app interprets (e.g. the Weaver's { "works-on": { from, to } }).
---                  Stored + returned verbatim; only the top level is validated
---                  (must be a JSON object/map). The historical typed shape
---                  { "rel": { target_tag, cardinality, description? } } remains a
---                  valid value. Not enforced at write time. See vault#428.
--- parent_names   — JSON array of parent tag names. Replaces the v6-era
---                  _tags/NAME config-note hierarchy.
-CREATE TABLE IF NOT EXISTS tags (
-  name TEXT PRIMARY KEY,
-  description TEXT,
-  fields TEXT,
+-- Types (v34, T-643): first-class contracts carrying field schemas, hierarchy,
+-- relationships, and visibility (hidden). Separated from plain tags so tag
+-- operations can structurally never touch a type. Built-in parachute/* rows
+-- carry origin = 'builtin' and hidden = 1; their declared schema comes from
+-- the engine's registry (builtin-types.ts) and fields holds only user-added fields.
+CREATE TABLE IF NOT EXISTS types (
+  name          TEXT PRIMARY KEY,
+  description   TEXT,
+  fields        TEXT NOT NULL DEFAULT '{}',
+  parents       TEXT NOT NULL DEFAULT '[]',
   relationships TEXT,
-  parent_names TEXT,
-  created_at TEXT,
-  updated_at TEXT,
-  -- T-318 §8a: 'type' (fields, parents) or 'tag' (a flat label); NULL on a
-  -- row made implicitly by tagging, read by the same rule (tag-kind.ts).
-  -- Additive, with no schema number: see ensureTagKinds.
-  kind TEXT
+  origin        TEXT NOT NULL DEFAULT 'user',
+  hidden        INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT,
+  updated_at    TEXT,
+  created_by    TEXT,
+  created_via   TEXT
 );
 
--- Note-Tag join
+-- Record-Type join (v34, T-643)
+CREATE TABLE IF NOT EXISTS record_types (
+  note_id   TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  type_name TEXT NOT NULL REFERENCES types(name) ON UPDATE CASCADE,
+  PRIMARY KEY (note_id, type_name)
+);
+
+-- Tags (v34, T-643): plain built-in label field with optional description.
+-- No fields, no parents, no relationships, no kind.
+CREATE TABLE IF NOT EXISTS tags (
+  name        TEXT PRIMARY KEY,
+  description TEXT,
+  created_at  TEXT,
+  updated_at  TEXT,
+  created_by  TEXT,
+  created_via TEXT
+);
+
+-- Note-Tag join (plain labels)
 CREATE TABLE IF NOT EXISTS note_tags (
   note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   tag_name TEXT NOT NULL REFERENCES tags(name),
   PRIMARY KEY (note_id, tag_name)
 );
+
+-- Union view across types and plain tags for scopes, private_tags, and 0.8/0.9 compat (§2.4).
+CREATE VIEW IF NOT EXISTS record_names AS
+  SELECT note_id, type_name AS name, 'type' AS space FROM record_types
+  UNION ALL
+  SELECT note_id, tag_name AS name, 'tag' AS space FROM note_tags;
 
 -- Attachments: files associated with notes
 CREATE TABLE IF NOT EXISTS attachments (
@@ -569,6 +587,8 @@ CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at);
 -- Path indexes are made by the migrations, not here: idx_notes_path_ext_unique (v18, uniqueness, case-sensitive) and
 -- idx_notes_path_nocase (ensurePathNocaseIndex, the case-insensitive lookups). This block used to make
 -- idx_notes_path, which v5 then dropped on every open: one index row written per note, twice, per wake (T-412).
+CREATE INDEX IF NOT EXISTS record_types_by_type ON record_types(type_name, note_id);
+CREATE INDEX IF NOT EXISTS idx_record_types_note ON record_types(note_id, type_name);
 CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id, tag_name);
 CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_name, note_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id);
@@ -760,7 +780,10 @@ function latestStamp(db: Database): number | null {
 export function unnumberedStepsDone(db: Database): boolean {
   return (
     hasIndex(db, "idx_notes_path_nocase") && // ensurePathNocaseIndex (T-412)
-    hasColumn(db, "tags", "kind") && // ensureTagKinds (T-318 §8a, 0.9)
+    hasTable(db, "types") && // v34 split (T-643)
+    hasTable(db, "record_types") &&
+    !hasColumn(db, "tags", "kind") &&
+    !hasColumn(db, "tags", "fields") &&
     hasColumn(db, "tags", "created_via") && // ensureTagCreators (T-476)
     (!hasTable(db, "note_versions") || hasColumn(db, "note_versions", "via_kind")) && // ensureRevisionKeyKind (0.9.1)
     (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "fields")) && // ensureFtsFields (0.9.3)
@@ -784,16 +807,14 @@ export function initSchema(db: Database): void {
   // that engine ran every step below already. Open it as it is, and never stamp it back to an older version.
   const highest = highestStamp(db);
   if (highest !== null && highest > SCHEMA_VERSION) {
-    // Its un-numbered steps are this engine's to check, though: a later patch on this line may add one the newer
-    // engine lacks (audit L2-01). Each is additive and idempotent.
     if (!unnumberedStepsDone(db)) {
-      ensureTagKinds(db);
       ensurePathNocaseIndex(db);
       ensureRevisionKeyKind(db);
       ensureTagCreators(db);
       ensureFtsFields(db);
       ensureFtsInsertTrigger(db);
       ensureKeyNames(db);
+      ensureBuiltinTypes(db);
     }
     rebuildIndexes(db);
     return;
@@ -801,9 +822,15 @@ export function initSchema(db: Database): void {
   if (latestStamp(db) === SCHEMA_VERSION && unnumberedStepsDone(db)) {
     // Still heal declared indexed fields (a column or index missing after a restore): a few catalog reads, no
     // writes when nothing is missing.
+    ensureBuiltinTypes(db);
     rebuildIndexes(db);
     return;
   }
+
+  // Track whether this is a brand-new DB before SCHEMA_SQL creates tables so
+  // legacy pre-v34 tag migrations (v14) don't re-add retired columns to tags.
+  const preExistingNotes = hasTable(db, "notes");
+  const preExistingTags = hasTable(db, "tags");
 
   // Check if we need to migrate from v2
   const hasOldTables = hasTable(db, "things");
@@ -850,7 +877,9 @@ export function initSchema(db: Database): void {
   // description/fields/relationships/parent_names/timestamps; copy data
   // from the v6-era tag_schemas sidecar and from `_tags/<name>` config
   // notes; drop tag_schemas after copy. See docs/contracts/tag-data-model.md.
-  migrateToV14(db);
+  if (preExistingTags || hasTable(db, "tag_schemas")) {
+    migrateToV14(db);
+  }
 
   // Migrate v14 → v15: retire the `_schemas/<name>` and `_schema_defaults`
   // notes-as-config sidecars. Copy each `_schemas/<name>` note into the
@@ -942,13 +971,11 @@ export function initSchema(db: Database): void {
   migrateToV31(db);
   migrateToV32(db);
   // Steps with no version bump. Each has its check in unnumberedStepsDone, or the fast path skips it.
-  // Types and tags: the `kind` column and a kind for every row (T-318 §8a).
-  ensureTagKinds(db);
   // A case-insensitive path index for the `path = ? COLLATE NOCASE` lookups (T-412).
   ensurePathNocaseIndex(db);
   // The write stamp: each revision says what kind of key wrote it (0.9.1).
   ensureRevisionKeyKind(db);
-  // Who defined each type, for write access's own types (T-476).
+  // Who defined each tag/type, for write access's own types (T-476).
   ensureTagCreators(db);
   // Field values in the search index (0.9.3): a third notes_fts column, rebuilt once.
   ensureFtsFields(db);
@@ -956,6 +983,8 @@ export function initSchema(db: Database): void {
   ensureFtsInsertTrigger(db);
   // Each key's plain name and kind, for "who wrote it" (T-476 picks, key-names.ts).
   ensureKeyNames(db);
+  // v34 (T-643): split types & record_types from tags, register 15 built-in parachute/* types, reshape platform records.
+  migrateToV34(db, preExistingNotes || preExistingTags);
 
   // Rebuild any generated columns + indexes declared in indexed_fields.
   // No-op for a fresh vault; idempotent on existing vaults.
@@ -2352,4 +2381,547 @@ function ensurePathNocaseIndex(db: Database): void {
     db.exec("DROP INDEX IF EXISTS idx_notes_path");
     db.exec("CREATE INDEX IF NOT EXISTS idx_notes_path_nocase ON notes(path COLLATE NOCASE) WHERE path IS NOT NULL");
   });
+}
+
+/**
+ * Ensure all 15 built-in `parachute/*` types have rows in `types` (`origin = 'builtin'`, `hidden = 1`).
+ * Their definitions come from the engine's registry (builtin-types.ts); the DB row anchors foreign keys
+ * on `record_types` and holds any user-added fields. Idempotent, cheap no-op when all 15 exist.
+ */
+export function ensureBuiltinTypes(db: Database): void {
+  if (!hasTable(db, "types")) return;
+  const existing = new Set(
+    (db.prepare("SELECT name FROM types WHERE origin = 'builtin'").all() as { name: string }[]).map((r) => r.name),
+  );
+  if (existing.size >= BUILTINS.length && BUILTINS.every((b) => existing.has(b.type))) return;
+  const now = new Date().toISOString();
+  const upsert = db.prepare(`
+    INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at)
+    VALUES (?, ?, '{}', '[]', NULL, 'builtin', 1, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      origin = 'builtin',
+      hidden = 1,
+      description = excluded.description
+  `);
+  transaction(db, () => {
+    for (const b of BUILTINS) {
+      upsert.run(b.type, b.description, now, now);
+    }
+  });
+}
+
+function ensureRecordNamesView(db: Database): void {
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS record_names AS
+      SELECT note_id, type_name AS name, 'type' AS space FROM record_types
+      UNION ALL
+      SELECT note_id, tag_name AS name, 'tag' AS space FROM note_tags
+  `);
+}
+
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonObjectSafe(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch {}
+  return {};
+}
+
+function hasNonEmptyJsonObj(raw: string | null | undefined): boolean {
+  if (!raw || raw === "" || raw === "{}" || raw === "null") return false;
+  return Object.keys(parseJsonObjectSafe(raw)).length > 0;
+}
+
+function hasNonEmptyJsonArr(raw: string | null | undefined): boolean {
+  if (!raw || raw === "" || raw === "[]" || raw === "null") return false;
+  return parseJsonStringArray(raw).length > 0;
+}
+
+/**
+ * Migrate to schema v34 (T-643):
+ * - Separates `types` + `record_types` from plain `tags` + `note_tags`.
+ * - Registers all 15 built-in `parachute/*` types (`origin = 'builtin'`, `hidden = 1`), and sets `hidden = 1` on `guide` and `template`.
+ * - Reshapes existing platform records using the one pure `reshape()` function below the door (never changing write stamps or updated_at).
+ * - Converts skill subtypes cleanly by adding `parachute/skill` and detaching `skill` as a parent.
+ * - Moves any non-conforming, clashing, out-of-path trust, or duplicate singleton/unique built-in into `parachute/held` whole (never drops data).
+ * - Rebuilds `tags` without `fields`, `relationships`, `parent_names`, `kind`.
+ *
+ * One atomic transaction; idempotent.
+ */
+export function migrateToV34(db: Database, preExisting = true): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS types (
+      name          TEXT PRIMARY KEY,
+      description   TEXT,
+      fields        TEXT NOT NULL DEFAULT '{}',
+      parents       TEXT NOT NULL DEFAULT '[]',
+      relationships TEXT,
+      origin        TEXT NOT NULL DEFAULT 'user',
+      hidden        INTEGER NOT NULL DEFAULT 0,
+      created_at    TEXT,
+      updated_at    TEXT,
+      created_by    TEXT,
+      created_via   TEXT
+    );
+    CREATE TABLE IF NOT EXISTS record_types (
+      note_id   TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+      type_name TEXT NOT NULL REFERENCES types(name) ON UPDATE CASCADE,
+      PRIMARY KEY (note_id, type_name)
+    );
+    CREATE INDEX IF NOT EXISTS record_types_by_type ON record_types(type_name, note_id);
+    CREATE INDEX IF NOT EXISTS idx_record_types_note ON record_types(note_id, type_name);
+  `);
+
+  const needsSplit =
+    hasTable(db, "tags") &&
+    (hasColumn(db, "tags", "fields") ||
+      hasColumn(db, "tags", "kind") ||
+      hasColumn(db, "tags", "parent_names") ||
+      hasColumn(db, "tags", "relationships"));
+
+  if (!needsSplit) {
+    ensureBuiltinTypes(db);
+    ensureRecordNamesView(db);
+    return;
+  }
+
+  type OldTagRow = {
+    name: string;
+    description: string | null;
+    fields: string | null;
+    relationships: string | null;
+    parent_names: string | null;
+    kind: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    created_by: string | null;
+    created_via: string | null;
+  };
+
+  const hasKind = hasColumn(db, "tags", "kind");
+  const hasFields = hasColumn(db, "tags", "fields");
+  const hasRel = hasColumn(db, "tags", "relationships");
+  const hasParents = hasColumn(db, "tags", "parent_names");
+  const hasCreatedBy = hasColumn(db, "tags", "created_by");
+  const hasCreatedVia = hasColumn(db, "tags", "created_via");
+
+  const now = new Date().toISOString();
+
+  // Disable FK enforcement outside the transaction while rebuilding `tags` + `note_tags`.
+  try { db.exec("PRAGMA foreign_keys = OFF"); } catch {}
+  try {
+    transaction(db, () => {
+      const oldTags = db
+        .prepare(
+          `SELECT name,
+                  description,
+                  ${hasFields ? "fields" : "NULL"} AS fields,
+                  ${hasRel ? "relationships" : "NULL"} AS relationships,
+                  ${hasParents ? "parent_names" : "NULL"} AS parent_names,
+                  ${hasKind ? "kind" : "NULL"} AS kind,
+                  created_at,
+                  updated_at,
+                  ${hasCreatedBy ? "created_by" : "NULL"} AS created_by,
+                  ${hasCreatedVia ? "created_via" : "NULL"} AS created_via
+             FROM tags`,
+        )
+        .all() as OldTagRow[];
+
+      const oldTagByName = new Map<string, OldTagRow>(oldTags.map((r) => [r.name, r]));
+
+      // Determine pre-v34 parent graph and effective types
+      const childrenByParent = new Map<string, Set<string>>();
+      const isParentSet = new Set<string>();
+      for (const r of oldTags) {
+        const parents = parseJsonStringArray(r.parent_names);
+        for (const p of parents) {
+          isParentSet.add(p);
+          let kids = childrenByParent.get(p);
+          if (!kids) childrenByParent.set(p, (kids = new Set()));
+          kids.add(r.name);
+        }
+      }
+
+      const preV34TypeSet = new Set<string>();
+      for (const r of oldTags) {
+        if (
+          r.kind === "type" ||
+          hasNonEmptyJsonObj(r.fields) ||
+          hasNonEmptyJsonArr(r.parent_names) ||
+          isParentSet.has(r.name)
+        ) {
+          preV34TypeSet.add(r.name);
+        }
+      }
+
+      // Check whether pre-v34 `view` carries core's starter-ontology view-pack fields
+      const oldView = oldTagByName.get("view");
+      const oldViewFields = oldView ? parseJsonObjectSafe(oldView.fields) : {};
+      const isCoreViewPack =
+        !!oldView &&
+        ("query" in oldViewFields || ("kind" in oldViewFields && ("lane_by" in oldViewFields || "date_field" in oldViewFields)));
+
+      // Collect all transitive subtypes of `skill` (lower-cased, excluding `skill` itself)
+      const skillSubtypes = new Set<string>();
+      {
+        const stack: string[] = [];
+        for (const p of childrenByParent.keys()) {
+          if (p.toLowerCase() === "skill") stack.push(p);
+        }
+        const visited = new Set<string>();
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          for (const child of childrenByParent.get(cur) ?? []) {
+            const lc = child.toLowerCase();
+            if (visited.has(lc)) continue;
+            visited.add(lc);
+            if (lc !== "skill") skillSubtypes.add(lc);
+            stack.push(child);
+          }
+        }
+      }
+
+      // 1. Register all 15 built-in types
+      const insertType = db.prepare(`
+        INSERT OR REPLACE INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const b of BUILTINS) {
+        // Preserve any user-added fields if a row with the exact built-in name already existed
+        const prior = oldTagByName.get(b.type);
+        let userFields = "{}";
+        if (prior && hasNonEmptyJsonObj(prior.fields)) {
+          const parsed = parseJsonObjectSafe(prior.fields);
+          const extra: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (!(k in b.fields)) extra[k] = v;
+          }
+          userFields = JSON.stringify(extra);
+        }
+        insertType.run(
+          b.type,
+          b.description,
+          userFields,
+          "[]",
+          null,
+          "builtin",
+          1,
+          prior?.created_at ?? now,
+          prior?.updated_at ?? now,
+          null,
+          null,
+        );
+      }
+
+      // 2. Copy user types into `types`
+      for (const r of oldTags) {
+        if (!preV34TypeSet.has(r.name)) continue;
+        if (isBuiltinType(r.name)) continue;
+        if (isLegacyParachuteName(r.name) || isReservedParachuteName(r.name)) continue;
+        if (r.name.toLowerCase() === "skill") continue;
+        // Strip `skill` from parents of skill subtypes (§8.1: built-ins have no subtypes)
+        const rawParents = parseJsonStringArray(r.parent_names);
+        const parents = skillSubtypes.has(r.name.toLowerCase())
+          ? rawParents.filter((p) => p.toLowerCase() !== "skill")
+          : rawParents;
+        const hidden = r.name === "guide" || r.name === "template" ? 1 : 0;
+        const fieldsJson = hasNonEmptyJsonObj(r.fields) ? JSON.stringify(parseJsonObjectSafe(r.fields)) : "{}";
+        insertType.run(
+          r.name,
+          r.description ?? null,
+          fieldsJson,
+          JSON.stringify(parents),
+          r.relationships ?? null,
+          "user",
+          hidden,
+          r.created_at ?? now,
+          r.updated_at ?? now,
+          r.created_by ?? null,
+          r.created_via ?? null,
+        );
+      }
+
+      // 3. Load all notes and their pre-v34 memberships
+      const allNotes = db
+        .prepare("SELECT id, path, extension, content, metadata FROM notes ORDER BY created_at ASC, id ASC")
+        .all() as { id: string; path: string | null; extension: string | null; content: string | null; metadata: string | null }[];
+
+      const noteTagsMap = new Map<string, string[]>();
+      const rawNoteTags = db.prepare("SELECT note_id, tag_name FROM note_tags ORDER BY note_id, tag_name").all() as {
+        note_id: string;
+        tag_name: string;
+      }[];
+      for (const nt of rawNoteTags) {
+        let list = noteTagsMap.get(nt.note_id);
+        if (!list) noteTagsMap.set(nt.note_id, (list = []));
+        list.push(nt.tag_name);
+      }
+
+      // First pass: reshape every record and collect skill paths so sub-files (`Skills/brand/voice`) are recognized
+      type PendingRecord = {
+        id: string;
+        path: string | null;
+        extension: string | null;
+        content: string;
+        originalMetadataRaw: string;
+        originalFields: Record<string, unknown>;
+        types: string[];
+        tags: string[];
+        fields: Record<string, unknown>;
+      };
+
+      const pending: PendingRecord[] = [];
+      const skillPaths: string[] = [];
+
+      for (const n of allNotes) {
+        const names = noteTagsMap.get(n.id) ?? [];
+        const initTypes = names.filter((nm) => preV34TypeSet.has(nm));
+        const initTags = names.filter((nm) => !preV34TypeSet.has(nm));
+        const origFields = parseJsonObjectSafe(n.metadata);
+
+        const recHasCoreViewFields =
+          "query" in origFields ||
+          ("kind" in origFields && ("lane_by" in origFields || "date_field" in origFields));
+        const shaped = reshape(
+          {
+            types: initTypes,
+            tags: initTags,
+            fields: origFields,
+            path: n.path,
+            extension: n.extension,
+          },
+          {
+            isCoreViewPack: recHasCoreViewFields,
+            migrateSkills: true,
+            skillSubtypes,
+            migrateAppletSettingsByPath: true,
+          },
+        );
+
+        if (shaped.types.includes("parachute/skill") && n.path) {
+          skillPaths.push(n.path);
+        }
+
+        pending.push({
+          id: n.id,
+          path: n.path,
+          extension: n.extension,
+          content: n.content ?? "",
+          originalMetadataRaw: n.metadata ?? "{}",
+          originalFields: origFields,
+          types: shaped.types,
+          tags: shaped.tags,
+          fields: shaped.fields,
+        });
+      }
+
+      // Second pass: validate built-in records (pinned paths, singletons, unique fields, schema); hold non-conforming records whole
+      const seenSingletons = new Set<string>();
+      const seenUnique = new Map<string, Set<string>>(); // `${type}:${field}` -> Set<value>
+      const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
+      const updateMetadataOnly = db.prepare("UPDATE notes SET metadata = ? WHERE id = ?");
+      const ensureUserType = db.prepare(
+        "INSERT OR IGNORE INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at) VALUES (?, NULL, '{}', '[]', NULL, 'user', 0, ?, ?)",
+      );
+
+      const finalNoteTags: { note_id: string; tag_name: string }[] = [];
+      const referencedTags = new Set<string>();
+      const referencedTypes = new Set<string>();
+
+      for (const rec of pending) {
+        const matchedBuiltins = builtinsIn(rec.types);
+        const holdRecord = (was: string, why: string) => {
+          const nonBuiltinTypes = rec.types.filter((t) => !isBuiltinType(t));
+          rec.types = ["parachute/held", ...nonBuiltinTypes];
+          rec.fields = { ...rec.originalFields, was, why };
+        };
+
+        if (matchedBuiltins.length > 1) {
+          holdRecord(matchedBuiltins[0]!.type, `multiple built-in types on one record: ${matchedBuiltins.map((b) => b.type).join(", ")}`);
+        } else if (matchedBuiltins.length === 1 && matchedBuiltins[0]!.type !== "parachute/held") {
+          const b = matchedBuiltins[0]!;
+          const reasons: string[] = [];
+
+          // Pinned trust path check
+          if (b.pinned && !pathMatchesPinned(b.pinned, rec.path)) {
+            reasons.push(`${b.type} must live at ${"exact" in b.pinned ? b.pinned.exact : b.pinned.prefix + "..."}`);
+          }
+          // Trust records allow no other type and no tags
+          if (b.cls === "trust") {
+            const extraTypes = rec.types.filter((t) => t !== b.type);
+            if (extraTypes.length > 0) reasons.push(`trust record cannot carry other types (${extraTypes.join(", ")})`);
+            if (rec.tags.length > 0) reasons.push(`trust record cannot carry tags (${rec.tags.join(", ")})`);
+          }
+          // Check strict schema validation
+          const isSkillSubfile =
+            b.type === "parachute/skill" &&
+            !!rec.path &&
+            skillPaths.some((p) => p !== rec.path && rec.path!.startsWith(`${p}/`));
+          const val = validateBuiltinRecord(b, rec.fields, { content: rec.content, isSkillSubfile });
+          for (const v of val.violations) reasons.push(v.message);
+
+          // Singleton check
+          if (reasons.length === 0 && b.singleton) {
+            if (seenSingletons.has(b.type)) {
+              reasons.push(`duplicate singleton ${b.type}`);
+            } else {
+              seenSingletons.add(b.type);
+            }
+          }
+
+          // Unique scalar field check (slug, subject)
+          if (reasons.length === 0) {
+            for (const [fname, fspec] of Object.entries(b.fields)) {
+              if (!fspec.unique) continue;
+              const fv = rec.fields[fname];
+              if (typeof fv === "string" && fv !== "") {
+                const key = `${b.type}:${fname}`;
+                let set = seenUnique.get(key);
+                if (!set) seenUnique.set(key, (set = new Set()));
+                if (set.has(fv)) {
+                  reasons.push(`duplicate unique ${fname}="${fv}" on ${b.type}`);
+                } else {
+                  set.add(fv);
+                }
+              }
+            }
+          }
+
+          if (reasons.length > 0) {
+            holdRecord(b.type, reasons.join("; "));
+          }
+        } else if (matchedBuiltins.length === 0) {
+          // Record sitting at a pinned trust path without the right trust type -> hold it
+          const expectedTrust = pinnedTrustTypeForPath(rec.path);
+          if (expectedTrust) {
+            holdRecord(expectedTrust, `record at pinned trust path "${rec.path}" does not carry ${expectedTrust}`);
+          }
+        }
+
+        // Persist types
+        for (const t of rec.types) {
+          if (!isBuiltinType(t)) {
+            ensureUserType.run(t, now, now);
+          }
+          insertRecordType.run(rec.id, t);
+          referencedTypes.add(t);
+        }
+
+        // Collect plain tags (never overlapping a type name)
+        for (const tg of rec.tags) {
+          if (isBuiltinType(tg) || isReservedParachuteName(tg)) continue;
+          finalNoteTags.push({ note_id: rec.id, tag_name: tg });
+          referencedTags.add(tg);
+        }
+
+        // Write reshaped metadata ONLY if it changed — never touching write stamps or updated_at!
+        const nextMetaRaw = JSON.stringify(rec.fields);
+        if (nextMetaRaw !== rec.originalMetadataRaw) {
+          updateMetadataOnly.run(nextMetaRaw, rec.id);
+        }
+      }
+
+      // 4. Drop empty migrated legacy types (`view` if core view pack had 0 remaining records)
+      if (isCoreViewPack && !referencedTypes.has("view")) {
+        db.prepare("DELETE FROM types WHERE origin = 'user' AND name = 'view'").run();
+      }
+
+      // 5. Rebuild `tags` (slim) and `note_tags` (plain labels only)
+      const typeNamesNow = new Set(
+        (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
+      );
+      const dropIfEmptyLegacy = new Set(["applet", "component", "skill", ...(isCoreViewPack ? ["view"] : [])]);
+
+      db.exec(`
+        CREATE TABLE _tags_v34 (
+          name        TEXT PRIMARY KEY,
+          description TEXT,
+          created_at  TEXT,
+          updated_at  TEXT,
+          created_by  TEXT,
+          created_via TEXT
+        );
+        CREATE TABLE _note_tags_v34 (
+          note_id  TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+          tag_name TEXT NOT NULL REFERENCES tags(name),
+          PRIMARY KEY (note_id, tag_name)
+        );
+      `);
+
+      const insertSlimTag = db.prepare(
+        "INSERT OR IGNORE INTO _tags_v34 (name, description, created_at, updated_at, created_by, created_via) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      for (const r of oldTags) {
+        if (typeNamesNow.has(r.name)) continue;
+        if (isReservedParachuteName(r.name) || isLegacyParachuteName(r.name)) continue;
+        if (dropIfEmptyLegacy.has(r.name.toLowerCase()) && !referencedTags.has(r.name)) continue;
+        insertSlimTag.run(
+          r.name,
+          r.description ?? null,
+          r.created_at ?? now,
+          r.updated_at ?? now,
+          r.created_by ?? null,
+          r.created_via ?? null,
+        );
+      }
+      for (const tg of referencedTags) {
+        if (typeNamesNow.has(tg)) continue;
+        insertSlimTag.run(tg, null, now, now, null, null);
+      }
+
+      const insertNewNoteTag = db.prepare("INSERT OR IGNORE INTO _note_tags_v34 (note_id, tag_name) VALUES (?, ?)");
+      for (const nt of finalNoteTags) {
+        if (typeNamesNow.has(nt.tag_name)) {
+          // One name, one space: if a name is a type, membership belongs in record_types
+          insertRecordType.run(nt.note_id, nt.tag_name);
+        } else {
+          insertNewNoteTag.run(nt.note_id, nt.tag_name);
+        }
+      }
+
+      db.exec("DROP VIEW IF EXISTS record_names");
+      db.exec("DROP TABLE note_tags");
+      db.exec("DROP TABLE tags");
+      db.exec("ALTER TABLE _tags_v34 RENAME TO tags");
+      db.exec("ALTER TABLE _note_tags_v34 RENAME TO note_tags");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id, tag_name)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_name, note_id)");
+
+      // 6. Clean indexed_fields.declarer_tags so retired platform names aren't left dangling
+      if (hasTable(db, "indexed_fields")) {
+        const idxRows = db.prepare("SELECT field, declarer_tags FROM indexed_fields").all() as {
+          field: string;
+          declarer_tags: string;
+        }[];
+        const updateDecl = db.prepare("UPDATE indexed_fields SET declarer_tags = ? WHERE field = ?");
+        for (const ir of idxRows) {
+          const decls = parseJsonStringArray(ir.declarer_tags);
+          const kept = decls.filter((d) => typeNamesNow.has(d) && !isBuiltinType(d));
+          if (kept.length !== decls.length) {
+            updateDecl.run(JSON.stringify(kept), ir.field);
+          }
+        }
+      }
+
+      ensureRecordNamesView(db);
+    });
+  } finally {
+    try { db.exec("PRAGMA foreign_keys = ON"); } catch {}
+  }
+
+  if (preExisting) {
+    console.log("[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered 15 built-in types.");
+  }
 }

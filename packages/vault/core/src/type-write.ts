@@ -26,10 +26,11 @@
  * let in to write, adds records and uses the types the vault has, and changes none of this.
  */
 import type { Database } from "bun:sqlite";
-import { getTagRecord, listTagSchemas, VALID_FIELD_TYPES } from "./tag-schemas.js";
+import { getPlainTag, getTagRecord, getTypeRecord, listTagSchemas, VALID_FIELD_TYPES } from "./tag-schemas.js";
 import { DEFAULT_TAG_NAME, getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
+import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
 import { loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
@@ -90,7 +91,7 @@ function empty(v: unknown): boolean {
 
 /** The type's creator stamp, or null when it has none (made before this rule, by tagging, or imported). */
 export function typeCreator(db: Database, name: string): TypeWriter | null {
-  const row = db.prepare("SELECT created_by, created_via FROM tags WHERE name = ?").get(name) as
+  const row = db.prepare("SELECT created_by, created_via FROM types WHERE name = ?").get(name) as
     | { created_by: string | null; created_via: string | null }
     | null;
   if (!row || (row.created_by === null && row.created_via === null)) return null;
@@ -99,17 +100,22 @@ export function typeCreator(db: Database, name: string): TypeWriter | null {
 
 /** Does any type name `name` among its parents (whether or not `name` has a row)? Fields flow to a parent's children. */
 export function namedAsParent(db: Database, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM tags t, json_each(CASE WHEN json_valid(t.parent_names) THEN t.parent_names ELSE '[]' END) p WHERE p.value = ? LIMIT 1").get(name);
+  return !!db.prepare("SELECT 1 FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value = ? LIMIT 1").get(name);
 }
 
 /**
- * Has anyone defined this name as a type yet? No row, or a bare type row that records made by naming it as a type
- * (`create-record {types: ["book"]}`). A plain label (`tags: ["pinned"]`) is not a type nobody defined.
+ * Has anyone defined this name as a type yet? No row (and not a plain tag), or a bare user type row that records
+ * made by naming it as a type (`create-record {types: ["book"]}`).
  */
 export function typeIsUndefined(db: Database, name: string): boolean {
-  const t = getTagRecord(db, name);
-  if (!t) return true;
-  if (t.kind !== "type" || typeCreator(db, name)) return false;
+  if (isBuiltinType(name)) return false;
+  const t = getTypeRecord(db, name);
+  if (!t) {
+    // A plain label in `tags` is not an undefined type
+    const inTags = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name);
+    return !inTags;
+  }
+  if (t.origin !== "user" || typeCreator(db, name)) return false;
   return empty(t.fields) && empty(t.description) && empty(t.parent_names) && empty(t.relationships);
 }
 
@@ -121,7 +127,7 @@ function notesForType(db: Database, tag: string) {
   for (const chunk of chunkForInClause(tagSet)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db
-      .prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${placeholders})`)
+      .prepare(`SELECT DISTINCT note_id FROM record_names WHERE name IN (${placeholders})`)
       .all(...chunk) as { note_id: string }[];
     for (const r of rows) idSet.add(r.note_id);
   }
@@ -179,7 +185,7 @@ function findLossyRetypeValues(
   const getTargetTags = (noteId: string): string[] => {
     let cached = tagCache.get(noteId);
     if (!cached) {
-      cached = (db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ?").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
+      cached = (db.prepare("SELECT name AS tag_name FROM record_names WHERE note_id = ?").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
       tagCache.set(noteId, cached);
     }
     return cached;
@@ -286,7 +292,7 @@ function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown>
 /** A name the app or the vault keeps for itself (app-links.ts `reservedType`, plus `guide`): write changes none. */
 function reservedName(name: string): boolean {
   const n = stripTagHash(name).toLowerCase();
-  return reservedType(n) || n === "guide" || n.startsWith("guide/");
+  return isBuiltinType(stripTagHash(name)) || isReservedParachuteName(name) || reservedType(n) || n === "guide" || n.startsWith("guide/");
 }
 
 /**
@@ -361,10 +367,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   }
   const parent = namedAsParent(db, name);
   const undefinedType = typeIsUndefined(db, name) && !parent;
-  const record = getTagRecord(db, name);
+  const record = getTypeRecord(db, name);
+  const plainTag = !record ? getPlainTag(db, name) : null;
   // The app's own types (an applet's manifest field, a view's): write may add a field, as before T-581, and change
   // nothing it has (T-581 review round 4).
-  if (record && record.kind === "type" && reservedName(name)) {
+  if (record && reservedName(name)) {
     if (change.parent_names !== undefined) return needs(`Setting the parents of "${name}", a type the vault keeps for itself,`);
     if (change.description !== undefined && !empty(record.description) && stable(change.description) !== stable(record.description)) {
       return needs(`Changing the description of "${name}", a type the vault keeps for itself,`);
@@ -409,7 +416,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
   // fields, description, or parent_names in the same call.
-  if (record && record.kind !== "type") {
+  if (plainTag) {
     if (change.kind !== "type") return needs(`Changing "${name}", a plain tag,`);
     if (reservedName(name)) return needs(`Making "${name}", a name the vault keeps for itself, a type`);
     return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
@@ -530,7 +537,7 @@ export function writeRenameProblem(
   for (const base of new Set([oldName, from])) {
     moves.push({ src: base, dst: to });
     const subRows = db
-      .prepare("SELECT name FROM tags WHERE instr(lower(name), lower(?)) = 1")
+      .prepare("SELECT name FROM types WHERE instr(lower(name), lower(?)) = 1")
       .all(`${base}/`) as { name: string }[];
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
@@ -620,7 +627,7 @@ export function writeDeleteProblem(
   const namesToCheck = rawTag === name ? [name] : [name, rawTag];
   const placeholders = namesToCheck.map(() => "?").join(", ");
   const recordCount = (
-    db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM note_tags WHERE tag_name IN (${placeholders})`).get(...namesToCheck) as { c: number }
+    db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM record_names WHERE name IN (${placeholders})`).get(...namesToCheck) as { c: number }
   ).c;
   if (recordCount > 0) {
     return needs(
@@ -721,7 +728,7 @@ export function writeMigrateProblem(
 function othersRecords(db: Database, name: string, writer: TypeWriter | null): boolean {
   if (!writer || writer.by === null || writer.via === null) return tagInUse(db, name);
   return !!db.prepare(
-    "SELECT 1 FROM notes n JOIN note_tags t ON t.note_id = n.id WHERE t.tag_name = ? AND NOT (n.created_by IS ? AND n.created_via IS ? AND n.last_updated_by IS ? AND n.last_updated_via IS ?) LIMIT 1",
+    "SELECT 1 FROM notes n JOIN record_names rn ON rn.note_id = n.id WHERE rn.name = ? AND NOT (n.created_by IS ? AND n.created_via IS ? AND n.last_updated_by IS ? AND n.last_updated_via IS ?) LIMIT 1",
   ).get(name, writer.by, writer.via, writer.by, writer.via);
 }
 
@@ -730,9 +737,9 @@ function indexedElsewhere(db: Database, name: string, field: string): boolean {
   return listTagSchemas(db).some((t) => t.tag !== name && (t.fields?.[field] as { indexed?: unknown } | undefined)?.indexed === true);
 }
 
-/** Does any record carry the tag? */
+/** Does any record carry the type or tag? */
 function tagInUse(db: Database, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM note_tags WHERE tag_name = ? LIMIT 1").get(name);
+  return !!db.prepare("SELECT 1 FROM record_names WHERE name = ? LIMIT 1").get(name);
 }
 
 /**
@@ -754,7 +761,7 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
   // Not the maker of a type others' records already carry (review round 2): its maker may replace the description.
   // Nor of another type's parent, whose fields reach records it didn't type.
   if (othersRecords(db, name, writer) || namedAsParent(db, name)) return;
-  db.prepare("UPDATE tags SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
+  db.prepare("UPDATE types SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
     .run(writer.by, writer.via, name);
 }
 

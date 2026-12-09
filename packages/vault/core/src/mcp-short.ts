@@ -55,7 +55,7 @@ const LINKS = {
 
 /** A type's field options, in its own schema (0.9.2: an AI that doesn't ask for help still sees all of them). */
 const FIELD_SPEC =
-  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference", enum?, indexed?, default?, required?, strict?, cardinality?, target_tags?}}. Record links use type "reference" (target_tags: types). cardinality "many": list; strict refuses bad values.';
+  '{name: {type: "string"|"integer"|"number"|"boolean"|"date"|"reference"|"object"|"json", enum?, indexed?, default?, required?, strict?, many?, fields?, open?, key?, unique?, target_types?}}.';
 
 export const SHORT_TOOLS: Record<string, ShortTool> = {
   "query-notes": {
@@ -69,6 +69,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       id: str("One note by id, path or title"),
       tag: strs("Tag(s), subtypes included"),
       type: strs("Type(s), subtypes included"),
+      exclude_type: strs("Exclude type(s)"),
+      include_hidden: bool("Include hidden types"),
       tag_match: { type: "string", enum: ["any", "all"], description: "any (default) or all" },
       exclude_tags: strs("Exclude these tags"),
       path: str("Exact path"),
@@ -150,6 +152,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         // edit's keys (line-edit.ts); the reference types them.
         content_edit: { type: "array", items: { type: "object" } },
         metadata: { type: "object" },
+        replace_fields: { type: "array", items: { type: "string" } },
         tags: obj({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
         types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
         links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
@@ -172,8 +175,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "list-tags": {
-    description: "Tags with counts (`count` exact, `expanded_count` with subtypes). `tag` gives one tag's record (fields, parents); `include_schema: true` gives every record.",
-    inputSchema: obj({ tag: str(), include_schema: bool() }),
+    description: "Types with counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full; `builtin: true` or `hidden: true` shows hidden types.",
+    inputSchema: obj({ tag: str(), include_schema: bool(), builtin: bool(), hidden: bool() }),
   },
 
   "update-tag": {
@@ -186,6 +189,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         parent_names: { type: "array", items: { type: "string" } },
         relationships: { type: "object" },
         kind: { type: "string", enum: ["type", "tag"] },
+        hidden: bool(),
         force: bool("Go ahead although a key's tag limit, private_tags or the published tag reaches this name (the refusal names them, except to a tag-scoped pass)"),
       },
       ["tag"],
@@ -225,6 +229,12 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   "prune-schema": {
     description: "Drop indexed-field columns that no live tag declares. A dry run unless `apply: true`.",
     inputSchema: obj({ apply: bool() }),
+  },
+
+  // Reached only as manage-types {action: "promote"} (FOLD_ONLY below); never listed.
+  "promote-tag": {
+    description: "Promote a plain tag to a type, moving its memberships to record_types.",
+    inputSchema: obj({ tag: str() }, ["tag"]),
   },
 
   // Reached only as manage-types {action: "migrate"} (FOLD_ONLY below); never listed.
@@ -424,14 +434,15 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`).`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`).`,
     inputSchema: obj(
       {
-        action: { type: "string", enum: ["update", "rename", "merge", "delete", "prune", "migrate"] },
+        action: { type: "string", enum: ["update", "promote", "rename", "merge", "delete", "prune", "migrate"] },
         name: str("Type or tag name"),
         tag: str("Alias for name"),
         types: { type: "array", items: { type: "object" }, description: "Batch update items" },
         kind: { type: "string", enum: ["type", "tag"], description: "type (fields) or tag (label)" },
+        hidden: bool(),
         description: str(),
         fields: { type: "object", description: FIELD_SPEC },
         parent_names: { type: "array", items: { type: "string" } },
@@ -447,7 +458,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
         force: bool(),
       },
     ),
-    folds: { update: "update-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
+    folds: { update: "update-tag", promote: "promote-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
     description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
@@ -471,7 +482,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
 export const PATH_BETWEEN: Schema = PATH_BETWEEN_REF;
 
 /** Tools reached only through a 0.9 tool's `action`, never listed on their own. */
-export const FOLD_ONLY: ReadonlySet<string> = new Set(["migrate-field"]);
+export const FOLD_ONLY: ReadonlySet<string> = new Set(["migrate-field", "promote-tag"]);
 
 /** The nine old names 0.9 keeps as listed, working aliases until 1.0 (Prism allow-lists some by name). */
 export const TOOL_ALIASES: Record<string, string> = {

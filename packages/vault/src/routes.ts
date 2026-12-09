@@ -17,7 +17,7 @@ import { HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
 import { isNoteIdShape } from "../core/src/ulid.js";
 import type { Database } from "bun:sqlite";
-import { attachNearTypeWarnings, nearSchemaWarnings, holdTypes, markTypes, mergeTypesIntoTags, nearTypeWarnings, prepareCallTypes, refreshTypes, type NearTypeWarning } from "../core/src/tag-kind.ts";
+import { attachNameWarnings, attachNearTypeWarnings, nearSchemaWarnings, holdTypes, markTypes, mergeTypesIntoTags, nearTypeWarnings, prepareCallTypes, refreshTypes, translateTagNames, type LegacyNameWarning, type NearTypeWarning } from "../core/src/tag-kind.ts";
 import type { Store, Note, QueryOpts, AggregateSpec } from "../core/src/types.ts";
 import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "../core/src/tag-hierarchy.ts";
 import {
@@ -56,7 +56,10 @@ import {
 } from "../core/src/wikilinks.ts";
 import { transactionAsync } from "../core/src/txn.ts";
 import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
-import { getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
+import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
+import type { BuiltinWriteStanding } from "../core/src/store.ts";
+import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
   parseContentRange,
@@ -87,7 +90,7 @@ import {
 } from "./embedding/capability.ts";
 import { getSharedEmbeddingProvider, getVaultNameForStore } from "./vault-store.ts";
 import { boxTagHolders, forceFlag, parentsChange, tagChangeGuard as guardTagChange, type TagChange } from "./tag-change-guard.ts";
-import { loadSchemaConfig } from "../core/src/schema-defaults.ts";
+import { loadSchemaConfig, resolveNoteSchemas } from "../core/src/schema-defaults.ts";
 import {
   buildExpandVisibility,
   buildNoteVisibility,
@@ -180,6 +183,8 @@ export type WriteCtx = {
   maySkills?: boolean;
   /** T-476: the caller is a member of this vault, which someone else owns: it may not shape it (core type-write.ts). */
   member?: boolean;
+  /** Schema 34 (T-643 §6.2): store-level write-class standing. */
+  standing?: BuiltinWriteStanding;
 };
 
 const vis = (db: Database, t: TagScopeCtx) => {
@@ -372,6 +377,23 @@ function conflictResponse(e: any): Response | null {
   // T-476: a skill is instructions every connected AI may follow; only an admin key adds or changes one.
   if (e && e.code === "SKILL_NEEDS_ADMIN") {
     return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+  }
+  // Schema 34 (T-643 §5.4): built-in type definition lock.
+  if (e instanceof BuiltinTypeLockedError || (e && e.code === "builtin_type_locked")) {
+    return json({ error: "Forbidden", error_type: "builtin_type_locked", message: e.message }, 403);
+  }
+  // Schema 34 (T-643 §6.2): store-level built-in record class / shape refusal.
+  if (e instanceof BuiltinRecordError || (e && typeof e.status === "number" && typeof e.code === "string" && e.name === "BuiltinRecordError")) {
+    return json(
+      {
+        error: e.status === 403 ? "Forbidden" : e.status === 409 ? "Conflict" : "Unprocessable Entity",
+        error_type: e.code,
+        message: e.message,
+        ...(e.field ? { field: e.field } : {}),
+        ...(e.hint ? { hint: e.hint } : {}),
+      },
+      e.status,
+    );
   }
   if (e && e.code === "SCHEMA_VALIDATION") {
     return json(
@@ -1285,7 +1307,13 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   const cursorParam = parseQuery(url, "cursor");
   const hasCursor = cursorParam !== null && cursorParam !== "";
 
-  const tags = parseQueryList(url, "tag");
+  const rawTags = parseQueryList(url, "tag");
+  const tags = rawTags?.map((t) => (isLegacyParachuteName(t) ? typeOfLegacy(t)! : t));
+  const rawTypes = parseQueryList(url, "type");
+  const types = rawTypes?.map((t) => (isLegacyParachuteName(t) ? typeOfLegacy(t)! : t));
+  const rawExcludeTypes = parseQueryList(url, "exclude_type");
+  const excludeTypes = rawExcludeTypes?.map((t) => (isLegacyParachuteName(t) ? typeOfLegacy(t)! : t));
+  const includeHidden = parseBool(parseQuery(url, "include_hidden"), false);
   const bracket = parseMetaBrackets(url);
   if (bracket.error) return { hasSearch, hasNear, hasCursor, error: bracket.error };
   const metadataAlias = parseMetadataJsonAlias(url);
@@ -1322,8 +1350,14 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+  const pathVal = parseQuery(url, "path") ?? undefined;
+  const pathPrefixVal = parseQuery(url, "path_prefix") ?? undefined;
+  const isUnnamed = !includeHidden && !types?.length && !tags?.length && !pathVal && !pathPrefixVal && !hasNear;
   const queryOpts: QueryOpts = {
     tags,
+    types,
+    excludeTypes,
+    excludeHiddenTypes: isUnnamed,
     tagMatch: (parseQuery(url, "tag_match") as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
     expand,
     excludeTags: parseQueryList(url, "exclude_tag"),
@@ -1666,7 +1700,8 @@ async function handleNotesBase(
     return headOf(await handleNotes(new Request(req.url, { method: "GET", headers: req.headers }), store, subpath, vault, tagScope, writeCtx));
   }
   try {
-    const res = await handleNotesInner(req, store, subpath, vault, tagScope, writeCtx);
+    const res0 = await handleNotesInner(req, store, subpath, vault, tagScope, writeCtx);
+    const res = await withNameWarnings(req, res0);
     const pending = PENDING_TYPES.get(req);
     if (!pending) return res;
     pending.release();
@@ -1685,7 +1720,7 @@ async function handleNotesBase(
     PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
-    if (e && (e.code === "SKILL_NEEDS_ADMIN" || e.code === "SKILLS_CHANGED")) return conflictResponse(e)!;
+    if (e && (e.code === "SKILL_NEEDS_ADMIN" || e.code === "SKILLS_CHANGED" || e instanceof BuiltinTypeLockedError || e instanceof BuiltinRecordError)) return conflictResponse(e)!;
     throw e;
   }
 }
@@ -2832,6 +2867,7 @@ async function handleNotesInner(
             actor: writeCtx.actor,
             via: writeCtx.via,
             skillAuthority: callerSkillAuthority,
+            standing: writeCtx.standing,
           });
         }
 
@@ -2844,7 +2880,7 @@ async function handleNotesInner(
         }
 
         if (incomingTags.length > 0) {
-          await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority });
+          await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
           // Redundant with the outer batch loop's applySchemaDefaults (this
           // note isn't in `noMutateIds` — only "ignore" hits are), but harmless
           // (idempotent) — kept so the update/replace branch is self-contained.
@@ -2921,6 +2957,7 @@ async function handleNotesInner(
               actor: writeCtx.actor,
               via: writeCtx.via,
               skillAuthority: callerSkillAuthority,
+              standing: writeCtx.standing,
             });
           } catch (err: any) {
             // Race backstop (vault#555): a concurrent writer's INSERT
@@ -3474,9 +3511,20 @@ async function handleNotesInner(
       try {
         const version = "import_ix" in selector ? getImportedVersion(db, id, selector.import_ix) : await store.getNoteVersion(id, storageIndex);
         if (!version) return json({ error: "Not found", error_type: "not_found", ...(imported ? selector : {}) }, 404);
+        // Schema 34 (T-643 §8.2): reshape a pre-v34 restored version before validating against current schemas.
+        const restorePath = note ? note.path : latestTombstone(db, id)?.path;
+        const reshapedRestore = reshape({
+          path: restorePath ?? null,
+          extension: note?.extension ?? "md",
+          types: note?.types ?? [],
+          tags: note?.tags ?? [],
+          fields: (version.metadata ?? {}) as Record<string, unknown>,
+        });
+        const restoredTags = [...new Set([...reshapedRestore.types, ...reshapedRestore.tags])];
         gateStrictWrite(store, writeCtx, {
-          path: note ? note.path : latestTombstone(db, id)?.path,
-          tags: note?.tags ?? [], metadata: version.metadata,
+          path: restorePath,
+          tags: restoredTags,
+          metadata: reshapedRestore.fields,
           wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
           wasTags: note?.tags,
         }, tagScope);
@@ -3486,6 +3534,7 @@ async function handleNotesInner(
             actor: writeCtx.actor, via: writeCtx.via,
             ...(body.if_updated_at !== undefined ? { if_updated_at: body.if_updated_at as string } : {}),
             skillAuthority: callerSkillAuthority,
+            standing: writeCtx.standing,
           }),
         );
         let validated: any = attachValidationStatus(store, db, restored, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
@@ -3680,7 +3729,7 @@ async function handleNotesInner(
           }, tagScope);
           const createWasSkill = isSkillTags(tagsArr, skillTypeNames(db));
           const { result: created, skills_rev_after: upsertRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, createWasSkill, async () => {
-            const c = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
+            const c = await store.createNote(content, { ...createOpts, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
             if (tagsArr.length > 0) {
               await applySchemaDefaults(store, db, [c.id], tagsArr, callerSkillAuthority);
             }
@@ -3979,10 +4028,21 @@ async function handleNotesInner(
         updates.extension = validateExtension(body.extension);
       }
       if (body.metadata !== undefined) {
-        // RFC 7386 merge: incoming `null` removes the key (vault#478/#479).
+        // Schema 34 (T-643 §2.6): RFC 7386 JSON Merge Patch + replace_fields + list {add, remove}.
+        const replaceFields = Array.isArray(body.replace_fields)
+          ? (body.replace_fields as unknown[]).filter((f): f is string => typeof f === "string")
+          : undefined;
+        const projectedForMerge = new Set<string>(note.tags ?? []);
+        for (const t of (body.tags?.add as string[] | undefined) ?? []) projectedForMerge.add(stripTagHash(t));
+        for (const t of (body.tags?.remove as string[] | undefined) ?? []) projectedForMerge.delete(stripTagHash(t));
+        const resolvedSchemas = loadSchemaConfig(db);
+        const mergedSchemaMap = resolveNoteSchemas(resolvedSchemas, { tags: [...projectedForMerge] }).mergedFields;
+        const schemaFields = new Map<string, import("../core/src/schema-defaults.ts").SchemaField>();
+        for (const [k, { spec }] of mergedSchemaMap) schemaFields.set(k, spec);
         updates.metadata = mergeMetadata(
           note.metadata as Record<string, unknown> | null | undefined,
           body.metadata as Record<string, unknown>,
+          { replaceFields, schemaFields },
         );
       }
       if (body.created_at !== undefined || body.createdAt !== undefined) {
@@ -4060,7 +4120,7 @@ async function handleNotesInner(
           // `skipUpdatedAt` isn't set, so this still issues a real UPDATE.
           updates.actor = writeCtx.actor;
           updates.via = writeCtx.via;
-          await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority });
+          await store.updateNote(note.id, { ...updates, ...linkOptFor(db, tagScope), skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         }
 
         // --- Remove links (after core UPDATE; conflict would have thrown already) ---
@@ -4070,11 +4130,11 @@ async function handleNotesInner(
 
         // Tags
         if (body.tags?.add?.length) {
-          await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority });
+          await store.tagNote(note.id, body.tags.add, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
           await applySchemaDefaults(store, db, [note.id], body.tags.add, callerSkillAuthority);
         }
         if (body.tags?.remove?.length) {
-          await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority });
+          await store.untagNote(note.id, body.tags.remove, { skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         }
 
         // Add links. `unresolved_link` / `ambiguous_link` warnings (vault#555,
@@ -4212,10 +4272,10 @@ async function handleNotesInner(
     const delIsSkill = isSkillTags(note.tags, skillTypeNames(db));
     const { result: delPayload, skills_rev_after: delRevAfter } = await withSkillsPrecondition(db, delIfSkillsRev, delIsSkill, async () => {
       if (erase === "true") {
-        const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
+        const r = await store.forgetNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
         return { deleted: true, id: note.id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } };
       }
-      await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority });
+      await store.deleteNote(note.id, { actor: writeCtx.actor, via: writeCtx.via, skillAuthority: callerSkillAuthority, standing: writeCtx.standing });
       return { deleted: true, id: note.id };
     });
     const includeDelRev = delRevAfter !== undefined && !delHideSkills && (delIfSkillsRev !== undefined || delIsSkill);
@@ -4241,33 +4301,53 @@ export async function handleTags(
   writeCtx: WriteCtx = NO_WRITE_CTX,
 ): Promise<Response> {
   const url = new URL(req.url);
+  const isTypesSpace = parseQuery(url, "_types_space") === "1";
 
-  // GET /tags — list all, or get single tag detail
+  // POST /types/:name/promote — Schema 34 (§2.2): promote a plain tag to a type in one transaction.
+  const promoteMatch = subpath.match(/^\/([^/]+)\/promote$/);
+  if (promoteMatch) {
+    if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    const pName = decodeURIComponent(promoteMatch[1]!);
+    if (writeCtx.member === true) {
+      return json({ error: "Forbidden", error_type: "insufficient_scope", message: "A member of a shared vault cannot promote tags to types." }, 403);
+    }
+    if (tagScope.allowed) return tagScopeForbidden(tagScope.raw ?? []);
+    try {
+      const res = await store.promoteTagToType(pName, { actor: writeCtx.actor, via: writeCtx.via });
+      return json(res);
+    } catch (err) {
+      const r = conflictResponse(err);
+      if (r) return r;
+      if ((err as { error_type?: string })?.error_type === "tag_kind") {
+        return json({ error: (err as Error).message, error_type: "tag_kind", field: (err as { field?: string }).field }, 422);
+      }
+      throw err;
+    }
+  }
+
+  // GET /tags (or /types) — list all, or get single detail
   if (req.method === "GET" && subpath === "") {
     const singleTag = parseQuery(url, "tag");
 
     if (singleTag) {
-      // Tag-scope: a tag-scoped token can only see tags reachable from its
-      // allowlist (root + descendants per the parent_names hierarchy).
-      // Anything else 404s — same "no leak" stance as note reads. This
-      // early-return means the vault#550 unknown-tag 404 below never even
-      // runs for a scope-excluded name — `did_you_mean` (which searches
-      // vault-wide) can't fire and leak an out-of-scope tag's existence.
       if (tagScope.allowed && !tagScope.allowed.has(singleTag)) {
         return json({ error: "Tag not found", error_type: "tag_not_found", tag: singleTag }, 404);
       }
-      const allTags = await store.listTags();
-      // T-641 K2: a pin that withholds skills takes them off the counts here too.
+      if (!isTypesSpace && tagSchemaOps.getTypeRecord(store.db, singleTag)) {
+        return json(
+          {
+            error: `"${singleTag}" is a type, not a plain tag. Read it at GET /api/types/${encodeURIComponent(singleTag)}.`,
+            error_type: "use_types_endpoint",
+            field: "tag",
+            hint: `use GET /api/types/${encodeURIComponent(singleTag)}`,
+          },
+          422,
+        );
+      }
+      const allTags = isTypesSpace ? await store.listTypes({ includeHidden: true }) : await store.listPlainTags();
       const listed = allTags.find((t) => t.name === singleTag);
       const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
-      const record = await store.getTagRecord(singleTag);
-      // vault#550 — a tag with no identity row AND no notes carrying it
-      // isn't a legitimate (if empty) tag; it's a typo or a tag from a
-      // different vault. Return a structured 404 instead of synthesizing
-      // an all-null 200. `did_you_mean` candidates are restricted to the
-      // caller's allowlist when scoped (defense in depth — this branch is
-      // normally unreachable for a scoped session per the early-return
-      // above, but stays scope-safe if that ever changes).
+      const record = isTypesSpace ? await store.getTagRecord(singleTag) : tagSchemaOps.getPlainTag(store.db, singleTag);
       if (!found && !record) {
         const candidates = tagScope.allowed
           ? allTags.filter((t) => tagScope.allowed!.has(t.name)).map((t) => t.name)
@@ -4275,7 +4355,7 @@ export async function handleTags(
         const suggestion = suggestSimilarTag(candidates, singleTag);
         return json(
           {
-            error: "Tag not found",
+            error: isTypesSpace ? "Type not found" : "Tag not found",
             error_type: "tag_not_found",
             tag: singleTag,
             ...(suggestion ? { did_you_mean: suggestion } : {}),
@@ -4283,41 +4363,71 @@ export async function handleTags(
           404,
         );
       }
+      if (!isTypesSpace) {
+        return json({
+          name: singleTag,
+          count: found?.count ?? 0,
+          description: record?.description ?? null,
+          created_at: record?.created_at ?? null,
+          updated_at: record?.updated_at ?? null,
+        });
+      }
+      const typeRec = record as tagSchemaOps.TagRecord | null;
       return json({
         name: singleTag,
+        origin: typeRec?.origin ?? (isBuiltinTypeName(singleTag) ? "builtin" : "user"),
+        hidden: typeRec?.hidden ?? isBuiltinTypeName(singleTag),
         count: found?.count ?? 0,
-        expanded_count: found?.expanded_count ?? 0,
-        description: record?.description ?? null,
-        fields: record?.fields ?? null,
-        relationships: record?.relationships ?? null,
-        parent_names: record?.parent_names ?? null,
-        created_at: record?.created_at ?? null,
-        updated_at: record?.updated_at ?? null,
+        expanded_count: (found as { expanded_count?: number } | undefined)?.expanded_count ?? 0,
+        description: typeRec?.description ?? null,
+        fields: typeRec?.fields ?? null,
+        relationships: typeRec?.relationships ?? null,
+        parent_names: typeRec?.parent_names ?? null,
+        created_at: typeRec?.created_at ?? null,
+        updated_at: typeRec?.updated_at ?? null,
       });
     }
 
-    const tags = await store.listTags();
-    const afterPrivate = tagScope.allowed
-      ? await scrubTagCountsForPrivateTags(store, tags.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
-      : tags;
-    const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
-    if (parseBool(parseQuery(url, "include_schema"), false)) {
-      const records = new Map(
-        (await store.listTagRecords()).map((r) => [r.tag, r] as const),
-      );
-      return json(filtered.map((t) => {
-        const r = records.get(t.name);
-        return {
-          ...t,
-          description: r?.description ?? null,
-          fields: r?.fields ?? null,
-          relationships: r?.relationships ?? null,
-          parent_names: r?.parent_names ?? null,
-          created_at: r?.created_at ?? null,
-          updated_at: r?.updated_at ?? null,
-        };
-      }));
+    if (isTypesSpace) {
+      const includeHidden = parseBool(parseQuery(url, "include_hidden"), false);
+      const onlyBuiltin = parseBool(parseQuery(url, "builtin"), false);
+      const onlyHidden = parseBool(parseQuery(url, "hidden"), false);
+      let types = await store.listTypes({ includeHidden: includeHidden || onlyBuiltin || onlyHidden });
+      if (onlyBuiltin) {
+        types = types.filter((t) => t.origin === "builtin" && BUILTIN_TYPES[t.name]?.audience === "builder");
+      } else if (onlyHidden) {
+        types = types.filter((t) => t.origin === "user" && t.hidden);
+      }
+      const afterPrivate = tagScope.allowed
+        ? await scrubTagCountsForPrivateTags(store, types.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
+        : types;
+      const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
+      if (parseBool(parseQuery(url, "include_schema"), false)) {
+        const records = new Map(
+          (await store.listTagRecords()).map((r) => [r.tag, r] as const),
+        );
+        return json(filtered.map((t) => {
+          const r = records.get(t.name);
+          return {
+            ...t,
+            description: r?.description ?? null,
+            fields: r?.fields ?? null,
+            relationships: r?.relationships ?? null,
+            parent_names: r?.parent_names ?? null,
+            created_at: r?.created_at ?? null,
+            updated_at: r?.updated_at ?? null,
+          };
+        }));
+      }
+      return json(filtered);
     }
+
+    // `/api/tags` returns plain tags only (Schema 34 §8.4).
+    const plainTags = await store.listPlainTags();
+    const afterPrivate = tagScope.allowed
+      ? await scrubTagCountsForPrivateTags(store, plainTags.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
+      : plainTags;
+    const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
     return json(filtered);
   }
 
@@ -4540,19 +4650,25 @@ export async function handleTags(
 
   // GET /tags/:name — single tag detail (full record)
   if (req.method === "GET") {
-    // Same "no leak" early-return as the `?tag=` form above — a
-    // scope-excluded name 404s before `did_you_mean` (vault-wide) can run.
     if (tagScope.allowed && !tagScope.allowed.has(tagName)) {
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: tagName }, 404);
     }
-    const allTags = await store.listTags();
+    if (!isTypesSpace && tagSchemaOps.getTypeRecord(store.db, tagName)) {
+      return json(
+        {
+          error: `"${tagName}" is a type, not a plain tag. Read it at GET /api/types/${encodeURIComponent(tagName)}.`,
+          error_type: "use_types_endpoint",
+          field: "tag",
+          hint: `use GET /api/types/${encodeURIComponent(tagName)}`,
+        },
+        422,
+      );
+    }
+    const allTags = isTypesSpace ? await store.listTypes({ includeHidden: true }) : await store.listPlainTags();
     // T-641 K2: a pin that withholds skills takes them off the counts here too.
     const listed = allTags.find((t) => t.name === tagName);
     const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
-    const record = await store.getTagRecord(tagName);
-    // vault#550 — see the `?tag=` form above for the rationale (no
-    // identity row + no memberships = not a real tag, not a legitimate
-    // empty one).
+    const record = isTypesSpace ? await store.getTagRecord(tagName) : tagSchemaOps.getPlainTag(store.db, tagName);
     if (!found && !record) {
       const candidates = tagScope.allowed
         ? allTags.filter((t) => tagScope.allowed!.has(t.name)).map((t) => t.name)
@@ -4560,7 +4676,7 @@ export async function handleTags(
       const suggestion = suggestSimilarTag(candidates, tagName);
       return json(
         {
-          error: "Tag not found",
+          error: isTypesSpace ? "Type not found" : "Tag not found",
           error_type: "tag_not_found",
           tag: tagName,
           ...(suggestion ? { did_you_mean: suggestion } : {}),
@@ -4568,16 +4684,28 @@ export async function handleTags(
         404,
       );
     }
+    if (!isTypesSpace) {
+      return json({
+        name: tagName,
+        count: found?.count ?? 0,
+        description: record?.description ?? null,
+        created_at: record?.created_at ?? null,
+        updated_at: record?.updated_at ?? null,
+      });
+    }
+    const typeRec = record as tagSchemaOps.TagRecord | null;
     return json({
       name: tagName,
+      origin: typeRec?.origin ?? (isBuiltinTypeName(tagName) ? "builtin" : "user"),
+      hidden: typeRec?.hidden ?? isBuiltinTypeName(tagName),
       count: found?.count ?? 0,
-      expanded_count: found?.expanded_count ?? 0,
-      description: record?.description ?? null,
-      fields: record?.fields ?? null,
-      relationships: record?.relationships ?? null,
-      parent_names: record?.parent_names ?? null,
-      created_at: record?.created_at ?? null,
-      updated_at: record?.updated_at ?? null,
+      expanded_count: (found as { expanded_count?: number } | undefined)?.expanded_count ?? 0,
+      description: typeRec?.description ?? null,
+      fields: typeRec?.fields ?? null,
+      relationships: typeRec?.relationships ?? null,
+      parent_names: typeRec?.parent_names ?? null,
+      created_at: typeRec?.created_at ?? null,
+      updated_at: typeRec?.updated_at ?? null,
     });
   }
 
@@ -4603,17 +4731,47 @@ export async function handleTags(
       fields?: Record<string, unknown> | null;
       relationships?: Record<string, unknown> | null;
       parent_names?: unknown;
-      /**
-       * When true, `fields` is treated as the FULL intended field map for the
-       * tag — fields absent from the payload are DROPPED (a replace, not a
-       * merge). Default false preserves the historical partial-update merge
-       * the MCP `update-tag` tool relies on (omitted keys preserved). The
-       * Schema editor (vault#283) sends the full map + `replace_fields: true`
-       * so removing a field row actually deletes the field. See
-       * docs/contracts/tag-data-model.md.
-       */
+      hidden?: unknown;
       replace_fields?: unknown;
     };
+    if (!isTypesSpace) {
+      if (isBuiltinTypeName(putTagName)) {
+        const err = new BuiltinTypeLockedError(putTagName);
+        return json({ error: "Forbidden", error_type: err.code, message: err.message }, 403);
+      }
+      if (body.fields !== undefined || body.parent_names !== undefined || body.relationships !== undefined) {
+        return json(
+          {
+            error: `Plain tags take only a description; define fields, parents or relationships on a type via PUT /api/types/${encodeURIComponent(putTagName)}.`,
+            error_type: "use_types_endpoint",
+            field: body.fields !== undefined ? "fields" : body.parent_names !== undefined ? "parent_names" : "relationships",
+            hint: `use PUT /api/types/${encodeURIComponent(putTagName)}`,
+          },
+          422,
+        );
+      }
+      if (tagSchemaOps.getTypeRecord(store.db, putTagName)) {
+        return json(
+          {
+            error: `"${putTagName}" is a type, not a plain tag. Update it via PUT /api/types/${encodeURIComponent(putTagName)}.`,
+            error_type: "use_types_endpoint",
+            field: "tag",
+            hint: `use PUT /api/types/${encodeURIComponent(putTagName)}`,
+          },
+          422,
+        );
+      }
+      try {
+        const plain = tagSchemaOps.upsertPlainTag(store.db, putTagName, {
+          ...(body.description !== undefined ? { description: body.description } : {}),
+        });
+        return json(plain);
+      } catch (err) {
+        const r = conflictResponse(err);
+        if (r) return r;
+        throw err;
+      }
+    }
     const replaceFields = body.replace_fields === true;
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
     // credential without admin reaches this only on `/api/types/:name` (routing.ts), and may make only what write may:
@@ -4737,10 +4895,9 @@ export async function handleTags(
       // bundle — REST's established single-violation `400
       // invalid_indexed_field` contract for those two is unchanged
       // (vault#478; see `collectCrossTagFieldViolations`'s doc comment).
-      const fieldViolations = tagSchemaOps.collectCrossTagFieldViolations(
-        store.db,
-        putTagName,
-        incomingFields,
+      const fieldViolations = (isBuiltinTypeName(putTagName)
+        ? []
+        : tagSchemaOps.collectCrossTagFieldViolations(store.db, putTagName, incomingFields)
       ).concat(tagSchemaOps.collectOwnFieldDefaultAndTypeViolations(incomingFields));
       if (fieldViolations.length > 0) {
         // Tag-scope scrub (vault#554 auth-and-scope fold): the write is
@@ -4791,10 +4948,15 @@ export async function handleTags(
         ...(fieldsPatch !== undefined ? { fields: fieldsPatch } : {}),
         ...(relationshipsPatch !== undefined ? { relationships: relationshipsPatch } : {}),
         ...(parentNamesPatch !== undefined ? { parent_names: parentNamesPatch } : {}),
-        ...((body as { kind?: "type" | "tag" }).kind !== undefined ? { kind: (body as { kind?: "type" | "tag" }).kind } : {}),
+        ...((body as { kind?: "type" | "tag" }).kind !== undefined
+          ? { kind: (body as { kind?: "type" | "tag" }).kind }
+          : isTypesSpace ? { kind: "type" as const } : {}),
+        ...(typeof body.hidden === "boolean" ? { hidden: body.hidden } : {}),
       });
       stampTypeCreator(store.db, putTagName, typeWriter, typeWasUndefined);
     } catch (err) {
+      const locked = conflictResponse(err);
+      if (locked) return locked;
       if ((err as { error_type?: string })?.error_type === "tag_kind") {
         return Response.json({ error: (err as Error).message, error_type: "tag_kind", field: (err as { field?: string }).field }, { status: 422 });
       }
@@ -4901,11 +5063,35 @@ export async function handleTags(
     // (vault#552). Query params, not a DELETE body, so the flag is visible
     // in access logs and works with any HTTP client without body support.
     // Scope gap 6: deleting a name a key, private_tags or the published tag uses.
+    if (!isTypesSpace && tagSchemaOps.getTypeRecord(store.db, tagName)) {
+      if (isBuiltinTypeName(tagName)) {
+        const err = new BuiltinTypeLockedError(tagName);
+        return json({ error: "Forbidden", error_type: err.code, message: err.message }, 403);
+      }
+      return json(
+        {
+          error: `"${tagName}" is a type, not a plain tag. Delete it via DELETE /api/types/${encodeURIComponent(tagName)}.`,
+          error_type: "use_types_endpoint",
+          field: "tag",
+          hint: `use DELETE /api/types/${encodeURIComponent(tagName)}`,
+        },
+        422,
+      );
+    }
     const deleteRefusal = tagChangeGuard(store, url, { kind: "delete", tag: tagName }, tagScope, writeCtx.typeWriteOnly === true);
     if (deleteRefusal) return deleteRefusal;
     const cascade = parseBool(parseQuery(url, "cascade"), false);
     const detach = parseBool(parseQuery(url, "detach"), false);
-    const result = await store.deleteTag(tagName, { cascade, detach });
+    let result;
+    try {
+      result = isTypesSpace
+        ? await store.deleteTag(tagName, { cascade, detach })
+        : await store.deletePlainTag(tagName);
+    } catch (err) {
+      const locked = conflictResponse(err);
+      if (locked) return locked;
+      throw err;
+    }
     if ("error" in result) {
       // Referential-integrity refusal (vault#552). Scope-scrub the
       // referencing tag names for a tag-scoped caller — the delete is
@@ -5023,6 +5209,7 @@ function resolveAutoTranscribeEnabled(vaultConfig: VaultConfigLike): boolean {
 function vaultResponse(vaultConfig: VaultConfigLike, isAdmin = false): Record<string, unknown> {
   return {
     name: vaultConfig.name,
+    schema_version: SCHEMA_VERSION,
     description: servedDescription(vaultConfig.name, vaultConfig.description) ?? null,
     config: {
       audio_retention: vaultConfig.audio_retention ?? "keep",
@@ -6302,6 +6489,11 @@ function foldRestTypes(
 ): unknown | Response {
   if (!body || typeof body !== "object") return body;
   try {
+    // Schema 34 (§5.1): old `parachute-…` names in tags are translated (warned in the reply), other reserved names
+    // and absent old plain platform words refused with the fix.
+    const nameWarnings: LegacyNameWarning[] = [];
+    body = translateTagNames(db, body as Record<string, unknown>, mode, nameWarnings);
+    if (nameWarnings.length) NAME_WARNINGS.set(req, nameWarnings);
     const merged = mergeTypesIntoTags(body as Record<string, unknown>, mode);
     const notes = Array.isArray(merged.notes) ? (merged.notes as Record<string, unknown>[]).map((i) => mergeTypesIntoTags(i, mode)) : null;
     // For a tag-scoped caller, a type outside its scope makes no record and reveals no kind: only the merge goes
@@ -6320,9 +6512,22 @@ function foldRestTypes(
     }
     return prepared.params;
   } catch (err) {
-    if ((err as { error_type?: string })?.error_type !== "tag_kind") throw err;
-    return Response.json({ error: (err as Error).message, error_type: "tag_kind", field: "types", hint: (err as { hint?: string }).hint }, { status: 422 });
+    const et = (err as { error_type?: string })?.error_type;
+    if (et !== "tag_kind" && et !== "old_platform_name" && et !== "reserved_namespace") throw err;
+    return Response.json({ error: (err as Error).message, error_type: et, field: (err as { field?: string }).field ?? "types", hint: (err as { hint?: string }).hint }, { status: 422 });
   }
+}
+
+/** Name warnings a REST write earned (old `parachute-…` names translated, §5.1), added to its reply. */
+const NAME_WARNINGS = new WeakMap<Request, LegacyNameWarning[]>();
+
+async function withNameWarnings(req: Request, res: Response): Promise<Response> {
+  const warnings = NAME_WARNINGS.get(req);
+  if (!warnings || res.status >= 300 || !(res.headers.get("content-type") ?? "").includes("application/json")) return res;
+  const body = attachNameWarnings(await res.json(), warnings);
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  return new Response(JSON.stringify(body), { status: res.status, headers });
 }
 
 /** Types a REST write named, marked once it succeeded (T-318 §8a). */

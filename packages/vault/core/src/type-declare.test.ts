@@ -60,8 +60,7 @@ describe("fields from a type's records", () => {
     // an unstamped caller (a box's own local session) reads only what nobody stamped
     expect(fieldsFromRecords(store.db, "book", { by: null })).toEqual({ imported: { type: "string" } });
     // and declareFieldsOfNewTypes passes the writer through
-    await store.upsertTagRecord("book", {});
-    store.db.prepare("UPDATE tags SET kind = 'type' WHERE name = 'book'").run();
+    await store.upsertTagRecord("book", { kind: "type" });
     const declared = await store.declareFieldsOfNewTypes(["book"], { by: "ada", via: "mcp" });
     expect(declared).toEqual([{ type: "book", fields: { author: "string", imported: "string" } }]);
   });
@@ -78,9 +77,12 @@ describe("fields from a type's records", () => {
 describe("a name the vault keeps declares nothing from records", () => {
   it("guide, guide/x, applet/x, parachute-x stay as they are; a person's bare type declares", async () => {
     const store = new SqliteStore(new Database(":memory:"));
-    for (const name of ["guide", "guide/howto", "GUIDE/x", "applet/x", "parachute-x", "book"]) {
+    for (const name of ["guide", "guide/howto", "GUIDE/x", "applet/x", "book"]) {
       await store.upsertTagRecord(name, { kind: "type" });
       expect(declaresFromRecords(store.db, name), name).toBe(name === "book");
     }
+    // Schema 34 (§5.1): parachute* is in the reserved namespace and cannot be created as a user type.
+    await expect(store.upsertTagRecord("parachute-x", { kind: "type" })).rejects.toMatchObject({ error_type: "reserved_namespace" });
+    expect(declaresFromRecords(store.db, "parachute-x")).toBe(false);
   });
 });

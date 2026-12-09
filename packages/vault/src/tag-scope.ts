@@ -26,6 +26,7 @@ import { ParentCycleError } from "../core/src/tag-schemas.ts";
 import { IndexedFieldError, IndexedFieldLimitError } from "../core/src/indexed-fields.ts";
 import { getTagExpansion, stripTagHash } from "../core/src/tag-hierarchy.ts";
 import { isSkillTypeName } from "../core/src/skills.ts";
+import { BUILTINS, LEGACY_SCOPE_ALIASES } from "../core/src/builtin-types.ts";
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../core/src/skills-rev.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
 import { readPrivateTagsConfig } from "./config.ts";
@@ -92,6 +93,19 @@ function warnFailClosed(vault: string, reason: string): void {
  * (vault.yaml, vault#766), resolved from the store's vault name. Pass it
  * explicitly to override (tests, stores not opened via `getVaultStore`).
  */
+function expandLegacyScopeAliases(names: string[], opts?: { expandParachuteRoot?: boolean }): string[] {
+  const out = new Set<string>();
+  for (const raw of names) {
+    out.add(raw);
+    const alias = LEGACY_SCOPE_ALIASES[raw];
+    if (alias) out.add(alias);
+    if (opts?.expandParachuteRoot && raw === "parachute") {
+      for (const b of BUILTINS) out.add(b.type);
+    }
+  }
+  return [...out];
+}
+
 export async function expandTokenTagScope(
   store: Store,
   scoped_tags: string[] | null,
@@ -100,27 +114,29 @@ export async function expandTokenTagScope(
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = privateTags ?? resolvePrivateTagsOrNull(store);
   if (priv === null) return deniedScope();
-  return buildScope(scoped_tags, priv, await store.expandTagsWithDescendants(scoped_tags), priv.length > 0 ? await store.expandTagsWithDescendants(priv) : new Set());
+  const aliasedScoped = expandLegacyScopeAliases(scoped_tags);
+  const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
+  return buildScope(
+    aliasedScoped,
+    aliasedPriv,
+    await store.expandTagsWithDescendants(aliasedScoped),
+    aliasedPriv.length > 0 ? await store.expandTagsWithDescendants(aliasedPriv) : new Set(),
+  );
 }
 
-/**
- * `expandTokenTagScope` read synchronously from the store's cached tag
- * hierarchy and the vault's current `private_tags` (scope gap 7). For a
- * caller that must re-read the scope as it is NOW inside synchronous code: a
- * live subscription re-expands it on every event, so a sub-tag declared or
- * re-parented after the socket subscribed is seen, or dropped, at once.
- */
 export function expandTokenTagScopeNow(store: Store, scoped_tags: string[] | null): TagScopeSet | null {
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = resolvePrivateTagsOrNull(store);
   if (priv === null) return deniedScope();
+  const aliasedScoped = expandLegacyScopeAliases(scoped_tags);
+  const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
   const hierarchy = store.getTagHierarchy();
   const expand = (tags: string[]) => {
     const out = new Set<string>();
     for (const t of tags) for (const x of getTagExpansion(hierarchy, t, "subtypes")) out.add(x);
     return out;
   };
-  return buildScope(scoped_tags, priv, expand(scoped_tags), expand(priv));
+  return buildScope(aliasedScoped, aliasedPriv, expand(aliasedScoped), expand(aliasedPriv));
 }
 
 function resolvePrivateTagsOrNull(store: Store): string[] | null {
@@ -184,7 +200,7 @@ export function scopeDeniesAll(allowed: Set<string> | null): boolean {
 export function deniedTagNamesInUse(store: Store, allowed: Set<string> | null): string[] {
   if (!(allowed instanceof TagScopeSet)) return [];
   if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) return [];
-  const rows = store.db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[];
+  const rows = store.db.prepare("SELECT DISTINCT name AS tag_name FROM record_names").all() as { tag_name: string }[];
   return rows.map((r) => r.tag_name).filter((t) => tagDeniedByPrivateTags(t, allowed));
 }
 
@@ -221,7 +237,7 @@ export function scopedCountFilter(
   const roots = allowed instanceof TagScopeSet ? allowed.scopedRoots : [];
   const tagFilter = new Set(allowed);
   const excludeTags: string[] = [];
-  const rows = store.db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[];
+  const rows = store.db.prepare("SELECT DISTINCT name AS tag_name FROM record_names").all() as { tag_name: string }[];
   for (const { tag_name: t } of rows) {
     const root = t.split("/")[0];
     if (root && roots.includes(root)) tagFilter.add(t);
@@ -262,7 +278,7 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
 ): Promise<T[]> {
   if (!(allowed instanceof TagScopeSet)) return tags;
   if (allowed.privateTags.size === 0 && allowed.privateRoots.length === 0) return tags;
-  const rows = store.db.prepare("SELECT note_id, tag_name FROM note_tags").all() as { note_id: string; tag_name: string }[];
+  const rows = store.db.prepare("SELECT note_id, name AS tag_name FROM record_names").all() as { note_id: string; tag_name: string }[];
   const byNote = new Map<string, string[]>();
   for (const r of rows) {
     const l = byNote.get(r.note_id);
@@ -1016,7 +1032,7 @@ export async function scrubTagCountsForHiddenSkills<T extends { name: string; co
   // Only the skill records' own rows: a few, where every row of the vault would be many.
   const ph = [...skillSet].map(() => "?").join(", ");
   const rows = store.db
-    .prepare(`SELECT note_id, tag_name FROM note_tags WHERE note_id IN (SELECT note_id FROM note_tags WHERE tag_name IN (${ph}))`)
+    .prepare(`SELECT note_id, name AS tag_name FROM record_names WHERE note_id IN (SELECT note_id FROM record_types WHERE type_name IN (${ph}))`)
     .all(...skillSet) as { note_id: string; tag_name: string }[];
   const byNote = new Map<string, string[]>();
   for (const r of rows) {
@@ -1056,7 +1072,10 @@ export function doctorScopeWithSkillsPin(
   if (allowed === null && !hidden) return null;
   const noteTagsInScope = doctorNoteTagsPredicateWithSkillsPin(db, allowed, rawRoots, skillsPin)!;
   if (!hidden) return { allowedTags: allowed!, noteTagsInScope };
-  const names = allowed ?? new Set((db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name));
+  const names = allowed ?? new Set([
+    ...(db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
+    ...(db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+  ]);
   const kept = new Set([...names].filter((t) => !isSkillTypeName(db, t)));
   return { allowedTags: kept, noteTagsInScope };
 }

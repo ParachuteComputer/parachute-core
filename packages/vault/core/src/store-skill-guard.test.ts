@@ -15,6 +15,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunSqliteStore } from "./store.ts";
 import { SkillWriteError } from "./skills.ts";
+import { BuiltinTypeLockedError } from "./builtin-types.ts";
 import { importObsidianNotes } from "./obsidian.ts";
 import { exportVaultToDir, importPortableVault } from "./portable-md.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -38,20 +39,20 @@ async function expectSkillError(p: Promise<unknown>): Promise<void> {
 }
 
 describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
-  test("createNote / createNoteRaw / createNotes refuse skill & subtype tags for caller-may-not, allow caller-may & owner-below-door", async () => {
+  test("createNote / createNoteRaw / createNotes refuse parachute/skill for caller-may-not, allow caller-may & owner-below-door; subtypes of parachute/skill are locked", async () => {
     const store = freshStore();
-    await store.upsertTagRecord("playbook", { parent_names: ["skill"] });
+    // Schema 34 (§5.4): built-in parachute/skill cannot have subtypes.
+    await expect(store.upsertTagRecord("playbook", { parent_names: ["parachute/skill"] })).rejects.toThrow(BuiltinTypeLockedError);
 
-    // Refused for caller-may-not (skill, #Skill, subtype)
-    await expectSkillError(store.createNote("evil", { path: "Skills/a", tags: ["skill"], skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.createNote("evil", { path: "Skills/b", tags: ["#Skill"], skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.createNote("evil", { path: "Skills/c", tags: ["playbook"], skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.createNoteRaw("evil", { path: "Skills/d", tags: ["skill"], skillAuthority: "caller-may-not" }));
+    // Refused for caller-may-not (parachute/skill, #Parachute/Skill)
+    await expectSkillError(store.createNote("evil", { path: "Skills/a", tags: ["parachute/skill"], skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.createNote("evil", { path: "Skills/b", tags: ["#Parachute/Skill"], skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.createNoteRaw("evil", { path: "Skills/d", tags: ["parachute/skill"], skillAuthority: "caller-may-not" }));
     await expectSkillError(
       store.createNotes(
         [
           { path: "Notes/ok", content: "ok" },
-          { path: "Skills/bad", content: "bad", tags: ["playbook"] },
+          { path: "Skills/bad", content: "bad", tags: ["parachute/skill"] },
         ],
         { skillAuthority: "caller-may-not" },
       ),
@@ -60,22 +61,22 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
     expect(await store.getNoteByPath("Notes/ok")).toBeNull();
 
     // Untyped runtime caller omitting opts fails closed on skills.
-    await expectSkillError((store as any).createNote("evil", { path: "Skills/u", tags: ["skill"] }));
+    await expectSkillError((store as any).createNote("evil", { path: "Skills/u", tags: ["parachute/skill"] }));
 
     // Allowed for caller-may and owner-below-door.
-    const adminSkill = await store.createNote("ok", { path: "Skills/admin", tags: ["skill"], skillAuthority: "caller-may" });
-    expect(adminSkill.tags).toContain("skill");
-    const ownerSkill = await store.createNote("ok", { path: "Skills/owner", tags: ["playbook"], skillAuthority: "owner-below-door" });
-    expect(ownerSkill.tags).toContain("playbook");
-    const rawSkill = await store.createNoteRaw("raw", { path: "Skills/raw", tags: ["skill"], skillAuthority: "owner-below-door" });
-    expect(rawSkill.tags).toContain("skill");
-    const bulkSkills = await store.createNotes([{ path: "Skills/bulk", content: "bulk", tags: ["skill"] }], { skillAuthority: "owner-below-door" });
+    const adminSkill = await store.createNote("ok", { path: "Skills/admin", tags: ["parachute/skill"], skillAuthority: "caller-may" });
+    expect(adminSkill.tags).toContain("parachute/skill");
+    const ownerSkill = await store.createNote("ok", { path: "Skills/owner", tags: ["parachute/skill"], skillAuthority: "owner-below-door" });
+    expect(ownerSkill.tags).toContain("parachute/skill");
+    const rawSkill = await store.createNoteRaw("raw", { path: "Skills/raw", tags: ["parachute/skill"], skillAuthority: "owner-below-door" });
+    expect(rawSkill.tags).toContain("parachute/skill");
+    const bulkSkills = await store.createNotes([{ path: "Skills/bulk", content: "bulk", tags: ["parachute/skill"] }], { skillAuthority: "owner-below-door" });
     expect(bulkSkills).toHaveLength(1);
   });
 
   test("updateNote / restoreNoteTimestamps / restoreNoteVersion enforce skillAuthority", async () => {
     const store = freshStore();
-    const skill = await store.createNote("v1", { path: "Skills/s", tags: ["skill"], skillAuthority: "caller-may" });
+    const skill = await store.createNote("v1", { path: "Skills/s", tags: ["parachute/skill"], skillAuthority: "caller-may" });
     const v2 = await store.updateNote(skill.id, { content: "v2", skillAuthority: "caller-may" });
 
     await expectSkillError(store.updateNote(skill.id, { content: "hijacked", skillAuthority: "caller-may-not" }));
@@ -92,7 +93,7 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
 
   test("deleteNote / forgetNote / eraseNoteHistory enforce skillAuthority (including deleted history)", async () => {
     const store = freshStore();
-    const skill = await store.createNote("v1", { path: "Skills/del", tags: ["skill"], skillAuthority: "caller-may" });
+    const skill = await store.createNote("v1", { path: "Skills/del", tags: ["parachute/skill"], skillAuthority: "caller-may" });
     await store.updateNote(skill.id, { content: "v2", skillAuthority: "caller-may" });
 
     await expectSkillError(store.deleteNote(skill.id, { skillAuthority: "caller-may-not" }));
@@ -114,24 +115,22 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
 
   test("tagNote / untagNote / batchTag / batchUntag enforce skillAuthority", async () => {
     const store = freshStore();
-    await store.upsertTagRecord("playbook", { parent_names: ["skill"] });
-    const skill = await store.createNote("rules", { path: "Skills/t", tags: ["skill", "extra"], skillAuthority: "caller-may" });
+    const skill = await store.createNote("rules", { path: "Skills/t", tags: ["parachute/skill", "extra"], skillAuthority: "caller-may" });
     const plain = await store.createNote("notes", { path: "Notes/p", tags: ["draft"], skillAuthority: "caller-may-not" });
 
-    // Promoting plain to skill / #Skill / subtype refused
-    await expectSkillError(store.tagNote(plain.id, ["skill"], { skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.tagNote(plain.id, ["#Skill"], { skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.tagNote(plain.id, ["playbook"], { skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.batchTag([plain.id], ["skill"], { skillAuthority: "caller-may-not" }));
+    // Promoting plain to parachute/skill / #Parachute/Skill refused
+    await expectSkillError(store.tagNote(plain.id, ["parachute/skill"], { skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.tagNote(plain.id, ["#Parachute/Skill"], { skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.batchTag([plain.id], ["parachute/skill"], { skillAuthority: "caller-may-not" }));
 
     // Adding or removing ANY tag on an existing skill refused
     await expectSkillError(store.tagNote(skill.id, ["other"], { skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.untagNote(skill.id, ["skill"], { skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.untagNote(skill.id, ["parachute/skill"], { skillAuthority: "caller-may-not" }));
     await expectSkillError(store.untagNote(skill.id, ["extra"], { skillAuthority: "caller-may-not" }));
     await expectSkillError(store.batchTag([plain.id, skill.id], ["other"], { skillAuthority: "caller-may-not" }));
-    await expectSkillError(store.batchUntag([plain.id, skill.id], ["skill"], { skillAuthority: "caller-may-not" }));
+    await expectSkillError(store.batchUntag([plain.id, skill.id], ["parachute/skill"], { skillAuthority: "caller-may-not" }));
 
-    expect((await store.getNote(skill.id))!.tags).toEqual(expect.arrayContaining(["skill", "extra"]));
+    expect((await store.getNote(skill.id))!.tags).toEqual(expect.arrayContaining(["parachute/skill", "extra"]));
     expect((await store.getNote(plain.id))!.tags).toEqual(["draft"]);
 
     // Ordinary tag operations on plain notes still work for caller-may-not
@@ -141,12 +140,12 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
 
     // Admin can tag/untag skills
     await store.untagNote(skill.id, ["extra"], { skillAuthority: "caller-may" });
-    expect((await store.getNote(skill.id))!.tags).toEqual(["skill"]);
+    expect((await store.getNote(skill.id))!.tags).toEqual(["parachute/skill"]);
   });
 
   test("addAttachment / deleteAttachment / setAttachmentMetadata enforce skillAuthority", async () => {
     const store = freshStore();
-    const skill = await store.createNote("rules", { path: "Skills/att", tags: ["skill"], skillAuthority: "caller-may" });
+    const skill = await store.createNote("rules", { path: "Skills/att", tags: ["parachute/skill"], skillAuthority: "caller-may" });
     const adminAtt = await store.addAttachment(skill.id, "2026/a.txt", "text/plain", { size: 5 }, { skillAuthority: "caller-may" });
 
     await expectSkillError(store.addAttachment(skill.id, "2026/evil.webm", "audio/webm", { transcribe_status: "pending" }, { skillAuthority: "caller-may-not" }));
@@ -166,7 +165,7 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
     const src = freshStore();
     await src.createNote("Imported skill body.", {
       path: "Skills/imported",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Imported via portable-md." },
       skillAuthority: "owner-below-door",
     });
@@ -178,7 +177,7 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
       const stats = await importPortableVault(dest, { inDir: dir });
       expect(stats.notes_created).toBe(1);
       const imported = await dest.getNoteByPath("Skills/imported");
-      expect(imported?.tags).toContain("skill");
+      expect(imported?.tags).toContain("parachute/skill");
       expect(imported?.content.trim()).toBe("Imported skill body.");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -187,9 +186,9 @@ describe("Store-level skillAuthority enforcement (T-641 K0)", () => {
     // Legacy Obsidian importer also imports skills via owner-below-door
     const obsStore = freshStore();
     const obs = await importObsidianNotes(obsStore, [
-      { path: "Skills/from-obsidian", content: "Obsidian skill.", tags: ["skill"], frontmatter: { description: "Obsidian." } },
+      { path: "Skills/from-obsidian", content: "Obsidian skill.", tags: ["parachute/skill"], frontmatter: { description: "Obsidian." } },
     ]);
     expect(obs.imported).toBe(1);
-    expect((await obsStore.getNoteByPath("Skills/from-obsidian"))?.tags).toContain("skill");
+    expect((await obsStore.getNoteByPath("Skills/from-obsidian"))?.tags).toContain("parachute/skill");
   });
 });

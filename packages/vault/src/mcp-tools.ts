@@ -5,6 +5,8 @@
  * tools operate on that vault and vault-info picks up its config directly.
  */
 
+import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { isShellClaimRequired } from "./hub-jwt.ts";
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
@@ -438,6 +440,15 @@ export function generateScopedMcpTools(
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
     // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
     maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
+    standing: {
+      admin: !auth || hasScopeForVault(auth.scopes, vaultName, "admin"),
+      scoped,
+      member: auth?.member === true,
+      shell: !auth || auth.shell === true,
+      requireShellClaim: isShellClaimRequired(),
+      actor: writeContext?.actor ?? null,
+      via: writeContext?.via ?? null,
+    },
     ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
@@ -1035,6 +1046,19 @@ function applyTagScopeWrappers(
         : result;
       return await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
     }
+    // Schema 34 `list-types` envelope: `{ types: [...], also: { tags, hidden } }`.
+    if (result && typeof result === "object" && Array.isArray((result as any).types)) {
+      const list = (result as any).types as any[];
+      const afterScope = allowed
+        ? await scrubTagCountsForPrivateTags(store, list.filter((t: any) => allowed.has(t.name)), allowed)
+        : list;
+      const afterSkills = await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
+      return {
+        ...(result as Record<string, unknown>),
+        types: afterSkills,
+        ...(allowed ? { also: { tags: 0, hidden: 0 } } : {}),
+      };
+    }
     // T-641 K2: one tag's detail carries counts too; a pin that withholds skills takes them off.
     if (skillsPin && result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
       const [scrubbed] = await scrubTagCountsForHiddenSkills(store, [result as any], skillsPin, allowed);
@@ -1415,7 +1439,12 @@ function overrideVaultInfo(
 
     const result: Record<string, unknown> = {
       name: config.name,
+      schema_version: SCHEMA_VERSION,
       description: servedDescription(config.name, config.description) ?? null,
+      record: {
+        system: ["id", "path", "extension", "created_at", "updated_at", "created_by", "updated_by"],
+        built_in: ["types", "tags", "body", "links", "files"],
+      },
       coordinates: {
         name: config.name,
         base_url: coords.hubOriginKnown ? `${coordBase}/vault/${config.name}` : null,

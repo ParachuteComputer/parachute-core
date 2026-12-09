@@ -66,7 +66,7 @@ import {
   vaultScopeName,
 } from "./scope-explanations.ts";
 import { getUserById, resolveUser } from "./users.ts";
-import { bearerPermissionsProblem, carriedPermissions, ENFORCED_PERMISSION_KEYS, HUB_SET_PERMISSION_KEYS, scopedAdminProblem, scopedTagsWiderThanMinter, skillsPinProblem, skillsPinWiderThanMinter, unknownPermissionKeys } from "./permissions-claim.ts";
+import { bearerPermissionsProblem, carriedPermissions, ENFORCED_PERMISSION_KEYS, HUB_SET_PERMISSION_KEYS, scopedAdminProblem, scopedBuiltinProblem, scopedTagsWiderThanMinter, skillsPinProblem, skillsPinWiderThanMinter, unknownPermissionKeys } from "./permissions-claim.ts";
 import { KEY_NAME_RE, ownerOf } from "./keys.ts";
 
 // Re-export `canGrant` so existing importers (and the symmetric revoke path)
@@ -482,6 +482,9 @@ export async function handleApiMintToken(req: Request, deps: ApiMintTokenDeps): 
     // Scope gap 4: a tag limit narrows read and write, never admin.
     const scopedAdmin = scopedAdminProblem(scopes, permissionsClaim);
     if (scopedAdmin !== null) return jsonError(400, "invalid_scope", scopedAdmin);
+    // Schema 34 (T-643 §2.4): scoped keys cannot name root `parachute` or shell/trust built-ins.
+    const scopedBuiltin = scopedBuiltinProblem(permissionsClaim);
+    if (scopedBuiltin !== null) return jsonError(400, "invalid_scope", scopedBuiltin);
     const badSkillsPin = skillsPinProblem(permissionsClaim, scopes);
     if (badSkillsPin !== null) return jsonError(400, "invalid_request", badSkillsPin);
     permissionsCanonical = JSON.stringify(permissionsClaim);
@@ -568,6 +571,7 @@ export async function handleApiMintToken(req: Request, deps: ApiMintTokenDeps): 
   const minted = await signAccessToken(deps.db, {
     sub: jwtSub,
     scopes,
+    shell: false,
     audience,
     clientId: API_MINT_TOKEN_CLIENT_ID,
     issuer: deps.issuer,

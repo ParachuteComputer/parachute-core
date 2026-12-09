@@ -16,21 +16,22 @@ import type { AuthResult } from "./auth.ts";
 import { appletAdvice, appletProblems, appletWarning } from "../core/src/applet-record.ts";
 import { openingApplets } from "../core/src/app-links.ts";
 
-const record = (applet: unknown, more: Record<string, unknown> = {}) => ({ tags: ["applet"], extension: "tsx", content: "export default () => null;", metadata: { applet } as Record<string, unknown>, ...more });
+// Schema 34 (spec §4.3): a `parachute/applet` carries its manifest's keys flat in `fields`, `id` renamed `slug`.
+const record = (manifest: unknown, more: Record<string, unknown> = {}) => ({ tags: ["parachute/applet"], extension: "tsx", content: "export default () => null;", metadata: manifest as Record<string, unknown>, ...more });
 
 describe("applet_manifest: a manifest the app runs is never warned about", () => {
   test.each([
-    ["no access (an applet that reads no folder)", { contract: 2, id: "notes", name: "Notes", glyph: "¶", note: "every vault's newest notes" }],
-    ["an empty access", { contract: 2, id: "calendar", name: "Calendar", access: [] }],
-    ["one folder", { contract: 2, id: "today", name: "Today", access: [{ vault: "here", allow: [{ path: "Journal/", verbs: ["read", "create"] }] }] }],
+    ["no access (an applet that reads no folder)", { contract: 2, slug: "notes", name: "Notes", glyph: "¶", note: "every vault's newest notes" }],
+    ["an empty access", { contract: 2, slug: "calendar", name: "Calendar", access: [] }],
+    ["one folder", { contract: 2, slug: "today", name: "Today", access: [{ vault: "here", allow: [{ path: "Journal/", verbs: ["read", "create"] }] }] }],
     ["several folders and every optional key", {
-      contract: 2, id: "people", name: "People", glyph: "☺", note: "your contacts", reach: ["voice"],
+      contract: 2, slug: "people", name: "People", glyph: "☺", note: "your contacts", reach: ["voice"],
       access: [{ vault: "here", allow: [{ path: "People/", verbs: ["read", "create", "update"] }, { path: "Meetings/", verbs: ["read"] }] }],
       search: [{ what: "people", vault: "here", path: "People/" }], screens: [{ id: "home", name: "People" }],
     }],
-    ["a name of 40 characters that are two code units each", { contract: 2, id: "seeds", name: "🌱".repeat(40) }],
-    ["a name with spaces around it", { contract: 2, id: "seeds", name: `${"A".repeat(38)}    ` }],
-    ["verbs in any order", { contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["update", "read"] }] }] }],
+    ["a name of 40 characters that are two code units each", { contract: 2, slug: "seeds", name: "🌱".repeat(40) }],
+    ["a name with spaces around it", { contract: 2, slug: "seeds", name: `${"A".repeat(38)}    ` }],
+    ["verbs in any order", { contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["update", "read"] }] }] }],
   ])("%s", (_what, manifest) => {
     expect(appletProblems(record(manifest))).toEqual([]);
     expect(appletWarning(record(manifest))).toBeNull();
@@ -39,7 +40,7 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
   // T-476 appletkit: in two eval runs, Haiku sent 1 applet in 20 with its code escaped twice (the body as stored
   // began `import … from \"react\";\nimport …`, one line). The door took it silently and the app couldn't compile it.
   test("code that arrived escaped twice is named; real code that holds \\n in a string is not", () => {
-    const m = { contract: 2, id: "week", name: "Week" };
+    const m = { contract: 2, slug: "week", name: "Week" };
     const twice = 'import { useState } from \\"react\\";\\nimport { Page } from \\"parachute\\";\\n\\nexport default function Week() { return <Page title=\\"Week\\" />; }';
     expect(twice).not.toContain("\n");
     expect(appletProblems(record(m, { content: twice })).join(" | ")).toMatch(/escaped twice[\s\S]*real line breaks/);
@@ -52,54 +53,56 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     expect(appletProblems(record(m, { extension: "html", content: "<p>a\\nimport b</p>" }))).toEqual([]);
     // a minified bundle is one line and may hold the two characters in a regular expression or a string: left alone
     expect(appletProblems(record(m, { content: 'import{a}from"react";const r=/\\nexport\\b/,s="x\\nimport y";export default function A(){return null}' }))).toEqual([]);
-    // the advice about sending the whole manifest is given only when the manifest is what's wrong
-    expect(appletWarning(record(m, { content: twice }))?.message).not.toMatch(/whole `applet` object/);
-    expect(appletWarning(record({ contract: 2, id: "week" }))?.message).toMatch(/whole `applet` object/);
-    expect(appletWarning(record(m, { extension: "md" }))?.message).not.toMatch(/whole `applet` object/);
+    // the advice about how to fix the manifest (schema 34: fields merge at any depth, spec §2.6) only when the manifest is what's wrong
+    expect(appletWarning(record(m, { content: twice }))?.message).not.toMatch(/sending only the fields that change/);
+    expect(appletWarning(record({ contract: 2, slug: "week" }))?.message).toMatch(/sending only the fields that change/);
+    expect(appletWarning(record(m, { extension: "md" }))?.message).not.toMatch(/sending only the fields that change/);
   });
 
   test("html and jsx are code too; a record without the tag is never looked at", () => {
-    const m = { contract: 2, id: "seeds", name: "Seeds" };
+    const m = { contract: 2, slug: "seeds", name: "Seeds" };
     expect(appletProblems(record(m, { extension: "html" }))).toEqual([]);
     expect(appletProblems(record(m, { extension: "jsx" }))).toEqual([]);
-    expect(appletProblems({ tags: ["note"], extension: "md", content: "", metadata: { applet: "anything" } })).toEqual([]);
+    expect(appletProblems({ tags: ["note"], extension: "md", content: "", metadata: { applet: "anything", contract: 1, slug: "Bad ID" } })).toEqual([]);
+    // the plain word `applet` is no longer the platform's (spec §5.1): a record carrying it is not an applet
+    expect(appletProblems({ tags: ["applet"], extension: "md", content: "", metadata: { contract: 2 } })).toEqual([]);
     expect(appletProblems({})).toEqual([]);
   });
 
   test("what the app refuses is named, and no stored shape makes it throw", () => {
     const said = (manifest: unknown) => appletProblems(record(manifest)).join(" | ");
-    expect(said({ id: "seeds", name: "Seeds" })).toMatch(/no `contract`/);
-    expect(said({ contract: 1, id: "seeds", name: "Seeds" })).toMatch(/`contract` is the number 2/);
-    expect(said({ contract: 2, id: "seeds", name: "A".repeat(41) })).toMatch(/`name`/);
-    expect(said({ contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "there", allow: [{ path: "S/", verbs: ["read"] }] }] })).toMatch(/always `"here"`/);
-    expect(said({ contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S/", verbs: [] }] }] })).toMatch(/one or more/);
-    expect(said({ contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S/", verbs: ["read", "read"] }] }] })).toMatch(/each once/);
-    expect(said({ contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S", verbs: ["read"] }] }] })).toMatch(/ending in `\/`/);
-    for (const odd of [null, "x", 3, [], [null], { access: "x" }, { access: [null] }, { access: [{ allow: [null] }] }, { access: [{ vault: "here", allow: [{ verbs: "read" }] }] }, { id: 4, name: {}, contract: "2" }]) {
+    expect(said({ slug: "seeds", name: "Seeds" })).toMatch(/no `contract`/);
+    expect(said({ contract: 1, slug: "seeds", name: "Seeds" })).toMatch(/`contract` is the number 2/);
+    expect(said({ contract: 2, slug: "seeds", name: "A".repeat(41) })).toMatch(/`name`/);
+    expect(said({ contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "there", allow: [{ path: "S/", verbs: ["read"] }] }] })).toMatch(/always `"here"`/);
+    expect(said({ contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S/", verbs: [] }] }] })).toMatch(/one or more/);
+    expect(said({ contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S/", verbs: ["read", "read"] }] }] })).toMatch(/each once/);
+    expect(said({ contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "S", verbs: ["read"] }] }] })).toMatch(/ending in `\/`/);
+    for (const odd of [null, "x", 3, [], [null], { access: "x" }, { access: [null] }, { access: [{ allow: [null] }] }, { access: [{ vault: "here", allow: [{ verbs: "read" }] }] }, { slug: 4, name: {}, contract: "2" }]) {
       expect(() => appletProblems(record(odd))).not.toThrow();
       expect(appletProblems(record(odd)).length).toBeGreaterThan(0);
     }
-    expect(() => appletProblems({ tags: ["applet"], metadata: null })).not.toThrow();
+    expect(() => appletProblems({ tags: ["parachute/applet"], metadata: null })).not.toThrow();
   });
 
   // T-476 gptsim: GPT wrote "glyph": "🍽️" (U+1F37D and the variation selector U+FE0F). The app counts U+FE0F as hidden
   // and refused the applet ("glyph must be one visible character"); the write said nothing.
   test("a glyph, name or note with an emoji's hidden selector is named; the plain emoji is not", () => {
     const said = (manifest: unknown) => appletProblems(record(manifest)).join(" | ");
-    expect(said({ contract: 2, id: "recipes", name: "Recipe Binder", glyph: "🍽️" })).toMatch(/`glyph` is one character.*U\+FE0F/);
-    expect(said({ contract: 2, id: "recipes", name: "Recipes ❤️" })).toMatch(/`name`.*nothing hidden/);
-    expect(said({ contract: 2, id: "recipes", name: "Recipes", note: "for the 🍽️ table" })).toMatch(/`note`/);
-    expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "ab" })).toMatch(/`glyph`/);
-    for (const glyph of ["🍽", "☺", "❀", "⌂", "🧁", " ❀ ", "❀ ", "\u00a0❀"]) expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph })).toBe("");
-    expect(said({ contract: 2, id: "recipes", name: "Recipes", glyph: "👍🏽" })).toMatch(/`glyph` is one character \(one code point\)/);
+    expect(said({ contract: 2, slug: "recipes", name: "Recipe Binder", glyph: "🍽️" })).toMatch(/`glyph` is one character.*U\+FE0F/);
+    expect(said({ contract: 2, slug: "recipes", name: "Recipes ❤️" })).toMatch(/`name`.*nothing hidden/);
+    expect(said({ contract: 2, slug: "recipes", name: "Recipes", note: "for the 🍽️ table" })).toMatch(/`note`/);
+    expect(said({ contract: 2, slug: "recipes", name: "Recipes", glyph: "ab" })).toMatch(/`glyph`/);
+    for (const glyph of ["🍽", "☺", "❀", "⌂", "🧁", " ❀ ", "❀ ", "\u00a0❀"]) expect(said({ contract: 2, slug: "recipes", name: "Recipes", glyph })).toBe("");
+    expect(said({ contract: 2, slug: "recipes", name: "Recipes", glyph: "👍🏽" })).toMatch(/`glyph` is one character \(one code point\)/);
   });
 
   // T-591: an applet the app runs but runs wrong is told so at the write, and is still offered (app-links.ts reads
   // appletProblems only): `fields.opens` naming a folder without `"read"`, or `queryRecords({...})` with a key the
   // kit drops or throws on.
   const opener = (allow: unknown[], opensPath = "Sessions/") => ({
-    tags: ["applet"], extension: "tsx", content: "export default () => null;",
-    metadata: { applet: { contract: 2, id: "sessions", name: "Sessions", ...(allow.length ? { access: [{ vault: "here", allow }] } : {}) }, opens: [{ type: "session", path: opensPath }] },
+    tags: ["parachute/applet"], extension: "tsx", content: "export default () => null;",
+    metadata: { contract: 2, slug: "sessions", name: "Sessions", ...(allow.length ? { access: [{ vault: "here", allow }] } : {}), opens: [{ type: "session", path: opensPath }] },
   });
   test("an opens folder with no read grant is advice, not a problem; a read on it or its parent clears it", () => {
     const broken = opener([{ path: "Sessions/", verbs: ["create"] }]);
@@ -108,7 +111,7 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     const warn = appletWarning(broken);
     expect(warn?.code).toBe("applet_manifest");
     expect(warn?.message).toMatch(/^The Parachute app runs this applet, but `fields\.opens`/);
-    expect(warn?.message).toMatch(/whole `applet` object/);
+    expect(warn?.message).toMatch(/sending only the fields that change/);
     expect(appletAdvice(opener([]))).toHaveLength(1);
     expect(appletAdvice(opener([{ path: "Other/", verbs: ["read"] }]))).toHaveLength(1);
     expect(appletAdvice(opener([{ path: "Sessions/", verbs: ["read", "create"] }]))).toEqual([]);
@@ -117,7 +120,7 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
   });
 
   test("queryRecords with a key the kit doesn't read is advice; the kit's keys (including type) and the route's string parameters are not", async () => {
-    const m = { contract: 2, id: "sessions", name: "Sessions", access: [{ vault: "here", allow: [{ path: "Sessions/", verbs: ["read"] }] }] };
+    const m = { contract: 2, slug: "sessions", name: "Sessions", access: [{ vault: "here", allow: [{ path: "Sessions/", verbs: ["read"] }] }] };
     const said = (content: string) => appletAdvice(record(m, { content })).join(" | ");
     // `type` is natively supported by the kit (ParachuteComputer/parachute #337)
     expect(said(`import { vault } from "parachute";\nexport default function A() { vault.queryRecords({ type: "book" }); return null; }\n`)).toBe("");
@@ -130,9 +133,9 @@ describe("applet_manifest: a manifest the app runs is never warned about", () =>
     expect(appletProblems(record(m, { content: bad }))).toEqual([]);
     const warn = appletWarning(record(m, { content: bad }));
     expect(warn?.message).toMatch(/^The Parachute app runs this applet, but the code calls `queryRecords`/);
-    expect(warn?.message).not.toMatch(/whole `applet` object/);
+    expect(warn?.message).not.toMatch(/sending only the fields that change/);
     // and it is still offered to open what it opens
-    const opening = { id: "a1", ...record(m, { content: bad }), metadata: { applet: m, opens: [{ type: "session", path: "Sessions/" }] } };
+    const opening = { id: "a1", ...record(m, { content: bad }), metadata: { ...m, opens: [{ type: "session", path: "Sessions/" }] } };
     expect(openingApplets([opening]).map((a) => a.id)).toEqual(["a1"]);
     // a string passes through to GET /api/notes, which reads path_prefix
     expect(said(`vault.queryRecords({ path_prefix: "Sessions/" })`)).toBe("");
@@ -180,10 +183,10 @@ export default function A() {
   // T-591 Round 2: an applet claiming `fields.opens` that calls `link.open(...)` without `onOpen` routes taps right
   // back into itself and shows nothing. Non-blocking advice only: never refuses or hides the applet from `openingApplets`.
   test("opens + link.open without onOpen emits non-blocking advice; valid combinations do not", () => {
-    const m = { contract: 2, id: "clients", name: "Clients", access: [{ vault: "here", allow: [{ path: "Clients/", verbs: ["read"] }] }] };
+    const m = { contract: 2, slug: "clients", name: "Clients", access: [{ vault: "here", allow: [{ path: "Clients/", verbs: ["read"] }] }] };
     const opens = [{ type: "client", path: "Clients/" }];
     const withOpens = (content: string, extra: Record<string, unknown> = {}) =>
-      ({ tags: ["applet"], extension: "tsx", content, metadata: { applet: m, opens }, ...extra });
+      ({ tags: ["parachute/applet"], extension: "tsx", content, metadata: { ...m, opens }, ...extra });
 
     const loopCode = `import { List, Page, link } from "parachute";
 export default function Clients({ items }: { items: { id: string; title: string }[] }) {
@@ -197,7 +200,7 @@ export default function Clients({ items }: { items: { id: string; title: string 
     const warn = appletWarning(looping);
     expect(warn?.code).toBe("applet_manifest");
     expect(warn?.message).toMatch(/^The Parachute app runs this applet, but the code calls `link\.open`/);
-    expect(warn?.message).not.toMatch(/whole `applet` object/);
+    expect(warn?.message).not.toMatch(/sending only the fields that change/);
     expect(openingApplets([{ id: "c1", ...looping }]).map((a) => a.id)).toEqual(["c1"]);
 
     // 2. opens + link.open(...) + onOpen present -> NO warning
@@ -222,7 +225,7 @@ export default function Clients() { return <Page title="Clients" />; }`);
     // 4. link.open(...) without opens (or empty opens) -> NO warning
     expect(appletAdvice(record(m, { content: loopCode }))).toEqual([]);
     expect(appletWarning(record(m, { content: loopCode }))).toBeNull();
-    expect(appletAdvice({ tags: ["applet"], extension: "tsx", content: loopCode, metadata: { applet: m, opens: [] } })).toEqual([]);
+    expect(appletAdvice({ tags: ["parachute/applet"], extension: "tsx", content: loopCode, metadata: { ...m, opens: [] } })).toEqual([]);
 
     // Comments, strings, optional chaining, identifier boundaries, JSX apostrophes, and HTML applets
     expect(appletAdvice(withOpens(`// link.open(c)\nconst s = "link.open(c)";\nexport default () => null;`))).toEqual([]);
@@ -239,12 +242,12 @@ export default function Clients() { return <Page title="Clients" />; }`);
     // someone else's `link` isn't the kit's
     expect(appletAdvice(withOpens(`row.link.open(c);`))).toEqual([]);
     // `opens` the app ignores (no "read" on its folder, or no folder entry): the tap opens in Vault, so only the read advice
-    const unread = { tags: ["applet"], extension: "tsx", content: loopCode, metadata: { applet: { ...m, access: [{ vault: "here", allow: [{ path: "Other/", verbs: ["read"] }] }] }, opens } };
+    const unread = { tags: ["parachute/applet"], extension: "tsx", content: loopCode, metadata: { ...m, access: [{ vault: "here", allow: [{ path: "Other/", verbs: ["read"] }] }], opens } };
     expect(appletAdvice(unread)).toHaveLength(1);
     expect(appletAdvice(unread)[0]).toMatch(/no `"read"`/);
-    expect(appletAdvice(withOpens(loopCode, { metadata: { applet: m, opens: ["Clients/"] } }))).toEqual([]);
+    expect(appletAdvice(withOpens(loopCode, { metadata: { ...m, opens: ["Clients/"] } }))).toEqual([]);
     // the app refuses an `opens` entry with no type, so it opens nothing and the tap goes to Vault
-    expect(appletAdvice(withOpens(loopCode, { metadata: { applet: m, opens: [{ path: "Clients/" }] } }))).toEqual([]);
+    expect(appletAdvice(withOpens(loopCode, { metadata: { ...m, opens: [{ path: "Clients/" }] } }))).toEqual([]);
     // a declared function registers nothing
     expect(appletAdvice(withOpens(`function onOpen(r) { show(r); }\nlink.open(c);`))).toHaveLength(1);
     expect(appletAdvice(withOpens(`props.onOpen(c);\nlink.open(c);`))).toHaveLength(1);

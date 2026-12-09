@@ -73,6 +73,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { BUILTINS, builtinOf, validateBuiltinRecord } from "./builtin-types.js";
 import { historyTablesPresent, deletedHistoryStats, historyStorageStats, topNotesByHistoryBytes, readBlobContent, HistoryDeltaOrphanError } from "./history.js";
 import { readCompactStates, type CompactState } from "./history-compact-state.js";
 import { loadTagHierarchy, findHierarchyCycles, nearName } from "./tag-hierarchy.js";
@@ -149,7 +150,8 @@ export type DoctorFindingType =
   | "mixed_type_field"
   | "declared_reference_gap"
   | "near_names"
-  | "indexed_field_limit";
+  | "indexed_field_limit"
+  | "record_fails_type";
 
 export type DoctorSeverity = "error" | "warning" | "info";
 
@@ -235,12 +237,19 @@ function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnap
   for (const [name, kind] of kinds) {
     if (kind === "type" && (!allowedTags || allowedTags.has(name))) allowedTypeNames.add(name);
   }
-  // Schema-declared enum fields (vault#570): a metadata key declared as an enum on ANY tag's schema is a closed,
-  // schema-governed vocabulary, skipped by the dead-tag heuristic (see the module doc comment above).
+  // Schema-declared enum fields (vault#570): a metadata key declared as an enum on ANY user type's schema is a closed,
+  // schema-governed vocabulary, skipped by the dead-tag heuristic (built-in fields like parachute/view.kind are excluded
+  // so they don't suppress dead-tag findings on user records).
   const enumFieldKeys = new Set<string>();
-  for (const fields of loadSchemaConfig(db).tagToFields.values()) {
-    for (const [key, spec] of Object.entries(fields)) {
-      if (Array.isArray(spec.enum) && spec.enum.length > 0) enumFieldKeys.add(key);
+  const userFieldRows = db
+    .prepare("SELECT fields FROM types WHERE origin = 'user' AND fields IS NOT NULL AND fields != '{}'")
+    .all() as { fields: string }[];
+  for (const r of userFieldRows) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(r.fields); } catch { continue; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    for (const [key, spec] of Object.entries(parsed as Record<string, { enum?: unknown }>)) {
+      if (Array.isArray(spec?.enum) && spec.enum.length > 0) enumFieldKeys.add(key);
     }
   }
   return { allTags: new Set(kinds.keys()), allowedTypeNames, enumFieldKeys, declared: declaredFields(db, allowedTags) };
@@ -249,7 +258,7 @@ function loadTagSnapshot(db: Database, allowedTags: Set<string> | null): TagSnap
 /** Field name → [type, its declared data type, whether it declares an enum] for every type (in scope) that declares it. */
 function declaredFields(db: Database, allowedTags: Set<string> | null): Map<string, DeclaredFieldInfo[]> {
   const out = new Map<string, DeclaredFieldInfo[]>();
-  const rows = db.prepare("SELECT name, fields FROM tags WHERE fields IS NOT NULL").all() as { name: string; fields: string }[];
+  const rows = db.prepare("SELECT name, fields FROM types WHERE origin = 'user' AND fields IS NOT NULL AND fields != '{}'").all() as { name: string; fields: string }[];
   for (const r of rows) {
     if (allowedTags && !allowedTags.has(r.name)) continue;
     let fields: unknown;
@@ -296,12 +305,12 @@ function loadScopeAndTypes(
 
   if (allowedTags === null) {
     for (const r of iterateRows<{ name: string; n: number }>(
-      db.prepare("SELECT tag_name AS name, COUNT(*) AS n FROM note_tags GROUP BY tag_name"),
+      db.prepare("SELECT name, COUNT(*) AS n FROM record_names GROUP BY name"),
     )) {
       tagCounts.set(r.name, r.n);
     }
     if (allowedTypeNames.size > 0) {
-      const stmt = db.prepare(`SELECT note_id, tag_name FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+      const stmt = db.prepare(`SELECT note_id, type_name AS tag_name FROM record_types WHERE type_name IN ${IN_VIA_JSON_EACH}`);
       for (const r of iterateRows<{ note_id: string; tag_name: string }>(stmt, jsonEachParam([...allowedTypeNames]))) {
         let list = noteTypes.get(r.note_id);
         if (!list) noteTypes.set(r.note_id, (list = []));
@@ -319,14 +328,13 @@ function loadScopeAndTypes(
   }
 
   if (!noteTagsInScope) {
-    // Default scoped rule: a note is in-scope iff it carries at least one tag in `allowedTags`.
     const allowedParam = jsonEachParam([...allowedTags]);
-    const stmt = db.prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+    const stmt = db.prepare(`SELECT DISTINCT note_id FROM record_names WHERE name IN ${IN_VIA_JSON_EACH}`);
     for (const r of iterateRows<{ note_id: string }>(stmt, allowedParam)) {
       fieldShapesScopeSet.add(r.note_id);
     }
     if (allowedTypeNames.size > 0 && fieldShapesScopeSet.size > 0) {
-      const typeStmt = db.prepare(`SELECT note_id, tag_name FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH}`);
+      const typeStmt = db.prepare(`SELECT note_id, type_name AS tag_name FROM record_types WHERE type_name IN ${IN_VIA_JSON_EACH}`);
       for (const r of iterateRows<{ note_id: string; tag_name: string }>(typeStmt, jsonEachParam([...allowedTypeNames]))) {
         if (!fieldShapesScopeSet.has(r.note_id)) continue;
         let list = noteTypes.get(r.note_id);
@@ -344,11 +352,8 @@ function loadScopeAndTypes(
     };
   }
 
-  // Custom `noteTagsInScope` predicate (the server's `noteWithinTagScope`). It can admit a note that carries no tag
-  // in `allowedTags` (an orphan sub-tag under a granted root; an untagged note when it admits those), so run it on
-  // every note's tags, read in one query. The field-shape checks also need an allowed tag on the note.
   const tagsByNote = new Map<string, string[]>();
-  for (const r of iterateRows<{ note_id: string; tag_name: string }>(db.prepare("SELECT note_id, tag_name FROM note_tags"))) {
+  for (const r of iterateRows<{ note_id: string; tag_name: string }>(db.prepare("SELECT note_id, name AS tag_name FROM record_names"))) {
     let list = tagsByNote.get(r.note_id);
     if (!list) tagsByNote.set(r.note_id, (list = []));
     list.push(r.tag_name);
@@ -381,7 +386,7 @@ function loadScopeAndTypes(
 // ---------------------------------------------------------------------------
 
 export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport {
-  const allowedTags = opts?.allowedTags ?? null;
+  const allowedTags = opts?.allowedTags ? new Set(opts.allowedTags) : null;
   if (opts?.deep && allowedTags !== null) throw new Error("deep history audit requires an unrestricted session");
 
   const tags = loadTagSnapshot(db, allowedTags);
@@ -405,6 +410,7 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     ...buildReferenceGapFindings(noteScan, tags.declared, scope.noteTypes, allowedTags),
     ...buildNearNameFindings(noteScan.fieldStats, tags.declared, tags.allowedTypeNames, scope.tagCounts),
     ...(indexedCount !== null ? scanIndexedFieldLimit(db, indexedCount) : []),
+    ...scanRecordFailsType(db, allowedTags),
   ];
 
   const audit = opts?.deep ? auditHistoryBlobs(db, opts.history_after, opts.history_max_blobs, opts.history_budget_ms) : undefined;
@@ -455,10 +461,10 @@ function scanIndexedFieldLimit(db: Database, count: number): DoctorFinding[] {
 
 function scanDanglingParentNames(db: Database, allowedTags: Set<string> | null): DoctorFinding[] {
   const rows = db
-    .prepare("SELECT name, parent_names FROM tags WHERE parent_names IS NOT NULL")
+    .prepare("SELECT name, parents AS parent_names FROM types WHERE parents IS NOT NULL AND parents != '[]'")
     .all() as { name: string; parent_names: string }[];
-  const allTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+  const allTypes = new Set(
+    (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
   );
 
   const findings: DoctorFinding[] = [];
@@ -469,15 +475,71 @@ function scanDanglingParentNames(db: Database, allowedTags: Set<string> | null):
     if (!Array.isArray(parsed)) continue;
     for (const parent of parsed) {
       if (typeof parent !== "string" || parent.length === 0) continue;
-      if (allTags.has(parent)) continue;
+      if (allTypes.has(parent)) continue;
       findings.push({
         type: "dangling_parent_name",
         severity: "warning",
         subject: row.name,
-        detail: `tag "${row.name}" declares parent "${parent}", which has no identity row — a typo, a tag that was never created, or a rename/delete that didn't update this reference.`,
-        remedy: `remove "${parent}" from "${row.name}"'s parent_names (manage-types), or create the missing "${parent}" tag if it's meant to exist`,
+        detail: `type "${row.name}" declares parent "${parent}", which has no identity row — a typo, a type that was never created, or a rename/delete that didn't update this reference.`,
+        remedy: `remove "${parent}" from "${row.name}"'s parent_names (manage-types), or create the missing "${parent}" type if it's meant to exist`,
       });
     }
+  }
+  return findings;
+}
+
+/** §2.5 & §4.2: report `parachute/held` records and any built-in records failing their type schema, counted per type. */
+function scanRecordFailsType(db: Database, allowedTags: Set<string> | null): DoctorFinding[] {
+  const findings: DoctorFinding[] = [];
+  const counts = new Map<string, { count: number; samples: string[] }>();
+
+  // One read of every record carrying a built-in type (the doctor's statement count stays flat: doctor-perf.test.ts).
+  const wanted = BUILTINS.map((b) => b.type).filter((t) => !allowedTags || allowedTags.has(t));
+  const rows = wanted.length === 0 ? [] : (db
+    .prepare(
+      // Driven by record_types' type index: only built-in records are read, never the whole notes table.
+      `SELECT rt.type_name AS type_name, n.id, n.path, n.content, n.metadata
+         FROM record_types rt JOIN notes n ON n.id = rt.note_id
+        WHERE rt.type_name IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify(wanted)) as { type_name: string; id: string; path: string | null; content: string | null; metadata: string | null }[]);
+  const held: { label: string }[] = [];
+  for (const r of rows) {
+    let fields: Record<string, unknown> = {};
+    try { fields = JSON.parse(r.metadata ?? "{}"); } catch {}
+    if (r.type_name === "parachute/held") {
+      const was = typeof fields.was === "string" ? fields.was : "unknown";
+      const why = typeof fields.why === "string" ? fields.why : "";
+      held.push({ label: `${r.path ?? r.id} (was ${was}${why ? `: ${why}` : ""})` });
+      continue;
+    }
+    const b = builtinOf(r.type_name);
+    if (!b) continue;
+    const res = validateBuiltinRecord(b, fields, { content: r.content ?? "" });
+    if (res.violations.length === 0) continue;
+    const entry = counts.get(b.type) ?? { count: 0, samples: [] };
+    entry.count++;
+    if (entry.samples.length < 5) entry.samples.push(`${r.path ?? r.id}: ${res.violations[0]!.message}`);
+    counts.set(b.type, entry);
+  }
+  if (held.length > 0) {
+    findings.push({
+      type: "record_fails_type",
+      severity: "warning",
+      subject: "parachute/held",
+      detail: `${held.length} held record(s) did not fit their built-in type and were set aside whole: ${held.slice(0, 5).map((h) => h.label).join("; ")}.`,
+      remedy: `Fix each record's fields and swap types from "parachute/held" back to its intended type (listed in fields.was) in one update-record call.`,
+    });
+  }
+
+  for (const [typeName, info] of counts) {
+    findings.push({
+      type: "record_fails_type",
+      severity: "error",
+      subject: typeName,
+      detail: `${info.count} record(s) of built-in type "${typeName}" fail its schema: ${info.samples.join("; ")}.`,
+      remedy: `Update the failing fields on each record to match "${typeName}"'s schema (list-types {name: "${typeName}"}).`,
+    });
   }
   return findings;
 }

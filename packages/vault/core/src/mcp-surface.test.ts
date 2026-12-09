@@ -57,7 +57,7 @@ describe("manage-types ergonomics (T-581)", () => {
     const tools = surface();
     await call(tools, "manage-types", { name: "book", description: "Books", fields: { rating: { type: "string" } } });
     const got = (await call(tools, "list-types", { name: "book" })) as any;
-    expect(got.kind).toBe("type");
+    expect(got.origin).toBe("user");
     expect(got.description).toBe("Books");
     // Same value in both `tag` and `name` is fine
     await call(tools, "manage-types", { tag: "book", name: "book", description: "All books" });
@@ -102,7 +102,7 @@ describe("manage-types ergonomics (T-581)", () => {
     })) as any;
     expect(res.updated).toBe(2);
     expect(res.types).toHaveLength(2);
-    expect(((await call(tools, "list-types", { name: "client" })) as any).kind).toBe("type");
+    expect(((await call(tools, "list-types", { name: "client" })) as any).origin).toBe("user");
     expect(((await call(tools, "list-types", { name: "invoice" })) as any).fields.client.type).toBe("reference");
 
     // Mixing `types` and top-level `tag` is refused
@@ -139,7 +139,7 @@ describe("manage-types ergonomics (T-581)", () => {
         priority: { type: "string" },
       },
     });
-    tools.store.db.prepare("UPDATE tags SET created_by = 'owner', created_via = 'key:chatgpt' WHERE name = 'project'").run();
+    tools.store.db.prepare("UPDATE types SET created_by = 'owner', created_via = 'key:chatgpt' WHERE name = 'project'").run();
     await tools.store.createNote("P1", { path: "Projects/P1", tags: ["project"], metadata: { client: "Elena Ruiz", status: "active", priority: "1" } });
 
     // Cross-AI description edit, unused enum drop, lossless string->reference

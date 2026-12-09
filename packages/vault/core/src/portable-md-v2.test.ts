@@ -109,10 +109,22 @@ function yamlFrontmatter(file: string): Record<string, any> {
   return Bun.YAML.parse(raw.slice(4, end)) as Record<string, any>;
 }
 
-describe("format 1 is the default", () => {
-  it("writes export_format_version 1 and the metadata: block", async () => {
+describe("format 3 is the default; format 1 is still written on request", () => {
+  it("writes export_format_version 3, flat fields and the parachute: block by default", async () => {
     const { store } = await fixture();
     await exportVaultToDir(store, { outDir: root, exportedAt: "2026-11-12T00:00:00.000Z" });
+    expect(readFileSync(join(root, ".parachute", "vault.yaml"), "utf8")).toContain("export_format_version: 3");
+    const reserved = readFileSync(join(root, "Fake", "reserved.md"), "utf8");
+    // Flat: the record's own keys sit under `parachute:`; a top-level `metadata:` here is the person's own field.
+    expect(reserved.startsWith("---\ntags:\n  - plain\n")).toBe(true);
+    expect(reserved).toContain("\nmetadata:\n  a: 1\n");
+    expect(reserved).toContain("\nparachute:\n  created_at: 2026-05-13T10:00:00.000Z\n");
+    expect(existsSync(join(root, "event"))).toBe(false);
+  });
+
+  it("writes export_format_version 1 and the metadata: block when format 1 is asked for", async () => {
+    const { store } = await fixture();
+    await exportVaultToDir(store, { outDir: root, format: 1, exportedAt: "2026-11-12T00:00:00.000Z" });
     expect(readFileSync(join(root, ".parachute", "vault.yaml"), "utf8")).toContain("export_format_version: 1");
     expect(readFileSync(join(root, "Fake", "reserved.md"), "utf8")).toContain("\nmetadata:\n");
     expect(existsSync(join(root, "event"))).toBe(false);
@@ -230,19 +242,24 @@ describe("format 2 round trip", () => {
     await store.createLink(a.id, b.id, "cites", { w: 1 });
     const v1a = join(root, "v1a");
     const v2 = join(root, "v2");
+    const v3 = join(root, "v3");
     const v1b = join(root, "v1b");
-    await exportVaultToDir(store, { outDir: v1a, exportedAt: "2026-11-12T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir: v1a, format: 1, exportedAt: "2026-11-12T00:00:00.000Z" });
     const one = new SqliteStore(new Database(":memory:"));
     await importPortableVault(one, { inDir: v1a });
     await exportVaultToDir(one, { outDir: v2, format: 2, exportedAt: "2026-11-12T00:00:00.000Z" });
     const two = new SqliteStore(new Database(":memory:"));
     await importPortableVault(two, { inDir: v2 });
-    await exportVaultToDir(two, { outDir: v1b, exportedAt: "2026-11-12T00:00:00.000Z" });
+    await exportVaultToDir(two, { outDir: v3, format: 3, exportedAt: "2026-11-12T00:00:00.000Z" });
+    const twoAndAHalf = new SqliteStore(new Database(":memory:"));
+    await importPortableVault(twoAndAHalf, { inDir: v3 });
+    await exportVaultToDir(twoAndAHalf, { outDir: v1b, format: 1, exportedAt: "2026-11-12T00:00:00.000Z" });
     const three = new SqliteStore(new Database(":memory:"));
     await importPortableVault(three, { inDir: v1b });
     const d0 = await digest(store);
     expect((await digest(one)).sha).toBe(d0.sha);
     expect((await digest(two)).sha).toBe(d0.sha);
+    expect((await digest(twoAndAHalf)).sha).toBe(d0.sha);
     expect((await digest(three)).sha).toBe(d0.sha);
     expect(readFileSync(join(v1b, "Fake", "hello.md"), "utf8")).toBe(readFileSync(join(v1a, "Fake", "hello.md"), "utf8"));
   });
@@ -252,9 +269,9 @@ describe("importer and exporter guards", () => {
   it("refuses a format it does not know, naming the versions it reads", async () => {
     const { store } = await fixture();
     await exportVaultToDir(store, { outDir: root, format: 2, exportedAt: "2026-11-12T00:00:00.000Z" });
-    writeFileSync(join(root, ".parachute", "vault.yaml"), "export_format_version: 3\nexported_at: 2026-11-12T00:00:00.000Z\n");
+    writeFileSync(join(root, ".parachute", "vault.yaml"), "export_format_version: 4\nexported_at: 2026-11-12T00:00:00.000Z\n");
     const copy = new SqliteStore(new Database(":memory:"));
-    await expect(importPortableVault(copy, { inDir: root })).rejects.toThrow(/format 3.*reads 1 and 2/);
+    await expect(importPortableVault(copy, { inDir: root })).rejects.toThrow(/format 4.*reads 1, 2 and 3/);
   });
 
   it("an incremental export is not offered in format 2", async () => {

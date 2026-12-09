@@ -23,9 +23,9 @@
 import type { Database } from "bun:sqlite";
 import { getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 
-/** The type that makes a record a skill. Made like any type, on the first write that names it; its one field that
- *  matters is `description` (a skill without one isn't listed), and `name` may override the name taken from the path. */
-export const SKILL_TYPE = "skill";
+/** The built-in type that makes a record a skill (T-643 schema 34: `parachute/skill`).
+ *  Its `description` field is what clients list and match a task against, and `name` may override the path slug. */
+export const SKILL_TYPE = "parachute/skill";
 
 /** Does this tag list make a record a skill? Any case and a leading `#` count, so `#Skill` can't slip past the rule. */
 export function hasSkillType(tags: readonly unknown[] | null | undefined): boolean {
@@ -129,7 +129,7 @@ export function refuseSkillRelabel(db: Database, tags: readonly string[]): void 
     }
     const names = [...coming];
     const row = db
-      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM note_tags WHERE lower(tag_name) IN (SELECT lower(value) FROM json_each(?))`)
+      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM record_names WHERE lower(name) IN (SELECT lower(value) FROM json_each(?))`)
       .get(JSON.stringify(names)) as { n: number } | null;
     if (row && row.n > 0) throw new SkillRelabelError(tag, row.n);
   }

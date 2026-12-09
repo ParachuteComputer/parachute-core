@@ -3153,7 +3153,7 @@ async function cmdExport(args: string[]) {
   let gitMessageTemplate = DEFAULT_COMMIT_TEMPLATE;
   let gitPush = false;
   let strictCaseCollision = false;
-  let format: 1 | 2 = 1;
+  let format: 1 | 2 | 3 = 3;
 
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -3209,11 +3209,11 @@ async function cmdExport(args: string[]) {
       strictCaseCollision = true;
     } else if (arg === "--format") {
       const v = args[++i];
-      if (v !== "1" && v !== "2") {
-        console.error("--format must be 1 (the default) or 2.");
+      if (v !== "1" && v !== "2" && v !== "3") {
+        console.error("--format must be 1, 2, or 3 (the default).");
         process.exit(1);
       }
-      format = v === "2" ? 2 : 1;
+      format = v === "1" ? 1 : v === "2" ? 2 : 3;
     } else {
       positional.push(arg);
     }
@@ -3222,7 +3222,7 @@ async function cmdExport(args: string[]) {
 
   if (!outputPath) {
     console.error(
-      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2]\n" +
+      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3]\n" +
         "                                  [--watch [--interval <seconds>]]\n" +
         "                                  [--git-commit [--git-message-template <tpl>] [--git-push]]",
     );
@@ -3232,11 +3232,9 @@ async function cmdExport(args: string[]) {
     console.error("  --vault <name>              Source vault (default: 'default')");
     console.error("  --since <iso>               Only export notes whose updated_at >= ISO timestamp");
     console.error("                              (incremental — useful for git-projection cadences)");
-    console.error("  --format <1|2>              Export format (default 1). 2 writes record fields flat in the");
-    console.error("                              frontmatter (Obsidian properties), Parachute's own keys under");
-    console.error("                              `parachute:`, and files body-less records by type and month.");
-    console.error("                              A whole-vault export: not with --since, --watch or --git-commit.");
-    console.error("                              Import reads both formats.");
+    console.error("  --format <1|2|3>            Export format (default 3). 3 writes `types:` beside `tags:` and");
+    console.error("                              record fields flat in frontmatter. 1 and 2 remain writable for");
+    console.error("                              older readers. Import reads 1, 2, and 3.");
     console.error("  --watch                     Stay alive; re-export incrementally on every");
     console.error("                              vault write. Polls every --interval seconds.");
     console.error("  --interval <seconds>        Watch poll interval (default: 5)");

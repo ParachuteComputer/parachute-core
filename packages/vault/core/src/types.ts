@@ -169,6 +169,16 @@ export interface VaultMap {
 // ---- Query Options ----
 
 export interface QueryOpts {
+  /** Schema 34 (T-643): filter by types in `record_types` (matches ANY listed type, expanding subtypes and `a/...` prefixes). */
+  types?: string[];
+  /** Schema 34 (T-643): exclude records carrying any listed type (or `a/...` prefix; e.g. `parachute` excludes all built-ins). */
+  excludeTypes?: string[];
+  /** Schema 34 (T-643): when true, unnamed queries also return records carrying `hidden = 1` types (built-ins + user-hidden). */
+  includeHidden?: boolean;
+  /** Internal: set by the query layer when an unnamed query should leave out hidden types (§5.2). */
+  excludeHiddenTypes?: boolean;
+  /** Internal: when true, `tags` filter reads `note_tags` only (record door) instead of `record_names` (0.8 note door). */
+  plainTagsOnly?: boolean;
   tags?: string[];
   tagMatch?: "all" | "any"; // "all" = must have ALL tags (default), "any" = must have ANY tag
   /**
@@ -410,6 +420,8 @@ export interface NoteSummary {
   createdAt: string;
   updatedAt?: string;
   tags?: string[];
+  /** Schema 34 (T-643 §6.1): the far end's types so sealed applets judge link endpoints by type as well as path. */
+  types?: string[];
   /** Opt-in link degree (see `Note.linkCount`). */
   linkCount?: number;
 }
@@ -481,7 +493,7 @@ export interface Store {
   // Notes. `actor` / `via` carry write-attribution (vault#298) — the
   // principal + interface stamped onto created_by/created_via (and mirrored
   // into the last_updated_* pair on create). Omitted → attribution NULL.
-  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority }): Promise<Note>;
+  createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; /** Bulk import only; see SqliteStore.createNote. */ deferWikilinkSync?: boolean; /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean; /** T-641 K0: required caller standing for skill writes (no default). */ skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
   getNote(id: string): Promise<Note | null>;
   /**
    * Look up a note by path. Pass `extension` to disambiguate when
@@ -516,6 +528,7 @@ export interface Store {
       actor?: string | null; via?: string | null; if_updated_at?: string; if_body_rev?: string; tagsForSchemaResolution?: string[];
       /** T-641 K0: required caller standing for skill writes (no default). Also governs rename cascades into skills. */
       skillAuthority: SkillAuthority;
+      standing?: import("./store.js").BuiltinWriteStanding;
       /** Scope gap 1: the writer's visibility (see SqliteStore.updateNote). */ linkVisible?: (noteId: string) => boolean }): Promise<Note>;
   /**
    * Set a note's `created_at` and `updated_at` explicitly. Import-only:
@@ -534,17 +547,17 @@ export interface Store {
   /** `checkpoint`: awaited every few hundred notes (cloud import chunking; see ImportEngineOptions.checkpoint). */
   syncAllWikilinks(opts?: { checkpoint?: () => Promise<void> }): Promise<{ synced: number; totalAdded: number; totalRemoved: number }>;
   /** vault#524: deletion captures a tombstone unless a blow-away import opts out. */
-  deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority }): Promise<void>;
+  deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   listNoteVersions(id: string, opts?: { limit?: number; offset?: number }): Promise<VersionRow[]>;
   getNoteVersion(id: string, versionIx: number): Promise<(VersionRow & { content: string | null }) | null>;
-  restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority }): Promise<Note>;
+  restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
   eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority }): Promise<{ versionsDeleted: number; blobsDeleted: number }>;
   /**
    * Delete a note and erase every version of it, in one transaction, with no tombstone (T-412). An id whose note is
    * already deleted has its leftover history erased. `deleted` says whether a note was there to delete. Fires
    * `deleted` like deleteNote when it was.
    */
-  forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }>;
+  forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }>;
   /** Deleted notes that still have history, newest deletion first (T-412). */
   listDeletedNotes(opts?: { limit?: number; offset?: number }): Promise<{ notes: DeletedNoteRow[]; total: number }>;
   /** Every key the vault has a plain name or kind for (key-names.ts), the most recent writer first. */
@@ -617,8 +630,8 @@ export interface Store {
   ): Promise<{ notes: Note[]; meaning: "ok" | "unavailable"; meaningReason?: string; pendingCount: number; totalCandidates: number }>;
 
   // Tags
-  tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void>;
-  untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void>;
+  tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
+  untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   /**
    * Expand a set of tag names to the union of `{tag} ∪ descendants(tag)` for
    * each input, using the `_tags/<name>` config-note hierarchy. Always
@@ -652,6 +665,10 @@ export interface Store {
    * alongside the literal `count`. See `core/src/tag-hierarchy.ts:computeExpandedTagCounts`.
    */
   listTags(): Promise<{ name: string; count: number; expanded_count: number }[]>;
+  listPlainTags(): Promise<{ name: string; count: number; description?: string }[]>;
+  listTypes(opts?: { includeHidden?: boolean; builtin?: boolean; hiddenOnly?: boolean }): Promise<{ name: string; count: number; expanded_count: number; origin: "user" | "builtin"; hidden: boolean; description?: string; parents?: string[]; fields?: Record<string, TagFieldSchema> }[]>;
+  promoteTagToType(name: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ promoted: boolean; records_moved: number }>;
+  deletePlainTag(name: string): Promise<{ deleted: boolean; notes_untagged: number }>;
   /**
    * Delete a tag. Refused (vault#552) when another tag's `parent_names`
    * still references it — pass `cascade` or `detach` (synonyms; either
@@ -765,6 +782,7 @@ export interface Store {
       fields?: Record<string, TagFieldSchema> | null;
       relationships?: TagRelationshipMap | null;
       parent_names?: string[] | null;
+      hidden?: boolean;
       kind?: "type" | "tag";
     },
   ): Promise<TagRecord>;

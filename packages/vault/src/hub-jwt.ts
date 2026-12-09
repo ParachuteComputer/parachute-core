@@ -34,10 +34,23 @@ export interface HubValues {
   /** Comma-separated, as PARACHUTE_HUB_ORIGINS. */
   hubOrigins?: string;
   jwksOrigin?: string;
+  /**
+   * Schema 34 (T-643 §6.2): door switch telling the vault that its hub issues the `shell` claim and shell/trust
+   * built-in records must now require it. Defaults to false (fallback: any write key, as before) until enabled via
+   * `setHubValues({ requireShellClaim: true })` or `PARACHUTE_REQUIRE_SHELL_CLAIM=1`.
+   */
+  requireShellClaim?: boolean;
 }
 let passedIn: HubValues = {};
 export function setHubValues(values: HubValues): void {
   passedIn = { ...values };
+}
+
+/** Whether this vault door requires the hub's `shell: true` claim on shell/trust built-in writes (§6.2). */
+export function isShellClaimRequired(): boolean {
+  if (typeof passedIn.requireShellClaim === "boolean") return passedIn.requireShellClaim;
+  const env = process.env.PARACHUTE_REQUIRE_SHELL_CLAIM?.trim().toLowerCase();
+  return env === "1" || env === "true";
 }
 
 /**

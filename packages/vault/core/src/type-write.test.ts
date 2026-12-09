@@ -23,10 +23,10 @@ function vault() {
   const db = new Database(":memory:");
   new SqliteStore(db);
   // `book`: someone else's type (e.g. created by another AI), with a status list and a description.
-  db.prepare("INSERT INTO tags (name, description, fields, kind, created_by, created_via) VALUES ('book', 'A book', ?, 'type', 'u2', 'api')")
+  db.prepare("INSERT INTO types (name, description, fields, origin, hidden, created_by, created_via) VALUES ('book', 'A book', ?, 'user', 0, 'u2', 'api')")
     .run(JSON.stringify({ status: { type: "string", enum: ["to-read", "reading", "read"] }, rating: { type: "string" } }));
   // `topic`: a plain tag one record carries; `idle`: a plain tag none does; `capture` & `guide`: reserved names.
-  for (const t of ["topic", "idle", "capture", "guide"]) db.prepare("INSERT INTO tags (name, kind) VALUES (?, 'tag')").run(t);
+  for (const t of ["topic", "idle", "capture", "guide"]) db.prepare("INSERT INTO tags (name) VALUES (?)").run(t);
   db.prepare("INSERT INTO notes (id, content, created_at) VALUES ('n1', 'x', '2026-11-30')").run();
   db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'topic')").run();
   db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'capture')").run();
@@ -49,7 +49,7 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
     expect(may({ parent_names: ["media"] })).toBeNull();
     expect(may({ parent_names: null })).toBeNull();
     expect(may({ parent_names: ["_default"] })?.needsAdmin).toBe(true);
-    expect(may({ parent_names: ["skill"] })?.needsAdmin).toBe(true);
+    expect(may({ parent_names: ["parachute/skill"] })?.needsAdmin).toBe(true);
   });
   it("promote a plain tag to a type (with or without non-binding fields), except reserved vault names", () => {
     expect(may({ kind: "type" }, "topic")).toBeNull();
@@ -64,7 +64,7 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
     const db = vault();
     db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b1', 'Books/A', 'x', ?, '2026-12-01')")
       .run(JSON.stringify({ status: "reading" }));
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('b1', 'book')").run();
     // "to-read" is unused -> allowed to drop
     expect(writeTypeProblem(db, "book", { fields: { status: { type: "string", enum: ["reading", "read"] } } }, me, false)).toBeNull();
     // "reading" is in use -> stays admin
@@ -75,16 +75,16 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
   });
   it("lossless field type conversion succeeds when every existing non-null value matches or resolves", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('client', 'type')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('client', 'user', 0)").run();
     db.prepare("INSERT INTO notes (id, path, content, created_at) VALUES ('c1', 'Clients/Elena Ruiz', '# Elena Ruiz', '2026-12-01')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('c1', 'client')").run();
-    db.prepare("INSERT INTO tags (name, fields, kind) VALUES ('invoice', ?, 'type')")
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('c1', 'client')").run();
+    db.prepare("INSERT INTO types (name, fields, origin, hidden) VALUES ('invoice', ?, 'user', 0)")
       .run(JSON.stringify({ client: { type: "string" }, issued: { type: "string" }, score: { type: "number" } }));
     db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('inv1', 'Invoices/1', 'x', ?, '2026-12-01')")
       .run(JSON.stringify({ client: "Elena Ruiz", issued: "2026-12-01", score: 5 }));
     db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('inv2', 'Invoices/2', 'x', ?, '2026-12-01')")
       .run(JSON.stringify({ client: null, issued: "2026-12-02", score: 4 }));
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('inv1', 'invoice'), ('inv2', 'invoice')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('inv1', 'invoice'), ('inv2', 'invoice')").run();
     // string -> reference (with target_tags) when every non-null value resolves to a client
     expect(writeTypeProblem(db, "invoice", { fields: { client: { type: "reference", target_tags: ["client"] } } }, me, false)).toBeNull();
     // string -> date when every non-null value is an ISO date
@@ -96,7 +96,7 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
     const db = vault();
     db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b1', 'Books/A', 'x', ?, '2026-12-01')")
       .run(JSON.stringify({ rating: "4 stars" }));
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('b1', 'book')").run();
     const r = writeTypeProblem(db, "book", { fields: { rating: { type: "number" } } }, me, false);
     expect(r?.needsAdmin).toBe(true);
     expect(r?.message).toMatch(/kind of the field "rating"/);
@@ -111,10 +111,10 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
   it("rename, merge, migrate, and empty delete succeed for owner write; non-empty delete and protected targets stay admin", () => {
     const db = vault();
     expect(writeRenameProblem(db, "book", "volume", me, false)).toBeNull();
-    expect(writeRenameProblem(db, "skill", "other", me, false)?.needsAdmin).toBe(true);
+    expect(writeRenameProblem(db, "parachute/skill", "other", me, false)?.needsAdmin).toBe(true);
     expect(writeRenameProblem(db, "_default", "other", me, false)?.needsAdmin).toBe(true);
     expect(writeMergeProblem(db, ["topic"], "book", me, false)).toBeNull();
-    expect(writeMergeProblem(db, ["topic"], "skill", me, false)?.needsAdmin).toBe(true);
+    expect(writeMergeProblem(db, ["topic"], "parachute/skill", me, false)?.needsAdmin).toBe(true);
     // Empty unused type/tag -> allowed
     expect(writeDeleteProblem(db, "idle", me, false)).toBeNull();
     // Non-empty type/tag -> stays admin, explaining record history
@@ -122,13 +122,13 @@ describe("owner write: lossless cross-AI schema evolution (T-581)", () => {
     expect(delUsed?.needsAdmin).toBe(true);
     expect(delUsed?.message).toMatch(/record history/);
     // Empty tag named as a parent -> stays admin
-    db.prepare("INSERT INTO tags (name, parent_names, kind) VALUES ('child', '[\"idle\"]', 'type')").run();
+    db.prepare("INSERT INTO types (name, parents, origin, hidden) VALUES ('child', '[\"idle\"]', 'user', 0)").run();
     expect(writeDeleteProblem(db, "idle", me, false)?.needsAdmin).toBe(true);
     // Migrate lossless transform -> allowed; protected field or overwrite -> admin
     expect(writeMigrateProblem(db, "book", { field: "rating", transform: { kind: "to_int" } }, me, false)).toBeNull();
     expect(writeMigrateProblem(db, "book", { field: "published", transform: { kind: "to_boolean" } }, me, false)?.needsAdmin).toBe(true);
     expect(writeMigrateProblem(db, "book", { field: "rating", transform: { kind: "remap", map: { a: null } } }, me, false)?.needsAdmin).toBe(true);
-    expect(writeMigrateProblem(db, "skill", { field: "priority", transform: { kind: "to_int" } }, me, false)?.needsAdmin).toBe(true);
+    expect(writeMigrateProblem(db, "parachute/skill", { field: "priority", transform: { kind: "to_int" } }, me, false)?.needsAdmin).toBe(true);
   });
 });
 
@@ -156,7 +156,10 @@ describe("review round 1: nothing write adds may bind or expose the person's rec
   it("promote a tag, then define it: the person's records carry it, so no strict, required, default or new index", () => {
     const db = vault();
     expect(writeTypeProblem(db, "topic", { kind: "type" }, me, false)).toBeNull();
-    db.prepare("UPDATE tags SET kind = 'type' WHERE name = 'topic'").run(); // as the promotion leaves it
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('topic', 'user', 0)").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = 'topic'").run();
+    db.prepare("DELETE FROM note_tags WHERE tag_name = 'topic'").run();
+    db.prepare("DELETE FROM tags WHERE name = 'topic'").run(); // as the promotion leaves it
     for (const extra of [{ strict: true, enum: ["x"] }, { required: true }, { default: "x" }, { indexed: true }]) {
       expect(writeTypeProblem(db, "topic", { fields: { mood: { type: "string", ...extra } } }, me, false)?.needsAdmin).toBe(true);
     }
@@ -172,20 +175,20 @@ describe("review round 1: nothing write adds may bind or expose the person's rec
     expect(may({ fields: { status: { type: "string", enum: ["a"], strict: true, default: "a", indexed: true } } }, "brandnew")).toBeNull());
   it("a field another type already indexes may be added indexed (no new index room)", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, fields, kind) VALUES ('task', ?, 'type')").run(JSON.stringify({ due: { type: "date", indexed: true } }));
+    db.prepare("INSERT INTO types (name, fields, origin, hidden) VALUES ('task', ?, 'user', 0)").run(JSON.stringify({ due: { type: "date", indexed: true } }));
     expect(writeTypeProblem(db, "book", { fields: { due: { type: "date", indexed: true } } }, me, false)).toBeNull();
     expect(writeTypeProblem(db, "book", { fields: { other: { type: "date", indexed: true } } }, me, false)?.needsAdmin).toBe(true);
   });
   it("adding a first enum succeeds when all existing values conform (or on own non-strict field), and refuses when existing values fall outside", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, fields, kind, created_by, created_via) VALUES ('film', ?, 'type', 'u1', 'mcp')").run(JSON.stringify({ status: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, fields, origin, hidden, created_by, created_via) VALUES ('film', ?, 'user', 0, 'u1', 'mcp')").run(JSON.stringify({ status: { type: "string" } }));
     expect(writeTypeProblem(db, "film", { fields: { status: { type: "string", enum: ["want", "seen"] } } }, me, false)).toBeNull();
     // On another's type with no conflicting records: lossless -> allowed
     expect(writeTypeProblem(db, "book", { fields: { rating: { type: "string", enum: ["1", "2"] } } }, me, false)).toBeNull();
     // With a record holding "5" outside ["1", "2"]: stays admin
     db.prepare("INSERT INTO notes (id, path, content, metadata, created_at) VALUES ('b2', 'Books/B', 'x', ?, '2026-12-01')")
       .run(JSON.stringify({ rating: "5" }));
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b2', 'book')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('b2', 'book')").run();
     expect(writeTypeProblem(db, "book", { fields: { rating: { type: "string", enum: ["1", "2"] } } }, me, false)?.needsAdmin).toBe(true);
   });
   it("a field named like an Object property is a new field, and a #-name is the same name", () => {
@@ -198,13 +201,13 @@ describe("T-581 review: a parent passes its binding fields down", () => {
   function withRecords() {
     const db = vault();
     // `task`: a type the person's records (made by another stamp) carry.
-    db.prepare("INSERT INTO tags (name, kind, created_by, created_via) VALUES ('task', 'type', 'u2', 'api')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden, created_by, created_via) VALUES ('task', 'user', 0, 'u2', 'api')").run();
     db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('t1', 'x', '2026-12-01', 'u2', 'api')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('t1', 'task')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('t1', 'task')").run();
     // `base`: a fresh type with a strict field, which write may define (nothing carries it); `plain`: no binding field.
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('base', 'type', ?)").run(JSON.stringify({ status: { type: "string", strict: true } }));
-    db.prepare("INSERT INTO tags (name, kind, fields, parent_names) VALUES ('mid', 'type', ?, ?)").run(JSON.stringify({ note: { type: "string" } }), JSON.stringify(["base"]));
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('plain', 'type', ?)").run(JSON.stringify({ note: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('base', 'user', 0, ?)").run(JSON.stringify({ status: { type: "string", strict: true } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, fields, parents) VALUES ('mid', 'user', 0, ?, ?)").run(JSON.stringify({ note: { type: "string" } }), JSON.stringify(["base"]));
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('plain', 'user', 0, ?)").run(JSON.stringify({ note: { type: "string" } }));
     return db;
   }
   it("naming a parent with a strict, required or default field on a type the person's records carry needs admin", () => {
@@ -222,12 +225,12 @@ describe("T-581 review: a parent passes its binding fields down", () => {
 describe("T-581 review round 2: rename and merge can't bind the person's records either", () => {
   function withGhost() {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('task', 'type', ?)").run(JSON.stringify(["ghost"]));
+    db.prepare("INSERT INTO types (name, origin, hidden, parents) VALUES ('task', 'user', 0, ?)").run(JSON.stringify(["ghost"]));
     db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('t1', 'x', '2026-12-01', 'u2', 'api')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('t1', 'task')").run();
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('base2', 'type', ?)").run(JSON.stringify({ status: { type: "string", strict: true, default: "open" } }));
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('soft', 'type', ?)").run(JSON.stringify({ note: { type: "string" } }));
-    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('kid', 'type', ?)").run(JSON.stringify(["base2"]));
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('t1', 'task')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('base2', 'user', 0, ?)").run(JSON.stringify({ status: { type: "string", strict: true, default: "open" } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('soft', 'user', 0, ?)").run(JSON.stringify({ note: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, parents) VALUES ('kid', 'user', 0, ?)").run(JSON.stringify(["base2"]));
     return db;
   }
   it("renaming a binding type onto a name another type lists as its parent needs admin", () => {
@@ -250,13 +253,13 @@ describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is 
   function withShelf() {
     const db = vault();
     // The person's `book` names `shelf/x` (no row yet) as its parent, and carries the person's record.
-    db.prepare("INSERT INTO tags (name, kind, parent_names) VALUES ('book2', 'type', ?)").run(JSON.stringify(["shelf/x"]));
+    db.prepare("INSERT INTO types (name, origin, hidden, parents) VALUES ('book2', 'user', 0, ?)").run(JSON.stringify(["shelf/x"]));
     db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('b1', 'x', '2026-12-01', 'u2', 'app')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('b1', 'book2')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('b1', 'book2')").run();
     // The writer's own `mine` and `mine/x`, the sub-type with binding fields.
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('mine', 'type')").run();
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('mine/x', 'type', ?)").run(JSON.stringify({ g: { type: "string", required: true } }));
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('Mine/plain', 'type')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('mine', 'user', 0)").run();
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('mine/x', 'user', 0, ?)").run(JSON.stringify({ g: { type: "string", required: true } }));
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('Mine/plain', 'user', 0)").run();
     return db;
   }
   it("renaming a type whose sub-type binds, onto a name whose sub-type another type lists as its parent, needs admin", () => {
@@ -266,8 +269,8 @@ describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is 
   });
   it("merging a legacy #name the person's records carry into a binding type needs admin", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('mine2', 'type', ?)").run(JSON.stringify({ f: { type: "string", default: "x" } }));
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('#legacy', 'tag')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('mine2', 'user', 0, ?)").run(JSON.stringify({ f: { type: "string", default: "x" } }));
+    db.prepare("INSERT INTO tags (name) VALUES ('#legacy')").run();
     db.prepare("INSERT INTO notes (id, content, created_at, created_by, created_via) VALUES ('l1', 'x', '2026-12-01', 'u2', 'app')").run();
     db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('l1', '#legacy')").run();
     expect(writeMergeProblem(db, ["#legacy"], "mine2", me, false)?.needsAdmin).toBe(true);
@@ -277,9 +280,9 @@ describe("T-581 review round 3: a rename moves sub-types, and a legacy #name is 
 describe("T-581 review round 4: the vault's own types stay its own", () => {
   function withApplet() {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind, description, fields) VALUES ('applet', 'type', 'An applet', ?)").run(JSON.stringify({ applet: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, description, fields) VALUES ('applet', 'user', 0, 'An applet', ?)").run(JSON.stringify({ applet: { type: "string" } }));
     db.prepare("INSERT INTO notes (id, content, created_at) VALUES ('a1', 'x', '2026-12-01')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('a1', 'applet')").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('a1', 'applet')").run();
     db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('a1', 'topic')").run();
     return db;
   }
@@ -290,13 +293,15 @@ describe("T-581 review round 4: the vault's own types stay its own", () => {
       for (const change of [{ fields: { s: { type: "string", required: true, default: "x" } } }, { fields: { s: { type: "string" } } }, { description: "mine" }, {}]) {
         expect(writeTypeProblem(vault(), name, change, me, false)?.needsAdmin, `${name} ${JSON.stringify(change)}`).toBe(true);
         const bare = vault();
-        bare.prepare("INSERT OR REPLACE INTO tags (name, kind) VALUES (?, 'type')").run(name);
+        bare.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+        bare.prepare("DELETE FROM tags WHERE name = ?").run(name);
+        bare.prepare("INSERT OR REPLACE INTO types (name, origin, hidden) VALUES (?, 'user', 0)").run(name);
         expect(writeTypeProblem(bare, name, change, me, false)?.needsAdmin, `bare ${name} ${JSON.stringify(change)}`).toBe(true);
       }
     }
     // a defined one the caller's own stamp made (before this rule) takes no binding field
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind, fields, created_by, created_via) VALUES ('view', 'type', ?, ?, ?)").run(JSON.stringify({ a: { type: "string" } }), me.by, me.via);
+    db.prepare("INSERT INTO types (name, origin, hidden, fields, created_by, created_via) VALUES ('view', 'user', 0, ?, ?, ?)").run(JSON.stringify({ a: { type: "string" } }), me.by, me.via);
     expect(writeTypeProblem(db, "view", { fields: { b: { type: "string", strict: true } } }, me, false)?.needsAdmin).toBe(true);
     expect(writeTypeProblem(db, "view", { fields: { b: { type: "string" } } }, me, false)).toBeNull();
     // `theme` is a person's own name (the look is the app's setting; the vault keeps `parachute…` names)
@@ -312,7 +317,7 @@ describe("T-581 review round 4: the vault's own types stay its own", () => {
     expect(writeTypeProblem(db, "applet", { fields: { applet: { type: "number" } } }, me, false)?.needsAdmin).toBe(true);
     expect(writeTypeProblem(db, "applet", { fields: { note: { type: "string" } } }, me, false)).toBeNull();
     expect(writeMigrateProblem(db, "applet", { field: "applet", transform: { kind: "to_string" } }, me, false)?.needsAdmin).toBe(true);
-    db.prepare("INSERT INTO tags (name, kind, fields) VALUES ('view', 'type', ?)").run(JSON.stringify({ a: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, origin, hidden, fields) VALUES ('view', 'user', 0, ?)").run(JSON.stringify({ a: { type: "string" } }));
     expect(writeDeleteProblem(db, "view", me, false)?.needsAdmin).toBe(true); // empty, but the vault's own
     expect(writeDeleteProblem(db, "guide", me, false)?.needsAdmin).toBe(true);
     // a type whose records include an applet: migrate would reach the applet's fields
@@ -335,11 +340,11 @@ describe("T-581 review: rename and merge never land on a name the vault keeps", 
 describe("review round 2: a write key never becomes the maker of a type the person's records carry", () => {
   it("stamps only when every record carrying it is the writer's", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('diary', 'type')").run();
-    db.prepare("INSERT INTO note_tags (note_id, tag_name) VALUES ('n1', 'diary')").run(); // n1: the person's
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('diary', 'user', 0)").run();
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES ('n1', 'diary')").run(); // n1: the person's
     stampTypeCreator(db, "diary", me, true);
     expect(typeCreator(db, "diary")).toBeNull();
-    db.prepare("INSERT INTO tags (name, kind) VALUES ('fresh', 'type')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden) VALUES ('fresh', 'user', 0)").run();
     stampTypeCreator(db, "fresh", me, true);
     expect(typeCreator(db, "fresh")).toEqual(me);
   });
@@ -374,7 +379,7 @@ describe("a member changes nothing about the vault's shape", () => {
   });
   it("a type the member's own stamp made before this rule is no longer theirs to extend", () => {
     const db = vault();
-    db.prepare("INSERT INTO tags (name, kind, created_by, created_via) VALUES ('mine', 'type', 'u9', 'key:parachute')").run();
+    db.prepare("INSERT INTO types (name, origin, hidden, created_by, created_via) VALUES ('mine', 'user', 0, 'u9', 'key:parachute')").run();
     expect(writeTypeProblem(db, "mine", { fields: { y: { type: "string" } } }, bo, false)?.member).toBe(true);
   });
   it("a malformed call is still told it is malformed", () => {

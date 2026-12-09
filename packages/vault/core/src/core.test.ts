@@ -2632,7 +2632,9 @@ describe("MCP tools", async () => {
     // migrate-field (0.9.2): manage-types {action: "migrate"}; the server
     // layer leaves it out of tools/list (mcp-short.ts FOLD_ONLY).
     expect(names).toContain("migrate-field");
-    expect(tools).toHaveLength(15);
+    // promote-tag (schema 34, T-643 §2.2): manage-types {action: "promote"}; folded like migrate-field.
+    expect(names).toContain("promote-tag");
+    expect(tools).toHaveLength(16);
   });
 
   it("create-note tool works", async () => {
@@ -6704,7 +6706,7 @@ describe("tag hierarchy (tags.parent_names)", async () => {
     // direct DB write, same technique as "malformed parent_names JSON is
     // ignored silently" below. Traversal must stay cycle-safe regardless of
     // how the cycle got there.
-    (store as any).db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?")
+    (store as any).db.prepare("UPDATE types SET parents = ? WHERE name = ?")
       .run(JSON.stringify(["a"]), "b");
     (store as any)._tagHierarchy = null;
     await store.createNote("note-a", { tags: ["a"] });
@@ -6718,7 +6720,7 @@ describe("tag hierarchy (tags.parent_names)", async () => {
     // Stuff a malformed value into the column directly to simulate an
     // out-of-band write. The resolver should drop it without throwing.
     await store.upsertTagRecord("voice", { parent_names: ["manual"] });
-    (store as any).db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?")
+    (store as any).db.prepare("UPDATE types SET parents = ? WHERE name = ?")
       .run("not valid json {{{", "voice");
     // Force cache reload.
     (store as any)._tagHierarchy = null;
@@ -8111,7 +8113,7 @@ describe("schema inheritance via parent_names (vault#270)", async () => {
     // cycle (B declaring A as parent, when A already declares B) — simulate
     // pre-existing cyclic data with a direct DB write, same technique as the
     // "tolerates a cycle without infinite-looping" test above.
-    (store as any).db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?")
+    (store as any).db.prepare("UPDATE types SET parents = ? WHERE name = ?")
       .run(JSON.stringify(["A"]), "B");
     (store as any)._tagHierarchy = null;
     (store as any)._schemaConfig = null;
@@ -8509,9 +8511,11 @@ describe("tag record API (docs/contracts/tag-data-model.md)", async () => {
     expect(r?.parent_names).toBeUndefined();
   });
 
-  it("listTagRecords returns every tag row, sorted by name", async () => {
-    await store.upsertTagRecord("zebra", { description: "z" });
-    await store.upsertTagRecord("alpha", { description: "a" });
+  it("listTagRecords returns every type row, sorted by name (schema 34: plain tags are listPlainTags)", async () => {
+    await store.upsertTagRecord("zebra", { kind: "type", description: "z" });
+    await store.upsertTagRecord("alpha", { kind: "type", description: "a" });
+    await store.upsertTagRecord("plain", { description: "p" });
+    expect((await store.listTagRecords()).map((r) => r.tag)).not.toContain("plain");
     const records = await store.listTagRecords();
     const names = records.map((r) => r.tag);
     const idxAlpha = names.indexOf("alpha");
@@ -8791,7 +8795,8 @@ describe("schema migration v13 → v14", async () => {
 
     // tags row should carry the migrated fields.
     const row = db.prepare(
-      "SELECT name, description, fields, parent_names FROM tags WHERE name = 'voice'",
+      // Schema 34: a row with fields or parents is a type, in `types`.
+      "SELECT name, description, fields, parents AS parent_names FROM types WHERE name = 'voice'",
     ).get() as any;
     expect(row.description).toBe("voice notes");
     expect(JSON.parse(row.fields).recorded_at.type).toBe("string");
@@ -8810,7 +8815,7 @@ describe("schema migration v13 → v14", async () => {
     const db = new Database(":memory:");
     initSchema(db);
     db.prepare(`
-      INSERT INTO tags (name, description, parent_names, created_at, updated_at)
+      INSERT INTO types (name, description, parents, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?)
     `).run(
       "voice",
@@ -8824,7 +8829,7 @@ describe("schema migration v13 → v14", async () => {
     // reintroduce tag_schemas.
     initSchema(db);
 
-    const row = db.prepare("SELECT description, parent_names FROM tags WHERE name = 'voice'").get() as any;
+    const row = db.prepare("SELECT description, parents AS parent_names FROM types WHERE name = 'voice'").get() as any;
     expect(row.description).toBe("voice notes");
     expect(JSON.parse(row.parent_names)).toEqual(["manual"]);
 
@@ -8914,7 +8919,7 @@ describe("schema migration v13 → v14", async () => {
     ).get();
     expect(tableGone).toBeNull();
     const post = db.prepare(
-      "SELECT description, fields, parent_names FROM tags WHERE name = 'voice'",
+      "SELECT description, fields, parents AS parent_names FROM types WHERE name = 'voice'",
     ).get() as any;
     expect(post.description).toBe("voice notes");
     expect(JSON.parse(post.fields).recorded_at.type).toBe("string");

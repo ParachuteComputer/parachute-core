@@ -72,11 +72,12 @@ describe("portable-md attachment links (T-318 #8)", async () => {
     return { imgId: img.id, pdfId: pdf.id };
   }
 
-  it("export rewrites the note's own attachment links to the exported sidecar files", async () => {
+  // Format 1 writes `attachments:` at the top level; format 3 (the default) under `parachute:`, two spaces deeper.
+  it.each([[1, ""], [3, "  "]] as const)("export rewrites the note's own attachment links to the exported sidecar files (format %d)", async (format, indent) => {
     const { imgId, pdfId } = await seedNote();
     const before = await store.getNote("01M67ABS8ABZS3S1ZYSSK28ZVQ");
     const outDir = join(tmpBase, "out");
-    const stats = await exportVaultToDir(store, { outDir, assetsDir: assets, exportedAt: "2026-10-30T15:10:00.000Z" });
+    const stats = await exportVaultToDir(store, { outDir, assetsDir: assets, format, exportedAt: "2026-10-30T15:10:00.000Z" });
     expect(stats.attachments).toBe(2);
 
     const noteFile = join(outDir, `${NOTE_PATH}.md`);
@@ -100,8 +101,8 @@ describe("portable-md attachment links (T-318 #8)", async () => {
     // The record the importer goes by: each rewritten attachment's ref
     // carries the target written in its place. vault.yaml is unchanged.
     const raw = readFileSync(noteFile, "utf-8");
-    expect(raw).toContain(`  - body_link: ${targets[0]}\n    id: ${imgId}\n`);
-    expect(raw).toContain(`  - body_link: ${targets[1]}\n    id: ${pdfId}\n`);
+    expect(raw).toContain(`${indent}  - body_link: ${targets[0]}\n${indent}    id: ${imgId}\n`);
+    expect(raw).toContain(`${indent}  - body_link: ${targets[1]}\n${indent}    id: ${pdfId}\n`);
     expect(readFileSync(join(outDir, SIDECAR_DIR, "vault.yaml"), "utf-8")).not.toContain("attachment_links");
 
     // Only the exported bytes changed: the stored note is as it was.
@@ -135,10 +136,10 @@ describe("portable-md attachment links (T-318 #8)", async () => {
     expect((await target.getNote("01M67ABS8ABZS3S1ZYSSK28ZVQ"))!.content).toBe(BODY);
   });
 
-  it("export → import into a fresh vault gives back the original body, and re-export matches", async () => {
+  it.each([1, 3] as const)("export → import into a fresh vault gives back the original body, and re-export matches (format %d)", async (format) => {
     const { imgId, pdfId } = await seedNote();
     const outA = join(tmpBase, "a");
-    await exportVaultToDir(store, { outDir: outA, assetsDir: assets, exportedAt: "2026-10-30T15:10:00.000Z" });
+    await exportVaultToDir(store, { outDir: outA, assetsDir: assets, format, exportedAt: "2026-10-30T15:10:00.000Z" });
 
     const target = new SqliteStore(new Database(":memory:"));
     const destAssets = join(tmpBase, "dest-assets");
@@ -151,7 +152,7 @@ describe("portable-md attachment links (T-318 #8)", async () => {
     // Re-export: identical bytes once the re-minted attachment ids (a known
     // import limitation) are mapped back.
     const outB = join(tmpBase, "b");
-    await exportVaultToDir(target, { outDir: outB, assetsDir: destAssets, exportedAt: "2026-10-30T15:10:00.000Z" });
+    await exportVaultToDir(target, { outDir: outB, assetsDir: destAssets, format, exportedAt: "2026-10-30T15:10:00.000Z" });
     const newIds = new Map((await target.getAttachments("01M67ABS8ABZS3S1ZYSSK28ZVQ")).map((a) => [a.path, a.id]));
     const mapIds = (s: string) => s.split(newIds.get(IMG_PATH)!).join(imgId).split(newIds.get(PDF_PATH)!).join(pdfId);
     const a = readFileSync(join(outA, `${NOTE_PATH}.md`), "utf-8");

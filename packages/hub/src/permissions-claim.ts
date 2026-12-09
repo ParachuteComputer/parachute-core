@@ -147,3 +147,45 @@ export function scopedAdminProblem(scopes: readonly string[], permissions: unkno
   if (admin.length === 0) return null;
   return `a pass limited to tags (permissions.scoped_tags) can't hold vault admin (${admin.join(", ")}): admin acts on the whole vault. Mint it with read or write, or mint an admin pass with no tag limit.`;
 }
+
+const UNSCOPEABLE_BUILTINS = new Set([
+  "parachute/settings",
+  "parachute/applet-settings",
+  "parachute/pointer",
+  "parachute/receipt",
+  "parachute/approval",
+  "parachute/keys",
+  "parachute/allowed",
+  "parachute/held",
+  "parachute-settings",
+  "parachute-applet-settings",
+  "parachute-pointer",
+  "parachute-receipt",
+  "parachute-approval",
+  "parachute-keys",
+  "parachute-allowed",
+]);
+
+/**
+ * Schema 34 (T-643 §2.4): scoped keys and grants may never name the root `parachute` namespace or any shell/trust
+ * built-in type. Builder/open/admin built-ins may be named explicitly (`parachute/applet`, `parachute/bundle`, etc.).
+ */
+export function scopedBuiltinProblem(permissions: unknown): string | null {
+  const tags =
+    permissions && typeof permissions === "object" && !Array.isArray(permissions)
+      ? (permissions as Record<string, unknown>).scoped_tags
+      : undefined;
+  if (!Array.isArray(tags) || tags.length === 0) return null;
+  for (const raw of tags) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.replace(/^#/, "").trim();
+    const lower = clean.toLowerCase();
+    if (lower === "parachute" || lower === "parachute/") {
+      return `permissions.scoped_tags cannot name "parachute": name specific built-in types instead (e.g. "parachute/bundle")`;
+    }
+    if (UNSCOPEABLE_BUILTINS.has(lower)) {
+      return `permissions.scoped_tags cannot name "${clean}": shell and trust built-in records cannot be reached by scoped keys or grants`;
+    }
+  }
+  return null;
+}

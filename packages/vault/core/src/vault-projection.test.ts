@@ -22,7 +22,9 @@ describe("keptHereLine", () => {
     expect(line).toContain('query-notes { type: "book", limit: 3 }');
   });
   test("the server's own names are hidden; a vault with nothing else gets null", () => {
-    expect(keptHereLine(map([{ name: "guide", count: 5, kind: "tag" }, { name: "skill", count: 1, kind: "type" }, { name: "applet", count: 1, kind: "tag" }]))).toBeNull();
+    expect(keptHereLine(map([{ name: "guide", count: 5, kind: "tag" }, { name: "parachute/skill", count: 1, kind: "type" }, { name: "parachute/applet", count: 1, kind: "type" }]))).toBeNull();
+    // Schema 34: a plain `skill` or `applet` is the person's own word (§5.1), so it is shown like any of theirs.
+    expect(keptHereLine(map([{ name: "skill", count: 2, kind: "type" }]))).toContain("types skill (2)");
     expect(keptHereLine(map([]))).toBeNull();
     expect(keptHereLine(undefined)).toBeNull();
   });
@@ -168,7 +170,7 @@ describe("the brief fits its budget on any vault (T-476 structsims)", () => {
 
   test("every brief says whose words count, a reader's too, before the description and the skills", () => {
     const p = busy();
-    p.map!.tags.push({ name: "skill", count: 1, kind: "type" });
+    p.map!.tags.push({ name: "parachute/skill", count: 1, kind: "type" });
     const md = projectionToMarkdown({ ...args(p), description: "Books and films." });
     expect(md).toContain(OWNER_WORDS_LINE);
     expect(md.indexOf(OWNER_WORDS_LINE)).toBeLessThan(md.indexOf("Books and films."));
@@ -316,7 +318,7 @@ describe("review round 2: the worst fixed configuration, and names (T-476 struct
       query_hints: [],
       getting_started: "https://parachute.computer/docs/",
       stats: { totalNotes: 987654, tagCount: 123456 } as never,
-      map: { total_notes: 987654, tags: [{ name: "skill", count: 1, kind: "type" }, ...names.map((name, i) => ({ name, count: 900000 - i, kind: "type" as const }))], path_buckets: names.slice(0, 300).map((name, i) => ({ name, count: 800000 - i })), unfiled_notes: 0 },
+      map: { total_notes: 987654, tags: [{ name: "parachute/skill", count: 1, kind: "type" }, ...names.map((name, i) => ({ name, count: 900000 - i, kind: "type" as const }))], path_buckets: names.slice(0, 300).map((name, i) => ({ name, count: 800000 - i })), unfiled_notes: 0 },
     };
     const md = projectionToMarkdown({
       vaultName: "home",
