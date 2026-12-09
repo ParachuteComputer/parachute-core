@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { isNoteIdShape } from "../core/src/ulid.ts";
 import { applyImportedNote, beginImportRun, canonicalJson, importObservationDigest, importTargetDigest, readImportReceipt, type ImportedObservation, type ImportRun } from "../core/src/history-import.ts";
 import { hashContent, resolveHistoryPolicy, VERSION_MAX_BYTES, type HistoryPolicy } from "../core/src/history.ts";
-import { FLOW_QUOTING_SINCE, fromExportedAttachmentLinks, parseFrontmatter } from "../core/src/portable-md.ts";
+import { decodeFrontmatterV3, FLOW_QUOTING_SINCE, fromExportedAttachmentLinks, parseFrontmatter } from "../core/src/portable-md.ts";
 import { applyConnectionPragmas, initSchema } from "../core/src/schema.ts";
 import { DEFAULT_PORT, readGlobalConfig, readVaultConfig, vaultDbPath, vaultDir } from "./config.ts";
 import { checkHealth } from "./health.ts";
@@ -194,10 +194,25 @@ function frontmatter(block: string, parser: 1 | 2, reading: "export" | "old-expo
 }
 /** The parser-2 reading of one frontmatter block, for tools that measure it against a mirror. */
 export function parseExportFrontmatter(block: string, reading: "export" | "old-export"): Record<string, unknown> { return frontmatter(block, 2, reading); }
-function inline(raw: string, parser: 1 | 2, reading: "export" | "old-export"): { meta: Record<string, unknown>; content: string } {
+/**
+ * One note's frontmatter in the format 1 shape the walk works from. A format 3 export (flat fields, a `types:` list and
+ * a `parachute:` block) was written by an exporter that quotes every value YAML 1.2 would misread, so it is read as
+ * plain YAML and then decoded the way the vault import decodes it.
+ */
+function noteMeta(block: string, version: 1 | 3, parser: 1 | 2, reading: "export" | "old-export"): Record<string, unknown> {
+  if (version === 1) return frontmatter(block, parser, reading);
+  let read: Record<string, unknown>;
+  try { read = yaml(block); } catch (error) {
+    const id = parser === 2 ? statedId(block) : undefined;
+    if (id !== undefined) throw new UnreadableFrontmatter(id);
+    throw error;
+  }
+  return decodeFrontmatterV3(read);
+}
+function inline(raw: string, version: 1 | 3, parser: 1 | 2, reading: "export" | "old-export"): { meta: Record<string, unknown>; content: string } {
   const match = /^(?:\uFEFF)?---\r?\n([\s\S]*?)^---(?:\r?\n|$)/m.exec(raw);
   if (!match || match.index !== 0) throw new Error("missing_frontmatter");
-  return { meta: frontmatter(match[1]!, parser, reading), content: raw.slice(match[0].length) };
+  return { meta: noteMeta(match[1]!, version, parser, reading), content: raw.slice(match[0].length) };
 }
 function observation(meta: Record<string, unknown>, content: string, commit: string, blob: string, time: string): { id: string; row: ImportedObservation } {
   if (!isNoteIdShape(meta.id)) throw new Error("invalid_id");
@@ -394,16 +409,20 @@ export function stageArchive(repo: string, tip: string, stage: Database, inputSe
       else stage.prepare("INSERT INTO issues VALUES(?,?,?)").run(commit, entry.path, reason);
     };
     const format = files.get(".parachute/vault.yaml");
+    let version: 1 | 3 = 1;
     if (format) {
-      const version = yaml(read(format)).export_format_version;
-      // Format 2 (flat fields, `parachute:` block) is read by the vault import, not by history import yet.
-      if (version === 2) throw new Error("Unsupported portable export format: this is a format 2 export, and git history import reads format 1 only. Export with the default format to keep history.");
-      if (version !== 1) throw new Error("Unsupported portable export format");
+      const stated = yaml(read(format)).export_format_version;
+      // Format 2 (flat fields, `parachute:` block, files placed by type) is read by the vault import, not by history
+      // import: its files can sit away from their notes' paths. Format 3 (the default since schema 34, and what the
+      // mirror writes) keeps each file at its note's path, so its commits are read here.
+      if (stated === 2) throw new Error("Unsupported portable export format: this is a format 2 export, and git history import reads formats 1 and 3 only. Export with the default format to keep history.");
+      if (stated !== 1 && stated !== 3) throw new Error("Unsupported portable export format");
+      version = stated;
     }
     for (const entry of entries.filter(e => /^\.parachute\/notes-meta\/[^/]+\.yaml$/.test(e.path))) {
       let meta: Record<string, unknown> | undefined;
       try {
-        meta = frontmatter(read(entry), parser, readingFor(entry.hash));
+        meta = noteMeta(read(entry), version, parser, readingFor(entry.hash));
         const extension = meta.extension;
         if (!isNoteIdShape(meta.id) || typeof extension !== "string") throw new Error("invalid_sidecar");
         const contentPath = `${meta.path ?? `_unpathed/${meta.id}`}.${extension}`;
@@ -433,7 +452,7 @@ export function stageArchive(repo: string, tip: string, stage: Database, inputSe
         if (cached) {
           collect(cached.note_id, cached.state, () => JSON.parse((parsedBody.get(entry.hash) as { row_json: string }).row_json), { git_path: entry.path, blob: entry.hash });
         } else {
-          const parsed = inline(read(entry), parser, readingFor(entry.hash)); meta = parsed.meta;
+          const parsed = inline(read(entry), version, parser, readingFor(entry.hash)); meta = parsed.meta;
           // Mirror commits are exports (T-318 #8): undo the attachment links the
           // export rewrote, so a staged version is the body the vault stored.
           const extension = typeof meta.extension === "string" ? meta.extension : extname(entry.path).slice(1);

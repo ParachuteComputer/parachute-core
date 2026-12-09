@@ -551,14 +551,9 @@ export const BUILTINS: readonly BuiltinDef[] = [
           applet: { type: "string", required: true },
         },
       },
-      // the app's vaultPick.ts: a list of {hub, vault}
-      hidden_vaults: {
-        type: "object",
-        many: true,
-        open: true,
-        since: 1,
-        fields: { hub: { type: "string" }, vault: { type: "string" } },
-      },
+      // A list either way: the spec (§4.3) writes vault names, the app's vaultPick.ts writes {hub, vault}. Records of
+      // both shapes exist, and holding a person's settings over which one it is would lose them their app's state.
+      hidden_vaults: { type: "json", since: 1 },
     },
   },
   {

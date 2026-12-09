@@ -672,7 +672,7 @@ function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean): string
 }
 
 /** Decode a Format 3 frontmatter/sidecar object back into canonical import fields (`types`, `tags`, `metadata`, `own`). */
-function decodeFrontmatterV3(fm: Record<string, unknown>): Record<string, unknown> {
+export function decodeFrontmatterV3(fm: Record<string, unknown>): Record<string, unknown> {
   const block = fm[V2_BLOCK_KEY];
   const own = block && typeof block === "object" && !Array.isArray(block) ? (block as Record<string, unknown>) : {};
   const metadata: Record<string, unknown> = {};

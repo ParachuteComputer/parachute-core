@@ -13,7 +13,7 @@ import { tmpdir } from "os";
 import { CONFIG_DIR, writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
-import { handleTags, type TagScopeCtx } from "./routes.ts";
+import { handleTags, TYPES_SPACE_REQUESTS, type TagScopeCtx } from "./routes.ts";
 import type { AuthResult } from "./auth.ts";
 
 let tmpHome: string;
@@ -274,7 +274,16 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
       const err = await mcpCall("bindroutes", writer, "manage-types", args).catch((e) => e);
       expect(err.error_type, JSON.stringify(args)).toBe("insufficient_scope");
     }
-    expect(await store.getTagRecord("ghost")).toBeNull();
+    // Schema 34: a parent a type names becomes a type itself (ensureParentType), so "ghost" exists, empty. The fence is
+    // that it stays empty: base2's binding field didn't reach it, base2 is still there, and the person's record is
+    // untouched.
+    const ghost = await store.getTagRecord("ghost");
+    expect(ghost?.fields ?? {}).toEqual({});
+    expect(Object.keys((await store.getTagRecord("base2"))?.fields ?? {})).toEqual(["status"]);
+    // and the empty parent can't be given a binding field directly either
+    const direct = await mcpCall("bindroutes", writer, "manage-types", { tag: "ghost", fields: { status: { type: "string", strict: true, default: "open" } } }).catch((e) => e);
+    expect(direct.error_type).toBe("insufficient_scope");
+    expect((await store.getTagRecord("ghost"))?.fields ?? {}).toEqual({});
     expect((await store.getNoteByPath("Tasks/1"))?.tags).toEqual(["task"]);
   });
 
@@ -289,7 +298,10 @@ describe("T-581 MCP manage-types: owner write evolution & security fences", () =
     await mcpCall("subrename", writer, "manage-types", { tag: "mine/x", fields: { g: { type: "string", required: true } } });
     const err = await mcpCall("subrename", writer, "manage-types", { action: "rename", old_name: "mine", new_name: "shelf" }).catch((e) => e);
     expect(err.error_type).toBe("insufficient_scope");
-    expect(await store.getTagRecord("shelf/x")).toBeNull();
+    // Schema 34: "shelf/x", named as book's parent, is a type itself (ensureParentType), empty. The fence is that the
+    // rename didn't carry mine/x's required field onto it: it stays empty and mine/x keeps its field.
+    expect((await store.getTagRecord("shelf/x"))?.fields ?? {}).toEqual({});
+    expect(Object.keys((await store.getTagRecord("mine/x"))?.fields ?? {})).toEqual(["g"]);
   });
 
   test("a write caller's migrate keeps the person's strict rules, over MCP and REST (T-581 review round 4)", async () => {
@@ -355,8 +367,11 @@ describe("T-581 REST /api/types/*: owner write evolution & security fences", () 
       raw: opts.scoped ?? null,
     };
     const [pathOnly] = sub.split("?");
+    // Schema 34 (T-643): a request built for `/api/types…` is in the types space, as records-rest.ts marks it.
+    const request = new Request(`${BASE}/types${sub}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    TYPES_SPACE_REQUESTS.add(request);
     return handleTags(
-      new Request(`${BASE}/types${sub}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }),
+      request,
       store,
       pathOnly!,
       scope,

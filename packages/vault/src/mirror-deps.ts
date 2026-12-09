@@ -7,7 +7,8 @@
  * vault-store + portable-md.
  */
 
-import { exportVaultToDir, pruneOrphans, writesSchemaSidecar } from "../core/src/portable-md.ts";
+import { exportVaultToDir, pruneOrphans } from "../core/src/portable-md.ts";
+import { listPlainTags } from "../core/src/tag-schemas.ts";
 
 import { defaultHookRegistry } from "../core/src/hooks.ts";
 import { readGlobalConfig, readVaultConfig } from "./config.ts";
@@ -54,17 +55,14 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
       // walk per dimension; cheap on typical vaults.
       const allNotes = await store.queryNotes({ limit: 1_000_000, sort: "asc" });
       const validNoteIds = new Set(allNotes.map((n) => n.id));
-      // Tag names with schema content drive the schema sidecars. Filter
-      // through `hasSchemaContent` — a tag whose schema content was wiped
-      // via `deleteTagSchema` keeps its tags-table row (bare name), so a
-      // map-by-name set would leave the stale sidecar in the mirror
-      // indefinitely. Only schema-bearing tags belong in this set.
-      // Reviewer-flagged on vault#382 (Critical #1).
-      // A type only `kind` records gets a sidecar too (writesSchemaSidecar, T-318 §8a).
+      // The mirror exports in the default format (3): every type the vault defines gets `.parachute/types/<name>.yaml`
+      // (a built-in only when a person added fields to it), and a plain tag with a description gets
+      // `.parachute/tags/<name>.yaml`. The keep-lists name exactly those, or every mirror run would write a sidecar and
+      // then prune it. A type whose definition was deleted has no row left, so its stale sidecar still goes.
       const tagRecords = await store.listTagRecords();
-      const recordedTypes = await store.recordedTypeNames();
-      const validTagNames = new Set(
-        tagRecords.filter((t) => writesSchemaSidecar(t, recordedTypes)).map((t) => t.tag),
+      const validTagNames = new Set(tagRecords.map((t) => t.tag));
+      const validPlainTagNames = new Set(
+        listPlainTags(store.db).filter((t) => t.description).map((t) => t.name),
       );
       // Attachment IDs across all notes (the prune sweep keys on id).
       const validAttachmentIds = new Set<string>();
@@ -76,6 +74,7 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
         outDir,
         validNoteIds,
         validTagNames,
+        validPlainTagNames,
         validAttachmentIds,
       });
       return {

@@ -11,7 +11,7 @@ import { BunStore } from "./vault-store.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 import { getLinksHydrated } from "../core/src/links.ts";
 import { buildVaultProjection, ROLE_LINE } from "../core/src/vault-projection.ts";
-import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES } from "./routes.ts";
+import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { expandTokenTagScope } from "./tag-scope.ts";
 import type { TagScopeCtx } from "./routes.ts";
 import { extractApiKey } from "./auth.ts";
@@ -627,7 +627,7 @@ describe("deeper link queries", async () => {
 describe("MCP tools", async () => {
   test("generates the consolidated tool set", () => {
     const tools = generateMcpTools(store);
-    expect(tools.length).toBe(15);
+    expect(tools.length).toBe(16);
 
     const names = tools.map((t) => t.name);
     expect(names).toContain("query-notes");
@@ -636,6 +636,8 @@ describe("MCP tools", async () => {
     expect(names).toContain("delete-note");
     expect(names).toContain("list-tags");
     expect(names).toContain("update-tag");
+    // promote-tag (schema 34, T-643) — turns a plain tag into a type in one step.
+    expect(names).toContain("promote-tag");
     expect(names).toContain("delete-tag");
     expect(names).toContain("find-path");
     expect(names).toContain("vault-info");
@@ -2474,6 +2476,13 @@ function mkReq(method: string, path: string, body?: unknown): Request {
     init.headers = { "Content-Type": "application/json" };
   }
   return new Request(`${BASE}${path}`, init);
+}
+
+// Schema 34 (T-643): a request in the types space, as records-rest.ts marks one built for `/api/types…`.
+function mkTypesReq(method: string, path: string, body?: unknown): Request {
+  const req = mkReq(method, path, body);
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
 }
 
 describe("HTTP /notes", async () => {
@@ -6572,7 +6581,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
 describe("HTTP GET /notes — validation_status on reads (vault#555)", async () => {
   test("GET /notes/:id surfaces validation_status (enum_mismatch on an indexed field)", async () => {
     const res0 = await handleTags(
-      mkReq("PUT", "/tags/widget555", { fields: { status: { type: "string", enum: ["a", "b"], indexed: true } } }),
+      mkTypesReq("PUT", "/types/widget555", { fields: { status: { type: "string", enum: ["a", "b"], indexed: true } } }),
       store,
       "/widget555",
     );
@@ -7224,26 +7233,44 @@ describe("HTTP /tags", async () => {
     expect(daily.count).toBe(2);
   });
 
-  test("GET /tags?tag=name returns single tag detail with schema", async () => {
+  test("GET /types?tag=name returns single type detail with schema", async () => {
     await store.createNote("A", { tags: ["person"] });
     await store.upsertTagSchema("person", { description: "A person", fields: { name: { type: "string" } } });
-    const res = await handleTags(mkReq("GET", "/tags?tag=person"), store);
+    const res = await handleTags(mkTypesReq("GET", "/types?tag=person"), store);
     const body = await res.json() as any;
     expect(body.name).toBe("person");
     expect(body.count).toBe(1);
     expect(body.description).toBe("A person");
     expect(body.fields.name.type).toBe("string");
+    // The plain-tag door refuses a type's name and points at /api/types.
+    const plain = await handleTags(mkReq("GET", "/tags?tag=person"), store);
+    expect(plain.status).toBe(422);
+    const refusal = await plain.json() as any;
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.hint).toContain("/api/types/person");
   });
 
-  test("PUT /tags/:name upserts schema", async () => {
+  test("PUT /types/:name upserts schema", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { description: "A person", fields: { name: { type: "string" } } }),
+      mkTypesReq("PUT", "/types/person", { description: "A person", fields: { name: { type: "string" } } }),
       store,
       "/person",
     );
     const body = await res.json() as any;
     expect(body.tag).toBe("person");
     expect(body.description).toBe("A person");
+    // `/api/tags` takes plain labels only: `fields` there is refused with the fix.
+    const viaTags = await handleTags(
+      mkReq("PUT", "/tags/other", { fields: { name: { type: "string" } } }),
+      store,
+      "/other",
+    );
+    expect(viaTags.status).toBe(422);
+    const refusal = await viaTags.json() as any;
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.field).toBe("fields");
+    expect(refusal.error).toContain("/api/types/other");
+    expect(await store.getTagRecord("other")).toBeNull();
   });
 
   // P1 regression (vault#398 review) — the REST PUT path calls
@@ -7258,12 +7285,12 @@ describe("HTTP /tags", async () => {
       .filter((n) => n.startsWith("meta_"));
   }
 
-  test("PUT /tags/:name with a bad indexed-field name returns 400 + leaves schema unchanged (vault#478)", async () => {
+  test("PUT /types/:name with a bad indexed-field name returns 400 + leaves schema unchanged (vault#478)", async () => {
     // kebab-case indexed field violates [A-Za-z0-9_]. Pre-fix this persisted
     // the declaration then 500'd on index creation, leaving a tag claiming an
     // index the engine couldn't build (the "lying schema" loop).
     const res = await handleTags(
-      mkReq("PUT", "/tags/meeting", { fields: { "meeting-type": { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/meeting", { fields: { "meeting-type": { type: "string", indexed: true } } }),
       store,
       "/meeting",
     );
@@ -7280,10 +7307,10 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("meeting-type");
   });
 
-  test("PUT /tags/:name {fields:null} drops the orphaned generated column", async () => {
+  test("PUT /types/:name {fields:null} drops the orphaned generated column", async () => {
     // Declare an indexed field via REST PUT — column materializes.
     await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: true } } }),
       store,
       "/project",
     );
@@ -7292,7 +7319,7 @@ describe("HTTP /tags", async () => {
 
     // Clear all fields via REST PUT {fields:null} — column must drop.
     const res = await handleTags(
-      mkReq("PUT", "/tags/project", { fields: null }),
+      mkTypesReq("PUT", "/types/project", { fields: null }),
       store,
       "/project",
     );
@@ -7303,9 +7330,9 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("status");
   });
 
-  test("PUT /tags/:name indexed:false toggle drops the generated column", async () => {
+  test("PUT /types/:name indexed:false toggle drops the generated column", async () => {
     await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: true } } }),
       store,
       "/project",
     );
@@ -7314,7 +7341,7 @@ describe("HTTP /tags", async () => {
     // Re-PUT the same field with indexed:false — REST merges, so the field
     // stays in the schema but loses its index → column drops.
     const res = await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: false } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: false } } }),
       store,
       "/project",
     );
@@ -7323,19 +7350,19 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("status");
   });
 
-  test("PUT /tags/:name respects the co-declaration guard (keeps column for a live co-declarer)", async () => {
+  test("PUT /types/:name respects the co-declaration guard (keeps column for a live co-declarer)", async () => {
     await handleTags(
-      mkReq("PUT", "/tags/asset", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/asset", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
       store,
       "/asset",
     );
     await handleTags(
-      mkReq("PUT", "/tags/storyboard", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/storyboard", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
       store,
       "/storyboard",
     );
     // Clear asset's fields — storyboard still declares aspect_ratio → keep.
-    await handleTags(mkReq("PUT", "/tags/asset", { fields: null }), store, "/asset");
+    await handleTags(mkTypesReq("PUT", "/types/asset", { fields: null }), store, "/asset");
     expect(notesMetaCols()).toContain("meta_aspect_ratio");
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).toContain("aspect_ratio");
   });
@@ -7345,7 +7372,7 @@ describe("HTTP /tags", async () => {
   // returns it byte-for-byte. Only a top-level non-map (array/primitive)
   // or non-serializable input is rejected with invalid_relationships.
 
-  test("PUT /tags/:name persists the opaque vocabulary map; GET returns it verbatim (vault#428)", async () => {
+  test("PUT /types/:name persists the opaque vocabulary map; GET returns it verbatim (vault#428)", async () => {
     const vocab = {
       "works-on": { from: "person", to: "project" },
       "member-of": { from: "person", to: "organization" },
@@ -7353,13 +7380,13 @@ describe("HTTP /tags", async () => {
       "based-at": { from: "project", to: "place" },
     };
     const put = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: vocab }),
+      mkTypesReq("PUT", "/types/person", { relationships: vocab }),
       store,
       "/person",
     );
     expect(put.status).toBe(200);
 
-    const get = await handleTags(mkReq("GET", "/tags/person"), store, "/person");
+    const get = await handleTags(mkTypesReq("GET", "/types/person"), store, "/person");
     expect(get.status).toBe(200);
     const body = await get.json() as any;
     // Byte-for-byte: serialize both sides and compare exactly.
@@ -7367,35 +7394,35 @@ describe("HTTP /tags", async () => {
     expect(body.relationships).toEqual(vocab);
   });
 
-  test("PUT /tags/:name still accepts the historical typed relationships shape (backwards-compat)", async () => {
+  test("PUT /types/:name still accepts the historical typed relationships shape (backwards-compat)", async () => {
     const typed = { owned_by: { target_tag: "person", cardinality: "one", description: "DRI" } };
     const put = await handleTags(
-      mkReq("PUT", "/tags/project", { relationships: typed }),
+      mkTypesReq("PUT", "/types/project", { relationships: typed }),
       store,
       "/project",
     );
     expect(put.status).toBe(200);
-    const get = await handleTags(mkReq("GET", "/tags/project"), store, "/project");
+    const get = await handleTags(mkTypesReq("GET", "/types/project"), store, "/project");
     const body = await get.json() as any;
     expect(body.relationships).toEqual(typed);
   });
 
-  test("PUT /tags/:name round-trips nested arbitrary relationship values verbatim", async () => {
+  test("PUT /types/:name round-trips nested arbitrary relationship values verbatim", async () => {
     const vocab = { rel: { from: "a", to: "b", note: "freeform", weight: 3, tags: ["x", "y"] } };
     const put = await handleTags(
-      mkReq("PUT", "/tags/thing", { relationships: vocab }),
+      mkTypesReq("PUT", "/types/thing", { relationships: vocab }),
       store,
       "/thing",
     );
     expect(put.status).toBe(200);
-    const get = await handleTags(mkReq("GET", "/tags/thing"), store, "/thing");
+    const get = await handleTags(mkTypesReq("GET", "/types/thing"), store, "/thing");
     const body = await get.json() as any;
     expect(body.relationships).toEqual(vocab);
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for a top-level array", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for a top-level array", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: ["not", "a", "map"] }),
+      mkTypesReq("PUT", "/types/person", { relationships: ["not", "a", "map"] }),
       store,
       "/person",
     );
@@ -7406,9 +7433,9 @@ describe("HTTP /tags", async () => {
     expect(body.error.length).toBeGreaterThan(0);
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for a top-level primitive", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for a top-level primitive", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: "just-a-string" as unknown as Record<string, unknown> }),
+      mkTypesReq("PUT", "/types/person", { relationships: "just-a-string" as unknown as Record<string, unknown> }),
       store,
       "/person",
     );
@@ -7417,9 +7444,9 @@ describe("HTTP /tags", async () => {
     expect(body.error_type).toBe("invalid_relationships");
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for an empty relationship key", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for an empty relationship key", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: { "": { from: "a", to: "b" } } }),
+      mkTypesReq("PUT", "/types/person", { relationships: { "": { from: "a", to: "b" } } }),
       store,
       "/person",
     );
@@ -7430,10 +7457,10 @@ describe("HTTP /tags", async () => {
     expect(body.error.length).toBeGreaterThan(0);
   });
 
-  test("DELETE /tags/:name removes tag and schema", async () => {
+  test("DELETE /types/:name removes tag and schema", async () => {
     await store.createNote("A", { tags: ["doomed"] });
     await store.upsertTagSchema("doomed", { description: "will be deleted" });
-    const res = await handleTags(mkReq("DELETE", "/tags/doomed"), store, "/doomed");
+    const res = await handleTags(mkTypesReq("DELETE", "/types/doomed"), store, "/doomed");
     const body = await res.json() as any;
     expect(body.deleted).toBe(true);
     expect((await store.listTags()).some((t) => t.name === "doomed")).toBe(false);

@@ -89,22 +89,26 @@ describe("a box with no web app falls back honestly", () => {
 });
 
 describe("a key limited to some tags learns nothing from a link", () => {
-  test("an applet it can't see as one gets a record's link; a type it can't see claims nothing; a key that sees both gets both", async () => {
+  test("an applet record is refused to it without naming the applet; a type it can't see claims nothing; a key that sees both gets both", async () => {
     process.env[APP_ORIGIN_ENV] = "https://app.example";
     writeVaultConfig({ name: "v", api_keys: [], created_at: new Date().toISOString() });
     const store = getVaultStore("v");
     const applet = await store.createNote("export default () => null;", {
       path: "Applets/Seeds",
-      tags: ["applet", "task"],
+      // schema 34: an applet is a `parachute/applet` record whose manifest keys sit flat in its fields (`id` is `slug`)
+      tags: ["parachute/applet", "task"],
       extension: "tsx",
-      metadata: { applet: { contract: 2, id: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["read"] }] }] }, opens: [{ type: "seed", path: "Seeds/" }] },
+      metadata: { contract: 2, slug: "seeds", name: "Seeds", access: [{ vault: "here", allow: [{ path: "Seeds/", verbs: ["read"] }] }], opens: [{ type: "seed", path: "Seeds/" }] },
     });
     const seed = await store.createNote("Sow in March.", { path: "Seeds/Marigold", tags: ["task", "seed"] });
 
-    // limited to `task`: the applet record reads as a plain record, and the seed's hidden type opens nothing
-    const a: any = await tool("v", "update-note", ["task"]).execute({ id: applet.id, append: "\n// x" });
-    expect(a.link).toBe(`https://app.example/v/v/n/${applet.id}`);
-    expect(JSON.stringify(a)).not.toContain("/a/");
+    // limited to `task`: since schema 34 such a key can't write a Parachute app record at all, and the refusal names
+    // no type and gives no link (before, the write went through and the reply read it as a plain record); the seed's
+    // hidden type opens nothing
+    let refused: any;
+    try { await tool("v", "update-note", ["task"]).execute({ id: applet.id, append: "\n// x" }); } catch (e) { refused = e; }
+    expect(refused?.error_type).toBe("builtin_class_forbidden");
+    expect(`${refused?.message} ${JSON.stringify(refused)}`).not.toMatch(/parachute\/applet|\/a\/|app\.example/);
     const s: any = await tool("v", "update-note", ["task"]).execute({ id: seed.id, append: "\nx" });
     expect(s.link).toBe(`https://app.example/v/v/n/${seed.id}`);
     expect(s).not.toHaveProperty("open_in");

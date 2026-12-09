@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunStore } from "./vault-store.ts";
-import { handleTags, type TagScopeCtx } from "./routes.ts";
+import { handleTags, TYPES_SPACE_REQUESTS, type TagScopeCtx } from "./routes.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 
 let db: Database;
@@ -21,9 +21,12 @@ beforeEach(() => {
 });
 afterEach(() => db.close());
 
+// Schema 34 (T-643): a type's fields are defined in the types space, `/api/types/:name`, as records-rest.ts marks it.
 function tags(method: string, sub: string, body?: unknown, scope?: TagScopeCtx): Promise<Response> {
+  const req = new Request(`${BASE}/types${sub}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  TYPES_SPACE_REQUESTS.add(req);
   return handleTags(
-    new Request(`${BASE}/tags${sub}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }),
+    req,
     store,
     sub,
     ...(scope ? [scope] : []),

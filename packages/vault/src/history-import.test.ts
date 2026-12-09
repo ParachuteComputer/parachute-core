@@ -485,6 +485,32 @@ test("mirror commits keep a hand-written relative attachment link as written (T-
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a format 3 mirror commit (flat fields, a parachute: block) stages the note's fields, path and created_at (T-643)", async () => {
+  // Since schema 34 the mirror writes format 3: fields sit flat in the frontmatter and the note's own keys under
+  // `parachute:`. A staged version must hold the fields as the vault stored them, not an empty metadata.
+  const { SqliteStore } = await import("../core/src/store.ts");
+  const { exportVaultToDir } = await import("../core/src/portable-md.ts");
+  const dir = mkdtempSync(join(tmpdir(), "history-format3-")), db = new Database(":memory:");
+  try {
+    const store = new SqliteStore(new Database(":memory:"));
+    const metadata = { status: "open", count: 3, parachute: "a field named like the block" };
+    const note = await store.createNote("Plant the garlic.\n", { path: "Notes/plan", metadata });
+    const repo = repoAt(join(dir, "repo"));
+    await exportVaultToDir(store, { outDir: repo, exportedAt: "2026-10-30T00:00:00.000Z" });
+    expect(readFileSync(join(repo, ".parachute/vault.yaml"), "utf8")).toContain("export_format_version: 3");
+    git(repo, "add", "."); git(repo, "commit", "-m", "mirror");
+    stageArchive(repo, git(repo, "rev-parse", "HEAD"), db);
+    expect(db.query("SELECT * FROM issues").all()).toEqual([]);
+    const rows = db.query("SELECT note_id, row_json FROM observations").all() as { note_id: string; row_json: string }[];
+    expect(rows.map(r => r.note_id)).toEqual([note.id]);
+    const row = JSON.parse(rows[0]!.row_json);
+    expect(row.metadata).toEqual(metadata);
+    expect(row.path).toBe("Notes/plan");
+    expect(row.content).toBe("Plant the garlic.\n");
+    expect(row.created_at).toBe(note.createdAt);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a mirror commit from the old exporter, with a string plain YAML refuses, is an observation and not a source issue", () => {
   const dir = mkdtempSync(join(tmpdir(), "import-old-exporter-")), stage = new Database(":memory:");
   try {

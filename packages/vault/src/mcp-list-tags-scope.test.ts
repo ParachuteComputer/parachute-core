@@ -154,25 +154,23 @@ describe("MCP list-tags single-tag path — tag-scope enforcement (vault#550 fol
 
   // vault#554 carry-forward: the wrapper's SECOND scrub branch (the one
   // AFTER the early out-of-scope short-circuit above) fires when the queried
-  // tag itself IS in the allowlist but core still reports tag_not_found —
-  // the hollow-tag case (vault#550: no identity row, no notes directly
-  // carrying it) reached ONLY via a child's `parent_names`. Core computes
-  // `did_you_mean` vault-wide (scope-unaware by architecture), so it can
-  // name an out-of-scope tag; the wrapper must strip that suggestion even
-  // though the queried tag itself passed the allowlist gate. This branch was
-  // execution-verified in a prior review; this test commits it.
+  // tag itself IS in the allowlist but core still reports tag_not_found.
+  // Core computes `did_you_mean` vault-wide (scope-unaware by architecture),
+  // so it can name an out-of-scope tag; the wrapper must strip that
+  // suggestion even though the queried tag itself passed the allowlist gate.
+  // This branch was execution-verified in a prior review; this test commits it.
+  //
+  // Schema 34 (T-643): the old trigger was a HOLLOW tag, reachable only via a
+  // child's `parent_names`. A parent named on a type now becomes a type
+  // itself, so that tag is no longer hollow. The branch is still reached by an
+  // allowlisted name with no row at all (a token may name a tag before it
+  // exists); the second half pins that the old hollow setup now resolves.
   test("scoped token + in-scope HOLLOW tag (reachable only via a child's parent_names) scrubs an out-of-scope did_you_mean", async () => {
     seedVault("journal");
     const store = getVaultStore("journal");
 
-    // "health" itself has NO identity row and NO note directly carrying it —
-    // it's in the allowlist expansion ONLY because "kale" declares it as a
-    // parent. "kale" is deliberately NOT lexically close to "health" (the
-    // mission's "non-close child") so it can't win did_you_mean and mask
-    // the bug this test targets.
-    await store.upsertTagRecord("kale", { parent_names: ["health"] });
-    await store.createNote("k", { tags: ["kale"] });
-
+    // "health" has NO identity row and NO note carrying it; it is in the
+    // allowlist only because the token names it.
     // Out-of-scope decoy, lexically close to "health" (prefix match) — this
     // is what core's vault-wide suggestSimilarTag would pick if nothing
     // scrubbed it.
@@ -186,5 +184,15 @@ describe("MCP list-tags single-tag path — tag-scope enforcement (vault#550 fol
     // The scrub: did_you_mean must NOT leak the out-of-scope "healthy",
     // even though "health" (the query) itself passed the allowlist gate.
     expect(result.did_you_mean).toBeUndefined();
+
+    // "kale" names "health" as a parent: "health" becomes a type, so it is
+    // found, and nothing out of scope rides along.
+    await store.upsertTagRecord("kale", { parent_names: ["health"] });
+    await store.createNote("k", { tags: ["kale"] });
+    const tool2 = await listTagsTool("journal", ["health"]);
+    const found = (await tool2.execute({ tag: "health" })) as any;
+    expect(found.error_type).toBeUndefined();
+    expect(found.name).toBe("health");
+    expect(JSON.stringify(found)).not.toContain("healthy");
   });
 });
