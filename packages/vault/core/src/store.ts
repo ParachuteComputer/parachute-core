@@ -316,9 +316,8 @@ export class BunSqliteStore implements Store {
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
     /**
-     * T-655 D7 (a restore): changed values sync as usual. For a value that stayed the same, the restore only adds:
-     * the link to the record the value names, when it's missing and the caller may see that record. It deletes
-     * nothing, so a link to another record under the field's name stays too.
+     * T-655 D7 (a restore): changed values sync as usual, and a value that stayed the same is checked against its
+     * links and put back in step, within what the caller may see (see the unchanged-value branch below).
      */
     rebuild = false,
   ): void {
@@ -341,13 +340,24 @@ export class BunSqliteStore implements Store {
       }
 
       if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it. A restore (T-655 D7) only adds: when the value names one
-        // record the caller may see and the field has no link to it, that link is made. Nothing is deleted, so links
-        // already there keep their metadata, whoever made them and whether or not the caller can see them.
+        // unchanged — link (if any) already reflects it. A restore (T-655 D7) checks it is in step:
+        // - the value names a record the caller may see: the field links to that record only. The link is made if
+        //   it's missing (one already there keeps its metadata); links under the field's name to other records the
+        //   caller can see go. Links to records it can't see stay.
+        // - the value names a record the caller can't see: nothing is touched or queued.
+        // - the value names no one record: it is queued (or recorded as ambiguous) again, as any write does.
         if (rebuild && typeof nextValue === "string" && nextValue.trim() !== "") {
           const held = resolveLinkTargetDetailed(this.db, nextValue);
-          if (held.resolved && (!linkVisible || linkVisible(held.note_id!))) {
+          if (!held.resolved) {
+            const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
+            if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
+          } else if (!linkVisible || linkVisible(held.note_id!)) {
             outbound ??= linkOps.getLinks(this.db, note.id, { direction: "outbound" });
+            for (const l of outbound) {
+              if (l.relationship !== fieldName || l.targetId === held.note_id) continue;
+              if (linkVisible && !linkVisible(l.targetId)) continue;
+              linkOps.deleteLink(this.db, note.id, l.targetId, fieldName);
+            }
             if (!outbound.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
               linkOps.createLink(this.db, note.id, held.note_id!, fieldName);
             }
@@ -441,7 +451,9 @@ export class BunSqliteStore implements Store {
    *
    * Two sets that are IDENTICAL (regardless of original order/duplicates in
    * either array) short-circuit to a no-op — mirrors the scalar path's
-   * unchanged-value fast path.
+   * unchanged-value fast path. On a restore (`rebuild`, T-655 D7) they don't:
+   * a missing link is made, nothing is removed, and a record the caller can't
+   * see is neither linked nor queued.
    */
   private syncReferenceFieldArrayLinks(
     noteId: string,
@@ -472,6 +484,8 @@ export class BunSqliteStore implements Store {
           desiredTargetIds.add(held.note_id!);
           continue;
         }
+        // T-655 D7: a restore's top-up doesn't queue a record the caller can't see (it exists; it isn't a forward ref).
+        if (sameMembership && held.resolved && !linkVisible(held.note_id!)) continue;
       }
       const outcome = resolveOrQueueLink(this.db, noteId, value, fieldName, linkVisible);
       if (outcome.status === "resolved") desiredTargetIds.add(outcome.note_id);
@@ -1148,7 +1162,7 @@ export class BunSqliteStore implements Store {
       // Reference-field auto-link sync (vault#typed-reference-field). Only
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
-      // A restore (T-655 D7) rebuilds every reference link from the restored values, not only the changed ones.
+      // A restore (T-655 D7) also puts unchanged values' links back in step (see syncReferenceFieldLinks).
       if (updates.metadata !== undefined) {
         this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible, updates.historyOp === "restore");
       }
