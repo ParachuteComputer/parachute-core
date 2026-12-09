@@ -315,15 +315,27 @@ export class BunSqliteStore implements Store {
     priorMetadata: Record<string, unknown> | undefined,
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
+    /**
+     * T-655 D7 (a restore): clear each reference field's links and make them again from the current values, rather
+     * than touching only the values that changed. A link that went out of step with its field while the value stayed
+     * the same comes back, and a field the restored version lacks loses its link.
+     */
+    rebuild = false,
   ): void {
     const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: note.tags ?? [] });
     if (resolution.mergedFields.size === 0) return;
 
     const metadata = note.metadata ?? {};
-    const prior = priorMetadata ?? {};
+    const prior = rebuild ? {} : (priorMetadata ?? {});
 
     for (const [fieldName, { spec }] of resolution.mergedFields) {
       if (spec.type !== "reference") continue;
+
+      if (rebuild) {
+        linkOps.deleteLinksBySourceRelationship(this.db, note.id, fieldName);
+        clearQueuedLink(this.db, note.id, fieldName);
+        clearAmbiguousLink(this.db, note.id, fieldName);
+      }
 
       const nextValue = metadata[fieldName];
       const priorValue = prior[fieldName];
@@ -1123,10 +1135,9 @@ export class BunSqliteStore implements Store {
       // Reference-field auto-link sync (vault#typed-reference-field). Only
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
-      // A restore (T-655 D7) rebuilds every reference link from the restored values, not only the changed ones, so a
-      // link that went out of step with its field while the value stayed the same comes back too.
+      // A restore (T-655 D7) rebuilds every reference link from the restored values, not only the changed ones.
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, updates.historyOp === "restore" ? undefined : priorMetadataForRefs, linkVisible);
+        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible, updates.historyOp === "restore");
       }
 
       refreshCompactState(this.db, id);

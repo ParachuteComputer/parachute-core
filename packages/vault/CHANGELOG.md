@@ -8,7 +8,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ### Fixed (T-655 Phase 0: links)
 - **A link's metadata is kept on create.** `links[].metadata` on `create-note`/`create-record` and `POST /api/notes`
-  was dropped; it is saved now, as on update. A `metadata` that isn't an object is refused before the write.
+  was dropped; it is saved now, as on update. A `metadata` that isn't an object is refused before the write. A link
+  whose target doesn't exist yet still loses its metadata when it resolves later (the queue has no column for it;
+  schema 35).
 - **Adding a link that exists updates its metadata.** It was ignored. The new metadata merges in one level deep;
   `null` removes a key; an omitted or empty `metadata` leaves the link as it was.
 - **`wikilink` is kept for body links.** A structured link (`links`, `links.add`) named `wikilink`, in any case, is
@@ -21,8 +23,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **A link's relationship hint** no longer says "any word"; it asks to reuse the vault's own names, in kebab-case.
 - **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
   `transcript_of` links stay as they are.
-- **A restore rebuilds reference-field links** from the restored values, including a link that went missing while
-  the field kept its value.
+- **A restore rebuilds reference-field links** from the restored values: a link that went missing while the field
+  kept its value comes back, and a field the restored version lacks loses its link.
 
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,

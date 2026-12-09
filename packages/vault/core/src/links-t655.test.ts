@@ -104,6 +104,21 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
   });
 
+  it("a restore to a version without the field removes the field's link", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
+    const proj = await store.createNote("the project", { path: "Projects/Alpha" });
+    const ada = await store.createNote("Ada", { path: "People/Ada" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"] });
+    const set = await store.updateNote(task.id, { metadata: { project: "Projects/Alpha", people: ["People/Ada"] } });
+    const out = () => linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => `${l.relationship}->${l.targetId}`).sort();
+    expect(out()).toEqual([`people->${ada.id}`, `project->${proj.id}`].sort());
+    const versions = await store.listNoteVersions(task.id);
+    const v = versions.find((x: any) => x.metadata?.project === undefined)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: set.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.metadata?.project).toBeUndefined();
+    expect(out()).toEqual([]);
+  });
+
   it("a restore rebuilds a reference link that went missing while the value stayed the same", async () => {
     await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
     const proj = await store.createNote("the project", { path: "Projects/Alpha" });

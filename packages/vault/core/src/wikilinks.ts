@@ -684,7 +684,7 @@ export function sqlHasBrokenLinks(
 // Sync — maintain wikilink-based links for a note
 // ---------------------------------------------------------------------------
 
-const WIKILINK_REL = "wikilink";
+const WIKILINK_REL = linkOps.WIKILINK_RELATIONSHIP;
 
 /**
  * Deduplicate parsed wikilinks by target (case-insensitively) — the same
