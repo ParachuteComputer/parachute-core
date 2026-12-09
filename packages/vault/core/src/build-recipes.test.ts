@@ -4,6 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
 import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, DOCS_APPLET_LINKS } from "./build-recipes.ts";
+import { BUILTINS, validateBuiltinRecord } from "./builtin-types.ts";
 import { OFFLINE_PAGES } from "./docs-tool.ts";
 import { pagesAndAppletsFiles } from "./skill-files.ts";
 
@@ -86,16 +87,22 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_EXAMPLES_LIST.length).toBe(3);
     const page = appletExamples(DOCS_APPLET_LINKS);
     for (const e of APPLET_EXAMPLES_LIST) {
-      expect(e.record.tags).toEqual(["applet"]);
+      expect(e.record.types).toEqual(["parachute/applet"]);
+      expect("tags" in e.record).toBe(false);
+      expect("applet" in e.record.fields).toBe(false);
+      // the vault's own registry accepts the manifest as written (a refused example would teach a write that fails)
+      const applet = BUILTINS.find((b) => b.type === "parachute/applet")!;
+      expect(validateBuiltinRecord(applet, JSON.parse(JSON.stringify(e.record.fields))).violations, e.title).toEqual([]);
       expect(e.record.extension).toBe("tsx");
-      expect(e.record.fields.applet.contract).toBe(2);
+      expect(e.record.fields.contract).toBe(2);
+      expect(e.record.fields.slug).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
       expect(e.record.body).toBe(e.code);
       expect(e.code).toMatch(/export default function \w+\(\)/);
       for (const m of e.code.matchAll(/from\s+"([^"]+)"/g)) expect(["react", "parachute"], e.title).toContain(m[1]!);
       // a part, or one of the kit's calls (ready, vault)
       for (const p of partsIn(e.code).filter((n) => !["ready", "vault"].includes(n))) expect(APPLET_PARTS, `${e.title}: ${p}`).toContain(`### ${p}\n`);
       // the folder its code reads is one its card asks for
-      const folders = e.record.fields.applet.access.flatMap((a) => a.allow.map((r) => r.path));
+      const folders = e.record.fields.access.flatMap((a) => a.allow.map((r) => r.path));
       for (const m of e.code.matchAll(/pathPrefix:\s*"([^"]+)"/g)) expect(folders, e.title).toContain(m[1]!);
       expect(page).toContain(e.code);
       // a part of level 12 (Figure, Tag, Meter, Row) needs a record that asks for it, or an older app breaks instead of asking to update

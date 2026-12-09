@@ -176,7 +176,7 @@ export default function A() {
     // the worked examples the docs tool serves get no warning
     const { APPLET_EXAMPLES_LIST } = await import("../core/src/build-recipes.ts");
     for (const ex of APPLET_EXAMPLES_LIST) {
-      const r = { tags: [...ex.record.tags], extension: ex.record.extension, content: ex.code, metadata: ex.record.fields as unknown as Record<string, unknown> };
+      const r = { tags: [...ex.record.types], extension: ex.record.extension, content: ex.code, metadata: ex.record.fields as unknown as Record<string, unknown> };
       expect(appletWarning(r), ex.title).toBeNull();
     }
   });

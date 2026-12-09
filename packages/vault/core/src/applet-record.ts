@@ -5,8 +5,8 @@
  * `tsx` its extension. The registry's schema (builtin-types.ts) refuses a missing or mistyped field at the write; this
  * file adds the app's own finer rules as a warning. The app decides whether it runs; the vault only keeps the record. So a write
  * that left one the app can't read used to fail silently: it landed, the applet never showed, and nothing said why.
- * The commonest way there is the vault's own rule, that fields merge one level deep, so a change to one key of the
- * manifest replaces all of it.
+ * The commonest way there was the old rule that fields merged one level deep, so a change to one key of the nested
+ * manifest replaced all of it; since schema 34 fields merge at any depth (RFC 7386) and the manifest is flat.
  *
  * {@link appletWarning} is the warning a write's reply carries then (`applet_manifest`). A warning, never a refusal:
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take

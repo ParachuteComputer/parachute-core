@@ -761,9 +761,10 @@ function applyTagScopeWrappers(
       else n.validation_status = scrubbed;
     }
     const out = scoped ? scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags) : n;
-    // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
-    // (the co-tag rule above: a reply names only tags in scope).
-    if (scoped && out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
+    // T-476: `applet_manifest` says the record is a `parachute/applet`. A key that can't see that type isn't told so
+    // (the co-tag rule above: a reply names only names in scope).
+    const namesApplet = (xs: unknown) => Array.isArray(xs) && xs.includes("parachute/applet");
+    if (scoped && out && Array.isArray(out.warnings) && !namesApplet(out.types) && !namesApplet(out.tags)) {
       out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
       if (out.warnings.length === 0) delete out.warnings;
     }

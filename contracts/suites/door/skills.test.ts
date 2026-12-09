@@ -318,7 +318,8 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     // The applet recipe: the record, that the person allows it, and how a change is sent.
     const applet = await file("applet.md");
     expect(applet).toMatch(/You can't allow it for them/);
-    expect(applet).toMatch(/send the \*\*whole\*\* `applet` object/);
+    // Schema 34 (T-643): fields merge at any depth, so a change sends only what changes.
+    expect(applet).toMatch(/`fields` merge at any depth[\s\S]{0,80}send only what changes/);
     expect(applet).toMatch(/show its card again/);
     // T-476 (app-links.test.ts): after a write, the person gets its link. Both skills say so.
     expect(applet).toMatch(/Give them the reply's\s+`link`: it opens the applet in their Parachute app/);
@@ -348,11 +349,11 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     expect(codes.length).toBe(3);
     const writer = await mcp("write");
     for (const [i, args] of records.entries()) {
-      const id = runId(args.fields.applet.id).toLowerCase().replace(/[^a-z0-9]+/g, "-");
-      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: codes[i], fields: { ...args.fields, applet: { ...args.fields.applet, id } } });
+      const id = runId(args.fields.slug).toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: codes[i], fields: { ...args.fields, slug: id } });
       try {
         expect(made.warnings, `${args.path}: ${JSON.stringify(made.warnings)}`).toBeUndefined();
-        expect(made.tags).toContain("applet");
+        expect(made.types).toContain("parachute/applet");
         expect(made.extension).toBe("tsx");
       } finally { await writer.call("delete-record", { id: made.id }); }
     }
@@ -372,9 +373,9 @@ describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28:
     const id = runId("tasks").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     const writer = await mcp("write");
     try {
-      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: code, fields: { applet: { ...args.fields.applet, id } } });
+      const made = await writer.call("create-record", { ...args, path: `Applets/${id}`, body: code, fields: { ...args.fields, slug: id } });
       expect(made.warnings, JSON.stringify(made.warnings)).toBeUndefined();
-      expect(made.tags).toContain("applet");
+      expect(made.types).toContain("parachute/applet");
       expect(made.extension).toBe("tsx");
       const changed = await writer.call("update-record", { id: made.id, if_updated_at: made.updatedAt, body_edit: { old_text: "Nothing open.", new_text: "All done." } });
       // T-476: an edit over MCP answers with the changed lines, not the whole body.

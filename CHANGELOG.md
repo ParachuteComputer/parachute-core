@@ -6,6 +6,30 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: schema 34 (T-643)
+
+**Types and tags are two things.** A type has fields; a tag is a label. The vault's schema moves to 34: types live in
+their own table, and Parachute's own records (applets, bundles, views, themes, settings, approvals, skills…) are 15
+built-in `parachute/*` types with flat fields. Opening a 0.9.0 vault migrates it once, in one transaction, without
+changing a record's body, field values or write stamps; a record that can't take its new shape is kept whole as
+`parachute/held`, with `was` and `why`. Going back to 0.9.0 is restoring the backup the upgrade takes: 0.9.0 refuses a
+schema 34 vault.
+
+- `/api/types` (and `list-types`) lists types only, with no `kind`; built-ins are left out unless asked for
+  (`include_hidden`). `/api/tags` lists tags only and refuses `fields`, with the fix (`PUT /api/types/{name}`).
+- Built-in types are locked: no change, no subtype, for admin and `force` too.
+- Old names: `parachute-applet` and the like are translated, with a `legacy_platform_name` warning, through 0.9.x.
+  `applet`, `skill`, `view` and `component` are refused with the fix unless the vault has its own type of that name.
+- Fields can be objects and lists of objects. An update merges fields at any depth (JSON Merge Patch: `null` removes
+  one); `replace_fields: true` replaces them all.
+- Queries take `type: [a, b]` (any of them) and `exclude_type`.
+- Export writes format 3 by default (`types/` and `tags/`); formats 1 and 2 stay available with `--format`.
+- `GET /api/vault` and `vault-info` report `schema_version: 34`.
+- Who may write a built-in record follows its class (open, builder, admin, shell, trust); a tag-scoped key can't write
+  an applet. The hub signs a `shell` claim for Parachute's own app; the vault asks for it only when
+  `PARACHUTE_REQUIRE_SHELL_CLAIM` is set.
+- Skills are `parachute/skill`; `skills-rev`, `skills_pin` and `if_skills_rev` work as before.
+
 ## 0.9.1-pre.1
 
 Fixes from watching ChatGPT, Gemini and Claude work in a new vault and build applets, owner write growing types
