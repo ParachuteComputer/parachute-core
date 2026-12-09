@@ -38,9 +38,10 @@ approved applets sees the door as before, plus (2025) the `resources` capability
 
 ## Which applets are offered
 
-An applet record (tagged `applet`, a `.tsx`, `.jsx` or `.html` note with `fields.applet` {id, name}) is offered when
-the newest approval for it that counts approves its code as it is now. An approval is a kind 30479 Nostr event under
-`fields.approval` of a record tagged `parachute-approval` in this vault (the app writes them at
+An applet record (type `parachute/applet`, a `.tsx`, `.jsx` or `.html` note with flat fields `slug`, `name`, …) is
+offered when the newest approval for it that counts approves its code as it is now. An approval is a kind 30479 Nostr
+event under `fields.event` of a record of type `parachute/approval` (`fields.subject` is `<host>|<vault>|<record id>`,
+one record per subject) in this vault (the app writes them at
 `Parachute/Approvals/<host>/<vault>/<record id>`). It counts when:
 
 - its id is its hash and its signature holds;

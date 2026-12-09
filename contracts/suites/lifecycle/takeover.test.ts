@@ -13,10 +13,12 @@
 // parachute-vault.service (a box can have both unit files), and a stock home made by those old programs. The
 // takeover must pause only the units that are active or enabled.
 //
-// Not covered here: a home older than the core's schema (e.g. hub schema 16, vaults at 26). There, opening the
-// home runs today's existing migrations, so rollback means restoring the backup ("restore-backup"). That path is
-// proven by a rehearsal on a copy of a backup, not in CI. Exit 8 (a failed post-start check) has no
-// black-box trigger here either.
+// The stock home's vaults are at schema 32 and this core's is 34 (T-643), so opening the home migrates them, and an
+// older engine refuses a migrated vault: the takeover reports the migration, and going back is restoring the backup
+// ("restore-backup"; T-643 spec §8.4: "This ends 'going back … is code-only' … Backup first; restore is the way
+// back"). So the rollback here exports every note changed under core, then puts the backup back. The code-only
+// rollback (a home at core's own schema) has no stock home to show it here any more. Exit 8 (a failed post-start
+// check) has no black-box trigger here either.
 //
 // Green since lane E (packages/cli/src/takeover.ts). The setup test proves the old install and stock home are real
 // (the old `parachute` from the fake global install serves the notes). The fake systemctl runs every unit it is
@@ -185,7 +187,7 @@ describe("takeover: setup", () => {
 });
 
 describe("takeover", () => {
-  test("detection: --dry-run --json reports the old hub and vault, both units, the vaults with note counts and schemas, no migrations, a code-only rollback", async () => {
+  test("detection: --dry-run --json reports the old hub and vault, both units, the vaults with note counts and schemas, the vault's migration, a rollback that restores the backup", async () => {
     const stock = await oldStock();
     const { m, s, noteCount } = await oldMachine("tk-detect");
     const vaultSchema = schemaOf(vaultDb(m, s));
@@ -206,9 +208,11 @@ describe("takeover", () => {
     for (const h of rep.running as any[]) expect(h.unit).toBe(HUB_UNIT);
     expect(rep.vaults).toEqual([{ name: s.vaultName, notes: noteCount, schema: vaultSchema }]);
     expect(rep.hub_schema).toBe(hubSchema);
-    // Same-schema home: core opens it without a migration, so going back is starting the old programs.
-    expect(rep.migrations).toEqual([]);
-    expect(rep.rollback).toBe("code-only");
+    // The stock vault is below core's schema (32 < 34, T-643): opening it migrates the vault, not the hub, and an older
+    // engine can't open it after, so going back is restoring the backup.
+    expect(vaultSchema).toBeLessThan(34);
+    expect(rep.migrations).toEqual([`vault ${s.vaultName}: schema ${vaultSchema} → 34`]);
+    expect(rep.rollback).toBe("restore-backup");
     expect(Array.isArray(rep.plan) && rep.plan.length > 0).toBe(true);
   }, 120_000);
 
@@ -222,8 +226,10 @@ describe("takeover", () => {
     const text = r.stdout + r.stderr;
     for (const want of [old.hubVersion, old.vaultVersion, HUB_UNIT, VAULT_UNIT, s.vaultName]) expect(text).toContain(want);
     expect(text).toMatch(new RegExp(`\\b${noteCount} notes\\b`));
-    // Same schema, so nothing about restoring a backup to go back.
-    expect(text).not.toMatch(/restor\w* the backup/i);
+    // The migration, by name, and that going back means restoring the backup (not just starting the old programs).
+    expect(text).toContain(`vault ${s.vaultName}: schema ${schemaOf(vaultDb(m, s))} → 34`);
+    expect(text).toMatch(/restor\w* the backup/i);
+    expect(text).not.toMatch(/nothing is converted/i);
     expect(await snapshot(m, true)).toEqual(before);
     expect(m.systemctlCalls().slice(calls).filter((c) => MUTATING.test(c))).toEqual([]);
     expect(existsSync(join(m.user, "parachute-takeover"))).toBe(false);
@@ -299,7 +305,7 @@ describe("takeover", () => {
     expect((await readNotes(s.origin, s.vaultName, s.readPass)).status).toBe(200);
   }, 120_000);
 
-  test("after takeover: old units stopped and disabled, old install untouched, core serves the same notes, an old pass verifies, schemas unchanged", async () => {
+  test("after takeover: old units stopped and disabled, old install untouched, core serves the same notes, an old pass verifies, the vault migrated after its backup", async () => {
     const { m, s } = await oldMachine("tk-after");
     const notesBefore = (await readNotes(s.origin, s.vaultName, s.readPass)).notes;
     const vaultSchema = schemaOf(vaultDb(m, s));
@@ -329,8 +335,15 @@ describe("takeover", () => {
     } finally {
       await c.stop();
     }
-    expect(schemaOf(vaultDb(m, s))).toBe(vaultSchema);
+    // The vault is at core's schema now (T-643: 32 → 34); the hub's number didn't move. The backup, taken before
+    // core first opened the home, holds the vault at the schema the old programs open.
+    expect(schemaOf(vaultDb(m, s))).toBe(34);
     expect(schemaOf(hubDb(m))).toBe(hubSchema);
+    const backup = String(json(r, "takeover --yes --json").backup);
+    const manifest = readManifest(backup);
+    const byHash = new Map([...fileHashes(backup)].map(([p, h]) => [h, join(backup, p)]));
+    const rel = [...manifest.keys()].find((p) => p.endsWith(`/${s.vaultName}/vault.db`))!;
+    expect(schemaOf(byHash.get(manifest.get(rel)!)!)).toBe(vaultSchema);
   }, 120_000);
 
   test("once paused, the old hub unit can't start again: not while the takeover runs, not by hand, not in an upgrade's gap while core is stopped (#127)", async () => {
@@ -845,11 +858,13 @@ describe("takeover", () => {
     expect(existsSync(join(m.user, "parachute-takeover"))).toBe(false);
   }, 120_000);
 
-  test("rollback: a note written under core reads and updates under the old programs", async () => {
+  test("rollback: the backup goes back, a note written under core is exported first, and the old programs read and update the home", async () => {
     const { m, s } = await oldMachine("tk-rollback");
     const before = await snapshot(m, true);
+    const vaultSchema = schemaOf(vaultDb(m, s));
     const t = await core(m, ["takeover", "--home", m.home, "--yes", "--json"]);
     must(t.code === 0, `takeover --yes exited ${t.code}: ${t.stderr.slice(-600)}`);
+    const backup = String(json(t, "takeover --yes --json").backup);
 
     // Written to the v0.8 the unit runs; the rollback is what stops it.
     await coreUnit(m, s);
@@ -864,6 +879,16 @@ describe("takeover", () => {
     const calls = m.systemctlCalls().length;
     const r = await core(m, ["takeover", "--rollback", "--yes", "--json"]);
     must(r.code === 0, `takeover --rollback --yes exited ${r.code}: ${r.stderr.slice(-600)}`);
+    // Core migrated the vault (32 → 34, T-643), which the old programs can't open: the rollback restores the backup,
+    // after exporting every note changed since, so the note written under core is kept beside it.
+    const out = json(r, "takeover --rollback --yes --json");
+    expect(out).toMatchObject({ rolled_back: true, rollback: "restore-backup" });
+    expect(out.exported_notes).toBeGreaterThanOrEqual(1);
+    expect(schemaOf(vaultDb(m, s))).toBe(vaultSchema);
+    const exports = readdirSync(backup).filter((n) => n.startsWith("changed-since-takeover-"));
+    expect(exports.length).toBe(1);
+    const changed = readdirSync(join(backup, exports[0]!)).flatMap((f) => JSON.parse(readFileSync(join(backup, exports[0]!, f), "utf8")).changed as any[]);
+    expect(changed.find((n) => n.id === written.id)).toMatchObject({ content: "Planted garlic in October; mulch after the first frost.", tags: expect.arrayContaining(["made-up"]) });
     // The old hub unit is back on and enabled; the leftover vault unit stays as it was.
     expect(m.unit(HUB_UNIT)).toEqual({ active: true, enabled: true });
     expect(changesTo(m, HUB_UNIT, calls).length).toBeGreaterThan(0);
@@ -874,17 +899,19 @@ describe("takeover", () => {
     must((await m.run(["systemctl", "--user", "stop", HUB_UNIT])).code === 0, "stopping the old hub unit failed");
     expect((await m.run(["systemctl", "--user", "start", HUB_UNIT])).code).toBe(0);
     expect(m.unit(HUB_UNIT)).toEqual({ active: true, enabled: true });
-    // The old programs, as their unit runs them again, on the same home.
+    // The old programs, as their unit runs them again, on the restored home: every note as it was, the one written
+    // under core only in the export, and a note reads and updates.
     await serving(m, s, HUB_UNIT);
     {
       const api = rest(`${s.origin}/vault/${s.vaultName}`, s.writePass);
-      const got = await api.get(`/notes/${written.id}`);
-      expect(got.status).toBe(200);
-      expect(got.body.content).toBe("Planted garlic in October; mulch after the first frost.");
-      const up = await api.patch(`/notes/${written.id}`, { content: "Garlic mulched.", if_updated_at: got.body.updatedAt });
-      expect(up.status).toBe(200);
-      expect((await api.get(`/notes/${written.id}`)).body.content).toBe("Garlic mulched.");
+      expect((await api.get(`/notes/${written.id}`)).status).toBe(404);
       for (const n of s.notes) expect((await api.get(`/notes/${n.id}`)).body.content).toBe(n.content);
+      const first = s.notes[0]!;
+      const got = await api.get(`/notes/${first.id}`);
+      expect(got.status).toBe(200);
+      const up = await api.patch(`/notes/${first.id}`, { content: "Garlic mulched.", if_updated_at: got.body.updatedAt });
+      expect(up.status).toBe(200);
+      expect((await api.get(`/notes/${first.id}`)).body.content).toBe("Garlic mulched.");
     }
   }, 120_000);
 });

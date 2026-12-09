@@ -44,7 +44,7 @@ const OPS: [string, string][] = [
 const NUMERIC = new Set(["gt", "gte", "lt", "lte"]);
 
 beforeAll(async () => {
-  const put = await api.put(`/tags/${enc(tag)}`, {
+  const put = await api.put(`/types/${enc(tag)}`, {
     fields: { [stage]: { type: "string" }, [stageIx]: { type: "string", indexed: true }, [points]: { type: "integer" }, [pointsIx]: { type: "integer", indexed: true }, [price]: { type: "number" } },
   });
   if (put.status !== 200) throw new Error(`setup: declaring ${tag} gave ${put.status} ${said(put.body)}`);

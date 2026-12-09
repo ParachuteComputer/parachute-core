@@ -51,7 +51,9 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const list = await c.call("query-records", { type, fields: { [miles]: { gte: 10 } } });
       expect(list.map((x: any) => x.path)).toEqual([path]);
       const t = await c.call("list-types", { name: type });
-      expect(t.kind).toBe("type");
+      // Schema 34 (T-643): list-types answers types only, so it carries no `kind` column.
+      expect(t.name).toBe(type);
+      expect(t).not.toHaveProperty("kind");
       fp("records/mcp.list-types.shape", shape(t));
       const clash: any = await c.client.callTool({ name: "create-record", arguments: { path: `${path}-x`, body: "x", content: "y" } });
       fp("records/mcp.old-word-beside-new", { refused: clash?.isError === true, type: clash?.structuredContent?.error_type ?? null });
@@ -134,7 +136,7 @@ describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST"
 
   test("create, read, filter by type and delete a record at /api/records", async () => {
     const type = runId("visit");
-    expect((await admin.put(`/tags/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
+    expect((await admin.put(`/types/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
     const path = `records/${runId("r")}`;
     const made = await api.post("/records", { path, body: "Went there.", types: [type], tags: ["pinned"], fields: { city: "Lyon" } });
     fp("records/rest.create.status", made.status);
@@ -164,7 +166,7 @@ describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST"
 
   test("a type's name in `tags` on the record door answers the same way", async () => {
     const type = runId("kind");
-    expect((await admin.put(`/tags/${enc(type)}`, { fields: { a: { type: "string" } } })).status).toBe(200);
+    expect((await admin.put(`/types/${enc(type)}`, { fields: { a: { type: "string" } } })).status).toBe(200);
     const r = await api.post("/records", { path: `records/${runId("r")}`, body: "x", tags: [type] });
     // The spec refuses it with the fix. Recorded rather than required, so a door that still accepts it shows up in
     // the comparison instead of failing alone.

@@ -25,11 +25,13 @@ function vault(applet: Record<string, unknown>, code = CODE, at: { record: strin
   const tags = [["d", `${hub}|v|${at.record}`]];
   const id = createHash("sha256").update(JSON.stringify([0, pub, n, 30479, tags, content])).digest("hex");
   const ev = { kind: 30479, created_at: n, tags, content, id, pubkey: pub, sig: hex(schnorr.sign(Buffer.from(id, "hex"), sk)) };
-  const records = [{ id: at.record, path: at.path, extension: "tsx", tags: ["applet"], fields: { applet: { id: at.id, ...applet } }, body: code }];
-  const approvals = [{ id: `${at.record}-APP`, path: "Parachute/Approvals/x", tags: ["parachute-approval"], fields: { approval: ev } }];
+  // schema 34: flat manifest fields (`slug` for id) on a parachute/applet; the signed event as an approval's `event`
+  const { id: _id, ...rest } = applet as { id?: unknown };
+  const records = [{ id: at.record, path: at.path, extension: "tsx", types: ["parachute/applet"], tags: [], fields: { slug: at.id, ...rest }, body: code }];
+  const approvals = [{ id: `${at.record}-APP`, path: "Parachute/Approvals/x", types: ["parachute/approval"], tags: [], fields: { subject: `${hub}|v|${at.record}`, event: ev } }];
   const query: McpToolDef = {
     name: "query-records", description: "", inputSchema: {}, requiredVerb: "read",
-    execute: async (a: Record<string, unknown>) => ((a.offset as number) > 0 ? [] : a.tag === "applet" ? records : approvals),
+    execute: async (a: Record<string, unknown>) => ((a.offset as number) > 0 ? [] : a.type === "parachute/applet" ? records : approvals),
   } as never;
   return Object.assign(query, { records, approvals });
 }
@@ -76,7 +78,7 @@ describe("the MCP App's edges", () => {
     expect(reads).toEqual([]);
     // approved (its main record's code): its folder is read, and a read that throws drops only it, not an applet beside it
     const a = vault({ name: "People" }, folder), b = vault({ name: "Notes" }, CODE, { record: "01ONE", path: "Applets/Notes", id: "notes" });
-    const both = { ...a, execute: async (x: Record<string, unknown>) => ((x.offset as number) > 0 ? [] : x.tag === "applet" ? [...a.records, ...b.records] : [...a.approvals, ...b.approvals]) } as never;
+    const both = { ...a, execute: async (x: Record<string, unknown>) => ((x.offset as number) > 0 ? [] : x.type === "parachute/applet" ? [...a.records, ...b.records] : [...a.approvals, ...b.approvals]) } as never;
     expect((await approvedApplets([counted(both, true)], "v", new Set([pub]), origins)).map((x) => x.id)).toEqual(["notes"]);
     expect(reads).toEqual(["Applets/People/"]);
   });

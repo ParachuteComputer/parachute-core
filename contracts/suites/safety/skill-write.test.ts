@@ -1,7 +1,7 @@
 // T-641 (K0): every write path in Core's store enforces skill standing (`skillAuthority`).
 //
-// A skill record (type `skill` or any subtype declared under `skill`) is instructions every AI connected to the vault
-// may follow. Only an unscoped admin key (or an explicit below-the-door owner operation: packs, imports, CLI) may
+// A skill record (the built-in type `parachute/skill`, schema 34, T-643; `skill` before it) is instructions every AI
+// connected to the vault may follow. A built-in type has no subtypes, so no type declared under it makes a skill. Only an unscoped admin key (or an explicit below-the-door owner operation: packs, imports, CLI) may
 // create, edit, delete, forget, erase history, tag/untag, restore a version, or add/remove/modify an attachment on a
 // skill. A write-only token, a tag-scoped admin token, a shared-vault member token (even if claiming admin), and
 // webhook triggers must all be refused — leaving the skill untouched.
@@ -10,7 +10,7 @@
 // and triggers bypassed the route-level pre-write check.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mcp, operator, pass, rest, runId, services } from "../lib.ts";
+import { enc, mcp, operator, pass, rest, runId, services } from "../lib.ts";
 import { resignClaims, scopedAdmin } from "./_lib.ts";
 
 const s = services();
@@ -18,8 +18,9 @@ const op = operator();
 const R = runId("skw").replace(/-/g, "");
 const createdIds: string[] = [];
 const createdTriggers: string[] = [];
+const SKILL = "parachute/skill";
 
-async function makeSkill(name: string, body = "Use short sentences.", tags: string[] = ["skill"]): Promise<{ id: string; path: string; updatedAt: string }> {
+async function makeSkill(name: string, body = "Use short sentences.", tags: string[] = [SKILL]): Promise<{ id: string; path: string; updatedAt: string }> {
   const path = `Skills/${R}/${name}`;
   const r = await op.post("/notes", { path, tags, metadata: { description: `Made-up skill ${name}.` }, content: body });
   if (r.status !== 201) throw new Error(`setup: creating skill ${path} gave ${r.status}: ${JSON.stringify(r.body)}`);
@@ -67,6 +68,7 @@ describe("T-641 K0: non-admin callers cannot delete or forget a skill", () => {
     const tokens = [
       ["write", await pass({ level: "write" })],
       ["scoped-admin", await scopedAdmin(["skill"])],
+      ["scoped-admin (built-in name)", await scopedAdmin([SKILL])],
       ["member", await memberWriteToken()],
     ] as const;
 
@@ -115,7 +117,7 @@ describe("T-641 K0: non-admin callers cannot delete or forget a skill", () => {
     const v2 = await op.patch(`/notes/${skill.id}`, { content: "Version two.", if_updated_at: skill.updatedAt });
     expect(v2.status).toBe(200);
 
-    const scopedTok = await scopedAdmin(["skill"]);
+    for (const scopedTok of [await scopedAdmin(["skill"]), await scopedAdmin([SKILL])]) {
     const scopedApi = rest(s.vaultViaHub, scopedTok);
     const forgetRest = await scopedApi.del(`/notes/${skill.id}?erase_history=true`);
     expect(forgetRest.status, `scoped-admin forget REST: ${JSON.stringify(forgetRest.body)}`).toBe(403);
@@ -131,6 +133,7 @@ describe("T-641 K0: non-admin callers cannot delete or forget a skill", () => {
       expect(forgetMcp?.error_type, "scoped-admin forget MCP").toBe("skill_needs_admin");
     } finally {
       await scopedMcp.close();
+    }
     }
 
     // Write-only and member tokens are also refused on forget and erase history.
@@ -159,48 +162,92 @@ describe("T-641 K0: non-admin callers cannot delete or forget a skill", () => {
 });
 
 describe("T-641 K0: non-admin callers cannot tag/untag or version-restore a skill", () => {
-  test("untagging `skill` (and subtypes) and adding `skill` to an existing note are refused via REST and MCP", async () => {
+  // Schema 34 (T-643 §5.4): before it a type declared under `skill` made its records skills; a built-in type has no
+  // subtypes, so that declaration is refused for every caller (admin and `force` included), and the old way in is shut.
+  test("no type can be declared under parachute/skill, by anyone, with or without force", async () => {
     const subType = `${R}playbook`;
-    const subDef = await op.put(`/tags/${subType}`, { parent_names: ["skill"] });
-    expect(subDef.status, JSON.stringify(subDef.body)).toBe(200);
+    const adminApi = rest(s.vaultViaHub, await pass({ level: "admin" }));
+    for (const [label, api, q] of [
+      ["operator", op, ""],
+      ["operator with force", op, "?force=true"],
+      ["unscoped admin", adminApi, ""],
+    ] as const) {
+      const r = await api.put(`/types/${enc(subType)}${q}`, { parent_names: [SKILL] });
+      expect(r.status, `${label}: ${JSON.stringify(r.body)}`).toBe(403);
+      expect(r.body?.error_type, label).toBe("builtin_type_locked");
+    }
+    const forced = await op.put(`/types/${enc(subType)}`, { parent_names: [SKILL], force: true });
+    expect(forced.status, `force in the body: ${JSON.stringify(forced.body)}`).toBe(403);
+    expect(forced.body?.error_type).toBe("builtin_type_locked");
+    // Nothing was declared: the name is not a type under parachute/skill, so a write key's record carrying it is no skill.
+    const after = await op.get(`/types`);
+    expect(after.status).toBe(200);
+    const row = (after.body as any[]).find((t) => t.name === subType);
+    expect(JSON.stringify(row?.parent_names ?? [])).not.toContain(SKILL);
+  });
 
+  test("untagging parachute/skill and adding it to an existing note are refused via REST and MCP", async () => {
     const skill = await makeSkill("tag-skill", "Rules here.");
-    const subSkill = await makeSkill("tag-sub", "Sub rules here.", [subType]);
     const plain = await makeNote("tag-plain", "Just a note.");
 
     const writerTok = await pass({ level: "write" });
     const api = rest(s.vaultViaHub, writerTok);
 
-    // REST: remove skill / #Skill / subtype from skill
-    const rem1 = await api.patch(`/notes/${skill.id}`, { tags: { remove: ["skill"] }, if_updated_at: skill.updatedAt });
-    expect(rem1.status).toBe(403);
-    expect(rem1.body?.error_type).toBe("skill_needs_admin");
+    // REST: remove the skill type from a skill
+    for (const tag of [SKILL, `#${SKILL}`]) {
+      const rem = await api.patch(`/notes/${skill.id}`, { tags: { remove: [tag] }, if_updated_at: skill.updatedAt });
+      expect(rem.status, `remove ${tag}: ${JSON.stringify(rem.body)}`).toBe(403);
+      expect(rem.body?.error_type, `remove ${tag}`).toBe("skill_needs_admin");
+    }
 
-    const remSub = await api.patch(`/notes/${subSkill.id}`, { tags: { remove: [subType] }, if_updated_at: subSkill.updatedAt });
-    expect(remSub.status).toBe(403);
-    expect(remSub.body?.error_type).toBe("skill_needs_admin");
-
-    // REST: add skill / #Skill / subtype to plain note
-    for (const tag of ["skill", "#Skill", subType]) {
+    // REST: add the skill type to a plain note
+    for (const tag of [SKILL, `#${SKILL}`]) {
       const add = await api.patch(`/notes/${plain.id}`, { tags: { add: [tag] }, if_updated_at: plain.updatedAt });
-      expect(add.status, `add ${tag}`).toBe(403);
+      expect(add.status, `add ${tag}: ${JSON.stringify(add.body)}`).toBe(403);
       expect(add.body?.error_type, `add ${tag}`).toBe("skill_needs_admin");
     }
+    // The old name is refused too (the vault has no type of its own called skill), and writes nothing.
+    const old = await api.patch(`/notes/${plain.id}`, { tags: { add: ["skill"] }, if_updated_at: plain.updatedAt });
+    expect(old.status, `add skill: ${JSON.stringify(old.body)}`).toBe(422);
+    expect(old.body?.error_type, "add skill").toBe("old_platform_name");
 
     // MCP: same checks
     const c = await mcp(`${s.vaultViaHub}/mcp`, writerTok);
     try {
-      const mRem = await c.refused("update-note", { id: skill.id, tags: { remove: ["skill"] }, if_updated_at: skill.updatedAt });
+      const mRem = await c.refused("update-note", { id: skill.id, tags: { remove: [SKILL] }, if_updated_at: skill.updatedAt });
       expect(mRem?.error_type).toBe("skill_needs_admin");
-      const mAdd = await c.refused("update-note", { id: plain.id, tags: { add: ["skill"] }, if_updated_at: plain.updatedAt });
+      const mAdd = await c.refused("update-note", { id: plain.id, tags: { add: [SKILL] }, if_updated_at: plain.updatedAt });
       expect(mAdd?.error_type).toBe("skill_needs_admin");
+      const mOld = await c.refused("update-note", { id: plain.id, tags: { add: ["skill"] }, if_updated_at: plain.updatedAt });
+      expect(mOld?.error_type).toBe("old_platform_name");
     } finally {
       await c.close();
     }
 
-    expect((await op.get(`/notes/${skill.id}`)).body.tags).toContain("skill");
-    expect((await op.get(`/notes/${subSkill.id}`)).body.tags).toContain(subType);
-    expect((await op.get(`/notes/${plain.id}`)).body.tags).not.toContain("skill");
+    const skillAfter = await op.get(`/notes/${skill.id}`);
+    expect(skillAfter.body.tags).toContain(SKILL);
+    expect(skillAfter.body.updatedAt).toBe(skill.updatedAt);
+    const plainAfter = await op.get(`/notes/${plain.id}`);
+    expect(plainAfter.body.tags).not.toContain(SKILL);
+    expect(plainAfter.body.tags).not.toContain("skill");
+    expect(plainAfter.body.updatedAt).toBe(plain.updatedAt);
+    expect(((await op.get("/skills")).body.skills as any[]).map((k) => k.id)).toEqual(expect.arrayContaining([skill.id]));
+  });
+
+  // Before schema 34 `#Skill` named the skill type (names matched without case). Now only the built-in's own name
+  // makes a skill: a write key may put a plain label spelled `Skill` on a note, and the note is no skill.
+  test("a label spelled `#Skill` from a write key makes no skill", async () => {
+    const plain = await makeNote("tag-cased", "Just a note.");
+    const api = rest(s.vaultViaHub, await pass({ level: "write" }));
+    const add = await api.patch(`/notes/${plain.id}`, { tags: { add: ["#Skill"] }, if_updated_at: plain.updatedAt });
+    expect([200, 403, 422], JSON.stringify(add.body)).toContain(add.status);
+    const after = await op.get(`/notes/${plain.id}`);
+    expect(after.body.types ?? [], JSON.stringify(after.body)).not.toContain(SKILL);
+    expect(after.body.tags ?? []).not.toContain(SKILL);
+    expect(after.body.tags ?? []).not.toContain("skill");
+    const skills = await op.get("/skills");
+    expect(skills.status).toBe(200);
+    expect((skills.body.skills as any[]).map((k) => k.id)).not.toContain(plain.id);
   });
 
   test("restoring an old version of a skill is refused for write, tag-scoped admin, and member tokens", async () => {
@@ -212,6 +259,7 @@ describe("T-641 K0: non-admin callers cannot tag/untag or version-restore a skil
     for (const [label, tok] of [
       ["write", await pass({ level: "write" })],
       ["scoped-admin", await scopedAdmin(["skill"])],
+      ["scoped-admin (built-in name)", await scopedAdmin([SKILL])],
       ["member", await memberWriteToken()],
     ] as const) {
       const api = rest(s.vaultViaHub, tok);
@@ -233,6 +281,7 @@ describe("T-641 K0: non-admin callers cannot add, remove, or transcribe-attach o
     for (const [label, tok] of [
       ["write", await pass({ level: "write" })],
       ["scoped-admin", await scopedAdmin(["skill"])],
+      ["scoped-admin (built-in name)", await scopedAdmin([SKILL])],
       ["member", await memberWriteToken()],
     ] as const) {
       const api = rest(s.vaultViaHub, tok);
@@ -308,7 +357,7 @@ describe("T-641 K0: triggers cannot mutate a skill record", () => {
       const reg = await op.post("/triggers", {
         name: trigName,
         events: ["created", "updated"],
-        when: { tags: ["skill"] },
+        when: { tags: [SKILL] },
         action: { webhook: `http://127.0.0.1:${webhook.port}/hook`, send: "json" },
       });
       expect([200, 201]).toContain(reg.status);
@@ -339,7 +388,7 @@ describe("T-641 K0: positive paths for unscoped admin", () => {
 
     const created = await api.post("/notes", {
       path: `Skills/${R}/admin-full`,
-      tags: ["skill"],
+      tags: [SKILL],
       metadata: { description: "Admin lifecycle test skill." },
       content: "Step 1.",
     });

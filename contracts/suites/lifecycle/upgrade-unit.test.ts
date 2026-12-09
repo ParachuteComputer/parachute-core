@@ -7,7 +7,9 @@
 // the machine's systemctl is the contracts' stand-in, which runs each unit's ExecStart for real.)
 //   - the unit's next start runs 0.9, which backs up first and records the exact version it came from;
 //   - `upgrade --rollback` marks the home and points the links back at 0.8's copy: after a restart the unit runs
-//     0.8, and 0.8 serves every record 0.9 wrote;
+//     0.8. Code-only is refused (exit 1, nothing changed, the links stay): 0.9's step moved the vault's schema
+//     number (32 → 34, T-643 spec §8.4: "restore is the way back"), so it is `--rollback --restore`, which exports
+//     every record 0.9 wrote or changed and puts the backup back; 0.8 serves the backup's records;
 //   - 0.9 then leaves the home alone (exit 7, nothing opened or changed): a command, and the server a unit still
 //     pointing at 0.9 would start. Before this, such a unit moved the home forward again at its next restart;
 //   - `upgrade`, run with 0.9, is the way forward again: refused while 0.8 serves, then the backup, the record, the
@@ -33,6 +35,8 @@ let writer = "";
 let nine = "";
 const ids: Record<string, string> = {};
 const wrote: Record<string, string> = {};
+/** What 0.8 serves once the backup is restored: each record's content as 0.8 last wrote it. */
+const served: Record<string, string> = {};
 
 const info = candidate();
 const prevBin = join(info.previousCoreDir, "bin", "parachute");
@@ -165,14 +169,27 @@ describe("lifecycle/upgrade through the service unit", () => {
     }
   }, 240_000);
 
-  test("upgrade --rollback points the unit's links back: after a restart the unit runs 0.8 and serves every record 0.9 wrote", async () => {
-    const r = await linked(["upgrade", "--rollback", "--json"]);
-    must(r.code === 0, `upgrade --rollback exited ${r.code}: ${r.stderr.slice(-600)}`);
+  test("upgrade --rollback --restore points the unit's links back: after a restart the unit runs 0.8 and serves the backup, and what 0.9 wrote is in the export", async () => {
+    // Code-only is refused: 0.8 can't open the vault 0.9 moved to schema 34. Nothing changes, the links stay on 0.9.
+    const before = { files: Object.fromEntries(fileHashes(m.home)), backups: backups() };
+    const codeOnly = await linked(["upgrade", "--rollback", "--json"]);
+    expect(codeOnly.code).toBe(1);
+    expect(codeOnly.stderr).toContain("--restore");
+    expect({ files: Object.fromEntries(fileHashes(m.home)), backups: backups() }).toEqual(before);
+    expect(link()).toBe(`../${v09}/bin/parachute-core`);
+    expect(release()).toMatchObject({ version: v09, previous: v08, state: "current" });
+
+    const r = await linked(["upgrade", "--rollback", "--restore", "--yes", "--json"]);
+    must(r.code === 0, `upgrade --rollback --restore exited ${r.code}: ${r.stderr.slice(-600)}`);
     const out = JSON.parse(r.stdout.trim().split("\n").pop()!);
-    expect(out).toMatchObject({ rolled_back: true, mode: "code-only", from: v09, to: v08, links: { moved: true, to: v08 } });
+    expect(out).toMatchObject({ rolled_back: true, mode: "restore", from: v09, to: v08, links: { moved: true, to: v08 } });
     expect(link()).toBe(`../${v08}/bin/parachute-core`);
     expect(readlinkSync(join(prefix, "bin", "parachute"))).toBe(`../${v08}/bin/parachute`);
     expect(release()).toMatchObject({ version: v09, previous: v08, state: "rolled-back" });
+    // Every record 0.9 wrote or changed is in the export, as 0.9 left it.
+    const exported = readdirSync(out.exported_to).flatMap((f) => JSON.parse(readFileSync(join(out.exported_to, f), "utf8")).changed as any[]);
+    for (const key of Object.keys(ids)) expect({ key, content: exported.find((n) => n.id === ids[key])?.content }).toEqual({ key, content: wrote[key] });
+    served.plan = "A made-up plan for the community garden."; // as 0.8 wrote it, before the backup
 
     // The restart: nothing about the unit changed, only what its ExecStart resolves to.
     const unit = await unitUp("0.8 through the unit, after the rollback");
@@ -181,10 +198,11 @@ describe("lifecycle/upgrade through the service unit", () => {
       expect((await linked(["version"])).stdout.trim()).toBe(v08);
       for (const key of Object.keys(ids)) {
         const got = await api(writer).get(`/notes/${ids[key]}`);
-        expect({ key, status: got.status, content: got.body?.content }).toEqual({ key, status: 200, content: wrote[key] });
+        expect({ key, status: got.status, content: got.body?.content }).toEqual(key in served ? { key, status: 200, content: served[key] } : { key, status: 404, content: undefined });
       }
-      expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(200); // a key 0.9 made is a token 0.8 verifies
+      expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(401); // a key 0.9 made since the backup is gone with it
       await post(writer, "eight", "Written under 0.8 after the rollback.", ["project"]);
+      served.eight = wrote.eight!;
 
       // 0.9 leaves a rolled-back home alone, also while 0.8 serves it: its commands, and `upgrade` itself until
       // the server is stopped.
@@ -235,10 +253,12 @@ describe("lifecycle/upgrade through the service unit", () => {
     const unit = await unitUp("0.9 through the unit, forward again");
     try {
       expect(unit.runs().startsWith(`${v09}-`)).toBe(true);
+      // What 0.8 served, and what 0.8 wrote meanwhile; what the restore took out stays in its export.
       for (const key of Object.keys(ids)) {
         const got = await api(writer).get(`/notes/${ids[key]}`);
-        expect({ key, status: got.status, content: got.body?.content }).toEqual({ key, status: 200, content: wrote[key] });
+        expect({ key, status: got.status, content: got.body?.content }).toEqual(key in served ? { key, status: 200, content: served[key] } : { key, status: 404, content: undefined });
       }
+      expect(Object.keys(served).sort()).toEqual(["eight", "plan"]);
     } finally {
       await unit.stop();
     }

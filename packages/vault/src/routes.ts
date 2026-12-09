@@ -2440,7 +2440,7 @@ async function handleNotesInner(
             ]
           : []),
         ...(tagScope.allowed === null
-          ? collectUnknownTagWarnings(db, queryOpts.tags, queryOpts.expand, store.getTagHierarchy())
+          ? collectUnknownTagWarnings(db, [...(queryOpts.tags ?? []), ...(queryOpts.types ?? [])], queryOpts.expand, store.getTagHierarchy())
           : []),
         // `scan` names only the caller's own fields: safe on a scoped session.
         ...collectScanWarnings(db, queryOpts),
@@ -4407,7 +4407,16 @@ export async function handleTags(
       const afterPrivate = tagScope.allowed
         ? await scrubTagCountsForPrivateTags(store, types.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
         : types;
-      const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
+      const scrubbed = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
+      // The rows MCP list-types answers (core/src/mcp.ts): name and counts, `origin`/`hidden` only when they say
+      // something; the declaration only with include_schema, as there.
+      const filtered = scrubbed.map((t) => ({
+        name: t.name,
+        count: t.count,
+        expanded_count: t.expanded_count,
+        ...(t.origin === "builtin" ? { origin: "builtin" as const } : {}),
+        ...(t.hidden ? { hidden: true } : {}),
+      }));
       if (parseBool(parseQuery(url, "include_schema"), false)) {
         const records = new Map(
           (await store.listTagRecords()).map((r) => [r.tag, r] as const),

@@ -1057,6 +1057,26 @@ function reshapeCoreViewFields(fields: Record<string, unknown>): { ok: true; fie
 }
 
 /**
+ * The fields of a record set aside as `parachute/held`: every field it had, plus `was` and `why`. A record that
+ * already had its own `was` or `why` (a person's own field, or an applet's) keeps those values under `before_held`
+ * (`before_held_2`, … if that is taken), so holding a record never loses a value.
+ */
+export function heldFields(fields: Record<string, unknown>, was: string, why: string): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...fields };
+  const own: Record<string, unknown> = {};
+  if ("was" in fields && !sameJsonValue(fields.was, was)) own.was = fields.was;
+  if ("why" in fields && !sameJsonValue(fields.why, why)) own.why = fields.why;
+  if (Object.keys(own).length > 0) {
+    let key = "before_held";
+    for (let i = 2; key in out; i++) key = `before_held_${i}`;
+    out[key] = own;
+  }
+  out.was = was;
+  out.why = why;
+  return out;
+}
+
+/**
  * Pure old-shape → schema-34 reshape (§8.2).
  * Used by: `migrateToV34`, version restore, and format 1/2 import.
  *
@@ -1102,7 +1122,7 @@ export function reshape(r: ReshapeInput, opts: ReshapeOpts = {}): ShapedRecord {
       return {
         types: ["parachute/held", ...others(types)],
         tags: outTags,
-        fields: { ...fields, was: b.type, why: `${b.blob!.name}.${clash} and the top-level ${clash} differ` },
+        fields: heldFields(fields, b.type, `${b.blob!.name}.${clash} and the top-level ${clash} differ`),
       };
     }
     return { types: [...new Set(outTypes)], tags: outTags, fields: { ...rest, ...flat } };
@@ -1119,7 +1139,7 @@ export function reshape(r: ReshapeInput, opts: ReshapeOpts = {}): ShapedRecord {
         return {
           types: ["parachute/held", ...types.filter((n) => n !== "view")],
           tags: outTags,
-          fields: { ...fields, was: "parachute/view", why: conv.why },
+          fields: heldFields(fields, "parachute/view", conv.why),
         };
       }
       return { types: [...new Set(outTypes)], tags: outTags, fields: conv.fields };

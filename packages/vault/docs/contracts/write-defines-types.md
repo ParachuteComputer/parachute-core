@@ -110,8 +110,11 @@ with write and not admin may do exactly what `manage-types` may (the rule above,
 `publish` fence); a malformed payload answers 400 and nothing lands. Pinned by
 `contracts/suites/compat/types-write-rest.test.ts`.
 
-**`PUT /api/tags/:name` is unchanged: admin.** Benjamin's Prism compatibility suite (`contracts/suites/compat/prism.test.ts`)
-pins a write pass's 403 there, and Prism calls that route. A client that wants the rule uses the record door.
+**`PUT /api/tags/:name` no longer defines types (schema 34, T-643).** Tags and types are separate tables. A write pass
+still gets 403 there; an admin `PUT /api/tags/:name` carrying `fields` or `parent_names` answers 422
+`use_types_endpoint` with the hint `use PUT /api/types/<name>`, and nothing lands. `GET /api/tags/<type>` answers 422
+the same way, and `/api/tags` lists plain tags only. Pinned by `contracts/suites/compat/prism.test.ts` and
+`contracts/suites/door/types.test.ts`. Clients that declared schemas on `/api/tags` (Prism) move to `/api/types`.
 
 The stamp is the credential's, and its `via` can differ by door. A named key (`key:<name>`), a signing key (`nostr:…`)
 and the operator stamp the same `via` on both, so a type one of them made over MCP takes its fields over REST, and the
@@ -126,8 +129,8 @@ write session now sees in `tools/list`; its other actions are refused per call.
 
 ## The creator stamp
 
-A type made through `manage-types` (any scope) or `PUT /api/tags/:name` (admin) records `created_by` and
-`created_via` on its `tags` row, once, when it is first defined. The values are the caller's write stamp at that moment: for the owner over
+A type made through `manage-types` (any scope) or `PUT /api/types/:name` records `created_by` and
+`created_via` on its `types` row, once, when it is first defined. The values are the caller's write stamp at that moment: for the owner over
 MCP, their account and `mcp`; over REST, their account and `api`; a named key is `key:<name>`; the operator bearer
 is `operator`. The stamp is a label, never an access grant on its own.
 
@@ -137,8 +140,7 @@ tell apart is what the stamp can. Two plain MCP sign-ins by the same person shar
 type the other made. A named key, a signed grant (1.0) or an applet has its own
 `via`, and is told apart. A type made over REST carries REST's `via` (`api`), so an MCP write session doesn't extend it.
 
-Storage: two nullable columns on `tags`, added like `kind` (additive, no schema number, `unnumberedStepsDone`). An
-older engine ignores them. They are not exported: a vault restored from an export has types with no creator stamp,
+Storage: two nullable columns, on `types` since schema 34 (before it, on `tags`, added without a schema number). They are not exported: a vault restored from an export has types with no creator stamp,
 which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge doesn't carry the
 stamp to the new name either.
 
@@ -203,6 +205,7 @@ to read another record lends that record its word: point a skill only at other s
 
 - What a record write may do: `create-record {types}` with a brand-new name still makes the name; since 11-30 the
   type also declares the fields its records carry (above).
-- Admin's `manage-types` and `PUT /api/tags/:name`: every action as before.
+- Admin's `manage-types` and `PUT /api/types/:name`: every action as before, except on the built-in `parachute/*`
+  types, which nobody may rename, merge, delete or put a subtype under (`builtin_type_locked`).
 - 1.0 grants (`docs/SPEC-1.0-grants.md` §4.4): type management stays outside every narrow grant. This rule is about
   the plain `write` verb a person gives a connected AI.

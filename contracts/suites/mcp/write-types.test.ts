@@ -26,7 +26,8 @@ describe("mcp/write-types: write access may add a new type", () => {
     const status = field();
     await c.call("manage-types", { tag: book, fields: { [status]: { type: "string", enum: ["to-read", "reading", "read"] } } });
     const t = await c.call("list-types", { name: book });
-    expect(t.kind).toBe("type");
+    expect(t.name).toBe(book); // schema 34 (T-643): list-types answers types only, with no `kind`
+    expect(t).not.toHaveProperty("kind");
     expect(Object.keys(t.fields ?? {})).toContain(status);
     const r = await c.call("create-record", { path: runId("b"), types: [book], fields: { [status]: "to-read" } });
     expect(r.types).toEqual([book]);
@@ -166,7 +167,7 @@ describe("mcp/write-types: write access may add a new type", () => {
 
   test("fields must be an object: any other shape is refused, and nothing else in the call lands (T-476 review)", async () => {
     const theirs = runId("theirs");
-    expect((await operator().put(`/tags/${enc(theirs)}`, { description: "theirs", fields: { [field()]: { type: "string" } } })).status).toBe(200);
+    expect((await operator().put(`/types/${enc(theirs)}`, { description: "theirs", fields: { [field()]: { type: "string" } } })).status).toBe(200);
     const c = await writer();
     for (const fields of [[], 0, true, "x"]) {
       await expect(c.call("manage-types", { tag: theirs, fields, description: "changed" })).rejects.toThrow(/fields is an object/);
@@ -174,7 +175,7 @@ describe("mcp/write-types: write access may add a new type", () => {
     const label = runId("label");
     await c.call("create-record", { path: runId("n"), tags: [label] });
     await expect(c.call("manage-types", { tag: label, kind: "type", fields: [] })).rejects.toThrow(/fields is an object/);
-    expect((await operator().get(`/tags/${enc(theirs)}`)).body.description).toBe("theirs");
+    expect((await operator().get(`/types/${enc(theirs)}`)).body.description).toBe("theirs");
     // a malformed call says what's wrong with it, not that admin could make it; a name that strips to nothing is none
     await expect(c.call("manage-types", { tag: runId("x"), fields: [] })).rejects.toThrow(/^(?!.*admin).*fields is an object/s);
     await expect(c.call("manage-types", { tag: "#", fields: { [field()]: { type: "string" } } })).rejects.toThrow(/needs a name/);
@@ -226,7 +227,7 @@ describe("mcp/write-types: write access may add a new type", () => {
     // a name merely like one is a person's own
     const theme = `theme/${id}`;
     await c.call("manage-types", { tag: theme, fields: { [field()]: { type: "string" } } });
-    expect((await c.call("list-types", { name: theme })).kind).toBe("type");
+    expect((await c.call("list-types", { name: theme })).name).toBe(theme); // listed by list-types: a type (schema 34: no `kind`)
     await admin.close();
     await c.close();
   });
@@ -234,7 +235,7 @@ describe("mcp/write-types: write access may add a new type", () => {
   test("it may widen a type someone else made, and narrowing it is refused as admin's (11-30; T-581)", async () => {
     const theirs = runId("theirs");
     const status = field();
-    const put = await operator().put(`/tags/${enc(theirs)}`, { description: "theirs", fields: { [status]: { type: "string", enum: ["a", "b"] } } });
+    const put = await operator().put(`/types/${enc(theirs)}`, { description: "theirs", fields: { [status]: { type: "string", enum: ["a", "b"] } } });
     expect(put.status).toBe(200);
     const c = await writer();
     const pages = field();

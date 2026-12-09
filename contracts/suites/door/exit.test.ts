@@ -16,7 +16,7 @@ const admin = rest("admin");
 /** The fixture: a type with an enum, three linked notes with unusual but supported fields, a file, a pathless note. */
 export async function writeFixture(): Promise<void> {
   if ((await api.get(`/notes/${FIXTURE}%2Fplan`)).status === 200) return;
-  const t = await admin.put(`/tags/exitfixture`, {
+  const t = await admin.put(`/types/exitfixture`, {
     description: "A made-up type for the exit contract",
     fields: { status: { type: "string", enum: ["open", "done", "a:b"], strict: true }, due: { type: "date" }, points: { type: "integer", indexed: true } },
   });
@@ -65,7 +65,7 @@ describe("the exit", () => {
     const files = untar(new Uint8Array(await r.arrayBuffer()));
     const names = files.map((f) => f.name);
     expect(names).toContain(".parachute/vault.yaml");
-    expect(names).toContain(".parachute/schemas/exitfixture.yaml");
+    expect(names).toContain(".parachute/types/exitfixture.yaml"); // export format 3 (schema 34)
     expect(names).toContain(`${FIXTURE}/plan.md`);
     const attached = files.find((f) => f.name.startsWith(".parachute/attachments/") && f.name.endsWith(".png") && f.bytes.length === FIXTURE_FILE.length);
     expect(attached, names.join(" ")).toBeTruthy();
@@ -109,7 +109,7 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
     const files = untar(new Uint8Array(await r.arrayBuffer()));
     const names = files.map((f) => f.name);
     expect(names).toContain(`${FIXTURE}/plan.md`);
-    expect(names).toContain(".parachute/schemas/exitfixture.yaml");
+    expect(names).toContain(".parachute/types/exitfixture.yaml"); // export format 3 (schema 34)
     const attached = files.find((f) => f.name.startsWith(".parachute/attachments/") && f.bytes.length === FIXTURE_FILE.length);
     expect(attached, names.join(" ")).toBeTruthy();
 
@@ -157,6 +157,8 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
       ["POST", "/api/records", { content: "x" }], ["POST", "/api/storage/upload", {}], ["POST", `/api/notes/${noteId}/attachments`, { path: "x", mimeType: "image/png" }],
       // Types, the vault's settings, admin
       ["PUT", "/api/tags/exitfixture", { description: "x" }], ["DELETE", "/api/tags/exitfixture"], ["POST", "/api/tags/merge", { sources: ["a"], target: "b" }],
+      // schema 34: the fixture's type lives at /api/types
+      ["GET", "/api/types/exitfixture"], ["PUT", "/api/types/exitfixture", { description: "x" }], ["DELETE", "/api/types/exitfixture"],
       ["GET", "/api/vault"], ["PATCH", "/api/vault", { description: "x" }], ["GET", "/api/triggers"], ["POST", "/api/triggers", {}],
       ["POST", "/api/history/compact", {}], ["DELETE", `/api/notes/${noteId}/versions`],
       // The export route itself takes only GET from this key

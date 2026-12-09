@@ -1786,7 +1786,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             queryWarnings = queryWarnings.concat(params._legacyWarnings as QueryWarning[]);
           }
           queryWarnings = queryWarnings.concat(
-            collectUnknownTagWarnings(db, queryOpts.tags, queryOpts.expand, store.getTagHierarchy()),
+            // Schema 34: a `type` filter is a name too; "no query on a type's name is ever silently empty".
+            collectUnknownTagWarnings(db, [...(queryOpts.tags ?? []), ...(queryOpts.types ?? [])], queryOpts.expand, store.getTagHierarchy()),
             collectScanWarnings(db, queryOpts),
           );
           if (isUnnamedQuery) {

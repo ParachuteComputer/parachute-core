@@ -126,7 +126,7 @@ describe("setup holds today", () => {
     const types = await owner.types();
     expect(types.status).toBe(200);
     expect(tagNames(types.body)).toContain(w.B);
-    expect((await owner.call("GET", `/tags?tag=${enc(w.B)}`)).status).toBe(200);
+    expect((await owner.call("GET", `/types?tag=${enc(w.B)}`)).status).toBe(200);
     const stats = await owner.call("GET", "/vault?include_stats=true");
     expect(typeof stats.body.stats.totalNotes).toBe("number");
     const att = await owner.call("GET", `/notes/${w.b1}/attachments`);
@@ -192,8 +192,8 @@ describe("a grant that reads A learns nothing of B", () => {
     const a = (Array.isArray(types.body) ? types.body : types.body.tags).find((t: any) => t.name === w.A);
     expect(a.count).toBe(3);
     // Asked for by name, B is a type that doesn't exist.
-    const named = await bo.call("GET", `/tags?tag=${enc(w.B)}`);
-    const missing = await bo.call("GET", `/tags?tag=${enc(`${w.B}-missing`)}`);
+    const named = await bo.call("GET", `/types?tag=${enc(w.B)}`);
+    const missing = await bo.call("GET", `/types?tag=${enc(`${w.B}-missing`)}`);
     expect(named.status).toBe(404);
     expect({ ...named.body, tag: null }).toEqual({ ...missing.body, tag: null });
     const stats = await bo.call("GET", "/vault?include_stats=true");

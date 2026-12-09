@@ -24,7 +24,8 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     const put = await w.put(`/types/${enc(book)}`, { kind: "type", description: "A book", fields: { [status]: { type: "string", enum: ["to-read", "read"], default: "to-read" } } });
     expect(put.status).toBe(200);
     const t = await w.get(`/types/${enc(book)}`);
-    expect(t.body.kind).toBe("type");
+    expect(t.status).toBe(200); // schema 34: /api/types answers types only, so being there is being a type (no `kind`)
+    expect(t.body).not.toHaveProperty("kind");
     expect(t.body.description).toBe("A book");
     expect(t.body.fields?.[status]?.type).toBe("string");
     const r = await w.post("/records", { path: runId("b"), body: "x", types: [book] });
@@ -150,7 +151,9 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     expect((await w.post("/records", { path: runId("n"), body: "x", tags: [label] })).status).toBe(201);
     expect((await w.put(`/types/${enc(label)}`, { kind: "type", fields: { [f]: { type: "string" } } })).status).toBe(200);
     const got = (await w.get(`/types/${enc(label)}`)).body;
-    expect(got.kind).toBe("type");
+    expect(got).not.toHaveProperty("kind"); // schema 34: promoted means listed at /api/types, gone from /api/tags
+    expect((await w.get("/types")).body.map((x: any) => x.name)).toContain(label);
+    expect((await w.get("/tags")).body.map((x: any) => x.name)).not.toContain(label);
     expect(got.fields[f].type).toBe("string");
     // Promoting an unused plain tag also succeeds
     const unused = runId("unused");

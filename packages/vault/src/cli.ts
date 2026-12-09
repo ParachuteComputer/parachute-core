@@ -3342,7 +3342,7 @@ async function cmdExport(args: string[]) {
       ...(vaultDescription ? { vaultDescription } : {}),
       ...(opts.sinceCursor ? { since: opts.sinceCursor } : {}),
       ...(strictCaseCollision ? { failOnCaseCollision: true } : {}),
-      ...(format === 2 ? { format } : {}),
+      format, // 1, 2 or 3: every one is passed (a missing one is the default, 3; `--format 1` was dropped, T-643)
     });
 
     if (opts.isInitial) {

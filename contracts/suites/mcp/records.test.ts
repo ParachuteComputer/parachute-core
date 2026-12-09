@@ -53,7 +53,8 @@ describe("mcp/records", () => {
 
     // list-types {name} reads one type.
     const t = await c.call("list-types", { name: type });
-    expect(t.kind).toBe("type");
+    expect(t.name).toBe(type); // schema 34 (T-643): list-types answers types only, with no `kind`
+    expect(t).not.toHaveProperty("kind");
     expect(Object.keys(t.fields)).toEqual([miles]);
     await c.close();
   });

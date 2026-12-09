@@ -87,6 +87,7 @@ import {
   BUILTIN_TYPES,
   builtinsIn,
   BuiltinTypeLockedError,
+  heldFields,
   isBuiltinType,
   isLegacyParachuteName,
   pathMatchesPinned,
@@ -1174,7 +1175,7 @@ export interface ExportOptions {
    * would block the operator's actual work.
    */
   failOnCaseCollision?: boolean;
-  /** Export format (default 1). 2 is the flat-fields layout; see {@link ExportFormat}. A whole-vault export only. */
+  /** Export format (default 3, schema 34). 1 is the 0.9.0 layout, 2 the flat-fields one; see {@link ExportFormat}. A whole-vault export only. */
   format?: ExportFormat;
 }
 
@@ -3189,7 +3190,7 @@ async function importVaultReplay(
     const holdRecord = (why: string) => {
       const was = [...new Set([...importedTypes, ...importedTags])];
       const wasStr = nonHeldBuiltins[0]?.type ?? was[0] ?? "unknown";
-      importedMeta = { ...(importedMeta ?? {}), was: wasStr, why };
+      importedMeta = heldFields(importedMeta ?? {}, wasStr, why);
       importedTypes = ["parachute/held"];
       importedTags = [];
       stats.held_records?.push({ id, path, was, why });
@@ -3354,7 +3355,7 @@ async function importVaultReplay(
       if (err && err.name === "BuiltinRecordError" && nonHeldBuiltins.length > 0) {
         const why = err.message || String(err);
         const was = [...new Set([...(types ?? []), ...(tags ?? [])])];
-        const heldMeta = { ...(metadata ?? {}), was: nonHeldBuiltins[0]!.type, why };
+        const heldMeta = heldFields(metadata ?? {}, nonHeldBuiltins[0]!.type, why);
         stats.held_records?.push({ id, path, was, why });
         await writeNoteToStore(["parachute/held"], [], heldMeta);
       } else {

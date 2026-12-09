@@ -4,14 +4,18 @@
 // The home is made by the real 0.8 (pins.json previous_core, `bun run build:previous`): a vault, a tag with fields,
 // made-up notes and a minted key. Then the candidate:
 //   - its first command backs the databases up, outside the home, before it opens them, and only once;
-//   - it serves the home: 0.8's key still reads, the tag with fields is a type (the `kind` column added even
-//     though 0.8 left the vault current by its own schema stamp), `keys list` names 0.8's key;
-//   - `upgrade --rollback` refuses while anything holds the data (exit 7); stopped, it is code-only: 0.9's step
-//     moved no schema number, so nothing on disk changes, and 0.8 serves every 0.9 write. 0.9 then picks up what
-//     0.8 wrote meanwhile (and backs up again first);
-//   - `upgrade --rollback --restore --yes` exports the notes changed since the backup (with their tags and links; a
-//     tag-only change counts), then puts the backup back, and 0.8 serves that. A key revoked under 0.9 since the
-//     backup stays refused, whether the backup held it or it was minted after; a key never revoked still reads;
+//   - it serves the home: 0.8's key still reads, the tag with fields is a type (the vault's own types since schema
+//     34, T-643), `keys list` names 0.8's key;
+//   - `upgrade --rollback` refuses while anything holds the data (exit 7). Stopped, it is not code-only any more:
+//     0.9's step moves the vault's schema number (32 → 34), and an older engine refuses a migrated vault (T-643 spec
+//     §8.4: "This ends 'going back to 0.9.0 is code-only' … Backup first; restore is the way back"). So it refuses
+//     (exit 1), names --restore and changes nothing; 0.8, started on the migrated home anyway, refuses it (exit 6)
+//     and changes nothing;
+//   - `upgrade --rollback --restore --yes` exports the notes changed since the backup (with their tags, types and
+//     links; a tag-only change counts), then puts the backup back, and 0.8 serves that. A key revoked under 0.9 since
+//     the backup stays refused, whether the backup held it or it was minted after; a key never revoked still reads.
+//     0.9 then leaves the home alone until `upgrade` takes the step again (a new backup first), and reads what 0.8
+//     wrote meanwhile. Done twice: once from the first step, once from the second;
 //   - a home 0.9 made has no earlier release: no backup, nothing to roll back.
 // Before any of that, on the home as 0.8 left it (the release blocker of 2026-11-13: `upgrade --check` wasn't built,
 // so 0.9 backed the home up, recorded it as moved, and only then said `unknown service "--check"`):
@@ -28,7 +32,7 @@ import { basename, dirname, join } from "node:path";
 import { candidate, freePort, newHome, until } from "../candidate-lib.ts";
 import { cli } from "../candidate-lib.ts";
 import { must, rest, safeFetch } from "../lib.ts";
-import { dbHolders, fileHashes, makeStockHome, newMachine, core as coreOn, type Machine, type Proc } from "./_takeover-lib.ts";
+import { dbHolders, fileHashes, makeStockHome, newMachine, schemaOf, core as coreOn, type Machine, type Proc } from "./_takeover-lib.ts";
 
 let m: Machine;
 const vault = `up${randomBytes(3).toString("hex")}`;
@@ -37,6 +41,12 @@ let base: Record<string, string> = {};
 let serveEnv: Record<string, string> = {};
 let writer = "";
 let nine = "";
+/** A read key 0.8 minted after the first rollback: in the second backup, revoked under 0.9 since. */
+let afterRollback = "";
+/** Where each restore exported what changed since its backup. */
+const exports: string[] = [];
+/** The rows a restore exported, every vault's file together. */
+const exportedRows = (dir: string) => readdirSync(dir).flatMap((f) => JSON.parse(readFileSync(join(dir, f), "utf8")).changed as any[]);
 const ids: Record<string, string> = {};
 
 const info = candidate();
@@ -374,10 +384,13 @@ describe("lifecycle/upgrade", () => {
   test("0.9 serves the 0.8 home: 0.8's key reads, a tag with fields is a type, 0.9 writes; rollback waits for it to stop", async () => {
     const box = await serve(info.bin, "0.9 serve");
     try {
-      // 0.9 gave the vault 0.8 made its `kind` column (one additive ALTER, no schema number).
+      // 0.9 moved the vault 0.8 made to schema 34 (T-643): the tag with fields is in the vault's own types now, and
+      // every note 0.8 wrote is there.
+      expect(schemaOf(vaultDb())).toBe(34);
       const db = new Database(vaultDb(), { readonly: true });
-      expect((db.query("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name)).toContain("kind");
+      expect(db.query("SELECT name FROM types WHERE name = 'project'").get()).toEqual({ name: "project" });
       db.close();
+      for (const key of ["plan", "label", ...Array.from({ length: 20 }, (_, i) => `meeting${i}`)]) expect({ key, status: (await api(writer).get(`/notes/${ids[key]}`)).status }).toEqual({ key, status: 200 });
       expect((await api(writer).get(`/notes/${ids.plan}`)).body).toMatchObject({ types: ["project"] });
       expect((await api(writer).get(`/notes/${ids.label}`)).body).toMatchObject({ types: [], tags: ["pinned"] });
       const made = await core(["keys", "new", "nine-writer", "--vault", vault, "--can", "write"]);
@@ -391,20 +404,52 @@ describe("lifecycle/upgrade", () => {
     }
   }, 180_000);
 
-  test("rollback, code-only: nothing on disk changes, 0.8 serves every 0.9 write, and 0.9 then picks up 0.8's", async () => {
-    const before = dbHashes();
+  test("rollback is not code-only once 0.9 moved a schema number: refused with --restore named, nothing changes; 0.8 refuses the migrated home itself", async () => {
+    // T-643 spec §8.4: schema 32 → 34, and an older engine refuses a migrated vault. Before schema 34 this rollback
+    // was code-only (0.8 → 0.9 moved no schema number); now the backup is the way back.
+    const before = footprint(m.home);
     const r = await core(["upgrade", "--rollback", "--json"]);
-    must(r.code === 0, `upgrade --rollback exited ${r.code}: ${r.stderr.slice(-600)}`);
-    expect(JSON.parse(r.stdout.trim().split("\n").pop()!)).toMatchObject({ rolled_back: true, mode: "code-only", to: "0.8" });
-    expect(dbHashes()).toEqual(before);
-    expect(release().state).toBe("rolled-back");
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(join("vault", "data", vault, "vault.db"));
+    expect(r.stderr).toContain("--restore");
+    expect(footprint(m.home)).toEqual(before);
+    expect(release().state).toBe("current");
+    // 0.8 itself, on the migrated home (a unit still pointing at it, or started by hand): it reads the schema number,
+    // refuses, and opens nothing. A command, and the server.
+    const cmd = await prev(["auth", "rotate-operator"]);
+    expect(cmd.code).toBe(6);
+    expect(cmd.stderr).toContain("newer Parachute");
+    const box = m.spawn([prevBin, "serve"], { env: serveEnv });
+    const stopped = await until(() => box.proc.exitCode !== null, 30_000, 100);
+    if (!stopped) await box.stop("SIGKILL", 2000);
+    must(stopped, `0.8's serve kept running on a schema 34 home:\n${box.log().slice(-1200)}`);
+    expect(box.proc.exitCode).toBe(6);
+    expect(footprint(m.home)).toEqual(before);
+  }, 120_000);
 
-    const box = await serve(prevBin, "0.8 serve after the rollback");
+  test("rollback --restore from the first step: 0.9's writes are exported, the backup goes back, 0.8 serves it, and 0.9 then picks up 0.8's", async () => {
+    expect((await core(["upgrade", "--rollback", "--restore"])).code).toBe(2); // no --yes, nobody to ask
+    const backup = release().backup as string;
+    const r = await core(["upgrade", "--rollback", "--restore", "--yes", "--json"]);
+    must(r.code === 0, `upgrade --rollback --restore exited ${r.code}: ${r.stderr.slice(-600)}`);
+    const out = JSON.parse(r.stdout.trim().split("\n").pop()!);
+    expect(out).toMatchObject({ rolled_back: true, mode: "restore", to: "0.8" });
+    expect(release().state).toBe("rolled-back");
+    exports.push(out.exported_to);
+    // What 0.9 wrote since the backup is not lost: it is in the export.
+    expect(exportedRows(out.exported_to).find((n) => n.id === ids.nine)?.content).toBe("Written under 0.9 with a key made by keys new.");
+    // The vault is the backup's again, at the schema 0.8 opens.
+    expect(schemaOf(vaultDb())).toBe(schemaOf(join(backup, "home", "vault", "data", vault, "vault.db")));
+    expect(schemaOf(vaultDb())).toBeLessThan(34);
+
+    const box = await serve(prevBin, "0.8 serve on the restored home");
     try {
-      expect((await api(writer).get(`/notes/${ids.nine}`)).body?.content).toBe("Written under 0.9 with a key made by keys new.");
-      expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(200); // a 0.9 key is a token 0.8 verifies
+      expect((await api(writer).get(`/notes/${ids.plan}`)).body?.content).toBe("A made-up plan for the community garden.");
+      for (const key of ["label", ...Array.from({ length: 20 }, (_, i) => `meeting${i}`)]) expect({ key, status: (await api(writer).get(`/notes/${ids[key]}`)).status }).toEqual({ key, status: 200 });
+      expect((await api(writer).get(`/notes/${ids.nine}`)).status).toBe(404); // in the export, not in the vault
+      expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(401); // a key made since the backup is gone with it
       await post(writer, "eight", "Written under 0.8 after the rollback.", ["project", "eight-label"]);
-      await mintWith(prevBin, "after-rollback", "read");
+      afterRollback = await mintWith(prevBin, "after-rollback", "read");
     } finally {
       await box.stop();
     }
@@ -420,7 +465,9 @@ describe("lifecycle/upgrade", () => {
     expect(JSON.parse(forward.stdout.trim().split("\n").pop()!)).toMatchObject({ upgraded: true, step: true, from: "0.8" });
     const again = await core(["keys", "list", "--json"]);
     must(again.code === 0, `keys list exited ${again.code}: ${again.stderr.slice(-600)}`);
-    expect(JSON.parse(again.stdout).map((k: any) => k.name)).toEqual(expect.arrayContaining(["old-writer", "nine-writer", "after-rollback"]));
+    const names = JSON.parse(again.stdout).map((k: any) => k.name);
+    expect(names).toEqual(expect.arrayContaining(["old-writer", "after-rollback"]));
+    expect(names).not.toContain("nine-writer");
     expect(backups().length).toBe(2); // forward again, backed up again
     expect(release()).toMatchObject({ previous: "0.8", state: "current" });
 
@@ -430,14 +477,17 @@ describe("lifecycle/upgrade", () => {
       expect((await api(writer).get(`/notes/${ids.eight}`)).body).toMatchObject({ types: ["project"], tags: expect.arrayContaining(["eight-label"]) });
       const listed = await api(writer).get(`/notes?tag=project`);
       expect(listed.status).toBe(200);
+      expect((await api(afterRollback).get(`/notes/${ids.plan}`)).status).toBe(200); // 0.8's key, adopted again
     } finally {
       await back.stop();
     }
+    expect(schemaOf(vaultDb())).toBe(34); // and opening it took the vault to schema 34 again
   }, 300_000);
 
-  test("rollback --restore: notes changed since the backup are exported, the backup's databases go back, and 0.8 serves them", async () => {
-    // Since the second backup, under 0.9: a note with a tag and a link; a note whose only change is a tag; a key that
-    // existed at the backup is revoked; a key is minted and revoked. None of those revocations may be undone.
+  test("rollback --restore from the second step: notes changed since the backup are exported, the backup's databases go back, and 0.8 serves them", async () => {
+    // Since the second backup, under 0.9: a note with a tag and a link; a note whose only change is a tag; a note
+    // given a type; a key that existed at the backup is revoked; a key is minted and revoked. None of those
+    // revocations may be undone.
     let late = "";
     let madeSince = "";
     const box = await serve(info.bin, "0.9 serve");
@@ -447,7 +497,9 @@ describe("lifecycle/upgrade", () => {
       must(linked.status === 200, `linking the late note gave ${linked.status}: ${JSON.stringify(linked.body).slice(0, 300)}`);
       const tagged = await api(writer).patch(`/notes/${ids.eight}`, { tags: { add: ["tagged-late"] }, force: true });
       must(tagged.status === 200, `tagging the 0.8 note gave ${tagged.status}: ${JSON.stringify(tagged.body).slice(0, 300)}`);
-      must((await core(["keys", "revoke", "nine-writer"])).code === 0, "keys revoke nine-writer");
+      const typed = await api(writer).patch(`/notes/${ids.label}`, { types: { add: ["project"] }, force: true });
+      must(typed.status === 200, `giving the label note a type gave ${typed.status}: ${JSON.stringify(typed.body).slice(0, 300)}`);
+      must((await core(["keys", "revoke", "after-rollback"])).code === 0, "keys revoke after-rollback");
       const made = await core(["keys", "new", "late-key", "--vault", vault, "--can", "read"]);
       must(made.code === 0, `keys new late-key exited ${made.code}: ${made.stderr.slice(-600)}`);
       late = made.stdout.trim().split("\n").pop()!.trim();
@@ -467,12 +519,13 @@ describe("lifecycle/upgrade", () => {
     must(r.code === 0, `upgrade --rollback --restore exited ${r.code}: ${r.stderr.slice(-600)}`);
     const out = JSON.parse(r.stdout.trim().split("\n").pop()!);
     expect(out).toMatchObject({ rolled_back: true, mode: "restore" });
+    exports.push(out.exported_to);
     expect(out.exported_notes).toBeGreaterThanOrEqual(1);
     expect(out.revocations_kept).toBeGreaterThanOrEqual(2);
     const exported = readdirSync(out.exported_to).map((f) => readFileSync(join(out.exported_to, f), "utf8")).join("\n");
     expect(exported).toContain("Written under 0.9 after the second backup.");
     // The export holds tags and links too, and a note whose only change is a tag counts as changed.
-    const changed = readdirSync(out.exported_to).flatMap((f) => JSON.parse(readFileSync(join(out.exported_to, f), "utf8")).changed as any[]);
+    const changed = exportedRows(out.exported_to);
     const lateRow = changed.find((n) => n.id === ids.late);
     expect(lateRow?.tags).toContain("late-tag");
     expect(lateRow?.links).toEqual(expect.arrayContaining([expect.objectContaining({ target_id: ids.plan, relationship: "follows" })]));
@@ -483,7 +536,7 @@ describe("lifecycle/upgrade", () => {
       expect((await api(writer).get(`/notes/${ids.late}`)).status).toBe(404);
       expect((await api(writer).get(`/notes/${ids.eight}`)).status).toBe(200); // a key never revoked still works
       // A key revoked since the backup stays revoked, whether it was in the backup or minted after it.
-      expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(401);
+      expect((await api(afterRollback).get(`/notes/${ids.plan}`)).status).toBe(401);
       expect((await api(late).get(`/notes/${ids.plan}`)).status).toBe(401);
       expect((await api(madeSince).get(`/notes/${ids.plan}`)).status).toBe(401); // made since the backup: gone
     } finally {
@@ -491,6 +544,16 @@ describe("lifecycle/upgrade", () => {
     }
     expect((await core(["upgrade", "--rollback"])).code).toBe(1); // nothing left to roll back
   }, 240_000);
+
+  test("a restore's export keeps each record's types as well as its tags: nothing that 0.9 held is left out of it", async () => {
+    // Since schema 34 a record's types are not among its tags (T-643: record_types beside note_tags). Under 0.8 they
+    // were one list, and the export held it whole; the backup that goes back has no word of what 0.9 typed since.
+    must(exports.length === 2, "setup: both restores ran");
+    const names = (row: any) => [...(row?.tags ?? []), ...(row?.types ?? [])];
+    expect(names(exportedRows(exports[0]!).find((n) => n.id === ids.nine))).toContain("project"); // written with its type under 0.9
+    expect(names(exportedRows(exports[1]!).find((n) => n.id === ids.label))).toEqual(expect.arrayContaining(["pinned", "project"])); // given one under 0.9
+    expect(names(exportedRows(exports[1]!).find((n) => n.id === ids.eight))).toEqual(expect.arrayContaining(["project", "eight-label", "tagged-late"]));
+  }, 30_000);
 
   test("a database that can't be read: named, left out of the backup, no crash; the command goes on and fails its own way", async () => {
     // A vault that can't open must stop serve with its own exit (lifecycle/shutdown "vault start failure"); the

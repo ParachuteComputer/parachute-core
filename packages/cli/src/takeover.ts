@@ -2054,11 +2054,16 @@ function notesWithTagsAndLinks(path: string): any[] {
     const notes = db.query("SELECT id, path, content, metadata, created_at, updated_at FROM notes").all() as any[];
     const tags = new Map<string, string[]>();
     for (const t of db.query("SELECT note_id, tag_name FROM note_tags ORDER BY note_id, tag_name").all() as any[]) tags.set(t.note_id, [...(tags.get(t.note_id) ?? []), t.tag_name]);
+    // Schema 34 keeps a record's types in `record_types`, not `note_tags`: export them too, or a restore loses them.
+    const types = new Map<string, string[]>();
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'record_types'").get()) {
+      for (const t of db.query("SELECT note_id, type_name FROM record_types ORDER BY note_id, type_name").all() as any[]) types.set(t.note_id, [...(types.get(t.note_id) ?? []), t.type_name]);
+    }
     const links = new Map<string, { target_id: string; relationship: string }[]>();
     for (const l of db.query("SELECT source_id, target_id, relationship FROM links ORDER BY source_id, target_id, relationship").all() as any[]) {
       links.set(l.source_id, [...(links.get(l.source_id) ?? []), { target_id: l.target_id, relationship: l.relationship }]);
     }
-    return notes.map((r) => ({ ...r, tags: tags.get(r.id) ?? [], links: links.get(r.id) ?? [] }));
+    return notes.map((r) => ({ ...r, tags: tags.get(r.id) ?? [], ...(types.has(r.id) ? { types: types.get(r.id) } : {}), links: links.get(r.id) ?? [] }));
   });
 }
 
@@ -2075,7 +2080,10 @@ export function exportChanged(home: string, backupHome: string, dir: string, ski
     new Map(databases(root, { hub: 0, vault: 0 }).filter((d) => d.rel !== "hub.db" && !skip.includes(d.rel)).map((d) => [basename(dirname(d.rel)), join(root, d.rel)]));
   const before = byName(backupHome);
   const now = byName(home);
-  const key = (r: any) => JSON.stringify([r.updated_at, r.content, r.metadata, r.path, r.tags, r.links]);
+  // Names compared as one sorted set: a schema 32 backup holds types in `tags`, a schema 34 home in `types`. A platform
+  // record the schema 34 migration reshaped (a skill, applet or approval) still reads as changed: it is exported
+  // although nobody edited it, which over-reports and loses nothing.
+  const key = (r: any) => JSON.stringify([r.updated_at, r.content, r.metadata, r.path, [...new Set([...r.tags, ...(r.types ?? [])])].sort(), r.links]);
   for (const name of new Set([...before.keys(), ...now.keys()])) {
     const path = now.get(name);
     const old = new Map<string, string>();

@@ -101,9 +101,12 @@ describe.skipIf(!is09)("grow: write access widens types; vault description is ad
     try {
       await w.call("create-record", { path: "Meetings/Kickoff", tags: ["meeting"], body: "we met" });
       await w.call("manage-types", { tag: "meeting", kind: "type", fields: { date: { type: "date" } } });
+      // schema 34: list-types answers types only, with no `kind`; that it answers for the name is the promotion
       const t = await typeOf(w, "meeting");
-      expect(t.kind).toBe("type");
+      expect(t).not.toHaveProperty("kind");
       expect(t.fields.date.type).toBe("date");
+      const listed = await w.call("list-types", {});
+      expect((listed.types ?? listed).map((x: any) => x.name ?? x.tag)).toContain("meeting");
     } finally {
       await w.close();
     }

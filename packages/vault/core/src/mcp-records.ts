@@ -313,7 +313,7 @@ ${DOCS_REF}`,
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${LINK_LINE} ${DOCS_REF}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
-  "list-types": "Types with counts (`count` exact, `expanded_count` with subtypes), plus `also: {tags, hidden}`. `name` gives one in full (fields, parents); `include_schema: true` gives all; `builtin: true` lists builder built-ins; `hidden: true` lists user hidden types.",
+  "list-types": "Types with counts (`count` exact, `expanded_count` with subtypes) and `also: {tags, hidden}`. `name` gives one in full; `include_schema: true` all; `builtin: true` built-ins; `hidden: true` your hidden types.",
 };
 
 /** A deprecated note-named tool's description: one line, as #21's other aliases have (with API docs URL on read/write aliases, T-573). */

@@ -11,6 +11,7 @@ import {
   BUILTINS,
   builtinOf,
   builtinsIn,
+  heldFields,
   isBuiltinType,
   isLegacyParachuteName,
   isReservedParachuteName,
@@ -2745,7 +2746,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
         const holdRecord = (was: string, why: string) => {
           const nonBuiltinTypes = rec.types.filter((t) => !isBuiltinType(t));
           rec.types = ["parachute/held", ...nonBuiltinTypes];
-          rec.fields = { ...rec.originalFields, was, why };
+          rec.fields = heldFields(rec.originalFields, was, why);
         };
 
         if (matchedBuiltins.length > 1) {

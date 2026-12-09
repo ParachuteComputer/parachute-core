@@ -34,7 +34,7 @@ describe("T-641 K2: skills reach a pinned pass only at the pinned revision", () 
   test("a matching pin reads the rule; \"none\" and a stale pin read no skill text anywhere", async () => {
     const made = await op.post("/notes", {
       path: `Skills/${R}/rule`,
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: `Made-up rule ${R}.` },
       content: `Answer in one line. ${SECRET}`,
     });
@@ -70,7 +70,7 @@ describe("T-641 K2: skills reach a pinned pass only at the pinned revision", () 
       const api = rest(s.vaultViaHub, tok);
       const replies = [
         await api.get(`/notes/${made.body.id}`),
-        await api.get(`/notes?tag=skill&include_content=true`),
+        await api.get(`/notes?tag=${encodeURIComponent("parachute/skill")}&include_content=true`),
         await api.get(`/notes?search=${encodeURIComponent(R)}`),
         await api.get(`/notes/${made.body.id}/versions`),
         await api.get("/skills"),
@@ -86,7 +86,7 @@ describe("T-641 K2: skills reach a pinned pass only at the pinned revision", () 
 
       const c = await mcp(`${s.vaultViaHub}/mcp`, tok);
       try {
-        const listed = await c.call("query-records", { type: "skill" });
+        const listed = await c.call("query-records", { type: "parachute/skill" });
         const byId = await c.call("query-records", { id: made.body.id }).catch((e: Error) => e.message);
         for (const out of [listed, byId]) {
           const text = typeof out === "string" ? out : JSON.stringify(out);

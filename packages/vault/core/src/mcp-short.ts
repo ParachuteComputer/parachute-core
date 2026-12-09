@@ -69,8 +69,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       id: str("One note by id, path or title"),
       tag: strs("Tag(s), subtypes included"),
       type: strs("Type(s), subtypes included"),
-      exclude_type: strs("Exclude type(s)"),
-      include_hidden: bool("Include hidden types"),
+      // exclude_type and include_hidden (schema 34) are accepted, not listed: the 4,000-token budget (suites/mcp/budget);
+      // the full reference (vault-info {help}) has them, and a reply that left hidden records out says `left_out`.
       tag_match: { type: "string", enum: ["any", "all"], description: "any (default) or all" },
       exclude_tags: strs("Exclude these tags"),
       path: str("Exact path"),
@@ -176,7 +176,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
 
   "list-tags": {
     description: "Types with counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full; `builtin: true` or `hidden: true` shows hidden types.",
-    inputSchema: obj({ tag: str(), include_schema: bool(), builtin: bool(), hidden: bool() }),
+    inputSchema: obj({ tag: str(), include_schema: bool() }), // builtin, hidden: accepted, named in the description
   },
 
   "update-tag": {
