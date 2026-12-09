@@ -1,0 +1,120 @@
+// T-655 Phase 0: live link bugs in core, each pinned here (B2, B9, D7). The MCP/REST door bugs (B1, B5, B9 wiring,
+// B12, B13) are pinned in packages/vault/src/links-t655.test.ts.
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
+import { BunSqliteStore } from "./store.js";
+import * as linkOps from "./links.js";
+
+let db: Database;
+let store: BunSqliteStore;
+beforeEach(() => {
+  db = new Database(":memory:");
+  store = new BunSqliteStore(db);
+});
+afterEach(() => db.close());
+
+const meta = (s: string, t: string, rel: string) =>
+  linkOps.getLinks(db, s, { direction: "outbound" }).find((l) => l.targetId === t && l.relationship === rel)?.metadata;
+
+describe("B2: adding a link that already exists updates its metadata", () => {
+  it("merges new keys, null deletes a key, and an omitted or empty metadata leaves it alone", async () => {
+    const a = await store.createNote("a", { path: "A" });
+    const b = await store.createNote("b", { path: "B" });
+    await store.createLink(a.id, b.id, "cites");
+    expect(meta(a.id, b.id, "cites")).toBeUndefined();
+
+    // Previously empty: the new metadata is saved.
+    await store.createLink(a.id, b.id, "cites", { page: 12, note: "intro" });
+    expect(meta(a.id, b.id, "cites")).toEqual({ page: 12, note: "intro" });
+
+    // Shallow merge; null removes a key.
+    await store.createLink(a.id, b.id, "cites", { page: 14, note: null, by: "ada" });
+    expect(meta(a.id, b.id, "cites")).toEqual({ page: 14, by: "ada" });
+
+    // Omitted or empty metadata: untouched.
+    await store.createLink(a.id, b.id, "cites");
+    await store.createLink(a.id, b.id, "cites", {});
+    expect(meta(a.id, b.id, "cites")).toEqual({ page: 14, by: "ada" });
+
+    // Still one edge.
+    expect(linkOps.getLinks(db, a.id, { direction: "outbound" })).toHaveLength(1);
+  });
+
+  it("a new link never stores a null key", async () => {
+    const a = await store.createNote("a", { path: "A" });
+    const b = await store.createNote("b", { path: "B" });
+    await store.createLink(a.id, b.id, "cites", { page: 1, gone: null });
+    expect(meta(a.id, b.id, "cites")).toEqual({ page: 1 });
+  });
+});
+
+describe("B9: findPath honours a wall inside the search", () => {
+  // A -> Hidden -> B (2 hops) and A -> Visible -> C -> B (3 hops).
+  async function graph(withLongPath: boolean) {
+    const a = await store.createNote("a", { path: "A" });
+    const hidden = await store.createNote("h", { path: "Hidden" });
+    const b = await store.createNote("b", { path: "B" });
+    await store.createLink(a.id, hidden.id, "next");
+    await store.createLink(hidden.id, b.id, "next");
+    let visible: { id: string } | null = null;
+    let c: { id: string } | null = null;
+    if (withLongPath) {
+      visible = await store.createNote("v", { path: "Visible" });
+      c = await store.createNote("c", { path: "C" });
+      await store.createLink(a.id, visible.id, "next");
+      await store.createLink(visible.id, c.id, "next");
+      await store.createLink(c.id, b.id, "next");
+    }
+    return { a, hidden, b, visible, c };
+  }
+
+  it("goes around a hidden bridge to the longer visible path", async () => {
+    const { a, hidden, b, visible, c } = await graph(true);
+    // Unwalled: the short way through the hidden note.
+    expect(linkOps.findPath(db, a.id, b.id)!.path).toEqual([a.id, hidden.id, b.id]);
+    const walled = linkOps.findPath(db, a.id, b.id, { isTraversable: (id) => id !== hidden.id });
+    expect(walled?.path).toEqual([a.id, visible!.id, c!.id, b.id]);
+  });
+
+  it("returns null when the only way is through the hidden note", async () => {
+    const { a, hidden, b } = await graph(false);
+    expect(linkOps.findPath(db, a.id, b.id, { isTraversable: (id) => id !== hidden.id })).toBeNull();
+  });
+});
+
+describe("D7: restoring a version re-syncs its reference-field links", () => {
+  it("a restored reference value brings its link back", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const proj = await store.createNote("the project", { path: "Projects/Alpha" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    expect(meta(task.id, proj.id, "project")).toBeUndefined();
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => l.relationship)).toContain("project");
+
+    // Edit the field away: the link goes.
+    const edited = await store.updateNote(task.id, { metadata: { project: null } });
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => l.relationship)).not.toContain("project");
+
+    // Restore the version that held the reference.
+    const versions = await store.listNoteVersions(task.id);
+    const ix = versions.findIndex((v: any) => v.metadata?.project === "Projects/Alpha");
+    expect(ix).toBeGreaterThanOrEqual(0);
+    await store.restoreNoteVersion(task.id, versions[ix]!.version_ix ?? ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    const after = await store.getNote(task.id);
+    expect(after?.metadata?.project).toBe("Projects/Alpha");
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
+  });
+
+  it("a restore rebuilds a reference link that went missing while the value stayed the same", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const proj = await store.createNote("the project", { path: "Projects/Alpha" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    // The link goes out of step with the field (removed by hand; a rename repair or an old import can do the same).
+    await store.deleteLink(task.id, proj.id, "project");
+    const versions = await store.listNoteVersions(task.id);
+    const v = versions.find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
+  });
+});

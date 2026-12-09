@@ -203,6 +203,13 @@ function shapeError(field: string, message: string, hint: string, index?: number
  * non-empty string target. Adding needs a relationship too, with no default: a link without one is refused (before
  * T-476 it crashed when the target existed and was lost when it didn't). On remove a relationship may be left out (#175).
  */
+/**
+ * What a link's relationship should be (T-655 B12). It used to say "any word", which grew near-duplicate names
+ * (`related`, `relates-to`, `related_to`) that a query by relationship then splits. Reusing the vault's own names
+ * keeps one meaning per name.
+ */
+const RELATIONSHIP_HINT = '"relationship": "mentions". Reuse a name the vault already uses (a record\'s links and its types\' relationships show them); a new one is lowercase-kebab-case, e.g. "part-of"';
+
 function checkLinkEntries(links: unknown, field: string, index?: number, needsRelationship = true): void {
   if (links === undefined || links === null) return;
   if (!Array.isArray(links)) {
@@ -218,7 +225,13 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
     const rel = link.relationship;
     if (needsRelationship ? !isNameString(rel) : rel !== undefined && rel !== null && typeof rel !== "string") {
       const what = needsRelationship ? "is required: what the link means." : "must be a string.";
-      throw shapeError(`${field}.${i}.relationship`, `\`${field}[${i}].relationship\` ${what}`, '"relationship": "mentions" (any word: "related", "about", "parent")', index);
+      throw shapeError(`${field}.${i}.relationship`, `\`${field}[${i}].relationship\` ${what}`, RELATIONSHIP_HINT, index);
+    }
+    // T-655 B1, B5: an added link may not be a `wikilink` (that name is the body's), and its metadata is an object.
+    // Removing a wikilink stays allowed: it takes the [[...]] out of the body too.
+    if (needsRelationship) {
+      const problem = linkOps.linkEntryProblem(link);
+      if (problem) throw shapeError(`${field}.${i}.${problem.field}`, `\`${field}[${i}]\`: ${problem.message}`, problem.hint, index);
     }
   });
 }
@@ -2012,7 +2025,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // note id (known immediately — createNote assigns it synchronously,
         // and so does the `if_exists` existing-note branch below) alongside
         // each item's raw `links` array.
-        const pendingLinks: { sourceId: string; links: { target: string; relationship: string }[] }[] = [];
+        const pendingLinks: { sourceId: string; links: { target: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
         // Per-note `unresolved_link` warnings (vault#555 — "never silent").
         // Populated in the second pass; folded into each note's response
         // below, same pattern as `validation_status`.
@@ -2303,7 +2316,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             for (const link of links) {
               const outcome = resolveOrQueueLink(db, sourceId, link.target, link.relationship, linkVisible);
               if (outcome.status === "resolved") {
-                await store.createLink(sourceId, outcome.note_id, link.relationship);
+                await store.createLink(sourceId, outcome.note_id, link.relationship, link.metadata ?? undefined);
               } else if (outcome.status === "ambiguous") {
                 pushLinkWarning(sourceId, ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
               } else {
@@ -3654,8 +3667,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       execute: (params) => {
         const source = requireNote(db, params.source as string, resolveVisibility);
         const target = requireNote(db, params.target as string, resolveVisibility);
+        // T-655 B9: the same wall as near[] (nearTraversable), inside the search, so a scoped session gets the
+        // shortest path it may see rather than null when a hidden note offers a shorter one.
         return linkOps.findPath(db, source.id, target.id, {
           max_depth: Math.min((params.max_depth as number) ?? 5, 10),
+          ...(nearTraversable ? { isTraversable: nearTraversable } : {}),
         });
       },
     },

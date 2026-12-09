@@ -6,6 +6,24 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-655 Phase 0: links)
+- **A link's metadata is kept on create.** `links[].metadata` on `create-note`/`create-record` and `POST /api/notes`
+  was dropped; it is saved now, as on update. A `metadata` that isn't an object is refused before the write.
+- **Adding a link that exists updates its metadata.** It was ignored. The new metadata merges in one level deep;
+  `null` removes a key; an omitted or empty `metadata` leaves the link as it was.
+- **`wikilink` is kept for body links.** A structured link (`links`, `links.add`) named `wikilink`, in any case, is
+  refused (MCP `invalid_query`, REST `422 invalid_link`); `[[...]]` in the body still makes them, and `links.remove`
+  still takes one out.
+- **A tag-limited find-path walks around hidden notes.** `find-path`, `query-notes {path_between}` and
+  `GET /api/find-path` searched the whole graph and then refused a path with a hidden hop, so a hidden short-cut
+  turned a visible longer path into `null` and showed that the short-cut existed. The search now never steps onto a
+  note the caller can't see (core `findPath`'s `isTraversable`, the wall `near[]` already used).
+- **A link's relationship hint** no longer says "any word"; it asks to reuse the vault's own names, in kebab-case.
+- **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
+  `transcript_of` links stay as they are.
+- **A restore rebuilds reference-field links** from the restored values, including a link that went missing while
+  the field kept its value.
+
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
   change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys

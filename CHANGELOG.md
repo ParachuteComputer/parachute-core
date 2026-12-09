@@ -6,6 +6,15 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: link fixes (T-655 Phase 0, no schema change) [#PR]
+
+- A link's `metadata` is kept when a record is created with links, and adding a link that already exists merges new
+  metadata into it (`null` removes a key). It used to be dropped in both cases.
+- `wikilink` is reserved for `[[...]]` in the body: a structured link with that name is refused.
+- A tag-limited key's find-path gets the shortest path it may see; a hidden short-cut no longer turns it into `null`.
+- Transcripts link to their audio's record with `transcript-of` (was `transcript_of`).
+- Restoring a version rebuilds its reference-field links.
+
 ## Unreleased: schema 34 (T-643)
 
 **Types and tags are two things.** A type has fields; a tag is a label. The vault's schema moves to 34: types live in

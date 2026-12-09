@@ -1123,8 +1123,10 @@ export class BunSqliteStore implements Store {
       // Reference-field auto-link sync (vault#typed-reference-field). Only
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
+      // A restore (T-655 D7) rebuilds every reference link from the restored values, not only the changed ones, so a
+      // link that went out of step with its field while the value stayed the same comes back too.
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible);
+        this.syncReferenceFieldLinks(note, updates.historyOp === "restore" ? undefined : priorMetadataForRefs, linkVisible);
       }
 
       refreshCompactState(this.db, id);
@@ -1411,6 +1413,10 @@ export class BunSqliteStore implements Store {
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
       if (note.content) syncWikilinks(this.db, id, note.content);
+      // T-655 D7: a deleted record's links went with it; its reference fields bring theirs back, as a create does.
+      // Today a restored deleted record comes back without its types (versions don't record them), so it has no
+      // reference fields yet and this finds none; it takes effect once versions carry types.
+      this.syncReferenceFieldLinks(note, undefined);
       if (note.path) resolveUnresolvedWikilinks(this.db, note.path, id);
       refreshCompactState(this.db, id);
       return { ...note, updatedAt: now };

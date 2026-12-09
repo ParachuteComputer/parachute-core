@@ -1517,10 +1517,14 @@ Single:
   "createdAt": "2026-04-07T...",
   "extension": "md",
   "links": [
-    { "target": "<id-or-path>", "relationship": "cites" }
+    { "target": "<id-or-path>", "relationship": "cites", "metadata": { "page": 12 } }
   ]
 }
 ```
+
+A link's `metadata` (optional) must be an object; it is saved with the link. `relationship` may not be `wikilink`
+(any case): that name is kept for `[[...]]` links in the body. Either refusal is `422` with `error_type:
+"invalid_link"` and the `field` (e.g. `links.0.relationship`), before anything is written.
 
 Batch (atomic — mid-batch failure rolls every prior insert back):
 
@@ -1899,7 +1903,8 @@ supports three mutually-exclusive content modes:
   "links": {
     "add":    [{ "target": "<id-or-path>", "relationship": "cites", "metadata": {} }],
     "remove": [{ "target": "<id-or-path>", "relationship": "cites" }]
-  },
+  },                                                 // add: a link that exists gets its metadata merged (null removes a key);
+                                                     // `wikilink` is refused (422), as on POST
 
   "if_updated_at": "2026-05-20T...",                 // optimistic concurrency (updatedAt)
   "if_body_rev": "9f86d081884c7d65",                 // body revision (required for line-number edits)
@@ -2154,7 +2159,9 @@ are derived projections of the notes endpoint:
 
 #### `GET /vault/{name}/api/find-path?source=...&target=...` — `vault:read`
 BFS shortest path through the link graph between two notes (by id or
-path). Optional `max_depth=N` (default 5, capped at 10).
+path). Optional `max_depth=N` (default 5, capped at 10). A tag-limited key
+gets the shortest path through notes it can see: the search never steps onto
+a hidden note, so a hidden short-cut neither shows nor hides a visible path.
 
 Returns either `null` (no path) or:
 
