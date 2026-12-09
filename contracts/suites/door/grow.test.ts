@@ -1,6 +1,6 @@
 // Growing a vault's types with write access (T-476, Aaron 11-30; packages/vault/docs/contracts/write-defines-types.md).
 // An AI on a normal (write) connection keeps a vault's types growing; anything that can lose something stays admin.
-// Over MCP and REST on a vault of its own (its description starts unset), five things:
+// Over MCP and REST on a vault of its own, five things:
 //   1. the vault's description is strictly admin-only (MCP `update-vault` and REST `PATCH /api/vault`); write is refused even when blank, and `vault-info` is read-only (T-573);
 //   2. write may add a field to a type someone else made, and add values to a field's list;
 //   3. changing a field's kind is refused, and the refusal says how to correct it;
@@ -30,6 +30,11 @@ describe.skipIf(!is09)("grow: write access widens types; vault description is ad
     const w = await open("write");
     const a = await open("admin");
     try {
+      // Cloud and personal doors seed a starter description on POST /account/vaults; clear any initial description
+      // first so the blank-description checks below exercise write refusal on a truly null vault on every door.
+      await a.call("update-vault", { description: null });
+      expect((await w.call("vault-info", {})).description).toBeNull();
+
       // Write cannot set a blank description via vault-info or update-vault.
       expect((await w.tools()).find((t) => t.name === "update-vault")).toBeUndefined();
       const viaInfo = await w.refused("vault-info", { description: "A reading list and a garden." });
