@@ -98,6 +98,7 @@ import {
   handleDeletedNotes,
   handleWriters,
   handleSkills,
+  ambiguityVisibilityFor,
   type TagScopeCtx,
   type WriteCtx,
 } from "./routes.ts";
@@ -1418,6 +1419,8 @@ export async function route(
   // The write stamp: `via` is the token's (a named key says `key:<name>`); `by` was settled above (`stamp`).
   const isVaultAdmin = hasScopeForVault(auth.scopes, vaultName, "admin");
   const isVaultScoped = !!(auth.scoped_tags && auth.scoped_tags.length > 0);
+  // A uniqueness refusal names the value's holder, so only records this key may read count (as on MCP).
+  const writeVisible = ambiguityVisibilityFor(store.db, tagScope);
   const writeCtx: WriteCtx = {
     actor: stamp.by,
     via: auth.via,
@@ -1435,6 +1438,7 @@ export async function route(
       requireShellClaim: isShellClaimRequired(),
       actor: stamp.by,
       via: auth.via,
+      ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n.id) } : {}),
     },
   };
 

@@ -59,7 +59,7 @@ import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines,
 import { SCHEMA_VERSION } from "../core/src/schema.ts";
 import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
 import type { BuiltinWriteStanding } from "../core/src/store.ts";
-import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError } from "../core/src/notes.ts";
+import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
   parseContentRange,
@@ -1260,7 +1260,7 @@ function tagChangeGuard(store: Store, url: URL, change: TagChange, tagScope: Tag
   return refusal ? json(refusal.body, refusal.status) : null;
 }
 
-function ambiguityVisibilityFor(
+export function ambiguityVisibilityFor(
   db: Database,
   tagScope: TagScopeCtx,
 ): ((noteId: string) => boolean) | undefined {
@@ -2392,7 +2392,7 @@ async function handleNotesInner(
             // `group` values ARE tag names — the co-tag would otherwise
             // surface directly as a group. Scrub group NAMES too, mirroring
             // the MCP wrapper's identical fix (src/mcp-tools.ts).
-            if (aggregateParsed.aggregate.group_by === "tag") {
+            if (aggregateParsed.aggregate.group_by === "tag" || groupsByTypeName(store.db, aggregateParsed.aggregate.group_by)) {
               rows = rows.filter(
                 (r: any) => typeof r?.group === "string" && tagVisibleInScope(r.group, tagScope.allowed, tagScope.raw),
               );

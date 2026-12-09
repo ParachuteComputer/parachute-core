@@ -834,7 +834,9 @@ export class BunSqliteStore implements Store {
       }
     }
     const schemaCfg = this.getSchemaConfig();
-    for (const t of params.nextTypes) {
+    // A user type may arrive in `tags` (the note door folds them); only declared types have fields here, so walking
+    // both lists checks every type the record will carry.
+    for (const t of new Set([...params.nextTypes, ...params.nextPlainTags])) {
       if (isBuiltinType(t)) continue;
       const fields = schemaCfg.tagToFields.get(t);
       if (!fields) continue;

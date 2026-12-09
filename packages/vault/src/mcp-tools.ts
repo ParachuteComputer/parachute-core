@@ -21,7 +21,7 @@ import { mergeTypesIntoTags } from "../core/src/tag-kind.ts";
 import { recordWords } from "../core/src/mcp-records.ts";
 import { shapeRecordSurface, vaultInfoDescriptionRefusal } from "../core/src/mcp-surface.ts";
 import { countName } from "./name-usage.ts";
-import { getNote, getNoteTags, getVaultMap, getVaultStats } from "../core/src/notes.ts";
+import { getNote, getNoteTags, getVaultMap, getVaultStats, groupsByTypeName } from "../core/src/notes.ts";
 import { narrowLinkWarningsForVisibility } from "../core/src/wikilinks.ts";
 import type { Note } from "../core/src/types.ts";
 import {
@@ -948,7 +948,8 @@ function applyTagScopeWrappers(
     // still fall through to the per-note scope filter below.
     if ((params as any).aggregate && Array.isArray(result) && result.every(isAggregateRow)) {
       const groupBy = (params as any).aggregate?.group_by;
-      if (allowed && groupBy === "tag" && Array.isArray(result)) {
+      // Schema 34: a type rollup's groups are type names, scrubbed the same way.
+      if (allowed && (groupBy === "tag" || groupsByTypeName(store.db, groupBy)) && Array.isArray(result)) {
         return result.filter(
           (r: any) => typeof r?.group === "string" && tagVisibleInScope(r.group, allowed, rawTags),
         );

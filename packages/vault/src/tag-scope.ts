@@ -26,7 +26,7 @@ import { ParentCycleError } from "../core/src/tag-schemas.ts";
 import { IndexedFieldError, IndexedFieldLimitError } from "../core/src/indexed-fields.ts";
 import { getTagExpansion, stripTagHash } from "../core/src/tag-hierarchy.ts";
 import { isSkillTypeName } from "../core/src/skills.ts";
-import { BUILTINS, LEGACY_SCOPE_ALIASES } from "../core/src/builtin-types.ts";
+import { BUILTINS, LEGACY_SCOPE_ALIASES, OLD_PLAIN_PLATFORM_NAMES } from "../core/src/builtin-types.ts";
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../core/src/skills-rev.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
 import { readPrivateTagsConfig } from "./config.ts";
@@ -93,12 +93,14 @@ function warnFailClosed(vault: string, reason: string): void {
  * (vault.yaml, vault#766), resolved from the store's vault name. Pass it
  * explicitly to override (tests, stores not opened via `getVaultStore`).
  */
-function expandLegacyScopeAliases(names: string[], opts?: { expandParachuteRoot?: boolean }): string[] {
+function expandLegacyScopeAliases(names: string[], opts?: { expandParachuteRoot?: boolean; ownType?: (name: string) => boolean }): string[] {
   const out = new Set<string>();
   for (const raw of names) {
     out.add(raw);
     const alias = LEGACY_SCOPE_ALIASES[raw];
-    if (alias) out.add(alias);
+    // A plain old word (`view`, `skill`…) meant Parachute's records only where the vault had no type of its own by
+    // that name; where it has one, a key scoped to it reaches that type's records, not Parachute's.
+    if (alias && !(raw in OLD_PLAIN_PLATFORM_NAMES && opts?.ownType?.(raw))) out.add(alias);
     if (opts?.expandParachuteRoot && raw === "parachute") {
       for (const b of BUILTINS) out.add(b.type);
     }
@@ -114,7 +116,8 @@ export async function expandTokenTagScope(
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = privateTags ?? resolvePrivateTagsOrNull(store);
   if (priv === null) return deniedScope();
-  const aliasedScoped = expandLegacyScopeAliases(scoped_tags);
+  const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
+  const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
   return buildScope(
     aliasedScoped,
@@ -128,7 +131,8 @@ export function expandTokenTagScopeNow(store: Store, scoped_tags: string[] | nul
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = resolvePrivateTagsOrNull(store);
   if (priv === null) return deniedScope();
-  const aliasedScoped = expandLegacyScopeAliases(scoped_tags);
+  const ownType = (name: string) => store.db.prepare("SELECT 1 FROM types WHERE name = ?").get(name) != null;
+  const aliasedScoped = expandLegacyScopeAliases(scoped_tags, { ownType });
   const aliasedPriv = expandLegacyScopeAliases(priv, { expandParachuteRoot: true });
   const hierarchy = store.getTagHierarchy();
   const expand = (tags: string[]) => {

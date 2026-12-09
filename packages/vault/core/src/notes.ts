@@ -1947,7 +1947,7 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const groupByTag = spec.group_by === "tag";
-  const groupByType = spec.group_by === "type";
+  const groupByType = groupsByTypeName(db, spec.group_by);
   const groupByFolder = spec.group_by === "folder";
   let groupExpr: string;
   let keyExpr: string | null = null;
@@ -4493,4 +4493,13 @@ function rowToNote(row: NoteRow): Note {
     lastUpdatedBy: row.last_updated_by ?? null,
     lastUpdatedVia: row.last_updated_via ?? null,
   };
+}
+
+/**
+ * Whether an aggregate's `group_by` groups by type name (schema 34): `"type"`, unless the vault has an indexed field
+ * called `type`, which kept its meaning from before (the field's values). The doors use it too, to scrub type-name
+ * groups a tag-scoped key can't see.
+ */
+export function groupsByTypeName(db: Database, groupBy: unknown): boolean {
+  return groupBy === "type" && getIndexedField(db, "type") === null;
 }
