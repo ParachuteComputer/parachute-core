@@ -316,9 +316,9 @@ export class BunSqliteStore implements Store {
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
     /**
-     * T-655 D7 (a restore): changed values sync as usual, and a value that stayed the same but has no link gets its
-     * link made again (resolved with `linkVisible`, like any write). Links already there are left as they are, with
-     * their metadata, as are links added by hand under the field's name.
+     * T-655 D7 (a restore): changed values sync as usual. For a value that stayed the same, a link already in step
+     * with it is left as it is, with its metadata, and so are other links under the field's name; a missing or
+     * wrong link is made again (resolved with `linkVisible`, like any write).
      */
     rebuild = false,
   ): void {
@@ -340,13 +340,13 @@ export class BunSqliteStore implements Store {
       }
 
       if (nextValue === priorValue) {
-        // unchanged — link (if any) already reflects it; a restore makes a missing one again (T-655 D7).
-        if (rebuild && typeof nextValue === "string" && nextValue.trim() !== ""
-          && !linkOps.getLinks(this.db, note.id, { direction: "outbound" }).some((l) => l.relationship === fieldName)) {
-          const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
-          if (outcome.status === "resolved") linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
-        }
-        continue;
+        // unchanged — link (if any) already reflects it. A restore checks (T-655 D7): when the field's link to the
+        // record its value names is there, it's left alone, metadata and all; otherwise (missing, or pointing at
+        // another record) the link is made again below, as for a changed value.
+        if (!rebuild || typeof nextValue !== "string" || nextValue.trim() === "") continue;
+        const held = resolveLinkTargetDetailed(this.db, nextValue);
+        if (held.resolved && linkOps.getLinks(this.db, note.id, { direction: "outbound" })
+          .some((l) => l.relationship === fieldName && l.targetId === held.note_id)) continue;
       }
 
       // Re-establish this field's link from scratch: drop whatever it

@@ -192,3 +192,23 @@ describe("B13: a transcript links to its audio's record as transcript-of", () =>
     db.close();
   });
 });
+
+describe("D7: a scoped key's restore resolves in its own scope", () => {
+  test("REST restore doesn't link to a record the key can't see", async () => {
+    const store = getVaultStore("v");
+    await store.upsertTagSchema("work", { fields: { project: { type: "reference" } } });
+    const hidden = await store.createNote("secret", { path: "Projects/Alpha", tags: ["private"] });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["work"], metadata: { project: "Projects/Alpha" } });
+    await store.deleteLink(task.id, hidden.id, "project");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const scope: TagScopeCtx = { allowed: new Set(["work"]), raw: ["work"] };
+    const res = await handleNotes(
+      new Request(`${BASE}/notes/${task.id}/restore`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version_ix: v.version_ix, if_updated_at: edited.updatedAt }) }),
+      store, `/${task.id}/restore`, "v", scope,
+    );
+    expect(res.status).toBe(200);
+    expect((await store.getNote(task.id))?.content).toBe("do it");
+    expect(linkOps.getLinks(store.db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
+  });
+});

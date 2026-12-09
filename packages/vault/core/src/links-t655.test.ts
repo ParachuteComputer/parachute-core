@@ -160,4 +160,18 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
   });
+
+  it("a restore puts right a reference link that points at the wrong record", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const alpha = await store.createNote("a", { path: "Projects/Alpha" });
+    const beta = await store.createNote("b", { path: "Projects/Beta" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    await store.deleteLink(task.id, alpha.id, "project");
+    await store.createLink(task.id, beta.id, "project");
+    const edited = await store.updateNote(task.id, { content: "do it now" });
+    const v = (await store.listNoteVersions(task.id)).find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    const targets = linkOps.getLinks(db, task.id, { direction: "outbound" }).filter((l) => l.relationship === "project").map((l) => l.targetId);
+    expect(targets).toEqual([alpha.id]);
+  });
 });
