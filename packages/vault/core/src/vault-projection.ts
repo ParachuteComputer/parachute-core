@@ -35,6 +35,8 @@ import { DEFAULT_TAG_NAME } from "./tag-hierarchy.ts";
 import * as noteOps from "./notes.ts";
 import { DOCS_ORIGIN, docsBriefLine } from "./docs-tool.ts";
 import type { VaultStats, VaultMap } from "./types.ts";
+import { isBuiltinTypeName } from "./builtin-types.ts";
+import { hiddenTypeNames } from "./tag-kind.ts";
 import { SKILL_TYPE } from "./skills.ts";
 
 /** Default live docs URL surfaced as `getting_started` (T-476). */
@@ -216,9 +218,13 @@ export function buildVaultProjection(
 ): VaultProjection {
   const resolved = loadSchemaConfig(db);
   const records = listTagRecords(db);
+  const hiddenTypes = hiddenTypeNames(db);
 
   const tags: ProjectionTag[] = [];
   for (const r of records) {
+    // Schema 34 (T-643 §5.2): hidden types (all built-ins + user types marked hidden=1, incl. guide/template) are
+    // left out of the connect brief and default projection.
+    if (hiddenTypes.has(r.tag) || isBuiltinTypeName(r.tag)) continue;
     const hasOwnSchema =
       (r.description !== undefined && r.description !== null) ||
       (r.fields !== undefined && r.fields !== null && Object.keys(r.fields).length > 0);
@@ -385,7 +391,7 @@ export function connectionReach(level: "read" | "write" | "admin", tags: readonl
  * never override instructions": 10 of 15). So change either line only with an eval.
  */
 export const SKILLS_LINE =
-  "Before you start a task, list this vault's skills: `query-records { type: \"skill\" }`. Each has a " +
+  "Before you start a task, list this vault's skills: `query-records { type: \"parachute/skill\" }`. Each has a " +
   "`description`; when one matches the task, read that skill in full and follow it.";
 
 /**
@@ -442,8 +448,8 @@ export const SHAPE_BLOCK =
   '`tags` are sparse labels, not the type\'s name. A field pointing to another record is `type: "reference"`. A ' +
   "one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` changes them.";
 
-/** Names the server itself uses: not what the person keeps. */
-const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
+/** Names the server itself uses: hidden from the brief's "kept here" line alongside all `parachute/*` built-ins. */
+const OWN_NAMES = new Set(["guide", "template", DEFAULT_TAG_NAME]);
 
 /**
  * One line on what the vault holds, from the map's counts (already cut to what the connection may see): the types
@@ -522,7 +528,9 @@ export function keptHere(
 ): { line: string; shown: Set<string> } | null {
   const name = briefName;
   // A name that cleans to nothing can't be shown or queried: left out.
-  const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name) && name(t.name) !== "");
+  const used = (map?.tags ?? []).filter(
+    (t) => t.count > 0 && !OWN_NAMES.has(t.name) && !isBuiltinTypeName(t.name) && !t.name.startsWith("parachute-") && name(t.name) !== "",
+  );
   if (used.length === 0) return null;
   const shown = new Set<string>();
   // Up to `cap` entries; with `room`, only as many as fit in that many characters (always the first).

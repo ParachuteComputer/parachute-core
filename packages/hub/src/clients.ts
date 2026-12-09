@@ -618,6 +618,34 @@ export function isFirstPartyRedirect(uri: string, hubOrigins: readonly string[])
 export const PARACHUTE_APP_NAMES: ReadonlySet<string> = new Set(["Parachute"]);
 
 /**
+ * Schema 34 (T-643 §6.2): Reserved first-party client ids that represent Parachute's own shell/UI on this hub.
+ * Public DCR generates a fresh random UUID and can never claim these ids; an operator-authenticated same-hub client
+ * (`clients.same_hub === 1`) is also trusted as first-party.
+ */
+export const RESERVED_SHELL_CLIENT_IDS: ReadonlySet<string> = new Set([
+  "parachute-app",
+  "parachute-web",
+  "parachute-hub-spa",
+  "parachute-account",
+]);
+
+/**
+ * Whether `clientId` identifies Parachute's own pre-registered shell client on this hub (eligible for the top-level
+ * `shell: true` JWT claim). Public DCR clients (`same_hub = 0`, even claiming `client_name = "Parachute"` with a
+ * loopback redirect) are NEVER shell clients.
+ */
+export function isShellClient(db: Database, clientId: string): boolean {
+  if (RESERVED_SHELL_CLIENT_IDS.has(clientId)) return true;
+  try {
+    const row = db.query<{ same_hub: number }, [string]>("SELECT same_hub FROM clients WHERE client_id = ?").get(clientId);
+    return row?.same_hub === 1;
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return false;
+    throw err;
+  }
+}
+
+/**
  * Where Parachute's own app returns, for the consent page's marker (T-476): `"device"` when every redirect is
  * loopback, `"elsewhere"` when every redirect is first-party but not all on this device, or null when the client
  * isn't Parachute's own. Parachute's own means one of `PARACHUTE_APP_NAMES` (reserved by `clientNameProblem` for

@@ -70,7 +70,7 @@ function countMembership(db: Database, names: ReadonlySet<string>): Map<string, 
   for (const chunk of chunkForInClause([...names])) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db.prepare(
-      `SELECT tag_name, COUNT(*) as c FROM note_tags WHERE tag_name IN (${placeholders}) GROUP BY tag_name`,
+      `SELECT name AS tag_name, COUNT(*) as c FROM record_names WHERE name IN (${placeholders}) GROUP BY name`,
     ).all(...chunk) as { tag_name: string; c: number }[];
     for (const row of rows) counts.set(row.tag_name, row.c);
   }

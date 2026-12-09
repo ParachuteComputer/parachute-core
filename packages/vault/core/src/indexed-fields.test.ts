@@ -449,7 +449,7 @@ describe("pruneOrphanedIndexedFields", () => {
     // Two declarers, then orphan only one by deleting its tag row directly.
     await update.execute({ tag: "asset", fields: { aspect_ratio: { type: "string", indexed: true } } });
     await update.execute({ tag: "storyboard", fields: { aspect_ratio: { type: "string", indexed: true } } });
-    db.prepare("DELETE FROM tags WHERE name = ?").run("asset"); // orphan one declarer
+    db.prepare("DELETE FROM types WHERE name = ?").run("asset"); // orphan one declarer
 
     const plan = pruneOrphanedIndexedFields(db, { dryRun: false });
     expect(plan).toEqual([{ field: "aspect_ratio", deadDeclarers: ["asset"], dropped: false }]);

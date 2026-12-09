@@ -14,7 +14,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { enc, mcp, must, operator, rest, runId, services } from "../lib.ts";
+import { enc, mcp, must, operator, putType, rest, runId, services } from "../lib.ts";
 import { note, pass, view } from "./_lib.ts";
 
 const s = services();
@@ -176,7 +176,7 @@ describe("a scoped writer can't escape its scope through how tags are spelled or
     // writes that default into the note.
     const DEF = `${R}defaults`;
     const MARK = `zq${R}defaultvalue`;
-    const put = await op.put(`/tags/${enc(DEF)}`, { fields: { internal_label: { type: "string", default: MARK } } });
+    const put = await putType(op, DEF, { fields: { internal_label: { type: "string", default: MARK } } });
     expect(put.status).toBeLessThan(300);
     const id = await note(`${R}/add-remove-other`, "mine only", [MINE]);
     const r = await writer.patch(`/notes/${id}`, { tags: { add: [DEF], remove: [DEF] }, if_updated_at: await current(id) });
@@ -197,7 +197,7 @@ describe("a scoped writer can't escape its scope through how tags are spelled or
   test("re-adding a hidden tag the note already carries is refused just like adding it fresh, and re-applies nothing", async () => {
     const DEF = `${R}readd`;
     const MARK = `zq${R}readdvalue`;
-    expect((await op.put(`/tags/${enc(DEF)}`, { fields: { readd_label: { type: "string", default: MARK } } })).status).toBeLessThan(300);
+    expect((await putType(op, DEF, { fields: { readd_label: { type: "string", default: MARK } } })).status).toBeLessThan(300);
     const carries = await note(`${R}/readd-carries`, "carries the hidden tag", [MINE, DEF]);
     // The operator clears the default the create applied, so a re-applied default would show.
     expect((await op.patch(`/notes/${carries}`, { metadata: { readd_label: null }, if_updated_at: await current(carries) })).status).toBe(200);
@@ -263,7 +263,7 @@ describe("a scoped writer can't escape its scope through how tags are spelled or
   // to true would publish too. A separate writer and tag, so the default touches nothing else here.
   test("a schema default of published: true doesn't publish a scoped writer's note (REST and MCP, create and re-add)", async () => {
     const PUBDEF = `${R}pubdef`;
-    expect((await op.put(`/tags/${enc(PUBDEF)}`, { fields: { published: { type: "boolean", default: true } } })).status).toBeLessThan(300);
+    expect((await putType(op, PUBDEF, { fields: { published: { type: "boolean", default: true } } })).status).toBeLessThan(300);
     const pubPass = await pass({ level: "write", tags: [PUBDEF] });
     const w = rest(s.vaultViaHub, pubPass);
     const pub = async (path: string) => (await view(null, path)).status;
@@ -294,7 +294,7 @@ describe("a scoped writer can't escape its scope through how tags are spelled or
     const MARK = `zq${R}hiddendefault`;
     const paths = [`${R}/upsert-rest`, `${R}/upsert-batch`, `${R}/upsert-mcp`];
     for (const p of paths) await note(p, "existing", [MINE, HD]);
-    expect((await op.put(`/tags/${enc(HD)}`, { fields: { published: { type: "boolean", default: true }, hd_label: { type: "string", default: MARK } } })).status).toBeLessThan(300);
+    expect((await putType(op, HD, { fields: { published: { type: "boolean", default: true }, hd_label: { type: "string", default: MARK } } })).status).toBeLessThan(300);
     const leaked = async (p: string) => {
       const n = (await op.get(`/notes/${enc(p)}`)).body;
       return JSON.stringify(n.metadata ?? {}).includes(MARK) || (await view(null, p)).status !== 404;

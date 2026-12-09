@@ -51,7 +51,7 @@ describe("mcp/tools", () => {
     const del = await c.call("manage-types", { action: "delete", tag: `${a}-y` });
     expect(del.deprecation).toBeUndefined();
     expect(await gone(`${a}-y`)).toBe(true);
-    await expect(c.call("manage-types", { action: "explode" })).rejects.toThrow(/needs `action`: update, rename, merge, delete, prune/);
+    await expect(c.call("manage-types", { action: "explode" })).rejects.toThrow(/needs `action`: update, promote, rename, merge, delete, prune/); // promote: schema 34 (T-643)
     await c.close();
   });
 

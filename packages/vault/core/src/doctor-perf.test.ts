@@ -49,8 +49,11 @@ function seedSyntheticVault(opts: {
   const store = new SqliteStore(db);
   const now = new Date().toISOString();
 
+  const insertType = db.prepare(
+    "INSERT OR IGNORE INTO types (name, description, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, ?, ?, '[]', 'user', 0, ?, ?)",
+  );
   const insertTag = db.prepare(
-    "INSERT OR IGNORE INTO tags (name, description, fields, parent_names, created_at, updated_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT OR IGNORE INTO tags (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
   );
   db.exec("BEGIN");
   for (let i = 0; i < opts.types; i++) {
@@ -62,12 +65,12 @@ function seedSyntheticVault(opts: {
     if (i < opts.indexedFields) {
       fields[`idx_f_${i}`] = { type: "string", indexed: true };
     }
-    insertTag.run(name, null, JSON.stringify(fields), null, now, now, "type");
+    insertType.run(name, null, JSON.stringify(fields), now, now);
   }
   for (let i = 0; i < opts.plainTags; i++) {
-    insertTag.run(`label_${String(i).padStart(3, "0")}`, null, null, null, now, now, "tag");
+    insertTag.run(`label_${String(i).padStart(3, "0")}`, null, now, now);
   }
-  insertTag.run("private", null, null, null, now, now, "tag");
+  insertTag.run("private", null, now, now);
   db.exec("COMMIT");
 
   for (let i = 0; i < opts.indexedFields; i++) {
@@ -78,6 +81,7 @@ function seedSyntheticVault(opts: {
     "INSERT INTO notes (id, content, path, metadata, created_at, updated_at, extension, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 'md', ?)",
   );
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertBlob = db.prepare(
     "INSERT OR IGNORE INTO note_blobs (hash, content, byte_size, encoding, delta_of) VALUES (?, ?, ?, ?, ?)",
   );
@@ -102,7 +106,7 @@ function seedSyntheticVault(opts: {
       meta[`idx_f_${typeIdx}`] = `v_${i % 20}`;
     }
     insertNote.run(id, `# Item ${i}\nBody text ${i}`, path, JSON.stringify(meta), now, now, nowMs - i);
-    insertNoteTag.run(id, `type_${String(typeIdx).padStart(3, "0")}`);
+    insertRecordType.run(id, `type_${String(typeIdx).padStart(3, "0")}`);
     insertNoteTag.run(id, `label_${String(tagIdx).padStart(3, "0")}`);
     if (i % 7 === 0) insertNoteTag.run(id, "private");
   }

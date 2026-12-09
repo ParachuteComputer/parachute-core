@@ -31,8 +31,9 @@ parachute-vault export <dir> --vault <name>
 # Useful as the "since-cursor" half of a projection cadence.
 parachute-vault export <dir> --since 2026-05-12T00:00:00Z
 
-# Format 2 (opt-in): fields flat, see "Format 2" below. Whole-vault only.
-parachute-vault export <dir> --format 2
+# Format 3 is the default since schema 34 (see "Format 3" below). Older layouts for older readers:
+parachute-vault export <dir> --format 1
+parachute-vault export <dir> --format 2   # whole-vault only
 ```
 
 Output (per [`exportVaultToDir`](https://github.com/ParachuteComputer/parachute-vault/blob/main/core/src/portable-md.ts) in `core/src/portable-md.ts`):
@@ -41,7 +42,8 @@ Output (per [`exportVaultToDir`](https://github.com/ParachuteComputer/parachute-
 <dir>/
   .parachute/
     vault.yaml                # vault meta + export_format_version
-    schemas/<tag>.yaml        # one file per schema-carrying tag
+    types/<type>.yaml         # format 3: one file per user type (formats 1 and 2: schemas/<tag>.yaml)
+    tags/<tag>.yaml           # format 3: one file per plain tag that has a description
     attachments/<id>/...      # binary files, keyed by export-time att.id
   <note.path>.md              # one file per pathed note
   _unpathed/<title>.md        # one file per pathless note, named after its title
@@ -126,9 +128,21 @@ Exporting a vault, blowing it away, and re-importing the export reproduces byte-
 - **Attachment links in note bodies.** When the binaries are copied, a markdown note's link or embed whose target is exactly `/api/storage/<att.path>` for one of its own copied attachments (the `![name](/api/storage/...)` / `[name](/api/storage/...)` the app inserts) is written as the relative path to the copied file, for example `../../.parachute/attachments/<att-id>/<basename>` (percent-encoded), so the exported note's images and links open in a file browser or markdown previewer. That attachment's frontmatter entry records the target it wrote, as `attachments[].body_link`; import turns exactly that target back into the storage link (only a value of that shape: `../` steps, then the attachment's own sidecar path) and drops the key, so the imported body and attachment row equal the original. An attachment gets no `body_link`, and its links stay as stored, when its binary wasn't copied, when the body has no storage link to it, or when the body already holds its relative path (a link typed by hand). So a body without `body_link` entries, including every export made before this key, imports as written. Importers older than this key ignore it and keep the relative links in the body.
 - **Idempotency.** Re-export an unchanged vault → byte-identical bytes (modulo `exported_at` in `vault.yaml`, which callers wanting strict byte-equivalence can pin via the `exportedAt` API option). Clean git diffs.
 
+## Format 3 (default since schema 34)
+
+Types and tags are separate since schema 34, and the export says which is which. Each note's front matter carries
+`types:` (its types), `tags:` (plain labels only), its fields flat at the top level as in format 2, and the
+`parachute:` block (`id`, `created_at`, `path`, `extension`, `links`, `attachments`, `updated_at`). A field named
+`types`, `tags` or `parachute` is escaped with a leading `_` as in format 2. Each user type goes to
+`.parachute/types/<name>.yaml`, fields or not (the folder says it is a type); a plain tag with a description goes to
+`.parachute/tags/<name>.yaml`. The built-in `parachute/*` types are the engine's and are not exported; only fields a
+person added to one are. Each file stays at its note's path, as in format 1. Import reads formats 1, 2 and 3.
+Pinned by `contracts/suites/safety/export-roundtrip.test.ts` and `contracts/suites/door/exit.test.ts`.
+
 ## Format 2 (opt-in)
 
-`parachute-vault export <dir> --format 2` writes `export_format_version: 2` in `.parachute/vault.yaml`. Format 1 stays the default and is unchanged. Import reads both (it reads the version from the manifest; a version it does not know is refused, naming the two it reads). Format 2 is a whole-vault export into an empty folder: a second format 2 export into a folder that already holds an export is refused (a record that gains a body or changes type moves to another file, and the old one would be read as its current state), and import stops, naming both files, if two files of a format 2 export hold one note. `--format 2` is also refused with `--watch`, `--git-commit` and `--since`, because a record that moves folder would leave its old file behind, and refused into a folder that already holds a format 1 export, so the two never mix. The mirror and the nightly git projection stay on format 1. Git-history import (`history-import`) reads format 1 only and refuses a format 2 export with a message that says so.
+`parachute-vault export <dir> --format 2` writes `export_format_version: 2` in `.parachute/vault.yaml`. Format 1 is
+unchanged and still written with `--format 1`. Import reads both (it reads the version from the manifest; a version it does not know is refused, naming the two it reads). Format 2 is a whole-vault export into an empty folder: a second format 2 export into a folder that already holds an export is refused (a record that gains a body or changes type moves to another file, and the old one would be read as its current state), and import stops, naming both files, if two files of a format 2 export hold one note. `--format 2` is also refused with `--watch`, `--git-commit` and `--since`, because a record that moves folder would leave its old file behind, and refused into a folder that already holds a format 1 export, so the two never mix. The mirror and the nightly git projection stay on format 1. Git-history import (`history-import`) reads formats 1 and 3 (format 3 keeps each file at its note's path) and refuses a format 2 export with a message that says so.
 
 ```yaml
 ---

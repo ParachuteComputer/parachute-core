@@ -120,7 +120,6 @@ beforeEach(async () => {
   clearVaultStoreCache();
   writeVaultConfig({ name: V, api_keys: [], created_at: new Date().toISOString() });
   const store = getVaultStore(V);
-  await store.upsertTagRecord("skill", { kind: "type" });
 });
 
 afterEach(() => {
@@ -168,7 +167,7 @@ describe("GET /api/skills and if_skills_rev preconditions (T-641 K2)", () => {
     const store = getVaultStore(V);
     const skill = await store.createNote(SKILL_SECRET, {
       path: "Skills/Editorial",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Editorial working rules" },
       actor: "owner",
       via: "api",
@@ -199,7 +198,7 @@ describe("GET /api/skills and if_skills_rev preconditions (T-641 K2)", () => {
     expect((await resMatch.json()).rev).toBe(rev);
 
     // Tag-limited key is refused (403 tag_scope_violation)
-    const scopedTok = await mintJwt({ scopes: [`vault:${V}:read`], permissions: { scoped_tags: ["skill"] } });
+    const scopedTok = await mintJwt({ scopes: [`vault:${V}:read`], permissions: { scoped_tags: ["parachute/skill"] } });
     const resScoped = await api("/api/skills", scopedTok);
     expect(resScoped.status).toBe(403);
     const scopedBody: any = await resScoped.json();
@@ -239,7 +238,7 @@ describe("GET /api/skills and if_skills_rev preconditions (T-641 K2)", () => {
       method: "POST",
       body: JSON.stringify({
         path: "Skills/Rule1",
-        tags: ["skill"],
+        tags: ["parachute/skill"],
         metadata: { description: "First rule" },
         content: "Body v1",
         if_skills_rev: rev0,
@@ -312,7 +311,7 @@ describe("GET /api/skills and if_skills_rev preconditions (T-641 K2)", () => {
     try {
       await createRec.execute({
         path: "Skills/Rule2",
-        types: ["skill"],
+        types: ["parachute/skill"],
         fields: { description: "Second rule" },
         body: "Rule 2 body",
         if_skills_rev: rev0,
@@ -326,7 +325,7 @@ describe("GET /api/skills and if_skills_rev preconditions (T-641 K2)", () => {
     // Matching if_skills_rev on MCP create-record succeeds + returns skills_rev_after
     const mcpCreated: any = await createRec.execute({
       path: "Skills/Rule2",
-      types: ["skill"],
+      types: ["parachute/skill"],
       fields: { description: "Second rule" },
       body: "Rule 2 body",
       if_skills_rev: rev3,
@@ -384,13 +383,14 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
   test("zero bytes of skill text leak across every read, search, link, expand, attachment, version, Skills ext, and export surface", async () => {
     const store = getVaultStore(V);
 
-    // Seed subtype of `skill`
-    await store.upsertTagRecord("skill-sub", { parent_names: ["skill"] });
+    // Schema 34: a built-in type has no subtypes, so the "second kind" of skill is a skill record that also carries
+    // a type of the vault's own. Asking for that type must withhold it just as asking for parachute/skill does.
+    await store.upsertTagRecord("skill-sub", { fields: { level: { type: "string" } } });
 
     // Seed primary skill + edit it so it has version history
     const skill = await store.createNote(`Line 1\n${SKILL_SECRET}\nLine 3`, {
       path: "Skills/Brand",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: `Guide ${SKILL_SECRET}`, summary: `Summary ${SKILL_SECRET}` },
       skillAuthority: "caller-may",
     });
@@ -399,10 +399,10 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
       skillAuthority: "caller-may",
     });
 
-    // Seed subtype skill
+    // Seed a skill that also carries a vault type
     const subSkill = await store.createNote(SUBSKILL_SECRET, {
       path: "Skills/SubBrand",
-      tags: ["skill-sub"],
+      tags: ["parachute/skill", "skill-sub"],
       metadata: { description: `Sub ${SUBSKILL_SECRET}` },
       skillAuthority: "caller-may",
     });
@@ -410,7 +410,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
     // Seed deleted skill (still has tombstone/versions)
     const deletedSkill = await store.createNote(DELETED_SKILL_SECRET, {
       path: "Skills/OldRule",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Old rule" },
       skillAuthority: "caller-may",
     });
@@ -523,15 +523,15 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
       expect(allIds).not.toContain(subSkill.id);
       assertZeroSkillLeak(`${label} MCP list`, allList);
 
-      // 2. Explicit query for type: "skill" and subtype -> empty + withheld: true
-      const bySkillType: any = await q.execute({ type: "skill", include_body: true });
+      // 2. Explicit query for type: "parachute/skill" -> empty + withheld: true; for a vault type a skill carries -> empty
+      const bySkillType: any = await q.execute({ type: "parachute/skill", include_body: true });
       expect(bySkillType.records).toEqual([]);
       expect(bySkillType.withheld).toBe(true);
       assertZeroSkillLeak(`${label} MCP type=skill`, bySkillType);
 
+      // A vault type the skill also carries isn't a skill type, so no withheld flag; the skill record is still left out.
       const bySubType: any = await q.execute({ type: "skill-sub", include_body: true });
-      expect(bySubType.records).toEqual([]);
-      expect(bySubType.withheld).toBe(true);
+      expect(bySubType.records ?? bySubType).toEqual([]);
       assertZeroSkillLeak(`${label} MCP type=skill-sub`, bySubType);
 
       // 3. By id, path, basename -> not_found
@@ -654,7 +654,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
       assertZeroSkillLeak(`${label} MCP vault-info`, vi);
 
       const lt: any = await listTypes.execute({});
-      const skillTagRow = lt.find((t: any) => t.name === "skill");
+      const skillTagRow = (Array.isArray(lt) ? lt : lt.types).find((t: any) => t.name === "parachute/skill");
       if (skillTagRow) expect(skillTagRow.count).toBe(0);
       assertZeroSkillLeak(`${label} MCP list-types`, lt);
 
@@ -670,7 +670,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
       expect(rAllBody.map((n: any) => n.id)).not.toContain(subSkill.id);
       assertZeroSkillLeak(`${label} REST GET /api/notes`, rAllBody);
 
-      const rSkillQ = await api("/api/notes?tag=skill&include_content=true", memberTok);
+      const rSkillQ = await api("/api/notes?tag=parachute%2Fskill&include_content=true", memberTok);
       expect(rSkillQ.status).toBe(200);
       expect(rSkillQ.headers.get("X-Parachute-Skills-Withheld")).toBe("true");
       expect(await rSkillQ.json()).toEqual([]);
@@ -763,7 +763,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
     const store = getVaultStore(V);
     const skill = await store.createNote(SKILL_SECRET, {
       path: "Skills/Race",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Race test" },
       skillAuthority: "caller-may",
     });
@@ -784,7 +784,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
             return new TextEncoder().encode(ATT_SECRET).subarray(start, end);
           },
         },
-        noteVisible: async (n) => !skillsHiddenForPin(store.db, pin) || !(n.tags ?? []).includes("skill"),
+        noteVisible: async (n) => !skillsHiddenForPin(store.db, pin) || !(n.tags ?? []).includes("parachute/skill"),
       },
     });
     const readAtt = tools.find((t) => t.name === "read-attachment")!;
@@ -803,7 +803,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
     const store = getVaultStore(V);
     const skill = await store.createNote(SKILL_SECRET, {
       path: "Skills/Live Edit",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Live edit skill" },
       skillAuthority: "caller-may",
     });
@@ -862,7 +862,7 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
     const store = getVaultStore(V);
     const skill = await store.createNote("Approved rule text.", {
       path: "Skills/Rule",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "a rule" },
       skillAuthority: "caller-may",
     });
@@ -906,7 +906,7 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
     const store = getVaultStore(V);
     await store.createNote("Rule body.", {
       path: "Skills/Rule",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "a rule" },
       skillAuthority: "caller-may",
     });
@@ -922,7 +922,7 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
     for (const [i, v] of [["a", "text"], ["b", 7]] as const) {
       await store.createNote(`Rule ${i}.`, {
         path: `Skills/R${i}`,
-        tags: ["skill"],
+        tags: ["parachute/skill"],
         metadata: { description: "a rule", [FIELD]: v },
         skillAuthority: "caller-may",
       });
@@ -940,7 +940,7 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
 
   test("an upsert onto a skill's path counts as a skill write and answers with skills_rev_after", async () => {
     const store = getVaultStore(V);
-    await store.createNote("Old rule.", { path: "Skills/Style", tags: ["skill"], metadata: { description: "style" }, skillAuthority: "caller-may" });
+    await store.createNote("Old rule.", { path: "Skills/Style", tags: ["parachute/skill"], metadata: { description: "style" }, skillAuthority: "caller-may" });
     const before = computeSkillsRev(store.db);
     const admin: AuthResult = { ...pinnedAuth("none"), scopes: [`vault:${V}:read`, `vault:${V}:write`, `vault:${V}:admin`], member: false, skills_pin: null };
     const tools = generateScopedMcpTools(V, admin);
@@ -952,16 +952,16 @@ describe("pinned history and brief (T-641 K2 review fixes)", () => {
   test("one tag's detail doesn't count skills a pin withholds", async () => {
     const store = getVaultStore(V);
     for (const i of [1, 2, 3]) {
-      await store.createNote(`Rule ${i}.`, { path: `Skills/C${i}`, tags: ["skill"], metadata: { description: "r" }, skillAuthority: "caller-may" });
+      await store.createNote(`Rule ${i}.`, { path: `Skills/C${i}`, tags: ["parachute/skill"], metadata: { description: "r" }, skillAuthority: "caller-may" });
     }
     const none = await mintJwt({ permissions: { skills_pin: "none" }, member: true });
-    for (const path of ["/api/tags?tag=skill", "/api/tags/skill"]) {
+    for (const path of ["/api/types?name=parachute%2Fskill", "/api/types/parachute%2Fskill"]) {
       const body: any = await (await api(path, none)).json();
-      expect(body.count, path).toBe(0);
+      expect(body.count, `${path} ${JSON.stringify(body)}`).toBe(0);
       expect(body.expanded_count, path).toBe(0);
     }
     const tools = generateScopedMcpTools(V, pinnedAuth("none"));
-    const detail: any = await tools.find((t) => t.name === "list-tags")!.execute({ tag: "skill" });
+    const detail: any = await tools.find((t) => t.name === "list-tags")!.execute({ tag: "parachute/skill" });
     expect(detail.count).toBe(0);
   });
 });

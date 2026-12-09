@@ -105,14 +105,17 @@ function readParentNames(raw: string | null): string[] {
  * without a second scan.
  */
 export function loadTagHierarchy(db: Database): TagHierarchy {
-  const rows = db.prepare(
-    `SELECT name, parent_names FROM tags`,
+  const typeRows = db.prepare(
+    `SELECT name, parents AS parent_names FROM types`,
   ).all() as { name: string; parent_names: string | null }[];
+  const tagRows = db.prepare(
+    `SELECT name FROM tags`,
+  ).all() as { name: string }[];
 
   const childrenOf = new Map<string, Set<string>>();
   const allTags = new Set<string>();
 
-  for (const row of rows) {
+  for (const row of typeRows) {
     if (!row.name) continue;
     allTags.add(row.name);
     const parents = readParentNames(row.parent_names);
@@ -124,6 +127,9 @@ export function loadTagHierarchy(db: Database): TagHierarchy {
       }
       children.add(row.name);
     }
+  }
+  for (const row of tagRows) {
+    if (row.name) allTags.add(row.name);
   }
 
   return { childrenOf, descendantsCache: new Map(), allTags };
@@ -363,7 +369,7 @@ export function computeExpandedTagCounts(
   db: Database,
   h: TagHierarchy,
 ): Map<string, number> {
-  const rows = db.prepare(`SELECT tag_name, note_id FROM note_tags`).all() as
+  const rows = db.prepare(`SELECT name AS tag_name, note_id FROM record_names`).all() as
     { tag_name: string; note_id: string }[];
 
   const expandedNotes = new Map<string, Set<string>>();

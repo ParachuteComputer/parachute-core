@@ -1,6 +1,6 @@
 /**
  * Canonical-bare-tag guard (vault#XXX) — REST layer. Confirms the PUT
- * /tags/:name route normalizes the upserted tag NAME (so the partial-merge read
+ * /types/:name route normalizes the upserted tag NAME (so the partial-merge read
  * + write land on the bare row) and leaves the rename SOURCE-name lookup literal
  * (the migration escape hatch — a #-prefixed legacy tag must still be
  * rename-able away). The query + note-tag write paths normalize in the store and
@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../core/src/store.ts";
 import { initSchema } from "../core/src/schema.ts";
-import { handleTags } from "./routes.ts";
+import { handleTags, TYPES_SPACE_REQUESTS } from "./routes.ts";
 
 let store: SqliteStore;
 let db: Database;
@@ -22,16 +22,18 @@ beforeEach(() => {
   store = new SqliteStore(db);
 });
 
+// Schema 34 (T-643): parents live on types, so the PUT goes to `/api/types/:name` (marked as records-rest.ts does).
 function put(name: string, body: unknown): Promise<Response> {
-  const req = new Request(`http://localhost/api/tags/${encodeURIComponent(name)}`, {
+  const req = new Request(`http://localhost/api/types/${encodeURIComponent(name)}`, {
     method: "PUT",
     body: JSON.stringify(body),
   });
+  TYPES_SPACE_REQUESTS.add(req);
   return handleTags(req, store, `/${encodeURIComponent(name)}`);
 }
 
-describe("PUT /tags/:name — bare-tag guard", () => {
-  it("PUT /tags/%23foo with parent_names [#bar] stores the bare row + bare parents", async () => {
+describe("PUT /types/:name — bare-tag guard", () => {
+  it("PUT /types/%23foo with parent_names [#bar] stores the bare row + bare parents", async () => {
     const res = await put("#foo", { parent_names: ["#bar"], description: "child" });
     expect(res.status).toBe(200);
 

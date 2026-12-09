@@ -39,7 +39,7 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
     // 1. Add skill -> rev changes
     const skill = await store.createNote("Follow style guide v1.", {
       path: "Skills/Style Guide",
-      tags: ["skill"],
+      tags: ["parachute/skill"],
       metadata: { description: "Writing style rules", owner_note: "v1" },
       actor: "owner-1",
       via: "api",
@@ -51,7 +51,7 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
 
     // Reads never move skillsRev
     await store.getNote(skill.id);
-    await store.queryNotes({ tags: ["skill"] });
+    await store.queryNotes({ tags: ["parachute/skill"] });
     const snap1 = buildSkillsSnapshot(db);
     expect(snap1.rev).toBe(rev1);
     expect(snap1.skills).toHaveLength(1);
@@ -118,12 +118,11 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
     expect(revAfterAttDel).not.toBe(revAfterAttMeta);
     expect(revAfterAttDel).toBe(revAfterTag);
 
-    // 8. Subtype of `skill` is included in skillsRev & snapshot
-    await store.upsertTagRecord("skill-sub", { parent_names: ["skill"] });
-    const subSkill = await store.createNote("Sub-skill instructions", {
+    // 8. A second parachute/skill record is included in skillsRev & snapshot
+    const subSkill = await store.createNote("Second skill instructions", {
       path: "Skills/SubRule",
-      tags: ["skill-sub"],
-      metadata: { description: "Subtype skill" },
+      tags: ["parachute/skill"],
+      metadata: { description: "Second skill" },
       skillAuthority: "caller-may",
     });
     const revWithSub = computeSkillsRev(db);
@@ -167,7 +166,7 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
   test("skillsHiddenForPin & noteHiddenBySkillsPin hide only skill records when pin is none or stale", async () => {
     const store = new SqliteStore(new Database(":memory:"));
     const db = store.db;
-    const skill = await store.createNote("Secret rule", { path: "Skills/Secret", tags: ["skill"], skillAuthority: "caller-may" });
+    const skill = await store.createNote("Secret rule", { path: "Skills/Secret", tags: ["parachute/skill"], skillAuthority: "caller-may" });
     const regular = await store.createNote("Public note", { path: "Notes/Public", tags: ["note"], skillAuthority: "caller-may" });
     const rev = computeSkillsRev(db);
 
@@ -202,7 +201,7 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
 
     // Match succeeds and returns updated rev
     const ok = await withSkillsPrecondition(db, rev0, true, async () =>
-      store.createNote("Rule 1", { path: "Skills/R1", tags: ["skill"], skillAuthority: "caller-may" }),
+      store.createNote("Rule 1", { path: "Skills/R1", tags: ["parachute/skill"], skillAuthority: "caller-may" }),
     );
     expect(ok.skills_rev_after).toBe(computeSkillsRev(db));
     expect(ok.skills_rev_after).not.toBe(rev0);
@@ -211,7 +210,7 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
     let caught: unknown;
     try {
       await withSkillsPrecondition(db, rev0, true, async () =>
-        store.createNote("Should not land", { path: "Skills/R2", tags: ["skill"], skillAuthority: "caller-may" }),
+        store.createNote("Should not land", { path: "Skills/R2", tags: ["parachute/skill"], skillAuthority: "caller-may" }),
       );
     } catch (e) {
       caught = e;
@@ -229,11 +228,11 @@ describe("skillsRev sensitivity matrix and snapshot (T-641 K2)", () => {
     const outcomes = await Promise.allSettled([
       withSkillsPrecondition(db, rev1, true, async () => {
         await Promise.resolve();
-        return store.createNote("Racer A", { path: "Skills/RacerA", tags: ["skill"], skillAuthority: "caller-may" });
+        return store.createNote("Racer A", { path: "Skills/RacerA", tags: ["parachute/skill"], skillAuthority: "caller-may" });
       }),
       withSkillsPrecondition(db, rev1, true, async () => {
         await Promise.resolve();
-        return store.createNote("Racer B", { path: "Skills/RacerB", tags: ["skill"], skillAuthority: "caller-may" });
+        return store.createNote("Racer B", { path: "Skills/RacerB", tags: ["parachute/skill"], skillAuthority: "caller-may" });
       }),
     ]);
     const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
@@ -255,7 +254,7 @@ describe("skillsRev is remembered only while the database is unchanged", () => {
     try {
       const file = join(dir, "v.db");
       const a = new SqliteStore(new Database(file));
-      const skill = await a.createNote("Rule v1.", { path: "Skills/Rule", tags: ["skill"], skillAuthority: "caller-may" });
+      const skill = await a.createNote("Rule v1.", { path: "Skills/Rule", tags: ["parachute/skill"], skillAuthority: "caller-may" });
       const pinned = computeSkillsRev(a.db);
       expect(skillsHiddenForPin(a.db, pinned)).toBe(false);
 
@@ -296,7 +295,7 @@ describe("skillsRev is remembered only while the database is unchanged", () => {
 
 test("a link added to or dropped from a skill moves skillsRev; a link to it from another record doesn't", async () => {
   const store = new SqliteStore(new Database(":memory:"));
-  const skill = await store.createNote("Rule.", { path: "Skills/Rule", tags: ["skill"], skillAuthority: "caller-may" });
+  const skill = await store.createNote("Rule.", { path: "Skills/Rule", tags: ["parachute/skill"], skillAuthority: "caller-may" });
   const other = await store.createNote("Other.", { path: "Notes/Other", skillAuthority: "caller-may" });
   const r0 = computeSkillsRev(store.db);
   await store.createLink(other.id, skill.id, "mentions");

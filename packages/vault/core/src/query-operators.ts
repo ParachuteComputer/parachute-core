@@ -223,7 +223,7 @@ function toJsonEachMember(
  */
 function findDeclaredFieldType(db: Database, field: string): string | undefined {
   const rows = db.prepare(
-    `SELECT fields FROM tags WHERE fields IS NOT NULL`,
+    `SELECT fields FROM types WHERE fields IS NOT NULL AND fields != '{}'`,
   ).all() as { fields: string | null }[];
   for (const row of rows) {
     if (!row.fields) continue;

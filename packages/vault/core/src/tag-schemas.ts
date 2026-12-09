@@ -19,7 +19,16 @@ import { Database } from "bun:sqlite";
 import { mapFieldType, validateFieldName } from "./indexed-fields.js";
 import { loadTagHierarchy, findParentCycle } from "./tag-hierarchy.js";
 import { timestampToMs } from "./cursor.js";
-import { KIND_SQL, isParent, kindError, type TagKind } from "./tag-kind.js";
+import { isParent, kindError, type TagKind } from "./tag-kind.js";
+import {
+  BuiltinTypeLockedError,
+  builtinOf,
+  isBuiltinType,
+  isReservedParachuteName,
+  sameJsonValue,
+  type BuiltinAudience,
+  type BuiltinClass,
+} from "./builtin-types.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,29 +55,20 @@ export interface TagFieldSchema {
   // "one" (scalar, default) or "many" (array). Advisory unless `strict:true`.
   // Distinct from relationship cardinality. vault#299.
   cardinality?: "one" | "many";
-  /**
-   * Explicit backfill value (vault#553 Decision B). When a note gains this
-   * tag and doesn't set the field, `applySchemaDefaults` (core/src/mcp.ts)
-   * writes THIS value onto the note. Undeclared (the default) means the
-   * field stays ABSENT on notes that don't set it — no more implicit
-   * first-enum-value / type-zero-value backfill. This is what makes
-   * `exists:false` trustworthy: "never set" and "explicitly set to the
-   * default" are now distinguishable states.
-   *
-   * Must conform to this field's own `type` (and `enum`, when declared) —
-   * `upsertTagRecord` (core/src/store.ts, the single chokepoint both REST
-   * and MCP funnel through) validates the default BEFORE persisting via
-   * {@link validateFieldDefault}; a non-conforming default is a tag-schema
-   * error (`invalid_field_default` / `TagFieldViolation` reason
-   * `"invalid_default"`), not a silent typo. `undefined` is JSON-serialized
-   * away by `JSON.stringify` — an omitted `default` key round-trips as "not
-   * declared", never as a stored `null`.
-   */
+  /** Alias of `cardinality: "many"` (§2.5). */
+  many?: boolean;
+  /** Object field only: declared nested fields (depth capped at 3, §2.5). */
+  fields?: Record<string, TagFieldSchema>;
+  /** Object field only: whether undeclared keys are allowed (default true for user types, false for built-ins). */
+  open?: boolean;
+  /** List-of-objects only: key field names used to match entries on `{add, remove}` patch (§2.6). */
+  key?: string[];
+  /** Scalar field only: no two records of this type visible to the caller share the same value (§2.5). */
+  unique?: boolean;
   default?: unknown;
-  /**
-   * `type: "reference"` only. Opt-in: the referenced note must carry one of
-   * these tags (or a subtype via `parent_names`). See schema-defaults.ts.
-   */
+  /** `type: "reference"` only: allowed target types (`target_tags` stays as an alias, §2.5). */
+  target_types?: string[];
+  /** Alias of `target_types` for backwards compatibility. */
   target_tags?: string[];
 }
 
@@ -122,7 +122,15 @@ export interface TagSchema {
  * Full tag record — schema + typed relationships + hierarchy parents.
  */
 export interface TagRecord extends TagSchema {
-  /** T-318 §8a: `type` (fields, parents) or `tag` (a flat label). */
+  /** Schema 34: `'user'` or `'builtin'`. */
+  origin?: "user" | "builtin";
+  /** Schema 34: hidden types are left out of default lists and unnamed queries (§5.2). */
+  hidden?: boolean;
+  /** Built-in types only: `'builder'` or `'plumbing'`. */
+  audience?: BuiltinAudience;
+  /** Built-in types only: write class (§6.2). */
+  cls?: BuiltinClass;
+  /** Legacy field — omitted on schema 34 wire responses. */
   kind?: TagKind;
   relationships?: TagRelationshipMap;
   parent_names?: string[];
@@ -130,36 +138,132 @@ export interface TagRecord extends TagSchema {
   updated_at?: string;
 }
 
-// DB row shape (post-v14 `tags` table).
-interface TagRow {
+export interface PlainTagRecord {
+  name: string;
+  description?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+// DB row shape (schema 34 `types` table).
+interface TypeRow {
   name: string;
   description: string | null;
   fields: string | null;
   relationships: string | null;
-  parent_names: string | null;
+  parents: string | null;
+  origin: string | null;
+  hidden: number | null;
   created_at: string | null;
   updated_at: string | null;
-  kind?: TagKind | null;
 }
 
 // ---------------------------------------------------------------------------
-// CRUD — full record
+// CRUD — types (`types` table) & plain tags (`tags` table)
 // ---------------------------------------------------------------------------
 
-/** List all tag records, sorted by name. */
+/** List all type records, sorted by name. */
 export function listTagRecords(db: Database): TagRecord[] {
   const rows = db.prepare(
-    `SELECT name, description, fields, relationships, parent_names, created_at, updated_at, ${KIND_SQL} AS kind FROM tags t ORDER BY name`,
-  ).all() as TagRow[];
+    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types ORDER BY name`,
+  ).all() as TypeRow[];
   return rows.map(rowToRecord);
 }
 
-/** Get a single tag record, or null if the tag doesn't exist. */
-export function getTagRecord(db: Database, tag: string): TagRecord | null {
+/** Get a single type record, or null if no type with that name exists. */
+/** Make `name` a type, keeping a plain tag's description, stamps and records (the tag row and its memberships move). */
+export function ensureParentType(db: Database, rawName: string): void {
+  const name = rawName.replace(/^#+/, "").trim();
+  if (!name || db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) return;
+  const now = new Date().toISOString();
+  const row = db.prepare("SELECT description, created_at, created_by, created_via FROM tags WHERE name = ?").get(name) as
+    | { description: string | null; created_at: string | null; created_by: string | null; created_via: string | null }
+    | null;
+  db.prepare(
+    `INSERT INTO types (name, description, fields, parents, origin, hidden, created_at, updated_at, created_by, created_via)
+     VALUES (?, ?, '{}', '[]', 'user', 0, ?, ?, ?, ?)`,
+  ).run(name, row?.description ?? null, row?.created_at ?? now, now, row?.created_by ?? null, row?.created_via ?? null);
+  if (!row) return;
+  db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
+  db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+  db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+}
+
+export function getTypeRecord(db: Database, name: string): TagRecord | null {
   const row = db.prepare(
-    `SELECT name, description, fields, relationships, parent_names, created_at, updated_at, ${KIND_SQL} AS kind FROM tags t WHERE name = ?`,
-  ).get(tag) as TagRow | null;
+    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types WHERE name = ?`,
+  ).get(name.replace(/^#+/, "").trim()) as TypeRow | null;
   return row ? rowToRecord(row) : null;
+}
+
+/**
+ * The record a name has: its type (fields, parents…) or, failing that, its plain tag (a description only, `kind:
+ * "tag"`). Callers that must know whether a name is a type use getTypeRecord.
+ */
+export function getTagRecord(db: Database, tag: string): TagRecord | null {
+  const t = db.prepare(
+    `SELECT name, description, fields, relationships, parents, origin, hidden, created_at, updated_at FROM types WHERE name = ?`,
+  ).get(tag) as TypeRow | null;
+  if (t) return rowToRecord(t);
+  const p = getPlainTag(db, tag);
+  if (!p) return null;
+  return {
+    tag: p.name,
+    kind: "tag",
+    ...(p.description !== undefined ? { description: p.description } : {}),
+    ...(p.created_at ? { created_at: p.created_at } : {}),
+    ...(p.updated_at ? { updated_at: p.updated_at } : {}),
+  };
+}
+
+/** List all plain tags from the `tags` table, sorted by name. */
+export function listPlainTags(db: Database): PlainTagRecord[] {
+  const rows = db.prepare(
+    `SELECT name, description, created_at, updated_at FROM tags ORDER BY name`,
+  ).all() as { name: string; description: string | null; created_at: string | null; updated_at: string | null }[];
+  return rows.map((r) => ({
+    name: r.name,
+    ...(r.description != null ? { description: r.description } : {}),
+    ...(r.created_at ? { created_at: r.created_at } : {}),
+    ...(r.updated_at ? { updated_at: r.updated_at } : {}),
+  }));
+}
+
+/** Get a single plain tag from `tags`, or null. */
+export function getPlainTag(db: Database, name: string): PlainTagRecord | null {
+  const r = db.prepare(
+    `SELECT name, description, created_at, updated_at FROM tags WHERE name = ?`,
+  ).get(name) as { name: string; description: string | null; created_at: string | null; updated_at: string | null } | null;
+  if (!r) return null;
+  return {
+    name: r.name,
+    ...(r.description != null ? { description: r.description } : {}),
+    ...(r.created_at ? { created_at: r.created_at } : {}),
+    ...(r.updated_at ? { updated_at: r.updated_at } : {}),
+  };
+}
+
+/** Create or update a plain tag's description in `tags`. Refuses types and reserved `parachute*` names. */
+export function upsertPlainTag(db: Database, name: string, patch: { description?: string | null }): PlainTagRecord {
+  if (isBuiltinType(name) || isReservedParachuteName(name)) {
+    throw isBuiltinType(name)
+      ? new BuiltinTypeLockedError(name)
+      : kindError(`"${name}" is in the reserved "parachute" namespace and cannot be a tag.`, "tag", "choose a name outside the parachute namespace", "reserved_namespace");
+  }
+  const existingType = db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
+  if (existingType) {
+    throw kindError(
+      `"${name}" is a type, not a plain tag. Manage it via /api/types/${encodeURIComponent(name)} or manage-types.`,
+      "tag",
+      `use /api/types/${encodeURIComponent(name)}`,
+    );
+  }
+  const now = new Date().toISOString();
+  db.prepare("INSERT OR IGNORE INTO tags (name, created_at, updated_at) VALUES (?, ?, ?)").run(name, now, now);
+  if (patch.description !== undefined) {
+    db.prepare("UPDATE tags SET description = ?, updated_at = ? WHERE name = ?").run(patch.description, now, name);
+  }
+  return getPlainTag(db, name)!;
 }
 
 /**
@@ -288,78 +392,96 @@ export function validateFieldDefault(field: string, spec: TagFieldSchema): TagFi
  * (the SAME UTC-correct parser `date_filter`'s `updated_at` bound uses) so
  * there's exactly one ISO-parsing implementation in the codebase, not two.
  */
-export const VALID_FIELD_TYPES = ["string", "number", "integer", "boolean", "array", "object", "reference", "date"] as const;
+export const VALID_FIELD_TYPES = ["string", "number", "integer", "boolean", "array", "object", "reference", "date", "json"] as const;
 
-/**
- * Validate that a field's declared `type` is one of the recognized
- * values (vault#555). Returns `null` when `type` is unset (own-field checks
- * elsewhere already treat an unset type as "nothing to check against") or
- * recognized; otherwise a {@link TagFieldViolation} with `reason:
- * "invalid_type"`.
- *
- * Before this, a non-indexed field's `type` was NEVER validated anywhere —
- * `mapFieldType` (the only existing type check) runs solely on fields
- * declaring `indexed: true`. `update-tag{fields:{weird:{type:"frobnicator"}}}`
- * on a plain (non-indexed) field silently persisted the bogus type
- * verbatim; every later read of that field just skipped validation
- * entirely (`valueMatchesType` in schema-defaults.ts has no vocabulary
- * entry for it either). This is now the SINGLE gate — indexed fields still
- * get their own, narrower `unsupported_indexed_type` check (which also
- * covers a RECOGNIZED-but-unindexable type like `"array"`, a different
- * case from a genuinely unknown token).
- *
- * Pure — never throws; callers ({@link collectTagFieldViolations}'s bundled
- * MCP/REST report, and the store chokepoint's defense-in-depth pre-validate)
- * each decide how to surface it.
- */
-export function validateFieldType(field: string, spec: TagFieldSchema): TagFieldViolation | null {
-  if (!spec.type) return null;
-  if ((VALID_FIELD_TYPES as readonly string[]).includes(spec.type)) return null;
-  return {
-    field,
-    reason: "invalid_type",
-    message: `field "${field}" declares unknown type "${spec.type}" — must be one of [${VALID_FIELD_TYPES.join(", ")}]`,
-  };
+export const MAX_STRUCTURED_FIELD_DEPTH = 3;
+
+function validateStructuredSpecDepthAndTypes(
+  fieldPath: string,
+  spec: TagFieldSchema,
+  depth: number,
+): TagFieldViolation[] {
+  const out: TagFieldViolation[] = [];
+  if (spec.type && !(VALID_FIELD_TYPES as readonly string[]).includes(spec.type)) {
+    out.push({
+      field: fieldPath,
+      reason: "invalid_type",
+      message: `field "${fieldPath}" declares unknown type "${spec.type}" — must be one of [${VALID_FIELD_TYPES.join(", ")}]`,
+    });
+    return out;
+  }
+  if (spec.fields !== undefined) {
+    if (spec.type && spec.type !== "object") {
+      out.push({
+        field: fieldPath,
+        reason: "invalid_type",
+        message: `field "${fieldPath}" declares nested \`fields\` but has type "${spec.type}" — nested fields only apply to type "object"`,
+      });
+      return out;
+    }
+    if (depth >= MAX_STRUCTURED_FIELD_DEPTH) {
+      out.push({
+        field: fieldPath,
+        reason: "invalid_type",
+        message: `field "${fieldPath}" exceeds maximum structured object depth of ${MAX_STRUCTURED_FIELD_DEPTH}`,
+      });
+      return out;
+    }
+    if (!spec.fields || typeof spec.fields !== "object" || Array.isArray(spec.fields)) {
+      out.push({
+        field: fieldPath,
+        reason: "invalid_type",
+        message: `field "${fieldPath}" nested \`fields\` must be a plain object mapping field name → spec`,
+      });
+      return out;
+    }
+    for (const [subName, subSpec] of Object.entries(spec.fields)) {
+      if (!subSpec || typeof subSpec !== "object" || Array.isArray(subSpec)) {
+        out.push({
+          field: `${fieldPath}.${subName}`,
+          reason: "invalid_type",
+          message: `field "${fieldPath}.${subName}" must be a field spec object`,
+        });
+        continue;
+      }
+      out.push(...validateStructuredSpecDepthAndTypes(`${fieldPath}.${subName}`, subSpec, depth + 1));
+    }
+  }
+  return out;
 }
 
-/** `target_tags` must be a non-empty array of non-empty strings, and only on `reference` fields. */
+export function validateFieldType(field: string, spec: TagFieldSchema): TagFieldViolation | null {
+  const all = validateStructuredSpecDepthAndTypes(field, spec, 0);
+  return all[0] ?? null;
+}
+
+/** `target_tags` / `target_types` must be a non-empty array of non-empty strings, and only on `reference` fields. */
 export function validateTargetTags(field: string, spec: TagFieldSchema): TagFieldViolation | null {
-  if (spec.target_tags === undefined) return null;
-  const tt = spec.target_tags as unknown;
+  const tt = (spec.target_types ?? spec.target_tags) as unknown;
+  if (tt === undefined) return null;
   if (!Array.isArray(tt) || tt.length === 0 || !tt.every((t) => typeof t === "string" && t.trim() !== "")) {
     return {
       field,
       reason: "invalid_target_tags",
-      message: `field "${field}" target_tags must be a non-empty array of tag names`,
+      message: `field "${field}" target_types must be a non-empty array of type names`,
     };
   }
   if (spec.type !== "reference") {
     return {
       field,
       reason: "invalid_target_tags",
-      message: `field "${field}" declares target_tags but has type "${spec.type}" — target_tags only applies to type "reference"`,
+      message: `field "${field}" declares target_types but has type "${spec.type}" — target_types only applies to type "reference"`,
     };
   }
   return null;
 }
 
-/**
- * Combined own-field `default` + `type` violation collection — no cross-tag
- * lookups needed, so no `db` parameter (unlike
- * {@link collectCrossTagFieldViolations}). Used by REST's `PUT
- * /api/tags/:name` (vault#555 fix — folds these into the SAME bundled
- * `tag_field_conflict` 422 report as the cross-tag checks, replacing the
- * old fail-fast single-violation `invalid_field_default` 400) and reused by
- * {@link collectTagFieldViolations} (MCP) so the two surfaces can't drift on
- * what counts as an own-field violation.
- */
 export function collectOwnFieldDefaultAndTypeViolations(
   incomingFields: Record<string, TagFieldSchema>,
 ): TagFieldViolation[] {
   const violations: TagFieldViolation[] = [];
   for (const [fieldName, spec] of Object.entries(incomingFields)) {
-    const typeViolation = validateFieldType(fieldName, spec);
-    if (typeViolation) violations.push(typeViolation);
+    violations.push(...validateStructuredSpecDepthAndTypes(fieldName, spec, 0));
     const defaultViolation = validateFieldDefault(fieldName, spec);
     if (defaultViolation) violations.push(defaultViolation);
     const ttViolation = validateTargetTags(fieldName, spec);
@@ -395,6 +517,8 @@ function defaultMatchesType(value: unknown, type: string): boolean {
     // comment.
     case "date":
       return typeof value === "string" && timestampToMs(value) !== null;
+    case "json":
+      return true;
     default:
       return true;
   }
@@ -437,63 +561,215 @@ export function upsertTagRecord(
     fields?: Record<string, TagFieldSchema> | null;
     relationships?: TagRelationshipMap | null;
     parent_names?: string[] | null;
-    /** T-318 §8a: "type" promotes a tag; "tag" is refused while it has fields or parents. */
+    hidden?: boolean;
+    /** Legacy param: "tag" is refused on schema 34 types (demote is not allowed on built-ins or types with fields/parents). */
     kind?: TagKind;
   },
 ): TagRecord {
   if (patch.kind !== undefined && patch.kind !== "type" && patch.kind !== "tag") {
     throw kindError(`kind is "type" or "tag", not ${JSON.stringify(patch.kind)}.`, "kind", 'kind: "type"');
   }
+
+  // Absolute built-in type lock (§5.4): no caller, admin included, force or not, may alter a built-in's
+  // description, parents, relationships, hidden flag, or any registry-declared field. Adding undeclared fields is
+  // allowed on open/builder/admin built-ins, refused on shell/trust.
+  const builtin = builtinOf(tag);
+  if (builtin) {
+    if (patch.kind === "tag") throw new BuiltinTypeLockedError(tag);
+    if (patch.description !== undefined && patch.description !== builtin.description) {
+      throw new BuiltinTypeLockedError(
+        tag,
+        `[builtin_type_locked] "${tag}" is one of Parachute's own types: its description is locked. Leave it alone.`,
+      );
+    }
+    if (patch.parent_names !== undefined && patch.parent_names !== null && patch.parent_names.length > 0) {
+      throw new BuiltinTypeLockedError(
+        tag,
+        `[builtin_type_locked] "${tag}" is one of Parachute's own types: it cannot be re-parented.`,
+      );
+    }
+    if (patch.relationships !== undefined && patch.relationships !== null) {
+      throw new BuiltinTypeLockedError(tag);
+    }
+    if (patch.hidden !== undefined && patch.hidden !== true) {
+      throw new BuiltinTypeLockedError(tag);
+    }
+    if (patch.fields !== undefined) {
+      if (builtin.cls === "shell" || builtin.cls === "trust") {
+        throw new BuiltinTypeLockedError(
+          tag,
+          `[builtin_type_locked] "${tag}" is one of Parachute's own ${builtin.cls} types: fields cannot be added to or changed on it. Leave it alone.`,
+        );
+      }
+      if (patch.fields === null) {
+        throw new BuiltinTypeLockedError(
+          tag,
+          `[builtin_type_locked] "${tag}" is one of Parachute's own types: its declared fields cannot be removed.`,
+        );
+      }
+      // Check that no registry-declared field is being altered or removed (only user-added fields may be written)
+      const userOnly: Record<string, TagFieldSchema> = {};
+      for (const [fname, fspec] of Object.entries(patch.fields)) {
+        if (fname in builtin.fields) {
+          if (!sameJsonValue(fspec, builtin.fields[fname])) {
+            throw new BuiltinTypeLockedError(
+              tag,
+              `[builtin_type_locked] "${tag}" is one of Parachute's own types: declared field "${fname}" cannot be altered.`,
+            );
+          }
+          continue;
+        }
+        userOnly[fname] = fspec;
+      }
+      const now = new Date().toISOString();
+      db.prepare("UPDATE types SET fields = ?, updated_at = ? WHERE name = ?").run(
+        JSON.stringify(userOnly),
+        now,
+        tag,
+      );
+    }
+    return getTagRecord(db, tag)!;
+  }
+
+  // Reserved namespace guard (§5.1): nobody may create a non-builtin `parachute*` type
+  if (isReservedParachuteName(tag)) {
+    throw kindError(
+      `"${tag}" is in the reserved "parachute" namespace. Only Parachute's built-in types live under "parachute/".`,
+      "type",
+      "choose a type name outside the parachute namespace",
+      "reserved_namespace",
+    );
+  }
+
+  // No subtypes of a built-in type (§5.4)
   if (patch.parent_names != null && patch.parent_names.length > 0) {
+    for (const p of patch.parent_names) {
+      if (isBuiltinType(p)) {
+        throw new BuiltinTypeLockedError(
+          p,
+          `[builtin_type_locked] "${p}" is one of Parachute's own types and cannot have subtypes.`,
+        );
+      }
+    }
     const hierarchy = loadTagHierarchy(db);
     const cycle = findParentCycle(hierarchy, tag, patch.parent_names);
     if (cycle) throw new ParentCycleError(tag, cycle);
+    // Only types have parents and children (§2.2): a parent is a type. One named as a parent that is a plain tag, or
+    // no name yet, becomes one, its records moved with it, so `type: <parent>` finds them. Never written back to a tag.
+    for (const p of patch.parent_names) ensureParentType(db, p);
   }
 
   const now = new Date().toISOString();
-  db.prepare(
-    "INSERT OR IGNORE INTO tags (name, created_at, updated_at) VALUES (?, ?, ?)",
-  ).run(tag, now, now);
-
-  const existing = getTagRecord(db, tag);
-
-  const description =
-    patch.description === undefined ? (existing?.description ?? null) : patch.description;
-  const fields =
-    patch.fields === undefined
-      ? jsonOrNull(existing?.fields)
-      : jsonOrNull(patch.fields);
-  const relationships =
-    patch.relationships === undefined
-      ? jsonOrNull(existing?.relationships)
-      : jsonOrNull(patch.relationships);
-  const parent_names =
-    patch.parent_names === undefined
-      ? jsonOrNull(existing?.parent_names)
-      : jsonOrNull(patch.parent_names);
-
-  // Kind (T-318 §8a): fields and parents make a type; an explicit plain tag can't carry them.
-  const structured = !["{}", "null", "[]"].includes(fields ?? "null") || !["[]", "null"].includes(parent_names ?? "null");
-  if (patch.kind === "tag" && structured) {
+  // One name, one space (§2.2): if the name is NOT already in `types`, check whether this patch defines
+  // type semantics (`kind: "type"`, non-empty `fields`/`parent_names`/`relationships`, or `hidden`).
+  // If NOT (e.g. a bare `upsertTagRecord("todo", {})` or description-only update on a plain tag), store in `tags`.
+  const alreadyType = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(tag);
+  const hasStructuredProps =
+    (patch.fields !== undefined && patch.fields !== null && Object.keys(patch.fields).length > 0) ||
+    (patch.parent_names !== undefined && patch.parent_names !== null && patch.parent_names.length > 0) ||
+    (patch.relationships !== undefined && patch.relationships !== null && Object.keys(patch.relationships).length > 0);
+  if (patch.kind === "tag" && hasStructuredProps) {
     throw kindError(
       `"${tag}" can't be a plain tag while it has fields or parent_names. Remove them first, or leave it a type.`,
       "kind",
       "drop kind, or clear fields and parent_names",
     );
   }
-  // The recorded kind (not the effective one, which also counts being a parent: that is never written).
-  const stored = (db.prepare("SELECT kind FROM tags WHERE name = ?").get(tag) as { kind: TagKind | null } | null)?.kind ?? null;
-  if (patch.kind === "tag" && isParent(db, tag)) {
-    throw kindError(`"${tag}" is another tag's parent, and a parent is a type. Remove it from the children's parent_names first.`, "kind", "clear the children's parent_names");
+  const hasTypeProps = patch.kind === "type" || hasStructuredProps || patch.hidden !== undefined;
+  const inTags = !alreadyType && !!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(tag);
+  if (!alreadyType && !hasTypeProps) {
+    if (patch.kind === "tag" && isParent(db, tag)) {
+      throw kindError(
+        `"${tag}" is another type's parent, and a parent is a type. Remove it from the children's parent_names first.`,
+        "kind",
+        "clear the children's parent_names",
+      );
+    }
+    const updatedPlain = upsertPlainTag(db, tag, {
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+    });
+    return {
+      tag: updatedPlain.name,
+      description: updatedPlain.description,
+      kind: "tag",
+      origin: "user",
+      hidden: false,
+      created_at: updatedPlain.created_at,
+      updated_at: updatedPlain.updated_at,
+    };
   }
-  const kind = structured || patch.kind === "type" ? "type" : patch.kind === "tag" ? "tag" : stored;
+  if (inTags) {
+    const oldTagRow = db.prepare("SELECT description, created_at, created_by, created_via FROM tags WHERE name = ?").get(tag) as {
+      description: string | null;
+      created_at: string | null;
+      created_by: string | null;
+      created_via: string | null;
+    } | null;
+    db.prepare(
+      `INSERT OR IGNORE INTO types (name, description, fields, parents, origin, hidden, created_at, updated_at, created_by, created_via)
+       VALUES (?, ?, '{}', '[]', 'user', 0, ?, ?, ?, ?)`,
+    ).run(tag, oldTagRow?.description ?? null, oldTagRow?.created_at ?? now, now, oldTagRow?.created_by ?? null, oldTagRow?.created_via ?? null);
+    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(tag);
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(tag);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(tag);
+  } else {
+    db.prepare(
+      "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+    ).run(tag, now, now);
+  }
+
+  const existing = getTagRecord(db, tag);
+
+  const description =
+    patch.description === undefined ? (existing?.description ?? null) : patch.description;
+  const fieldsObj =
+    patch.fields === undefined ? existing?.fields : patch.fields === null ? undefined : patch.fields;
+  const fields = fieldsObj && Object.keys(fieldsObj).length > 0 ? JSON.stringify(fieldsObj) : "{}";
+  const relationships =
+    patch.relationships === undefined
+      ? jsonOrNull(existing?.relationships)
+      : jsonOrNull(patch.relationships);
+  const parentsArr =
+    patch.parent_names === undefined ? existing?.parent_names : patch.parent_names === null ? undefined : patch.parent_names;
+  const parents = parentsArr && parentsArr.length > 0 ? JSON.stringify(parentsArr) : "[]";
+  const hidden = patch.hidden === undefined ? (existing?.hidden ? 1 : 0) : patch.hidden ? 1 : 0;
+
+  if (patch.kind === "tag") {
+    const structured = fields !== "{}" || parents !== "[]";
+    if (structured) {
+      throw kindError(
+        `"${tag}" can't be a plain tag while it has fields or parent_names. Remove them first, or leave it a type.`,
+        "kind",
+        "drop kind, or clear fields and parent_names",
+      );
+    }
+    if (isParent(db, tag)) {
+      throw kindError(
+        `"${tag}" is another type's parent, and a parent is a type. Remove it from the children's parent_names first.`,
+        "kind",
+        "clear the children's parent_names",
+      );
+    }
+    // Demote empty user type back to plain tag
+    db.prepare(
+      "INSERT OR IGNORE INTO tags (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    ).run(tag, description, existing?.created_at ?? now, now);
+    db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, type_name FROM record_types WHERE type_name = ?").run(tag);
+    db.prepare("DELETE FROM record_types WHERE type_name = ?").run(tag);
+    db.prepare("DELETE FROM types WHERE name = ?").run(tag);
+    return {
+      tag,
+      ...(description != null ? { description } : {}),
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+  }
 
   db.prepare(
-    `UPDATE tags
-       SET description = ?, fields = ?, relationships = ?, parent_names = ?, kind = ?, updated_at = ?
+    `UPDATE types
+       SET description = ?, fields = ?, relationships = ?, parents = ?, hidden = ?, updated_at = ?
      WHERE name = ?`,
-  ).run(description, fields, relationships, parent_names, kind, now, tag);
-  // A parent reads as a type (tag-kind.ts KIND_SQL); its own record is never written here.
+  ).run(description, fields, relationships, parents, hidden, now, tag);
 
   return getTagRecord(db, tag)!;
 }
@@ -502,37 +778,32 @@ export function upsertTagRecord(
 // CRUD — schema-only facade (back-compat)
 // ---------------------------------------------------------------------------
 
-/** List schema-only views for tags that have a description or fields set. */
+/** List schema-only views for user types that have a description or fields set. */
 export function listTagSchemas(db: Database): TagSchema[] {
   const rows = db.prepare(
-    "SELECT name, description, fields FROM tags WHERE description IS NOT NULL OR fields IS NOT NULL ORDER BY name",
-  ).all() as { name: string; description: string | null; fields: string | null }[];
-  return rows.map((r) => ({
-    tag: r.name,
-    description: r.description ?? undefined,
-    fields: parseJson<Record<string, TagFieldSchema>>(r.fields),
-  }));
+    "SELECT name, description, fields, origin FROM types WHERE origin = 'user' AND (description IS NOT NULL OR (fields IS NOT NULL AND fields NOT IN ('', '{}', 'null'))) ORDER BY name",
+  ).all() as { name: string; description: string | null; fields: string | null; origin: string }[];
+  return rows.map((r) => {
+    const f = parseJson<Record<string, TagFieldSchema>>(r.fields);
+    return {
+      tag: r.name,
+      description: r.description ?? undefined,
+      fields: f && Object.keys(f).length > 0 ? f : undefined,
+    };
+  });
 }
 
-/**
- * Schema-only view for a single tag. Returns null if the tag has neither
- * a description nor fields (matches v13 behavior, where the absence of a
- * `tag_schemas` row meant "no schema").
- */
 export function getTagSchema(db: Database, tag: string): TagSchema | null {
-  const row = db.prepare(
-    "SELECT name, description, fields FROM tags WHERE name = ?",
-  ).get(tag) as { name: string; description: string | null; fields: string | null } | null;
-  if (!row) return null;
-  if (row.description === null && row.fields === null) return null;
+  const rec = getTagRecord(db, tag);
+  if (!rec) return null;
+  if (rec.description === undefined && (!rec.fields || Object.keys(rec.fields).length === 0)) return null;
   return {
-    tag: row.name,
-    description: row.description ?? undefined,
-    fields: parseJson<Record<string, TagFieldSchema>>(row.fields),
+    tag: rec.tag,
+    description: rec.description,
+    fields: rec.fields,
   };
 }
 
-/** Get all schemas as a lookup map (tag → schema). Used by schema effects. */
 export function getTagSchemaMap(
   db: Database,
 ): Record<string, { description?: string; fields?: Record<string, TagFieldSchema> }> {
@@ -543,32 +814,25 @@ export function getTagSchemaMap(
   return map;
 }
 
-/**
- * Set or replace a tag's schema (description + fields). Other columns
- * (`relationships`, `parent_names`) are left untouched. Idempotent.
- */
 export function upsertTagSchema(
   db: Database,
   tag: string,
   schema: { description?: string; fields?: Record<string, TagFieldSchema> },
 ): TagSchema {
   upsertTagRecord(db, tag, {
+    kind: "type",
     description: schema.description ?? null,
     fields: schema.fields ?? null,
   });
   return getTagSchema(db, tag) ?? { tag, description: schema.description, fields: schema.fields };
 }
 
-/**
- * Clear a tag's schema (description + fields). Returns true if anything
- * was cleared. Other columns and the tag row itself are preserved — to
- * delete the tag entirely, use `noteOps.deleteTag`.
- */
 export function deleteTagSchema(db: Database, tag: string): boolean {
+  if (isBuiltinType(tag)) throw new BuiltinTypeLockedError(tag);
   const before = getTagSchema(db, tag);
   if (!before) return false;
   db.prepare(
-    "UPDATE tags SET description = NULL, fields = NULL, updated_at = ? WHERE name = ?",
+    "UPDATE types SET description = NULL, fields = '{}', updated_at = ? WHERE name = ?",
   ).run(new Date().toISOString(), tag);
   return true;
 }
@@ -640,16 +904,39 @@ function relationshipsError(message: string): Error {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function rowToRecord(row: TagRow): TagRecord {
+function rowToRecord(row: TypeRow): TagRecord {
+  const builtin = builtinOf(row.name);
+  const storedFields = parseJson<Record<string, TagFieldSchema>>(row.fields);
+  const userFields = storedFields && Object.keys(storedFields).length > 0 ? storedFields : undefined;
+  const parents = parseJson<string[]>(row.parents);
+  if (builtin) {
+    // Registry is authoritative for built-in definitions; row holds only user-added fields (§4.1)
+    const mergedFields: Record<string, TagFieldSchema> = {
+      ...(userFields ?? {}),
+      ...(builtin.fields as Record<string, TagFieldSchema>),
+    };
+    return {
+      tag: row.name,
+      origin: "builtin",
+      hidden: true,
+      audience: builtin.audience,
+      cls: builtin.cls,
+      description: builtin.description,
+      fields: Object.keys(mergedFields).length > 0 ? mergedFields : undefined,
+      created_at: row.created_at ?? undefined,
+      updated_at: row.updated_at ?? undefined,
+    };
+  }
   return {
     tag: row.name,
+    origin: "user",
+    hidden: row.hidden === 1,
     description: row.description ?? undefined,
-    fields: parseJson<Record<string, TagFieldSchema>>(row.fields),
+    fields: userFields,
     relationships: parseJson<TagRelationshipMap>(row.relationships),
-    parent_names: parseJson<string[]>(row.parent_names),
+    parent_names: parents && parents.length > 0 ? parents : undefined,
     created_at: row.created_at ?? undefined,
     updated_at: row.updated_at ?? undefined,
-    ...(row.kind ? { kind: row.kind } : {}),
   };
 }
 
@@ -771,8 +1058,10 @@ export function collectCrossTagFieldViolations(
   tag: string,
   incomingFields: Record<string, TagFieldSchema>,
 ): TagFieldViolation[] {
+  // Built-in declared fields are local to their type and exempt from vault-wide agreement (§2.5).
+  if (isBuiltinType(tag)) return [];
   const violations: TagFieldViolation[] = [];
-  const otherSchemas = listTagSchemas(db).filter((s) => s.tag !== tag);
+  const otherSchemas = listTagSchemas(db).filter((s) => s.tag !== tag && !isBuiltinType(s.tag));
 
   for (const [fieldName, spec] of Object.entries(incomingFields)) {
     const incomingIndexed = spec.indexed === true;

@@ -27,10 +27,11 @@ import {
   importSPKI,
   jwtVerify,
 } from "jose";
+import { isShellClient } from "./clients.ts";
 import { assertMintedUnderCurrentGrant } from "./grant-generation.ts";
 import { adoptRefreshToken, adoptToken } from "./keys.ts";
 import { attributionPubkey } from "./pubkey-links.ts";
-import { scopedAdminProblem } from "./permissions-claim.ts";
+import { scopedAdminProblem, scopedBuiltinProblem } from "./permissions-claim.ts";
 import { renameVaultScopes, vaultScopeName } from "./scope-explanations.ts";
 import { getActiveSigningKey, getAllPublicKeys } from "./signing-keys.ts";
 import { vaultRenameReservedUntil } from "./vault-rename-guard.ts";
@@ -99,12 +100,18 @@ export interface SignAccessTokenOpts {
   ttlSeconds?: number;
   now?: () => Date;
   /**
+   * Schema 34 (T-643 §6.2): Explicitly set or suppress the top-level `shell: true` claim. When omitted, stamped
+   * automatically iff `clientId` is a pre-registered / same-hub first-party Parachute shell client (`isShellClient`)
+   * and the token carries no `scoped_tags` or `grant` restriction. Caller-supplied `extraClaims.shell` is stripped.
+   */
+  shell?: boolean;
+  /**
    * Extra JWT claims merged into the payload. Used by operator-token to embed
    * `pa_scope_set` (which scope-set the token was minted under) so an
    * auto-rotation can preserve the operator's chosen narrowing across mints.
    * Reserved claims (`scope`, `client_id`, `sub`, `iss`, `iat`, `exp`, `aud`,
-   * `jti`, `vault_scope`) are owned by this function and overwritten if
-   * passed here.
+   * `jti`, `vault_scope`, `member`, `shell`) are owned by this function and
+   * overwritten if passed here.
    */
   extraClaims?: Record<string, unknown>;
 }
@@ -146,24 +153,34 @@ export async function signAccessToken(
   // Scope gap 4: no path signs a tag-scoped admin pass (permissions-claim.ts).
   const scopedAdmin = scopedAdminProblem(opts.scopes, opts.extraClaims?.permissions);
   if (scopedAdmin !== null) throw new Error(scopedAdmin);
+  // Schema 34 (T-643 §2.4): no path signs a scoped pass naming root `parachute` or shell/trust built-in types.
+  const scopedBuiltin = scopedBuiltinProblem(opts.extraClaims?.permissions);
+  if (scopedBuiltin !== null) throw new Error(scopedBuiltin);
   const key = getActiveSigningKey(db);
   const priv = await importPKCS8(key.privateKeyPem, SIGNING_ALGORITHM);
   const jti = opts.jti ?? randomBytes(16).toString("base64url");
   const nowMs = (opts.now?.() ?? new Date()).getTime();
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
-  const { member: _callers, ...extra } = opts.extraClaims ?? {};
+  const { member: _callers, shell: _callerShell, ...extra } = opts.extraClaims ?? {};
   const memberOf = memberVaults(db, opts.sub, opts.scopes, opts.vaultScope);
   // T-576 (P2-1): a member reads and writes and may not shape the vault; the vault runs its member checks only for
   // callers without admin. So no token is a member and an admin of one vault (the vault refuses one at auth too).
   const adminMember = memberOf.find((n) => opts.scopes.some((s) => s === `vault:${n}:admin` || s === "vault:admin"));
   if (adminMember !== undefined) throw new MemberAdminError(adminMember);
+  const permsObj =
+    extra.permissions && typeof extra.permissions === "object" && !Array.isArray(extra.permissions)
+      ? (extra.permissions as Record<string, unknown>)
+      : undefined;
+  const hasScopeOrGrant = Boolean(permsObj && ("scoped_tags" in permsObj || "grant" in permsObj));
+  const isShell = !hasScopeOrGrant && (opts.shell === true || (opts.shell !== false && isShellClient(db, opts.clientId)));
   const token = await new SignJWT({
     ...extra,
     scope: opts.scopes.join(" "),
     client_id: opts.clientId,
     vault_scope: opts.vaultScope ?? [],
     ...(memberOf.length > 0 ? { member: memberOf } : {}),
+    ...(isShell ? { shell: true } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)

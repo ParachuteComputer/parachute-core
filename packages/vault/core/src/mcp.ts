@@ -44,10 +44,18 @@ import {
 import * as tagSchemaOps from "./tag-schemas.js";
 import type { TagFieldSchema } from "./tag-schemas.js";
 import {
+  loadSchemaConfig,
+  resolveNoteSchemas,
   SchemaValidationError,
   strictViolations,
   type ValidationWarning,
 } from "./schema-defaults.js";
+import {
+  BUILTIN_TYPES,
+  isBuiltinTypeName,
+  validateBuiltinRecord,
+} from "./builtin-types.js";
+import type { BuiltinWriteStanding } from "./store.js";
 import {
   expandContent,
   DEFAULT_EXPAND_DEPTH,
@@ -88,7 +96,7 @@ import {
 import { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } from "./attachment/inline.js";
 import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
-import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
+import { attachNameWarnings, attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds, translateTagNames, type LegacyNameWarning } from "./tag-kind.js";
 import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
@@ -861,6 +869,12 @@ export interface GenerateMcpToolsOpts {
      */
     noteVisible?: (note: Note) => boolean | Promise<boolean>;
   };
+  /**
+   * Schema 34 (T-643 §6.2): Caller's write standing for built-in record write-class enforcement in the store
+   * (admin, scoped, member, shell, requireShellClaim, actor, via). When omitted, derived from `maySkills`,
+   * `declareTypeFields`, `member`, and `writeContext`.
+   */
+  standing?: BuiltinWriteStanding;
 }
 
 /**
@@ -917,10 +931,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     };
   };
   const linkOpt = linkVisible ? { linkVisible } : {};
-  /** A markdown record that is a copy of the applet being written: tagged `applet`, or a manifest with the same `id`. */
+  /** A markdown record that is a copy of the applet being written: a `parachute/applet`, or one with the same `slug`. */
   const isAppletCopy = (copy: Note, metadata: unknown): boolean => {
     if ((copy.tags ?? []).some((t) => stripTagHash(t) === APPLET_TAG)) return true;
-    const id = (m: unknown) => (isPlainObject(m) && isPlainObject(m.applet) ? m.applet.id : undefined);
+    const id = (m: unknown) => (isPlainObject(m) ? m.slug : undefined);
     return id(copy.metadata) !== undefined && id(copy.metadata) === id(metadata);
   };
   /**
@@ -935,11 +949,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     if (!appletId) return;
     const rows = db
       .prepare(
-        `SELECT n.id, n.path, n.extension FROM notes n JOIN note_tags t ON t.note_id = n.id AND t.tag_name = ?
-         WHERE CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata, '$.applet.id') END = ?
+        `SELECT n.id, n.path, n.extension FROM notes n JOIN record_types t ON t.note_id = n.id AND t.type_name = 'parachute/applet'
+         WHERE CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata, '$.slug') END = ?
            AND LOWER(n.extension) IN ('tsx', 'jsx', 'html') ORDER BY n.rowid`,
       )
-      .all(APPLET_TAG, appletId) as { id: string; path: string | null; extension: string | null }[];
+      .all(appletId) as { id: string; path: string | null; extension: string | null }[];
     // The record at this very path is the path's to refuse (path_conflict), or if_exists's to change. Exact, as the
     // store's uniqueness is: `applets/BOARD` beside `Applets/board` is a new record, so a second applet. Only an applet
     // that can run holds its id: a markdown copy an earlier write left (`Applets/x.tsx`, extension md) never opens, and
@@ -950,12 +964,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     if (!holder) return;
     const where = holder.path ? `${holder.path}${holder.extension && holder.extension !== "md" ? `.${holder.extension}` : ""}` : holder.id;
     throw structuredError(
-      `An applet with id "${appletId}" is already in this vault: "${where}" (id "${holder.id}"). To change that applet, update-note {note_id: "${holder.id}"}; a second applet needs its own \`id\` in \`metadata.applet\`.`,
-      { error_type: "applet_id_taken", field: "metadata.applet.id", applet_id: appletId, existing_id: holder.id, existing_path: where, ...(index !== undefined ? { index } : {}) },
+      `An applet with id "${appletId}" is already in this vault: "${where}" (id "${holder.id}"). To change that applet, update-note {note_id: "${holder.id}"}; a second applet needs its own \`slug\` in \`fields\`.`,
+      { error_type: "applet_id_taken", field: "metadata.slug", applet_id: appletId, existing_id: holder.id, existing_path: where, ...(index !== undefined ? { index } : {}) },
     );
   };
   /**
-   * Refuse an applet write whose `metadata.applet.access` the app can't read at all (T-476, 12-04): not a list, or an
+   * Refuse an applet write whose `metadata.access` the app can't read at all (T-476, 12-04): not a list, or an
    * entry that isn't `{vault, allow}` (applet-record.ts appletAccessShapeProblem). Before any write, so a batch rolls back.
    */
   const refuseInvalidAppletAccess = (tags: unknown, metadata: unknown, index?: number): void => {
@@ -963,8 +977,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     if (!problem) return;
     const where = index === undefined ? "" : `In item ${index} of \`notes\`: `;
     throw structuredError(
-      `${where}\`metadata.applet.access\` can't be read: ${problem}, as in ${APPLET_ACCESS_HINT}.`,
-      { error_type: "invalid_applet_access", field: "metadata.applet.access", hint: APPLET_ACCESS_HINT, ...(index !== undefined ? { index } : {}) },
+      `${where}\`fields.access\` can't be read: ${problem}, as in ${APPLET_ACCESS_HINT}.`,
+      { error_type: "invalid_applet_access", field: "metadata.access", hint: APPLET_ACCESS_HINT, ...(index !== undefined ? { index } : {}) },
     );
   };
   // Write-attribution (vault#298) — captured once at tool-generation time
@@ -972,6 +986,20 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   // and folded into every create/update the tools perform.
   const writeActor = opts?.writeContext?.actor ?? null;
   const writeVia = opts?.writeContext?.via ?? null;
+  // A uniqueness refusal names the record holding the value, so only records this session may see count
+  // (as refuseTakenAppletId keeps them).
+  const visibleNote = ambiguityVisible ? (n: Note) => ambiguityVisible(n.id) : undefined;
+  const baseStanding: BuiltinWriteStanding = opts?.standing ?? {
+    admin: opts?.maySkills === true,
+    scoped: opts?.declareTypeFields === false,
+    member: opts?.member === true,
+    shell: false,
+    requireShellClaim: false,
+    actor: writeActor,
+    via: writeVia,
+  };
+  const writeStanding: BuiltinWriteStanding =
+    visibleNote && !baseStanding.isVisible ? { ...baseStanding, isVisible: visibleNote } : baseStanding;
   const strictBypass = opts?.strictBypass === true;
   const onStrictBypass = opts?.onStrictBypass;
 
@@ -1565,8 +1593,15 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // expand/mode/sort reached searchNotes, so exclude_tags and
             // date_from were silently dropped (a well-formed result set
             // answering a different question).
+            const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
+            const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
+            const reqIncludeHidden = params.include_hidden === true;
+            const isUnnamedSearch = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
             const searchOpts = {
               tags,
+              types: reqTypes,
+              excludeTypes: reqExcludeTypes,
+              excludeHiddenTypes: isUnnamedSearch,
               tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
               expand,
               excludeTags,
@@ -1699,20 +1734,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             );
           }
           const tags = normalizeTags(params.tag);
-          // Accept canonical `exclude_tags` plus camelCase / singular aliases.
-          // LLM callers frequently pick the wrong name (training-data drift
-          // toward camelCase across MCP tools) and the JSON-RPC layer drops
-          // unknown keys silently; aliasing here closes the silent-no-op gap.
+          const reqTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
+          const reqExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
+          const reqIncludeHidden = params.include_hidden === true;
           const excludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const excludeTags = normalizeTags(excludeTagsRaw);
-          // Route through `store.queryNotes`/`queryNotesPaged` (not the raw
-          // `noteOps` exports) so tag-hierarchy expansion fires for MCP
-          // callers the same as for HTTP REST callers — `tag: "manual"`
-          // matches descendants declared via `_tags/*` config notes. The
-          // previous direct-noteOps call bypassed the wrapper and silently
-          // dropped hierarchy expansion.
+          const isUnnamedQuery = !reqIncludeHidden && !reqTypes?.length && !tags?.length && !params.path && !params.path_prefix && !nearScope;
           const queryOpts = {
             tags,
+            types: reqTypes,
+            excludeTypes: reqExcludeTypes,
+            excludeHiddenTypes: isUnnamedQuery,
             tagMatch: (params.tag_match as "all" | "any") ?? (tags && tags.length > 1 ? "any" : undefined),
             expand,
             excludeTags,
@@ -1750,10 +1782,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // Concatenate (not overwrite) — `queryWarnings` may already carry
           // the `ignored_param` warning for a stray `search_mode` pushed
           // above (vault#551).
+          if (Array.isArray(params._legacyWarnings) && params._legacyWarnings.length > 0) {
+            queryWarnings = queryWarnings.concat(params._legacyWarnings as QueryWarning[]);
+          }
           queryWarnings = queryWarnings.concat(
-            collectUnknownTagWarnings(db, queryOpts.tags, queryOpts.expand, store.getTagHierarchy()),
+            // Schema 34: a `type` filter is a name too; "no query on a type's name is ever silently empty".
+            collectUnknownTagWarnings(db, [...(queryOpts.tags ?? []), ...(queryOpts.types ?? [])], queryOpts.expand, store.getTagHierarchy()),
             collectScanWarnings(db, queryOpts),
           );
+          if (isUnnamedQuery) {
+            const hiddenCount = noteOps.countHiddenExcluded(db, queryOpts);
+            if (hiddenCount > 0) (params as Record<string, unknown>)._hiddenExcluded = hiddenCount;
+          }
           if (cursorMode) {
             const page = await store.queryNotesPaged(queryOpts, searchVisibility);
             results = page.notes;
@@ -1892,24 +1932,36 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // the envelope on its own outside cursor mode... except when
           // there ARE warnings, in which case the envelope is the only way
           // to attach them).
+          const leftOut = typeof (params as Record<string, unknown>)._hiddenExcluded === "number" && ((params as Record<string, unknown>)._hiddenExcluded as number) > 0
+            ? { left_out: { hidden: (params as Record<string, unknown>)._hiddenExcluded as number } }
+            : {};
           if (cursorMode) {
             return {
               notes: enrichedOut,
               next_cursor: nextCursor,
+              ...leftOut,
               ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}),
             };
           }
-          return queryWarnings.length > 0 ? { notes: enrichedOut, warnings: queryWarnings } : enrichedOut;
+          return queryWarnings.length > 0 || "left_out" in leftOut
+            ? { notes: enrichedOut, ...leftOut, ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}) }
+            : enrichedOut;
         }
 
+        const leftOut = typeof (params as Record<string, unknown>)._hiddenExcluded === "number" && ((params as Record<string, unknown>)._hiddenExcluded as number) > 0
+          ? { left_out: { hidden: (params as Record<string, unknown>)._hiddenExcluded as number } }
+          : {};
         if (cursorMode) {
           return {
             notes: output,
             next_cursor: nextCursor,
+            ...leftOut,
             ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}),
           };
         }
-        return queryWarnings.length > 0 ? { notes: output, warnings: queryWarnings } : output;
+        return queryWarnings.length > 0 || "left_out" in leftOut
+          ? { notes: output, ...leftOut, ...(queryWarnings.length > 0 ? { warnings: queryWarnings } : {}) }
+          : output;
       },
     },
 
@@ -1939,7 +1991,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           throw new BatchTooLargeError(given.length);
         }
         checkCreateShapes(batch, given);
-        // An applet (tagged `applet`) at `Applets/x.tsx`, or with `fields.applet` and a body, and no `extension` is code (T-476, 12-04).
+        // An applet (type `parachute/applet`) at `Applets/x.tsx`, or with a body, and no `extension` is code (T-476, 12-04).
         const inferred = new Set<unknown>();
         const items = given.map((item) => {
           const code = inferAppletCreateCode(item.path, item.tags, item.extension, item.metadata, item.content);
@@ -2059,7 +2111,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const projectedMetadata =
             updates.metadata ?? ((existingNote.metadata as Record<string, unknown>) ?? {});
           // An `access` already stored isn't this write's to refuse; one it writes (or a tag that makes it an applet) is.
-          if ((isPlainObject(item.metadata) && "applet" in item.metadata) || mode === "replace" || incomingTags.some((t) => stripTagHash(t) === APPLET_TAG)) {
+          if ((isPlainObject(item.metadata) && "access" in item.metadata) || mode === "replace" || incomingTags.some((t) => stripTagHash(t) === APPLET_TAG)) {
             refuseInvalidAppletAccess([...projectedTags], projectedMetadata, index);
           }
           // The markdown copy an earlier write left at this path, now the applet's code (T-476, 12-04): it starts to
@@ -2092,27 +2144,18 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               ...linkOpt,
               actor: writeActor,
               via: writeVia,
-              // `tagsForSchemaResolution` (vault#date-field-type review round
-              // 2) — same bug/fix as the update-note handler: `store.tagNote`
-              // below runs AFTER this UPDATE, so without the PROJECTED tag
-              // set here, `date`-field normalization inside store.updateNote
-              // would miss a field newly declared by an incoming tag.
               tagsForSchemaResolution: [...projectedTags],
               skillAuthority: callerSkillAuthority,
+              standing: writeStanding,
             });
           }
 
-          // Content-wikilink warnings (vault#570) — this branch's content
-          // update (if any) already ran `syncWikilinks` inside
-          // `store.updateNote` above; queue the (noteId, content) pair for
-          // the shared second-pass classification below (same treatment as
-          // a fresh create's content).
           if (updates.content !== undefined) {
             contentWikilinkNotes.push({ noteId: result.id, content: updates.content });
           }
 
           if (incomingTags.length > 0) {
-            await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority });
+            await store.tagNote(result.id, incomingTags, { skillAuthority: callerSkillAuthority, standing: writeStanding });
             // Note: applySchemaDefaults also runs in the outer batch loop for
             // this note (it's not in `noMutateIds` — only "ignore" hits are),
             // so this inline call is redundant. Harmless (idempotent — fills
@@ -2206,12 +2249,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 metadata: item.metadata as Record<string, unknown> | undefined,
                 created_at: item.created_at as string | undefined,
                 ...(extension !== undefined ? { extension } : {}),
-                // Write-attribution (vault#298) — same actor/via for every item
-                // in a batch (the whole call came from one authenticated session).
                 actor: writeActor,
                 via: writeVia,
                 ...linkOpt,
                 skillAuthority: callerSkillAuthority,
+                standing: writeStanding,
               });
             } catch (err) {
               // Race backstop (vault#555): a concurrent writer's INSERT
@@ -2570,7 +2612,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   ? (item.tags as any).add as string[]
                   : Array.isArray(item.tags) ? item.tags as string[] : undefined;
                 const createPath = idLooksLikePath ? explicitPath ?? idOrPath : explicitPath;
-                // An applet (tagged `applet`) at `Applets/x.tsx`, or with `fields.applet` and a body, and no `extension` is code (as create-note).
+                // An applet (type `parachute/applet`) at `Applets/x.tsx`, or with a body, and no `extension` is code (as create-note).
                 const code = inferAppletCreateCode(createPath, createTags, item.extension, item.metadata, item.content);
                 const createOpts: Parameters<Store["createNote"]>[1] = {
                   ...(idLooksLikePath ? { path: code?.path ?? createPath } : { id: idOrPath, ...(createPath !== undefined ? { path: code?.path ?? createPath } : {}) }),
@@ -2599,7 +2641,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   metadata: createOpts.metadata,
                   defaultTags: createOpts.tags,
                 });
-                const created = await store.createNote(content, { ...createOpts, ...linkOpt, skillAuthority: callerSkillAuthority });
+                const created = await store.createNote(content, { ...createOpts, ...linkOpt, skillAuthority: callerSkillAuthority, standing: writeStanding });
                 await applySchemaDefaults(store, db, [created.id], created.tags ?? [], callerSkillAuthority);
                 // Defer links.add resolution to the second pass (vault#555)
                 // — same reasoning as create-note.
@@ -2807,12 +2849,21 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               updates.extension = validateExtension(item.extension);
             }
             if (item.metadata !== undefined) {
-              // Merge metadata (RFC 7386: keys are merged, incoming `null`
-              // removes the key rather than persisting a literal null —
-              // vault#478/#479). Mirrors the REST PATCH path.
+              // Schema 34 (T-643 §2.6): RFC 7386 JSON Merge Patch + replace_fields + list {add, remove}.
+              const replaceFields = Array.isArray(item.replace_fields)
+                ? (item.replace_fields as unknown[]).filter((f): f is string => typeof f === "string")
+                : undefined;
+              const projectedForMerge = new Set<string>(note.tags ?? []);
+              for (const t of ((item.tags as any)?.add as string[] | undefined) ?? []) projectedForMerge.add(stripTagHash(t));
+              for (const t of ((item.tags as any)?.remove as string[] | undefined) ?? []) projectedForMerge.delete(stripTagHash(t));
+              const resolvedSchemas = loadSchemaConfig(db);
+              const mergedSchemaMap = resolveNoteSchemas(resolvedSchemas, { tags: [...projectedForMerge] }).mergedFields;
+              const schemaFields = new Map<string, import("./schema-defaults.js").SchemaField>();
+              for (const [k, { spec }] of mergedSchemaMap) schemaFields.set(k, spec);
               updates.metadata = noteOps.mergeMetadata(
                 note.metadata as Record<string, unknown> | null | undefined,
                 item.metadata as Record<string, unknown>,
+                { replaceFields, schemaFields },
               );
             }
             if (item.created_at !== undefined) updates.created_at = item.created_at;
@@ -2869,10 +2920,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   updates.extension = code.extension;
                 }
               }
-              const touchesApplet = (isPlainObject(item.metadata) && "applet" in item.metadata)
+              const touchesApplet = (isPlainObject(item.metadata) && "access" in item.metadata)
                 || updates.extension !== undefined
                 || addedTags.some((t) => stripTagHash(t) === APPLET_TAG)
-                || stItem?.field === "applet";
+                || stItem?.field === "access";
               if (touchesApplet) {
                 refuseInvalidAppletAccess([...projectedTags], projectedMeta, batch ? items.indexOf(item) : undefined);
               }
@@ -2930,7 +2981,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               // `skipUpdatedAt` isn't set, so this still issues a real UPDATE
               // (not the true no-op/precondition-only branch, which only fires
               // when the caller passes ZERO fields AND no mutation is pending).
-              result = await store.updateNote(note.id, { ...updates, ...linkOpt, skillAuthority: callerSkillAuthority });
+              result = await store.updateNote(note.id, { ...updates, ...linkOpt, skillAuthority: callerSkillAuthority, standing: writeStanding });
             } else {
               result = note;
             }
@@ -2943,11 +2994,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // --- Tags ---
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
             if (tagsOp?.add?.length) {
-              await store.tagNote(note.id, tagsOp.add, { skillAuthority: callerSkillAuthority });
+              await store.tagNote(note.id, tagsOp.add, { skillAuthority: callerSkillAuthority, standing: writeStanding });
               await applySchemaDefaults(store, db, [note.id], tagsOp.add, callerSkillAuthority);
             }
             if (tagsOp?.remove?.length) {
-              await store.untagNote(note.id, tagsOp.remove, { skillAuthority: callerSkillAuthority });
+              await store.untagNote(note.id, tagsOp.remove, { skillAuthority: callerSkillAuthority, standing: writeStanding });
             }
 
             // --- Add links (deferred to the second pass — vault#555) ---
@@ -3194,10 +3245,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           for (const id of targets) {
             try {
               if (erase) {
-                const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
+                const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
                 results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
               } else {
-                await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
+                await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority, standing: writeStanding });
                 results.push({ deleted: true, id });
               }
             } catch (err) {
@@ -3229,22 +3280,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       name: "list-tags",
       execute: (params) => {
         const singleTag = params.tag as string | undefined;
+        const asListTypes = params._list_types === true || params.builtin === true || params.hidden === true;
 
         if (singleTag) {
           const allTags = noteOps.listTags(db);
           const found = allTags.find((t) => t.name === singleTag);
           const record = tagSchemaOps.getTagRecord(db, singleTag);
-          // vault#550 — a tag with no identity row AND no note carrying it
-          // isn't a legitimate (if empty) tag, it's a typo or a tag from a
-          // different vault. Return a structured miss instead of a
-          // synthesized all-null 200. `did_you_mean` searches the full
-          // vault-wide tag catalog — core is scope-unaware by architecture.
-          // Tag-scope enforcement lives in the server layer's list-tags
-          // wrapper (src/mcp-tools.ts:applyTagScopeWrappers): a scoped
-          // session's out-of-scope `tag` param short-circuits to
-          // tag_not_found BEFORE this executes, and an in-scope miss gets
-          // its `did_you_mean` dropped unless the suggestion is also
-          // in-scope.
           if (!found && !record) {
             const suggestion = suggestSimilarTag(allTags.map((t) => t.name), singleTag);
             return {
@@ -3254,9 +3295,24 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               ...(suggestion ? { did_you_mean: suggestion } : {}),
             };
           }
+          if (asListTypes) {
+            return {
+              name: singleTag,
+              origin: record?.origin ?? (isBuiltinTypeName(singleTag) ? "builtin" : "user"),
+              hidden: record?.hidden ?? isBuiltinTypeName(singleTag),
+              count: found?.count ?? 0,
+              expanded_count: found?.expanded_count ?? 0,
+              description: record?.description ?? null,
+              fields: record?.fields ?? null,
+              relationships: record?.relationships ?? null,
+              parent_names: record?.parent_names ?? null,
+              created_at: record?.created_at ?? null,
+              updated_at: record?.updated_at ?? null,
+            };
+          }
           return {
             name: singleTag,
-            kind: record?.kind ?? "tag",
+            kind: record ? "type" : "tag",
             count: found?.count ?? 0,
             expanded_count: found?.expanded_count ?? 0,
             description: record?.description ?? null,
@@ -3268,22 +3324,73 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           };
         }
 
+        if (asListTypes) {
+          const allTypes = noteOps.listTypes(db, { includeHidden: true });
+          const plainTags = noteOps.listPlainTags(db);
+          const records = params.include_schema
+            ? new Map(tagSchemaOps.listTagRecords(db).map((r) => [r.tag, r] as const))
+            : null;
+          const hiddenCount = allTypes.filter((t) => t.hidden).length;
+          let selected = allTypes;
+          if (params.builtin === true) {
+            selected = allTypes.filter((t) => {
+              const def = BUILTIN_TYPES[t.name];
+              return t.origin === "builtin" && def?.audience === "builder";
+            });
+          } else if (params.hidden === true) {
+            selected = allTypes.filter((t) => t.origin === "user" && t.hidden);
+          } else {
+            selected = allTypes.filter((t) => !t.hidden);
+          }
+          const rows = selected.map((t) => {
+            const r = records?.get(t.name);
+            return {
+              name: t.name,
+              count: t.count,
+              expanded_count: t.expanded_count,
+              ...(t.origin === "builtin" ? { origin: "builtin" as const } : {}),
+              ...(t.hidden ? { hidden: true } : {}),
+              ...(r
+                ? {
+                    description: r.description ?? null,
+                    fields: r.fields ?? null,
+                    relationships: r.relationships ?? null,
+                    parent_names: r.parent_names ?? null,
+                    created_at: r.created_at ?? null,
+                    updated_at: r.updated_at ?? null,
+                  }
+                : {}),
+            };
+          });
+          return {
+            types: rows,
+            also: {
+              tags: plainTags.length,
+              hidden: hiddenCount,
+            },
+          };
+        }
+
         const kinds = tagKinds(db);
         const tags = noteOps.listTags(db).map((t) => ({ ...t, kind: kinds.get(t.name) ?? "tag" }));
         if (params.include_schema) {
           const records = new Map(
             tagSchemaOps.listTagRecords(db).map((r) => [r.tag, r] as const),
           );
+          const plains = new Map(
+            tagSchemaOps.listPlainTags(db).map((p) => [p.name, p] as const),
+          );
           return tags.map((t) => {
             const r = records.get(t.name);
+            const p = plains.get(t.name);
             return {
               ...t,
-              description: r?.description ?? null,
+              description: r?.description ?? p?.description ?? null,
               fields: r?.fields ?? null,
               relationships: r?.relationships ?? null,
               parent_names: r?.parent_names ?? null,
-              created_at: r?.created_at ?? null,
-              updated_at: r?.updated_at ?? null,
+              created_at: r?.created_at ?? p?.created_at ?? null,
+              updated_at: r?.updated_at ?? p?.updated_at ?? null,
             };
           });
         }
@@ -3329,7 +3436,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // first — a caller declaring two bad fields sees both in one
         // response, and the thrown error states explicitly that no changes
         // were applied (nothing is persisted before this check runs).
-        const fieldViolations = tagSchemaOps.collectTagFieldViolations(db, tag, incomingFields);
+        const fieldViolations = isBuiltinTypeName(tag)
+          ? tagSchemaOps.collectOwnFieldDefaultAndTypeViolations(incomingFields)
+          : tagSchemaOps.collectTagFieldViolations(db, tag, incomingFields);
         if (fieldViolations.length > 0) {
           throw new tagSchemaOps.TagFieldConflictError(tag, fieldViolations);
         }
@@ -3407,9 +3516,27 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           ...(relationshipsPatch !== undefined ? { relationships: relationshipsPatch } : {}),
           ...(parentNamesPatch !== undefined ? { parent_names: parentNamesPatch } : {}),
           ...(params.kind !== undefined ? { kind: params.kind as "type" | "tag" } : {}),
+          ...(typeof params.hidden === "boolean" ? { hidden: params.hidden } : {}),
         });
 
         return near.length > 0 && result && typeof result === "object" ? { ...result, warnings: near } : result;
+      },
+    },
+
+    // =====================================================================
+    // 6b. promote-tag — manage-types {action: "promote", name} (Schema 34 §2.2)
+    // =====================================================================
+    {
+      name: "promote-tag",
+      execute: async (params) => {
+        const tag = typeof params.tag === "string" ? stripTagHash(params.tag) : "";
+        if (!tag) {
+          throw structuredError("promote needs `name` (or `tag`): the plain tag to promote to a type.", {
+            error_type: "invalid_query",
+            field: "name",
+          });
+        }
+        return await store.promoteTagToType(tag, { actor: writeActor, via: writeVia });
       },
     },
 
@@ -4028,17 +4155,20 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       const batchTypes = Array.isArray(params.notes) && (params.notes as Record<string, unknown>[]).some((n) => n?.types !== undefined);
       // T-476 structsims: a record made without a path is told so, with the call that names it (shape-hints.ts).
       const hint = <T,>(out: T): T => (mode === "create" ? attachShapeHints(out) : out);
-      if (params.types === undefined && !batchTypes) return hint(await execute(params));
-      const prepared = prepareCallTypes(db, params, mode, { member: opts?.member === true });
+      // Schema 34 (§5.1): old `parachute-…` names in tags are translated, other reserved and absent old plain names refused.
+      const nameWarnings: LegacyNameWarning[] = [];
+      params = translateTagNames(db, params, mode, nameWarnings);
+      if (params.types === undefined && !batchTypes) return attachNameWarnings(hint(await execute(params)), nameWarnings);
+      const prepared = prepareCallTypes(db, params, mode, { member: opts?.member === true, warnings: nameWarnings });
       // 0.9.2: a new type one letter from an existing one is kept, with a warning naming it.
       const near = nearTypeWarnings(db, prepared.types);
       const release = holdTypes(db, prepared.types);
       try {
         const out = await execute(prepared.params);
-        if (!prepared.types.length) return hint(out);
+        if (!prepared.types.length) return attachNameWarnings(hint(out), nameWarnings);
         markTypes(db, prepared.types);
         const declared = opts?.declareTypeFields === true && opts?.member !== true ? await store.declareFieldsOfNewTypes(prepared.types, { by: opts?.writeContext?.actor ?? null, via: opts?.writeContext?.via ?? null }) : [];
-        return hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared));
+        return attachNameWarnings(hint(attachDeclaredFields(attachNearTypeWarnings(refreshTypes(db, out), near), declared)), nameWarnings);
       } finally {
         release();
       }
@@ -4256,6 +4386,23 @@ export function enforceStrictWrite(
   }
   const status = store.validateNoteAgainstSchemas(shape, opts?.isVisible ? { isVisible: opts.isVisible } : undefined);
   const violations = strictViolations(status);
+  // Schema 34 (T-643 §2.5, §4.3): built-in `parachute/*` types are always strict — validate declared fields,
+  // nested objects, `since`/`gate` needs floor, and trust closed-fields rule.
+  const builtinNames = (shape.tags ?? []).map(stripTagHash).filter((t) => isBuiltinTypeName(t));
+  for (const bName of builtinNames) {
+    const def = BUILTIN_TYPES[bName];
+    if (!def) continue;
+    const res = validateBuiltinRecord(def, shape.metadata ?? {});
+    for (const err of res.violations) {
+      violations.push({
+        field: err.path || bName,
+        schema: bName,
+        reason: /required|missing/i.test(err.message) ? "missing_required" : "type_mismatch",
+        message: err.message,
+        strict: true,
+      });
+    }
+  }
   if (violations.length === 0) return [];
   if (opts?.bypass !== true) throw new SchemaValidationError(violations);
   opts.onBypass?.(violations);

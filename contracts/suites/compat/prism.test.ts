@@ -191,12 +191,22 @@ for (const prefix of PREFIXES) describe(`compat/prism: REST on /api/${prefix}`, 
     expect([401, 403]).toContain(ro.status);
   });
 
-  test("tag schema: PUT /tags/:name with a write pass → 403, with an admin pass → 200", async () => {
+  // Schema 34 (T-643, decided by the owner): `/api/tags` holds plain labels, so a schema sent there is refused with the
+  // fix, even by admin, and the type is declared at `/api/types` (where, since 0.9.1, write may define a new type).
+  // This is the one call of Prism's suite that changes: Prism's tag-schema PUT must move to /api/types.
+  test("tag schema: PUT /tags/:name with a write pass → 403; with an admin pass → 422 naming /api/types; PUT /types/:name → 200", async () => {
     const schema = { description: "compat", fields: { compat_field: { type: "string" } } };
-    const tw = await api.put(`/tags/${enc(`${R}-schema`)}`, schema);
+    const name = `${R}-schema`;
+    const tw = await api.put(`/tags/${enc(name)}`, schema);
     expect(tw.status).toBe(403);
-    const ta = await rest(s.vaultViaHub, tokens.admin).put(`/tags/${enc(`${R}-schema`)}`, schema);
-    expect(ta.status).toBe(200);
+    const admin = rest(s.vaultViaHub, tokens.admin);
+    const ta = await admin.put(`/tags/${enc(name)}`, schema);
+    expect(ta.status).toBe(422);
+    expect(ta.body.error_type).toBe("use_types_endpoint");
+    expect(ta.body.hint).toBe(`use PUT /api/types/${enc(name)}`);
+    const typed = await admin.put(`/types/${enc(name)}`, schema);
+    expect(typed.status, JSON.stringify(typed.body).slice(0, 200)).toBe(200);
+    expect(Object.keys((await admin.get(`/types/${enc(name)}`)).body.fields ?? {})).toContain("compat_field");
   });
 
   test("DELETE /notes/:id → 2xx and the note is gone", async () => {

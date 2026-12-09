@@ -21,7 +21,7 @@ import { tmpdir } from "os";
 import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
-import { handleTags, handleDoctor, type TagScopeCtx } from "./routes.ts";
+import { handleTags, handleDoctor, TYPES_SPACE_REQUESTS, type TagScopeCtx } from "./routes.ts";
 import type { AuthResult } from "./auth.ts";
 
 let tmpHome: string;
@@ -184,6 +184,19 @@ describe("delete-tag cascade/detach — MCP wrapper pass-through (vault#552)", (
   });
 });
 
+// Schema 34 (T-643): naming a parent makes it a type, so a dangling parent can't be written through the API.
+// Doctor exists to surface data that predates or bypassed the guards; drop the parent's row directly to make one.
+async function danglingParent(store: ReturnType<typeof getVaultStore>, child: string, ghost: string): Promise<void> {
+  await store.upsertTagRecord(child, { parent_names: [ghost] });
+  store.db.prepare("DELETE FROM types WHERE name = ?").run(ghost);
+}
+
+// Schema 34 (T-643): mark a request as one built for `/api/types…`, as records-rest.ts does.
+function typesSpace(req: Request): Request {
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
+}
+
 describe("doctor — read gate (re-tier) + tag-scope filtering (vault#552)", () => {
   test("MCP: doctor is visible + callable for a read-only session (re-tier: admin → read)", async () => {
     // `generateScopedMcpTools` (the `toolsFor` helper) always returns the
@@ -248,9 +261,9 @@ describe("doctor — read gate (re-tier) + tag-scope filtering (vault#552)", () 
     seedVault("journal");
     const store = getVaultStore("journal");
     // In-scope dangling parent_names.
-    await store.upsertTagRecord("mine-broken", { parent_names: ["mine-ghost-parent"] });
+    await danglingParent(store, "mine-broken", "mine-ghost-parent");
     // Out-of-scope dangling parent_names — must not appear in a scoped report.
-    await store.upsertTagRecord("theirs-broken", { parent_names: ["theirs-ghost-parent"] });
+    await danglingParent(store, "theirs-broken", "theirs-ghost-parent");
 
     const unscopedTools = await toolsFor("journal", null, "admin");
     const unscopedDoctor = unscopedTools.find((t) => t.name === "doctor")!;
@@ -270,8 +283,8 @@ describe("doctor — read gate (re-tier) + tag-scope filtering (vault#552)", () 
   test("REST: GET /api/doctor reports findings filtered to the tag-scoped caller's allowlist", async () => {
     seedVault("journal");
     const store = getVaultStore("journal");
-    await store.upsertTagRecord("mine-broken", { parent_names: ["mine-ghost-parent"] });
-    await store.upsertTagRecord("theirs-broken", { parent_names: ["theirs-ghost-parent"] });
+    await danglingParent(store, "mine-broken", "mine-ghost-parent");
+    await danglingParent(store, "theirs-broken", "theirs-ghost-parent");
 
     const tagScope: TagScopeCtx = { allowed: new Set(["mine-broken"]), raw: ["mine-broken"] };
     const res = await handleDoctor(new Request("http://localhost/api/doctor"), store, tagScope);
@@ -283,18 +296,18 @@ describe("doctor — read gate (re-tier) + tag-scope filtering (vault#552)", () 
   });
 });
 
-describe("parent_cycle — REST PUT /api/tags/:name surfaces the 409 (vault#552)", () => {
+describe("parent_cycle — REST PUT /api/types/:name surfaces the 409 (vault#552)", () => {
   test("A→B then B→A is rejected with error_type parent_cycle, naming the cycle", async () => {
     seedVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("b", {});
     await store.upsertTagRecord("a", { parent_names: ["b"] });
 
-    const req = new Request("http://localhost/api/tags/b", {
+    const req = new Request("http://localhost/api/types/b", {
       method: "PUT",
       body: JSON.stringify({ parent_names: ["a"] }),
     });
-    const res = await handleTags(req, store, "/b");
+    const res = await handleTags(typesSpace(req), store, "/b");
     expect(res.status).toBe(409);
     const body: any = await res.json();
     expect(body.error_type).toBe("parent_cycle");
@@ -316,14 +329,14 @@ describe("parent_cycle — REST PUT /api/tags/:name surfaces the 409 (vault#552)
   });
 });
 
-describe("tag_referenced_as_parent — REST DELETE /api/tags/:name surfaces the 409 + flags (vault#552)", () => {
+describe("tag_referenced_as_parent — REST DELETE /api/types/:name surfaces the 409 + flags (vault#552)", () => {
   test("refused by default, cascade query param proceeds", async () => {
     seedVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("root", {});
     await store.upsertTagRecord("child", { parent_names: ["root"] });
 
-    const refusedRes = await handleTags(new Request("http://localhost/api/tags/root", { method: "DELETE" }), store, "/root");
+    const refusedRes = await handleTags(typesSpace(new Request("http://localhost/api/types/root", { method: "DELETE" })), store, "/root");
     expect(refusedRes.status).toBe(409);
     const refusedBody: any = await refusedRes.json();
     expect(refusedBody.error_type).toBe("tag_referenced_as_parent");
@@ -335,7 +348,7 @@ describe("tag_referenced_as_parent — REST DELETE /api/tags/:name surfaces the 
     expect(refusedBody.message.length).toBeGreaterThan(0);
 
     const cascadedRes = await handleTags(
-      new Request("http://localhost/api/tags/root?cascade=true", { method: "DELETE" }),
+      typesSpace(new Request("http://localhost/api/types/root?cascade=true", { method: "DELETE" })),
       store,
       "/root",
     );

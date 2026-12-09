@@ -98,12 +98,14 @@ import {
   handleDeletedNotes,
   handleWriters,
   handleSkills,
+  ambiguityVisibilityFor,
   type TagScopeCtx,
   type WriteCtx,
 } from "./routes.ts";
 import { handleGrants } from "./grants-api.ts";
 import { handleTriggers } from "./triggers-api.ts";
 import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope, scopedCountFilterWithSkillsPin, scopedStatsFilter, tagScopedVaultWideForbidden } from "./tag-scope.ts";
+import { isShellClaimRequired } from "./hub-jwt.ts";
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
 import {
@@ -1345,7 +1347,7 @@ export async function route(
   const isTagSchemaMutation =
     ((req.method === "PUT" || req.method === "DELETE") && /^\/tags\/[^/]+$/.test(apiSubpath)) ||
     (req.method === "POST" &&
-      (apiSubpath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate)$/.test(apiSubpath)));
+      (apiSubpath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate|promote)$/.test(apiSubpath)));
   // Erasing note history is irreversible and requires admin (vault#524). So does a delete that erases it
   // (`?erase_history=`, T-412): any value but an absent or explicit false is gated here, and the handler refuses a
   // value it can't read. Listing deleted notes with history left takes write (T-476): write may already delete a note
@@ -1415,6 +1417,10 @@ export async function route(
   // migration). Every bypassed write is logged. Orthogonal to read/write/admin
   // — an admin token does NOT bypass unless it also holds `migrate`.
   // The write stamp: `via` is the token's (a named key says `key:<name>`); `by` was settled above (`stamp`).
+  const isVaultAdmin = hasScopeForVault(auth.scopes, vaultName, "admin");
+  const isVaultScoped = !!(auth.scoped_tags && auth.scoped_tags.length > 0);
+  // A uniqueness refusal names the value's holder, so only records this key may read count (as on MCP).
+  const writeVisible = ambiguityVisibilityFor(store.db, tagScope);
   const writeCtx: WriteCtx = {
     actor: stamp.by,
     via: auth.via,
@@ -1422,7 +1428,18 @@ export async function route(
     ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
     ...(auth.member ? { member: true } : {}),
     // T-476: only an admin key adds or changes a skill (core skills.ts), and never a member's.
-    maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member }),
+    maySkills: mayWriteSkills({ admin: isVaultAdmin, scoped: isVaultScoped, member: auth.member }),
+    // Schema 34 (T-643 §6.2): store-level write-class standing.
+    standing: {
+      admin: isVaultAdmin,
+      scoped: isVaultScoped,
+      member: auth.member === true,
+      shell: auth.shell === true,
+      requireShellClaim: isShellClaimRequired(),
+      actor: stamp.by,
+      via: auth.via,
+      ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n.id) } : {}),
+    },
   };
 
   if (apiPath.startsWith("/notes") && recordsDoor) {

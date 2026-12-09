@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import type { Link, NoteSummary, HydratedLink } from "./types.js";
-import { getNoteTagsForNotes } from "./notes.js";
+import { getNoteTagsForNotes, getNoteTypesForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
 
 export function createLink(
@@ -142,6 +142,7 @@ function getNoteSummaries(db: Database, noteIds: string[]): Map<string, NoteSumm
   // a per-summary query, which made hydrating a well-linked note cost
   // O(linked notes) round-trips (2026-06-10 perf measurements).
   const tagsById = getNoteTagsForNotes(db, rows.map((r) => r.id));
+  const typesById = getNoteTypesForNotes(db, rows.map((r) => r.id));
   for (const row of rows) {
     map.set(row.id, {
       id: row.id,
@@ -150,6 +151,7 @@ function getNoteSummaries(db: Database, noteIds: string[]): Map<string, NoteSumm
       createdAt: row.created_at,
       updatedAt: row.updated_at ?? undefined,
       tags: tagsById.get(row.id) ?? [],
+      types: typesById.get(row.id) ?? [],
     });
   }
   return map;

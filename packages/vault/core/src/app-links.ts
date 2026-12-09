@@ -68,7 +68,7 @@ function claim(opens: readonly Opens[], r: LinkedRecord): Opens | null {
   return opens.find((o) => plain && path.startsWith(o.path) && path.length > o.path.length && (r.tags ?? []).some((t) => t === o.type || t.startsWith(`${o.type}/`))) ?? null;
 }
 
-const isApplet = (r: AppletRecordLike) => (r.tags ?? []).includes(APPLET_TAG);
+const isApplet = (r: AppletRecordLike) => (r.tags ?? []).some((t) => t === APPLET_TAG);
 
 /** An applet of the vault that opens records: its id, its name and what it opens. */
 export interface OpeningApplet {
@@ -85,7 +85,7 @@ export function openingApplets(records: readonly LinkedRecord[]): OpeningApplet[
     const opens = opensOf(r);
     // the name passed appletProblems (one line, 40 characters at most); the reply shows it to an AI, so one with
     // anything invisible in it is left out, as the app refuses it
-    const name = String((r.metadata!.applet as { name: string }).name);
+    const name = String((r.metadata as { name: string }).name);
     if (opens.length && !HIDDEN.test(name)) out.push({ id: r.id, name: name.trim(), opens });
   }
   return out;

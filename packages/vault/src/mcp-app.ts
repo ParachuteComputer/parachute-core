@@ -25,7 +25,7 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import type { McpToolDef } from "../core/src/mcp.ts";
 import { getHubOrigin, getJwksOrigin, parseHubOrigins } from "./hub-jwt.ts";
-import { APPROVAL_FOLDER, APPROVAL_TAG, FOLDER_READ, MAX_FILES, approvedCode, codeHash, codeKindOf, componentImports, compositeHash, fileModule, fileName, filesFolder, filesOf, importsComponents, plainFile, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
+import { APPROVAL_FOLDER, APPROVAL_TYPE, APPLET_TYPE, FOLDER_READ, MAX_FILES, approvedCode, codeHash, codeKindOf, componentImports, compositeHash, fileModule, fileName, filesFolder, filesOf, importsComponents, plainFile, soundOnce, type ApprovalContent } from "./applet-approvals.ts";
 import { looksLikeJwt } from "./hub-jwt.ts";
 import { READ, type McpToolAnnotations } from "../core/src/mcp-annotations.ts";
 import { mcpToolErrorLine } from "../core/src/mcp-error-log.ts";
@@ -183,15 +183,18 @@ export async function approvedApplets(tools: readonly McpToolDef[], vaultName: s
   const query = tools.find((t) => t.name === "query-records");
   if (!query || trusted.size === 0) return [];
   const [applets, approvals] = await Promise.all([
-    all(query, { tag: "applet", include_body: true }),
-    all(query, { path_prefix: APPROVAL_FOLDER, tag: APPROVAL_TAG }),
+    all(query, { type: APPLET_TYPE, include_body: true }),
+    all(query, { path_prefix: APPROVAL_FOLDER, type: APPROVAL_TYPE }),
   ]);
-  const events = approvals.map((r) => r.fields?.approval).filter((e) => e && typeof e === "object");
+  // Schema 34 (T-643): an approval's signed event is its `event` field; an applet's manifest keys are flat in
+  // `fields`, its id named `slug`.
+  const events = approvals.map((r) => r.fields?.event).filter((e) => e && typeof e === "object");
   const sound = soundOnce();
   const out: ApprovedApplet[] = [];
   const ids = new Set<string>();
   for (const r of applets.sort((a, b) => String(a.path).localeCompare(String(b.path)))) {
-    const m = r.fields?.applet as { id?: unknown; name?: unknown; glyph?: unknown } | undefined;
+    const f = r.fields as { slug?: unknown; name?: unknown; glyph?: unknown } | undefined;
+    const m = f ? { id: f.slug, name: f.name, glyph: f.glyph } : undefined;
     const kind = codeKindOf(r.extension);
     if (!r.id || !r.path || !m || typeof m.id !== "string" || !ID.test(m.id) || m.id.length > 40 || typeof m.name !== "string" || !m.name.trim()) continue;
     if (!kind || typeof r.body !== "string" || importsComponents(r.body) || ids.has(m.id)) continue;

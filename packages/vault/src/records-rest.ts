@@ -8,9 +8,9 @@
  * rules are applied (`?type=`, a type's name refused in `tags`), and the twin handler answers.
  */
 import { recordsAnswerOut, recordsBodyIn, recordsQueryIn, type RecordsRefusal, type RecordsRoute } from "../core/src/rest-records.ts";
-import { foldTypeFilter, refuseTypesInTags, tagKinds } from "../core/src/tag-kind.ts";
+import { foldTypeFilter, refuseTypesInTags } from "../core/src/tag-kind.ts";
 import type { Store } from "../core/src/types.ts";
-import { headOf, withValidators, type TagScopeCtx } from "./routes.ts";
+import { headOf, TYPES_SPACE_REQUESTS, withValidators, type TagScopeCtx } from "./routes.ts";
 import { tagVisibleInScope } from "./tag-scope.ts";
 
 const refusal = (r: RecordsRefusal) => Response.json(r.body, { status: r.status });
@@ -45,32 +45,37 @@ export async function handleRecordsRest(
   const query = recordsQueryIn(route.kind, url.searchParams);
   if (!(query instanceof URLSearchParams)) return refusal(query);
 
-  // ?type= on the list: query-records' `type` (a type and its subtypes; with ?tag, records carrying all of them;
-  // a plain tag refused with the fix). Empty, it is no filter at all.
-  if (route.kind === "records") {
+
+  // ?type= / ?exclude_type= on the list: validated via foldTypeFilter (matching ANY listed type, refusing plain tags
+  // and absent old plain names, translating legacy `parachute-*` with warning) and forwarded directly to `QueryOpts.types`.
+  let legacyTypeWarnings: unknown[] = [];
+  if (route.kind === "records" && req.method === "GET" && route.twin === "/notes") {
     const types = query.getAll("type").flatMap((v) => v.split(",")).map((t) => t.trim()).filter(Boolean);
+    const excludeTypes = query.getAll("exclude_type").flatMap((v) => v.split(",")).map((t) => t.trim()).filter(Boolean);
     query.delete("type");
-    if (types.length && req.method === "GET" && route.twin === "/notes") {
-      const params: Record<string, unknown> = { type: types };
-      const tag = query.getAll("tag").flatMap((v) => v.split(",")).filter(Boolean);
-      if (tag.length) params.tag = tag;
-      if (query.has("tag_match")) params.tag_match = query.get("tag_match");
+    query.delete("exclude_type");
+    if (types.length || excludeTypes.length) {
+      const params: Record<string, unknown> = {};
+      if (types.length) params.type = types;
+      if (excludeTypes.length) params.exclude_type = excludeTypes;
       if (query.has("expand")) params.expand = query.get("expand");
-      let folded: { tag: string[]; tag_match: string };
+      let folded: Record<string, unknown>;
       try {
-        folded = foldTypeFilter(store.db, params, visible) as { tag: string[]; tag_match: string };
+        folded = foldTypeFilter(store.db, params, visible);
       } catch (err) {
         const r = kindRefusal(err);
         if (r) return r;
         throw err;
       }
-      // Full-text search filters tags as "any of them": a type with a tag and a search would quietly widen.
-      if ((query.get("search") ?? "") !== "" && folded.tag_match === "all" && folded.tag.length > 1) {
-        return Response.json({ error: "type with tag and search isn't one query yet: drop the tag, or search inside the type and filter", error_type: "invalid_query", field: "type" }, { status: 422 });
+      if (Array.isArray(folded._types) && (folded._types as string[]).length > 0) {
+        query.set("type", (folded._types as string[]).join(","));
       }
-      for (const k of ["tag", "tag_match", "expand"]) query.delete(k);
-      query.set("tag", folded.tag.join(","));
-      query.set("tag_match", folded.tag_match);
+      if (Array.isArray(folded._excludeTypes) && (folded._excludeTypes as string[]).length > 0) {
+        query.set("exclude_type", (folded._excludeTypes as string[]).join(","));
+      }
+      if (Array.isArray(folded._legacyWarnings) && folded._legacyWarnings.length > 0) {
+        legacyTypeWarnings = folded._legacyWarnings;
+      }
     }
   }
   twinUrl.search = query.toString();
@@ -114,26 +119,22 @@ export async function handleRecordsRest(
     }
   }
 
-  const res = await run(new Request(twinUrl.toString(), { method: req.method, headers, body }));
+  const twin = new Request(twinUrl.toString(), { method: req.method, headers, body });
+  // Schema 34: `/api/types` answers types only. Marked on the request object, not in the query, so a client
+  // calling `/api/tags?…` can't switch spaces.
+  if (route.kind === "types") TYPES_SPACE_REQUESTS.add(twin);
+  const res = await run(twin);
   if (!(res.headers.get("content-type") ?? "").includes("application/json")) return res;
   const answer = await res.json();
-  const out = route.kind === "records" ? recordsAnswerOut(req.method, answer) : res.ok && req.method === "GET" ? withKinds(store, answer) : answer;
+  // Schema 34: `/api/types` returns types without the retired `kind` column.
+  const out = route.kind === "records" ? recordsAnswerOut(req.method, answer) : answer;
   const h = new Headers(res.headers);
+  if (legacyTypeWarnings.length > 0 && !h.has("X-Parachute-Warnings")) {
+    h.set("X-Parachute-Warnings", encodeURIComponent(JSON.stringify(legacyTypeWarnings)));
+  }
   h.delete("content-length");
   h.delete("etag"); // the twin's validators describe its note-worded bytes; this answer is in record words
   h.delete("last-modified");
   const answer2 = new Response(JSON.stringify(out), { status: res.status, statusText: res.statusText, headers: h });
   return route.kind === "records" && req.method === "GET" && /^\/notes\/[^/]+$/.test(route.twin) ? withValidators(answer2) : answer2;
-}
-
-/** `/api/types` rows say their kind, as MCP list-types does (`/api/tags` rows don't, and keep their 0.8 shape). */
-function withKinds(store: Store, answer: unknown): unknown {
-  let kinds: Map<string, string> | null = null;
-  const kindOf = (name: string) => (kinds ??= tagKinds(store.db)).get(name) ?? "tag";
-  const row = (r: unknown) => {
-    if (!r || typeof r !== "object" || typeof (r as { name?: unknown }).name !== "string") return r;
-    const { name, ...rest } = r as { name: string } & Record<string, unknown>;
-    return { name, kind: kindOf(name), ...rest };
-  };
-  return Array.isArray(answer) ? answer.map(row) : row(answer);
 }

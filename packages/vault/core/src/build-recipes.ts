@@ -47,7 +47,7 @@ choosing one never locks them in.
 | | A live page | An applet |
 |---|---|---|
 | Lives | in this chat app (an artifact) | in the Parachute app: phone, computer, browser |
-| Is | one HTML page the chat app keeps | one record in the vault, tagged \`applet\`, with its code in its body |
+| Is | one HTML page the chat app keeps | one record in the vault, of type \`parachute/applet\`, with its code in its body |
 | You make it with | the chat app's own page or artifact tool | \`create-record\`; you change it with \`update-record\` |
 | It reads and writes through | this connector's tools, on each viewer's own connection | the app's kit, only in the folders it asks for |
 | It runs | when opened | after the person taps Allow on its card in the app; a change asks again |
@@ -210,16 +210,14 @@ export default function Tasks() {
 export const APPLET_EXAMPLE = {
   path: "Applets/Tasks",
   extension: "tsx",
-  tags: ["applet"],
+  types: ["parachute/applet"],
   fields: {
-    applet: {
-      contract: 2,
-      id: "tasks",
-      name: "Tasks",
-      glyph: "✓",
-      note: "what's open, a line to add one, a tap to tick one done",
-      access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["read", "create", "update"] }] }],
-    },
+    contract: 2,
+    slug: "tasks",
+    name: "Tasks",
+    glyph: "✓",
+    note: "what's open, a line to add one, a tap to tick one done",
+    access: [{ vault: "here", allow: [{ path: "Tasks/", verbs: ["read", "create", "update"] }] }],
     opens: [{ type: "task", path: "Tasks/" }],
   },
   body: APPLET_EXAMPLE_CODE,
@@ -302,16 +300,16 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 |---|---|
 | \`path\` | \`Applets/<Name>\` |
 | \`extension\` | \`"tsx"\`. Without it the record is a markdown note and never runs. |
-| \`tags\` | \`["applet"]\`: the tag is what makes it an applet |
-| \`fields.applet\` | the manifest: its id, its name and the folders it may use |
+| \`types\` | \`["parachute/applet"]\`: the type is what makes it an applet |
+| \`fields\` | the manifest: its slug, its name and the folders it may use |
 | \`body\` | the code: one TSX module whose default export is a React component |
 
-## The manifest (\`fields.applet\`)
+## The manifest (\`fields\`)
 
 \`\`\`json
 {
   "contract": 2,
-  "id": "tasks",
+  "slug": "tasks",
   "name": "Tasks",
   "glyph": "✓",
   "note": "what's open, a tap to tick one done",
@@ -319,13 +317,13 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 }
 \`\`\`
 
-- \`contract\` is always \`2\`. \`id\` is short kebab-case (\`a-z\`, \`0-9\`, \`-\`), unique in the vault. \`name\` is one
+- \`contract\` is always \`2\`. \`slug\` is short kebab-case (\`a-z\`, \`0-9\`, \`-\`), unique among the vault's applets: a taken one is refused (\`applet_id_taken\`, field \`metadata.slug\`). \`name\` is one
   line, 40 characters at most. \`glyph\` (one character) and \`note\` (120 characters at most) are optional.
 - \`access\` is what it may touch: one entry, \`vault\` always \`"here"\`, and up to 8 folders (each ends in \`/\`) with
   any of \`read\`, \`create\`, \`update\`. There is no \`delete\`. Ask for the least that works: every line is on the
   card the person reads. An applet that uses no folder leaves \`access\` out.
-- The only other keys are \`screens\`, \`search\` and \`reach\` (in the full guide, under "More"). **Any key the app doesn't know
-  refuses the whole applet**: no \`description\`, \`version\`, \`permissions\` or \`icon\`.
+- The other keys are \`opens\`, \`screens\`, \`search\`, \`reach\` and a few more (under "More", and in the full guide).
+  **A key the type doesn't know is refused**: no \`description\`, \`version\`, \`permissions\` or \`icon\`.
 
 ## The code (\`body\`)
 
@@ -337,7 +335,7 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 - Write with \`vault.createRecord({ path, body, types?, tags?, fields? })\` and
   \`vault.updateRecord(id, { if_updated_at: record.updatedAt, fields?, body? })\`. \`if_updated_at\` is required. A
   rejection with \`status: 409\` means it changed elsewhere: read again.
-- A record the applet adds gets its type from \`fields.opens\` (under "More"), not from the write: \`types\` or \`tags\`
+- A record the applet adds gets its type from \`opens\` (under "More"), not from the write: \`types\` or \`tags\`
   that \`opens\` doesn't name for that folder are refused (\`status: 403\`), so leave them out or name them there.
 - A record's name is the last part of its \`path\`; there is no \`title\`.
 - An applet never deletes, never changes another applet or any code record, and reaches nothing outside its folders.
@@ -365,9 +363,9 @@ and the rest), with its props: ${links.parts}. A part or prop that isn't there d
 ## Your own parts, and big applets
 
 - **A part of your own, used in one applet:** a small component in the same file, on the theme's variables (below).
-- **The same part in a second applet:** make it a component, a record of its own tagged \`component\`
-  (\`fields.component: { contract: 1, id, name, glyph? }\`, its code in \`body\`, extension \`tsx\`), in the same vault as
-  the applets that use it. An applet imports it by its id, as it imports a part: \`import SeedOrder from
+- **The same part in a second applet:** make it a component, a record of its own, of type \`parachute/component\`
+  (\`fields: { contract: 1, slug, name, glyph? }\`, its code in \`body\`, extension \`tsx\`), in the same vault as
+  the applets that use it. An applet imports it by its slug, as it imports a part: \`import SeedOrder from
   "component:seed-order"\`. The app shows the person their own components on its Parts page, each with that line. A
   component imports no other component.
 - **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Applets/Reading\`); its files
@@ -402,15 +400,16 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
 
 ## Changing one
 
-1. Find it: \`query-records { tag: "applet", include_fields: true }\`. Read it:
+1. Find it: \`query-records { type: "parachute/applet", include_fields: true }\`. Read it:
    \`query-records { id: "<its id>", include_body: true }\`, or only the part you need: \`{ id, find: "<a name>" }\`
    lists the lines holding it and \`{ id, lines: { from, to } }\` reads them, numbered. Change the code that is there;
    don't start over.
 2. The code: \`update-record { id, if_updated_at: <its updatedAt>, body_edit: [{ old_text, new_text }, …] }\` for small
    changes (several in one call; \`{ from, to, text }\` replaces those lines using \`if_body_rev\` from the lines/find read;
    the reply shows the changed lines and new \`body_rev\`), or \`body\` for the whole file.
-3. The manifest: \`fields\` merge one level deep, so send the **whole** \`applet\` object every time:
-   \`fields: { applet: { …all of it… } }\`. A key you leave out is gone, and the applet with it.
+3. The manifest: \`fields\` merge at any depth (JSON Merge Patch), so send only what changes:
+   \`fields: { note: "new words" }\`. \`null\` removes a key. A list (\`access\`, \`opens\`) is replaced whole, or
+   changed by key with \`{ add: [...], remove: [...] }\`. \`replace_fields: true\` replaces every field: then send them all.
 4. Tell the person what changed, and that the app will show its card again before the new version runs: changed
    code, or a new ask, always needs their Allow. Say so when a change widens \`access\`. Give them the reply's
    \`link\` again.
@@ -422,9 +421,9 @@ Leave alone what isn't yours to change: the person's approvals (\`Parachute/Appr
 
 - Every part, with when to use it, its props and an example: ${links.parts}. Three whole applets (a list you add
   to and tick, a dashboard with a drawer, a form that logs records): ${links.examples}.
-- \`fields.opens: [{ "type": "task", "path": "Tasks/" }]\`: records the applet adds in that folder get that type, and
+- \`opens: [{ "type": "task", "path": "Tasks/" }]\`: records the applet adds in that folder get that type, and
   one tapped elsewhere in the app opens in this applet. The card says both.
-- Asks of the app (\`fields.app\`: \`open\`, \`links\`, \`save\`, \`attach\`, \`storage\`), several screens, search,
+- Asks of the app (\`app\`: \`open\`, \`links\`, \`save\`, \`attach\`, \`storage\`), several screens, search,
   voice notes, saved state and every part of the kit are in the app's own guide:
   https://github.com/ParachuteComputer/parachute/blob/main/docs/WRITE-AN-APPLET.md
 `;
@@ -567,31 +566,29 @@ export default function Runs() {
 export const PROJECTS_EXAMPLE = {
   "path": "Applets/Projects",
   "extension": "tsx",
-  "tags": [
-    "applet"
+  "types": [
+    "parachute/applet"
   ],
   "fields": {
-    "applet": {
-      "contract": 2,
-      "id": "projects",
-      "name": "Projects",
-      "glyph": "\u25a6",
-      "note": "three figures, then every project by stage; tap one to change it",
-      "access": [
-        {
-          "vault": "here",
-          "allow": [
-            {
-              "path": "Projects/",
-              "verbs": [
-                "read",
-                "update"
-              ]
-            }
-          ]
-        }
-      ]
-    },
+    "contract": 2,
+    "slug": "projects",
+    "name": "Projects",
+    "glyph": "\u25a6",
+    "note": "three figures, then every project by stage; tap one to change it",
+    "access": [
+      {
+        "vault": "here",
+        "allow": [
+          {
+            "path": "Projects/",
+            "verbs": [
+              "read",
+              "update"
+            ]
+          }
+        ]
+      }
+    ],
     "needs": 12
   },
   body: PROJECTS_EXAMPLE_CODE
@@ -600,31 +597,29 @@ export const PROJECTS_EXAMPLE = {
 export const RUNS_EXAMPLE = {
   "path": "Applets/Runs",
   "extension": "tsx",
-  "tags": [
-    "applet"
+  "types": [
+    "parachute/applet"
   ],
   "fields": {
-    "applet": {
-      "contract": 2,
-      "id": "runs",
-      "name": "Runs",
-      "glyph": "\u2197",
-      "note": "log a run; the last ten and this month's distance",
-      "access": [
-        {
-          "vault": "here",
-          "allow": [
-            {
-              "path": "Runs/",
-              "verbs": [
-                "read",
-                "create"
-              ]
-            }
-          ]
-        }
-      ]
-    },
+    "contract": 2,
+    "slug": "runs",
+    "name": "Runs",
+    "glyph": "\u2197",
+    "note": "log a run; the last ten and this month's distance",
+    "access": [
+      {
+        "vault": "here",
+        "allow": [
+          {
+            "path": "Runs/",
+            "verbs": [
+              "read",
+              "create"
+            ]
+          }
+        ]
+      }
+    ],
     "opens": [
       {
         "type": "run",

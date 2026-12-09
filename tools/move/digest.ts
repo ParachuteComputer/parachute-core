@@ -186,7 +186,11 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
   const d = new Database(dbFile, { readonly: true });
   try {
     const tagsOf = new Map<string, string[]>();
-    for (const r of d.query("SELECT note_id, tag_name FROM note_tags").all() as Array<{ note_id: string; tag_name: string }>) {
+    // Schema 34 (T-643): a record's types are in record_types, beside its plain tags in note_tags; the note door
+    // lists both in `tags`, so the digest does too.
+    const hasTypes = (d.query("SELECT name FROM sqlite_master WHERE type='table' AND name='types'").all() as unknown[]).length > 0;
+    const memberships = `SELECT note_id, tag_name FROM note_tags${hasTypes ? " UNION ALL SELECT note_id, type_name AS tag_name FROM record_types" : ""}`;
+    for (const r of d.query(memberships).all() as Array<{ note_id: string; tag_name: string }>) {
       (tagsOf.get(r.note_id) ?? tagsOf.set(r.note_id, []).get(r.note_id)!).push(r.tag_name);
     }
     const notes = d.query("SELECT id, path, extension, content, metadata, created_at, updated_at, created_by, created_via FROM notes").all() as any[];
@@ -207,7 +211,15 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
     });
     const attMeta = attRows.filter((a) => metaOf(a.metadata) !== null).map((a) => JSON.stringify([a.note_id, a.path, metaOf(a.metadata)]));
     const hasKind = (d.query("PRAGMA table_info(tags)").all() as Array<{ name: string }>).some((c) => c.name === "kind");
-    const tagTable = d.query(`SELECT name, description, fields, relationships, parent_names${hasKind ? ", kind" : ""} FROM tags`).all() as any[];
+    // Schema 34: types (a person's own; the built-in definitions come from the registry, not the vault's data) and
+    // plain tags are two tables.
+    const tagTable = (hasTypes
+      ? d.query(
+          "SELECT name, description, fields, relationships, parents AS parent_names, 'type' AS kind FROM types WHERE origin != 'builtin' " +
+            "UNION ALL SELECT name, description, NULL AS fields, NULL AS relationships, NULL AS parent_names, 'tag' AS kind FROM tags",
+        )
+      : d.query(`SELECT name, description, fields, relationships, parent_names${hasKind ? ", kind" : ""} FROM tags`)
+    ).all() as any[];
     const tagRows = tagTable.map((t) => tagLine(t.name, [t.description, t.fields, t.relationships, t.parent_names])).filter((l): l is string => l !== null);
     const bareTypes = tagTable.filter((t) => t.kind === "type" && empty(metaOf(t.fields)) && empty(metaOf(t.parent_names))).map((t) => String(t.name));
     const hasVersions = (d.query("SELECT name FROM sqlite_master WHERE type='table' AND name='note_versions'").all() as unknown[]).length > 0;
@@ -239,7 +251,7 @@ export async function digestOverRest(get: (path: string) => Promise<Response>, v
   const notes: any[] = [];
   const PAGE = 200;
   for (let off = 0; ; off += PAGE) {
-    const r = await get(`/api/notes?include_content=true&include_links=true&include_attachments=true&sort=asc&limit=${PAGE}&offset=${off}`);
+    const r = await get(`/api/notes?include_hidden=true&include_content=true&include_links=true&include_attachments=true&sort=asc&limit=${PAGE}&offset=${off}`);
     if (!r.ok) throw new Error(`digest: reading notes gave ${r.status}`);
     const page = (await r.json()) as any[];
     notes.push(...page);
@@ -278,7 +290,16 @@ export async function digestOverRest(get: (path: string) => Promise<Response>, v
   const description = ((await info.json()) as { description?: string | null }).description ?? null;
   const tagsRes = await get("/api/tags?include_schema=true");
   if (!tagsRes.ok) throw new Error(`digest: reading types gave ${tagsRes.status}`);
-  const tagTable = (await tagsRes.json()) as any[];
+  let tagTable = (await tagsRes.json()) as any[];
+  // Schema 34 (T-643): /api/tags holds plain tags only (rows without `kind`); the types are at /api/types, hidden ones
+  // included, less the built-in definitions (the registry's, not the vault's data). Before, /api/tags held both.
+  if (tagTable.every((t) => t.kind === undefined)) {
+    const typesRes = await get("/api/types?include_schema=true&include_hidden=true");
+    if (typesRes.ok) {
+      const types = ((await typesRes.json()) as any[]).filter((t) => t.origin !== "builtin").map((t) => ({ ...t, kind: "type" }));
+      tagTable = [...types, ...tagTable.map((t) => ({ ...t, kind: "tag" }))];
+    }
+  }
   const tagRows = tagTable.map((t) => tagLine(t.name, [t.description, t.fields, t.relationships, t.parent_names])).filter((l): l is string => l !== null);
   const bareTypes = tagTable.filter((t) => t.kind === "type" && empty(metaOf(t.fields)) && empty(metaOf(t.parent_names))).map((t) => String(t.name));
   return pack({

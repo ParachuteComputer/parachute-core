@@ -72,7 +72,7 @@ describe.skipIf(!is09)("docs: where the fix is, for this version", () => {
       const applet = await read("build/make-an-applet");
       expect(applet).toMatch(/"contract": 2/);
       expect(applet).toMatch(/create-record/);
-      expect(applet).toMatch(/"applet"/);
+      expect(applet).toMatch(/"parachute\/applet"/);
       expect(applet).toMatch(/Allow/);
     } finally {
       await c.close();

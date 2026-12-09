@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parseShellClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -114,6 +114,7 @@ function tryServerWideAuth(
     // label for cross-container hub→vault and CLI operator writes.
     actor: "operator",
     via: "operator",
+    shell: true,
   };
 }
 
@@ -211,6 +212,11 @@ export interface AuthResult {
    * lowercase SHA-256 hex digest (hide all skills unless live `skillsRev` matches). Null/undefined = unpinned.
    */
   skills_pin?: string | null;
+  /**
+   * Schema 34 (T-643 §6.2): true when the hub stamped `shell: true` on this token (Parachute's own pre-registered
+   * shell client) or for the operator channel. False/undefined for AI connectors, app keys, and legacy keys.
+   */
+  shell?: boolean;
 }
 
 /**
@@ -436,7 +442,7 @@ function underGrant(auth: AuthResult, vaultName: string): AuthResult | { error: 
   const reach = grantReach(g);
   const levels = reach.write ? ["read", "write"] : ["read"];
   const scopes = auth.scopes.filter((s) => levels.some((l) => s === `vault:${vaultName}:${l}`));
-  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types };
+  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types, shell: false };
 }
 
 async function authenticateVaultCredential(
@@ -833,6 +839,7 @@ async function authenticateHubJwt(
     // a present-but-malformed claim: a stamp the vault can't read must not become a generic one.
     const payload = decodeJwt(token) as Record<string, unknown>;
     const key = parseKeyClaim(payload);
+    const shell = parseShellClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
     // T-576 (P2-1): a member may not shape the vault, and the member checks run for callers without admin, so a
     // token that is both would skip them. The hub never signs one (users.ts vaultVerbsForRole, jwt-sign.ts); a token
@@ -880,6 +887,7 @@ async function authenticateHubJwt(
       acts_for: actsFor,
       grant,
       skills_pin,
+      shell: shell && scoped_tags === null && grant === null,
     };
   } catch (err) {
     if (err instanceof MalformedSkillsPinError) {

@@ -19,8 +19,9 @@
  * writer: types sit above every tag scope, so a scoped writer's types stay the admin's to define.
  */
 import type { Database } from "bun:sqlite";
-import { getTagRecord, listTagSchemas, type TagFieldSchema } from "./tag-schemas.js";
+import { getTypeRecord, listTagSchemas, type TagFieldSchema } from "./tag-schemas.js";
 import { hasSkillType } from "./skills.js";
+import { isBuiltinType } from "./builtin-types.js";
 import { reservedType } from "./app-links.js";
 
 /** How many of the type's records are read (newest first). A new type has one or a few. */
@@ -50,10 +51,9 @@ function fits(k: Kind, type: string, values: unknown[]): boolean {
 
 /** Is `name` a type whose fields the vault may declare from its records? */
 export function declaresFromRecords(db: Database, name: string): boolean {
-  // `guide` and names under it, as type-write.ts reservedName reads them (T-576 review: `guide/x` was missed).
-  if (!name || name.startsWith("_") || hasSkillType([name]) || reservedType(name) || /^guide(?:\/|$)/i.test(name)) return false;
-  const t = getTagRecord(db, name);
-  return !!t && t.kind === "type" && Object.keys(t.fields ?? {}).length === 0;
+  if (!name || name.startsWith("_") || hasSkillType([name]) || isBuiltinType(name) || reservedType(name) || /^guide(?:\/|$)/i.test(name)) return false;
+  const t = getTypeRecord(db, name);
+  return !!t && t.origin === "user" && Object.keys(t.fields ?? {}).length === 0;
 }
 
 /**
@@ -77,7 +77,7 @@ export const OWN_RECORD =
 export function fieldsFromRecords(db: Database, name: string, writer?: { by: string | null } | null): Record<string, TagFieldSchema> {
   // The newest records first, then whose they are: the check reads each one's kept versions, so it runs over the
   // sample, never over every record of the type.
-  const newest = "SELECT n.id AS id, n.metadata AS metadata, n.created_by AS created_by, n.last_updated_by AS last_updated_by FROM notes n JOIN note_tags nt ON nt.note_id = n.id WHERE nt.tag_name = ?1 ORDER BY n.created_at DESC LIMIT ?3";
+  const newest = "SELECT n.id AS id, n.metadata AS metadata, n.created_by AS created_by, n.last_updated_by AS last_updated_by FROM notes n JOIN record_names rn ON rn.note_id = n.id WHERE rn.name = ?1 ORDER BY n.created_at DESC LIMIT ?3";
   const rows = db
     .prepare(writer ? `SELECT n.metadata AS metadata FROM (${newest}) n WHERE ${OWN_RECORD}` : newest)
     .all(name, writer?.by ?? null, SAMPLE) as { metadata: string | null }[];

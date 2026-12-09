@@ -687,7 +687,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_lines` | 400 | `field: "lines"` | A read's `lines` isn't `from-to` (REST) / `{from, to}` (MCP) with line numbers from 1. |
 | `invalid_state_transition` | 400 | `field: "state_transition.field"` | `state_transition.field` must be a non-empty string. |
 
-### Tag schema (`update-tag` / `PUT /api/tags/{name}`)
+### Tag schema (`update-tag` / `PUT /api/types/{name}`; `PUT /api/tags/{name}` before schema 34)
 
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
@@ -1003,14 +1003,16 @@ A person's own field names are never renamed (a field called `content` stays `co
 - **`GET /api/records?type=<name>`** — records of that type and its subtypes (`event` finds `event/meeting`); several
   types match any of them (`&tag_match=all`: all of them); with `?tag=`, records carrying all of them. A plain tag's name is refused with the fix
   (`422 tag_kind`, use `?tag=`). An empty `?type=` is no filter.
-- **`GET /api/types`** — every type and tag with its `kind` (`"type"` or `"tag"`), `count` and `expanded_count`, as
-  MCP `list-types`; `?include_schema=true` adds each one's fields and parents. **`GET /api/types/{name}`** (or
+- **`GET /api/types`** — every type (schema 34: types only, no `kind`; built-in `parachute/*` types only with
+  `?include_hidden=true`) with its `count` and `expanded_count`, as MCP `list-types`; `?include_schema=true` adds
+  each one's fields and parents. **`GET /api/types/{name}`** (or
   `?name=`) — one in full, as `list-types {name}`. **`PUT` / `DELETE /api/types/{name}`**, `POST /api/types/merge`
   and `POST /api/types/{name}/rename` are `/api/tags`' writes under the new name, and need `vault:admin`, with one
   exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and widen any type
   (a field, values added to a field's list, a description it lacks, a plain tag in use made a type), as MCP
-  `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}` stays admin.
-  `/api/tags` keeps its 0.8 shape (no `kind`) through 0.9.
+  `manage-types` may (`contracts/write-defines-types.md`). Built-in `parachute/*` types refuse every write
+  (`builtin_type_locked`), admin and `force` included. Since schema 34, `/api/tags` lists plain tags only: a `PUT`
+  with `fields`, or a read of a type's name, answers `422 use_types_endpoint` with the `/api/types/{name}` fix.
 
 **`/api/notes` is leaving.** It answers as before through 0.9, and every answer (success or error) carries
 `Deprecation: true` and `Link: </vault/{name}/api/records/...>; rel="successor-version"`. Each `/api/notes` route's

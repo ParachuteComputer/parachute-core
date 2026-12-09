@@ -313,7 +313,7 @@ ${DOCS_REF}`,
 - Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${LINK_LINE} ${DOCS_REF}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
-  "list-types": "Every type and tag with its `kind` and counts (`count` exact, `expanded_count` with subtypes). `name` gives one in full (fields, parents); `include_schema: true` gives all of them.",
+  "list-types": "Types with counts (`count` exact, `expanded_count` with subtypes) and `also: {tags, hidden}`. `name` gives one in full; `include_schema: true` all; `builtin: true` built-ins; `hidden: true` your hidden types.",
 };
 
 /** A deprecated note-named tool's description: one line, as #21's other aliases have (with API docs URL on read/write aliases, T-573). */
@@ -378,7 +378,11 @@ export function addRecordTools<T extends RecordToolDef>(tools: T[], onUse?: OnUs
       execute: async (params: Record<string, unknown>) => {
         onUse?.(name, "new");
         const renamed = paramsIn(name, params ?? {}, onUse); // its own refusals are already in record words
-        const translated = name === "update-record" ? leanEditReply(renamed) : renamed;
+        const translated = name === "update-record"
+          ? leanEditReply(renamed)
+          : name === "list-types"
+            ? { ...renamed, _list_types: true }
+            : renamed;
         let result: unknown;
         try {
           await check?.(name, translated);

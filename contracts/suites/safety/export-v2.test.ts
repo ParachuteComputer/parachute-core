@@ -4,7 +4,8 @@
 // non-ASCII letter; a list inside a list or `{}` inside a list; U+2028 or U+2029 in a string; a CRLF body. Format 2
 // carries all four, writes a record's fields flat (Obsidian properties), keeps Parachute's own keys under one
 // `parachute:` block, writes `tags:` as a plain list, and files a body-less typed record under `<type>/<YYYY-MM>/`.
-// Format 1 stays the default and the importer reads both.
+// Format 1 was the default until schema 34 (T-643), which made format 3 the default; format 1 and 2 are still written
+// when asked for (`--format 1`, `--format 2`), and the importer reads all three.
 //
 // Checked here, on the real CLI: the file layout and the flat frontmatter; an import into an empty vault gives the same
 // vault by digest (tools/move/digest.ts, read from the box's SQLite file, over this run's notes and types); and a
@@ -15,7 +16,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import { join } from "node:path";
 import { digestFromBox, sha, type Digest, SECTIONS } from "../../../tools/move/digest.ts";
 import { cli, freePort, newHome } from "../candidate-lib.ts";
-import { must, operator, runId, safeFetch, services } from "../lib.ts";
+import { must, operator, putType, runId, safeFetch, services } from "../lib.ts";
 
 const s = services();
 const R = runId("v2").replace(/-/g, "");
@@ -40,7 +41,7 @@ const run = async (home: string, args: string[], vault = true) => {
   must(r.code === 0, `parachute-vault ${args.join(" ")} exited ${r.code}: ${r.stderr.slice(-400)}`);
   return r;
 };
-const exp = (home: string, vault: string, dir: string, format: 1 | 2) => run(home, ["export", dir, "--vault", vault, ...(format === 2 ? ["--format", "2"] : [])]);
+const exp = (home: string, vault: string, dir: string, format: 1 | 2) => run(home, ["export", dir, "--vault", vault, "--format", String(format)]);
 
 const files = (dir: string, sub = ""): string[] =>
   readdirSync(join(dir, sub)).flatMap((e) => {
@@ -80,8 +81,8 @@ let v2Dir: string;
 let source: Record<string, string>;
 beforeAll(async () => {
   const op = operator();
-  const put = await op.put(`/tags/${TYPE}`, { fields: { status: { type: "string" } } });
-  must(put.status < 300, `setup: type gave ${put.status}`);
+  const put = await putType(op, TYPE, { fields: { status: { type: "string" } } });
+  must(put.status < 300, `setup: type gave ${put.status}: ${JSON.stringify(put.body)}`);
   const mk = async (key: string, body: Record<string, unknown>) => {
     const r = await op.post("/notes", body);
     must(r.status === 201, `setup: ${key} gave ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
@@ -124,9 +125,12 @@ describe("the fixture holds the four things format 1 cannot carry", () => {
 });
 
 describe("--format 2: what is written", () => {
-  test("the manifest says format 2, and format 1 is still the default", () => {
+  test("the manifest says format 2, --format 1 still writes format 1, and the default is format 3", async () => {
     expect(readFileSync(join(v2Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 2$/m);
     expect(readFileSync(join(v1Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 1$/m);
+    const v3Dir = join(SCRATCH, "default");
+    await run(s.home, ["export", v3Dir, "--vault", s.vaultName]);
+    expect(readFileSync(join(v3Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 3$/m);
     expect(readFileSync(join(v1Dir, `${R}/reserved.md`), "utf8")).toContain("\nmetadata:\n");
   });
 
@@ -182,7 +186,7 @@ describe("--format 2: what the CLI refuses", () => {
     const again = await cli(s.home, ["export", v2Dir, "--vault", s.vaultName, "--format", "2"], { vault: true });
     expect(again.code).not.toBe(0);
     expect(again.stderr).toContain("already holds an export");
-    const bad = await cli(s.home, ["export", join(SCRATCH, "bad"), "--vault", s.vaultName, "--format", "3"], { vault: true });
+    const bad = await cli(s.home, ["export", join(SCRATCH, "bad"), "--vault", s.vaultName, "--format", "4"], { vault: true });
     expect(bad.code).not.toBe(0);
   });
 });
@@ -222,6 +226,6 @@ describe("--format 2: what comes back", () => {
     const t = await restoreTarget("v2-future");
     const r = await cli(t.home, ["import", dir, "--vault", t.vault, "--blow-away", "--yes"], { vault: true });
     expect(r.code).not.toBe(0);
-    expect(r.stderr + r.stdout).toMatch(/format 9.*reads 1 and 2/);
+    expect(r.stderr + r.stdout).toMatch(/format 9.*reads 1, 2 and 3/);
   });
 });

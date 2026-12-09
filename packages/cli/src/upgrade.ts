@@ -256,9 +256,9 @@ export async function openCopy(home: string): Promise<number> {
     try {
       const db = getVaultStore(name).db;
       const notes = (db.query("SELECT count(*) AS n FROM notes").get() as { n: number }).n;
-      const kinds = db.query("SELECT kind, count(*) AS n FROM tags GROUP BY kind").all() as { kind: string | null; n: number }[];
-      const types = kinds.filter((k) => k.kind === "type").reduce((n, k) => n + k.n, 0);
-      report.vaults.push({ name, opens: true, notes, types, tags: kinds.reduce((n, k) => n + k.n, 0) - types, look_like_types: typeKindReport(db).look_like_types });
+      // Schema 34: types have their own table (no `kind` column on `tags`).
+      const k = typeKindReport(db);
+      report.vaults.push({ name, opens: true, notes, types: k.types, tags: k.tags, look_like_types: k.look_like_types });
     } catch (err) {
       report.vaults.push({ name, opens: false, error: oneLine(err) });
     }

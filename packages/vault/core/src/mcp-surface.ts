@@ -153,9 +153,9 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
 }
 
 const MAX_TYPE_BATCH = 500;
-const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind"] as const;
-const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "force"] as const;
-const NAME_ALIAS_ACTIONS = new Set(["update", "delete", "migrate", "rename"]);
+const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden"] as const;
+const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden", "force"] as const;
+const NAME_ALIAS_ACTIONS = new Set(["update", "promote", "delete", "migrate", "rename"]);
 
 /** Normalize `name` as an alias for `tag` on manage-types; refuse cleanly when both are provided and differ. */
 function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<string, unknown> {
@@ -343,7 +343,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
               }
             }
             const wasUndefined = typeIsUndefined(opts.db, tagName);
-            const r = await target.execute(itemRest);
+            const execRest = itemRest.kind === undefined ? { ...itemRest, kind: "type" } : itemRest;
+            const r = await target.execute(execRest);
             stampTypeCreator(opts.db, tagName, opts.writer ?? null, wasUndefined);
             results.push(r);
           }
@@ -377,6 +378,14 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           } else if (canWrite && action === "delete") {
             const problem = writeDeleteProblem(opts.db, rest.tag, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
+          } else if (canWrite && action === "promote") {
+            // Schema 34 (T-643 §2.2): owner write may promote a plain tag to a type (not a member, not scoped).
+            if (isScoped) {
+              throw Object.assign(
+                new Error(`Forbidden: ${name} {action: "promote"} is vault-wide and cannot be called by a tag-scoped key.`),
+                { error_type: "insufficient_scope" },
+              );
+            }
           } else if (canWrite && action === "migrate") {
             const problem = writeMigrateProblem(opts.db, rest.tag, rest, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
@@ -391,7 +400,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
         }
         if (typeName !== null) {
           const wasUndefined = typeIsUndefined(opts.db, typeName);
-          const result = await target.execute(rest);
+          const execRest = rest.kind === undefined ? { ...rest, kind: "type" } : rest;
+          const result = await target.execute(execRest);
           stampTypeCreator(opts.db, typeName, opts.writer ?? null, wasUndefined);
           return result;
         }

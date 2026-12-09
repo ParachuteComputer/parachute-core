@@ -42,6 +42,8 @@ import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryP
 import { refreshCompactState } from "./history-compact-state.js";
 import { tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
+import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
+import type { SchemaField } from "./schema-defaults.js";
 
 /**
  * Write-attribution context (vault#298) — the two axes of provenance threaded
@@ -101,7 +103,7 @@ export function generateId(): string {
 export function createNote(
   db: Database,
   content: string,
-  opts?: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
+  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
 ): Note {
   const id = opts?.id ?? generateId();
   const createdAt = opts?.created_at ?? new Date().toISOString();
@@ -152,6 +154,9 @@ export function createNote(
     throw err;
   }
 
+  if (opts?.types && opts.types.length > 0) {
+    typeNote(db, id, opts.types);
+  }
   if (opts?.tags && opts.tags.length > 0) {
     tagNote(db, id, opts.tags);
   }
@@ -168,11 +173,10 @@ export function getNote(db: Database, id: string): Note | null {
   return note;
 }
 
-/** Attach a note's tags, and the subset that are types (T-318 §8a). */
+/** Attach a note's `types` (from `record_types`) and `tags` (union of `record_names` for 0.8/0.9 compat; record door strips `types` out of `tags`). */
 function withTagsAndTypes(db: Database, note: Note): void {
+  note.types = getNoteTypes(db, note.id);
   note.tags = getNoteTags(db, note.id);
-  const types = typeNamesAmong(db, note.tags);
-  note.types = note.tags.filter((t) => types.has(t));
 }
 
 /**
@@ -1256,57 +1260,81 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   // Positions in `conditions` of the tag-membership clauses, so they can be re-shaped once we know whether an
   // indexed metadata equality will drive the query (see the end of the metadata block).
   const tagClauses: number[] = [];
+  const typeClauses: number[] = [];
+
+  // Schema 34 (T-643): `types` filter matches ANY of the listed types (expanding subtypes & `a/...` prefixes) against `record_types`.
+  if (opts.types && opts.types.length > 0) {
+    const typeSets: string[][] = (opts as QueryOpts & { _typesExpanded?: string[][] })._typesExpanded
+      ?? expandTypeQuerySets(db, opts.types);
+    const flat = Array.from(new Set(typeSets.flat()));
+    if (flat.length > 0) {
+      typeClauses.push(conditions.length);
+      conditions.push(`n.id IN (SELECT note_id FROM record_types WHERE type_name IN ${IN_VIA_JSON_EACH})`);
+      params.push(jsonEachParam(flat));
+    }
+  }
+
+  // Schema 34 (T-643): `excludeTypes` excludes records carrying any listed type or `a/...` prefix (e.g. `parachute` excludes all built-ins).
+  if (opts.excludeTypes && opts.excludeTypes.length > 0) {
+    const excluded = expandTypePrefixNames(db, opts.excludeTypes);
+    if (excluded.length > 0) {
+      conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ex WHERE ex.note_id = n.id AND ex.type_name IN ${IN_VIA_JSON_EACH})`);
+      params.push(jsonEachParam(excluded));
+    }
+  }
+
+  // Schema 34 (§5.2): unnamed queries leave out records carrying hidden types (`types.hidden = 1`).
+  if (opts.excludeHiddenTypes === true) {
+    conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ht JOIN types ty ON ty.name = ht.type_name WHERE ht.note_id = n.id AND ty.hidden = 1)`);
+  }
+
+  const tagSourceTable = opts.plainTagsOnly ? "note_tags" : "record_names";
+  const tagSourceCol = opts.plainTagsOnly ? "tag_name" : "name";
+
   if (opts.tags && opts.tags.length > 0) {
-    // Canonical-bare-tag guard (vault#XXX) backstop for direct-core callers
-    // that bypass BunSqliteStore.normalizeQueryTags (the store normalizes +
-    // hierarchy-expands before reaching here; this protects the raw noteOps
-    // entry point and tests). `_tagsExpanded`, when present, was already built
-    // from bare names by the store, so prefer it; otherwise strip the literal
-    // tags. No-op on already-bare input.
     const tagSets: string[][] = (opts as QueryOpts & { _tagsExpanded?: string[][] })._tagsExpanded
       ?? opts.tags.map((t) => [stripTagHash(t)]);
     const match = opts.tagMatch ?? "all";
     if (match === "any") {
-      // Flatten all expanded sets and dedupe — a note tagged with any one
-      // matches the input.
       const flat = Array.from(new Set(tagSets.flat()));
       if (flat.length > 0) {
-        // One json_each param per set, not one `?` per tag: a tag with 100+
-        // declared descendants passed Durable Object SQLite's 100-param cap.
         tagClauses.push(conditions.length);
-        conditions.push(`n.id IN (SELECT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`);
+        conditions.push(`n.id IN (SELECT note_id FROM ${tagSourceTable} WHERE ${tagSourceCol} IN ${IN_VIA_JSON_EACH})`);
         params.push(jsonEachParam(flat));
       }
     } else {
-      // "all": one membership clause per input tag, each accepting the
-      // input or any descendant.
       for (const set of tagSets) {
         if (!set || set.length === 0) continue;
         tagClauses.push(conditions.length);
-        conditions.push(`n.id IN (SELECT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`);
+        conditions.push(`n.id IN (SELECT note_id FROM ${tagSourceTable} WHERE ${tagSourceCol} IN ${IN_VIA_JSON_EACH})`);
         params.push(jsonEachParam(set));
       }
     }
   }
 
-  // Exclude tags — bare-tag guard backstop (see tags block above).
+  // Exclude tags — checks `record_names` (so excluding a tag or type works on both doors; `parachute` covers `parachute/*`).
   if (opts.excludeTags && opts.excludeTags.length > 0) {
     for (const rawTag of opts.excludeTags) {
       const tag = stripTagHash(rawTag);
       if (tag === "") continue;
-      conditions.push(`NOT EXISTS (SELECT 1 FROM note_tags ex WHERE ex.note_id = n.id AND ex.tag_name = ?)`);
-      params.push(tag);
+      if (tag === "parachute") {
+        const allBuiltins = expandTypePrefixNames(db, ["parachute"]);
+        conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ex WHERE ex.note_id = n.id AND ex.type_name IN ${IN_VIA_JSON_EACH})`);
+        params.push(jsonEachParam(allBuiltins));
+      } else {
+        conditions.push(`NOT EXISTS (SELECT 1 FROM record_names ex WHERE ex.note_id = n.id AND ex.name = ?)`);
+        params.push(tag);
+      }
     }
   }
 
-  // Presence: has_tags. When specific tags were already supplied, skip —
-  // the existing join/condition already enforces that any result has tags.
+  // Presence: has_tags. When specific tags were already supplied, skip.
   const filterByTags = Boolean(opts.tags && opts.tags.length > 0);
   if (opts.hasTags !== undefined && !filterByTags) {
     conditions.push(
       opts.hasTags
-        ? `EXISTS (SELECT 1 FROM note_tags ht WHERE ht.note_id = n.id)`
-        : `NOT EXISTS (SELECT 1 FROM note_tags ht WHERE ht.note_id = n.id)`,
+        ? `EXISTS (SELECT 1 FROM ${tagSourceTable} ht WHERE ht.note_id = n.id)`
+        : `NOT EXISTS (SELECT 1 FROM ${tagSourceTable} ht WHERE ht.note_id = n.id)`,
     );
   }
 
@@ -1524,7 +1552,10 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   // idx_note_tags_note per candidate instead. Same notes either way: both say "has a tag in this set".
   if (indexedEqualityDriver) {
     for (const i of tagClauses) {
-      conditions[i] = `EXISTS (SELECT 1 FROM note_tags tg WHERE tg.note_id = n.id AND tg.tag_name IN ${IN_VIA_JSON_EACH})`;
+      conditions[i] = `EXISTS (SELECT 1 FROM ${tagSourceTable} tg WHERE tg.note_id = n.id AND tg.${tagSourceCol} IN ${IN_VIA_JSON_EACH})`;
+    }
+    for (const i of typeClauses) {
+      conditions[i] = `EXISTS (SELECT 1 FROM record_types rt WHERE rt.note_id = n.id AND rt.type_name IN ${IN_VIA_JSON_EACH})`;
     }
   }
 
@@ -1916,13 +1947,22 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const groupByTag = spec.group_by === "tag";
+  const groupByType = groupsByTypeName(db, spec.group_by);
   const groupByFolder = spec.group_by === "folder";
   let groupExpr: string;
   let keyExpr: string | null = null;
   let fromClause: string;
   if (groupByTag) {
-    groupExpr = "nt.tag_name";
-    fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+    if (opts.plainTagsOnly) {
+      groupExpr = "nt.tag_name";
+      fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+    } else {
+      groupExpr = "rn.name";
+      fromClause = "FROM notes n JOIN record_names rn ON rn.note_id = n.id";
+    }
+  } else if (groupByType) {
+    groupExpr = "rt.type_name";
+    fromClause = "FROM notes n JOIN record_types rt ON rt.note_id = n.id";
   } else if (groupByFolder) {
     // The first part of a note's path ("House/Paint/Kitchen" → "House"). A note with no folder (no "/" past its first
     // character, or no path) collects into the null group. Folders match without regard to case, as `path_prefix`
@@ -2000,29 +2040,43 @@ function fetchNotesByIdsOrdered(db: Database, ids: string[]): Note[] {
     if (row) notes.push(rowToNote(row));
   }
   const tagsById = getNoteTagsForNotes(db, notes.map((n) => n.id));
-  const types = typeNamesAmong(db, [...new Set([...tagsById.values()].flat())]);
+  const typesById = getNoteTypesForNotes(db, notes.map((n) => n.id));
   for (const note of notes) {
     note.tags = tagsById.get(note.id) ?? [];
-    note.types = note.tags.filter((t) => types.has(t));
+    note.types = typesById.get(note.id) ?? [];
   }
   return notes;
 }
 
+/** Batched type lookup from `record_types`, sorted per note. */
+export function getNoteTypesForNotes(db: Database, noteIds: string[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  if (noteIds.length === 0) return map;
+  const ids = [...new Set(noteIds)];
+  for (const id of ids) map.set(id, []);
+  for (const chunk of chunkForInClause(ids)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db.prepare(
+      `SELECT note_id, type_name FROM record_types WHERE note_id IN (${placeholders}) ORDER BY type_name`,
+    ).all(...chunk) as { note_id: string; type_name: string }[];
+    for (const row of rows) map.get(row.note_id)!.push(row.type_name);
+  }
+  return map;
+}
+
 /**
- * Batched tag lookup: tags for many notes in one IN-list query per chunk.
- * Per-note arrays are sorted by tag_name — identical to `getNoteTags`.
- * Every requested id is present in the map (empty array when untagged).
+ * Batched name lookup across `record_names` (union of `record_types` and `note_tags`) for 0.8/0.9 compat.
+ * Every requested id is present in the map (empty array when untagged/untyped).
  */
 export function getNoteTagsForNotes(db: Database, noteIds: string[]): Map<string, string[]> {
   const map = new Map<string, string[]>();
   if (noteIds.length === 0) return map;
   const ids = [...new Set(noteIds)];
   for (const id of ids) map.set(id, []);
-  // Chunk under the DO 100-bound-param cap (see sql-in.ts).
   for (const chunk of chunkForInClause(ids)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db.prepare(
-      `SELECT note_id, tag_name FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY tag_name`,
+      `SELECT note_id, name AS tag_name FROM record_names WHERE note_id IN (${placeholders}) ORDER BY name`,
     ).all(...chunk) as { note_id: string; tag_name: string }[];
     for (const row of rows) map.get(row.note_id)!.push(row.tag_name);
   }
@@ -2466,15 +2520,15 @@ function tagRuleSql(db: Database, visible: (note: Note) => boolean): { sql: stri
   if (!byTag) return null;
   const admits: string[] = [];
   const denies: string[] = [];
-  for (const { tag_name } of db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[]) {
+  for (const { tag_name } of db.prepare("SELECT DISTINCT name AS tag_name FROM record_names").all() as { tag_name: string }[]) {
     const r = byTag(tag_name);
     if (r.admits) admits.push(tag_name);
     if (r.denies) denies.push(tag_name);
   }
   return {
     sql:
-      "EXISTS (SELECT 1 FROM note_tags vt WHERE vt.note_id = n.id AND vt.tag_name IN (SELECT value FROM json_each(?))) " +
-      "AND NOT EXISTS (SELECT 1 FROM note_tags vd WHERE vd.note_id = n.id AND vd.tag_name IN (SELECT value FROM json_each(?)))",
+      "EXISTS (SELECT 1 FROM record_names vt WHERE vt.note_id = n.id AND vt.name IN (SELECT value FROM json_each(?))) " +
+      "AND NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN (SELECT value FROM json_each(?)))",
     params: [JSON.stringify(admits), JSON.stringify(denies)],
   };
 }
@@ -2714,10 +2768,10 @@ export function semanticSearchNotes(
 function notesWithTags(db: Database, rows: NoteRow[], scores?: Map<string, number>): Note[] {
   const notes = rows.map(rowToNote);
   const tagsById = getNoteTagsForNotes(db, notes.map((n) => n.id));
-  const types = typeNamesAmong(db, [...new Set([...tagsById.values()].flat())]);
+  const typesById = getNoteTypesForNotes(db, notes.map((n) => n.id));
   for (const note of notes) {
     note.tags = tagsById.get(note.id) ?? [];
-    note.types = note.tags.filter((t) => types.has(t));
+    note.types = typesById.get(note.id) ?? [];
     if (scores) {
       const s = scores.get(note.id);
       if (s !== undefined) note.score = s;
@@ -2731,66 +2785,312 @@ function scoresById(rows: (NoteRow & { score: number })[]): Map<string, number> 
   return new Map(rows.map((r) => [r.id, r.score]));
 }
 
-// ---- Tag Operations ----
+// ---- Type & Tag Operations (Schema 34 split) ----
 
+/** Expand a list of type names to include their declared subtypes AND `name/...` prefix descendants (§2.2). */
+export function expandTypeQuerySets(db: Database, rawTypes: string[]): string[][] {
+  const h = loadTagHierarchy(db);
+  const allTypeNames = (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name);
+  return rawTypes.map((raw) => {
+    const clean = stripTagHash(raw);
+    if (!clean) return [];
+    const set = new Set<string>([clean]);
+    // Subtypes via declared parents
+    const stack = [clean];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const child of h.childrenOf.get(cur) ?? []) {
+        if (!set.has(child)) {
+          set.add(child);
+          stack.push(child);
+        }
+      }
+    }
+    // Prefix expansion `a` -> `a/...` (so `parachute` covers all `parachute/*`)
+    const prefix = `${clean}/`;
+    for (const n of allTypeNames) {
+      if (n.startsWith(prefix)) set.add(n);
+    }
+    return [...set];
+  });
+}
+
+/** Expand type names for exclusion (`a` excludes `a` and every `a/...` type in `types`). */
+export function expandTypePrefixNames(db: Database, rawTypes: string[]): string[] {
+  const allTypeNames = (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name);
+  const h = loadTagHierarchy(db);
+  const out = new Set<string>();
+  for (const raw of rawTypes) {
+    const clean = stripTagHash(raw);
+    if (!clean) continue;
+    out.add(clean);
+    const prefix = `${clean}/`;
+    for (const n of allTypeNames) {
+      if (n.startsWith(prefix)) out.add(n);
+    }
+    const stack = [clean];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const child of h.childrenOf.get(cur) ?? []) {
+        if (!out.has(child)) {
+          out.add(child);
+          stack.push(child);
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+/** Count how many records matching `opts` (without hidden-type exclusion) carry a hidden type (`types.hidden = 1`). */
+export function countHiddenExcluded(db: Database, opts: QueryOpts): number {
+  const { excludeHiddenTypes: _drop, ...base } = opts;
+  const { conditions, params } = buildFilterConditions(db, base);
+  conditions.push(`EXISTS (SELECT 1 FROM record_types ht JOIN types ty ON ty.name = ht.type_name WHERE ht.note_id = n.id AND ty.hidden = 1)`);
+  const where = `WHERE ${conditions.join(" AND ")}`;
+  const row = db.prepare(`SELECT COUNT(*) AS c FROM notes n ${where}`).get(...params) as { c: number };
+  return row.c;
+}
+
+/** Attach types to a record in `types` + `record_types`. Refuses plain tags (one name, one space). */
+export function typeNote(db: Database, noteId: string, types: string[]): void {
+  const now = new Date().toISOString();
+  const isTagStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
+  const insertType = db.prepare(
+    "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+  );
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
+  for (const raw of types) {
+    const name = stripTagHash(raw);
+    if (name === "") continue;
+    if (isTagStmt.get(name)) {
+      throw new Error(`"${name}" is a plain tag, not a type. Promote it first.`);
+    }
+    if (!isBuiltinType(name)) {
+      insertType.run(name, now, now);
+    }
+    insertRecordType.run(noteId, name);
+  }
+}
+
+/** Remove type memberships from `record_types`. */
+export function untypeNote(db: Database, noteId: string, types: string[]): void {
+  const stmt = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
+  for (const raw of types) {
+    const name = stripTagHash(raw);
+    if (name === "") continue;
+    stmt.run(noteId, name);
+  }
+}
+
+/**
+ * Attach names to a note. If a name already exists in `types`, its membership lands in `record_types`
+ * (preserving one-name-one-space and 0.8 note-door compat); otherwise it lands in `tags` + `note_tags`.
+ */
 export function tagNote(db: Database, noteId: string, tags: string[]): void {
+  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
 
-  // Canonical-bare-tag guard (vault#XXX): strip any leading `#` so the
-  // `#`-decorated form a client may pass (the agent module stored
-  // `#agent/message/inbound` verbatim) lands on the same bare row everyone
-  // else queries. This is the single write chokepoint — createNote /
-  // updateNote / batch / MCP add-tags / REST / import / transcript all funnel
-  // through store.tagNote → here.
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    insertTag.run(tag);
-    insertNoteTag.run(noteId, tag);
+    if (isTypeStmt.get(tag)) {
+      insertRecordType.run(noteId, tag);
+    } else {
+      insertTag.run(tag);
+      insertNoteTag.run(noteId, tag);
+    }
   }
 }
 
+/** Remove memberships from `note_tags` and (for note-door compat) `record_types`. */
 export function untagNote(db: Database, noteId: string, tags: string[]): void {
-  const stmt = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
-  // Mirror tagNote's normalization so removing `#tag` deletes the bare row.
+  const delTag = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
+  const delType = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    stmt.run(noteId, tag);
+    delTag.run(noteId, tag);
+    delType.run(noteId, tag);
   }
 }
 
-export function getNoteTags(db: Database, noteId: string): string[] {
+/** Read a record's types from `record_types`, sorted. */
+export function getNoteTypes(db: Database, noteId: string): string[] {
+  const rows = db.prepare(
+    "SELECT type_name FROM record_types WHERE note_id = ? ORDER BY type_name",
+  ).all(noteId) as { type_name: string }[];
+  return rows.map((r) => r.type_name);
+}
+
+/** Read a record's plain tags from `note_tags`, sorted. */
+export function getNotePlainTags(db: Database, noteId: string): string[] {
   const rows = db.prepare(
     "SELECT tag_name FROM note_tags WHERE note_id = ? ORDER BY tag_name",
   ).all(noteId) as { tag_name: string }[];
   return rows.map((r) => r.tag_name);
 }
 
-/**
- * List every declared tag with its literal `count` (notes carrying that
- * EXACT tag name) and its `expanded_count` (vault#550) — distinct notes
- * matching the tag OR any transitive descendant under the DEFAULT
- * (subtypes) expansion axis. `expanded_count` is what surfaces a parent
- * tag as non-empty even when every one of its notes is actually tagged
- * with a more specific child tag — `count` alone reports 0 for that
- * parent, which reads as "this tag is dead" when it's really just a
- * rollup label. See `computeExpandedTagCounts` for the single-pass
- * (no N+1) computation.
- */
-export function listTags(db: Database): { name: string; count: number; expanded_count: number }[] {
+/** Read all names on a record across `record_names` (`types ∪ plain tags`), sorted, for 0.8/0.9 compat. */
+export function getNoteTags(db: Database, noteId: string): string[] {
+  const rows = db.prepare(
+    "SELECT name AS tag_name FROM record_names WHERE note_id = ? ORDER BY name",
+  ).all(noteId) as { tag_name: string }[];
+  return rows.map((r) => r.tag_name);
+}
+
+/** Promote a plain tag to a type in one transaction (§2.2). */
+export function promoteTagToType(db: Database, rawName: string): { promoted: boolean; records_moved: number } {
+  const name = stripTagHash(rawName);
+  if (!name) return { promoted: false, records_moved: 0 };
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  if (isReservedParachuteName(name)) {
+    throw new Error(`"${name}" is in the reserved "parachute" namespace and cannot be promoted.`);
+  }
+  const alreadyType = db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
+  if (alreadyType) return { promoted: false, records_moved: 0 };
+  const tagRow = db
+    .prepare("SELECT name, description, created_at, updated_at, created_by, created_via FROM tags WHERE name = ?")
+    .get(name) as {
+    name: string;
+    description: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    created_by: string | null;
+    created_via: string | null;
+  } | null;
+  if (!tagRow) return { promoted: false, records_moved: 0 };
+
+  return transaction(db, () => {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
+       VALUES (?, ?, '{}', '[]', NULL, 'user', 0, ?, ?, ?, ?)`,
+    ).run(tagRow.name, tagRow.description, tagRow.created_at ?? now, now, tagRow.created_by, tagRow.created_via);
+    const moved = (db.prepare("SELECT COUNT(*) AS c FROM note_tags WHERE tag_name = ?").get(name) as { c: number }).c;
+    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    return { promoted: true, records_moved: moved };
+  });
+}
+
+/** List types from `types` + `record_types` with exact and expanded counts, origin, and hidden flag. */
+export function listTypes(
+  db: Database,
+  opts?: { includeHidden?: boolean; builtin?: boolean; hiddenOnly?: boolean },
+): {
+  name: string;
+  count: number;
+  expanded_count: number;
+  origin: "user" | "builtin";
+  hidden: boolean;
+  audience?: "builder" | "plumbing";
+  description?: string;
+  parents?: string[];
+  fields?: Record<string, any>;
+}[] {
   const rows = db.prepare(`
-    SELECT t.name, COUNT(nt.note_id) as count
+    SELECT t.name, t.origin, t.hidden, t.description, t.parents, t.fields, COUNT(rt.note_id) AS count
+    FROM types t
+    LEFT JOIN record_types rt ON rt.type_name = t.name
+    GROUP BY t.name
+    ORDER BY t.name
+  `).all() as {
+    name: string;
+    origin: string;
+    hidden: number;
+    description: string | null;
+    parents: string | null;
+    fields: string | null;
+    count: number;
+  }[];
+
+  const h = loadTagHierarchy(db);
+  const expandedCounts = computeExpandedTagCounts(db, h);
+
+  const out = [];
+  for (const r of rows) {
+    const b = builtinOf(r.name);
+    const origin: "user" | "builtin" = b ? "builtin" : "user";
+    const hidden = b ? true : r.hidden === 1;
+    if (opts?.builtin) {
+      // `list-types {builtin: true}` returns builder built-ins only (§2.8, §5.2); plumbing is by exact name
+      if (!b || b.audience !== "builder") continue;
+    } else if (opts?.hiddenOnly) {
+      // `list-types {hidden: true}` returns the person's own hidden types (§2.8)
+      if (origin !== "user" || !hidden) continue;
+    } else if (!opts?.includeHidden) {
+      if (hidden) continue;
+    }
+    let parents: string[] | undefined;
+    try {
+      const p = r.parents ? JSON.parse(r.parents) : [];
+      if (Array.isArray(p) && p.length > 0) parents = p;
+    } catch {}
+    let userFields: Record<string, any> | undefined;
+    try {
+      const f = r.fields ? JSON.parse(r.fields) : {};
+      if (f && typeof f === "object" && !Array.isArray(f) && Object.keys(f).length > 0) userFields = f;
+    } catch {}
+    const fields = b
+      ? { ...(userFields ?? {}), ...(b.fields as Record<string, any>) }
+      : userFields;
+    out.push({
+      name: r.name,
+      count: r.count,
+      expanded_count: expandedCounts.get(r.name) ?? r.count,
+      origin,
+      hidden,
+      ...(b ? { audience: b.audience } : {}),
+      ...(b ? { description: b.description } : r.description ? { description: r.description } : {}),
+      ...(parents ? { parents } : {}),
+      ...(fields && Object.keys(fields).length > 0 ? { fields } : {}),
+    });
+  }
+  return out;
+}
+
+/** List plain tags ONLY from `tags` + `note_tags` (no types, no `kind`). */
+export function listPlainTags(db: Database): { name: string; count: number; description?: string }[] {
+  const rows = db.prepare(`
+    SELECT t.name, t.description, COUNT(nt.note_id) AS count
     FROM tags t
     LEFT JOIN note_tags nt ON nt.tag_name = t.name
     GROUP BY t.name
     ORDER BY t.name
-  `).all() as { name: string; count: number }[];
+  `).all() as { name: string; description: string | null; count: number }[];
+  return rows.map((r) => ({
+    name: r.name,
+    count: r.count,
+    ...(r.description != null ? { description: r.description } : {}),
+  }));
+}
 
+/**
+ * Legacy listTags: returns all plain tags plus user types (for 0.8 `list-tags` compat).
+ * Note: `/api/tags` uses `listPlainTags`, and `/api/types` + MCP `list-types` use `listTypes`.
+ */
+export function listTags(db: Database): { name: string; count: number; expanded_count: number }[] {
+  const tagRows = db.prepare(`
+    SELECT t.name, COUNT(nt.note_id) as count
+    FROM tags t
+    LEFT JOIN note_tags nt ON nt.tag_name = t.name
+    GROUP BY t.name
+  `).all() as { name: string; count: number }[];
+  const typeRows = db.prepare(`
+    SELECT t.name, COUNT(rt.note_id) as count
+    FROM types t
+    LEFT JOIN record_types rt ON rt.type_name = t.name
+    WHERE t.origin = 'user'
+    GROUP BY t.name
+  `).all() as { name: string; count: number }[];
+  const merged = [...tagRows, ...typeRows].sort((a, b) => a.name.localeCompare(b.name));
   const h = loadTagHierarchy(db);
   const expandedCounts = computeExpandedTagCounts(db, h);
-  return rows.map((r) => ({ ...r, expanded_count: expandedCounts.get(r.name) ?? 0 }));
+  return merged.map((r) => ({ ...r, expanded_count: expandedCounts.get(r.name) ?? r.count }));
 }
 
 /** Options accepted by {@link deleteTag} (vault#552). */
@@ -2828,16 +3128,28 @@ export type DeleteTagResult =
  * proceed, stripping `name` from every referencing tag's `parent_names` in
  * the same transaction as the delete.
  */
-export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
-  const row = db.prepare("SELECT fields FROM tags WHERE name = ?").get(name) as
-    | { fields: string | null }
+/** Delete a plain tag ONLY (structurally unable to touch `types` or `record_types`, §2.2). */
+export function deletePlainTag(db: Database, name: string): { deleted: boolean; notes_untagged: number } {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  const row = db.prepare("SELECT name FROM tags WHERE name = ?").get(name);
+  if (!row) return { deleted: false, notes_untagged: 0 };
+  return transaction(db, () => {
+    const countRow = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(name) as { c: number };
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    return { deleted: true, notes_untagged: countRow.c };
+  });
+}
+
+/** Delete a user type from `types` + `record_types`. Refuses built-in types unconditionally (`BuiltinTypeLockedError`). */
+export function deleteType(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  const row = db.prepare("SELECT fields, origin FROM types WHERE name = ?").get(name) as
+    | { fields: string | null; origin: string }
     | null;
   if (!row) return { deleted: false, notes_untagged: 0 };
+  if (row.origin === "builtin") throw new BuiltinTypeLockedError(name);
 
-  // Referential-integrity guard: who names `name` as a parent? Reuses the
-  // SAME parent_names parsing loadTagHierarchy uses everywhere else in the
-  // hierarchy (rather than a bespoke LIKE scan) so "who references this
-  // tag" answers identically here as it does for query expansion.
   const hierarchy = loadTagHierarchy(db);
   const referencing = Array.from(hierarchy.childrenOf.get(name) ?? []);
   if (referencing.length > 0 && !opts?.cascade && !opts?.detach) {
@@ -2845,40 +3157,27 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
   }
 
   return transaction(db, (): DeleteTagResult => {
-    // Strip the stale reference from every referencing tag's parent_names
-    // BEFORE dropping this tag's own row — order doesn't matter for
-    // correctness (different rows), but doing the repair first means a
-    // mid-transaction failure never leaves the identity row gone with
-    // dangling references still pointing at it.
     let parentRefsDetached = 0;
     if (referencing.length > 0) {
-      const readStmt = db.prepare("SELECT parent_names FROM tags WHERE name = ?");
-      const updateStmt = db.prepare("UPDATE tags SET parent_names = ?, updated_at = ? WHERE name = ?");
+      const readStmt = db.prepare("SELECT parents FROM types WHERE name = ?");
+      const updateStmt = db.prepare("UPDATE types SET parents = ?, updated_at = ? WHERE name = ?");
       const now = new Date().toISOString();
       for (const refTag of referencing) {
-        const r = readStmt.get(refTag) as { parent_names: string | null } | null;
-        if (!r?.parent_names) continue;
+        const r = readStmt.get(refTag) as { parents: string | null } | null;
+        if (!r?.parents) continue;
         let parsed: unknown;
-        try { parsed = JSON.parse(r.parent_names); } catch { continue; }
+        try { parsed = JSON.parse(r.parents); } catch { continue; }
         if (!Array.isArray(parsed)) continue;
         const next = (parsed as unknown[]).filter((p) => p !== name);
         if (next.length === parsed.length) continue;
-        updateStmt.run(next.length > 0 ? JSON.stringify(next) : null, now, refTag);
+        updateStmt.run(JSON.stringify(next), now, refTag);
         parentRefsDetached++;
       }
     }
 
-    const countRow = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(name) as { c: number };
+    const countRow = db.prepare("SELECT COUNT(*) as c FROM record_types WHERE type_name = ?").get(name) as { c: number };
     const notesUntagged = countRow.c;
 
-    // Release any indexed fields this tag declared BEFORE the row drops.
-    // `releaseField` only drops the generated column + index when this tag is
-    // the last live declarer (co-declaration guard) — a field co-declared by
-    // another live tag keeps its column and just loses this tag from the set.
-    // This lives in the store-level delete (not the MCP layer) so every caller
-    // — MCP delete-tag, the REST DELETE /tags/:name route, the import
-    // blow-away sweep — releases consistently. See the gitcoin orphaned-fields
-    // bug report.
     if (row.fields) {
       try {
         const fields = JSON.parse(row.fields) as Record<string, { indexed?: boolean }>;
@@ -2887,13 +3186,11 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
             releaseField(db, fieldName, name);
           }
         }
-      } catch {
-        // Malformed fields JSON — nothing to release; proceed with the delete.
-      }
+      } catch {}
     }
 
-    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
-    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    db.prepare("DELETE FROM record_types WHERE type_name = ?").run(name);
+    db.prepare("DELETE FROM types WHERE name = ?").run(name);
 
     return {
       deleted: true,
@@ -2901,6 +3198,15 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
       ...(parentRefsDetached > 0 ? { parent_refs_detached: parentRefsDetached } : {}),
     };
   });
+}
+
+/** Delete either a user type or a plain tag (refuses built-ins unconditionally). */
+export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) {
+    return deleteType(db, name, opts);
+  }
+  return deletePlainTag(db, name);
 }
 
 // The UNIQUE PRIMARY KEY on tags.name means rename-to-existing is ambiguous:
@@ -2958,116 +3264,141 @@ export type RenameTagResult =
  * (the store wrapper) bust both `_tagHierarchy` and `_schemaConfig`
  * after the cascade returns.
  */
-export function renameTag(db: Database, oldName: string, newName: string, attr?: { actor?: string | null; via?: string | null }, policy: HistoryPolicy = DEFAULT_HISTORY_POLICY): RenameTagResult {
-  // Normalize the TARGET so a rename can never create a `#`-prefixed tag. The
-  // SOURCE (`oldName`) is left LITERAL on purpose — it's the transitional escape
-  // hatch that lets the `#legacy/*` → `legacy/*` data migration find the
-  // `#`-prefixed rows. (Renaming TO a `#`-name is the thing we're preventing.)
+export function renameTag(
+  db: Database,
+  oldName: string,
+  newName: string,
+  attr?: { actor?: string | null; via?: string | null },
+  policy: HistoryPolicy = DEFAULT_HISTORY_POLICY,
+  opts?: { space?: "type" | "tag" },
+): RenameTagResult {
   newName = stripTagHash(newName);
-  if (oldName === newName) {
-    const exists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
-    return exists
-      ? emptyCascadeResult()
-      : { error: "not_found" };
+  if (isBuiltinType(oldName) || isBuiltinType(newName)) {
+    throw new BuiltinTypeLockedError(isBuiltinType(oldName) ? oldName : newName);
+  }
+  if (isReservedParachuteName(newName)) {
+    throw new Error(`"${newName}" is in the reserved "parachute" namespace.`);
   }
 
-  const oldExists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
-  if (!oldExists) return { error: "not_found" };
+  const inTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(oldName);
+  const inTags = !inTypes && !!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
+  if (opts?.space === "tag" && inTypes) {
+    throw new Error(`"${oldName}" is a type, not a tag. Rename it via /api/types or manage-types.`);
+  }
+  if (opts?.space === "type" && inTags) {
+    throw new Error(`"${oldName}" is a plain tag, not a type. Promote it first or rename it via /api/tags.`);
+  }
+  if (!inTypes && !inTags) return { error: "not_found" };
 
-  // Discover the full set of names being renamed: the root plus every
-  // sub-tag whose name starts with `<oldName>/`. Each maps to a parallel
-  // entry under `<newName>/`. Sorted by length DESC so we update the
-  // deepest path first if any later step needs deterministic ordering
-  // (the SQL we run is order-independent, but it costs nothing here).
-  //
-  // A literal prefix match, so a tag literally named `task_` doesn't pull
-  // `taskX/sub` into the rename transaction. ASCII-case-insensitive, as the
-  // `LIKE` it replaces was. Not LIKE: Durable Object SQLite refuses a LIKE
-  // pattern over 50 bytes.
+  if (oldName === newName) return emptyCascadeResult();
+
+  const table = inTypes ? "types" : "tags";
   const subRows = db
-    .prepare("SELECT name FROM tags WHERE instr(lower(name), lower(?)) = 1 ORDER BY length(name) DESC")
+    .prepare(`SELECT name FROM ${table} WHERE instr(lower(name), lower(?)) = 1 ORDER BY length(name) DESC`)
     .all(`${oldName}/`) as { name: string }[];
   const renames: { from: string; to: string }[] = [
     { from: oldName, to: newName },
     ...subRows.map((r) => ({ from: r.name, to: `${newName}${r.name.slice(oldName.length)}` })),
   ];
+  for (const { from, to } of renames) {
+    if (isBuiltinType(from) || isBuiltinType(to)) {
+      throw new BuiltinTypeLockedError(isBuiltinType(from) ? from : to);
+    }
+  }
 
-  // Pre-flight: if any new name already exists as a tag (and isn't itself
-  // about to be renamed away), abort with structured error. No rows
-  // mutated. The renamed-away set covers both `oldName` itself (which
-  // becomes `newName` — fine) and any sub-tag whose new path happens to
-  // collide with an existing sub-tag (uncommon but possible if the
-  // operator picks an awkward target).
+  // Pre-flight collision check across BOTH tables (one name, one space)
   const renamedAway = new Set(renames.map((r) => r.from));
   const conflicting: string[] = [];
-  const existsStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
+  const existsTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const existsTagStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
   for (const { to } of renames) {
     if (renamedAway.has(to)) continue;
-    if (existsStmt.get(to)) conflicting.push(to);
+    if (existsTypeStmt.get(to) || existsTagStmt.get(to)) conflicting.push(to);
   }
   if (conflicting.length > 0) {
     return { error: "target_exists", conflicting };
   }
 
   const result = transaction(db, (): RenameTagSuccess => {
-    let renamedNoteTags = 0;
+    let renamedMemberships = 0;
     let pathsRenamed = 0;
-
-    // ---- Tag-row rename pass.
-    //
-    // Order: insert new row (carrying identity), repoint note_tags, drop
-    // old row. Per-rename, mirroring the pre-cascade behavior. The
-    // note_tags FK on `tag_name` has no ON DELETE, so the delete must
-    // come AFTER the repoint.
     const now = new Date().toISOString();
-    // Integer keyset mirror of `now` for the note `updated_at_ms` bumps in the
-    // content/path rewrite passes below (vault#586). `now` is canonical, so
-    // `timestampToMs` never returns null here.
     const nowMs = timestampToMs(now) ?? Date.now();
-    const readStmt = db.prepare(
-      "SELECT description, fields, relationships, parent_names, created_at, kind FROM tags WHERE name = ?",
-    );
-    const insertStmt = db.prepare(
-      `INSERT INTO tags (name, description, fields, relationships, parent_names, created_at, updated_at, kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const repointStmt = db.prepare(
-      "UPDATE note_tags SET tag_name = ? WHERE tag_name = ? RETURNING note_id",
-    );
-    const dropStmt = db.prepare("DELETE FROM tags WHERE name = ?");
-    for (const { from, to } of renames) {
-      const old = readStmt.get(from) as
-        | { description: string | null; fields: string | null; relationships: string | null; parent_names: string | null; created_at: string | null; kind: string | null }
-        | null;
-      insertStmt.run(
-        to,
-        old?.description ?? null,
-        old?.fields ?? null,
-        old?.relationships ?? null,
-        old?.parent_names ?? null,
-        old?.created_at ?? now,
-        now,
-        old?.kind ?? null,
+
+    if (inTypes) {
+      const readStmt = db.prepare(
+        "SELECT description, fields, relationships, parents, origin, hidden, created_at, created_by, created_via FROM types WHERE name = ?",
       );
-      const repointed = repointStmt.all(to, from) as { note_id: string }[];
-      renamedNoteTags += repointed.length;
-      dropStmt.run(from);
+      const insertStmt = db.prepare(
+        `INSERT INTO types (name, description, fields, relationships, parents, origin, hidden, created_at, updated_at, created_by, created_via)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const repointStmt = db.prepare(
+        "UPDATE record_types SET type_name = ? WHERE type_name = ? RETURNING note_id",
+      );
+      const dropStmt = db.prepare("DELETE FROM types WHERE name = ?");
+      for (const { from, to } of renames) {
+        const old = readStmt.get(from) as {
+          description: string | null;
+          fields: string;
+          relationships: string | null;
+          parents: string;
+          origin: string;
+          hidden: number;
+          created_at: string | null;
+          created_by: string | null;
+          created_via: string | null;
+        } | null;
+        insertStmt.run(
+          to,
+          old?.description ?? null,
+          old?.fields ?? "{}",
+          old?.relationships ?? null,
+          old?.parents ?? "[]",
+          old?.origin ?? "user",
+          old?.hidden ?? 0,
+          old?.created_at ?? now,
+          now,
+          old?.created_by ?? null,
+          old?.created_via ?? null,
+        );
+        const repointed = repointStmt.all(to, from) as { note_id: string }[];
+        renamedMemberships += repointed.length;
+        dropStmt.run(from);
+      }
+    } else {
+      const readStmt = db.prepare(
+        "SELECT description, created_at, created_by, created_via FROM tags WHERE name = ?",
+      );
+      const insertStmt = db.prepare(
+        `INSERT INTO tags (name, description, created_at, updated_at, created_by, created_via)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const repointStmt = db.prepare(
+        "UPDATE note_tags SET tag_name = ? WHERE tag_name = ? RETURNING note_id",
+      );
+      const dropStmt = db.prepare("DELETE FROM tags WHERE name = ?");
+      for (const { from, to } of renames) {
+        const old = readStmt.get(from) as {
+          description: string | null;
+          created_at: string | null;
+          created_by: string | null;
+          created_via: string | null;
+        } | null;
+        insertStmt.run(
+          to,
+          old?.description ?? null,
+          old?.created_at ?? now,
+          now,
+          old?.created_by ?? null,
+          old?.created_via ?? null,
+        );
+        const repointed = repointStmt.all(to, from) as { note_id: string }[];
+        renamedMemberships += repointed.length;
+        dropStmt.run(from);
+      }
     }
 
-    // ---- JSON-array cascade across parent_names / scoped_tags /
-    // declarer_tags. Same shape three times: cheap substring pre-filter, then
-    // per-row JSON.parse → array.map → JSON.stringify. Replacing on the
-    // parsed array (not the encoded string) is robust against escaping
-    // edge cases. The pre-filter narrows the per-row work to just the
-    // candidates that mention any of the renamed names.
-    //
-    // The pre-filter looks for each old name's JSON string encoding as a
-    // literal substring, with every name in ONE json_each param. It used to
-    // be one inline `LIKE '%"name"%'` per renamed tag; Durable Object SQLite
-    // refuses a LIKE pattern over 50 bytes, so a long tag name failed the
-    // rename. The remap below is exact and case-sensitive, so a
-    // case-sensitive substring test is still a superset of the rows it
-    // changes.
     const renameMap = new Map(renames.map((r) => [r.from, r.to]));
     const remap = (s: string): string => renameMap.get(s) ?? s;
     const jsonNeedles = JSON.stringify(renames.map((r) => JSON.stringify(r.from)));
@@ -3078,17 +3409,11 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     let parentRefsUpdated = 0;
     {
       const rows = db
-        .prepare(`SELECT name, parent_names FROM tags WHERE parent_names IS NOT NULL AND (${likeClauseFor("tags.parent_names")})`)
-        .all(jsonNeedles) as { name: string; parent_names: string }[];
-      // We just renamed every old name; the rows we're updating are now
-      // keyed by the new name where applicable. The candidate clause
-      // matched `parent_names` containing any old name — those references
-      // are stale and need rewriting.
-      const updateStmt = db.prepare(
-        "UPDATE tags SET parent_names = ?, updated_at = ? WHERE name = ?",
-      );
+        .prepare(`SELECT name, parents FROM types WHERE parents IS NOT NULL AND (${likeClauseFor("types.parents")})`)
+        .all(jsonNeedles) as { name: string; parents: string }[];
+      const updateStmt = db.prepare("UPDATE types SET parents = ?, updated_at = ? WHERE name = ?");
       for (const row of rows) {
-        const next = remapJsonArray(row.parent_names, remap);
+        const next = remapJsonArray(row.parents, remap);
         if (next === null) continue;
         updateStmt.run(next, now, row.name);
         parentRefsUpdated++;
@@ -3110,7 +3435,7 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     }
 
     let declarersUpdated = 0;
-    if (hasTable(db, "indexed_fields")) {
+    if (inTypes && hasTable(db, "indexed_fields")) {
       const rows = db
         .prepare(`SELECT field, declarer_tags FROM indexed_fields WHERE declarer_tags IS NOT NULL AND (${likeClauseFor("indexed_fields.declarer_tags")})`)
         .all(jsonNeedles) as { field: string; declarer_tags: string }[];
@@ -3123,22 +3448,8 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
       }
     }
 
-    // ---- Note body content: rewrite `#<oldname>` and `#<oldname>/...`
-    // references. Sub-tag rewrites cascade naturally — `task/work`
-    // appears in `renames` so a body that says `#task/work` rewrites
-    // directly to `#todo/work` without splitting into prefix-replace.
-    //
-    // ALSO `[[_tags/<oldname>...]]` wikilinks (post-v14 these are
-    // historical, but if any vault still carries them, keep them
-    // pointing at the right path).
     let notesRewritten = 0;
     {
-      // Literal substring pre-filter for `#name` / `[[_tags/name`, all
-      // names in ONE json_each param. It used to bind two LIKE patterns per
-      // renamed tag: Durable Object SQLite refuses a LIKE pattern over 50
-      // bytes and a statement over 100 bound params, so a long tag, or a tag
-      // with 50+ sub-tags, failed the rename. `rewriteNoteBody` is
-      // case-sensitive, so a case-sensitive pre-filter is still a superset.
       const candidates = db
         .prepare(
           `SELECT id, content FROM notes WHERE content IS NOT NULL AND content != '' AND EXISTS (
@@ -3146,13 +3457,6 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
              WHERE instr(notes.content, '#' || j.value) > 0 OR instr(notes.content, '[[_tags/' || j.value) > 0)`,
         )
         .all(fromNames) as { id: string; content: string }[];
-      // vault#555 fix 2 — this content rewrite is a real persisted-state
-      // change (the note's `#oldtag` references literally became
-      // `#newtag`) and must bump `updated_at` like any other content
-      // write, or a cursor/sync-poll loop never sees it. Shares the one
-      // `now` timestamp for the whole cascade (same convention as the
-      // tag-row rename pass above). `updated_at_ms` moves with it (vault#586)
-      // so the cursor keyset actually surfaces the rewrite.
       const updateStmt = db.prepare("UPDATE notes SET content = ?, updated_at = ?, updated_at_ms = ? WHERE id = ?");
       for (const row of candidates) {
         const next = rewriteNoteBody(row.content, renames);
@@ -3165,23 +3469,13 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
       }
     }
 
-    // ---- `_tags/<oldname>...` config-note paths. Post-v14 these are
-    // inert (the resolver reads `tags.parent_names`, not the notes).
-    // Renaming the path keeps the vault internally consistent for any
-    // operator who still inspects them by hand.
     {
-      // Same single json_each param as above, for the same two DO caps.
-      // Columns are table-qualified: json_each has its own `path` column.
-      // `rewriteTagConfigPath` is case-sensitive, so this prefix test is too.
       const candidates = db
         .prepare(
           `SELECT id, path FROM notes WHERE path IS NOT NULL AND EXISTS (
              SELECT 1 FROM json_each(?) j WHERE instr(notes.path, '_tags/' || j.value) = 1)`,
         )
         .all(fromNames) as { id: string; path: string }[];
-      // vault#555 fix 2 — same reasoning as the content rewrite above: a
-      // path rewrite is a real persisted-state change. `updated_at_ms` moves
-      // with `updated_at` (vault#586).
       const updateStmt = db.prepare("UPDATE notes SET path = ?, updated_at = ?, updated_at_ms = ? WHERE id = ?");
       for (const row of candidates) {
         const next = rewriteTagConfigPath(row.path, renames);
@@ -3195,7 +3489,7 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     }
 
     return {
-      renamed: renamedNoteTags,
+      renamed: renamedMemberships,
       sub_tags_renamed: renames.length - 1,
       parent_refs_updated: parentRefsUpdated,
       tokens_updated: tokensUpdated,
@@ -3205,13 +3499,10 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     };
   });
 
-  // Audit log: single line so operators searching `[vault] tag rename`
-  // can correlate cascades after the fact. Includes the stats and the
-  // mapping for non-trivial sub-tag cases.
   console.error(
-    `[vault] tag rename cascade: ${oldName} → ${newName}` +
-      (renames.length > 1 ? ` (+${renames.length - 1} sub-tags)` : "") +
-      ` — note_tags:${result.renamed} parent_refs:${result.parent_refs_updated} tokens:${result.tokens_updated} indexed:${result.indexed_field_declarers_updated} notes:${result.notes_rewritten} paths:${result.paths_renamed}`,
+    `[vault] ${inTypes ? "type" : "tag"} rename cascade: ${oldName} → ${newName}` +
+      (renames.length > 1 ? ` (+${renames.length - 1} sub-names)` : "") +
+      ` — memberships:${result.renamed} parent_refs:${result.parent_refs_updated} tokens:${result.tokens_updated} indexed:${result.indexed_field_declarers_updated} notes:${result.notes_rewritten} paths:${result.paths_renamed}`,
   );
 
   return result;
@@ -3317,59 +3608,92 @@ export function mergeTags(
   db: Database,
   sources: string[],
   target: string,
+  opts?: { space?: "type" | "tag" },
 ): { merged: Record<string, number>; target: string } {
-  // Normalize the TARGET so a merge can never create a `#`-prefixed tag. SOURCES
-  // stay LITERAL so `#legacy/*` rows can be merged away (same carve-out as rename).
   target = stripTagHash(target);
-  // Dedup + drop target-in-sources (self-merge is a no-op).
+  if (isBuiltinType(target)) throw new BuiltinTypeLockedError(target);
+  if (isReservedParachuteName(target)) {
+    throw new Error(`"${target}" is in the reserved "parachute" namespace.`);
+  }
   const uniqueSources = Array.from(new Set(sources)).filter((s) => s !== target);
+  for (const s of uniqueSources) {
+    if (isBuiltinType(s)) throw new BuiltinTypeLockedError(s);
+  }
+
+  const targetInTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(target);
+  const anySourceInTypes = uniqueSources.some((s) => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(s));
+  if (opts?.space === "tag" && (targetInTypes || anySourceInTypes)) {
+    const off = targetInTypes ? target : uniqueSources.find((s) => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(s))!;
+    throw new Error(`"${off}" is a type, not a tag. Merge types via /api/types or manage-types.`);
+  }
+  const targetIsType = opts?.space === "type" || targetInTypes || anySourceInTypes;
 
   const merged: Record<string, number> = {};
 
   transaction(db, () => {
-    // Target might not exist yet. Seed it so INSERT OR IGNORE into note_tags
-    // can reference it; leave any existing schema on target untouched.
-    db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)").run(target);
+    const now = new Date().toISOString();
+    if (targetIsType) {
+      // Ensure target exists in `types` (promoting if it was a plain tag)
+      if (!targetInTypes && db.prepare("SELECT 1 FROM tags WHERE name = ?").get(target)) {
+        promoteTagToType(db, target);
+      } else {
+        db.prepare(
+          "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+        ).run(target, now, now);
+      }
+    } else {
+      db.prepare("INSERT OR IGNORE INTO tags (name, created_at, updated_at) VALUES (?, ?, ?)").run(target, now, now);
+    }
 
-    const retagStmt = db.prepare(
-      "INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?",
-    );
-    const deleteNoteTagsStmt = db.prepare("DELETE FROM note_tags WHERE tag_name = ?");
-    const deleteTagStmt = db.prepare("DELETE FROM tags WHERE name = ?");
-    const countStmt = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?");
-    const sourceNoteIdsStmt = db.prepare("SELECT note_id FROM note_tags WHERE tag_name = ?");
     const affectedIds = new Set<string>();
 
     for (const source of uniqueSources) {
-      const exists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(source);
-      if (!exists) {
+      const srcInTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(source);
+      const srcInTags = !srcInTypes && !!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(source);
+      if (!srcInTypes && !srcInTags) {
         merged[source] = 0;
         continue;
       }
-      const before = (countStmt.get(source) as { c: number }).c;
-      // Collect BEFORE the delete so we can bump updated_at on every note
-      // whose tags actually change (vault#567).
-      for (const row of sourceNoteIdsStmt.all(source) as { note_id: string }[]) {
-        affectedIds.add(row.note_id);
+      if (srcInTypes) {
+        const before = (db.prepare("SELECT COUNT(*) as c FROM record_types WHERE type_name = ?").get(source) as { c: number }).c;
+        for (const row of db.prepare("SELECT note_id FROM record_types WHERE type_name = ?").all(source) as { note_id: string }[]) {
+          affectedIds.add(row.note_id);
+        }
+        if (targetIsType) {
+          db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(target, source);
+        } else {
+          db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(target, source);
+        }
+        // Release any indexed fields declared exclusively by the merged-away source type
+        const srcRow = db.prepare("SELECT fields FROM types WHERE name = ?").get(source) as { fields: string | null } | null;
+        if (srcRow?.fields) {
+          try {
+            const fields = JSON.parse(srcRow.fields) as Record<string, { indexed?: boolean }>;
+            for (const [fn, spec] of Object.entries(fields)) {
+              if (spec?.indexed === true) releaseField(db, fn, source);
+            }
+          } catch {}
+        }
+        db.prepare("DELETE FROM record_types WHERE type_name = ?").run(source);
+        db.prepare("DELETE FROM types WHERE name = ?").run(source);
+        merged[source] = before;
+      } else {
+        const before = (db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(source) as { c: number }).c;
+        for (const row of db.prepare("SELECT note_id FROM note_tags WHERE tag_name = ?").all(source) as { note_id: string }[]) {
+          affectedIds.add(row.note_id);
+        }
+        if (targetIsType) {
+          db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?").run(target, source);
+        } else {
+          db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?").run(target, source);
+        }
+        db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(source);
+        db.prepare("DELETE FROM tags WHERE name = ?").run(source);
+        merged[source] = before;
       }
-      retagStmt.run(target, source);
-      deleteNoteTagsStmt.run(source);
-      // Dropping the tag row drops its identity (description, fields,
-      // relationships, parent_names) along with it — which is what we want
-      // for a merge: the source's identity is consumed by the target.
-      deleteTagStmt.run(source);
-      merged[source] = before;
     }
 
-    // vault#567: a tags-only `update-note` already bumps `updated_at` so
-    // cursor/sync consumers see the retag. `merge-tags` used to skip the
-    // bump (flood-avoidance), which made the equivalent bulk retag
-    // invisible to since-last-check loops. Bump every note that actually
-    // lost a source tag; notes that never carried a merged-away source
-    // are left untouched. `updated_at_ms` moves with `updated_at`
-    // (vault#586) so the cursor keyset surfaces the change.
     if (affectedIds.size > 0) {
-      const now = new Date().toISOString();
       const nowMs = timestampToMs(now) ?? Date.now();
       const bumpStmt = db.prepare(
         "UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?",
@@ -3606,14 +3930,99 @@ export function filterMetadata(obj: any, includeMetadata: boolean | string[] | u
  * that genuinely needs an absent-vs-null distinction should model it with a
  * sentinel string, not a JSON null.
  */
+const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+
+/** RFC 7386 JSON Merge Patch recursion: `null` removes at any depth; nested objects merge; arrays/scalars replace whole. */
+function applyRfc7386MergePatch(target: unknown, patch: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = isPlainObj(target) ? { ...target } : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) {
+      delete out[k];
+    } else if (isPlainObj(v)) {
+      out[k] = applyRfc7386MergePatch(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function isListAddRemovePatch(v: unknown): v is { add?: unknown[]; remove?: unknown[] } {
+  if (!isPlainObj(v)) return false;
+  const keys = Object.keys(v);
+  if (keys.length === 0) return false;
+  if (!keys.every((k) => k === "add" || k === "remove")) return false;
+  if (v.add !== undefined && !Array.isArray(v.add)) return false;
+  if (v.remove !== undefined && !Array.isArray(v.remove)) return false;
+  return true;
+}
+
+function itemsMatchByKey(a: unknown, b: unknown, keyFields: readonly string[] | undefined): boolean {
+  if (keyFields && keyFields.length > 0 && isPlainObj(a) && isPlainObj(b)) {
+    return keyFields.every((k) => sameJsonValue(a[k], b[k]));
+  }
+  return sameJsonValue(a, b);
+}
+
+/**
+ * RFC 7386 JSON Merge Patch for record `fields` updates (§2.6):
+ * - `null` deletes a key at any depth.
+ * - Plain objects deep-merge recursively.
+ * - Top-level keys named in `opts.replaceFields` replace whole (or delete if `null`) without deep-merging.
+ * - Fields declared `type: "json"` always replace whole, never merged into.
+ * - Fields declared `many: true` / `cardinality: "many"` (and not `json`) accept `{ add?: [...], remove?: [...] }`,
+ *   matching entries on `spec.key` (if declared) or canonical value equality. Anywhere else `{add, remove}` is plain data.
+ */
 export function mergeMetadata(
   existing: Record<string, unknown> | null | undefined,
   incoming: Record<string, unknown>,
+  opts?: {
+    replaceFields?: readonly string[];
+    schemaFields?: ReadonlyMap<string, SchemaField> | Readonly<Record<string, SchemaField>>;
+  },
 ): Record<string, unknown> {
   const result: Record<string, unknown> = { ...(existing ?? {}) };
+  const replaceSet = new Set(opts?.replaceFields ?? []);
+  const specOf = (key: string): SchemaField | undefined => {
+    if (!opts?.schemaFields) return undefined;
+    if (opts.schemaFields instanceof Map) return opts.schemaFields.get(key);
+    return (opts.schemaFields as Record<string, SchemaField>)[key];
+  };
+
   for (const [key, value] of Object.entries(incoming)) {
     if (value === null) {
       delete result[key];
+      continue;
+    }
+    const spec = specOf(key);
+    if (replaceSet.has(key) || spec?.type === "json") {
+      result[key] = value;
+      continue;
+    }
+    const isDeclaredList = !!spec && (spec.many === true || spec.cardinality === "many");
+    if (isDeclaredList && isListAddRemovePatch(value)) {
+      const current = Array.isArray(result[key]) ? [...(result[key] as unknown[])] : [];
+      const keyFields = spec.key;
+      let next = current;
+      if (Array.isArray(value.remove) && value.remove.length > 0) {
+        next = next.filter((item) => !value.remove!.some((rem) => itemsMatchByKey(item, rem, keyFields)));
+      }
+      if (Array.isArray(value.add) && value.add.length > 0) {
+        for (const item of value.add) {
+          const idx = next.findIndex((cur) => itemsMatchByKey(cur, item, keyFields));
+          if (idx >= 0) {
+            if (keyFields && keyFields.length > 0) next[idx] = item; // replace keyed entry in place
+          } else {
+            next.push(item);
+          }
+        }
+      }
+      result[key] = next;
+      continue;
+    }
+    if (isPlainObj(value)) {
+      result[key] = applyRfc7386MergePatch(result[key], value);
     } else {
       result[key] = value;
     }
@@ -3666,14 +4075,14 @@ export function getVaultStats(
   `).all() as { month: string; count: number }[];
 
   const topTagRows = db.prepare(`
-    SELECT tag_name AS tag, COUNT(*) AS count
-    FROM note_tags
-    GROUP BY tag_name
-    ORDER BY count DESC, tag_name ASC
+    SELECT name AS tag, COUNT(*) AS count
+    FROM record_names
+    GROUP BY name
+    ORDER BY count DESC, name ASC
     LIMIT ?
   `).all(topTagsLimit) as { tag: string; count: number }[];
 
-  const tagCountRow = db.prepare("SELECT COUNT(DISTINCT tag_name) as c FROM note_tags").get() as { c: number };
+  const tagCountRow = db.prepare("SELECT COUNT(DISTINCT name) as c FROM record_names").get() as { c: number };
   const tagCount = tagCountRow.c;
 
   const attachmentCountRow = db.prepare("SELECT COUNT(*) as c FROM attachments").get() as { c: number };
@@ -3725,15 +4134,15 @@ function getScopedVaultStats(
   const inPh = tf.map(() => "?").join(",");
   const exPh = excludeTags.map(() => "?").join(",");
   const base = tagFilter !== undefined
-    ? `SELECT DISTINCT note_id AS id FROM note_tags WHERE tag_name IN (${inPh})`
+    ? `SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})`
     : `SELECT id FROM notes WHERE 1`;
   const idCol = tagFilter !== undefined ? "note_id" : "id";
   const cte =
     `WITH visible AS (${base}` +
-    (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh}))` : "") +
+    (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))` : "") +
     `), vn AS (SELECT n.* FROM notes n JOIN visible v ON v.id = n.id)`;
   const a = [...tf, ...excludeTags];
-  const tagClause = tagFilter !== undefined ? `WHERE nt.tag_name IN (${inPh})` : "";
+  const tagClause = tagFilter !== undefined ? `WHERE nt.name IN (${inPh})` : "";
   const one = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).get(...(a as any[]), ...(extra as any[])) as T;
   const all = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).all(...(a as any[]), ...(extra as any[])) as T[];
 
@@ -3744,12 +4153,12 @@ function getScopedVaultStats(
     `SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS count FROM vn WHERE created_at IS NOT NULL GROUP BY month ORDER BY month ASC`,
   );
   const topTags = all<{ tag: string; count: number }>(
-    `SELECT nt.tag_name AS tag, COUNT(*) AS count FROM note_tags nt JOIN visible v ON v.id = nt.note_id
-     ${tagClause} GROUP BY nt.tag_name ORDER BY count DESC, nt.tag_name ASC LIMIT ?`,
+    `SELECT nt.name AS tag, COUNT(*) AS count FROM record_names nt JOIN visible v ON v.id = nt.note_id
+     ${tagClause} GROUP BY nt.name ORDER BY count DESC, nt.name ASC LIMIT ?`,
     ...tf, topTagsLimit,
   );
   const tagCount = one<{ c: number }>(
-    `SELECT COUNT(DISTINCT nt.tag_name) as c FROM note_tags nt JOIN visible v ON v.id = nt.note_id ${tagClause}`,
+    `SELECT COUNT(DISTINCT nt.name) as c FROM record_names nt JOIN visible v ON v.id = nt.note_id ${tagClause}`,
     ...tf,
   ).c;
   const attachmentCount = one<{ c: number }>("SELECT COUNT(*) as c FROM attachments at JOIN visible v ON v.id = at.note_id").c;
@@ -3821,9 +4230,9 @@ export function getVaultMap(
     const exPh = excludeTags.map(() => "?").join(",");
     const visibleCte =
       `WITH visible AS (
-         SELECT DISTINCT note_id AS id FROM note_tags WHERE tag_name IN (${inPh})` +
+         SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})` +
       (excludeTags.length > 0
-        ? ` AND note_id NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh}))`
+        ? ` AND note_id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))`
         : "") +
       `)`;
     const args = [...tagFilter, ...excludeTags];
@@ -3835,10 +4244,10 @@ export function getVaultMap(
     const tagRows = db
       .prepare(
         `${visibleCte}
-         SELECT nt.tag_name AS name, COUNT(*) AS count
-         FROM note_tags nt JOIN visible v ON v.id = nt.note_id
-         WHERE nt.tag_name IN (${inPh})
-         GROUP BY nt.tag_name
+         SELECT nt.name AS name, COUNT(*) AS count
+         FROM record_names nt JOIN visible v ON v.id = nt.note_id
+         WHERE nt.name IN (${inPh})
+         GROUP BY nt.name
          ORDER BY count DESC, name ASC`,
       )
       .all(...args, ...tagFilter) as { name: string; count: number }[];
@@ -3871,16 +4280,16 @@ export function getVaultMap(
 
   if (excludeTags.length > 0) {
     const exPh = excludeTags.map(() => "?").join(",");
-    const visibleCte = `WITH visible AS (SELECT id FROM notes WHERE id NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh})))`;
+    const visibleCte = `WITH visible AS (SELECT id FROM notes WHERE id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh})))`;
     const totalRow = db
       .prepare(`${visibleCte} SELECT COUNT(*) as c FROM visible`)
       .get(...excludeTags) as { c: number };
     const tagRows = db
       .prepare(
         `${visibleCte}
-         SELECT nt.tag_name AS name, COUNT(*) AS count
-         FROM note_tags nt JOIN visible v ON v.id = nt.note_id
-         GROUP BY nt.tag_name
+         SELECT nt.name AS name, COUNT(*) AS count
+         FROM record_names nt JOIN visible v ON v.id = nt.note_id
+         GROUP BY nt.name
          ORDER BY count DESC, name ASC`,
       )
       .all(...excludeTags) as { name: string; count: number }[];
@@ -3912,9 +4321,9 @@ export function getVaultMap(
 
   const tagRows = db
     .prepare(
-      `SELECT tag_name AS name, COUNT(*) AS count
-       FROM note_tags
-       GROUP BY tag_name
+      `SELECT name, COUNT(*) AS count
+       FROM record_names
+       GROUP BY name
        ORDER BY count DESC, name ASC`,
     )
     .all() as { name: string; count: number }[];
@@ -3988,20 +4397,23 @@ export function createNotes(db: Database, inputs: BulkNoteInput[]): Note[] {
 }
 
 export function batchTag(db: Database, noteIds: string[], tags: string[]): number {
+  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
-  // Canonical-bare-tag guard (vault#XXX) — batchTag has its own SQL (does NOT
-  // funnel through tagNote), so it strips leading `#` independently.
   const bareTags = tags.map(stripTagHash).filter((t) => t !== "");
   let count = 0;
 
   transaction(db, () => {
-    for (const tag of bareTags) {
-      insertTag.run(tag);
-    }
+    const typeFlags = bareTags.map((tag) => {
+      const isT = !!isTypeStmt.get(tag);
+      if (!isT) insertTag.run(tag);
+      return isT;
+    });
     for (const noteId of noteIds) {
-      for (const tag of bareTags) {
-        insertNoteTag.run(noteId, tag);
+      for (let i = 0; i < bareTags.length; i++) {
+        if (typeFlags[i]) insertRecordType.run(noteId, bareTags[i]!);
+        else insertNoteTag.run(noteId, bareTags[i]!);
         count++;
       }
     }
@@ -4011,16 +4423,16 @@ export function batchTag(db: Database, noteIds: string[], tags: string[]): numbe
 }
 
 export function batchUntag(db: Database, noteIds: string[], tags: string[]): number {
-  const stmt = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
-  // Mirror batchTag's bare-tag normalization so removing `#tag` deletes the
-  // bare row.
+  const delTag = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
+  const delType = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
   const bareTags = tags.map(stripTagHash).filter((t) => t !== "");
   let count = 0;
 
   transaction(db, () => {
     for (const noteId of noteIds) {
       for (const tag of bareTags) {
-        stmt.run(noteId, tag);
+        delTag.run(noteId, tag);
+        delType.run(noteId, tag);
         count++;
       }
     }
@@ -4081,4 +4493,13 @@ function rowToNote(row: NoteRow): Note {
     lastUpdatedBy: row.last_updated_by ?? null,
     lastUpdatedVia: row.last_updated_via ?? null,
   };
+}
+
+/**
+ * Whether an aggregate's `group_by` groups by type name (schema 34): `"type"`, unless the vault has an indexed field
+ * called `type`, which kept its meaning from before (the field's values). The doors use it too, to scrub type-name
+ * groups a tag-scoped key can't see.
+ */
+export function groupsByTypeName(db: Database, groupBy: unknown): boolean {
+  return groupBy === "type" && getIndexedField(db, "type") === null;
 }

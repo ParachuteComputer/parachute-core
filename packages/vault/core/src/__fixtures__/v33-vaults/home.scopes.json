@@ -1,0 +1,94 @@
+{
+  "engine_schema": 32,
+  "private_tags": [
+    "capture"
+  ],
+  "ids": {
+    "idea": "01M9D83FYMGP3XHMPW6XBZMCP0",
+    "project": "01M9D83FYQBG8AEM5F7TP5ND1R",
+    "novel": "01M9D83FYVF6QE840RXYXQNFSY",
+    "capture": "01M9D83FYWEVDKARQQEDDBTQXZ",
+    "mixed": "01M9D83FYXNYZNAMN9QS5BZ243",
+    "food": "01M9D83FYXNYZNAMN9QS5BZ244",
+    "area": "01M9D83FYY29CS906H36DVQRM1",
+    "untagged": "01M9D83FYY29CS906H36DVQRM2",
+    "skill": "01M9D83FYZSJBSB8X0W4EJFK3H",
+    "skillFile": "01M9D83FZ06M4ZFXSWG7XFM4SN",
+    "agentSkill": "01M9D83FZ15KZH5YM48H5RC2H2"
+  },
+  "scopes": [
+    {
+      "scoped_tags": [
+        "project"
+      ],
+      "visible": [
+        "01M9D83FYQBG8AEM5F7TP5ND1R"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "area"
+      ],
+      "visible": [
+        "01M9D83FYQBG8AEM5F7TP5ND1R",
+        "01M9D83FYY29CS906H36DVQRM1"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "book"
+      ],
+      "visible": [
+        "01M9D83FYVF6QE840RXYXQNFSY"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "health"
+      ],
+      "visible": [
+        "01M9D83FYXNYZNAMN9QS5BZ244"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "idea",
+        "novel"
+      ],
+      "visible": [
+        "01M9D83FYMGP3XHMPW6XBZMCP0",
+        "01M9D83FYVF6QE840RXYXQNFSY"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "capture"
+      ],
+      "visible": [
+        "01M9D83FYWEVDKARQQEDDBTQXZ",
+        "01M9D83FYXNYZNAMN9QS5BZ243"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "skill"
+      ],
+      "visible": [
+        "01M9D83FYZSJBSB8X0W4EJFK3H",
+        "01M9D83FZ06M4ZFXSWG7XFM4SN",
+        "01M9D83FZ15KZH5YM48H5RC2H2"
+      ]
+    },
+    {
+      "grant": "reading-buddy",
+      "scoped_tags": [
+        "novel",
+        "project"
+      ],
+      "visible": [
+        "01M9D83FYQBG8AEM5F7TP5ND1R",
+        "01M9D83FYVF6QE840RXYXQNFSY"
+      ]
+    }
+  ]
+}

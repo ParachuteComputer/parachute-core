@@ -13,7 +13,7 @@ import { tmpdir } from "os";
 import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
-import { handleTags } from "./routes.ts";
+import { handleTags, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { handleMcp } from "./mcp-http.ts";
 import type { AuthResult } from "./auth.ts";
 import { INDEXED_FIELD_LIMIT, IndexedFieldLimitError } from "../core/src/indexed-fields.ts";
@@ -64,8 +64,11 @@ async function atTheLimit() {
   return store;
 }
 
+// Schema 34 (T-643): fields live on types, so the PUT goes to `/api/types/:name` (marked as records-rest.ts does).
 function put(name: string, body: unknown) {
-  return new Request(`http://localhost/api/tags/${name}`, { method: "PUT", body: JSON.stringify(body) });
+  const req = new Request(`http://localhost/api/types/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) });
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
 }
 
 describe("indexed-field ceiling on the doors", () => {

@@ -2341,7 +2341,7 @@ describe("scope enforcement on /api/*", () => {
     expect(body.violating_notes).toBe(1);
   });
 
-  test("PUT /api/tags/:name with replace_fields drops omitted fields (no merge resurrection)", async () => {
+  test("PUT /api/types/:name with replace_fields drops omitted fields (no merge resurrection)", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("task", {
@@ -2349,7 +2349,23 @@ describe("scope enforcement on /api/*", () => {
     });
     const admin = await createAdminToken("journal");
 
-    const path = "/vault/journal/api/tags/task";
+    // Schema 34: `/api/tags` takes plain labels only; `fields` there is refused with the fix, and nothing changes.
+    const tagsPath = "/vault/journal/api/tags/task";
+    const refused = await route(
+      new Request(`http://localhost:1940${tagsPath}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+        body: JSON.stringify({ fields: { status: { type: "string" } }, replace_fields: true }),
+      }),
+      tagsPath,
+    );
+    expect(refused.status).toBe(422);
+    const refusal = (await refused.json()) as { error_type: string; hint?: string; error: string };
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.error).toContain("/api/types/task");
+    expect(Object.keys((await store.getTagRecord("task"))?.fields ?? {}).sort()).toEqual(["due", "status"]);
+
+    const path = "/vault/journal/api/types/task";
     // Send only `status` WITH replace_fields → `due` must be dropped.
     const res = await route(
       new Request(`http://localhost:1940${path}`, {
@@ -2365,7 +2381,7 @@ describe("scope enforcement on /api/*", () => {
     expect(rec?.fields?.due).toBeUndefined();
   });
 
-  test("PUT /api/tags/:name WITHOUT replace_fields preserves omitted fields (merge — MCP contract)", async () => {
+  test("PUT /api/types/:name WITHOUT replace_fields preserves omitted fields (merge — MCP contract)", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("task", {
@@ -2373,7 +2389,7 @@ describe("scope enforcement on /api/*", () => {
     });
     const admin = await createAdminToken("journal");
 
-    const path = "/vault/journal/api/tags/task";
+    const path = "/vault/journal/api/types/task";
     // Send only `status` WITHOUT the flag → `due` preserved (partial update).
     const res = await route(
       new Request(`http://localhost:1940${path}`, {

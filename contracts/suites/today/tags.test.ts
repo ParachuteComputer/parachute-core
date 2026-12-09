@@ -1,13 +1,14 @@
 // Tags with schemas: an app declares a type (a tag with fields); the vault holds every note to it.
+// Declared at /api/types where the vault has it (schema 34 refuses `fields` on /api/tags), else /api/tags (putType).
 import { describe, expect, test } from "bun:test";
-import { enc, operator, paths, runId } from "../lib.ts";
+import { enc, getType, operator, paths, putType, runId } from "../lib.ts";
 
 const api = operator();
 
 describe("tags and types", () => {
   test("an app declares a type with fields, and reads the declaration back", async () => {
     const tag = runId("task");
-    const put = await api.put(`/tags/${enc(tag)}`, {
+    const put = await putType(api, tag, {
       description: "A thing to do",
       fields: {
         status: { type: "string", enum: ["open", "done"], strict: true },
@@ -16,7 +17,7 @@ describe("tags and types", () => {
       },
     });
     expect(put.status, JSON.stringify(put.body)).toBe(200);
-    const got = await api.get(`/tags?tag=${enc(tag)}`);
+    const got = await getType(api, tag);
     expect(got.status).toBe(200);
     const decl = Array.isArray(got.body) ? got.body.find((t: any) => t.name === tag) : got.body;
     expect(decl.description).toBe("A thing to do");
@@ -25,7 +26,7 @@ describe("tags and types", () => {
 
   test("a strict field refuses a wrong value; the note is not written", async () => {
     const tag = runId("task");
-    await api.put(`/tags/${enc(tag)}`, { fields: { status: { type: "string", enum: ["open", "done"], strict: true } } });
+    await putType(api, tag, { fields: { status: { type: "string", enum: ["open", "done"], strict: true } } });
     const path = `${runId("tags")}/bad`;
     const bad = await api.post("/notes", { content: "x", path, tags: [tag], metadata: { status: "maybe" } });
     expect(bad.status).toBe(422);
@@ -38,7 +39,7 @@ describe("tags and types", () => {
 
   test("a strict field also guards updates, including adding the type later", async () => {
     const tag = runId("task");
-    await api.put(`/tags/${enc(tag)}`, { fields: { status: { type: "string", enum: ["open", "done"], strict: true } } });
+    await putType(api, tag, { fields: { status: { type: "string", enum: ["open", "done"], strict: true } } });
     const made = await api.post("/notes", { content: "x", path: `${runId("tags")}/later`, metadata: { status: "maybe" } });
     expect(made.status).toBe(201);
     const tagIt = await api.patch(`/notes/${made.body.id}`, { tags: { add: [tag] }, if_updated_at: made.body.updatedAt });
@@ -47,7 +48,7 @@ describe("tags and types", () => {
 
   test("a loose field accepts a wrong value but says so", async () => {
     const tag = runId("task");
-    await api.put(`/tags/${enc(tag)}`, { fields: { estimate: { type: "number" } } });
+    await putType(api, tag, { fields: { estimate: { type: "number" } } });
     const made = await api.post("/notes", {
       content: "x",
       path: `${runId("tags")}/loose`,
@@ -76,7 +77,7 @@ describe("tags and types", () => {
     // Field names are shared across types in one vault today (an indexed `status` here would clash with the
     // loose `status` other contracts declare), so this one gets its own name.
     const field = `stage_${runId("f").slice(2).replace(/-/g, "")}`;
-    const put = await api.put(`/tags/${enc(tag)}`, { fields: { [field]: { type: "string", indexed: true } } });
+    const put = await putType(api, tag, { fields: { [field]: { type: "string", indexed: true } } });
     expect(put.status, JSON.stringify(put.body)).toBe(200);
     const r = runId("tags");
     await api.post("/notes", { content: "o", path: `${r}/open`, tags: [tag], metadata: { [field]: "open" } });
@@ -88,9 +89,9 @@ describe("tags and types", () => {
 
   test("two types that disagree about a shared field's type are refused, not silently merged", async () => {
     const field = `when_${runId("f").slice(2).replace(/-/g, "")}`;
-    const first = await api.put(`/tags/${enc(runId("a"))}`, { fields: { [field]: { type: "date", indexed: true } } });
+    const first = await putType(api, runId("a"), { fields: { [field]: { type: "date", indexed: true } } });
     expect(first.status).toBe(200);
-    const second = await api.put(`/tags/${enc(runId("b"))}`, { fields: { [field]: { type: "number", indexed: true } } });
+    const second = await putType(api, runId("b"), { fields: { [field]: { type: "number", indexed: true } } });
     expect(second.status).toBeGreaterThanOrEqual(400);
     expect(second.status).toBeLessThan(500);
   });

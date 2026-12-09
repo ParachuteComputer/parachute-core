@@ -6,6 +6,7 @@
  * What was tried and left out: a hint that a type declares none of the fields a record carries, with a ready
  * `manage-types` call. Across 75 replies that carried it a cheap model acted on 3 (structsims RESULTS.md).
  */
+import { isBuiltinTypeName } from "./builtin-types.js";
 import { SKILL_TYPE } from "./skills.js";
 import { APPLET_TAG } from "./applet-record.js";
 
@@ -14,13 +15,15 @@ export interface ShapeHint {
   message: string;
 }
 
-/** Types whose records are the server's own business. */
-const OWN = new Set([SKILL_TYPE, APPLET_TAG, "template", "parachute-receipt"]);
+/** Legacy/hidden types whose records don't need a user path hint. All built-in `parachute/*` types are excluded automatically. */
+const OWN = new Set([SKILL_TYPE, APPLET_TAG, "template", "guide", "parachute-receipt"]);
 
-/** The hints for one written note (`tags` as stored). */
-export function shapeHintsFor(note: { id?: unknown; path?: unknown; tags?: unknown }): ShapeHint[] {
+/** The hints for one written note (`tags` / `types` as stored). */
+export function shapeHintsFor(note: { id?: unknown; path?: unknown; tags?: unknown; types?: unknown }): ShapeHint[] {
   const tags = Array.isArray(note.tags) ? (note.tags as unknown[]).filter((t): t is string => typeof t === "string") : [];
-  if (tags.some((t) => OWN.has(t))) return [];
+  const types = Array.isArray(note.types) ? (note.types as unknown[]).filter((t): t is string => typeof t === "string") : [];
+  const all = [...types, ...tags];
+  if (all.some((t) => OWN.has(t) || isBuiltinTypeName(t))) return [];
   if (typeof note.path === "string" && note.path.trim() !== "") return [];
   return [
     {

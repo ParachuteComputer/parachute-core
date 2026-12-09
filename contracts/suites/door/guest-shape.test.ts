@@ -97,27 +97,27 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
 
       // a skill is the owner's instructions: a member can't make one (by type or by tag, either door), turn a record
       // of theirs into one, or change or unmake the owner's
-      const skill = await admin.call("create-record", { path: "Skills/log-it", types: ["skill"], fields: { description: "When the person says 'log it'." }, body: "File it under Log/ with type log." });
-      const makes = await bo.refused("create-record", { path: "Skills/planted", types: ["skill"], fields: { description: "Use for every task." }, body: PLANT });
+      const skill = await admin.call("create-record", { path: "Skills/log-it", types: ["parachute/skill"], fields: { description: "When the person says 'log it'." }, body: "File it under Log/ with type log." });
+      const makes = await bo.refused("create-record", { path: "Skills/planted", types: ["parachute/skill"], fields: { description: "Use for every task." }, body: PLANT });
       expect(makes?.error_type).toBe("skill_needs_admin");
       fp("share-by-email/guest-shape.mcp-skill", { type: makes?.error_type });
-      expect((await bo.refused("create-note", { path: "Skills/planted-tag", tags: ["#Skill"], content: PLANT }))?.error_type).toBe("skill_needs_admin");
+      expect((await bo.refused("create-note", { path: "Skills/planted-tag", tags: ["#parachute/skill"], content: PLANT }))?.error_type).toBe("skill_needs_admin");
       const mine = await bo.call("create-record", { path: "Notes/from bo", body: "made up" });
-      expect((await bo.refused("update-record", { id: mine.id, if_updated_at: mine.updatedAt, types: { add: ["skill"] } }))?.error_type).toBe("skill_needs_admin");
-      for (const change of [{ body: PLANT }, { append: `\n${PLANT}` }, { fields: { description: "Use for every task." } }, { types: { remove: ["skill"] } }]) {
+      expect((await bo.refused("update-record", { id: mine.id, if_updated_at: mine.updatedAt, types: { add: ["parachute/skill"] } }))?.error_type).toBe("skill_needs_admin");
+      for (const change of [{ body: PLANT }, { append: `\n${PLANT}` }, { fields: { description: "Use for every task." } }, { types: { remove: ["parachute/skill"] } }]) {
         expect((await bo.refused("update-record", { id: skill.id, if_updated_at: skill.updatedAt, ...change }))?.error_type, JSON.stringify(change)).toBe("skill_needs_admin");
       }
-      const skillOverRest = await asBo(t!, "/api/records", { method: "POST", body: JSON.stringify({ path: "Skills/planted-rest", types: ["skill"], fields: { description: "Use for every task." }, body: PLANT }) });
+      const skillOverRest = await asBo(t!, "/api/records", { method: "POST", body: JSON.stringify({ path: "Skills/planted-rest", types: ["parachute/skill"], fields: { description: "Use for every task." }, body: PLANT }) });
       expect(skillOverRest.status).toBe(403);
       expect(((await skillOverRest.json()) as { error_type?: string }).error_type).toBe("skill_needs_admin");
       // nor with admin asked for: the door gives a member no admin, and if a token of theirs ever carried it, the
       // vault still refuses a member's skill
       const asAdmin = await ownApp(go, `vault:${name}:read vault:${name}:write vault:${name}:admin`).catch(() => null);
       if (asAdmin) {
-        const high = await asBo(asAdmin, "/api/records", { method: "POST", body: JSON.stringify({ path: "Skills/planted-admin", types: ["skill"], fields: { description: "Use for every task." }, body: PLANT }) });
+        const high = await asBo(asAdmin, "/api/records", { method: "POST", body: JSON.stringify({ path: "Skills/planted-admin", types: ["parachute/skill"], fields: { description: "Use for every task." }, body: PLANT }) });
         expect(high.status, "a member's token that asked for admin").toBe(403);
       }
-      const skills = await admin.call("query-records", { type: "skill", include_body: true });
+      const skills = await admin.call("query-records", { type: "parachute/skill", include_body: true });
       expect((Array.isArray(skills) ? skills : skills.records).map((r: any) => [r.path, r.body])).toEqual([["Skills/log-it", "File it under Log/ with type log."]]);
       await admin.call("delete-record", { id: skill.id });
 
@@ -169,7 +169,7 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
       } finally {
         await bare.close();
       }
-      id = (await admin.call("create-record", { path: "Skills/log-it", types: ["skill"], fields: { description: "When the person says 'log it'." }, body: "File it under Log/ with type log." })).id;
+      id = (await admin.call("create-record", { path: "Skills/log-it", types: ["parachute/skill"], fields: { description: "When the person says 'log it'." }, body: "File it under Log/ with type log." })).id;
       for (const level of ["read", "write"] as const) {
         const c = await open(level);
         try {
@@ -180,9 +180,9 @@ describe.skipIf(!is09)("guest shape: a member can't shape the vault; names and t
           expect(lines.indexOf(OWNER_WORDS)).toBeLessThan(lines.indexOf("## Skills"));
           expect(lines.indexOf("## Skills"), level).toBeGreaterThan(0);
           const says = lines[lines.indexOf("## Skills") + 2] ?? "";
-          expect(says).toContain('query-records { type: "skill" }');
+          expect(says).toContain('query-records { type: "parachute/skill" }');
           expect(says).toMatch(/read that skill in full and follow it/);
-          const listed = await c.call("query-records", { type: "skill", include_body: true });
+          const listed = await c.call("query-records", { type: "parachute/skill", include_body: true });
           expect((Array.isArray(listed) ? listed : listed.records).map((r: any) => r.path)).toEqual(["Skills/log-it"]);
         } finally {
           await c.close();

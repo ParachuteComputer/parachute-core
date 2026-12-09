@@ -5,6 +5,8 @@
  * tools operate on that vault and vault-info picks up its config directly.
  */
 
+import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { isShellClaimRequired } from "./hub-jwt.ts";
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
 import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
@@ -19,7 +21,7 @@ import { mergeTypesIntoTags } from "../core/src/tag-kind.ts";
 import { recordWords } from "../core/src/mcp-records.ts";
 import { shapeRecordSurface, vaultInfoDescriptionRefusal } from "../core/src/mcp-surface.ts";
 import { countName } from "./name-usage.ts";
-import { getNote, getNoteTags, getVaultMap, getVaultStats } from "../core/src/notes.ts";
+import { getNote, getNoteTags, getVaultMap, getVaultStats, groupsByTypeName } from "../core/src/notes.ts";
 import { narrowLinkWarningsForVisibility } from "../core/src/wikilinks.ts";
 import type { Note } from "../core/src/types.ts";
 import {
@@ -438,6 +440,15 @@ export function generateScopedMcpTools(
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
     // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
     maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
+    standing: {
+      admin: !auth || hasScopeForVault(auth.scopes, vaultName, "admin"),
+      scoped,
+      member: auth?.member === true,
+      shell: !auth || auth.shell === true,
+      requireShellClaim: isShellClaimRequired(),
+      actor: writeContext?.actor ?? null,
+      via: writeContext?.via ?? null,
+    },
     ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
@@ -750,9 +761,10 @@ function applyTagScopeWrappers(
       else n.validation_status = scrubbed;
     }
     const out = scoped ? scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags) : n;
-    // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
-    // (the co-tag rule above: a reply names only tags in scope).
-    if (scoped && out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
+    // T-476: `applet_manifest` says the record is a `parachute/applet`. A key that can't see that type isn't told so
+    // (the co-tag rule above: a reply names only names in scope).
+    const namesApplet = (xs: unknown) => Array.isArray(xs) && xs.includes("parachute/applet");
+    if (scoped && out && Array.isArray(out.warnings) && !namesApplet(out.types) && !namesApplet(out.tags)) {
       out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
       if (out.warnings.length === 0) delete out.warnings;
     }
@@ -936,7 +948,8 @@ function applyTagScopeWrappers(
     // still fall through to the per-note scope filter below.
     if ((params as any).aggregate && Array.isArray(result) && result.every(isAggregateRow)) {
       const groupBy = (params as any).aggregate?.group_by;
-      if (allowed && groupBy === "tag" && Array.isArray(result)) {
+      // Schema 34: a type rollup's groups are type names, scrubbed the same way.
+      if (allowed && (groupBy === "tag" || groupsByTypeName(store.db, groupBy)) && Array.isArray(result)) {
         return result.filter(
           (r: any) => typeof r?.group === "string" && tagVisibleInScope(r.group, allowed, rawTags),
         );
@@ -1034,6 +1047,19 @@ function applyTagScopeWrappers(
         ? await scrubTagCountsForPrivateTags(store, result.filter((t: any) => allowed.has(t.name)), allowed)
         : result;
       return await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
+    }
+    // Schema 34 `list-types` envelope: `{ types: [...], also: { tags, hidden } }`.
+    if (result && typeof result === "object" && Array.isArray((result as any).types)) {
+      const list = (result as any).types as any[];
+      const afterScope = allowed
+        ? await scrubTagCountsForPrivateTags(store, list.filter((t: any) => allowed.has(t.name)), allowed)
+        : list;
+      const afterSkills = await scrubTagCountsForHiddenSkills(store, afterScope, skillsPin, allowed);
+      return {
+        ...(result as Record<string, unknown>),
+        types: afterSkills,
+        ...(allowed ? { also: { tags: 0, hidden: 0 } } : {}),
+      };
     }
     // T-641 K2: one tag's detail carries counts too; a pin that withholds skills takes them off.
     if (skillsPin && result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
@@ -1415,7 +1441,12 @@ function overrideVaultInfo(
 
     const result: Record<string, unknown> = {
       name: config.name,
+      schema_version: SCHEMA_VERSION,
       description: servedDescription(config.name, config.description) ?? null,
+      record: {
+        system: ["id", "path", "extension", "created_at", "updated_at", "created_by", "updated_by"],
+        built_in: ["types", "tags", "body", "links", "files"],
+      },
       coordinates: {
         name: config.name,
         base_url: coords.hubOriginKnown ? `${coordBase}/vault/${config.name}` : null,

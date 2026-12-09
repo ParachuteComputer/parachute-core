@@ -25,7 +25,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { enc, mcp, must, operator, pass, rest, runId, safeFetch, services, type Reply } from "../lib.ts";
+import { enc, mcp, must, operator, pass, putType, rest, runId, safeFetch, services, type Reply } from "../lib.ts";
 import { claims, mintOverHttp, note, scopedAdmin, subscribe } from "./_lib.ts";
 
 const s = services();
@@ -77,6 +77,15 @@ async function opPatch(id: string, body: Record<string, unknown>): Promise<Reply
   const r = await op.patch(`/notes/${enc(id)}`, { ...body, if_updated_at: at });
   if (r.status !== 200) throw new Error(`setup: PATCH ${id} gave ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
   return r;
+}
+
+/**
+ * Whether a name is still there, as a type or as a tag (schema 34, T-643: a name a type is declared under becomes a
+ * type, and `/api/tags/<type>` answers 422 use_types_endpoint). 200 when it is.
+ */
+async function nameStatus(name: string): Promise<number> {
+  const t = await op.get(`/types/${enc(name)}`);
+  return t.status === 200 ? 200 : (await op.get(`/tags/${enc(name)}`)).status;
 }
 
 /** A cursor's watermark (it is base64url JSON: anyone holding it can read it). */
@@ -178,7 +187,7 @@ describe("gap 1: a scoped writer can't link into a hidden note, or learn that it
   // scoped writer edited the list, so the writer's edit destroyed a link it never saw.
   for (const { door, words } of DOORS) test(`REST /api/${door}: a scoped writer's edit of a reference list keeps another writer's link to a hidden note`, async () => {
     const typed = `${MINE}/ref${door}`;
-    const put = await op.put(`/tags/${enc(typed)}`, { fields: { related: { type: "reference", cardinality: "many" } } });
+    const put = await putType(op, typed, { fields: { related: { type: "reference", cardinality: "many" } } });
     if (put.status >= 300) throw new Error(`setup: declaring ${typed} gave ${put.status}: ${JSON.stringify(put.body).slice(0, 200)}`);
     const visibleId = await note(`${R}/g1/${door}-ref-visible`, "visible", [MINE]);
     const r = await op.post("/notes", { content: "has references", path: `${R}/g1/${door}-ref-from`, tags: [MINE, typed], metadata: { related: [hiddenId] } });
@@ -278,13 +287,43 @@ describe("gap 2: no truncation or paging signal tells a scoped reader that hidde
     }
   });
 
-  test("/api/types counts for a scoped pass what /api/tags counts, and names no hidden tag (gap 5 on the record door)", async () => {
+  // Schema 34 (T-643 §2.2): types and tags are two spaces, so a type's count is in /api/types and a tag's in /api/tags;
+  // each is checked against what the pass can read, like with like. A type with one record in the scope and one
+  // outside it must count one for the scoped pass (two for the operator).
+  test("/api/types and /api/tags count for a scoped pass only what it can read, and name no hidden tag (gap 5 on the record door)", async () => {
+    // A type inside the scope (declared under MINE) and one outside it (SHARED), each with a record the pass can
+    // read and, for the one outside, a record it can't. Paths are outside `${R}/g2/`, which the paging test walks.
+    const INSIDE = `${R}g2under`;
+    const SHARED = `${R}g2kind`;
+    const declared = [await op.put(`/types/${enc(INSIDE)}?force=true`, { parent_names: [MINE] }), await putType(op, SHARED, { fields: { g2_label: { type: "string" } } })];
+    for (const d of declared) if (d.status >= 300) throw new Error(`setup: declaring a type gave ${d.status}: ${JSON.stringify(d.body).slice(0, 200)}`);
+    await note(`${R}/g2k/inside`, "a typed note in scope", [INSIDE]);
+    await note(`${R}/g2k/shared-mine`, "a typed note in scope", [MINE, SHARED]);
+    await note(`${R}/g2k/shared-hidden`, `a typed note outside the scope ${SECRET}`, [OTHER, SHARED]);
     const reader = rest(s.vaultViaHub, await pass({ level: "read", tags: [MINE] }));
     const [types, tags] = [await reader.get("/types"), await reader.get("/tags")];
     expect(types.status).toBe(200);
-    const counts = (rows: any[]) => JSON.stringify(rows.map((r) => [r.name, r.count, r.expanded_count]).sort());
-    must(counts(types.body) === counts(tags.body), `/api/types counted differently from /api/tags: ${counts(types.body).slice(0, 300)} vs ${counts(tags.body).slice(0, 300)}`);
+    expect(tags.status).toBe(200);
+    const row = (rows: any[], name: string) => rows.find((r) => r.name === name);
+    expect(row((await op.get("/types")).body, SHARED)?.count, "the operator counts both typed notes").toBe(2);
+    expect(row(types.body, INSIDE)?.count, `the scoped pass's own type: ${JSON.stringify(row(types.body, INSIDE))}`).toBe(1);
+    // SHARED isn't a name in the scope, so the pass may not be shown it at all; if it is, it counts only what it reads.
+    const shared = row(types.body, SHARED);
+    must(shared === undefined || shared.count === 1, `/api/types counted a scoped pass a record outside its scope: ${JSON.stringify(shared)}`);
     must(!JSON.stringify(types.body).includes(OTHER), "/api/types named a tag outside the pass's scope");
+    must(!JSON.stringify(tags.body).includes(OTHER), "/api/tags named a tag outside the pass's scope");
+    // Every count the scoped pass is shown is the number of records it can read under that name.
+    for (const [space, rows] of [["types", types.body], ["tags", tags.body]] as const) {
+      for (const r of rows as any[]) {
+        if (!String(r.name).startsWith(R) && r.name !== MINE) continue;
+        const q = space === "types" ? `type=${enc(r.name)}` : `tag=${enc(r.name)}`;
+        const seen = await reader.get(`/records?${q}&limit=500`);
+        const n = (seen.body.records ?? seen.body).length;
+        // A query by a name takes in the names under it, as `expanded_count` does (`count` is the name alone).
+        const shown = r.expanded_count ?? r.count;
+        must(shown === n && r.count <= n, `/api/${space} counted ${r.name} as ${r.count} (${r.expanded_count} with the names under it) for a scoped pass that reads ${n}`);
+      }
+    }
   });
 
   test("cursor paging walks every note a scoped reader can see, past pages of hidden ones", async () => {
@@ -392,7 +431,11 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     refused(await op.post("/tags/merge", { sources: [KEPT], target: SPARE }), "merging a key's tag away", key);
     refused(await op.post("/tags/merge", { sources: [SPARE], target: KEPT }), "merging another tag into a key's tag", key);
     refused(await op.del(`/tags/${enc(KEPT)}`), "deleting a key's tag", key);
-    refused(await op.put(`/tags/${enc(SPARE)}`, { parent_names: [KEPT] }), "putting a tag under a key's tag", key);
+    // Schema 34: a plain tag has no parents; re-parenting is a type change, refused here with the way to it, and
+    // guarded on /api/types (next test).
+    const reparent = await op.put(`/tags/${enc(SPARE)}`, { parent_names: [KEPT] });
+    expect(reparent.status, JSON.stringify(reparent.body)).toBe(422);
+    expect(reparent.body?.error_type).toBe("use_types_endpoint");
     expect((await rest(s.vaultViaHub, keyed).get(`/notes?tag=${enc(KEPT)}`)).body.length).toBe(1);
   });
 
@@ -411,14 +454,14 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     await note(`${R}/g6/priv-sub`, "private by prefix", [`${PRIV}/diary`]);
     refused(await op.post(`/tags/${enc(`${PRIV}/diary`)}/rename`, { new_name: `${R}diary` }), "renaming a private tag's sub-tag out from under it");
     refused(await op.post("/tags/merge", { sources: [`${PRIV}/diary`], target: SPARE }), "merging a private tag's sub-tag away");
-    expect((await op.put(`/tags/${enc(`${R}pchild`)}?force=true`, { parent_names: [PRIV] })).status).toBe(200);
+    expect((await op.put(`/types/${enc(`${R}pchild`)}?force=true`, { parent_names: [PRIV] })).status).toBe(200);
     await note(`${R}/g6/priv-child`, "private by parent", [`${R}pchild`]);
     refused(await op.post("/tags/merge", { sources: [`${R}pchild`], target: SPARE }), "merging a private tag's child away");
-    refused(await op.del(`/tags/${enc(`${R}pchild`)}`), "deleting a private tag's child");
+    refused(await op.del(`/types/${enc(`${R}pchild`)}`), "deleting a private tag's child");
     refused(await op.post("/tags/merge", { sources: [SPARE], target: `${KEPT}/sub` }), "merging into a name under a key's tag", key);
-    expect((await op.put(`/tags/${enc(`${R}kchild`)}?force=true`, { parent_names: [KEPT] })).status).toBe(200);
+    expect((await op.put(`/types/${enc(`${R}kchild`)}?force=true`, { parent_names: [KEPT] })).status).toBe(200);
     refused(await op.post("/tags/merge", { sources: [SPARE], target: `${R}kchild` }), "merging into a key's tag's child", key);
-    expect((await op.get(`/tags/${enc(`${PRIV}/diary`)}`)).status).toBe(200);
+    expect(await nameStatus(`${PRIV}/diary`)).toBe(200);
   });
 
   // Round-1 review: the refusal named every key and private tag the change touched, so a tag-scoped admin (minted
@@ -429,15 +472,15 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     const ITS = `${R}its`;
     const LONE = `${R}lone`;
     await note(`${R}/g6/fam`, "another key's", [FAM]);
-    expect((await op.put(`/tags/${enc(ITS)}?force=true`, { parent_names: [FAM] })).status).toBe(200);
-    expect((await op.put(`/tags/${enc(`${LONE}a`)}?force=true`, { parent_names: [LONE] })).status).toBe(200);
+    expect((await op.put(`/types/${enc(ITS)}?force=true`, { parent_names: [FAM] })).status).toBe(200);
+    expect((await op.put(`/types/${enc(`${LONE}a`)}?force=true`, { parent_names: [LONE] })).status).toBe(200);
     const famKey = keyName(await pass({ level: "read", tags: [FAM] }));
     await note(`${R}/g6/its`, "the scoped admin's", [ITS]);
     await note(`${R}/g6/lone`, "the scoped admin's, reached by no other key", [LONE]);
     const token = await scopedAdmin([ITS, LONE]);
     const admin = rest(s.vaultViaHub, token);
-    const reached = await admin.put(`/tags/${enc(ITS)}`, { parent_names: [] });
-    const free = await admin.del(`/tags/${enc(`${LONE}a`)}`);
+    const reached = await admin.put(`/types/${enc(ITS)}`, { parent_names: [] });
+    const free = await admin.del(`/types/${enc(`${LONE}a`)}`);
     for (const [what, r] of [["re-parenting its tag away from another key's", reached], ["deleting a tag no other key reaches", free]] as const) {
       const body = JSON.stringify(r.body);
       must(!body.includes(famKey) && !body.includes(FAM) && !body.includes(PRIV) && !body.includes(KEPT), `${what}: the refusal named a key or tag outside the scope: ${body.slice(0, 300)}`);
@@ -450,7 +493,7 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     } finally {
       await c.close();
     }
-    expect(JSON.stringify((await op.get(`/tags/${enc(ITS)}`)).body?.parent_names ?? null)).toContain(FAM);
+    expect(JSON.stringify((await op.get(`/types/${enc(ITS)}`)).body?.parent_names ?? null)).toContain(FAM);
   });
 
   // Review round 2: the store strips a leading `#` or whitespace from a rename's new name and a merge's target, so
@@ -502,8 +545,11 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
   });
 
   test("REST: rename and delete of a private tag and of the published tag", async () => {
-    refused(await op.post(`/tags/${enc(PRIV)}/rename`, { new_name: `${PRIV}x` }), "renaming a private tag");
-    refused(await op.del(`/tags/${enc(PRIV)}`), "deleting a private tag");
+    // Schema 34: a name a type is declared under becomes a type (the test above puts one under PRIV), so the private
+    // name is changed in whichever space holds it.
+    const space = (await op.get(`/types/${enc(PRIV)}`)).status === 200 ? "types" : "tags";
+    refused(await op.post(`/${space}/${enc(PRIV)}/rename`, { new_name: `${PRIV}x` }), "renaming a private tag");
+    refused(await op.del(`/${space}/${enc(PRIV)}`), "deleting a private tag");
     refused(await op.post(`/tags/publish/rename`, { new_name: `${R}pub` }), "renaming the published tag");
   });
 
@@ -515,15 +561,18 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     } finally {
       await c.close();
     }
-    expect((await op.get(`/tags/${enc(KEPT)}`)).status).toBe(200);
+    expect(await nameStatus(KEPT)).toBe(200);
   });
 
   test("a scoped admin can't put its tag under a tag outside its scope", async () => {
     // A pass an older hub minted (0.9.1 refuses to mint one, gap 4).
+    // Schema 34: only a type has parents, so the scoped admin's own name here is a type under its tag.
+    const ITS_TYPE = `${MINE}/kind`;
+    expect((await op.put(`/types/${enc(ITS_TYPE)}`, { fields: { k: { type: "string" } } })).status).toBe(200);
     const admin = rest(s.vaultViaHub, await scopedAdmin([MINE]));
-    const r = await admin.put(`/tags/${enc(MINE)}?force=true`, { parent_names: [OTHER] });
-    must(r.status === 403 || r.status === 404, `a scoped admin named a parent outside its scope (status ${r.status})`);
-    expect(JSON.stringify((await op.get(`/tags/${enc(MINE)}`)).body?.parent_names ?? null)).not.toContain(OTHER);
+    const r = await admin.put(`/types/${enc(ITS_TYPE)}?force=true`, { parent_names: [OTHER] });
+    must(r.status === 403 || r.status === 404, `a scoped admin named a parent outside its scope (status ${r.status}): ${JSON.stringify(r.body).slice(0, 200)}`);
+    expect(JSON.stringify((await op.get(`/types/${enc(ITS_TYPE)}`)).body?.parent_names ?? null)).not.toContain(OTHER);
   });
 
   // T-576: one guard for every door (core tag-change-guard.ts). Only admin passes a fence with force; an owner write
@@ -550,7 +599,7 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     } finally {
       await wc.close();
     }
-    expect((await op.get(`/tags/${enc(KEPT)}`)).status).toBe(200);
+    expect(await nameStatus(KEPT)).toBe(200);
     // an admin's force passes the same kind of fence (a tag of its own key, so the rest of this file keeps KEPT)
     const LENT = `${R}lent`;
     const lent = keyName(await pass({ level: "read", tags: [LENT] }));
@@ -563,7 +612,7 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
     } finally {
       await ac.close();
     }
-    expect((await op.get(`/tags/${enc(`${LENT}2`)}`)).status).toBe(200);
+    expect(await nameStatus(`${LENT}2`)).toBe(200);
   });
 
   test("with force, the change goes through (positive control), and a tag no key names needs none", async () => {
@@ -579,13 +628,13 @@ describe("gap 7: a live subscription follows the scope as it is now, and a ticke
   const LATER = `${R}later`;
 
   test("a re-parented tag leaves the socket: no upsert after it, a remove instead", async () => {
-    await op.put(`/tags/${enc(CHILD)}?force=true`, { parent_names: [MINE] });
+    expect((await op.put(`/types/${enc(CHILD)}?force=true`, { parent_names: [MINE] })).status).toBe(200);
     const id = await note(`${R}/g7/child`, "first words", [CHILD]);
     const token = await pass({ level: "read", tags: [MINE] });
     expect((await rest(s.vaultViaHub, token).get(`/notes/${id}`)).status).toBe(200);
     const live = await subscribe(token);
     try {
-      expect((await op.put(`/tags/${enc(CHILD)}?force=true`, { parent_names: null })).status).toBe(200);
+      expect((await op.put(`/types/${enc(CHILD)}?force=true`, { parent_names: null })).status).toBe(200);
       expect((await rest(s.vaultViaHub, token).get(`/notes/${id}`)).status).toBe(404);
       await opPatch(id, { content: `second words ${SECRET}` });
       await live.waitFor((f) => f.type === "remove" && f.id === id, "the remove of a note that left the scope");
@@ -610,7 +659,7 @@ describe("gap 7: a live subscription follows the scope as it is now, and a ticke
     const token = await pass({ level: "read", tags: [MINE] });
     const live = await subscribe(token);
     try {
-      await op.put(`/tags/${enc(LATER)}?force=true`, { parent_names: [MINE] });
+      expect((await op.put(`/types/${enc(LATER)}?force=true`, { parent_names: [MINE] })).status).toBe(200);
       const id = await note(`${R}/g7/later`, "a later sub-tag", [LATER]);
       expect((await rest(s.vaultViaHub, token).get(`/notes/${id}`)).status).toBe(200);
       await live.waitFor((f) => f.type === "upsert" && f.note?.id === id, "the upsert of a note under a later sub-tag");

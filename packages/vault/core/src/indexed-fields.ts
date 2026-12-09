@@ -216,7 +216,7 @@ export function countIndexedFields(db: Database): number {
  */
 export function findUnusedIndexedFields(db: Database): UnusedIndexedField[] {
   const liveTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+    (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
   );
   const out: UnusedIndexedField[] = [];
   for (const f of listIndexedFields(db)) {
@@ -422,7 +422,7 @@ export function pruneOrphanedIndexedFields(
 ): PrunedField[] {
   const dryRun = opts.dryRun ?? true;
   const liveTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+    (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
   );
   const plan: PrunedField[] = [];
   for (const f of listIndexedFields(db)) {

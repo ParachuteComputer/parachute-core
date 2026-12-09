@@ -43,6 +43,7 @@
 import { Database } from "bun:sqlite";
 import { timestampToMs } from "./cursor.js";
 import { nearestName } from "./tag-hierarchy.js";
+import { builtinOf, validateStructuredFieldValue, type StructuredFieldSpec } from "./builtin-types.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -59,58 +60,19 @@ export interface SchemaField {
    * `type_mismatch` warning that previously fired on every integer-shaped
    * field because the validator had no `"integer"` case. See vault#310.
    */
-  type?: "string" | "number" | "integer" | "boolean" | "array" | "object" | "reference" | "date";
+  type?: "string" | "number" | "integer" | "boolean" | "array" | "object" | "reference" | "date" | "json";
   enum?: string[];
   description?: string;
-  /**
-   * Mirrors `TagFieldSchema.indexed` (core/src/tag-schemas.ts) — this field
-   * has a generated column + B-tree index maintained on `notes` (see
-   * core/src/indexed-fields.ts). Parsed here (not just there) because
-   * `validateNote` uses it: an indexed field is a QUERY CONTRACT, not just a
-   * storage hint, so a `type_mismatch` on an indexed field is always
-   * enforced (`strict: true` on that ONE warning) regardless of this field's
-   * own `strict` flag (vault#553 Decision A). Every other constraint
-   * (enum/required/cardinality) on an indexed field stays governed by
-   * `strict` as before — only the TYPE contract is unconditional, because
-   * that's the one a type-mismatched write can silently poison range
-   * queries with (SQLite's TEXT-sorts-above-INTEGER affinity ordering).
-   */
   indexed?: boolean;
-  /**
-   * Strict enforcement opt-in (vault#299, Part A). Default `false` — when
-   * unset/false, ALL constraints on this field are advisory: violations
-   * surface as `validation_status` warnings and the write succeeds (the
-   * historical byte-identical behavior). When `true`, ALL declared
-   * constraints on this field (type + enum + required + cardinality) flip
-   * to hard write rejections, all-or-nothing per field (the Gitcoin team's
-   * call — "enum + required together, not enum alone"). Free-form fields
-   * (`notes`/`description`) on an otherwise-strict tag stay advisory by
-   * simply leaving `strict` off — strictness is per-field, not per-tag.
-   */
   strict?: boolean;
-  /**
-   * Whether the field MUST be present (and non-null) on a note carrying this
-   * tag. Advisory under `strict:false` (a `required` violation surfaces as a
-   * `missing_required` warning); a hard rejection only when `strict:true`.
-   */
   required?: boolean;
-  /**
-   * Cardinality constraint for the field's value. `"one"` (the implicit
-   * default) means a single scalar — an array value is a `cardinality`
-   * violation. `"many"` means the value must be an array. Advisory under
-   * `strict:false`; a hard rejection when `strict:true`. Distinct from the
-   * relationship cardinality vocabulary (that governs typed links, not
-   * metadata fields).
-   */
   cardinality?: "one" | "many";
-  /**
-   * `type: "reference"` only. Opt-in target-type check: the note the value
-   * resolves to must carry at least one of these tags (or a descendant of one,
-   * via `parent_names`). Violation → `target_tag_mismatch` (advisory; a hard
-   * rejection when the field is `strict: true`). A value that doesn't resolve
-   * to a note yet (queued forward-ref, or ambiguous) → `unresolved_reference`,
-   * which is ALWAYS advisory — queued references must keep working.
-   */
+  many?: boolean;
+  fields?: Record<string, SchemaField>;
+  open?: boolean;
+  key?: string[];
+  unique?: boolean;
+  target_types?: string[];
   target_tags?: string[];
 }
 
@@ -185,6 +147,46 @@ export interface ValidationStatus {
 // Loading
 // ---------------------------------------------------------------------------
 
+function parseFieldObject(parsed: Record<string, unknown>, depth = 0): Record<string, SchemaField> {
+  const fields: Record<string, SchemaField> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const f = v as Record<string, unknown>;
+    const field: SchemaField = {};
+    if (typeof f.type === "string") field.type = f.type as SchemaField["type"];
+    if (Array.isArray(f.enum)) field.enum = f.enum.filter((x): x is string => typeof x === "string");
+    if (typeof f.description === "string") field.description = f.description;
+    if (f.indexed === true) field.indexed = true;
+    if (f.strict === true) field.strict = true;
+    if (f.required === true) field.required = true;
+    if (f.many === true) {
+      field.many = true;
+      field.cardinality = "many";
+    } else if (f.cardinality === "one" || f.cardinality === "many") {
+      field.cardinality = f.cardinality;
+    }
+    if (typeof f.open === "boolean") field.open = f.open;
+    if (Array.isArray(f.key)) {
+      const keys = f.key.filter((x): x is string => typeof x === "string" && x.length > 0);
+      if (keys.length > 0) field.key = keys;
+    }
+    if (f.unique === true) field.unique = true;
+    if (depth < 3 && f.fields && typeof f.fields === "object" && !Array.isArray(f.fields)) {
+      field.fields = parseFieldObject(f.fields as Record<string, unknown>, depth + 1);
+    }
+    const rawTargets = Array.isArray(f.target_types) ? f.target_types : Array.isArray(f.target_tags) ? f.target_tags : null;
+    if (rawTargets) {
+      const tt = rawTargets.filter((x): x is string => typeof x === "string" && x.length > 0);
+      if (tt.length > 0) {
+        field.target_tags = tt;
+        field.target_types = tt;
+      }
+    }
+    fields[k] = field;
+  }
+  return fields;
+}
+
 export function parseFieldsJson(raw: string | null): Record<string, SchemaField> {
   if (!raw) return {};
   let parsed: unknown;
@@ -194,25 +196,7 @@ export function parseFieldsJson(raw: string | null): Record<string, SchemaField>
     return {};
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const fields: Record<string, SchemaField> = {};
-  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!v || typeof v !== "object") continue;
-    const f = v as Record<string, unknown>;
-    const field: SchemaField = {};
-    if (typeof f.type === "string") field.type = f.type as SchemaField["type"];
-    if (Array.isArray(f.enum)) field.enum = f.enum.filter((x): x is string => typeof x === "string");
-    if (typeof f.description === "string") field.description = f.description;
-    if (f.indexed === true) field.indexed = true;
-    if (f.strict === true) field.strict = true;
-    if (f.required === true) field.required = true;
-    if (f.cardinality === "one" || f.cardinality === "many") field.cardinality = f.cardinality;
-    if (Array.isArray(f.target_tags)) {
-      const tt = f.target_tags.filter((x): x is string => typeof x === "string" && x.length > 0);
-      if (tt.length > 0) field.target_tags = tt;
-    }
-    fields[k] = field;
-  }
-  return fields;
+  return parseFieldObject(parsed as Record<string, unknown>, 0);
 }
 
 function parseParentsJson(raw: string | null): string[] {
@@ -224,21 +208,28 @@ function parseParentsJson(raw: string | null): string[] {
 }
 
 /**
- * Build a resolution map from the `tags` table. Returns a well-formed
- * `ResolvedSchemas` even when no tag declares fields (empty `tagToFields`).
+ * Build a resolution map from the `types` table (plus built-in registry fields).
  */
 export function loadSchemaConfig(db: Database): ResolvedSchemas {
   const allTags = new Set<string>();
   const tagToFields = new Map<string, Record<string, SchemaField>>();
   const tagToParents = new Map<string, string[]>();
   const rows = db.prepare(
-    `SELECT name, fields, parent_names FROM tags`,
-  ).all() as { name: string; fields: string | null; parent_names: string | null }[];
+    `SELECT name, fields, parents AS parent_names, origin FROM types`,
+  ).all() as { name: string; fields: string | null; parent_names: string | null; origin: string | null }[];
   for (const row of rows) {
     if (!row.name) continue;
     allTags.add(row.name);
-    const fields = parseFieldsJson(row.fields);
-    if (Object.keys(fields).length > 0) tagToFields.set(row.name, fields);
+    const userFields = parseFieldsJson(row.fields);
+    const b = builtinOf(row.name);
+    if (b) {
+      const regFields = parseFieldObject(b.fields as unknown as Record<string, unknown>, 0);
+      for (const spec of Object.values(regFields)) spec.strict = true;
+      const merged = { ...userFields, ...regFields };
+      if (Object.keys(merged).length > 0) tagToFields.set(row.name, merged);
+    } else if (Object.keys(userFields).length > 0) {
+      tagToFields.set(row.name, userFields);
+    }
     const parents = parseParentsJson(row.parent_names);
     if (parents.length > 0) tagToParents.set(row.name, parents);
   }
@@ -474,19 +465,17 @@ function jsonTypeOf(value: unknown): string {
 }
 
 export function valueMatchesType(value: unknown, type: SchemaField["type"], cardinality?: SchemaField["cardinality"]): boolean {
-  if (type === undefined) return true;
+  if (type === undefined || type === "json") return true;
+  if (cardinality === "many" && type !== "array") {
+    if (!Array.isArray(value)) return false;
+    return value.every((item) => valueMatchesType(item, type, "one"));
+  }
   switch (type) {
     case "string":
       return typeof value === "string";
     case "number":
       return typeof value === "number" && Number.isFinite(value);
     case "integer":
-      // JSON has no separate integer type — `5.0` and `5` decode to the
-      // same JS Number. Accept any finite Number whose fractional part is
-      // zero; reject `5.5`, `NaN`, `Infinity`, and non-Number types.
-      // vault#310 (Gitcoin Brain drift detector emits JSON for diffs;
-      // without this case, every integer-typed field warned
-      // `type_mismatch` and buried the real warnings).
       return typeof value === "number" && Number.isInteger(value);
     case "boolean":
       return typeof value === "boolean";
@@ -494,32 +483,8 @@ export function valueMatchesType(value: unknown, type: SchemaField["type"], card
       return Array.isArray(value);
     case "object":
       return !!value && typeof value === "object" && !Array.isArray(value);
-    // `reference` (vault#typed-reference-field) validates like `string` —
-    // the write path (core/src/store.ts) separately resolves this value to
-    // a note and maintains a graph link; see tag-schemas.ts's
-    // `VALID_FIELD_TYPES` doc comment for the full contract.
-    //
-    // `cardinality: "many"` (vault#typed-reference-field gap #2) is a
-    // one-to-MANY reference field — the value is an ARRAY of reference
-    // strings, one per linked note, not a single string. Validate the
-    // shape a "many" reference actually takes: an array whose elements are
-    // ALL non-empty-typed strings (per-item type check — the ARRAY shape
-    // itself is separately covered by the `cardinality_mismatch` check
-    // below in `validateNote`, so this only needs to judge element types).
-    // Without this branch, EVERY valid `cardinality:"many"` reference write
-    // fired a self-contradictory `type_mismatch` ("should be reference, got
-    // array") — an array is exactly what "many" asks for; only a
-    // non-string ELEMENT should ever fail this check.
     case "reference":
-      if (cardinality === "many") {
-        return Array.isArray(value) && value.every((item) => typeof item === "string");
-      }
       return typeof value === "string";
-    // `date` validates like `string` — an ISO-8601 date (`YYYY-MM-DD`) or
-    // full RFC3339 timestamp. Reuses `cursor.ts`'s `timestampToMs` (the SAME
-    // UTC-correct parser `date_filter`'s `updated_at` bound uses), not a
-    // second date parser — see tag-schemas.ts's `VALID_FIELD_TYPES` doc
-    // comment.
     case "date":
       return typeof value === "string" && timestampToMs(value) !== null;
   }
@@ -653,6 +618,24 @@ export function validateNote(
             ...strictFlag,
           });
         }
+      }
+    }
+
+    if (spec.type === "object" && spec.fields && !builtinOf(sourceTag)) {
+      const subViolations = validateStructuredFieldValue(
+        spec as unknown as StructuredFieldSpec,
+        value,
+        fieldName,
+        { defaultOpenObject: spec.open ?? true },
+      );
+      for (const sv of subViolations) {
+        warnings.push({
+          field: sv.path,
+          schema: sourceTag,
+          reason: sv.reason === "missing_required" ? "missing_required" : sv.reason === "enum_mismatch" ? "enum_mismatch" : "type_mismatch",
+          message: sv.message,
+          ...strictFlag,
+        });
       }
     }
 

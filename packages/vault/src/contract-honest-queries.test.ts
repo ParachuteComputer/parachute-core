@@ -15,7 +15,7 @@
 import { describe, it, test, expect, beforeEach, afterEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunStore } from "./vault-store.ts";
-import { handleNotes, handleTags, handleFindPath } from "./routes.ts";
+import { handleNotes, handleTags, handleFindPath, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 
 let db: Database;
@@ -33,6 +33,20 @@ function getTags(qs: string): Promise<Response> {
 
 function getTagByName(name: string): Promise<Response> {
   return handleTags(new Request(`${BASE}/tags/${name}`, { method: "GET" }), store, `/${name}`);
+}
+
+// Schema 34 (T-643): hierarchy and expanded_count live on types, read at `/api/types` (marked as records-rest.ts does).
+function typesSpace(req: Request): Request {
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
+}
+
+function getTypes(qs: string): Promise<Response> {
+  return handleTags(typesSpace(new Request(`${BASE}/types?${qs}`, { method: "GET" })), store, "");
+}
+
+function getTypeByName(name: string): Promise<Response> {
+  return handleTags(typesSpace(new Request(`${BASE}/types/${name}`, { method: "GET" })), store, `/${name}`);
 }
 
 function findPath(source: string, target: string): Promise<Response> {
@@ -402,12 +416,19 @@ describe("contract: honest queries — tags 404 (#550)", () => {
   });
 
   it("a tag with an identity row but zero notes is still a real 200 (not 404) — an identity row alone is enough", async () => {
+    // A plain tag: its identity row alone answers 200 at /api/tags.
     await store.upsertTagRecord("declared-but-unused", { description: "reserved for later" });
     const res = await getTagByName("declared-but-unused");
     expect(res.status).toBe(200);
     const body: any = await res.json();
     expect(body.count).toBe(0);
-    expect(body.expanded_count).toBe(0);
+    // A type: the same holds at /api/types, which also carries expanded_count.
+    await store.upsertTagRecord("declared-type-unused", { description: "reserved for later", kind: "type" });
+    const typeRes = await getTypeByName("declared-type-unused");
+    expect(typeRes.status).toBe(200);
+    const typeBody: any = await typeRes.json();
+    expect(typeBody.count).toBe(0);
+    expect(typeBody.expanded_count).toBe(0);
   });
 
   it("MCP list-tags with a nonexistent tag param returns a structured tag_not_found object (not a thrown error, not a synthesized 200)", async () => {
@@ -430,7 +451,7 @@ describe("contract: honest queries — expanded_count (#550)", () => {
     await store.createNote("n2", { tags: ["child"] });
     await store.createNote("n3", { tags: ["parent"] }); // also directly tagged
 
-    const res = await getTags("");
+    const res = await getTypes("");
     expect(res.status).toBe(200);
     const body: any[] = await res.json();
     const parentRow = body.find((t) => t.name === "parent")!;
@@ -442,12 +463,12 @@ describe("contract: honest queries — expanded_count (#550)", () => {
     expect(childRow.expanded_count).toBe(2); // "child" has no further descendants
   });
 
-  it("GET /api/tags/{name} single-tag detail also carries expanded_count", async () => {
+  it("GET /api/types/{name} single-type detail also carries expanded_count", async () => {
     await store.upsertTagRecord("parent2", {});
     await store.upsertTagRecord("child2", { parent_names: ["parent2"] });
     await store.createNote("n1", { tags: ["child2"] });
 
-    const res = await getTagByName("parent2");
+    const res = await getTypeByName("parent2");
     const body: any = await res.json();
     expect(body.count).toBe(0);
     expect(body.expanded_count).toBe(1);

@@ -113,6 +113,24 @@ Response shape (vault#550 — three variants, pick by what you passed):
             ],
             description: "Filter by tag(s)",
           },
+          type: {
+            oneOf: [
+              { type: "string" },
+              { type: "array", items: { type: "string" } },
+            ],
+            description: "Filter by type(s) (match any; subtypes included)",
+          },
+          exclude_type: {
+            oneOf: [
+              { type: "string" },
+              { type: "array", items: { type: "string" } },
+            ],
+            description: "Exclude records of these type(s) (or root prefix, e.g. 'parachute')",
+          },
+          include_hidden: {
+            type: "boolean",
+            description: "Include records of hidden types (built-ins and user hidden types) in an unnamed query",
+          },
           tag_match: { type: "string", enum: ["any", "all"], description: "How to match multiple tags: 'any' (OR, default) or 'all' (AND)" },
           expand: {
             type: "string",
@@ -486,6 +504,11 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             type: "boolean",
             description: "Echo the note's hydrated inbound + outbound links on the response (vault feedback #8). Links are *also* echoed automatically whenever the update itself mutated links (`links.add`/`links.remove`), so you rarely need to set this — its purpose is to fetch the current link set on an update that didn't touch links. Default: `false` (and absent from the response unless mutated or requested). Mirrors `query-notes`'s `include_links`. This top-level flag applies to the single-note form only; for a batch, set `include_links` on each note object in `notes` (a top-level `include_links` is ignored when `notes` is present).",
           },
+          replace_fields: {
+            type: "array",
+            items: { type: "string" },
+            description: "Top-level field names to replace whole instead of deep-merging under RFC 7386 JSON Merge Patch",
+          },
           // Batch
           notes: {
             type: "array",
@@ -507,6 +530,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 path: { type: "string" },
                 extension: { type: "string", description: "Change the note's file extension (vault#328). See top-level docs." },
                 metadata: { type: "object" },
+                replace_fields: { type: "array", items: { type: "string" } },
                 created_at: { type: "string" },
                 if_updated_at: { type: "string", description: "Optimistic concurrency check for this item; rejects with a conflict error if the note has been modified since. Required unless `force: true` is set on this item, the item is `append`/`prepend`-only, or a body-only edit carries `if_body_rev`." },
                 if_body_rev: { type: "string", description: "Body-revision concurrency check for this item (`body_rev` from a `lines`/`find` read or edit reply). Required for line-number edits." },
@@ -565,6 +589,8 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
         properties: {
           tag: { type: "string", description: "Get details for a single tag" },
           include_schema: { type: "boolean", description: "Include full tag record (description, fields, relationships, parent_names, timestamps) for each tag (default: false)" },
+          builtin: { type: "boolean", description: "List builder built-in types" },
+          hidden: { type: "boolean", description: "List user hidden types" },
         },
       },
       condition: "core",
@@ -613,6 +639,14 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             type: "array",
             items: { type: "string" },
             description: "Tag names this tag is a child of, for the query-time hierarchy. Replaces any prior parent list. Pass [] (empty array) or null to clear. E.g., parent_names: [\"manual\", \"note\"] makes this tag a descendant of both.",
+          },
+          hidden: {
+            type: "boolean",
+            description: "Hide this user type from connect briefs, default list-types, and unnamed queries",
+          },
+          replace_fields: {
+            type: "boolean",
+            description: "Replace the type's entire field map instead of merging",
           },
         },
         required: ["tag"],
@@ -750,6 +784,19 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             description: "Execute the prune. Default false (dry-run — report what would be dropped without changing anything).",
           },
         },
+      },
+      condition: "core",
+    },
+    {
+      name: "promote-tag",
+      requiredVerb: "admin",
+      description: "Promote a plain tag to a type, moving its memberships from note_tags to record_types in one transaction. Reached via manage-types {action: 'promote', name}.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tag: { type: "string", description: "Tag name to promote to a type" },
+        },
+        required: ["tag"],
       },
       condition: "core",
     },

@@ -114,15 +114,19 @@ test("a Durable Object hands BLOBs back as an ArrayBuffer (and a Uint8Array may 
   expect(wholeText(utf8(text).slice().buffer, null, 1 << 20)).toBe(text);
 });
 
-test("this release writing into a vault the next release stamped 33: edits, restore and compaction read back, the stamp stays", async () => {
-  const { initSchema, READABLE_SCHEMA_VERSION } = await import("./schema.js");
+test("a vault another engine stamped 33 (bodies deflated) migrates to this schema: edits, restore and compaction read back, the stamps stay", async () => {
+  const { initSchema, SCHEMA_VERSION } = await import("./schema.js");
   const { id, versions, bodies } = await seed(12);
-  // What the next release leaves: every whole blob deflated, the vault stamped 33.
+  // What an engine at 33 leaves: every whole blob deflated, the vault stamped 33. Schema 34 (T-643) reads 33's
+  // compressed bodies, so it migrates such a vault on and keeps the 33 stamp beside its own.
   for (const v of versions) set(v.content_hash!, deflateBytes(utf8(bodies.get(v.version_ix)!)), "deflate", null);
-  db.prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)").run(READABLE_SCHEMA_VERSION, "2999-01-01T00:00:00.000Z");
-  const stamps = () => db.prepare("SELECT version, applied_at FROM schema_version ORDER BY version").all();
-  const before = stamps();
+  db.prepare("DELETE FROM schema_version WHERE version >= 33").run();
+  db.prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)").run(33, "2026-01-01T00:00:00.000Z");
+  const stamps = () => db.prepare("SELECT version, applied_at FROM schema_version ORDER BY version").all() as { version: number }[];
   initSchema(db);
+  const before = stamps();
+  expect(before.map((r) => r.version)).toContain(33);
+  expect(Math.max(...before.map((r) => r.version))).toBe(SCHEMA_VERSION);
   // Re-capturing a body the vault already holds deflated, a new body, and a restore.
   const oldest = versions[0]!;
   await store.updateNote(id, { content: bodies.get(oldest.version_ix)! });

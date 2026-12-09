@@ -20,6 +20,7 @@
  */
 import type { Store } from "./types.js";
 import { stripTagHash } from "./tag-hierarchy.js";
+import { BuiltinTypeLockedError, isBuiltinTypeName } from "./builtin-types.js";
 
 /** A key (box) or grant (Cloud) limited to tags, and the tags it reaches. Named, never by its token or id. */
 export interface TagHolderKey {
@@ -199,10 +200,41 @@ export function tagChangeRefusal(store: Hierarchy, change: TagChange, source: Ta
 }
 
 /**
- * The one tag-change guard (box and Cloud): null to go ahead, or the refusal to send. An admin caller's `force`
- * passes; nobody else's does, and a caller without admin hears 403 `insufficient_scope` where an admin hears 409.
+ * The one tag-change guard (box and Cloud): null to go ahead, or the refusal to send.
+ *
+ * Schema 34 (T-643 §5.4): built-in `parachute/*` types are locked unconditionally — before `force` is even
+ * considered. No admin or force flag can delete, rename, merge, or reparent a built-in type, or make a user type a
+ * subtype of a built-in.
+ *
+ * For non-built-in types/tags, an admin caller's `force` passes; nobody else's does, and a caller without admin hears
+ * 403 `insufficient_scope` where an admin hears 409.
  */
 export function tagChangeGuard(store: Hierarchy, change: TagChange, source: TagHolderSource, caller: TagChangeCaller): TagChangeRefusal | null {
+  const named = normalized(change);
+  const lockedBuiltin = (() => {
+    switch (named.kind) {
+      case "delete":
+        return isBuiltinTypeName(named.tag) ? named.tag : null;
+      case "rename":
+        return isBuiltinTypeName(named.from) ? named.from : isBuiltinTypeName(named.to) ? named.to : null;
+      case "merge":
+        return [...named.sources, named.target].find((n) => isBuiltinTypeName(n)) ?? null;
+      case "reparent":
+        if (isBuiltinTypeName(named.tag)) return named.tag;
+        return (named.parents ?? []).find((p) => isBuiltinTypeName(p)) ?? null;
+    }
+  })();
+  if (lockedBuiltin !== null) {
+    const err = new BuiltinTypeLockedError(lockedBuiltin);
+    return {
+      status: 403,
+      body: {
+        error: "Forbidden",
+        error_type: err.error_type,
+        message: err.message,
+      },
+    };
+  }
   if (caller.admin && caller.force === true) return null;
   const refusal = tagChangeRefusal(store, change, source, { scoped: caller.scoped });
   if (!refusal) return null;

@@ -13,15 +13,15 @@ const LANE = "0.9.2 field types";
 describe("0.9.2 one data type per field: warn", () => {
   test("setup: two types may declare one field with different enums today (the case below)", async () => {
     const field = `st_${runId("f")}`;
-    expect((await api.put(`/tags/${enc(runId("ta"))}`, { fields: { [field]: { type: "string", enum: ["open", "done"] } } })).status).toBe(200);
-    expect((await api.put(`/tags/${enc(runId("tb"))}`, { fields: { [field]: { type: "string", enum: ["todo", "done"] } } })).status).toBe(200);
+    expect((await api.put(`/types/${enc(runId("ta"))}`, { fields: { [field]: { type: "string", enum: ["open", "done"] } } })).status).toBe(200);
+    expect((await api.put(`/types/${enc(runId("tb"))}`, { fields: { [field]: { type: "string", enum: ["todo", "done"] } } })).status).toBe(200);
   });
 
   test("a record with two types whose rules for a field disagree is checked against both, and warned by each it fails", async () => {
     const [A, B] = [runId("ta"), runId("tb")];
     const field = `st_${runId("f")}`;
-    must((await api.put(`/tags/${enc(A)}`, { fields: { [field]: { type: "string", enum: ["open", "done"] } } })).status === 200, "setup: type A");
-    must((await api.put(`/tags/${enc(B)}`, { fields: { [field]: { type: "string", enum: ["todo", "done"] } } })).status === 200, "setup: type B");
+    must((await api.put(`/types/${enc(A)}`, { fields: { [field]: { type: "string", enum: ["open", "done"] } } })).status === 200, "setup: type A");
+    must((await api.put(`/types/${enc(B)}`, { fields: { [field]: { type: "string", enum: ["todo", "done"] } } })).status === 200, "setup: type B");
     const r = runId("ft");
     // "open" meets A and fails B; "todo" meets B and fails A. Whichever type comes first, each failure is warned.
     for (const [value, fails] of [["open", B], ["todo", A]] as const) {
@@ -45,7 +45,7 @@ describe("0.9.2 one data type per field: warn", () => {
     const spec = (e: string[]) => ({ fields: { [field]: { type: "string", enum: e } } });
     for (const [t, body] of [[A, spec(["open", "done"])], [B, spec(["todo", "done"])], [P, spec(["a", "b"])],
       [C, { ...spec(["a", "b", "c"]), parent_names: [P] }]] as const) {
-      must((await api.put(`/tags/${enc(t)}`, body)).status === 200, `setup: type ${t}`);
+      must((await api.put(`/types/${enc(t)}`, body)).status === 200, `setup: type ${t}`);
     }
     const r = runId("ft");
     const conflict = async (path: string, tags: string[]) => {
@@ -77,7 +77,7 @@ describe("0.9.2 one data type per field: warn", () => {
   test("doctor reports a declared field that isn't indexed and holds two data types", async () => {
     const tag = runId("ft");
     const field = `qty_${runId("f")}`;
-    must((await api.put(`/tags/${enc(tag)}`, { fields: { [field]: { type: "integer" } } })).status === 200, "setup: the type");
+    must((await api.put(`/types/${enc(tag)}`, { fields: { [field]: { type: "integer" } } })).status === 200, "setup: the type");
     const r = runId("ft");
     must((await writer.post("/notes", { content: "", path: `${r}/n`, tags: [tag], metadata: { [field]: 5 } })).status === 201, "setup: the number");
     // A loose field: the wrong type is kept, with a warning.

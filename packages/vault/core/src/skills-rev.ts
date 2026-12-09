@@ -173,9 +173,9 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
   const noteIdSet = new Set<string>();
   for (const chunk of chunkForInClause(skillTypes)) {
     const ph = chunk.map(() => "?").join(", ");
-    // The exact names come from the small `tags` table, so the `note_tags` lookup uses its tag index.
+    // Schema 34: skill records carry `parachute/skill` in `record_types` (indexed by `record_types_by_type`).
     const rows = db
-      .prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (SELECT name FROM tags WHERE lower(name) IN (${ph}))`)
+      .prepare(`SELECT DISTINCT note_id FROM record_types WHERE type_name IN (SELECT name FROM types WHERE lower(name) IN (${ph}))`)
       .all(...chunk) as { note_id: string }[];
     for (const r of rows) noteIdSet.add(r.note_id);
   }
@@ -201,7 +201,7 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
   for (const chunk of chunkForInClause(liveIds)) {
     const ph = chunk.map(() => "?").join(", ");
     const rows = db
-      .prepare(`SELECT note_id, tag_name FROM note_tags WHERE note_id IN (${ph})`)
+      .prepare(`SELECT note_id, name AS tag_name FROM record_names WHERE note_id IN (${ph})`)
       .all(...chunk) as { note_id: string; tag_name: string }[];
     for (const r of rows) {
       let set = tagsByNote.get(r.note_id);
@@ -395,22 +395,23 @@ export function skillsHiddenForPin(db: Database, skillsPin: string | null | unde
  */
 export function skillTypeNamesInUse(db: Database): string[] {
   const skillTypes = skillTypeNames(db);
-  const names = (db.prepare("SELECT name FROM tags").all() as { name: string }[])
+  const names = (db.prepare("SELECT name FROM types").all() as { name: string }[])
     .map((r) => r.name)
     .filter((t) => skillTypes.has(t.toLowerCase()));
-  const used = db.prepare("SELECT 1 FROM note_tags WHERE tag_name = ? LIMIT 1");
+  const used = db.prepare("SELECT 1 FROM record_types WHERE type_name = ? LIMIT 1");
   return names.filter((t) => used.get(t) !== null);
 }
 
 /** True iff `note` is a skill record AND `skillsPin` currently hides skills in `db`. */
 export function noteHiddenBySkillsPin(
   db: Database,
-  note: { tags?: readonly unknown[] | null },
+  note: { types?: readonly unknown[] | null; tags?: readonly unknown[] | null },
   skillsPin: string | null | undefined,
 ): boolean {
   if (!skillsPin) return false;
   if (!skillsHiddenForPin(db, skillsPin)) return false;
-  return isSkillTags(note.tags, skillState(db).typeNames);
+  const names = [...(note.types ?? []), ...(note.tags ?? [])];
+  return isSkillTags(names, skillState(db).typeNames);
 }
 
 /** True iff the live note with `noteId` is a skill record AND `skillsPin` currently hides skills in `db`. */
@@ -420,10 +421,10 @@ export function noteIdHiddenBySkillsPin(
   skillsPin: string | null | undefined,
 ): boolean {
   if (!skillsPin) return false;
-  const rows = db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ?").all(noteId) as { tag_name: string }[];
+  const rows = db.prepare("SELECT type_name FROM record_types WHERE note_id = ?").all(noteId) as { type_name: string }[];
   if (rows.length === 0) return false;
   if (!skillsHiddenForPin(db, skillsPin)) return false;
-  return isSkillTags(rows.map((r) => r.tag_name), skillState(db).typeNames);
+  return isSkillTags(rows.map((r) => r.type_name), skillState(db).typeNames);
 }
 
 /**
@@ -433,7 +434,7 @@ export function noteIdHiddenBySkillsPin(
 export function createSkillsPinVisibility(
   db: Database,
   skillsPin: string | null | undefined,
-): ((note: { tags?: readonly unknown[] | null }) => boolean) | undefined {
+): ((note: { types?: readonly unknown[] | null; tags?: readonly unknown[] | null }) => boolean) | undefined {
   if (!skillsPin) return undefined;
   return (note) => !noteHiddenBySkillsPin(db, note, skillsPin);
 }
