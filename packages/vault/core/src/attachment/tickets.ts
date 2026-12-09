@@ -60,6 +60,8 @@ export interface AttachmentTicket {
   grant?: string;
   /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
   skillAuthority?: SkillAuthority;
+  /** T-641 K2: minting session's `permissions.skills_pin` — re-checked at spend time so edited skills stay withheld. */
+  skillsPin?: string;
 }
 
 /**

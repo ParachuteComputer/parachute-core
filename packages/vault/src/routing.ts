@@ -97,12 +97,15 @@ import {
   handleHistoryCompact,
   handleDeletedNotes,
   handleWriters,
+  handleSkills,
   type TagScopeCtx,
   type WriteCtx,
 } from "./routes.ts";
 import { handleGrants } from "./grants-api.ts";
 import { handleTriggers } from "./triggers-api.ts";
-import { expandTokenTagScope, noteWithinTagScope, scopedStatsFilter, tagScopedVaultWideForbidden } from "./tag-scope.ts";
+import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope, scopedCountFilterWithSkillsPin, scopedStatsFilter, tagScopedVaultWideForbidden } from "./tag-scope.ts";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
 import {
   handleProtectedResource,
   handleRootProtectedResource,
@@ -274,7 +277,7 @@ async function dispatchScopedMcp(
  * abandons records nothing, and neither does a `?since=` pull (a piece of the vault, not a backup).
  * `?since=<iso>` and `?exported_at=<iso>` are the engine's, as on Parachute Cloud.
  */
-async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig, by: string | null): Promise<Response> {
+async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig, by: string | null, skillsPin?: string | null): Promise<Response> {
   const url = new URL(req.url);
   const since = url.searchParams.get("since") ?? undefined;
   const exportedAt = url.searchParams.get("exported_at") ?? undefined;
@@ -287,13 +290,31 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       { status: 429, headers: { "Retry-After": "5" } },
     );
   }
+  const baseOpts = {
+    vaultName: name,
+    ...(vaultConfig.description ? { vaultDescription: vaultConfig.description } : {}),
+    ...(since ? { since } : {}),
+    ...(exportedAt ? { exportedAt } : {}),
+  };
+  const excludeSkills = (n: Note) => isSkillTags(n.tags, skillTypeNames(store.db));
+  let skillsWithheld = Boolean(skillsPin && skillsHiddenForPin(store.db, skillsPin));
   let entries;
   try {
     ({ entries } = await collectExportEntries(
       store,
-      { vaultName: name, ...(vaultConfig.description ? { vaultDescription: vaultConfig.description } : {}), ...(since ? { since } : {}), ...(exportedAt ? { exportedAt } : {}) },
+      skillsWithheld ? { ...baseOpts, excludeNote: excludeSkills } : baseOpts,
       assetsDir(name),
     ));
+    // TOCTOU barrier (T-641 K2): if a skill edit landed while assembling an export for a pinned token,
+    // discard those entries and re-assemble with skills excluded so zero unapproved skill bytes escape.
+    if (!skillsWithheld && skillsPin && skillsHiddenForPin(store.db, skillsPin)) {
+      skillsWithheld = true;
+      ({ entries } = await collectExportEntries(
+        store,
+        { ...baseOpts, excludeNote: excludeSkills },
+        assetsDir(name),
+      ));
+    }
   } catch (err) {
     release();
     console.error(`[export ${name}] failed: ${(err as Error).message}`);
@@ -309,6 +330,7 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       // Bun sends a streamed body chunked and drops this; a cut-off pull still fails for the client (the stream errors).
       "Content-Length": String(tarSize(entries)),
       "Cache-Control": "no-store",
+      ...(skillsWithheld ? { "X-Parachute-Skills-Withheld": "true" } : {}),
     },
   });
 }
@@ -333,10 +355,11 @@ async function viewAccess(
   if (!key) return { authenticated: false };
   const auth = await authenticateVaultRequest(req, vaultConfig);
   if ("error" in auth) return { authenticated: false };
-  if (!auth.scoped_tags) return { authenticated: true };
+  if (!auth.scoped_tags && !auth.skills_pin) return { authenticated: true };
   const rawTags = auth.scoped_tags;
-  const allowed = await expandTokenTagScope(store, rawTags);
-  return { authenticated: true, visible: (note) => noteWithinTagScope(note, allowed, rawTags) };
+  const allowed = rawTags ? await expandTokenTagScope(store, rawTags) : null;
+  const skillsPin = auth.skills_pin ?? null;
+  return { authenticated: true, visible: (note) => noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin) };
 }
 
 /**
@@ -802,9 +825,9 @@ export async function route(
         { status: 403 },
       );
     }
-    // A scoped caller's stats count only the notes it can see (vault#766, T-419).
+    // A scoped or skills-pinned caller's stats count only the notes it can see (vault#766, T-419, T-641 K2).
     const stats = await store.getVaultStats(
-      scopedStatsFilter(store, await expandTokenTagScope(store, auth.scoped_tags)),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
     );
     return Response.json({
       name: vaultName,
@@ -840,7 +863,7 @@ export async function route(
     }
     const fresh = new URL(req.url).searchParams.get("fresh") === "1";
     const stats = await store.getVaultStats(
-      scopedStatsFilter(store, await expandTokenTagScope(store, auth.scoped_tags)),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
     );
     return Response.json(buildUsageReport(vaultName, stats, { fresh }));
   }
@@ -1207,7 +1230,25 @@ export async function route(
       );
     }
     if (auth.scoped_tags !== null) return tagScopedVaultWideForbidden(auth.scoped_tags);
-    return handleExport(req, store, vaultConfig, auth.via ?? auth.actor ?? null);
+    return handleExport(req, store, vaultConfig, auth.via ?? auth.actor ?? null, auth.skills_pin);
+  }
+  // GET /api/skills (T-641 K2): atomic skills snapshot { rev, skills }. Read-level, refused for tag-limited keys
+  // and refused when permissions.skills_pin is "none" or does not match live rev.
+  if (apiMatch[1] === "/skills") {
+    if (req.method !== "GET") return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+    if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
+      return Response.json(
+        {
+          error: "Forbidden",
+          error_type: "insufficient_scope",
+          message: `This endpoint requires the '${SCOPE_READ}' scope (or '${SCOPE_READ.replace("vault:", `vault:${vaultName}:`)}').`,
+          required_scope: SCOPE_READ,
+          granted_scopes: auth.scopes,
+        },
+        { status: 403 },
+      );
+    }
+    return handleSkills(req, store, auth);
   }
   // The record door over REST (SPEC §5.1): `/api/records…` runs as its `/api/notes…` twin and `/api/types…` as
   // `/api/tags…`, so every gate below (scopes, admin routes, tag scope) is the twin's, under the new name too, but one:
@@ -1268,6 +1309,7 @@ export async function route(
     const doctorTagScope: TagScopeCtx = {
       allowed: await expandTokenTagScope(store, auth.scoped_tags),
       raw: auth.scoped_tags,
+      skillsPin: auth.skills_pin ?? null,
     };
     return handleDoctor(req, store, doctorTagScope);
   }
@@ -1351,8 +1393,11 @@ export async function route(
   const tagScope: TagScopeCtx = {
     allowed: await expandTokenTagScope(store, auth.scoped_tags),
     raw: auth.scoped_tags,
-    // a grant sees no version whose types weren't recorded (all of them, until versions carry types): routes.ts
-    ...(auth.grant ? { noHistory: true } : {}),
+    // a grant sees no version whose types weren't recorded (all of them, until versions carry types): routes.ts.
+    // Nor does a skills pin (T-641 K2): any version may hold skill text the member never read, a note's that was once
+    // a skill included, and versions don't say which.
+    ...(auth.grant || auth.skills_pin ? { noHistory: true } : {}),
+    skillsPin: auth.skills_pin ?? null,
   };
 
   // Write-attribution context (vault#298). `auth.actor` is the principal;

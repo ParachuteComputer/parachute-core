@@ -43,6 +43,7 @@ import {
 import { enforceVaultScope } from "@openparachute/scope-guard";
 import { HubJwtError, looksLikeJwt, validateHubJwt } from "./hub-jwt.ts";
 import { GRANT_ID_RE, getGrant, grantReach, grantState, type DoorGrant } from "../core/src/grants.ts";
+import { MalformedSkillsPinError, parseSkillsPin } from "../core/src/skills-rev.ts";
 import { getVaultStore } from "./vault-store.ts";
 
 /**
@@ -205,6 +206,11 @@ export interface AuthResult {
    * it, or refuses the request when the grant has ended. Null for a credential with no grant.
    */
   grant?: string | null;
+  /**
+   * Shared-vault working-rules pin (`permissions.skills_pin`, T-641 K2): `"none"` (hide all skills) or a 64-char
+   * lowercase SHA-256 hex digest (hide all skills unless live `skillsRev` matches). Null/undefined = unpinned.
+   */
+  skills_pin?: string | null;
 }
 
 /**
@@ -538,7 +544,7 @@ class MalformedScopedTagsError extends Error {}
  * doors refuse such keys too; this catches tokens minted before that, until
  * they expire.
  */
-const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant"]);
+const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant", "skills_pin"]);
 
 class UnknownPermissionKeysError extends Error {
   constructor(readonly keys: string[]) {
@@ -816,6 +822,7 @@ async function authenticateHubJwt(
     rejectUnknownPermissionKeys(claims.permissions);
     const scoped_tags = parseScopedTagsFromPermissions(claims.permissions);
     const grant = parseGrantFromPermissions(claims.permissions);
+    const skills_pin = parseSkillsPin(claims.permissions);
     // A grant brings its own types: a token that also names tags would have two rules to choose between.
     if (grant !== null && scoped_tags !== null) throw new MalformedScopedTagsError("hub JWT carries both permissions.grant and permissions.scoped_tags");
     // Write-attribution axis 2 (vault#698): the NIP-98 signing pubkey, when
@@ -872,8 +879,18 @@ async function authenticateHubJwt(
       member,
       acts_for: actsFor,
       grant,
+      skills_pin,
     };
   } catch (err) {
+    if (err instanceof MalformedSkillsPinError) {
+      console.warn(`[auth] hub JWT rejected: ${err.message}`);
+      return {
+        error: Response.json(
+          { error: "Unauthorized", message: "token has a malformed skills_pin claim" },
+          { status: 401 },
+        ),
+      };
+    }
     if (err instanceof UnknownPermissionKeysError) {
       console.warn(`[auth] hub JWT rejected: ${err.message}`);
       return {

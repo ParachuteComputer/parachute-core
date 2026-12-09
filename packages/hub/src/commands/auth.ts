@@ -70,7 +70,7 @@ import { isNonRequestableScope } from "../scope-explanations.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
 import { keyClaim, nextKeyName, onBehalfNameProblem, ownerOf } from "../keys.ts";
 import { generateTotpSecret, otpauthUrlFor, verifyTotpCode } from "../totp.ts";
-import { ENFORCED_PERMISSION_KEYS, scopedAdminProblem, unknownPermissionKeys } from "../permissions-claim.ts";
+import { ENFORCED_PERMISSION_KEYS, scopedAdminProblem, skillsPinProblem, unknownPermissionKeys } from "../permissions-claim.ts";
 import {
   clearEnrollment,
   getTotpState,
@@ -1279,6 +1279,11 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
       const scopedAdmin = scopedAdminProblem(scopes, parsed);
       if (scopedAdmin !== null) {
         console.error(`parachute auth mint-token: ${scopedAdmin}`);
+        return 1;
+      }
+      const badSkillsPin = skillsPinProblem(parsed as Record<string, unknown>);
+      if (badSkillsPin !== null) {
+        console.error(`parachute auth mint-token: ${badSkillsPin}`);
         return 1;
       }
       permissions = JSON.stringify(parsed);

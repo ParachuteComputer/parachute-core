@@ -2,11 +2,11 @@
 // edge cases are the point. The endpoint-level behaviour is covered black-box by parachute-core's
 // contracts/suites/safety (mint-attenuation, permissions-fail-closed).
 import { describe, expect, test } from "bun:test";
-import { bearerPermissionsProblem, scopedAdminProblem, scopedTagsWiderThanMinter, unknownPermissionKeys } from "../permissions-claim.ts";
+import { bearerPermissionsProblem, scopedAdminProblem, scopedTagsWiderThanMinter, skillsPinProblem, skillsPinWiderThanMinter, unknownPermissionKeys } from "../permissions-claim.ts";
 
 describe("unknownPermissionKeys", () => {
-  test("only scoped_tags and principal_pubkey are known", () => {
-    expect(unknownPermissionKeys({ scoped_tags: ["a"], principal_pubkey: "x" })).toEqual([]);
+  test("scoped_tags, principal_pubkey and skills_pin are known", () => {
+    expect(unknownPermissionKeys({ scoped_tags: ["a"], principal_pubkey: "x", skills_pin: "none" })).toEqual([]);
     expect(unknownPermissionKeys({ vault: {}, write_tags: [], scoped_tags: ["a"] })).toEqual(["vault", "write_tags"]);
   });
 });
@@ -61,5 +61,37 @@ describe("scopedAdminProblem (scope gap 4)", () => {
     expect(scopedAdminProblem(["vault:default:admin"], undefined)).toBeNull();
     expect(scopedAdminProblem(["vault:default:admin"], { scoped_tags: [] })).toBeNull();
     expect(scopedAdminProblem(["parachute:host:admin"], tags)).toBeNull();
+  });
+});
+
+describe("skills_pin validation and attenuation (T-641 K2)", () => {
+  const hashA = "a".repeat(64);
+  const hashB = "b".repeat(64);
+
+  test("skillsPinProblem accepts absent, none, and 64 lowercase hex; rejects malformed values", () => {
+    expect(skillsPinProblem(undefined)).toBeNull();
+    expect(skillsPinProblem({})).toBeNull();
+    expect(skillsPinProblem({ skills_pin: "none" })).toBeNull();
+    expect(skillsPinProblem({ skills_pin: hashA })).toBeNull();
+    for (const bad of [null, "", "NONE", "A".repeat(64), "a".repeat(63), "z".repeat(64), 42, [], {}]) {
+      expect(skillsPinProblem({ skills_pin: bad })).not.toBeNull();
+    }
+  });
+
+  test("skillsPinWiderThanMinter prevents widening a pinned pass", () => {
+    expect(skillsPinWiderThanMinter(undefined, undefined)).toBeNull();
+    expect(skillsPinWiderThanMinter(undefined, { skills_pin: "none" })).toBeNull();
+    expect(skillsPinWiderThanMinter(undefined, { skills_pin: hashA })).toBeNull();
+
+    expect(skillsPinWiderThanMinter({ skills_pin: hashA }, { skills_pin: hashA })).toBeNull();
+    expect(skillsPinWiderThanMinter({ skills_pin: hashA }, { skills_pin: "none" })).toBeNull();
+    expect(skillsPinWiderThanMinter({ skills_pin: hashA }, undefined)).not.toBeNull();
+    expect(skillsPinWiderThanMinter({ skills_pin: hashA }, { skills_pin: hashB })).not.toBeNull();
+
+    expect(skillsPinWiderThanMinter({ skills_pin: "none" }, { skills_pin: "none" })).toBeNull();
+    expect(skillsPinWiderThanMinter({ skills_pin: "none" }, undefined)).not.toBeNull();
+    expect(skillsPinWiderThanMinter({ skills_pin: "none" }, { skills_pin: hashA })).not.toBeNull();
+
+    expect(skillsPinWiderThanMinter({ skills_pin: "bad" }, { skills_pin: "none" })).toContain("malformed");
   });
 });

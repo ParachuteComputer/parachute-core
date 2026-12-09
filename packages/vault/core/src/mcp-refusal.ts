@@ -68,7 +68,7 @@ export function refusalOfReply(result: unknown): McpRefusal | null {
 /** The fields an error object may carry, by name (the domain error classes and `structuredError` leaves). */
 type Tagged = {
   name?: string; code?: unknown; error_type?: unknown; note_id?: string; origin?: unknown; import_ix?: unknown;
-  note_path?: string | null; current_updated_at?: string | null; expected_updated_at?: string; current_body_rev?: string; expected_body_rev?: string; field?: string;
+  note_path?: string | null; current_updated_at?: string | null; expected_updated_at?: string; current_body_rev?: string; expected_body_rev?: string; current_skills_rev?: string; expected_skills_rev?: string; field?: string;
   expected_from?: unknown; to?: unknown; current?: unknown; violations?: unknown; got?: unknown; unused?: unknown;
   fields?: unknown; hint?: string; path?: string; candidates?: unknown; extension?: string; reason?: string;
   limit?: number; tag?: string; cycle?: unknown; how_to?: string; size?: number; max_bytes?: number; mime_type?: string;
@@ -104,6 +104,13 @@ export function refusalOfError(err: unknown): McpRefusal | null {
     return refusal("conflict", message, {
       current_body_rev: e.current_body_rev, your_body_rev: e.expected_body_rev, path: e.note_path ?? null, note_id: e.note_id,
       hint: "re-read the note's lines (query-notes) and retry with its current body_rev",
+    });
+  }
+  if (e.code === "SKILLS_CHANGED") {
+    return refusal("skills_changed", message, {
+      ...(e.current_skills_rev !== undefined ? { current_skills_rev: e.current_skills_rev } : {}),
+      ...(e.expected_skills_rev !== undefined ? { expected_skills_rev: e.expected_skills_rev } : {}),
+      hint: e.hint,
     });
   }
   // a state transition's compare-and-set (vault#299 Part B): the value didn't match, not the updated_at token

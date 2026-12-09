@@ -40,6 +40,7 @@ import { hasScopeForVault } from "./scopes.ts";
 import {
   expandTokenTagScope,
   filterNotesByTagScope,
+  filterNotesByVisibility,
   scopeQueryTags,
   scrubNotesTagsByScope,
 } from "./tag-scope.ts";
@@ -75,6 +76,9 @@ export interface SubscribeWsData {
    *  tag-scope is frozen at initial auth, so a re-auth that changes this is
    *  refused (4403) rather than silently keeping the old scope. */
   grantedTagScope: string[] | null;
+  /** `permissions.skills_pin` recorded at auth (T-641 K2). Frozen in the subscription like the tag scope, so a
+   *  re-auth that changes it is refused (4403) and the client reconnects under the new pin. Absent = unpinned. */
+  grantedSkillsPin?: string | null;
   /** Manager handle once the sub is live (null while pending). */
   handle: SubscriptionHandle | null;
   /** Pending-auth deadline timer (cleared on auth success / close). */
@@ -261,7 +265,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
         limit: Number.MAX_SAFE_INTEGER,
         offset: undefined,
       });
-      snapshotNotes = filterNotesByTagScope(raw, tagScopeAllowed, auth.scoped_tags);
+      snapshotNotes = filterNotesByVisibility(store.db, raw, tagScopeAllowed, auth.scoped_tags, auth.skills_pin ?? null);
     } catch {
       closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
       return;
@@ -287,6 +291,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     ws.data.state = "ready";
     ws.data.grantedScopes = auth.scopes;
     ws.data.grantedTagScope = auth.scoped_tags;
+    ws.data.grantedSkillsPin = auth.skills_pin ?? null;
     const handle = manager.register({
       vaultName,
       matcher,
@@ -298,6 +303,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       tracksFlush: false,
       countsTowardCap: false,
       grant: auth.grant ?? null,
+      skillsPin: auth.skills_pin ?? null,
     });
     if (!handle) {
       closeWs(ws, WS_CLOSE.PROTOCOL, "could not register subscription");
@@ -323,7 +329,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
    * have (SSE reconnects re-derive scope every time). See `sameTagScope`.
    */
   async function reauthReadySocket(ws: ServerWebSocket<SubscribeWsData>, token: string): Promise<void> {
-    const { vaultName, grantedScopes, grantedTagScope, rawQuery } = ws.data;
+    const { vaultName, grantedScopes, grantedTagScope, grantedSkillsPin, rawQuery } = ws.data;
     const vaultConfig = getVaultConfig(vaultName);
     if (!vaultConfig) {
       closeWs(ws, WS_CLOSE.PROTOCOL, "vault not found");
@@ -345,6 +351,11 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     // narrowed/revoked/differently-scoped token must NOT keep the frozen matcher.
     if (!sameTagScope(auth.scoped_tags, grantedTagScope)) {
       closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes tag scope");
+      return;
+    }
+    // The same for the skills pin: a subscription opened unpinned (or under another pin) must not keep streaming skills.
+    if ((auth.skills_pin ?? null) !== (grantedSkillsPin ?? null)) {
+      closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes skills pin");
       return;
     }
     ws.data.grantedScopes = auth.scopes;

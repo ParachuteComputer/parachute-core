@@ -996,11 +996,20 @@ function isRelativeAttachmentTarget(target: string, att: { id: string; path: str
 export async function noteToPortable(
   note: Note,
   store: Store,
+  excludeNote?: (note: Note) => boolean,
 ): Promise<PortableNote> {
   // Typed links only (exclude wikilink — that's the content's job).
   const allLinks = await store.getLinks(note.id, { direction: "outbound" });
-  const typedLinks: PortableLink[] = allLinks
-    .filter((l) => l.relationship !== "wikilink")
+  const visibleLinks: typeof allLinks = [];
+  for (const l of allLinks) {
+    if (l.relationship === "wikilink") continue;
+    if (excludeNote) {
+      const target = await store.getNote(l.targetId);
+      if (target && excludeNote(target)) continue;
+    }
+    visibleLinks.push(l);
+  }
+  const typedLinks: PortableLink[] = visibleLinks
     .map((l) => ({
       target: l.targetId,
       relationship: l.relationship,
@@ -1400,11 +1409,12 @@ function safeFileStem(raw: string): string {
  * note's file holds gets ` 2`, ` 3`… Every other note keeps the place format 1 gives it. Whole-vault: the claim is
  * made over every note, in `(created_at, id)` order, so two runs name a file the same.
  */
-async function planFormat2Layout(store: Store): Promise<Map<string, string>> {
+async function planFormat2Layout(store: Store, excludeNote?: (note: Note) => boolean): Promise<Map<string, string>> {
   const held = new Set<string>();
   // Only what the claim needs is kept, not the notes: a vault of records is mostly body-less.
   const moving: Array<{ id: string; type: string; createdAt: string; path?: string; ext: string }> = [];
   for await (const note of iterateAllNotes(store)) {
+    if (excludeNote?.(note)) continue;
     const ext = note.extension ?? "md";
     if (supportsInlineFrontmatter(ext) && note.content.trim() === "" && (note.types?.[0] ?? "") !== "") {
       moving.push({ id: note.id, type: [...note.types!].sort()[0]!, createdAt: note.createdAt, path: note.path, ext });
@@ -1442,6 +1452,8 @@ export interface ExportEngineOptions {
   exportedAt?: string;
   failOnCaseCollision?: boolean;
   format?: ExportFormat;
+  /** Optional note exclusion predicate (T-641 K2: hide withheld skills from export). */
+  excludeNote?: (note: Note) => boolean;
 }
 
 /**
@@ -1463,7 +1475,8 @@ export async function exportVault(
   if (format === 2 && opts.since) {
     throw new Error("export format 2 is a whole vault export: a moved record's old file would stay behind, so --since is not offered");
   }
-  const layout = format === 2 ? await planFormat2Layout(store) : new Map<string, string>();
+  const excludeNote = opts.excludeNote;
+  const layout = format === 2 ? await planFormat2Layout(store, excludeNote) : new Map<string, string>();
 
   // 1. vault.yaml — vault meta + export format version. Trailing
   // export-time timestamp is the one place where re-exports legitimately
@@ -1560,7 +1573,8 @@ export async function exportVault(
   if (opts.failOnCaseCollision && !caseSensitive) {
     const groups = new Map<string, Array<{ note_id: string; path: string; extension: string }>>();
     for await (const note of iterateAllNotes(store)) {
-      const portable = await noteToPortable(note, store);
+      if (excludeNote?.(note)) continue;
+      const portable = await noteToPortable(note, store, excludeNote);
       if (!portable.path || layout.has(portable.id)) continue; // UnpathedNames never folds two pathless notes into one name
       const ext = portable.extension ?? "md";
       const key = `${portable.path.toLowerCase()}|${ext.toLowerCase()}`;
@@ -1582,6 +1596,7 @@ export async function exportVault(
   // reserved names are every pathed note under `_unpathed/` (not
   // since-filtered: an unchanged one still owns its file).
   const reservedUnpathed = (await store.queryNotes({ pathPrefix: `${UNPATHED_DIR}/`, limit: 1_000_000 }))
+    .filter((n) => !excludeNote?.(n))
     .map((n) => ({ relPath: `${n.path}.${n.extension ?? "md"}`, id: n.id }));
   const unpathedNames = new UnpathedNames(sink.listNoteFiles?.(UNPATHED_DIR) ?? [], reservedUnpathed);
 
@@ -1589,8 +1604,9 @@ export async function exportVault(
   // note displaced by a pathed note's file (below).
   const exportedIds = new Set<string>();
   const exportNote = async (note: Note): Promise<void> => {
+    if (excludeNote?.(note)) return;
     exportedIds.add(note.id);
-    const portable = await noteToPortable(note, store);
+    const portable = await noteToPortable(note, store, excludeNote);
     let relPath = layout.get(portable.id) ?? (!portable.path && supportsInlineFrontmatter(portable.extension ?? "md")
       ? unpathedNames.claim(portable)
       : portableExportFilePath(portable));
@@ -1696,6 +1712,7 @@ export async function exportVault(
   };
 
   for await (const note of iterateAllNotes(store)) {
+    if (excludeNote?.(note)) continue;
     if (since && !shouldIncludeForSince(note, since)) continue;
     await exportNote(note);
   }
@@ -1705,7 +1722,7 @@ export async function exportVault(
   for (const id of unpathedNames.displaced) {
     if (exportedIds.has(id)) continue;
     const note = await store.getNote(id);
-    if (note) await exportNote(note);
+    if (note && !excludeNote?.(note)) await exportNote(note);
   }
   if (skipped.length > 0) {
     // Surface to the caller without aborting — partial export is more useful

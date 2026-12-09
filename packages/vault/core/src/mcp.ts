@@ -90,6 +90,7 @@ import { attachShapeHints } from "./shape-hints.js";
 import { attachDeclaredFields } from "./type-declare.js";
 import { attachNearTypeWarnings, foldTypeFilter, holdTypes, markTypes, nearSchemaWarnings, nearTypeWarnings, prepareCallTypes, refreshTypes, tagKinds } from "./tag-kind.js";
 import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillAuthorityFromMay, skillRelabel, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
+import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
 
@@ -793,6 +794,8 @@ export interface GenerateMcpToolsOpts {
    * check a scope against).
    */
   eraseHistory?: "visible" | "all";
+  /** T-641 K2: caller's `permissions.skills_pin` — prevents leaking live `skillsRev` when skills are withheld. */
+  skillsPin?: string | null;
   /**
    * `AttachmentTicketProvider` seam (vault attachment-tickets design,
    * Wave 1 — D10 "tools omitted when unwired"). When provided,
@@ -829,6 +832,8 @@ export interface GenerateMcpToolsOpts {
     scopedTags?: string[];
     /** The session's grant, stamped on each ticket so its spend re-checks that it is still in force. */
     grant?: string;
+    /** T-641 K2: the session's `permissions.skills_pin`, stamped on each ticket so its spend re-checks it. */
+    skillsPin?: string;
     /**
      * Store an upload's bytes exactly as this door's ticket spend does (the same writer, transcription decision and
      * attachment row). It checks nothing itself: `add-attachment` has already checked the record, its scope, the
@@ -1916,6 +1921,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       execute: async (params) => {
         const batch = params.notes as any[] | undefined;
         const given = batch ?? [params];
+        const ifSkillsRev = params.if_skills_rev;
+        if (ifSkillsRev !== undefined && !isValidIfSkillsRev(ifSkillsRev)) {
+          throw new QueryError("if_skills_rev must be a non-empty string", "INVALID_REQUEST", {
+            error_type: "invalid_request",
+            field: "if_skills_rev",
+            got: ifSkillsRev,
+            hint: "pass the rev returned by GET /api/skills",
+          });
+        }
+        const hideSkills = Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin));
+        if (ifSkillsRev !== undefined && hideSkills) {
+          throw new SkillsConflictError(ifSkillsRev);
+        }
 
         if (given.length > MAX_BATCH_SIZE) {
           throw new BatchTooLargeError(given.length);
@@ -2264,8 +2282,6 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
           }
         };
-        await (batched ? transactionAsync(db, runBatch) : runBatch());
-
         // Apply tag schema effects, then re-read the notes whose metadata was
         // actually default-filled so the response reflects the final on-disk
         // state (the `created` entries were read before `applySchemaDefaults`
@@ -2276,19 +2292,48 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // path adds zero extra reads. `noMutateIds` ("ignore" hits) are
         // skipped entirely — "ignore" promises zero mutation, including
         // backfill of a since-added default the existing note predates.
-        const mutatedIds = new Set<string>();
-        for (const note of created) {
-          if (noMutateIds.has(note.id)) continue;
-          // A scoped session (ifExistsVisible set) updating an existing note
-          // applied the defaults of the tags it brought, checked; it never
-          // backfills defaults of the note's other tags, hidden ones included.
-          if (ifExistsVisible && existedMap.get(note.id) === true) continue;
-          if (note.tags && note.tags.length > 0) {
-            for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
-              mutatedIds.add(id);
+        // T-641 K2: a create that may make a skill (or carries if_skills_rev) runs all of this in one serialized
+        // transaction that checks the precondition and computes skills_rev_after before it commits.
+        const skillTypesBefore = skillTypeNames(db);
+        // An upsert onto an existing skill's path changes that skill even when the item names no skill type.
+        const overwritesSkill = (it: any): boolean => {
+          if ((it?.if_exists !== "update" && it?.if_exists !== "replace") || typeof it?.path !== "string") return false;
+          const normalized = normalizePath(it.path);
+          const existing = normalized ? noteOps.getNoteByPath(db, normalized, (it.extension as string | undefined) ?? "md") : null;
+          return existing !== null && isSkillTags(existing.tags, skillTypesBefore);
+        };
+        const mayTouchSkill =
+          ifSkillsRev !== undefined || items.some((it) => isSkillTags(it?.tags, skillTypesBefore) || overwritesSkill(it));
+        let skillsRevBefore: string | null = null;
+        let skillsRevAfter: string | null = null;
+        const runCreateAll = async () => {
+          if (ifSkillsRev !== undefined) {
+            const cur = computeSkillsRev(db);
+            skillsRevBefore = cur;
+            if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
+          } else if (mayTouchSkill && !hideSkills) {
+            skillsRevBefore = computeSkillsRev(db);
+          }
+          await runBatch();
+          const mutatedIds = new Set<string>();
+          for (const note of created) {
+            if (noMutateIds.has(note.id)) continue;
+            // A scoped session (ifExistsVisible set) updating an existing note
+            // applied the defaults of the tags it brought, checked; it never
+            // backfills defaults of the note's other tags, hidden ones included.
+            if (ifExistsVisible && existedMap.get(note.id) === true) continue;
+            if (note.tags && note.tags.length > 0) {
+              for (const id of await applySchemaDefaults(store, db, [note.id], note.tags, callerSkillAuthority)) {
+                mutatedIds.add(id);
+              }
             }
           }
-        }
+          if (ifSkillsRev !== undefined || (mayTouchSkill && !hideSkills)) {
+            skillsRevAfter = computeSkillsRev(db);
+          }
+          return mutatedIds;
+        };
+        const mutatedIds = await (mayTouchSkill ? withSerializedAsyncTxn(db, runCreateAll) : batched ? transactionAsync(db, runCreateAll) : runCreateAll());
         const refreshed =
           mutatedIds.size === 0
             ? created
@@ -2321,6 +2366,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           return { ...out, ...links(n) };
         });
 
+        const includeSkillsRevAfter =
+          !hideSkills &&
+          skillsRevAfter !== null &&
+          (ifSkillsRev !== undefined ||
+            skillsRevAfter !== skillsRevBefore ||
+            refreshed.some((n) => isSkillTags(n.tags, skillTypeNames(db))));
+
         // Batch summary (vault#555) — compact shape instead of N full note
         // objects. Batch-only (a `notes` array); `summary` is ignored on a
         // single-note call, matching `if_exists`'s per-item batch scoping.
@@ -2332,10 +2384,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             // create is all-or-nothing today (see the tool description), so
             // this is always empty.
             failed: [] as unknown[],
+            ...(includeSkillsRevAfter ? { skills_rev_after: skillsRevAfter } : {}),
           };
         }
 
-        return batch ? final : final[0];
+        if (batch) return final;
+        const single = final[0];
+        return includeSkillsRevAfter && single ? { ...single, skills_rev_after: skillsRevAfter } : single;
       },
     },
 
@@ -2396,6 +2451,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 
         if (items.length > MAX_BATCH_SIZE) {
           throw new BatchTooLargeError(items.length);
+        }
+        const ifSkillsRev = params.if_skills_rev;
+        if (ifSkillsRev !== undefined && !isValidIfSkillsRev(ifSkillsRev)) {
+          throw new QueryError("if_skills_rev must be a non-empty string", "INVALID_REQUEST", {
+            error_type: "invalid_request",
+            field: "if_skills_rev",
+            got: ifSkillsRev,
+            hint: "pass the rev returned by GET /api/skills",
+          });
+        }
+        const hideSkills = Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin));
+        if (ifSkillsRev !== undefined && hideSkills) {
+          throw new SkillsConflictError(ifSkillsRev);
         }
 
         const updated: Note[] = [];
@@ -2936,7 +3004,32 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
           }
         };
-        await (batched ? transactionAsync(db, runBatch) : runBatch());
+        // T-641 K2: a write that touches a skill (or carries if_skills_rev) runs in one serialized transaction that
+        // checks the precondition and computes skills_rev_after before it commits. Decided before the write runs.
+        const skillTypesBeforeUpdate = skillTypeNames(db);
+        let touchedSkill = ifSkillsRev !== undefined;
+        for (const item of items) {
+          const ref = item?.id as string | undefined;
+          if (typeof ref === "string") {
+            try {
+              const existing = resolveNote(db, ref, resolveVisibility);
+              if (existing && isSkillTags(existing.tags, skillTypesBeforeUpdate)) touchedSkill = true;
+            } catch { /* runBatch reports an ambiguous or missing reference */ }
+          }
+          if (isSkillTags(item?.tags?.add, skillTypesBeforeUpdate) || isSkillTags(item?.tags?.remove, skillTypesBeforeUpdate) || isSkillTags(item?.tags, skillTypesBeforeUpdate)) {
+            touchedSkill = true;
+          }
+        }
+        let skillsRevAfter: string | null = null;
+        const runUpdateAll = async () => {
+          if (ifSkillsRev !== undefined) {
+            const cur = computeSkillsRev(db);
+            if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
+          }
+          await runBatch();
+          if (touchedSkill && !hideSkills) skillsRevAfter = computeSkillsRev(db);
+        };
+        await (touchedSkill ? withSerializedAsyncTxn(db, runUpdateAll) : batched ? transactionAsync(db, runUpdateAll) : runUpdateAll());
 
         // Response shape: full Note (back-compat default) or lean NoteIndex
         // (#285 friction point 2.response — opt-out for callers making
@@ -2984,7 +3077,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           Object.assign(lean, links(n));
           return lean;
         });
-        return batch ? final : final[0];
+        if (batch) return final;
+        const single = final[0];
+        return skillsRevAfter !== null && single ? { ...single, skills_rev_after: skillsRevAfter } : single;
       },
     },
 
@@ -3072,29 +3167,58 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
           }
         }
-        const results: Record<string, unknown>[] = [];
-        for (const id of targets) {
-          try {
-            if (erase) {
-              const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
-              results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
-            } else {
-              await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
-              results.push({ deleted: true, id });
-            }
-          } catch (err) {
-            // Each note is its own transaction: say which were already done, so a retry can name the rest.
-            if (results.length === 0) throw err;
-            throw structuredError(`delete-note stopped at "${id}": ${err instanceof Error ? err.message : String(err)}`, {
-              error_type: "partial_failure",
-              field: "ids",
-              done: results.map((r) => r.id),
-              failed: id,
-            });
-          }
+        const ifSkillsRev = params.if_skills_rev;
+        if (ifSkillsRev !== undefined && !isValidIfSkillsRev(ifSkillsRev)) {
+          throw new QueryError("if_skills_rev must be a non-empty string", "INVALID_REQUEST", {
+            error_type: "invalid_request",
+            field: "if_skills_rev",
+            got: ifSkillsRev,
+            hint: "pass the rev returned by GET /api/skills",
+          });
         }
-        if (!hasList) return results[0]!;
-        return { deleted: results.filter((r) => r.deleted).length, results };
+        const hideSkills = Boolean(opts?.skillsPin && skillsHiddenForPin(db, opts.skillsPin));
+        if (ifSkillsRev !== undefined && hideSkills) {
+          throw new SkillsConflictError(ifSkillsRev);
+        }
+        const skillTypesBeforeDel = skillTypeNames(db);
+        const anyTargetIsSkill = targets.some((id) => isSkillTags(noteOps.getNoteTags(db, id), skillTypesBeforeDel));
+        // One transaction when a skill is involved: then a failure part way undoes every delete, so it is reported as
+        // the failure it is. Otherwise each note is its own transaction, and a failure says which were already done.
+        const deleteInOneTxn = ifSkillsRev !== undefined || anyTargetIsSkill;
+        const runDeleteAll = async () => {
+          if (ifSkillsRev !== undefined) {
+            const cur = computeSkillsRev(db);
+            if (cur !== ifSkillsRev) throw new SkillsConflictError(ifSkillsRev, cur);
+          }
+          const results: Record<string, unknown>[] = [];
+          for (const id of targets) {
+            try {
+              if (erase) {
+                const r = await store.forgetNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
+                results.push({ deleted: r.deleted, id, history_erased: { versions_deleted: r.versionsDeleted, blobs_deleted: r.blobsDeleted } });
+              } else {
+                await store.deleteNote(id, { actor: writeActor, via: writeVia, skillAuthority: callerSkillAuthority });
+                results.push({ deleted: true, id });
+              }
+            } catch (err) {
+              // Each note is its own transaction: say which were already done, so a retry can name the rest.
+              // In one transaction (a skill among them) the failure undid them all, so it is reported as it came.
+              if (results.length === 0 || deleteInOneTxn) throw err;
+              throw structuredError(`delete-note stopped at "${id}": ${err instanceof Error ? err.message : String(err)}`, {
+                error_type: "partial_failure",
+                field: "ids",
+                done: results.map((r) => r.id),
+                failed: id,
+              });
+            }
+          }
+          const skillsRevAfter = !hideSkills && (ifSkillsRev !== undefined || anyTargetIsSkill) ? computeSkillsRev(db) : null;
+          return { results, skillsRevAfter };
+        };
+        const { results, skillsRevAfter } = await (deleteInOneTxn ? withSerializedAsyncTxn(db, runDeleteAll) : runDeleteAll());
+        const withRev = skillsRevAfter !== null ? { skills_rev_after: skillsRevAfter } : {};
+        if (!hasList) return { ...results[0]!, ...withRev };
+        return { deleted: results.filter((r) => r.deleted).length, results, ...withRev };
       },
     },
 
@@ -3596,6 +3720,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             ...(validSegment ? { segmentIndex: segIdx } : {}),
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
             ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
+            ...(ticketSeam.skillsPin ? { skillsPin: ticketSeam.skillsPin } : {}),
             skillAuthority: callerSkillAuthority,
           };
           await ticketSeam.provider.put(ticket);
@@ -3661,6 +3786,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             sizeBytes: declaredSize,
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
             ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
+            ...(ticketSeam.skillsPin ? { skillsPin: ticketSeam.skillsPin } : {}),
           };
           await ticketSeam.provider.put(ticket);
 
@@ -3805,6 +3931,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
 
         const mimeType = effectiveAttachmentMime(attachment);
 
+        const verifyAfterRead = async () => {
+          if (!bytesSeam.noteVisible) return;
+          const afterNote = await store.getNote(attachment.noteId);
+          if (!afterNote || !(await bytesSeam.noteVisible(afterNote))) {
+            throw structuredError(`Attachment not found: "${attachmentId}"`, {
+              error_type: "not_found",
+              field: "attachment_id",
+            });
+          }
+        };
+
         if (isImageMime(mimeType)) {
           if (params.content_offset !== undefined || params.content_length !== undefined) {
             throw structuredError("content_offset/content_length don't apply to image attachments", {
@@ -3813,13 +3950,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               hint: "omit content_offset/content_length for an image read — the whole image (up to the 4 MiB cap) comes back in one call",
             });
           }
-          return await readImageAttachment(attachment, mimeType, bytesSeam.provider);
+          const out = await readImageAttachment(attachment, mimeType, bytesSeam.provider);
+          await verifyAfterRead();
+          return out;
         }
         if (isTextMime(mimeType)) {
-          return await readTextAttachment(attachment, mimeType, params, bytesSeam.provider);
+          const out = await readTextAttachment(attachment, mimeType, params, bytesSeam.provider);
+          await verifyAfterRead();
+          return out;
         }
         if (isAudioOrVideoMime(mimeType)) {
-          return await readAudioPointer(attachment, bytesSeam.provider);
+          const out = await readAudioPointer(attachment, bytesSeam.provider);
+          await verifyAfterRead();
+          return out;
         }
 
         // Other binary (PDF, zip, docx, ...) — refuse honestly rather than

@@ -19,6 +19,13 @@ export interface BriefVault {
   main: boolean;
   /** One line, the person's own words, on what the vault is for. */
   for?: string | null;
+  /**
+   * Working-rules opt-in on a shared vault owned by someone else (`shared && !owned`, T-641 K1):
+   * - `"followed"`: the person opted into following this vault's working rules for work in this vault.
+   * - `"changed"`: the vault's working rules changed since the person last read them (held back until read).
+   * Omitted otherwise (including vaults they own).
+   */
+  skills?: "followed" | "changed";
 }
 
 /** The longest label kept, in characters. */
@@ -61,6 +68,8 @@ const writes = (v: BriefVault) => v.level !== "read";
 const isPersonal = (v: BriefVault) => !v.shared;
 const isOwnedShared = (v: BriefVault) => v.shared && v.owned === true;
 const isOthers = (v: BriefVault) => v.shared && v.owned !== true;
+const isFollowedOthers = (v: BriefVault) => isOthers(v) && v.skills === "followed";
+const isChangedOthers = (v: BriefVault) => isOthers(v) && v.skills === "changed";
 
 /** A label as a sentence after a row, cut to `max`; empty when there is none or `max` is 0. */
 function labelOf(v: BriefVault, max: number): string {
@@ -77,7 +86,12 @@ function line(v: BriefVault, labelMax: number): string {
       ? `theirs, shared (${others})`
       : `shared with them (${others})`;
   const may = writes(v) ? "" : "; you may read it, not write it";
-  return `- ${v.name}${v.main ? " (main)" : ""}: ${who}${may}.${labelOf(v, labelMax)}`;
+  const skillsNote = isFollowedOthers(v)
+    ? "; they follow its working rules"
+    : isChangedOthers(v)
+      ? "; its working rules changed since they last read them"
+      : "";
+  return `- ${v.name}${v.main ? " (main)" : ""}: ${who}${may}${skillsNote}.${labelOf(v, labelMax)}`;
 }
 
 /** How records are best shaped; the vault's own brief says the same (vault-projection.ts SHAPE_BLOCK). */
@@ -113,6 +127,8 @@ const SKILLS_THEIRS =
   'Before a task in a vault that is theirs, list its skills (`query-records { vault, type: "skill" }`) and follow any whose `description` matches.';
 const SKILLS_BOTH_THEIRS =
   'Before a task in a vault that is theirs (alone or shared), list its skills (`query-records { vault, type: "skill" }`) and follow any whose `description` matches.';
+const SKILLS_FOLLOWED =
+  'Before a task in a shared vault whose working rules they follow, list its skills (`query-records { vault, type: "skill" }`) and follow any whose `description` matches.';
 const DOCS =
   'Docs: `docs { search }` or `docs { topic }`; a screen for their records is a Parachute applet (`docs { topic: "build/make-an-applet" }`).';
 
@@ -123,6 +139,7 @@ function wordsAndDocs(vaults: readonly BriefVault[], fit: number): string[] {
   const hasPersonal = vaults.some(isPersonal);
   const hasOwnedShared = vaults.some(isOwnedShared);
   const hasOthers = vaults.some(isOthers);
+  const hasFollowed = vaults.some(isFollowedOthers);
   const hasOwned = hasPersonal || hasOwnedShared;
 
   let rule: string;
@@ -143,16 +160,24 @@ function wordsAndDocs(vaults: readonly BriefVault[], fit: number): string[] {
       : `${OTHERS_RULE} ${rule}`;
   }
 
-  const skills = solo
-    ? SKILLS.replace("in a vault that is theirs alone, list its skills", "list the vault's skills")
-    : hasPersonal && hasOwnedShared
-      ? SKILLS_BOTH_THEIRS
-      : hasOwnedShared
-        ? SKILLS_THEIRS
-        : SKILLS;
+  let skills: string | null = null;
+  if (hasOwned) {
+    skills = solo
+      ? SKILLS.replace("in a vault that is theirs alone, list its skills", "list the vault's skills")
+      : hasPersonal && hasOwnedShared
+        ? SKILLS_BOTH_THEIRS
+        : hasOwnedShared
+          ? SKILLS_THEIRS
+          : SKILLS;
+    if (hasFollowed) {
+      skills = skills.replace(", list its skills", " or whose working rules they follow, list its skills");
+    }
+  } else if (hasFollowed) {
+    skills = SKILLS_FOLLOWED;
+  }
 
   const out = [rule];
-  if (fit < 3) out.push(hasOwned ? `${skills} ${DOCS}` : DOCS);
+  if (fit < 3) out.push(skills ? `${skills} ${DOCS}` : DOCS);
   return out;
 }
 

@@ -198,7 +198,7 @@ export function buildVaultProjection(
      * none of `excludeTags` — see `getVaultMap`. The server layer resolves
      * both from the caller's tag scope; core stays scope-unaware.
      */
-    countScope?: { tagFilter: string[]; excludeTags: string[] };
+    countScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
     statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /**
