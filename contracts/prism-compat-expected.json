@@ -1,4 +1,10 @@
 {
-  "comment": "FAILs Benjamin's suite (harness/prism-compat.ts) reports on today's code, each with why and the lane that fixes it. Empty from slice 1 on (PLAN §6): the Nov 9 gate is 0 FAIL. E6 and the CLI issuer check pass from lane A1 on (fix 1's two lines in the moved hub); E6 also needs lsof on the machine to see the listeners, which CI installs. E8 (file modes, fix 3) passes from lane B on (umask 077 for every command). E2 (Bun's transpiler cache in $HOME) passes from lane D's bundle on. None is expected now.",
-  "fails": []
+  "comment": "FAILs Benjamin's suite (harness/prism-compat.ts) reports on today's code, each with why and the lane that fixes it. Empty from slice 1 on (PLAN \u00a76): the Nov 9 gate is 0 FAIL. E6 and the CLI issuer check pass from lane A1 on (fix 1's two lines in the moved hub); E6 also needs lsof on the machine to see the listeners, which CI installs. E8 (file modes, fix 3) passes from lane B on (umask 077 for every command). E2 (Bun's transpiler cache in $HOME) passes from lane D's bundle on. None is expected now. T-643 (schema 34, decided by Aaron in the T-643 brief): `/api/tags` lists plain tags only and refuses `fields` with 422 use_types_endpoint and the fix; a type is declared at PUT /api/types/{name}. His check still PUTs a schema at /tags. A release run allows no FAIL, so his suite moves to /api/types (Benjamin) before 0.9.x with schema 34 ships.",
+  "fails": [
+    {
+      "check": "rest: PUT /tags/:name with an admin token",
+      "reason": "schema 34: a type's fields go to PUT /api/types/{name}; /api/tags refuses fields with the fix (T-643)",
+      "lane": "T-643; Benjamin moves the check to /api/types"
+    }
+  ]
 }
