@@ -90,6 +90,7 @@ import {
   checkNotificationUpdate,
   namesNotification,
   noticeEvent,
+  notificationSource,
   notificationPath,
   prepareNotificationCreate,
   readEvent,
@@ -951,7 +952,9 @@ export class BunSqliteStore implements Store {
     if (liveNotification) {
       const now = new Date();
       const metadata = prepareNotificationCreate(opts, opts.standing, now);
-      opts = { ...opts, metadata, path: notificationPath(String(metadata.for), opts.via ?? opts.standing?.via, opts.path, now) };
+      // One source for the place, the stamp and the limits: the write's via, else the caller's.
+      const via = notificationSource(opts.via, opts.standing?.via);
+      opts = { ...opts, metadata, via, path: notificationPath(String(metadata.for), via, opts.path, now) };
     }
     this.assertBuiltinWriteRules({
       op: "create",
@@ -969,14 +972,15 @@ export class BunSqliteStore implements Store {
       if (normalized !== opts.metadata) opts = { ...opts, metadata: normalized };
     }
 
-    // A new notification prunes the history of those that crossed 30 days since deletion in the last day: bounded
-    // reads, so a vault sending notifications keeps up; the upkeep on open (purgeExpiredNotifications) takes the rest.
-    if (liveNotification) pruneNotificationHistory(this.db, new Date(), 86_400_000);
     const evicted: Note[] = [];
     const note = this.transaction(() => {
       if (liveNotification) {
         this.purgeExpiredNotificationRows(new Date(), evicted);
         this.makeRoomForNotification(String(opts.metadata!.for), opts.via ?? null, evicted);
+        // Once the limits pass: prune the history of notifications that crossed 30 days since deletion in the last day
+        // (bounded reads, so a vault sending notifications keeps up; the upkeep on open takes the rest). Inside the
+        // create, so a refused create changes nothing.
+        pruneNotificationHistory(this.db, new Date(), 86_400_000);
       }
       const created = noteOps.createNote(this.db, content, opts);
       // Explicit IDs may recreate a deleted note with retained history.

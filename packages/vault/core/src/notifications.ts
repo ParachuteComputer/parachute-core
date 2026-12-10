@@ -120,7 +120,9 @@ export function safeSegment(raw: string | null | undefined, fallback = "unknown"
     .replace(/[/\\]/g, "_")
     .trim();
   if (/^\.+$/.test(s)) s = s.replace(/\./g, "_");
-  if (s.length > 120) s = s.slice(0, 120);
+  // by code point, so a cut never leaves half a surrogate pair
+  const points = Array.from(s);
+  if (points.length > 120) s = points.slice(0, 120).join("");
   return s === "" ? fallback : s;
 }
 
@@ -137,6 +139,12 @@ export function notificationPath(person: string, source: string | null | undefin
   const norm = callerPath ? normalizePath(callerPath) : null;
   const leaf = norm ? norm.split("/").filter(Boolean).pop() : undefined;
   return [NOTIFICATIONS_ROOT, safeSegment(person), safeSegment(source), leaf ? safeSegment(leaf) : generatedName(now)].join("/");
+}
+
+/** The source a notification is placed, stamped and counted under: the write's via, else the caller's; trimmed. */
+export function notificationSource(via: string | null | undefined, standingVia?: string | null): string | null {
+  for (const v of [via, standingVia]) if (typeof v === "string" && v.trim() !== "") return v.trim();
+  return null;
 }
 
 function personOf(standing: NotificationStanding | undefined): string {
@@ -176,7 +184,7 @@ export function notificationCreatePlan(
     refuse(422, "notification_invalid", "A notification links to a record only through its target field.", "links");
   }
   const person = personOf(standing);
-  const path = notificationPath(person, standing?.via, typeof item.path === "string" ? item.path : null);
+  const path = notificationPath(person, notificationSource(standing?.via), typeof item.path === "string" ? item.path : null);
   return {
     path,
     matches: (existing) => isNotification(existing) && existing.metadata?.for === person,
@@ -298,14 +306,15 @@ export function checkNotificationUpdate(
  */
 export function refuseNotificationSideChanges(
   note: { types?: readonly string[] | null } | null | undefined,
-  change: { tags?: { add?: unknown[]; remove?: unknown[] } | null; links?: { add?: unknown; remove?: unknown } | null },
+  change: { tags?: { add?: unknown; remove?: unknown } | null; links?: { add?: unknown; remove?: unknown } | null },
 ): void {
   if (!isNotification(note)) return;
-  const n = (x: unknown) => (Array.isArray(x) ? x.length : 0);
-  if (n(change.tags?.add) + n(change.tags?.remove) > 0) {
+  // Any value but nothing or an empty list is a change (or a malformed one the door would act on after the write).
+  const given = (x: unknown) => x !== undefined && x !== null && !(Array.isArray(x) && x.length === 0);
+  if (given(change.tags?.add) || given(change.tags?.remove)) {
     refuse(422, "notification_sealed", "A notification is fixed once made: its types and tags can't change.", "tags");
   }
-  if (n(change.links?.add) + n(change.links?.remove) > 0) {
+  if (given(change.links?.add) || given(change.links?.remove)) {
     refuse(422, "notification_sealed", "A notification is fixed once made: its links can't change.", "links");
   }
 }
