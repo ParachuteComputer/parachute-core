@@ -102,10 +102,13 @@ export async function mayAttachPath(
  */
 export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: string, exceptId?: string): boolean {
   const target = confineAssetPath(assetsRoot, relPath);
-  const held = target ? statSync(target, { throwIfNoEntry: false }) : undefined;
-  if (!target || !held) return false;
+  if (!target) return false;
+  const held = fileId(target);
+  // Nothing to hold (already gone, or a link to nothing): removing is a no-op or clears the dangling link.
+  if (!held) return removeAssetFile(assetsRoot, relPath);
   // Every spelling names the file (`a.png`, `a.png/.`, and `A.PNG` too, as SQLite's LIKE ignores ASCII case); LIKE
-  // narrows the rows to those, then each is resolved and compared by the file it reaches on disk.
+  // narrows the rows to those, then each is resolved and compared by the file it reaches on disk. A spelling that
+  // doesn't contain the file's name (a link named otherwise, a non-ASCII case variant) isn't seen.
   const like = `%${basename(target).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   const rows = db.prepare("SELECT id, path, metadata FROM attachments WHERE path LIKE ? ESCAPE '\\'").all(like) as {
     id: string;
@@ -117,9 +120,8 @@ export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: 
     const file = confineAssetPath(assetsRoot, row.path);
     if (!file) continue;
     if (file !== target) {
-      // A case-insensitive disk (macOS) or a symlinked spelling reaches the same file under another string.
-      const st = statSync(file, { throwIfNoEntry: false });
-      if (!st || st.ino !== held.ino || st.dev !== held.dev) continue;
+      // A case-insensitive disk (macOS) reaches the same file under another string.
+      if (fileId(file) !== held) continue;
     }
     let released = false;
     try {
@@ -128,6 +130,16 @@ export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: 
     if (!released) return false;
   }
   return removeAssetFile(assetsRoot, relPath);
+}
+
+/** The file a path reaches on disk, as `dev:ino`; null when the path reaches nothing or can't be read. */
+function fileId(file: string): string | null {
+  try {
+    const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+    return st ? `${st.dev}:${st.ino}` : null;
+  } catch {
+    return null; // ENOTDIR, ELOOP, EACCES: not the same file
+  }
 }
 
 /**

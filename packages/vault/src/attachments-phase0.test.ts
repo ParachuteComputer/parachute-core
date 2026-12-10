@@ -257,12 +257,13 @@ describe("0.2 a record's permanent delete removes its files", () => {
     expect(existsSync(a.file)).toBe(false);
   });
 
-  test("a spelling with a trailing /. or through a symlink still holds the file", async () => {
+  test("a spelling with a trailing /., or another string that reaches the same file, still holds it", async () => {
     const store = getVaultStore(V);
     for (const [i, spell] of [
       (rel: string) => `${rel}/.`,
       (rel: string) => {
-        // A link in the assets folder to the same file: another string, the same file on disk.
+        // Another string for the same file, as a case variant is on macOS. Linux tells case apart, so a link stands in;
+        // its name keeps the file's, as a case variant's does.
         const link = `${dirname(rel)}/link-${rel.split("/").pop()}`;
         symlinkSync(join(assetsDir(V), rel), join(assetsDir(V), link));
         return link;
@@ -274,6 +275,12 @@ describe("0.2 a record's permanent delete removes its files", () => {
       await call(admin, `/api/notes/${a.id}`, { method: "DELETE" });
       expect(existsSync(a.file)).toBe(true);
     }
+    // A row whose path runs through a regular file (ENOTDIR) is no holder, and doesn't stop the release.
+    const c = await withFile(admin, "t684/spell-notdir", ["work"], "made up");
+    await store.addAttachment(await note(admin, "t684/spell-notdir-b", ["work"]), `${c.rel}.bak/x`, "text/plain", undefined, { skillAuthority: "caller-may" });
+    writeFileSync(`${c.file}.bak`, "made up");
+    await call(admin, `/api/notes/${c.id}`, { method: "DELETE" });
+    expect(existsSync(c.file)).toBe(false);
   });
 
   test("a file on disk no record owns is left alone", async () => {
