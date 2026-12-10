@@ -190,6 +190,68 @@ describe("REST: a notification over the note door", () => {
   });
 });
 
+function patch(idOrPath: string, body: unknown, st: BuiltinWriteStanding): Promise<Response> {
+  return handleNotes(
+    new Request(`http://localhost/api/notes/${encodeURIComponent(idOrPath)}`, { method: "PATCH", body: JSON.stringify(body) }),
+    getVaultStore(V),
+    `/${encodeURIComponent(idOrPath)}`,
+    V,
+    undefined,
+    { actor: st.actor ?? null, via: st.via ?? null, standing: st },
+  );
+}
+
+describe("a refused update writes nothing and tells the outbox nothing (review round 1)", () => {
+  test("PATCH if_missing create with links: refused before the create, no notice", async () => {
+    const store = getVaultStore(V);
+    const events: unknown[] = [];
+    store.onNotification = (e) => events.push(e);
+    await store.createNote("target", { path: "Target", skillAuthority: "caller-may" });
+    const res = await patch("Reminders/one", {
+      if_missing: "create", tags: { add: [NT] }, metadata: { title: "hi" }, links: { add: [{ target: "Target", relationship: "about" }] },
+    }, standing("alice"));
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as any).field).toBe("links");
+    expect(events).toEqual([]);
+    expect(await store.getNoteByPath("Notifications/alice/key:reminders/one")).toBeNull();
+    // without links it is made, placed by the URL's leaf, never given the URL as an id
+    const ok = await patch("one", { if_missing: "create", tags: { add: [NT] }, metadata: { title: "hi" } }, standing("alice"));
+    expect(ok.status, await ok.clone().text()).toBe(200);
+    expect(((await ok.json()) as any).path).toBe("Notifications/alice/key:reminders/one");
+    expect(events).toHaveLength(1);
+  });
+
+  test("MCP update-note if_missing create with links: refused before the create, no notice", async () => {
+    const store = getVaultStore(V);
+    const events: unknown[] = [];
+    store.onNotification = (e) => events.push(e);
+    await store.createNote("target", { path: "Target", skillAuthority: "caller-may" });
+    const update = generateScopedMcpTools(V, mcpAuth("alice")).find((t) => t.name === "update-note")!;
+    await expect(update.execute({
+      id: "Reminders/one", if_missing: "create", tags: { add: [NT] }, metadata: { title: "hi" }, links: { add: [{ target: "Target", relationship: "about" }] },
+    })).rejects.toMatchObject({ code: "notification_invalid", field: "links" });
+    expect(events).toEqual([]);
+    expect(await store.getNoteByPath("Notifications/alice/key:assistant/one")).toBeNull();
+  });
+
+  test("PATCH read_at with a tag added: refused whole, read_at unset, no read event", async () => {
+    const store = getVaultStore(V);
+    const alice = standing("alice");
+    const made = (await (await post({ content: "x", path: "p", tags: [NT], metadata: { title: "x" } }, alice)).json()) as any;
+    const events: unknown[] = [];
+    store.onNotification = (e) => events.push(e);
+    const res = await patch(made.id, { metadata: { read_at: new Date().toISOString() }, tags: { add: ["extra"] }, force: true }, alice);
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as any).error_type).toBe("notification_sealed");
+    expect((await store.getNote(made.id))?.metadata?.read_at).toBeUndefined();
+    expect(events).toEqual([]);
+    // read_at alone is fine
+    const ok = await patch(made.id, { metadata: { read_at: new Date().toISOString() }, force: true }, alice);
+    expect(ok.status).toBe(200);
+    expect(events).toHaveLength(1);
+  });
+});
+
 describe("MCP: a notification through the tools, with a person on the credential", () => {
   test("create-note makes it for the person; no person is refused; update-note marks it read", async () => {
     const tools = (person: string | null) => generateScopedMcpTools(V, mcpAuth(person));

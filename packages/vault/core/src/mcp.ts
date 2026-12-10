@@ -1,4 +1,4 @@
-import { notificationCreatePlan } from "./notifications.js";
+import { notificationCreatePlan, refuseNotificationSideChanges } from "./notifications.js";
 import type { ResultDeprecation } from "./mcp-result.js";
 import { getImportedVersion, parseHistorySelector, projectHistoryRow } from "./history-import.js";
 import { Database } from "bun:sqlite";
@@ -2652,6 +2652,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   via: writeVia,
                   skillAuthority: callerSkillAuthority,
                 };
+                // T-668: a notification made here is refused what it never takes (links) before anything is written,
+                // and the item names it (its place's leaf), never its id.
+                const notice = notificationCreatePlan(
+                  { types: item.types, tags: createTags, path: createOpts.path ?? idOrPath, links: (item.links as any)?.add },
+                  undefined,
+                  writeStanding,
+                );
+                if (notice) {
+                  delete createOpts.id;
+                  createOpts.path = notice.path;
+                }
                 const content = (item.content as string | undefined) ?? "";
                 // Strict-schema gate (vault#299) — the if_missing:"create"
                 // branch is still a create, so it enforces too. Tags come from
@@ -2981,6 +2992,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               || updates.prepend !== undefined;
 
             let result: Note;
+            refuseNotificationSideChanges(note, { tags: item.tags as { add?: string[]; remove?: string[] } | undefined, links: item.links as { add?: unknown; remove?: unknown } | undefined });
             if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
               // Write-attribution (vault#298): stamp the most-recent-write
               // columns on the same UPDATE that bumps `updated_at`. Only set when

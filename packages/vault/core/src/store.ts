@@ -969,7 +969,9 @@ export class BunSqliteStore implements Store {
       if (normalized !== opts.metadata) opts = { ...opts, metadata: normalized };
     }
 
-    if (liveNotification) this.pruneNotificationHistoryNow(new Date());
+    // A new notification prunes the history of those that crossed 30 days since deletion in the last day: bounded
+    // reads, so a vault sending notifications keeps up; the upkeep on open (purgeExpiredNotifications) takes the rest.
+    if (liveNotification) pruneNotificationHistory(this.db, new Date(), 86_400_000);
     const evicted: Note[] = [];
     const note = this.transaction(() => {
       if (liveNotification) {
@@ -1569,19 +1571,9 @@ export class BunSqliteStore implements Store {
     const gone: Note[] = [];
     this.transaction(() => this.purgeExpiredNotificationRows(now, gone));
     for (const n of gone) this.afterDelete(n.id, n);
-    this.pruneNotificationHistoryNow(now);
-    return gone.length;
-  }
-
-  /**
-   * The history of a deleted notification goes 30 days on (history.ts `pruneNotificationHistory`). That reads every
-   * version, so it runs with the notification upkeep at most once an hour per open store, not on every write.
-   */
-  private notificationHistoryPrunedAt = -Infinity;
-  private pruneNotificationHistoryNow(now: Date): void {
-    if (now.getTime() - this.notificationHistoryPrunedAt < 3_600_000) return;
-    this.notificationHistoryPrunedAt = now.getTime();
+    // The history of a deleted notification goes 30 days on: here, every version past that line is read.
     pruneNotificationHistory(this.db, now);
+    return gone.length;
   }
 
   private purgeExpiredNotificationRows(now: Date, out: Note[]): void {
@@ -1616,15 +1608,16 @@ export class BunSqliteStore implements Store {
             WHERE json_extract(n.metadata, '$.for') = ? ${extra}`,
         )
         .get(NOTIFICATION_TYPE, person, ...args) as { n: number }).n;
-    // Deleted today: a tombstone whose path the engine placed for this person (and source).
+    // Deleted today: a tombstone whose path the engine placed for this person (and source). A record made in the last
+    // day was deleted in it too, so only the last day's versions are read (by superseded_at's index), never them all.
     const deleted = (prefix: string) =>
       (this.db
         .prepare(
-          `SELECT COUNT(DISTINCT v.note_id) AS n FROM note_versions v
-            WHERE v.op = 'delete' AND v.created_at >= ? AND substr(v.path, 1, ?) = ?
-              AND json_extract(v.metadata, '$.for') = ? AND v.note_id NOT IN (SELECT id FROM notes)`,
+          `SELECT COUNT(DISTINCT v.note_id) AS n FROM note_versions v INDEXED BY idx_note_versions_superseded
+            WHERE v.superseded_at >= ? AND v.op = 'delete' AND v.created_at >= ? AND substr(v.path, 1, ?) = ?
+              AND json_extract(v.metadata, '$.for') = ? AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.id = v.note_id)`,
         )
-        .get(since, prefix.length, prefix, person) as { n: number }).n;
+        .get(since, since, prefix.length, prefix, person) as { n: number }).n;
     const personPrefix = notificationPath(person, "x", "x").split("/").slice(0, 2).join("/") + "/";
     const sourcePrefix = notificationPath(person, source, "x").split("/").slice(0, 3).join("/") + "/";
     const budget = (message: string): never => {

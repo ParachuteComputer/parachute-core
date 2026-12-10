@@ -401,9 +401,14 @@ export function sweepDeletedHistory(
   return dropDeletedHistory(db, victims);
 }
 
-/** T-668: drop the history of notifications deleted more than 30 days before `now` (the notification upkeep's step). */
-export function pruneNotificationHistory(db: Database, now = new Date()): { notesSwept: number; versionsDeleted: number; blobsDeleted: number } {
-  const victims = deletedNotificationsBefore(db, new Date(now.getTime() - NOTIFICATION_LIMITS.historyDays * 86_400_000));
+/**
+ * T-668: drop the history of notifications deleted more than 30 days before `now` (the notification upkeep's step).
+ * `windowMs` reads only tombstones that crossed the 30-day line in that window before it (what a new notification's
+ * write does, bounded); without it every older version is read (the upkeep on open).
+ */
+export function pruneNotificationHistory(db: Database, now = new Date(), windowMs?: number): { notesSwept: number; versionsDeleted: number; blobsDeleted: number } {
+  const cutoff = new Date(now.getTime() - NOTIFICATION_LIMITS.historyDays * 86_400_000);
+  const victims = deletedNotificationsBefore(db, cutoff, windowMs === undefined ? undefined : new Date(cutoff.getTime() - windowMs));
   if (victims.length === 0) return { notesSwept: 0, versionsDeleted: 0, blobsDeleted: 0 };
   return dropDeletedHistory(db, victims.map((note_id) => ({ note_id })));
 }
@@ -425,15 +430,15 @@ function dropDeletedHistory(db: Database, victims: { note_id: string }[]): { not
  * types, so a notification is known by what only the engine writes together: its placed path
  * (`Notifications/<for>/<source>/<name>`) with `for` matching the path, `title`, `priority` and `expires_at`.
  */
-function deletedNotificationsBefore(db: Database, cutoff: Date): string[] {
+function deletedNotificationsBefore(db: Database, cutoff: Date, since?: Date): string[] {
   const rows = db
     .prepare(
-      `SELECT v.note_id, v.path, v.metadata FROM note_versions v
-        WHERE v.op = 'delete' AND v.superseded_at < ? AND substr(v.path, 1, ?) = ?
+      `SELECT v.note_id, v.path, v.metadata FROM note_versions v INDEXED BY idx_note_versions_superseded
+        WHERE v.superseded_at < ? AND v.superseded_at >= ? AND v.op = 'delete' AND substr(v.path, 1, ?) = ?
           AND v.version_ix = (SELECT MAX(version_ix) FROM note_versions w WHERE w.note_id = v.note_id)
           AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.id = v.note_id)`,
     )
-    .all(cutoff.toISOString(), NOTIFICATIONS_ROOT.length + 1, `${NOTIFICATIONS_ROOT}/`) as { note_id: string; path: string; metadata: string | null }[];
+    .all(cutoff.toISOString(), since ? since.toISOString() : "", NOTIFICATIONS_ROOT.length + 1, `${NOTIFICATIONS_ROOT}/`) as { note_id: string; path: string; metadata: string | null }[];
   const out: string[] = [];
   for (const r of rows) {
     let m: Record<string, unknown> = {};

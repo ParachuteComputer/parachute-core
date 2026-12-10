@@ -423,6 +423,38 @@ describe("(e) outbox seam", () => {
   });
 });
 
+describe("row costs (cloud bills rows read)", () => {
+  test("a notification's create never scans the whole history table", async () => {
+    const store = fresh();
+    // history to scan: old versions of many records
+    for (let i = 0; i < 30; i++) {
+      const n = await store.createNote(`v${i}`, { path: `old/${i}`, skillAuthority: "caller-may" });
+      await store.updateNote(n.id, { content: `v${i}b`, skillAuthority: "caller-may" });
+      await store.deleteNote(n.id, { skillAuthority: "caller-may" });
+    }
+    await notify(store, ALICE);
+    const db = store.db;
+    const seen: string[] = [];
+    const prepare = db.prepare.bind(db);
+    (db as any).prepare = (sql: string) => {
+      // the statements the notification rules add (budget tombstones, history prune)
+      if (/note_versions/.test(sql) && /op = 'delete'/.test(sql)) seen.push(sql);
+      return prepare(sql);
+    };
+    try {
+      await notify(store, ALICE);
+    } finally {
+      (db as any).prepare = prepare;
+    }
+    expect(seen.length).toBe(3);
+    for (const sql of seen) {
+      const holes = (sql.match(/\?/g) ?? []).map(() => "x");
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...holes) as { detail: string }[]).map((p) => p.detail);
+      expect(plan.filter((d) => /^SCAN (v|w|note_versions)\b/.test(d) || /^SCAN .* USING (COVERING )?INDEX idx_note_versions_note\b/.test(d)), sql).toEqual([]);
+    }
+  });
+});
+
 describe("(f) per-person and per-source limits", () => {
   function seed(store: SqliteStore, person: string, source: string, count: number, opts: { read?: boolean; ageMs?: number } = {}) {
     // Fill the vault quickly below the door; the shape matches what the engine writes.

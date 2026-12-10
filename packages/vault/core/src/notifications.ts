@@ -6,7 +6,9 @@
  *   from the caller: `for` is written by the engine, and a caller that sends one is refused.
  * - **Where it lives**: `Notifications/<for>/<source>/<name>`, every segment made safe. `<source>` is the write
  *   stamp's `via` (the key that wrote it); `<name>` is the leaf of the caller's path, or a time-based name.
- * - **Sealed**: after create only `read_at` changes, and only the person it is for sets it.
+ * - **Sealed**: after create only `read_at` changes, and only the person it is for sets it. Vault-wide upkeep that
+ *   keeps names valid still reaches one: renaming or deleting a tag, and the rename cascade that rewrites a `[[link]]`
+ *   in its body or a path in `target` when the record they name moves. Those change what a name means, not the notice.
  * - **Limits** per `(for, source)` and per `for`: 200 and 400 created a day, 500 live, 200 unread per source.
  * - **Outbox**: the store calls `onNotification` inside the write transaction, so a door's outbox row commits with
  *   the record or not at all. Every notice is reported, `priority: "low"` included: whether a low one pushes is the
@@ -288,6 +290,24 @@ export function checkNotificationUpdate(
     refuse(422, "notification_invalid", "read_at: expected an ISO date string", "read_at");
   }
   return { readAt: before.read_at == null && typeof readAt === "string" ? readAt : null };
+}
+
+/**
+ * A door's update that also changes tags or links (applied after the record's own write): on a notification it is
+ * refused before anything is written, so a refused request never leaves `read_at` set and a `read` event sent.
+ */
+export function refuseNotificationSideChanges(
+  note: { types?: readonly string[] | null } | null | undefined,
+  change: { tags?: { add?: unknown[]; remove?: unknown[] } | null; links?: { add?: unknown; remove?: unknown } | null },
+): void {
+  if (!isNotification(note)) return;
+  const n = (x: unknown) => (Array.isArray(x) ? x.length : 0);
+  if (n(change.tags?.add) + n(change.tags?.remove) > 0) {
+    refuse(422, "notification_sealed", "A notification is fixed once made: its types and tags can't change.", "tags");
+  }
+  if (n(change.links?.add) + n(change.links?.remove) > 0) {
+    refuse(422, "notification_sealed", "A notification is fixed once made: its links can't change.", "links");
+  }
 }
 
 /** Who may delete a notification: the person it is for, the vault's owner or admin, or the key that created it. */

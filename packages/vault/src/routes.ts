@@ -57,7 +57,7 @@ import {
 import { transactionAsync } from "../core/src/txn.ts";
 import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
 import { SCHEMA_VERSION } from "../core/src/schema.ts";
-import { notificationCreatePlan } from "../core/src/notifications.ts";
+import { notificationCreatePlan, refuseNotificationSideChanges } from "../core/src/notifications.ts";
 import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
 import type { BuiltinWriteStanding } from "../core/src/store.ts";
 import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName } from "../core/src/notes.ts";
@@ -3766,6 +3766,13 @@ async function handleNotesInner(
             via: writeCtx.via,
             skillAuthority: callerSkillAuthority,
           };
+          // T-668: a notification made here is refused what it never takes (links) before anything is written, and
+          // the URL names it (its place's leaf), never its id.
+          const notice = notificationCreatePlan({ tags: tagsArr, path: createOpts.path ?? idOrPathStr, links: (body.links as any)?.add }, undefined, writeCtx.standing);
+          if (notice) {
+            delete createOpts.id;
+            createOpts.path = notice.path;
+          }
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
           gateStrictWrite(store, writeCtx, {
@@ -4157,6 +4164,7 @@ async function handleNotesInner(
         isSkillTags(note.tags, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.remove, skillTypesBeforePatch);
+      refuseNotificationSideChanges(note, { tags: body.tags, links: body.links });
       const { result: linkWarnings, skills_rev_after: patchRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
         if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
           // Write-attribution (vault#298) — REST update. Stamp the most-recent-
