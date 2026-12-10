@@ -514,8 +514,8 @@
 {"key":"rest/vault.transcription","value":{"enabled":"boolean"}}
 {"key":"search/hit.shape","value":{"byteSize":"number","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","preview":"string","score":"number","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"search/odd-query","value":{"ok":true,"status":200}}
-{"key":"several/brief.one-read","value":"bd71341b23ecd245"}
-{"key":"several/brief.own-two","value":"0b3cd44be5404b3e"}
+{"key":"several/brief.one-read","value":"2c2d6fa36fac459d"}
+{"key":"several/brief.own-two","value":"f0daecfea2af4fae"}
 {"key":"several/create-vault.says-the-rule","value":true}
 {"key":"several/list.row","value":{"for":"string","level":"string","main":"boolean","shared":"boolean"}}
 {"key":"several/words.put.keys","value":["for","main","shared","vault"]}
