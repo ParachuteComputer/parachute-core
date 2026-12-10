@@ -6,6 +6,30 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-668 Phase 1.4: `parachute/notification`)
+- **Built-in type `parachute/notification`** (open class, builder audience, no schema bump: `ensureBuiltinTypes` adds
+  its row on open). Fields: `title` (required, ≤80), `target` (reference), `priority` (`low`/`normal`/`high`, default
+  `normal`), `group` (≤64), `deliver_at` (≤366 days ahead), `expires_at` (after delivery, ≤90 days after it; default
+  30), `read_at`, and `for` (engine-written). Undeclared fields are refused, and `PUT /api/types` adds none.
+- **Standing `person`.** `BuiltinWriteStanding.person` / `AuthResult.person`: a create without one is
+  `403 notification_person_required`; `for`, `id`, `created_at` from a caller are `422 notification_field_forbidden`.
+  The engine places it at `Notifications/<for>/<source>/<name>` (`<source>` is the write's `via`). `if_exists:
+  "ignore"` matches only the same person's notification there; `"update"`/`"replace"` are `422 notification_if_exists`.
+- **Sealed.** The type can't be added or removed after create; body, path, tags, types, links and fields other than
+  `read_at` are `422 notification_sealed`; only the person it is for, with an unscoped sign-in, sets `read_at`
+  (`403 notification_read_forbidden`). Deleting: that person, the vault's owner/admin, or the key that wrote it
+  (`403 notification_delete_forbidden`).
+- **Upkeep.** `store.purgeExpiredNotifications()` deletes expired ones (on vault open and before each new one) and
+  prunes notification history 30 days after deletion; never embedded (`embeddableClause`, the embedding hook).
+- **Outbox seam.** `store.onNotification` is called inside the write transaction: `notice` on create, `read` when
+  `read_at` is first set; a throw rolls the write back; imports, restores and seed packs never call it.
+- **Limits** (`429 notification_budget` / `notification_inbox_full`): 200/day per (person, source), 400/day per person,
+  500 live per person (oldest read evicted, never unread), 200 unread per (person, source).
+
+### Fixed
+- **`PUT /api/types/<parachute…>` answered 500** for a reserved name that is no built-in (`parachute/nope`,
+  `parachute-…`); it is `422 reserved_namespace` (or `old_platform_name`), as on a record write.
+
 ### Fixed (T-655 Phase 0: links)
 - **A link's metadata is kept on create.** `links[].metadata` on `create-note`/`create-record` and `POST /api/notes`
   was dropped; it is saved now, as on update. A `metadata` that isn't an object is refused before the write. A link

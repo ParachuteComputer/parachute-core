@@ -1438,6 +1438,7 @@ export async function route(
       requireShellClaim: isShellClaimRequired(),
       actor: stamp.by,
       via: auth.via,
+      ...(auth.person ? { person: auth.person } : {}),
       ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n.id) } : {}),
     },
   };

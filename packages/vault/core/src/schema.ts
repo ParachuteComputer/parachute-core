@@ -2385,9 +2385,9 @@ function ensurePathNocaseIndex(db: Database): void {
 }
 
 /**
- * Ensure all 15 built-in `parachute/*` types have rows in `types` (`origin = 'builtin'`, `hidden = 1`).
+ * Ensure every built-in `parachute/*` type has a row in `types` (`origin = 'builtin'`, `hidden = 1`).
  * Their definitions come from the engine's registry (builtin-types.ts); the DB row anchors foreign keys
- * on `record_types` and holds any user-added fields. Idempotent, cheap no-op when all 15 exist.
+ * on `record_types` and holds any user-added fields. Idempotent, cheap no-op when all exist. A built-in added later (T-668 `parachute/notification`) gets its row on the next open, with no migration.
  */
 export function ensureBuiltinTypes(db: Database): void {
   if (!hasTable(db, "types")) return;
@@ -2453,7 +2453,7 @@ function hasNonEmptyJsonArr(raw: string | null | undefined): boolean {
 /**
  * Migrate to schema v34 (T-643):
  * - Separates `types` + `record_types` from plain `tags` + `note_tags`.
- * - Registers all 15 built-in `parachute/*` types (`origin = 'builtin'`, `hidden = 1`), and sets `hidden = 1` on `guide` and `template`.
+ * - Registers every built-in `parachute/*` types (`origin = 'builtin'`, `hidden = 1`), and sets `hidden = 1` on `guide` and `template`.
  * - Reshapes existing platform records using the one pure `reshape()` function below the door (never changing write stamps or updated_at).
  * - Converts skill subtypes cleanly by adding `parachute/skill` and detaching `skill` as a parent.
  * - Moves any non-conforming, clashing, out-of-path trust, or duplicate singleton/unique built-in into `parachute/held` whole (never drops data).
@@ -2594,7 +2594,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
         }
       }
 
-      // 1. Register all 15 built-in types
+      // 1. Register every built-in type
       const insertType = db.prepare(`
         INSERT OR REPLACE INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2923,6 +2923,6 @@ export function migrateToV34(db: Database, preExisting = true): void {
   }
 
   if (preExisting) {
-    console.log("[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered 15 built-in types.");
+    console.log(`[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered ${BUILTINS.length} built-in types.`);
   }
 }

@@ -193,6 +193,9 @@ export function getVaultStore(name: string): SqliteStore {
     const ino = vaultIdentity(name);
     if (ino !== null) storeFile.set(name, ino);
     storeToVault.set(store, name);
+    // T-668: notifications past their expires_at go before the history sweep (their history goes 30 days on).
+    try { store.purgeExpiredNotifications(); }
+    catch (error) { console.warn(`[vault] expired notification purge failed for ${name}:`, error); }
     try { store.sweepDeletedHistory(); }
     catch (error) { console.warn(`[vault] deleted history sweep failed for ${name}:`, error); }
     try {

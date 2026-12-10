@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
-import { nonBlankContentClause } from "./embedding/vectors.js";
+import { embeddableClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
 import { bodyRevision } from "./line-edit.js";
 import { computeDisplayTitle, skipLeadingFrontmatter } from "./display-title.js";
@@ -2684,7 +2684,8 @@ export function semanticSearchNotes(
   // chunk filter), so counting one as a "pending" candidate would produce a
   // phantom embeddings_pending warning that never drains. See
   // `nonBlankContentClause`'s doc comment.
-  const allConditions = [...conditions, nonBlankContentClause("n.content")];
+  // Nor a record whose type is never embedded (T-668: a notification), or it would stay pending forever.
+  const allConditions = [...conditions, embeddableClause("n.id", "n.content")];
   const whereClause = `WHERE ${allConditions.join(" AND ")}`;
 
   const idRows = db.prepare(`SELECT n.id FROM notes n ${whereClause}`).all(...params) as {

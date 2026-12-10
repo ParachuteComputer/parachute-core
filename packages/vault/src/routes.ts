@@ -57,6 +57,7 @@ import {
 import { transactionAsync } from "../core/src/txn.ts";
 import { addedBlocks, applyEdits, asKept, bodyRevision, countLines, findInLines, IF_BODY_REV_HINT, isLineEdit, isValidIfBodyRev, parseLineRange, readLines, usesLineNumbers, type ChangedBlock, type LineRange } from "../core/src/line-edit.ts";
 import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { notificationCreatePlan } from "../core/src/notifications.ts";
 import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
 import type { BuiltinWriteStanding } from "../core/src/store.ts";
 import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName } from "../core/src/notes.ts";
@@ -412,7 +413,7 @@ function conflictResponse(e: any): Response | null {
   if (e instanceof BuiltinRecordError || (e && typeof e.status === "number" && typeof e.code === "string" && e.name === "BuiltinRecordError")) {
     return json(
       {
-        error: e.status === 403 ? "Forbidden" : e.status === 409 ? "Conflict" : "Unprocessable Entity",
+        error: e.status === 403 ? "Forbidden" : e.status === 409 ? "Conflict" : e.status === 429 ? "Too Many Requests" : "Unprocessable Entity",
         error_type: e.code,
         message: e.message,
         ...(e.field ? { field: e.field } : {}),
@@ -2950,6 +2951,14 @@ async function handleNotesInner(
           const effectiveExtension = extension ?? "md";
           const ifExists: string = item.if_exists ?? "error";
           const upsertMode = ifExists === "ignore" || ifExists === "update" || ifExists === "replace";
+          // T-668: a notification is placed by the engine (Notifications/<for>/<source>/<name>), so its `if_exists`
+          // looks there; only "ignore" applies, and only to the same person's notification.
+          const notice = notificationCreatePlan(item, ifExists, writeCtx?.standing);
+          if (notice) item.path = notice.path;
+          const sameNotice = (n: Note): Note => {
+            if (notice && !notice.matches(n)) throw new PathConflictError(n.path ?? "");
+            return n;
+          };
 
           // Proactive existence check (vault#555) — only possible with a
           // path. Handles the common, non-racing case cleanly: skips the
@@ -2962,6 +2971,7 @@ async function handleNotesInner(
             existingNote = normalized ? await store.getNoteByPath(normalized, effectiveExtension) : null;
           }
           if (existingNote) {
+            sameNotice(existingNote);
             const { note: resultNote, noMutate } = await applyExistingNote(item, existingNote, ifExists as "ignore" | "update" | "replace");
             recordExistedBranch(resultNote, noMutate);
             continue;
@@ -2999,6 +3009,7 @@ async function handleNotesInner(
             if (upsertMode && err?.code === "PATH_CONFLICT") {
               const winner = await store.getNoteByPath(err.path, effectiveExtension);
               if (winner) {
+                sameNotice(winner);
                 const { note: resultNote, noMutate } = await applyExistingNote(item, winner, ifExists as "ignore" | "update" | "replace");
                 recordExistedBranch(resultNote, noMutate);
                 continue;
@@ -5008,8 +5019,14 @@ export async function handleTags(
     } catch (err) {
       const locked = conflictResponse(err);
       if (locked) return locked;
-      if ((err as { error_type?: string })?.error_type === "tag_kind") {
-        return Response.json({ error: (err as Error).message, error_type: "tag_kind", field: (err as { field?: string }).field }, { status: 422 });
+      // A name the type space refuses (core tag-kind.ts kindError): `reserved_namespace` (a `parachute/…` name that is
+      // no built-in) and `old_platform_name` were a 500 here (App #376); they are the caller's to fix, so 422.
+      const kindType = (err as { error_type?: string })?.error_type;
+      if (kindType === "tag_kind" || kindType === "reserved_namespace" || kindType === "old_platform_name") {
+        return Response.json(
+          { error: (err as Error).message, error_type: kindType, field: (err as { field?: string }).field, ...((err as { hint?: string }).hint ? { hint: (err as { hint?: string }).hint } : {}) },
+          { status: 422 },
+        );
       }
       if (err instanceof IndexedFieldError) {
         // Tag-scope scrub (vault#554 fold): declareField's cross-declarer

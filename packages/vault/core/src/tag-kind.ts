@@ -63,7 +63,7 @@ export function recordedTypeNames(db: Database): Set<string> {
   return new Set(rows.map((r) => r.name));
 }
 
-/** Hidden type names (`hidden = 1` in `types`, covering all 15 built-ins plus user-hidden types like `guide`/`template`). */
+/** Hidden type names (`hidden = 1` in `types`, covering every built-in plus user-hidden types like `guide`/`template`). */
 export function hiddenTypeNames(db: Database): Set<string> {
   const rows = db.prepare("SELECT name FROM types WHERE hidden = 1").all() as { name: string }[];
   return new Set(rows.map((r) => r.name));
@@ -113,7 +113,7 @@ export function kindError(message: string, field: string, hint: string, errorTyp
 /**
  * Resolve a single type/tag input name under §5.1 rules:
  * - Old `parachute-*` names are translated to their `parachute/*` built-in with a deprecation warning.
- * - Reserved `parachute*` names that aren't one of the 15 built-ins are refused.
+ * - Reserved `parachute*` names that aren't one of the built-ins are refused.
  * - Old plain platform names (`applet`, `component`, `view`, `skill`):
  *   - If the vault has its own type/tag of that name, allowed with an informational note.
  *   - Otherwise refused with the fix (`use "parachute/..."`; to make your own, create it with `manage-types`).

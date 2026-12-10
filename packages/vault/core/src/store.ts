@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
@@ -83,6 +83,18 @@ import {
   typedOf,
   type BuiltinDef,
 } from "./builtin-types.js";
+import {
+  NOTIFICATION_LIMITS,
+  NOTIFICATION_TYPE,
+  checkNotificationDelete,
+  checkNotificationUpdate,
+  namesNotification,
+  noticeEvent,
+  notificationPath,
+  prepareNotificationCreate,
+  readEvent,
+  type NotificationOutbox,
+} from "./notifications.js";
 
 /** Caller standing for store-level built-in write-class enforcement (§6.2). */
 export interface BuiltinWriteStanding {
@@ -93,6 +105,11 @@ export interface BuiltinWriteStanding {
   requireShellClaim?: boolean;
   actor?: string | null;
   via?: string | null;
+  /**
+   * T-668: the account the caller signed in as, from a door's signed claim (cloud's token, the hub's JWT). Only a
+   * caller with a person may create a `parachute/notification` (it is written `for` them) or mark one read.
+   */
+  person?: string | null;
   /** Optional visibility predicate for `unique` field checks so a scoped caller never sees out-of-scope records. */
   isVisible?: (note: Note) => boolean;
 }
@@ -185,11 +202,20 @@ export class BunSqliteStore implements Store {
    */
   public readonly embeddingDisabledReason?: string;
 
+  /**
+   * T-668 outbox seam: called synchronously INSIDE the SQLite write transaction when a live write makes a
+   * `parachute/notification` (`notice`) or marks one read (`read`), so a door's outbox row commits atomically with
+   * the record. A throw rolls the write back. Never called for imports, restores, seed packs or other writes below
+   * the door. Every notice is reported, `priority: "low"` too; whether it pushes is the outbox consumer's choice.
+   */
+  public onNotification?: NotificationOutbox;
+
   constructor(
     public readonly db: Database,
-    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string },
+    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string; onNotification?: NotificationOutbox },
   ) {
     initSchema(db);
+    this.onNotification = opts?.onNotification;
     this.historyPolicy = resolveHistoryPolicy(opts?.history);
     this.hooks = opts?.hooks ?? new HookRegistry();
     this.embeddingProvider = opts?.embeddingProvider;
@@ -686,7 +712,8 @@ export class BunSqliteStore implements Store {
           }
           return;
         case "open":
-          if (action === "remove" && isMember && !isCreator()) {
+          // A notification's delete rule is its own (checkNotificationDelete): the member it is for may delete it.
+          if (action === "remove" && isMember && !isCreator() && target.type !== NOTIFICATION_TYPE) {
             throw new BuiltinRecordError(
               `Only the owner or the writer who created this ${target.type} record may delete or untype it.`,
               { error_type: "builtin_class_forbidden", status: 403 },
@@ -762,6 +789,25 @@ export class BunSqliteStore implements Store {
     if (nextBuiltin && params.op !== "delete") {
       const effNext = effectiveBuiltin(nextBuiltin, params.nextMetadata ?? existingMeta)!;
       checkClass(effNext, "write");
+    }
+
+    // T-668: a notification is sealed. Its type is fixed at create, its tags and types never change, and only the
+    // person it is for, the vault's owner, or the key that wrote it deletes it.
+    const wasNotification = existingTypes.includes(NOTIFICATION_TYPE);
+    if (params.op === "delete") {
+      if (wasNotification && params.existing) checkNotificationDelete(params.existing, st, isCreator());
+    } else if (params.op !== "create") {
+      const isNotification = params.nextTypes.includes(NOTIFICATION_TYPE);
+      const existingPlain = (params.existing?.tags ?? []).filter((t) => !existingTypes.includes(t));
+      const same = (a: readonly string[], b: readonly string[]) => [...new Set(a)].sort().join("\n") === [...new Set(b)].sort().join("\n");
+      if (wasNotification !== isNotification || (wasNotification && (!same(existingTypes, params.nextTypes) || !same(existingPlain, params.nextPlainTags)))) {
+        throw new BuiltinRecordError(
+          wasNotification
+            ? "A notification is fixed once made: its types and tags can't change."
+            : "A record can't become a notification after it is made; write a new one.",
+          { code: "notification_sealed", error_type: "notification_sealed", status: 422, field: "types" },
+        );
+      }
     }
 
     if (params.op === "delete") return;
@@ -899,6 +945,14 @@ export class BunSqliteStore implements Store {
       ...(opts?.tags ?? []).map(stripTagHash).filter((t) => t && isBuiltinType(t)),
     ])];
     const incomingPlainTags = (opts?.tags ?? []).map(stripTagHash).filter((t) => t && !incomingTypes.includes(t));
+    // T-668: a live write making a notification: the engine writes `for` and places it; the limits run in the
+    // transaction below, and the outbox hears of it there. Below the door (imports, seed packs) it lands as written.
+    const liveNotification = incomingTypes.includes(NOTIFICATION_TYPE) && opts?.skillAuthority !== "owner-below-door";
+    if (liveNotification) {
+      const now = new Date();
+      const metadata = prepareNotificationCreate(opts, opts.standing, now);
+      opts = { ...opts, metadata, path: notificationPath(String(metadata.for), opts.via ?? opts.standing?.via, opts.path, now) };
+    }
     this.assertBuiltinWriteRules({
       op: "create",
       noteId: opts?.id,
@@ -915,12 +969,20 @@ export class BunSqliteStore implements Store {
       if (normalized !== opts.metadata) opts = { ...opts, metadata: normalized };
     }
 
+    if (liveNotification) this.pruneNotificationHistoryNow(new Date());
+    const evicted: Note[] = [];
     const note = this.transaction(() => {
+      if (liveNotification) {
+        this.purgeExpiredNotificationRows(new Date(), evicted);
+        this.makeRoomForNotification(String(opts.metadata!.for), opts.via ?? null, evicted);
+      }
       const created = noteOps.createNote(this.db, content, opts);
       // Explicit IDs may recreate a deleted note with retained history.
       refreshCompactState(this.db, created.id);
+      if (liveNotification) this.onNotification?.(noticeEvent(created));
       return created;
     });
+    for (const gone of evicted) this.afterDelete(gone.id, gone);
 
     if (content && !opts?.deferWikilinkSync) {
       syncWikilinks(this.db, note.id, content, opts?.linkVisible);
@@ -1042,6 +1104,11 @@ export class BunSqliteStore implements Store {
         standing: updates.standing,
       });
     }
+    // T-668: after create a notification changes only by being marked read, by the person it is for.
+    let markedRead = false;
+    if (existingForGuard?.types?.includes(NOTIFICATION_TYPE) && updates.skillAuthority !== "owner-below-door") {
+      markedRead = checkNotificationUpdate(existingForGuard, updates, updates.standing).readAt !== null && updates.historyOp !== "restore";
+    }
     const linkVisible = updates.linkVisible;
     if (linkVisible) {
       const { linkVisible: _drop, ...rest } = updates;
@@ -1095,6 +1162,7 @@ export class BunSqliteStore implements Store {
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicy, next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
+      if (markedRead && typeof note.metadata?.read_at === "string") this.onNotification?.(readEvent(note, note.metadata.read_at));
 
       // Wikilink sync runs against the *resulting* content. For append/prepend
       // we don't have the new value pre-write — read it back off the returned
@@ -1490,6 +1558,105 @@ export class BunSqliteStore implements Store {
       this.deleteNoteRows(id, existing, opts);
     });
     this.afterDelete(id, existing);
+  }
+
+  /**
+   * T-668 upkeep: delete every `parachute/notification` whose `expires_at` has passed (with a history tombstone,
+   * which `sweepDeletedHistory` prunes 30 days on). Runs when a vault opens and before each new notification; a door
+   * with its own clock (cloud's alarm) may call it too. Returns how many went.
+   */
+  purgeExpiredNotifications(now = new Date()): number {
+    const gone: Note[] = [];
+    this.transaction(() => this.purgeExpiredNotificationRows(now, gone));
+    for (const n of gone) this.afterDelete(n.id, n);
+    this.pruneNotificationHistoryNow(now);
+    return gone.length;
+  }
+
+  /**
+   * The history of a deleted notification goes 30 days on (history.ts `pruneNotificationHistory`). That reads every
+   * version, so it runs with the notification upkeep at most once an hour per open store, not on every write.
+   */
+  private notificationHistoryPrunedAt = -Infinity;
+  private pruneNotificationHistoryNow(now: Date): void {
+    if (now.getTime() - this.notificationHistoryPrunedAt < 3_600_000) return;
+    this.notificationHistoryPrunedAt = now.getTime();
+    pruneNotificationHistory(this.db, now);
+  }
+
+  private purgeExpiredNotificationRows(now: Date, out: Note[]): void {
+    const rows = this.db
+      .prepare(
+        `SELECT n.id, json_extract(n.metadata, '$.expires_at') AS expires_at FROM notes n
+           JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+          WHERE json_extract(n.metadata, '$.expires_at') IS NOT NULL`,
+      )
+      .all(NOTIFICATION_TYPE) as { id: string; expires_at: unknown }[];
+    for (const r of rows) {
+      const at = typeof r.expires_at === "string" ? Date.parse(r.expires_at) : NaN;
+      if (Number.isNaN(at) || at > now.getTime()) continue;
+      const existing = noteOps.getNote(this.db, r.id);
+      this.deleteNoteRows(r.id, existing, { actor: null, via: null });
+      if (existing) out.push(existing);
+    }
+  }
+
+  /**
+   * T-668 limits, inside the create's transaction: 200 a day per (person, source) and 400 a day per person (deleted
+   * ones count: a key can't refill its budget by deleting), 200 unread per (person, source), and 500 live per person,
+   * where the oldest read notification makes room and an unread one never does.
+   */
+  private makeRoomForNotification(person: string, source: string | null, out: Note[]): void {
+    const L = NOTIFICATION_LIMITS;
+    const since = new Date(Date.now() - 86_400_000).toISOString();
+    const live = (extra: string, ...args: (string | null)[]) =>
+      (this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM notes n JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+            WHERE json_extract(n.metadata, '$.for') = ? ${extra}`,
+        )
+        .get(NOTIFICATION_TYPE, person, ...args) as { n: number }).n;
+    // Deleted today: a tombstone whose path the engine placed for this person (and source).
+    const deleted = (prefix: string) =>
+      (this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT v.note_id) AS n FROM note_versions v
+            WHERE v.op = 'delete' AND v.created_at >= ? AND substr(v.path, 1, ?) = ?
+              AND json_extract(v.metadata, '$.for') = ? AND v.note_id NOT IN (SELECT id FROM notes)`,
+        )
+        .get(since, prefix.length, prefix, person) as { n: number }).n;
+    const personPrefix = notificationPath(person, "x", "x").split("/").slice(0, 2).join("/") + "/";
+    const sourcePrefix = notificationPath(person, source, "x").split("/").slice(0, 3).join("/") + "/";
+    const budget = (message: string): never => {
+      throw new BuiltinRecordError(message, { code: "notification_budget", error_type: "notification_budget", status: 429 });
+    };
+    if (live("AND n.created_via IS ? AND n.created_at >= ?", source, since) + deleted(sourcePrefix) >= L.perSourceDaily) {
+      budget(`This key has sent ${L.perSourceDaily} notifications to this person in the last day; try again tomorrow.`);
+    }
+    if (live("AND n.created_at >= ?", since) + deleted(personPrefix) >= L.perPersonDaily) {
+      budget(`This person has had ${L.perPersonDaily} notifications in the last day; try again tomorrow.`);
+    }
+    const full = (message: string): never => {
+      throw new BuiltinRecordError(message, { code: "notification_inbox_full", error_type: "notification_inbox_full", status: 429 });
+    };
+    if (live("AND n.created_via IS ? AND json_extract(n.metadata, '$.read_at') IS NULL", source) >= L.unreadPerSource) {
+      full(`This key has ${L.unreadPerSource} unread notifications waiting for this person; send more once they read some.`);
+    }
+    let count = live("");
+    while (count >= L.livePerPerson) {
+      const oldest = this.db
+        .prepare(
+          `SELECT n.id FROM notes n JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+            WHERE json_extract(n.metadata, '$.for') = ? AND json_extract(n.metadata, '$.read_at') IS NOT NULL
+            ORDER BY n.created_at ASC, n.id ASC LIMIT 1`,
+        )
+        .get(NOTIFICATION_TYPE, person) as { id: string } | null;
+      if (!oldest) full(`This person has ${L.livePerPerson} notifications and has read none of them; send more once they read some.`);
+      const existing = noteOps.getNote(this.db, oldest!.id);
+      this.deleteNoteRows(oldest!.id, existing, { actor: null, via: null });
+      if (existing) out.push(existing);
+      count--;
+    }
   }
 
   /** deleteNote's writes, for one transaction (forgetNote shares them). */
@@ -1990,12 +2157,26 @@ export class BunSqliteStore implements Store {
 
   // ---- Links ----
 
-  async createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>): Promise<Link> {
+  async createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>, opts?: { skillAuthority?: SkillAuthority }): Promise<Link> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
     return linkOps.createLink(this.db, sourceId, targetId, relationship, metadata);
   }
 
-  async deleteLink(sourceId: string, targetId: string, relationship: string): Promise<void> {
+  async deleteLink(sourceId: string, targetId: string, relationship: string, opts?: { skillAuthority?: SkillAuthority }): Promise<void> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
     linkOps.deleteLink(this.db, sourceId, targetId, relationship);
+  }
+
+  /** T-668: a notification's links are fixed at create (its `target`); only a write below the door (import) adds one. */
+  private assertLinksMayChange(sourceId: string, authority: SkillAuthority | undefined): void {
+    if (authority === "owner-below-door") return;
+    if (!noteOps.getNoteTypes(this.db, sourceId).includes(NOTIFICATION_TYPE)) return;
+    throw new BuiltinRecordError("A notification is fixed once made: its links can't change.", {
+      code: "notification_sealed",
+      error_type: "notification_sealed",
+      status: 422,
+      field: "links",
+    });
   }
 
   async getLinks(noteId: string, opts?: { direction?: "outbound" | "inbound" | "both" }): Promise<Link[]> {

@@ -621,6 +621,13 @@ export function upsertTagRecord(
         }
         userOnly[fname] = fspec;
       }
+      // A built-in that refuses undeclared fields (a notification, T-668) takes no added ones either.
+      if (!builtin.openTopLevel && Object.keys(userOnly).length > 0) {
+        throw new BuiltinTypeLockedError(
+          tag,
+          `[builtin_type_locked] "${tag}" is one of Parachute's own types and takes only its declared fields: none can be added. Leave it alone.`,
+        );
+      }
       const now = new Date().toISOString();
       db.prepare("UPDATE types SET fields = ?, updated_at = ? WHERE name = ?").run(
         JSON.stringify(userOnly),

@@ -15,7 +15,7 @@ import {
 } from "./builtin-types.js";
 
 describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
-  test("contains all 15 built-in types with exact names, classes, and audiences", () => {
+  test("contains all 16 built-in types with exact names, classes, and audiences", () => {
     expect(BUILTINS.map((b) => b.type)).toEqual([
       "parachute/applet",
       "parachute/component",
@@ -32,8 +32,10 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
       "parachute/keys",
       "parachute/allowed",
       "parachute/held",
+      "parachute/notification",
     ]);
     expect(builtinOf("parachute/view")?.cls).toBe("open");
+    expect(builtinOf("parachute/notification")?.cls).toBe("open");
     expect(builtinOf("parachute/skill")?.cls).toBe("admin");
     expect(builtinOf("parachute/settings")?.singleton).toBe(true);
     expect(builtinOf("parachute/keys")?.singleton).toBe(true);
