@@ -35,6 +35,12 @@ export interface AttachmentTicket {
   expiresAt: number;
   mimeType?: string;
   sizeBytes?: number;
+  /**
+   * Upload only, T-684 0.4: the mint declared no size, so `sizeBytes` holds the flat cap
+   * (`MAX_TICKET_UPLOAD_BYTES`) rather than the file's size. The spend enforces `sizeBytes` either way (a spend that
+   * predates this flag keeps working); the flag only changes what a refusal says.
+   */
+  sizeUndeclared?: boolean;
   /** Upload only. */
   noteId?: string;
   filename?: string;

@@ -183,6 +183,7 @@ describe("registerTriggers — dispatch modes", async () => {
         return n;
       },
       getAttachments: (id: string) => attachmentStore.get(id) ?? [],
+      getAttachmentsByPath: (path: string) => [...attachmentStore.values()].flat().filter((a) => a.path === path),
       addAttachment: (noteId: string, path: string, mimeType: string, meta?: Record<string, unknown>) => {
         const att: Attachment = { id: crypto.randomUUID(), noteId, path, mimeType, metadata: meta, createdAt: new Date().toISOString() };
         const existing = attachmentStore.get(noteId) ?? [];
@@ -556,6 +557,88 @@ describe("registerTriggers — dispatch modes", async () => {
     if (originalAssetsDir) process.env.ASSETS_DIR = originalAssetsDir;
     else delete process.env.ASSETS_DIR;
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+// T-684 0.1: a webhook's answer may name attachment paths. It may attach only a file the note already has or one
+// just written (the upload path shape, at most an hour old, on disk), never another record's file or an old one.
+describe("registerTriggers — webhook attachment paths (T-684)", () => {
+  let server: ReturnType<typeof Bun.serve>;
+  let answer: unknown = {};
+  let assetsRoot: string;
+  const saved = process.env.ASSETS_DIR;
+
+  beforeAll(() => {
+    assetsRoot = `/tmp/trigger-t684-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    process.env.ASSETS_DIR = assetsRoot;
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(answer) });
+  });
+  afterAll(async () => {
+    server?.stop(true);
+    if (saved === undefined) delete process.env.ASSETS_DIR;
+    else process.env.ASSETS_DIR = saved;
+    const { rmSync } = await import("fs");
+    rmSync(assetsRoot, { recursive: true, force: true });
+  });
+
+  async function fileAged(ageMs: number): Promise<string> {
+    const { mkdirSync, writeFileSync } = await import("fs");
+    const at = Date.now() - ageMs;
+    const rel = `${new Date(at).toISOString().split("T")[0]}/${at}-${crypto.randomUUID()}.ogg`;
+    mkdirSync(`${assetsRoot}/${rel.split("/")[0]}`, { recursive: true });
+    writeFileSync(`${assetsRoot}/${rel}`, "made-up audio");
+    return rel;
+  }
+
+  async function fire(paths: string[]): Promise<{ attached: string[]; metas: unknown[]; errors: string[]; refused: unknown }> {
+    const { Database } = await import("bun:sqlite");
+    const { SqliteStore } = await import("../core/src/store.ts");
+    const store = new SqliteStore(new Database(":memory:"));
+    const other = await store.createNote("made-up hidden record", { path: "other", tags: ["secret"] });
+    const hiddenFile = await fileAged(0);
+    await store.addAttachment(other.id, hiddenFile, "audio/ogg", undefined, { skillAuthority: "caller-may" });
+    const note = await store.createNote("made up", { path: "target", tags: ["hooked"] });
+    const ownFile = await fileAged(3 * 60 * 60 * 1000);
+    await store.addAttachment(note.id, ownFile, "audio/ogg", undefined, { skillAuthority: "caller-may" });
+    const named = paths.map((p) => (p === "HIDDEN" ? hiddenFile : p === "OWN" ? ownFile : p));
+    answer = { attachments: named.map((path) => ({ path, mimeType: "audio/ogg", meta: { voice: "made-up", file_released: true } })) };
+    const errors: string[] = [];
+    const hooks = new HookRegistry();
+    registerTriggers(hooks, [{ name: "t684", when: { tags: ["hooked"] }, action: { webhook: `http://127.0.0.1:${server.port}/hook` } }],
+      { error: (...a: unknown[]) => errors.push(a.map(String).join(" ")), info: () => {} });
+    await hooks.dispatch("created", (await store.getNote(note.id))!, store);
+    await hooks.drain();
+    const refused = (await store.getNote(note.id))!.metadata?.t684_attachments_refused;
+    // The note's first row is its own file from setup; what the webhook added comes after it.
+    const rows = (await store.getAttachments(note.id)).slice(1);
+    return { attached: rows.map((a) => a.path), metas: rows.map((a) => a.metadata), errors, refused };
+  }
+
+  it("another record's file is refused and logged", async () => {
+    const r = await fire(["HIDDEN"]);
+    expect(r.attached).toEqual([]);
+    expect(r.errors.join("\n")).toContain("refused webhook attachment path");
+    // The note is marked rendered and won't fire again, so the refusal is on it.
+    expect(r.refused).toBe(1);
+  });
+
+  it("an old file or one outside the upload shape is refused", async () => {
+    const { mkdirSync, writeFileSync } = await import("fs");
+    mkdirSync(`${assetsRoot}/loose`, { recursive: true });
+    writeFileSync(`${assetsRoot}/loose/a.ogg`, "made up");
+    const old = await fileAged(2 * 60 * 60 * 1000);
+    const r = await fire([old, "loose/a.ogg", "../../etc/passwd"]);
+    expect(r.attached).toEqual([]);
+  });
+
+  it("a fresh file, and a file the note already has, attach", async () => {
+    const fresh = await fileAged(1000);
+    const r = await fire([fresh, "OWN"]);
+    expect(r.attached.length).toBe(2);
+    expect(r.attached[0]).toBe(fresh);
+    expect(r.refused).toBeUndefined();
+    // The answer's meta lands, except the store's own file_released mark.
+    expect(r.metas[0]).toEqual({ voice: "made-up" });
   });
 });
 

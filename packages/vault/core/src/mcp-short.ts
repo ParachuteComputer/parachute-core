@@ -267,10 +267,10 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "request-attachment-upload": {
-    description: "A one-use URL to upload a file to a note. PUT the file's bytes to `url` (the reply has a curl_example). The size must be exact.",
+    description: "A one-use URL to upload a file to a note. PUT the file's bytes to `url` (the reply has a curl_example). `size_bytes` is optional: a cap when given, else 100 MiB.",
     inputSchema: obj(
       { note: str("Note id or path"), filename: str(), size_bytes: num(), mime_type: str("Default: from the filename"), transcribe: bool("Audio: transcribe it") },
-      ["note", "filename", "size_bytes"],
+      ["note", "filename"],
     ),
   },
 
@@ -292,7 +292,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "read-attachment": {
-    description: "Read an attachment into the conversation: text in byte slices, images as images.",
+    description: "Read an attachment into the conversation: text and transcripts in byte slices, images as images.",
     inputSchema: obj({ attachment_id: str(), content_offset: num(), content_length: num() }, ["attachment_id"]),
   },
 };
@@ -470,7 +470,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
     folds: { update: "update-tag", promote: "promote-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
-    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` and exact \`size_bytes\`, then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
+    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` (\`size_bytes\` optional), then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["upload", "download"] },

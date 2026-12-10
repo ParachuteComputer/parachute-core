@@ -13,6 +13,7 @@ import { getLinksHydrated } from "../core/src/links.ts";
 import { buildVaultProjection, ROLE_LINE } from "../core/src/vault-projection.ts";
 import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { expandTokenTagScope } from "./tag-scope.ts";
+import { removeAssetFile } from "./asset-paths.ts";
 import type { TagScopeCtx } from "./routes.ts";
 import { extractApiKey } from "./auth.ts";
 import { startTranscriptionWorker } from "./transcription-worker.ts";
@@ -3640,6 +3641,8 @@ describe("HTTP /notes", async () => {
       const filePath = join(assetsRoot, relPath);
       writeFileSync(filePath, Buffer.from([1, 2, 3]));
       process.env.ASSETS_DIR = assetsRoot;
+      // The file goes through the store's release seam (T-684 0.2), which the vault's own store wires to this.
+      store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
 
       const n = await store.createNote("x", { id: "n1" });
       const att = await store.addAttachment(n.id, relPath, "image/png");
@@ -3706,6 +3709,7 @@ describe("HTTP /notes", async () => {
       const filePath = join(assetsRoot, relPath);
       writeFileSync(filePath, Buffer.from([9]));
       process.env.ASSETS_DIR = assetsRoot;
+      store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
 
       const a = await store.createNote("a", { id: "sa" });
       const b = await store.createNote("b", { id: "sb" });

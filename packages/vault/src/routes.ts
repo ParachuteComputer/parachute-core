@@ -122,7 +122,7 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
-import { isSkillTags, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
+import { allowsSkillWrite, isSkillTags, SkillWriteError, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
 import {
   buildSkillsSnapshot,
   computeSkillsRev,
@@ -287,9 +287,10 @@ import {
   type ExpandContext,
   type ExpandMode,
 } from "../core/src/expand.ts";
-import { join, extname, normalize } from "path";
-import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { join, extname } from "path";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "fs";
 import { assetsDir, readGlobalConfig, readVaultConfig, servedDescription } from "./config.ts";
+import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import {
   NO_PROVIDER_ERROR,
   noProviderErrorFor,
@@ -495,6 +496,38 @@ function json(data: unknown, status = 200): Response {
  * envelope should also spread them into the response body before calling
  * this (see the cursor-envelope call sites in `handleNotesInner`).
  */
+/**
+ * T-684 0.3: the file facts a REST attach records in the attachment's metadata, the same keys an upload ticket
+ * records: `original_name` (from `original_name`, or `name`), `size` (the file's own size when it is on disk, else
+ * the caller's), and for media `width`, `height` (whole numbers above 0) and `duration_ms` (a number from 0). A
+ * value of the wrong kind is left out rather than refused, as `segment_index` is, so an attach never fails on it.
+ */
+function attachmentFileMeta(
+  body: { path: string; original_name?: unknown; name?: unknown; size?: unknown; width?: unknown; height?: unknown; duration_ms?: unknown },
+  assetsRoot: string | null,
+): Record<string, unknown> {
+  const meta: Record<string, unknown> = {};
+  const name = typeof body.original_name === "string" ? body.original_name : typeof body.name === "string" ? body.name : undefined;
+  if (name !== undefined && name.trim() !== "" && name.length <= 1024) meta.original_name = name;
+  let size: number | undefined;
+  const file = assetsRoot ? confineAssetPath(assetsRoot, body.path) : null;
+  if (file) {
+    try {
+      const st = statSync(file);
+      if (st.isFile()) size = st.size;
+    } catch {}
+  }
+  if (size === undefined && Number.isSafeInteger(body.size) && (body.size as number) >= 0) size = body.size as number;
+  if (size !== undefined) meta.size = size;
+  for (const key of ["width", "height"] as const) {
+    const v = body[key];
+    if (Number.isSafeInteger(v) && (v as number) > 0) meta[key] = v;
+  }
+  const d = body.duration_ms;
+  if (typeof d === "number" && Number.isFinite(d) && d >= 0) meta.duration_ms = d;
+  return meta;
+}
+
 function jsonWithWarnings(data: unknown, warnings: QueryWarning[], status = 200): Response {
   const res = json(data, status);
   if (warnings.length > 0) {
@@ -3265,6 +3298,12 @@ async function handleNotesInner(
         mimeType: string;
         transcribe?: boolean;
         segment_index?: unknown;
+        original_name?: unknown;
+        name?: unknown;
+        size?: unknown;
+        width?: unknown;
+        height?: unknown;
+        duration_ms?: unknown;
       };
       if (!body.path || !body.mimeType) {
         return json(
@@ -3272,6 +3311,44 @@ async function handleNotesInner(
           400,
         );
       }
+      if (typeof body.path !== "string") {
+        return json({ error: "path must be a string", error_type: "invalid_request", field: "path" }, 400);
+      }
+      // T-684 0.5: a path that would leave the assets folder is never stored, and one inside it is stored in its one
+      // spelling (`/a/./b.png` as `a/b.png`), since which rows still hold a file is decided by comparing paths.
+      const attachAssets = vault ? assetsDir(vault) : null;
+      if (attachAssets) {
+        const canonical = canonicalAssetPath(attachAssets, body.path);
+        if (!canonical) return json({ error: "Invalid path", error_type: "invalid_path", field: "path" }, 400);
+        body.path = canonical;
+      }
+      // T-684 0.1: an attachment row makes its file readable to whoever sees the record, so a key held to a tag scope
+      // or a skills pin may attach only a file it could already read (one on a record it sees) or one just uploaded
+      // (the upload path shape, at most an hour old, on disk). Anything else answers as a missing note does, so the
+      // refusal says nothing about files it can't see. An unscoped key reads every file already (GET /api/storage),
+      // so it keeps attaching any path, as old clients that attach long after uploading do.
+      const attachRestricted = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+      // A skill the caller may not change answers 403 skill_needs_admin, whatever the path (T-641 K0), and here, so
+      // the path check below is never skipped on the strength of a refusal that comes later.
+      if (attachRestricted && !allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
+        throw new SkillWriteError("add an attachment to a skill");
+      }
+      if (attachRestricted) {
+        const allowed = attachAssets !== null && await mayAttachPath(store, attachAssets, body.path,
+          (owner) => noteVisibleWithSkillsPin(db, owner, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
+        if (!allowed) {
+          return json({
+            error: "Not found",
+            error_type: "not_found",
+            field: "path",
+            hint: "attach the `path` POST /api/storage/upload returned, within an hour of the upload",
+          }, 404);
+        }
+      }
+      // T-684 0.3: what the file is, as the ticket path records it: the name it came with, its size (the file's own
+      // when it is on disk) and, for media, its dimensions and length. A malformed value is left out, as
+      // segment_index is: the attachment still links.
+      const fileMeta = attachmentFileMeta(body, attachAssets);
 
       // Decide whether to enqueue this attachment for transcription. Two paths:
       //
@@ -3340,7 +3417,7 @@ async function handleNotesInner(
       // still links, it just falls back to the bare, un-segmented markers.
       const segIdx = body.segment_index;
       const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
-      const attMeta = (explicitOptIn || autoOptIn)
+      const transcribeMeta = (explicitOptIn || autoOptIn)
         ? {
             transcribe_status: "pending" as const,
             transcribe_requested_at: new Date().toISOString(),
@@ -3363,6 +3440,7 @@ async function handleNotesInner(
             }
           : undefined;
       if (transcribeUnavailable) warnNoTranscriptionProvider();
+      const attMeta = transcribeMeta || Object.keys(fileMeta).length > 0 ? { ...fileMeta, ...transcribeMeta } : undefined;
 
       const rawAttIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
       if (rawAttIfSkillsRev !== undefined && !isValidIfSkillsRev(rawAttIfSkillsRev)) return invalidIfSkillsRevResponse();
@@ -3424,16 +3502,7 @@ async function handleNotesInner(
         store.deleteAttachment(note.id, attId, { skillAuthority: callerSkillAuthority }),
       );
       if (!result.deleted) return json({ error: "Not found", error_type: "not_found" }, 404);
-      // Unlink the storage file only if no other attachment still references
-      // the same path. Best-effort: the row is already gone, so a missing
-      // file or unlink error should not flip the DELETE to an error.
-      if (vault && result.path && result.orphaned) {
-        const assets = assetsDir(vault);
-        const filePath = normalize(join(assets, result.path));
-        if (filePath.startsWith(normalize(assets)) && existsSync(filePath)) {
-          try { unlinkSync(filePath); } catch {}
-        }
-      }
+      // The file goes with its last row: the store hands it to the vault's releaseAttachmentFile (T-684 0.2).
       const includeDelAttRev = delAttRevAfter !== undefined && !delAttHideSkills && (delAttIfSkillsRev !== undefined || delAttIsSkill);
       return new Response(null, {
         status: 204,
@@ -5885,8 +5954,8 @@ async function handleRetryTranscription(
   // Audio file existence + safety: defense-in-depth against a bad attachment
   // row pointing outside the vault assets dir. Same guard as the worker.
   const assetsRoot = assetsDir(vault);
-  const audioFilePath = normalize(join(assetsRoot, attachment.path));
-  if (!audioFilePath.startsWith(normalize(assetsRoot)) || !existsSync(audioFilePath)) {
+  const audioFilePath = confineAssetPath(assetsRoot, attachment.path);
+  if (!audioFilePath || !existsSync(audioFilePath)) {
     return json(
       {
         error: "audio_missing",
@@ -5986,8 +6055,8 @@ async function handleRetryLegacyInBody(
   // Audio file existence + safety: defense-in-depth against a bad attachment
   // row pointing outside the vault assets dir. Same guard as the worker.
   const assetsRoot = assetsDir(vault);
-  const audioFilePath = normalize(join(assetsRoot, failed.path));
-  if (!audioFilePath.startsWith(normalize(assetsRoot)) || !existsSync(audioFilePath)) {
+  const audioFilePath = confineAssetPath(assetsRoot, failed.path);
+  if (!audioFilePath || !existsSync(audioFilePath)) {
     return json(
       {
         error: "audio_missing",
@@ -6305,7 +6374,7 @@ export async function handleStorage(
   // because storage paths are always multi-segment date/file pairs.
   //
   // Guard-safety (verified): the traversal guard below operates on the
-  // post-`normalize(join())` filesystem path, so a decoded `..` is still
+  // resolved filesystem path (confineAssetPath), so a decoded `..` is still
   // caught → 403. Decode is idempotent for today's unencoded callers
   // (filenames are `<Date.now()>-<uuid>.<ext>` — no stray `%`). A malformed
   // `%` (e.g. `2026%2`) throws → 404, consistent with the no-existence-oracle
@@ -6320,9 +6389,10 @@ export async function handleStorage(
   const fileMatch = decodedPath.match(/^\/([^/]+)\/(.+)$/);
   if (req.method === "GET" && fileMatch) {
     const reqPath = `${fileMatch[1]}/${fileMatch[2]}`;
-    const filePath = normalize(join(assets, reqPath));
+    // T-684 0.5: strictly inside the assets folder (`root + sep`), so `assets-evil/` next to `assets/` is outside.
+    const filePath = confineAssetPath(assets, reqPath);
 
-    if (!filePath.startsWith(normalize(assets))) {
+    if (!filePath) {
       return json({ error: "Invalid path", error_type: "invalid_path" }, 403);
     }
     if (!existsSync(filePath)) {

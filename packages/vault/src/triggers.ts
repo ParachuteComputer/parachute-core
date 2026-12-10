@@ -25,13 +25,14 @@
  *     Response: binary audio bytes. Saved to assets + attachment.
  */
 
-import { join, normalize } from "path";
+import { join } from "path";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import crypto from "node:crypto";
 import type { Note, Store, Attachment } from "../core/src/types.ts";
 import type { HookRegistry, HookEvent, NoteHookPayload } from "../core/src/hooks.ts";
 import { matchesOperator } from "../core/src/query-operators.ts";
 import type { TriggerConfig, TriggerWhen } from "./config.ts";
+import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import type { StoredTrigger } from "../core/src/triggers-store.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
 import { assetsDir } from "./routes.ts";
@@ -148,8 +149,8 @@ function findAudioAttachment(
 ): { attachment: Attachment; filePath: string } | null {
   for (const att of attachments) {
     if (!AUDIO_MIME_TYPES.has(att.mimeType)) continue;
-    const filePath = normalize(join(assetsRoot, att.path));
-    if (filePath.startsWith(normalize(assetsRoot)) && existsSync(filePath)) {
+    const filePath = confineAssetPath(assetsRoot, att.path);
+    if (filePath && existsSync(filePath)) {
       return { attachment: att, filePath };
     }
   }
@@ -495,9 +496,28 @@ export function registerTriggers(
         // Phase 2: apply webhook response and mark as rendered
         try {
           // Add attachments first
+          let refusedAttachments = 0;
           if (webhookResult.attachments?.length) {
+            const assetsRoot = resolveAssetsDir(store);
             for (const att of webhookResult.attachments) {
-              await store.addAttachment(note.id, att.path, att.mimeType, att.meta, { skillAuthority: "caller-may-not" });
+              // T-684 0.1: a webhook's answer names a path; it may attach only a file this note already has or one
+              // just written (the upload path shape, at most an hour old, on disk: a send=content synthesis is).
+              // Any other path, a hidden record's file included, is skipped, logged, and counted on the note.
+              const path = typeof att?.path === "string" ? canonicalAssetPath(assetsRoot, att.path) : null;
+              const ok = path !== null && typeof att.mimeType === "string" &&
+                await mayAttachPath(store, assetsRoot, path, (owner) => owner.id === note.id);
+              if (!ok) {
+                refusedAttachments++;
+                logger.error(`[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`);
+                continue;
+              }
+              // `file_released` is the store's own mark (audio retention let the file go); an answer can't set it.
+              let meta = att.meta;
+              if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+                const { file_released: _released, ...rest } = meta as Record<string, unknown>;
+                meta = rest;
+              }
+              await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, { skillAuthority: "caller-may-not" });
             }
           }
 
@@ -511,6 +531,9 @@ export function registerTriggers(
             metadata: {
               ...restMeta,
               ...(webhookResult.metadata ?? {}),
+              // The answer named files the note may not take (T-684): say so, as a skip does, since the note is
+              // marked rendered and won't fire again.
+              ...(refusedAttachments > 0 ? { [`${trigger.name}_attachments_refused`]: refusedAttachments } : {}),
               [renderedKey]: new Date().toISOString(),
             },
             skipUpdatedAt: true,

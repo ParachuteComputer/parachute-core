@@ -8,6 +8,7 @@ import { startTranscriptionWorker, registerTranscriptionHook } from "./transcrip
 import { HookRegistry } from "../core/src/hooks.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { Store } from "../core/src/types.ts";
+import { removeAssetFile } from "./asset-paths.ts";
 
 let db: Database;
 let store: BunStore;
@@ -477,6 +478,32 @@ describe("transcription worker", () => {
     const [att] = await store.getAttachments("r1");
     expect(att.metadata?.transcribe_status).toBe("done");
     expect(att.metadata?.transcript).toBe("t");
+  });
+
+  test("retention keeps the audio while another record still attaches the same file (T-684 0.2)", async () => {
+    await store.createNote("s", { id: "rs1", metadata: { transcribe_stub: true } });
+    await store.createNote("other", { id: "rs2" });
+    const full = seedAudio("memos/rs.webm");
+    await store.addAttachment("rs1", "memos/rs.webm", "audio/webm", { transcribe_status: "pending" });
+    await store.addAttachment("rs2", "memos/rs.webm", "audio/webm");
+
+    const worker = makeWorker({ fetchImpl: mkFetchMock([{ text: "t" }]), retention: "until_transcribed" });
+    try {
+      await worker.tick();
+    } finally {
+      await worker.stop();
+    }
+
+    const [retained] = await store.getAttachments("rs1");
+    expect(retained!.metadata?.transcribe_status).toBe("done");
+    expect(retained!.metadata?.file_released).toBe(true);
+    expect(existsSync(full)).toBe(true);
+
+    // The other record was all that kept the file: when it goes, so does the file, as retention asked.
+    store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
+    await store.deleteNote("rs2", { skillAuthority: "caller-may" });
+    expect(existsSync(full)).toBe(false);
+    expect((await store.getAttachments("rs1"))[0]!.metadata?.transcript).toBe("t");
   });
 
   test("retention=never unlinks the audio file after success", async () => {

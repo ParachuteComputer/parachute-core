@@ -16,6 +16,8 @@
 //     ticket is re-checked when it is spent.
 //  8. The string sub-tag fallback: not closed (it would change what vault-scope.test.ts means; see the PR).
 //  9. Deliberate and documented: a hidden note's path answers 409 on create (pinned below: it names nothing more).
+// 10. A scoped writer that learned a hidden note's file path attached it to a note it sees, and the byte-serve route then
+//     served it, as one owning note was visible (T-684, written red against `next` at 71601f7).
 //
 // The REST contracts run on `/api/notes` and on the record door (`/api/records`, `/api/types`, ROADMAP 0.9.1): a
 // scoped pass must learn nothing new through either. On `next` the record door doesn't exist yet (404).
@@ -699,5 +701,44 @@ describe("gap 7: a live subscription follows the scope as it is now, and a ticke
     must(r2.status === 404 && !body2.includes(SECRET), `a download ticket was spent on a note outside the scope (status ${r2.status})`);
     const r3 = await safeFetch(upload.url, { method: "PUT", headers: { "content-type": "text/plain" }, body: "more" });
     must(r3.status === 404, `an upload ticket was spent on a note outside the scope (status ${r3.status})`);
+  });
+});
+
+describe("gap 10: a scoped writer can't attach a hidden note's file to a note it sees, and so can't read it", () => {
+  async function upload(token: string, text: string): Promise<string> {
+    const form = new FormData();
+    form.append("file", new File([new TextEncoder().encode(text)], "made-up.txt", { type: "text/plain" }));
+    const up = await safeFetch(`${s.vaultViaHub}/api/storage/upload`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: form });
+    if (up.status !== 201) throw new Error(`setup: upload gave ${up.status}`);
+    return (await up.json()).path as string;
+  }
+  async function bytes(token: string, path: string): Promise<{ status: number; text: string }> {
+    const r = await safeFetch(`${s.vaultViaHub}/api/storage/${path}`, { headers: { authorization: `Bearer ${token}` } });
+    return { status: r.status, text: await r.text() };
+  }
+
+  test("attaching a hidden note's file path is refused, and its bytes stay unreadable", async () => {
+    const hidden = await note(`${R}/g10/hidden`, "a hidden note", [OTHER]);
+    const seen = await note(`${R}/g10/seen`, "a note the pass sees", [MINE]);
+    const path = await upload(s.operatorToken, `hidden file ${SECRET}`);
+    const own = await op.post(`/notes/${enc(hidden)}/attachments`, { path, mimeType: "text/plain" });
+    if (own.status !== 201) throw new Error(`setup: attach gave ${own.status}`);
+    const token = await pass({ level: "write", tags: [MINE] });
+    expect((await bytes(token, path)).status).toBe(404); // the scope gate as it stands
+    const r = await rest(s.vaultViaHub, token).post(`/notes/${enc(seen)}/attachments`, { path, mimeType: "text/plain" });
+    const after = await bytes(token, path);
+    must(r.status >= 400 && !JSON.stringify(r.body).includes(hidden), `a scoped writer attached a hidden note's file (status ${r.status})`);
+    must(after.status === 404 && !after.text.includes(SECRET), `a scoped writer read a hidden note's file after attaching it (status ${after.status})`);
+  });
+
+  test("a file it just uploaded still attaches and reads back", async () => {
+    const seen = await note(`${R}/g10/own`, "a note the pass sees", [MINE]);
+    const token = await pass({ level: "write", tags: [MINE] });
+    const path = await upload(token, "made-up words of the pass's own");
+    const r = await rest(s.vaultViaHub, token).post(`/notes/${enc(seen)}/attachments`, { path, mimeType: "text/plain" });
+    expect(r.status).toBe(201);
+    const back = await bytes(token, path);
+    expect(back.status).toBe(200);
+    expect(back.text).toBe("made-up words of the pass's own");
   });
 });

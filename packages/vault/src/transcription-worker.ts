@@ -52,13 +52,15 @@
  */
 
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/providers/transcribe-cpp.ts";
-import { join, normalize } from "path";
-import { existsSync, readFileSync, unlinkSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
+import type { SkillAuthority } from "../core/src/skills.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
 import { upsertTranscriptNote } from "./transcript-note.ts";
+import { confineAssetPath, releaseAssetIfUnheld, removeAssetFile } from "./asset-paths.ts";
+import type { Database } from "bun:sqlite";
 import {
   TranscriptionError,
   type TranscriptionProvider,
@@ -541,8 +543,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     }
 
     const assetsRoot = opts.resolveAssetsDir(vault);
-    const filePath = normalize(join(assetsRoot, attachment.path));
-    if (!filePath.startsWith(normalize(assetsRoot)) || !existsSync(filePath)) {
+    const filePath = confineAssetPath(assetsRoot, attachment.path);
+    if (!filePath || !existsSync(filePath)) {
       // Audio gone — nothing to transcribe. Mark failed so we don't loop.
       await store.setAttachmentMetadata(attachment.id, {
         ...meta,
@@ -605,13 +607,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         } else {
           logger.error(`[transcribe] giving up on attachment ${attachment.id} after ${nextAttempts} attempts:`, errMsg);
         }
-        await store.setAttachmentMetadata(attachment.id, {
+        const failedMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
           ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
-        }, { skillAuthority: attSkillAuthority });
+        };
+        await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
           await writeFailureTranscriptNote(store, attachment, errMsg, apiErr?.code, undefined);
         } else {
@@ -621,7 +624,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         // failure. The user opted in to "I don't want the audio kept around
         // regardless of outcome" — honor it.
         if (retentionFor(vault) === "never") {
-          unlinkIfSafe(filePath, assetsRoot, logger);
+          await releaseRetainedAudio(store, attachment, failedMeta, attSkillAuthority, assetsRoot, logger);
         }
         return;
       }
@@ -738,21 +741,35 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // addressable. "until_transcribed" and "never" both unlink on success.
     const retention = retentionFor(vault);
     if (retention === "until_transcribed" || retention === "never") {
-      unlinkIfSafe(filePath, assetsRoot, logger);
+      await releaseRetainedAudio(store, attachment, doneMeta, attSkillAuthority, assetsRoot, logger);
     }
   }
 
-  function unlinkIfSafe(
-    filePath: string,
+  /**
+   * Retention drops the audio but keeps this row, so its transcript stays addressable. The row is marked
+   * `file_released`, so it no longer holds the file; the file goes now unless another row still holds it (T-684 0.2),
+   * and then it goes with that row's delete.
+   */
+  async function releaseRetainedAudio(
+    store: Store,
+    attachment: Attachment,
+    written: Record<string, unknown>,
+    skillAuthority: SkillAuthority,
     assetsRoot: string,
     logger: { error: (...args: unknown[]) => void },
-  ): void {
+  ): Promise<void> {
     try {
-      if (filePath.startsWith(normalize(assetsRoot)) && existsSync(filePath)) {
-        unlinkSync(filePath);
+      await store.setAttachmentMetadata(attachment.id, { ...written, file_released: true }, { skillAuthority });
+      const db = (store as { db?: Database }).db;
+      if (db) {
+        releaseAssetIfUnheld(db, assetsRoot, attachment.path, attachment.id);
+        return;
       }
+      const others = (await store.getAttachmentsByPath(attachment.path))
+        .filter((a) => a.id !== attachment.id && a.metadata?.file_released !== true);
+      if (others.length === 0) removeAssetFile(assetsRoot, attachment.path);
     } catch (err) {
-      logger.error(`[transcribe] retention unlink failed for ${filePath}:`, err);
+      logger.error(`[transcribe] retention unlink failed for ${attachment.path}:`, err);
     }
   }
 

@@ -164,6 +164,54 @@ describe("attachment tickets — upload lifecycle", () => {
     expect((await store.getAttachments(note.id)).length).toBe(0);
   });
 
+  test("T-684 0.4: a ticket minted without size_bytes takes the upload and records the size that arrived", async () => {
+    const vaultName = freshVault("tickets-no-size");
+    const store = getVaultStore(vaultName);
+    const note = await store.createNote("# T\n", { path: "t" });
+    const mint = await callTool(vaultName, "request-attachment-upload", { note: note.id, filename: "made-up.txt" });
+    expect(mint.max_bytes).toBe(100 * 1024 * 1024);
+    const bytes = new TextEncoder().encode("made-up bytes of no declared size");
+    const res = await routeReq(new Request(mint.url, { method: "PUT", headers: { "content-type": "text/plain" }, body: bytes }));
+    expect(res.status).toBe(201);
+    const att = (await res.json()) as any;
+    expect(att.metadata.size).toBe(bytes.length);
+    expect(att.metadata.original_name).toBe("made-up.txt");
+  });
+
+  test("T-684 0.4: a ticket minted without size_bytes is still held to the 100 MiB cap", async () => {
+    const vaultName = freshVault("tickets-no-size-cap");
+    const store = getVaultStore(vaultName);
+    const note = await store.createNote("# T\n", { path: "t" });
+    const mint = await callTool(vaultName, "request-attachment-upload", { note: note.id, filename: "big.bin" });
+    const res = await routeReq(
+      new Request(mint.url, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream", "content-length": String(100 * 1024 * 1024 + 1) },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+    );
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as any;
+    expect(body.limit).toBe(100 * 1024 * 1024);
+    // Declaring a size can't raise the cap, so the refusal doesn't send the caller back to mint with one.
+    expect(body.how_to).toContain("100 MiB upload cap");
+    expect((await store.getAttachments(note.id)).length).toBe(0);
+  });
+
+  test("an upload ticket carrying neither a declared size nor a cap takes nothing (fails closed)", async () => {
+    const vaultName = freshVault("tickets-no-cap");
+    const store = getVaultStore(vaultName);
+    const note = await store.createNote("# T\n", { path: "t" });
+    const id = generateTicketId();
+    await getSharedAttachmentTicketProvider().put({
+      id, kind: "upload", vaultName, createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      noteId: note.id, filename: "x.bin", mimeType: "application/octet-stream",
+    } as AttachmentTicket);
+    const res = await routeReq(new Request(`http://localhost:1940/vault/${vaultName}/tickets/${id}`, { method: "PUT", body: new Uint8Array([1]) }));
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as any).limit).toBe(0);
+  });
+
   test("a mismatched Content-Length header alone is rejected 413 before the body is even read", async () => {
     const vaultName = freshVault("tickets-cl-cap");
     const store = getVaultStore(vaultName);

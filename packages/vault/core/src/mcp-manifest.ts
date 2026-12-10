@@ -854,7 +854,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       name: "request-attachment-upload",
       requiredVerb: "write",
       description:
-        "Mint a short-lived, single-use upload URL for a note attachment. Bytes never pass through this tool — you get back a URL (+ a ready-to-run `curl_example`) your runtime's shell spends directly; no MCP session credential is needed to spend it. If your runtime can't reach this host (a code sandbox, as in claude.ai), use add-attachment instead. Provide the target `note` (id or path), the `filename`, and its exact `size_bytes` — declared here and enforced at spend (a mismatch, or exceeding the 100 MiB REST upload cap, fails the mint or the upload). `mime_type` is inferred from the filename's extension when omitted. Pass `transcribe: true` for an audio file to enqueue it exactly like the REST attach flow does; `segment_index` additionally splits one recording across several attachments on the same note (voice W2 — see that field's description). The ticket's `expires_at` scales with declared size (10 minutes base + 10s per MiB, capped at 30 minutes) and can be spent exactly once — a failed curl means re-minting, not retrying the same URL.",
+        "Mint a short-lived, single-use upload URL for a note attachment. Bytes never pass through this tool — you get back a URL (+ a ready-to-run `curl_example`) your runtime's shell spends directly; no MCP session credential is needed to spend it. If your runtime can't reach this host (a code sandbox, as in claude.ai), use add-attachment instead. Provide the target `note` (id or path) and the `filename`; `size_bytes` is optional — when you declare it, it is the cap the upload is held to (a larger upload, or a declared size over the 100 MiB REST upload cap, fails the mint or the upload); when you leave it out, the upload is held to the 100 MiB cap and the attachment records the size that arrived. `mime_type` is inferred from the filename's extension when omitted. Pass `transcribe: true` for an audio file to enqueue it exactly like the REST attach flow does; `segment_index` additionally splits one recording across several attachments on the same note (voice W2 — see that field's description). The ticket's `expires_at` scales with declared size (10 minutes base + 10s per MiB, capped at 30 minutes; with no declared size, as for 100 MiB) and can be spent exactly once — a failed curl means re-minting, not retrying the same URL.",
       inputSchema: {
         type: "object",
         properties: {
@@ -862,7 +862,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           filename: { type: "string", description: "Original filename — sanitized for a blocked extension (active-content types: .html/.svg/.xml/.js/.css/…) and used to infer the MIME type when `mime_type` is omitted." },
           size_bytes: {
             type: "number",
-            description: `Declared upload size in bytes. Must be > 0 and <= ${MAX_TICKET_UPLOAD_BYTES} (100 MiB — the same ceiling REST's own /storage/upload enforces). The spend endpoint rejects (413) any upload that exceeds this declared size.`,
+            description: `Optional declared upload size in bytes. When given, must be > 0 and <= ${MAX_TICKET_UPLOAD_BYTES} (100 MiB — the same ceiling REST's own /storage/upload enforces), and the spend endpoint rejects (413) any upload that exceeds it. When omitted, the spend endpoint holds the upload to that 100 MiB ceiling.`,
           },
           mime_type: { type: "string", description: "MIME type to store on the attachment row. Inferred from `filename`'s extension when omitted (`application/octet-stream` for an uncurated extension)." },
           transcribe: { type: "boolean", description: "Opt into transcription for an audio attachment — mirrors the REST `POST /notes/:id/attachments` `transcribe` flag." },
@@ -871,7 +871,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             description: "Only meaningful alongside `transcribe: true`. An integer >= 0 that marks this attachment as one part of a multi-part recording linked to the same note — each part resolves into its own `_Transcript pending (part N)._` marker (N = segment_index + 1) instead of overwriting a shared bare marker. A malformed value (non-integer, negative, non-number) is silently ignored, falling back to the un-segmented bare marker.",
           },
         },
-        required: ["note", "filename", "size_bytes"],
+        required: ["note", "filename"],
       },
       condition: "attachment-tickets",
     },
@@ -908,7 +908,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       name: "read-attachment",
       requiredVerb: "read",
       description:
-        "Read an attachment's content directly into this conversation (the model lane — bytes DO pass through this tool, unlike request-attachment-upload/download). Behavior depends on mime type: text/* (+ json/ndjson/yaml — csv/markdown are already text/*) returns a byte-windowed `content` slice using the exact query-notes content_offset/content_length/content_next_offset pagination contract (default 65536 bytes / 64 KiB, max 262144 / 256 KiB per call — loop, feeding content_next_offset back as content_offset, for more). image/* returns a real image you can see, capped at 4 MiB raw (over-cap refuses with a pointer to request-attachment-download; content_offset/content_length don't apply to images). audio/video never send bytes — you get back a transcript pointer (transcribe_status, note_id, and a transcript_note when one exists) instead of the audio itself. PDF and other binary formats aren't directly readable here — mint a download ticket with request-attachment-download and process the file with your own runtime.",
+        "Read an attachment's content directly into this conversation (the model lane — bytes DO pass through this tool, unlike request-attachment-upload/download). Behavior depends on mime type: text/* (+ json/ndjson/yaml — csv/markdown are already text/*) returns a byte-windowed `content` slice using the exact query-notes content_offset/content_length/content_next_offset pagination contract (default 65536 bytes / 64 KiB, max 262144 / 256 KiB per call — loop, feeding content_next_offset back as content_offset, for more). image/* returns a real image you can see, capped at 4 MiB raw (over-cap refuses with a pointer to request-attachment-download; content_offset/content_length don't apply to images). audio/video never send bytes: once transcribed (transcribe_status: done) you get the transcript as `content`, byte-windowed with the same content_offset/content_length contract as text, plus note_id and a transcript_note when one exists; while it is pending or failed you get transcribe_status (and transcribe_error) with `content: null`. PDF and other binary formats aren't directly readable here — mint a download ticket with request-attachment-download and process the file with your own runtime.",
       inputSchema: {
         type: "object",
         properties: {
@@ -918,11 +918,11 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           },
           content_offset: {
             type: "number",
-            description: "Text attachments only. Byte offset to start reading from (UTF-8 bytes). Defaults to 0.",
+            description: "Text attachments and audio/video transcripts. Byte offset to start reading from (UTF-8 bytes). Defaults to 0.",
           },
           content_length: {
             type: "number",
-            description: "Text attachments only. Byte budget for this call. Defaults to 65536 (64 KiB); max 262144 (256 KiB).",
+            description: "Text attachments and audio/video transcripts. Byte budget for this call. Defaults to 65536 (64 KiB); max 262144 (256 KiB).",
           },
         },
         required: ["attachment_id"],
