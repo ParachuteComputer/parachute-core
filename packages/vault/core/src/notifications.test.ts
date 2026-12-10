@@ -473,6 +473,9 @@ describe("post-merge review fixes", () => {
     }
     const r = await refused(store.createNote("x", { types: [NT], metadata: { title: "x" }, skillAuthority: "caller-may-not", standing: st }));
     expect(r.code).toBe("notification_budget");
+    // padded or empty: the same trimmed source, counted the same
+    expect((await refused(store.createNote("x", { types: [NT], metadata: { title: "x" }, via: " key:only-standing ", skillAuthority: "caller-may-not", standing: st }))).code).toBe("notification_budget");
+    expect((await refused(store.createNote("x", { types: [NT], metadata: { title: "x" }, via: "", skillAuthority: "caller-may-not", standing: st }))).code).toBe("notification_budget");
   });
 
   test("a side change of any shape on a notification is refused before the write", () => {

@@ -212,6 +212,10 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
         const r = await c.put(`/types/${enc(name)}`, { description: "x" });
         expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeGreaterThanOrEqual(400);
         expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeLessThan(500);
+        if (level === "admin") {
+          expect(r.status).toBe(422);
+          expect(r.body?.error_type).toBe("reserved_namespace");
+        }
       }
     }
   });

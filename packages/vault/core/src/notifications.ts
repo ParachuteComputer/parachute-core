@@ -141,6 +141,12 @@ export function notificationPath(person: string, source: string | null | undefin
   return [NOTIFICATIONS_ROOT, safeSegment(person), safeSegment(source), leaf ? safeSegment(leaf) : generatedName(now)].join("/");
 }
 
+/** The source a notification is placed, stamped and counted under: the write's via, else the caller's; trimmed. */
+export function notificationSource(via: string | null | undefined, standingVia?: string | null): string | null {
+  for (const v of [via, standingVia]) if (typeof v === "string" && v.trim() !== "") return v.trim();
+  return null;
+}
+
 function personOf(standing: NotificationStanding | undefined): string {
   const p = standing?.person;
   if (typeof p !== "string" || p.trim() === "") {
@@ -178,7 +184,7 @@ export function notificationCreatePlan(
     refuse(422, "notification_invalid", "A notification links to a record only through its target field.", "links");
   }
   const person = personOf(standing);
-  const path = notificationPath(person, standing?.via, typeof item.path === "string" ? item.path : null);
+  const path = notificationPath(person, notificationSource(standing?.via), typeof item.path === "string" ? item.path : null);
   return {
     path,
     matches: (existing) => isNotification(existing) && existing.metadata?.for === person,

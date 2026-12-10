@@ -90,6 +90,7 @@ import {
   checkNotificationUpdate,
   namesNotification,
   noticeEvent,
+  notificationSource,
   notificationPath,
   prepareNotificationCreate,
   readEvent,
@@ -952,7 +953,7 @@ export class BunSqliteStore implements Store {
       const now = new Date();
       const metadata = prepareNotificationCreate(opts, opts.standing, now);
       // One source for the place, the stamp and the limits: the write's via, else the caller's.
-      const via = opts.via ?? opts.standing?.via ?? null;
+      const via = notificationSource(opts.via, opts.standing?.via);
       opts = { ...opts, metadata, via, path: notificationPath(String(metadata.for), via, opts.path, now) };
     }
     this.assertBuiltinWriteRules({
