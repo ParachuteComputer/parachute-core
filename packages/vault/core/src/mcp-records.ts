@@ -159,7 +159,39 @@ function anchorSchema(d: unknown, tool: string): unknown {
 
 /** A tool's short or reference schema, renamed for its record tool. */
 export function recordSchema(noteTool: string, schema: Record<string, unknown>): Record<string, unknown> {
-  return schemaOut(schema, RECORD_TOOL_NAMES[noteTool] ?? noteTool) as Record<string, unknown>;
+  const out = schemaOut(schema, RECORD_TOOL_NAMES[noteTool] ?? noteTool) as Record<string, any>;
+  if (out?.properties?.links) out.properties.links = linkFieldsOut(out.properties.links);
+  return out;
+}
+
+/**
+ * T-678: a link's own facts are `metadata` on the note door and `fields` on the record door, as the record door's
+ * replies already say them (KEYS_OUT). Every link item under `links` (create's array, update's add/remove) renames.
+ */
+function linkFieldsOut(s: unknown): unknown {
+  if (Array.isArray(s)) return s.map(linkFieldsOut);
+  if (!s || typeof s !== "object") return s;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(s as Record<string, unknown>)) {
+    if (k === "properties" && v && typeof v === "object") {
+      out[k] = Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([p, d]) => [p === "metadata" ? FIELDS : p, linkFieldsOut(d)]));
+    } else out[k] = linkFieldsOut(v);
+  }
+  return out;
+}
+
+/** A link item on the record door → the note door's: `fields` is `metadata` (its old word, taken too). */
+function linkItemIn(tool: string, item: unknown, at: string, onUse?: OnUse): unknown {
+  if ((FIELDS as string) === "metadata" || !item || typeof item !== "object" || Array.isArray(item)) return item;
+  const o = item as Record<string, unknown>;
+  if ("metadata" in o) {
+    if (FIELDS in o) throw conflict(tool, `${at}.${FIELDS}`, `${at}.metadata`);
+    onUse?.(`${tool} links.metadata`, "old");
+    return o;
+  }
+  if (!(FIELDS in o)) return o;
+  const { [FIELDS]: facts, ...rest } = o;
+  return { ...rest, metadata: facts };
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +234,13 @@ export function paramsIn(tool: string, params: Record<string, unknown>, onUse?: 
         out[a] = { note_id: id, ...rest };
       }
     }
+  }
+  if (tool === "create-record" && Array.isArray(out.links)) {
+    out.links = out.links.map((l, i) => linkItemIn(tool, l, `links[${i}]`, onUse));
+  }
+  if (tool === "update-record" && out.links && typeof out.links === "object" && !Array.isArray(out.links)) {
+    const links = out.links as Record<string, unknown>;
+    if (Array.isArray(links.add)) out.links = { ...links, add: links.add.map((l, i) => linkItemIn(tool, l, `links.add[${i}]`, onUse)) };
   }
   if (Array.isArray(out.notes)) {
     out.notes = out.notes.map((item) => (item && typeof item === "object" && !Array.isArray(item) ? paramsIn(tool, item as Record<string, unknown>, onUse) : item));
@@ -306,11 +345,11 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 ${DOCS_REF}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. \`types\` names what the record is (structured kind with fields); \`tags\` holds sparse cross-cutting labels (separate from the type name). If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE} ${DOCS_REF}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE} ${DOCS_REF}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
-- Except append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
+- \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\` is needed, except by an append/prepend alone.
 - \`if_missing: "create"\` makes it if missing. ${LINK_LINE} ${DOCS_REF}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Types with counts (`count` exact, `expanded_count` with subtypes) and `also: {tags, hidden}`. `name` gives one in full; `include_schema: true` all; `builtin: true` built-ins; `hidden: true` your hidden types.",

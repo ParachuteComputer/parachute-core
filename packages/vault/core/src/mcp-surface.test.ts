@@ -184,8 +184,8 @@ describe("manage-types ergonomics (T-581)", () => {
     expect((update.inputSchema.properties as Record<string, unknown>)).toHaveProperty("extension");
     const manageProps = Object.keys(manage.inputSchema.properties as Record<string, unknown>);
     expect(manageProps.indexOf("name")).toBeGreaterThan(-1);
-    expect(manageProps.indexOf("tag")).toBeGreaterThan(manageProps.indexOf("name"));
-    expect((manage.inputSchema.properties as Record<string, { description?: string }>).tag?.description).toMatch(/alias for name/i);
+    // T-678: `tag` (name's old word) is still taken but no longer listed, for the 400-token budget.
+    expect(manageProps).not.toContain("tag");
     expect(manage.description).not.toMatch(/`tag`\/`name`/);
     expect(manage.description).toContain("`name`");
   });

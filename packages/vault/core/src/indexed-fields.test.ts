@@ -260,7 +260,7 @@ describe("update-tag: indexed flag", () => {
         tag: "project",
         fields: { status: { type: "string", indexed: false } },
       }),
-    ).toThrow(/indexed-flag conflict.*tag "ticket"/);
+    ).toThrow(/indexed-flag conflict.*type "ticket"/);
     expect(getIndexedField(db, "status")?.declarerTags).toEqual(["project", "ticket"]);
   });
 

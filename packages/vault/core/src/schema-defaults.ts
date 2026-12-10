@@ -558,7 +558,7 @@ export function validateNote(
         field: fieldName,
         schema: sourceTag,
         reason: "missing_required",
-        message: `'${fieldName}' is required (tag '${sourceTag}')`,
+        message: `'${fieldName}' is required (type '${sourceTag}')`,
         ...strictFlag,
       });
       // A required field that's absent has no value to type/enum/cardinality
@@ -581,7 +581,7 @@ export function validateNote(
         field: fieldName,
         schema: sourceTag,
         reason: "type_mismatch",
-        message: `'${fieldName}' should be ${spec.type} (tag '${sourceTag}'), got ${jsonTypeOf(value)}${indexedTypeStrict ? " — indexed fields reject type-mismatched writes (vault#553)" : ""}`,
+        message: `'${fieldName}' should be ${spec.type} (type '${sourceTag}'), got ${jsonTypeOf(value)}${indexedTypeStrict ? " — indexed fields reject type-mismatched writes (vault#553)" : ""}`,
         ...(strictFlag.strict || indexedTypeStrict ? { strict: true } : {}),
       });
     }
@@ -591,7 +591,7 @@ export function validateNote(
         field: fieldName,
         schema: sourceTag,
         reason: "enum_mismatch",
-        message: `'${fieldName}' must be one of [${spec.enum.join(", ")}] (tag '${sourceTag}')`,
+        message: `'${fieldName}' must be one of [${spec.enum.join(", ")}] (type '${sourceTag}')`,
         ...strictFlag,
       });
     }
@@ -607,14 +607,14 @@ export function validateNote(
             field: fieldName,
             schema: sourceTag,
             reason: "unresolved_reference",
-            message: `'${fieldName}' value "${v}" does not resolve to a note yet, so target_tags [${spec.target_tags.join(", ")}] could not be checked (tag '${sourceTag}')`,
+            message: `'${fieldName}' value "${v}" does not resolve to a record yet, so target_types [${spec.target_tags.join(", ")}] could not be checked (type '${sourceTag}')`,
           });
         } else if (!tagsSatisfyTargets(resolved, hit.tags, spec.target_tags)) {
           warnings.push({
             field: fieldName,
             schema: sourceTag,
             reason: "target_tag_mismatch",
-            message: `'${fieldName}' value "${v}" must reference a note tagged one of [${spec.target_tags.join(", ")}] (tag '${sourceTag}')`,
+            message: `'${fieldName}' value "${v}" must reference a record of type one of [${spec.target_tags.join(", ")}] (type '${sourceTag}')`,
             ...strictFlag,
           });
         }
@@ -648,8 +648,8 @@ export function validateNote(
           schema: sourceTag,
           reason: "cardinality_mismatch",
           message: wantMany
-            ? `'${fieldName}' must be an array (cardinality 'many', tag '${sourceTag}')`
-            : `'${fieldName}' must be a single value, not an array (cardinality 'one', tag '${sourceTag}')`,
+            ? `'${fieldName}' must be an array (cardinality 'many', type '${sourceTag}')`
+            : `'${fieldName}' must be a single value, not an array (cardinality 'one', type '${sourceTag}')`,
           ...strictFlag,
         });
       }

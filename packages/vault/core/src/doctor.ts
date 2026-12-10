@@ -212,6 +212,12 @@ const SCOPED_INDEX_LOOKUP_LIMIT = 2000;
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
+/**
+ * T-678: a remedy that only an admin key can carry out says so, in these words, so an AI on a write key neither retries
+ * the refused call nor deletes and rebuilds records to get around it (cold-agent runs did both).
+ */
+const NEEDS_ADMIN = "needs an admin key: ask the owner to reconnect with admin, or make the change in their Parachute app";
+
 // ---------------------------------------------------------------------------
 // Tag facts the per-note scans need (the tags table is small; read it once).
 // ---------------------------------------------------------------------------
@@ -450,8 +456,8 @@ function scanIndexedFieldLimit(db: Database, count: number): DoctorFinding[] {
       ? `${count} indexed fields, over the limit of ${INDEXED_FIELD_LIMIT}: every one still works here, but a new indexed field is refused and the vault can't move to cloud (100 columns per table) until it's at ${INDEXED_FIELD_LIMIT} or fewer.`
       : `${count} indexed fields, at the limit of ${INDEXED_FIELD_LIMIT}: the next new indexed field is refused.`,
     remedy: unused.length > 0
-      ? `unused indexed fields: ${unused.slice(0, 20).join(", ")}${unused.length > 20 ? `, and ${unused.length - 20} more` : ""}. Run manage-types {action: "prune"} for fields no type declares; for the others drop \`indexed\` (manage-types, on every type that declares the field).`
-      : "drop `indexed` from fields you don't filter or sort by (manage-types); an unindexed field can still be filtered, by a scan.",
+      ? `unused indexed fields: ${unused.slice(0, 20).join(", ")}${unused.length > 20 ? `, and ${unused.length - 20} more` : ""}. Run manage-types {action: "prune"} for fields no type declares; for the others drop \`indexed\` (manage-types, on every type that declares the field). Both ${NEEDS_ADMIN}.`
+      : `drop \`indexed\` from fields you don't filter or sort by (manage-types); an unindexed field can still be filtered, by a scan. Dropping \`indexed\` ${NEEDS_ADMIN}.`,
   }];
 }
 
@@ -677,7 +683,7 @@ function buildMixedTypeIndexedFindings(
       severity: "error",
       subject: f.field,
       detail: `field "${f.field}" is indexed as ${f.sqliteType} but ${tr.count} record(s) carry a fields."${f.field}" value of a disagreeing JSON type — the generated column's affinity coercion makes ordering/filtering across these rows inconsistent. Declared by: ${visibleDeclarers.join(", ") || "(no live declarer)"}. Example record(s): ${exemplars.join(", ")}${tr.count > exemplars.length ? ", …" : ""}`,
-      remedy: `backfill each listed record's fields."${f.field}" (update-record or manage-types {action: "migrate"}) to a value matching the declared type, or relax the field's declared type (manage-types) if the mixed values are intentional`,
+      remedy: `backfill each listed record's fields."${f.field}" (update-record, or manage-types {action: "migrate"}) to a value matching the declared type. Relaxing the field's declared type instead (manage-types), if the mixed values are intentional, ${NEEDS_ADMIN}`,
     });
   }
   return findings;
@@ -704,7 +710,7 @@ function scanOrphanedIndexedFieldDeclarers(db: Database, allowedTags: Set<string
       detail: p.dropped
         ? `field "${p.field}" has NO surviving live declarer (dead: ${p.deadDeclarers.join(", ")}) — the generated column + index are stale and will be dropped on next prune (field values are never lost, only the index).`
         : `field "${p.field}" has dead declarer type/tag(s) [${p.deadDeclarers.join(", ")}] still listed alongside live ones — cosmetic, no functional impact.`,
-      remedy: `run manage-types {action: "prune", apply: true} to drop the dead declarer(s)${p.dropped ? " and the now-unreferenced column/index" : ""}`,
+      remedy: `run manage-types {action: "prune", apply: true} to drop the dead declarer(s)${p.dropped ? " and the now-unreferenced column/index" : ""}; prune ${NEEDS_ADMIN}`,
     });
   }
   return findings;
@@ -771,7 +777,7 @@ function scanDeletedNoteHistory(db: Database): DoctorFinding[] {
     subject: `${stats.notes} deleted note(s)`,
     detail: `${stats.versions} version row(s) retained for records that no longer exist, holding ~${stats.bytes} bytes of blob content. Blobs shared with a live record's history are counted here as well, so this is an upper bound, not an exact figure.`
       + (stats.overflow_tombstones > 0 ? ` ${stats.overflow_tombstones} of these are overflow tombstone(s): the record exceeded the 2 MB version ceiling, so its deletion, size and fields were recorded but its body was not and cannot be restored.` : ``),
-    remedy: "Erase one record's history permanently with `delete-record {id: \"<id>\", erase_history: true}` (an admin key limited to no tags; REST `GET /api/history/deleted` lists the ids). The vault's operator can sweep these automatically with `history.deleted_retention_days` in its config (null, the default, keeps them until an erase).",
+    remedy: `Erase one record's history permanently with \`delete-record {id: "<id>", erase_history: true}\` (REST \`GET /api/history/deleted\` lists the ids); that ${NEEDS_ADMIN} (one limited to no tags). The vault's operator can sweep these automatically with \`history.deleted_retention_days\` in its config (null, the default, keeps them until an erase).`,
   }];
 }
 
@@ -781,14 +787,14 @@ function scanHistoryStorage(db: Database, s: HistoryStorageStats): DoctorFinding
   return [{ type: "history_storage", severity: "info",
     subject: `${s.whole_blobs + s.delta_blobs} history blob(s)`,
     detail: `${s.whole_bytes} byte(s) stored whole across ${s.whole_blobs} blob(s) and ${s.delta_bytes} byte(s) stored as fossil deltas across ${s.delta_blobs} blob(s). Largest histories by stored bytes: ${top.map(t => `${t.note_id} (${t.bytes} bytes, ${t.versions} versions)`).join(", ")}.`,
-    remedy: "History is compacted when the server first opens the vault, within a time budget, while `history.compact_enabled` is on. A vault admin can compact now with REST `POST /api/history/compact` (no MCP tool does), and the operator can bound each record's history with `history.max_bytes_per_note` in the vault's config." }];
+    remedy: "Operator only: nothing for an AI or a user to do. History is compacted when the server first opens the vault, within a time budget, while `history.compact_enabled` is on; the operator can compact now with REST `POST /api/history/compact` (no MCP tool does) and bound each record's history with `history.max_bytes_per_note` in the vault's config." }];
 }
 function scanDeltaOrphans(s: HistoryStorageStats): DoctorFinding[] {
   if (s.orphan_deltas + s.unknown_encoding_blobs === 0) return [];
   return [{ type: "history_delta_orphan", severity: "error",
     subject: `${s.orphan_deltas + s.unknown_encoding_blobs} unrecoverable history blob(s)`,
     detail: `${s.orphan_deltas} blob(s) are stored as fossil deltas whose base blob is missing or is itself a delta, and ${s.unknown_encoding_blobs} carry an encoding this version does not know how to read, so the versions referencing them cannot be reconstructed. Reading one answers 409 history_unrecoverable; listing versions still works.`,
-    remedy: "Erase the affected record's history, keeping the record, with REST `DELETE /api/notes/<id>/versions` (admin; no MCP tool erases history alone: `delete-record {erase_history: true}` deletes the record too), or restore the vault database from backup. This is a corruption finding, not a retention setting." }];
+    remedy: `Erase the affected record's history, keeping the record, with REST \`DELETE /api/notes/<id>/versions\` (no MCP tool erases history alone: \`delete-record {erase_history: true}\` deletes the record too), or restore the vault database from backup; either ${NEEDS_ADMIN}. This is a corruption finding, not a retention setting.` }];
 }
 
 
@@ -1229,18 +1235,23 @@ function buildReferenceGapFindings(
 
     const targetTypes = sharedTargetTypesInMemory(targets, noteTypes);
     const specParts = ['type: "reference"'];
-    if (targetTypes.length > 0) specParts.push(`target_tags: ${JSON.stringify(targetTypes)}`);
+    if (targetTypes.length > 0) specParts.push(`target_types: ${JSON.stringify(targetTypes)}`);
     if (sawArray && !sawScalar) specParts.push('cardinality: "many"');
     const fieldSpec = `{${specParts.join(", ")}}`;
     const call = on.length > 0
-      ? `manage-types {tag: "${on[0]}", fields: {"${key}": ${fieldSpec}}}${on.length > 1 ? ` (and on ${on.slice(1).join(", ")})` : ""}`
-      : `manage-types {tag: <the type its records carry>, fields: {"${key}": ${fieldSpec}}}`;
+      ? `manage-types {name: "${on[0]}", fields: {"${key}": ${fieldSpec}}}${on.length > 1 ? ` (and on ${on.slice(1).join(", ")})` : ""}`
+      : `manage-types {name: <the type its records carry>, fields: {"${key}": ${fieldSpec}}}`;
+    // A write key may declare a new field, or convert one whose every value already names a record (type-write.ts);
+    // converting a declared field some of whose values don't needs admin (a lossy change).
+    const lossy = decl.length > 0 && hits < total;
     findings.push({
       type: "declared_reference_gap",
       severity: "info",
       subject: key,
       detail: `field "${key}" names another record in ${hits} of ${plural(total, "record")} that hold text in it, but it isn't declared a reference${allowedTags ? " on any type this pass can see" : ""}, so the vault keeps it as plain text: it isn't a link, renames don't follow it, and near and backlinks don't see it.`,
-      remedy: `If it points at records, declare it a reference: ${call}.`,
+      remedy: lossy
+        ? `If it points at records, declare it a reference: ${call}. ${total - hits} of its values don't name a record, so converting it ${NEEDS_ADMIN}; or first fix those values (update-record) and a write key can convert it.`
+        : `If it points at records, declare it a reference: ${call}.`,
     });
   }
   return findings;
