@@ -6,6 +6,23 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: what cold agents tripped on, said plainly (T-678, no schema change) [#PR]
+
+From 48 runs of fresh agents (Haiku, Sonnet, Opus) on eight everyday tasks:
+
+- A link's own facts (since, role) are in `create-record`'s and `update-record`'s schemas, as `fields` (the word the
+  replies already use for them; `metadata` is still taken). A relationship is described as a kebab-case verb from the
+  record the link starts at.
+- The brief says a `[[Folder/Name]]` in the body is the link, so it isn't added to `links` again.
+- `doctor`'s remedies say when they need an admin key; `history_storage` says it is the operator's. A write key refused
+  by `manage-types` hears "needs an admin key" before the scope.
+- `manage-types` merge, rename and delete take `kind` and ignore it. Its description gives the naming rule (lowercase
+  kebab-case) and that a field name means the same in every type; a clash names the other type and the fix.
+- `update-record` and its refusal agree: only a lone append/prepend goes without `if_updated_at`.
+- Query hints: filters work on any field (indexed is faster), and `{exists: false}` finds records missing one.
+- A write key can now convert a field to a reference with `target_types` (the documented name); only `target_tags`
+  worked before.
+
 ## Unreleased: `parachute/notification` (T-668 Phase 1.4, no schema change) [#PR]
 
 - A 16th built-in type, `parachute/notification`: something to tell one person, shown in their Parachute and sent to

@@ -158,12 +158,12 @@ function migrateCallHint(tag: string, field: string, targetType: SchemaField["ty
             ? "to_boolean"
             : null;
   if (kind) {
-    return `Migrate the values first with \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "${kind}"}, apply: true}\`, then retry \`update\`, or use admin.`;
+    return `Migrate the values first with \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "${kind}"}, apply: true}\`, then retry \`update\`; or an admin key can make the change as it is.`;
   }
   if (targetType === "reference") {
-    return `Fix or remap the unresolved values first (e.g. create the missing records, or run \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`), then retry \`update\`, or use admin.`;
+    return `Fix or remap the unresolved values first (e.g. create the missing records, or run \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`), then retry \`update\`; or an admin key can make the change as it is.`;
   }
-  return `Migrate the values first with \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, then retry \`update\`, or use admin.`;
+  return `Migrate the values first with \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, then retry \`update\`; or an admin key can make the change as it is.`;
 }
 
 /**
@@ -278,7 +278,9 @@ function findValuesOutsideEnum(db: Database, tag: string, field: string, allowed
 
 /** Extract the constraint/non-evolvable part of a field spec so we can compare cleanly. */
 function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown> {
-  const { type: _t, description: _d, enum: _e, target_tags: _tt, strict, required, indexed, default: dflt, cardinality, ...other } = spec;
+  // Both names of a reference's targets are evolvable (checked below as a lossy retype); T-678: `target_types`, the
+  // documented one, used to land in `other` and made every such change admin-only.
+  const { type: _t, description: _d, enum: _e, target_tags: _tt, target_types: _ty, strict, required, indexed, default: dflt, cardinality, ...other } = spec;
   return {
     ...other,
     strict: strict === true,
@@ -447,11 +449,14 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
       );
     }
     const effectiveType = (next.type ?? prev.type) as SchemaField["type"];
-    if (next.target_tags !== undefined && effectiveType !== "reference") {
-      return malformed(`target_tags on "${field}" applies only to reference fields.`);
+    // T-678: `target_types` is the name every reply and schema uses; `target_tags` stays as its old alias (tag-schemas.ts).
+    const nextTargets = next.target_types ?? next.target_tags;
+    const prevTargets = prev.target_types ?? prev.target_tags;
+    if (nextTargets !== undefined && effectiveType !== "reference") {
+      return malformed(`target_types on "${field}" applies only to reference fields.`);
     }
-    if (next.target_tags !== undefined && (!Array.isArray(next.target_tags) || !next.target_tags.every((x) => typeof x === "string"))) {
-      return malformed(`target_tags on "${field}" must be an array of type names.`);
+    if (nextTargets !== undefined && (!Array.isArray(nextTargets) || !nextTargets.every((x) => typeof x === "string"))) {
+      return malformed(`target_types on "${field}" must be an array of type names.`);
     }
     if (next.enum !== undefined && !Array.isArray(next.enum)) {
       return malformed(`enum on "${field}" must be an array of strings.`);
@@ -468,7 +473,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
             const list = inUse.map((x) => `${formatValueSample(x.value)} (${x.count})`).join(", ");
             return needs(
               `Removing in-use enum value(s) ${list} from "${field}" on "${name}"`,
-              `${alone} Remap those records first with \`manage-types {action: "migrate", tag: "${name}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, or use admin.`,
+              `${alone} Remap those records first with \`manage-types {action: "migrate", name: "${name}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`; or an admin key can remove them as they are.`,
             );
           }
         }
@@ -485,11 +490,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     // Type conversion or target_tags change: lossless iff every existing non-null value on records of this type (and
     // subtypes) matches the new type and (for reference) resolves cleanly to an existing record matching target_tags.
     const typeChanged = prev.type !== next.type;
-    const targetTagsChanged = stable(prev.target_tags) !== stable(next.target_tags);
-    if (typeChanged || (targetTagsChanged && Array.isArray(next.target_tags) && next.target_tags.length > 0)) {
+    const targetTagsChanged = stable(prevTargets) !== stable(nextTargets);
+    if (typeChanged || (targetTagsChanged && Array.isArray(nextTargets) && nextTargets.length > 0)) {
       const cardinality = (next.cardinality ?? prev.cardinality) as SchemaField["cardinality"];
-      const targetTags = Array.isArray(next.target_tags)
-        ? (next.target_tags as string[]).filter((x) => x.length > 0)
+      const targetTags = Array.isArray(nextTargets)
+        ? (nextTargets as string[]).filter((x) => x.length > 0)
         : undefined;
       const bad = findLossyRetypeValues(db, name, field, effectiveType, cardinality, targetTags);
       if (bad.count > 0) {

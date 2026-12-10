@@ -812,8 +812,8 @@ export function scrubTagFieldViolationsByScope(
     if (v.other_tag === undefined || allowed.has(v.other_tag)) return v;
     const generalized =
       v.reason === "type_conflict"
-        ? `field "${v.field}" type conflict: another tag (outside your token's tag scope) declares this field with a different type. Types must agree across all declarers.`
-        : `field "${v.field}" indexed-flag conflict: another tag (outside your token's tag scope) declares this field with a different indexed flag. Must match across all declarers.`;
+        ? `field "${v.field}" type conflict: another type (outside your token's tag scope) declares this field with a different type. A field name means the same in every type that declares it: give this field another name.`
+        : `field "${v.field}" indexed-flag conflict: another type (outside your token's tag scope) declares this field with a different indexed flag. A field name means the same in every type that declares it: give this field another name.`;
     const { other_tag: _dropped, ...rest } = v;
     return { ...rest, message: generalized };
   });

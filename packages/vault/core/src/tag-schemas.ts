@@ -1017,7 +1017,7 @@ export class TagFieldConflictError extends Error {
   constructor(tag: string, violations: TagFieldViolation[]) {
     const summary = violations.map((v) => `${v.field} (${v.reason}): ${v.message}`).join("; ");
     super(
-      `tag_field_conflict: ${violations.length} field violation(s) for tag "${tag}" — no changes were applied. ${summary}`,
+      `tag_field_conflict: ${violations.length} field violation(s) for type "${tag}" — no changes were applied. ${summary}`,
     );
     this.name = "TagFieldConflictError";
     this.tag = tag;
@@ -1081,7 +1081,7 @@ export function collectCrossTagFieldViolations(
         violations.push({
           field: fieldName,
           reason: "type_conflict",
-          message: `field "${fieldName}" type conflict: tag "${tag}" declares "${spec.type}"; tag "${other.tag}" declares "${otherSpec.type}". Types must agree across all declarers.`,
+          message: `field "${fieldName}" type conflict: type "${other.tag}" declares it "${otherSpec.type}", and "${tag}" asks for "${spec.type}". A field name means the same in every type that declares it: declare it here as {type: "${otherSpec.type}"}, give this field another name, or change it on "${other.tag}" first (manage-types {name: "${other.tag}", fields: {"${fieldName}": {type: "${spec.type}"}}}).`,
           other_tag: other.tag,
         });
       }
@@ -1089,7 +1089,7 @@ export function collectCrossTagFieldViolations(
         violations.push({
           field: fieldName,
           reason: "indexed_flag_conflict",
-          message: `field "${fieldName}" indexed-flag conflict: tag "${tag}" sets indexed=${incomingIndexed}; tag "${other.tag}" sets indexed=${otherSpec.indexed === true}. Must match across all declarers — change them atomically or not at all.`,
+          message: `field "${fieldName}" indexed-flag conflict: type "${tag}" sets indexed=${incomingIndexed}; type "${other.tag}" sets indexed=${otherSpec.indexed === true}. A field name means the same in every type that declares it: match "${other.tag}" here (indexed: ${otherSpec.indexed === true}), or give this field another name.`,
           other_tag: other.tag,
         });
       }

@@ -287,7 +287,7 @@ describe("the brief's budget holds whatever the vault declares (T-476 structsims
   });
 
   test("a name the line had to cut is not counted as named: the declared list still gives it in full", () => {
-    const long = "a-type-whose-name-runs-well-past-forty-characters-long";
+    const long = "a-type-name-that-runs-past-forty-characters"; // over 40, so Kept here cuts it
     const p: VaultProjection = {
       tags: [long, "book"].map((name) => ({ name, description: "x", parents: [], effective_parents: [], fields: null, effective_fields: {}, relationships: null })),
       indexed_fields: Array.from({ length: 12 }, (_, i) => ({ name: `a_rather_long_field_name_number_${i}`, type: "string", tags: ["book"] })),
@@ -331,6 +331,10 @@ describe("review round 2: the worst fixed configuration, and names (T-476 struct
       docs: { origin: "https://parachute.computer", version: "0.9.0" },
     });
     expect(md.length).toBeLessThanOrEqual(BRIEF_BUDGET_CHARS);
+    // T-678: past the last list stage, Pages and applets keeps its pointer to the guide; Shape stays whole.
+    expect(md).toContain(SHAPE_BLOCK);
+    expect(md).toContain('## Pages and applets\n\nA screen for their records? First read `docs {topic: "build/page-or-applet"}`.');
+    expect(md).not.toContain("refetchInterval");
     expect(md).toContain("## Skills");
     expect(md).toContain(ROLE_LINE);
     expect(md).toContain(SHAPE_BLOCK);

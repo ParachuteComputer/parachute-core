@@ -4981,7 +4981,7 @@ export async function handleTags(
             error_type: "tag_field_conflict",
             tag: putTagName,
             violations,
-            message: `${violations.length} field violation(s) for tag "${putTagName}" — no changes were applied.`,
+            message: `${violations.length} field violation(s) for type "${putTagName}" — no changes were applied.`,
           },
           422,
         );

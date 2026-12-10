@@ -94,7 +94,7 @@ describe("declared_reference_gap", () => {
     expect(await of("declared_reference_gap", { allowedTags: new Set(["mine"]) })).toEqual([]);
   });
 
-  it("catches plain-text display titles (path basename and H1 title, trimmed & case-insensitive) and includes target_tags in remedy", async () => {
+  it("catches plain-text display titles (path basename and H1 title, trimmed & case-insensitive) and includes target_types in remedy", async () => {
     await store.upsertTagRecord("client", { kind: "type" });
     await store.upsertTagRecord("bed", { kind: "type" });
     await store.upsertTagRecord("invoice", { kind: "type", fields: { client: { type: "string" } } });
@@ -112,9 +112,9 @@ describe("declared_reference_gap", () => {
     const byField = Object.fromEntries(gaps.map((g) => [g.subject, g]));
     expect(byField.client).toBeDefined();
     expect(byField.client?.detail).toContain("2 of 2 records");
-    expect(byField.client?.remedy).toContain('manage-types {tag: "invoice", fields: {"client": {type: "reference", target_tags: ["client"]}}}');
+    expect(byField.client?.remedy).toContain('manage-types {name: "invoice", fields: {"client": {type: "reference", target_types: ["client"]}}}');
     expect(byField.location).toBeDefined();
-    expect(byField.location?.remedy).toContain('manage-types {tag: "planting", fields: {"location": {type: "reference", target_tags: ["bed"]}}}');
+    expect(byField.location?.remedy).toContain('manage-types {name: "planting", fields: {"location": {type: "reference", target_types: ["bed"]}}}');
   });
 
   it("catches string array elements naming records by title and suggests cardinality: many", async () => {
@@ -128,7 +128,7 @@ describe("declared_reference_gap", () => {
     const [f] = await of("declared_reference_gap");
     expect(f?.subject).toBe("team");
     expect(f?.remedy).toContain('type: "reference"');
-    expect(f?.remedy).toContain('target_tags: ["person"]');
+    expect(f?.remedy).toContain('target_types: ["person"]');
     expect(f?.remedy).toContain('cardinality: "many"');
   });
 
@@ -175,7 +175,7 @@ describe("declared_reference_gap's remedy on a scoped run", () => {
       await store.createNote("", { path: `t/${i}`, tags: ["mine", "secretproj"], metadata: { project: "projects/alder" } });
     }
     const open = await of("declared_reference_gap");
-    expect(open[0]?.remedy).toContain('tag: "secretproj"');
+    expect(open[0]?.remedy).toContain('name: "secretproj"');
     const scoped = await of("declared_reference_gap", { allowedTags: new Set(["mine"]) });
     expect(scoped.map((f) => f.subject)).toEqual(["project"]);
     expect(JSON.stringify(scoped)).not.toContain("secretproj");

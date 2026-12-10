@@ -50,7 +50,16 @@ const LINKS = {
   type: "array",
   // T-476: both required. The engine refuses a link without a relationship (it never worked: a crash when the target
   // existed, lost when it didn't); the full reference already said so.
-  items: obj({ target: str("Note path or id"), relationship: str() }, ["target", "relationship"]),
+  // T-678: `metadata` (a link's own facts) was taken since #248 but not listed, so no cold agent used it. The record
+  // door lists it as `fields`, the word its replies use for it (mcp-records.ts linkFieldsOut).
+  items: obj(
+    {
+      target: str("Note path or id"),
+      relationship: str("Kebab-case verb from this note (mentors, part-of); names in use fit best"),
+      metadata: { type: "object", description: "The link's own facts (since, role)" },
+    },
+    ["target", "relationship"],
+  ),
 };
 
 /** A type's field options, in its own schema (0.9.2: an AI that doesn't ask for help still sees all of them). */
@@ -66,9 +75,9 @@ export const SHORT_TOOLS: Record<string, ShortTool> = {
 - ${HYBRID_TEXT.line}
 Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj({
-      id: str("One note by id, path or title"),
+      id: str("One note"),
       tag: strs("Tag(s), subtypes included"),
-      type: strs("Type(s), subtypes included"),
+      type: strs("Type(s)"),
       // exclude_type and include_hidden (schema 34) are accepted, not listed: the 4,000-token budget (suites/mcp/budget);
       // the full reference (vault-info {help}) has them, and a reply that left hidden records out says `left_out`.
       tag_match: { type: "string", enum: ["any", "all"], description: "any (default) or all" },
@@ -77,7 +86,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       path_prefix: str('e.g. "Projects/"'),
       search: str(HYBRID_TEXT.param),
       search_mode: { type: "string", enum: ["literal", "advanced", "hybrid"], description: HYBRID_TEXT.mode },
-      metadata: { type: "object", description: "{field: value} or {field: {eq|ne|gt|gte|lt|lte|in|not_in|exists: v}}" },
+      metadata: { type: "object", description: "{field: value} or {field: {eq|ne|gt|gte|lt|lte|in|not_in|exists: v}}; exists: false = field missing" },
       since: str("updated_at >= ISO date"),
       date_from: str("created_at >= ISO date"),
       date_to: str("created_at < ISO date"),
@@ -112,7 +121,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       offset: num(),
       include_content: bool(),
       include_metadata: bool(),
-      include_links: bool(),
+      include_links: bool("Heavy on a list; near and path_between walk the graph"),
       include_attachments: bool(),
       lines: { type: "object" },
       find: str(),
@@ -127,7 +136,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       path: str('e.g. "Projects/Alder"'),
       extension: str('Default "md" (e.g. "tsx")'),
       tags: { type: "array", items: { type: "string" }, description: "Sparse labels (not types)" },
-      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields" },
+      types: { type: "array", items: { type: "string" }, description: "Kinds with fields; lowercase kebab-case" },
       metadata: { type: "object" },
       links: LINKS,
       created_at: str("ISO timestamp, default now"),
@@ -140,7 +149,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
-- Except append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
+- Except a lone append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj(
       {
@@ -155,7 +164,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         replace_fields: { type: "array", items: { type: "string" } },
         tags: obj({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
         types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
-        links: { type: "object", description: "{add: [{target, relationship}], remove: [...]}" },
+        links: { type: "object", description: "{add: [{target, relationship, metadata?}], remove: [...]}" },
         path: str("Rename to"),
         extension: str(),
         if_updated_at: str(),
@@ -434,14 +443,14 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`).`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`). Names: lowercase kebab-case. A field name means the same in every type that declares it.`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "promote", "rename", "merge", "delete", "prune", "migrate"] },
         name: str("Type or tag name"),
-        tag: str("Alias for name"),
+        // `tag` (name's old word) is still taken, not listed: the 400-token budget (T-678).
         types: { type: "array", items: { type: "object" }, description: "Batch update items" },
-        kind: { type: "string", enum: ["type", "tag"], description: "type (fields) or tag (label)" },
+        kind: { type: "string", enum: ["type", "tag"], description: "update: type (fields) or tag (label)" },
         hidden: bool(),
         description: str(),
         fields: { type: "object", description: FIELD_SPEC },

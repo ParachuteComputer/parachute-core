@@ -9269,7 +9269,10 @@ describe("vault projection (vault#271)", async () => {
     const { buildVaultProjection, QUERY_HINTS } = await import("./vault-projection.ts");
     const projection = buildVaultProjection(db);
     expect(projection.query_hints.length).toBe(QUERY_HINTS.length);
-    expect(projection.query_hints.some((h) => h.startsWith("query-notes { tag:"))).toBe(true);
+    expect(projection.query_hints.some((h) => h.startsWith("query-notes { type:"))).toBe(true);
+    // T-678: operators work on any field, and `exists: false` finds the records missing one (0/6 cold agents used it).
+    expect(projection.query_hints.some((h) => h.includes("exists: false") && h.includes("missing"))).toBe(true);
+    expect(projection.query_hints.some((h) => h.includes("any field"))).toBe(true);
     expect(projection.query_hints.some((h) => h.includes("near:"))).toBe(true);
   });
 
@@ -9320,7 +9323,7 @@ describe("vault projection (vault#271)", async () => {
     expect(md).toContain('You are connected to Parachute Vault "test"');
     expect(md).toContain("My vault");
     expect(md).toContain("1 type with fields: person");
-    expect(md).toContain("Indexed metadata fields");
+    expect(md).toContain("Indexed fields (fastest filters)");
     expect(md).toContain("email");
     expect(md).toContain("#person");
     expect(md).toContain("vault-info");

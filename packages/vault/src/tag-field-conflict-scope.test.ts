@@ -121,7 +121,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(err.violations[0]!.other_tag).toBeUndefined();
     const serialized = serializeError(err);
     expect(serialized).not.toContain("project-manhattan");
-    expect(serialized).not.toContain('declares "string"');
+    expect(serialized).not.toContain('declares it "string"');
 
     // Nothing persisted.
     const mine = await store.getTagRecord("mine");
@@ -149,7 +149,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(err.violations).toHaveLength(1);
     expect(err.violations[0]!.other_tag).toBe("mine-too");
     expect(err.violations[0]!.message).toContain("mine-too");
-    expect(err.violations[0]!.message).toContain('declares "string"');
+    expect(err.violations[0]!.message).toContain('declares it "string"');
   });
 
   test("REST: scoped caller + out-of-scope NON-indexed type conflict → 422 with generalized violation, out-of-scope tag name nowhere in the body", async () => {
@@ -180,7 +180,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
 
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain("project-manhattan");
-    expect(serialized).not.toContain('declares "string"');
+    expect(serialized).not.toContain('declares it "string"');
 
     const mine = await store.getTagRecord("mine");
     expect(mine?.fields ?? null).toBeFalsy();
@@ -208,7 +208,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(body.violations).toHaveLength(1);
     expect(body.violations[0].other_tag).toBe("mine-too");
     expect(body.violations[0].message).toContain("mine-too");
-    expect(body.violations[0].message).toContain('declares "string"');
+    expect(body.violations[0].message).toContain('declares it "string"');
   });
 
   test("unscoped callers keep full detail everywhere (MCP + REST controls)", async () => {

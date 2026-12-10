@@ -157,8 +157,9 @@ export function resolveTagInheritance(
  * reading source. Edit here when query semantics change.
  */
 export const QUERY_HINTS: readonly string[] = [
-  "query-notes { tag: \"X\" } — all notes with tag X (includes descendants per inheritance)",
-  "query-notes { tag: \"X\", metadata: { field: { op: value } } } — operator queries on indexed fields (eq/ne/gt/gte/lt/lte/in/not_in/exists)",
+  "query-notes { type: \"X\" } — all notes of type X (subtypes included)",
+  "query-notes { type: \"X\", metadata: { field: { op: value } } } — operators (eq/ne/gt/gte/lt/lte/in/not_in/exists) work on any field; an indexed one is faster",
+  "query-notes { metadata: { field: { exists: false } } } — notes missing a field (e.g. meetings with no follow_up)",
   "query-notes { search: \"...\" } — full-text search across content",
   "query-notes { near: { note_id: \"...\", depth: 2 } } — notes within N link hops of a note",
   "query-notes { id: \"<note-id-or-path>\" } — fetch a single note by ID or path",
@@ -446,7 +447,8 @@ export const SHAPE_BLOCK =
   "workout is its own record. Several of a kind (books, people, tasks) share a type in `types`, with their facts in " +
   '`fields` as well as the body: `{status: "reading", rating: 4}`; a new type\'s first record sets each field\'s kind. ' +
   '`tags` are sparse labels, not the type\'s name. A field pointing to another record is `type: "reference"`. A ' +
-  "one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` changes them.";
+  "one-off is a plain record. `[[Folder/Name]]` in the body is a link; don't add it to `links` too. Reuse the types, " +
+  "fields and folders already here; `manage-types` changes them.";
 
 /** Names the server itself uses: hidden from the brief's "kept here" line alongside all `parachute/*` built-ins. */
 const OWN_NAMES = new Set(["guide", "template", DEFAULT_TAG_NAME]);
@@ -626,7 +628,8 @@ export type BriefArgs = {
  * (contracts/suites/mcp/budget.test.ts counts characters / 4). It was 3,100 until the brief said whose words count
  * (OWNER_WORDS_LINE, T-476): that line is 163 characters, 85 more than the one it replaced; the skills line gave up
  * 34, and 12 came from the Start here line (no bold) and the attachments line ("chat"). The worst fixed
- * configuration (vault-projection.test.ts) is 3,198.
+ * configuration (vault-projection.test.ts) was 3,198; T-678's mention rule in Shape took it over, so a last stage
+ * (PAGES_POINTER_FIT) cuts Pages and applets to its pointer, and it is 3,042.
  */
 export const BRIEF_BUDGET_CHARS = 3200;
 
@@ -648,12 +651,18 @@ export const BRIEF_BUDGET_CHARS = 3200;
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? briefDescription(args.description).length : 0;
   let out = renderBrief(args, 0);
-  for (let fit = 1; fit <= LAST_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
+  for (let fit = 1; fit <= PAGES_POINTER_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
   return out;
 }
 
 /** The last stage: every list is a count or a fixed few short names, so the brief's size no longer depends on the vault. */
 const LAST_FIT = 5;
+/**
+ * T-678: past the last stage, Pages and applets keeps only its pointer to the guide. The Shape rules (type names,
+ * `[[Folder/Name]]` mentions, relationship names) took the worst configuration over the budget; a vault that big
+ * misses the live-page details least, and the guide has them.
+ */
+const PAGES_POINTER_FIT = LAST_FIT + 1;
 
 function renderBrief(args: BriefArgs, fit: number): string {
   const { vaultName, description, projection, coordinates } = args;
@@ -796,7 +805,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
     if (fit >= LAST_FIT) {
       // one line with the strict count, below
     } else {
-      lines.push(w(`- Indexed metadata fields (queryable with operators):`));
+      lines.push(w(`- Indexed fields (fastest filters):`));
       const shownFields = fit >= 1 ? projection.indexed_fields.slice(0, 3) : projection.indexed_fields;
       for (const f of shownFields) {
         // Short of room, a field many types declare names three of them.
@@ -869,7 +878,11 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push("");
   // With the docs tool listed, a guide is a `docs` topic (T-476: shorter, and for this version); without it, the URL.
   const guide = (topic: string) => (args.docs ? `\`docs {topic: "${topic}"}\`` : `https://parachute.computer/docs/${topic}/`);
-  lines.push(LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")));
+  lines.push(
+    fit >= PAGES_POINTER_FIT
+      ? `A screen for their records? First read ${guide("build/page-or-applet")}.`
+      : LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")),
+  );
 
   // Scripting pointer block: the connect-time brief used to dead-end on
   // querying — an agent had no path to "how do I script/automate against this

@@ -181,6 +181,15 @@ function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<
   return { ...rest, tag: alias };
 }
 
+/**
+ * T-678: the key level a refused call needs, in plain words first, then the scope (cold agents with a write key read
+ * "needs the 'vault:x:admin' scope" as something to retry, or deleted and rebuilt records to get around it).
+ */
+function needsKey(vaultName: string, verb: Verb): string {
+  const key = verb === "admin" ? "an admin key" : `a key with ${verb}`;
+  return `needs ${key} (scope 'vault:${vaultName}:${verb}'), which this connection doesn't have${verb === "admin" ? ": the owner can reconnect it with admin, or make the change in their Parachute app" : ""}`;
+}
+
 function throwTypeRefusal(
   toolName: string,
   action: string,
@@ -205,7 +214,7 @@ function throwTypeRefusal(
     });
   }
   throw Object.assign(
-    new Error(`Forbidden: ${opts.label ?? `${toolName} {action: "${action}"}`} needs the 'vault:${vaultName}:${verb}' scope. ${problem.message}`),
+    new Error(`Forbidden: ${opts.label ?? `${toolName} {action: "${action}"}`} ${needsKey(vaultName, verb)}. ${problem.message}`),
     { error_type: "insufficient_scope", ...indexOpt },
   );
 }
@@ -282,7 +291,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           }
           if (needsWriteCheck && !opts.hasVerb!("write")) {
             throw Object.assign(
-              new Error(`Forbidden: ${name} {action: "update"} needs the 'vault:${opts.vaultName}:${verb}' scope.`),
+              new Error(`Forbidden: ${name} {action: "update"} ${needsKey(opts.vaultName, verb)}.`),
               { error_type: "insufficient_scope" },
             );
           }
@@ -393,7 +402,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           } else {
             const why = name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY}` : "";
             // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.
-            throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`), {
+            throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} ${needsKey(opts.vaultName, verb)}.${why}`), {
               error_type: "insufficient_scope",
             });
           }
@@ -521,6 +530,9 @@ function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
   };
 }
 
+/** manage-types actions that act on a type or a tag alike: `kind` beside them is taken and ignored. */
+const KIND_IGNORED: ReadonlySet<string> = new Set(["merge", "rename", "delete"]);
+
 /** Every parameter a core tool takes: its full reference schema and the short schema it advertises. */
 function takes(name: string): string[] {
   return [...new Set([...(acceptedParams(name) ?? []), ...Object.keys((SHORT_TOOLS[name]?.inputSchema as { properties?: object })?.properties ?? {})])];
@@ -594,6 +606,12 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
       // still refuses below: those actions have no dry run to give.
       if (tool.name === "manage-types" && params?.apply === true && !acceptedFor(params).includes("apply")) {
         const { apply: _said, ...rest } = params;
+        params = rest;
+      }
+      // T-678: merge, rename and delete work on types and tags alike, so `kind` there says nothing they need; the
+      // schema lists it (for update) and 7 of 12 cold-agent runs sent it with merge, to a refusal. Taken and ignored.
+      if (tool.name === "manage-types" && (params?.kind === "type" || params?.kind === "tag") && KIND_IGNORED.has(String(params.action)) && !acceptedFor(params).includes("kind")) {
+        const { kind: _said, ...rest } = params;
         params = rest;
       }
       const nested = nestedParamProblem(tool.name, params ?? {});
