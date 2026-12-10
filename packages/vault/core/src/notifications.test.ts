@@ -9,7 +9,7 @@ import { SqliteStore, type BuiltinWriteStanding } from "./store.js";
 import { BUILTIN_TYPES, builtinOf, isBuiltinType, scopeableBuiltinProblem, validateBuiltinRecord } from "./builtin-types.js";
 import { getNotesPendingEmbedding, countNotesPendingEmbedding } from "./embedding/vectors.js";
 import { sweepDeletedHistory, DEFAULT_HISTORY_POLICY } from "./history.js";
-import { NOTIFICATION_LIMITS, NOTIFICATION_TYPE, isNoEmbedNote, type NotificationEvent } from "./notifications.js";
+import { NOTIFICATION_LIMITS, NOTIFICATION_TYPE, isNoEmbedNote, refuseNotificationSideChanges, safeSegment, type NotificationEvent } from "./notifications.js";
 import { exportVaultToDir, importPortableVault } from "./portable-md.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -452,6 +452,69 @@ describe("row costs (cloud bills rows read)", () => {
       const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...holes) as { detail: string }[]).map((p) => p.detail);
       expect(plan.filter((d) => /^SCAN (v|w|note_versions)\b/.test(d) || /^SCAN .* USING (COVERING )?INDEX idx_note_versions_note\b/.test(d)), sql).toEqual([]);
     }
+  });
+});
+
+describe("post-merge review fixes", () => {
+  test("a caller that sets only standing.via is placed, stamped and counted under that one source", async () => {
+    const store = fresh();
+    const st = as("alice", { via: "key:only-standing" });
+    const n = await store.createNote("x", { types: [NT], metadata: { title: "x" }, skillAuthority: "caller-may-not", standing: st });
+    expect(n.path!.startsWith("Notifications/alice/key:only-standing/")).toBe(true);
+    expect(n.createdVia).toBe("key:only-standing");
+    const insert = store.db.prepare(
+      "INSERT INTO notes (id, content, path, metadata, created_at, updated_at, extension, created_by, created_via, updated_at_ms) VALUES (?, '', ?, ?, ?, ?, 'md', 'x', 'key:only-standing', 0)",
+    );
+    const type = store.db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, ?)");
+    const now = new Date().toISOString();
+    for (let i = 0; i < 199; i++) {
+      insert.run(`s${i}`, `Notifications/alice/key:only-standing/s${i}`, JSON.stringify({ title: "t", for: "alice", priority: "normal", expires_at: "2099-01-01T00:00:00.000Z", read_at: now }), now, now);
+      type.run(`s${i}`, NT);
+    }
+    const r = await refused(store.createNote("x", { types: [NT], metadata: { title: "x" }, skillAuthority: "caller-may-not", standing: st }));
+    expect(r.code).toBe("notification_budget");
+  });
+
+  test("a side change of any shape on a notification is refused before the write", () => {
+    const n = { types: [NT] };
+    for (const change of [{ links: { add: { target: "x", relationship: "r" } } }, { links: { remove: "x" } }, { tags: { add: "x" } }, { tags: { remove: ["x"] } }]) {
+      expect(() => refuseNotificationSideChanges(n, change as any)).toThrow(expect.objectContaining({ code: "notification_sealed" }));
+    }
+    refuseNotificationSideChanges(n, { tags: { add: [] }, links: { add: [] } });
+    refuseNotificationSideChanges({ types: ["task"] }, { links: { add: { target: "x" } } });
+  });
+
+  test("a refused create prunes no history", async () => {
+    const store = fresh();
+    const gone = await notify(store, ALICE, { title: "old" }, { path: "old" });
+    await store.deleteNote(gone.id, { skillAuthority: "caller-may", standing: OWNER });
+    const longAgo = new Date(Date.now() - 31 * DAY + 3_600_000).toISOString();
+    store.db.prepare("UPDATE note_versions SET superseded_at = ? WHERE note_id = ?").run(longAgo, gone.id);
+    const versions = () => (store.db.prepare("SELECT COUNT(*) AS n FROM note_versions WHERE note_id = ?").get(gone.id) as { n: number }).n;
+    expect(versions()).toBeGreaterThan(0);
+    expect((await refused(notify(store, ALICE, { title: "x".repeat(81) }))).status).toBe(422);
+    // over budget: refused by the limits, after the plan
+    const insert = store.db.prepare(
+      "INSERT INTO notes (id, content, path, metadata, created_at, updated_at, extension, created_by, created_via, updated_at_ms) VALUES (?, '', ?, ?, ?, ?, 'md', 'x', 'key:reminders', 0)",
+    );
+    const type = store.db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, ?)");
+    const now = new Date().toISOString();
+    for (let i = 0; i < 200; i++) {
+      insert.run(`b${i}`, `Notifications/alice/key:reminders/b${i}`, JSON.stringify({ title: "t", for: "alice", priority: "normal", expires_at: "2099-01-01T00:00:00.000Z", read_at: now }), now, now);
+      type.run(`b${i}`, NT);
+    }
+    expect((await refused(notify(store, ALICE))).code).toBe("notification_budget");
+    expect(versions()).toBeGreaterThan(0);
+    // an accepted one prunes it
+    await notify(store, as("alice", { via: "key:other" }));
+    expect(versions()).toBe(0);
+  });
+
+  test("a long segment is cut by code point, never mid-surrogate", () => {
+    const seg = safeSegment("a".repeat(119) + "😀" + "b");
+    expect(Array.from(seg)).toHaveLength(120);
+    expect(seg.endsWith("😀")).toBe(true);
+    expect(/[\ud800-\udbff](?![\udc00-\udfff])/.test(seg)).toBe(false);
   });
 });
 

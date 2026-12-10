@@ -203,4 +203,16 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     const scoped = rest(s.vaultViaHub, await pass({ level: "write", tags: [runId("scope")] }));
     expect((await scoped.put(`/types/${enc(runId("mine"))}`, { fields: { [field()]: { type: "string" } } })).status).toBe(403);
   });
+
+  test("a name in the reserved parachute namespace that is no built-in is refused as the caller's to fix, never a 500 (T-668, App #376)", async () => {
+    // Red before T-668: the reserved-namespace refusal fell through PUT /api/types/:name's handler to a 500.
+    for (const level of ["write", "admin"] as const) {
+      const c = rest(services().vaultViaHub, await pass({ level }));
+      for (const name of ["parachute/nope", "parachute-nope", "Parachute/Nope"]) {
+        const r = await c.put(`/types/${enc(name)}`, { description: "x" });
+        expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeGreaterThanOrEqual(400);
+        expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeLessThan(500);
+      }
+    }
+  });
 });
