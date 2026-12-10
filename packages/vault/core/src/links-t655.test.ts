@@ -87,20 +87,11 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
     const proj = await store.createNote("the project", { path: "Projects/Alpha" });
     const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
-    expect(meta(task.id, proj.id, "project")).toBeUndefined();
-    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => l.relationship)).toContain("project");
-
-    // Edit the field away: the link goes.
     const edited = await store.updateNote(task.id, { metadata: { project: null } });
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => l.relationship)).not.toContain("project");
-
-    // Restore the version that held the reference.
-    const versions = await store.listNoteVersions(task.id);
-    const ix = versions.findIndex((v: any) => v.metadata?.project === "Projects/Alpha");
-    expect(ix).toBeGreaterThanOrEqual(0);
-    await store.restoreNoteVersion(task.id, versions[ix]!.version_ix ?? ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
-    const after = await store.getNote(task.id);
-    expect(after?.metadata?.project).toBe("Projects/Alpha");
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
+    expect((await store.getNote(task.id))?.metadata?.project).toBe("Projects/Alpha");
     expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
   });
 
@@ -112,24 +103,36 @@ describe("D7: restoring a version re-syncs its reference-field links", () => {
     const set = await store.updateNote(task.id, { metadata: { project: "Projects/Alpha", people: ["People/Ada"] } });
     const out = () => linkOps.getLinks(db, task.id, { direction: "outbound" }).map((l) => `${l.relationship}->${l.targetId}`).sort();
     expect(out()).toEqual([`people->${ada.id}`, `project->${proj.id}`].sort());
-    const versions = await store.listNoteVersions(task.id);
-    const v = versions.find((x: any) => x.metadata?.project === undefined)!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: set.updatedAt!, skillAuthority: "caller-may-not" });
     expect((await store.getNote(task.id))?.metadata?.project).toBeUndefined();
     expect(out()).toEqual([]);
   });
 
-  it("a restore rebuilds a reference link that went missing while the value stayed the same", async () => {
-    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+  it("a restore leaves reference links whose value didn't change as they are, metadata and all", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" }, people: { type: "reference", cardinality: "many" } } as any });
     const proj = await store.createNote("the project", { path: "Projects/Alpha" });
-    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha" } });
+    const ada = await store.createNote("Ada", { path: "People/Ada" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Alpha", people: ["People/Ada"] } });
+    await store.createLink(task.id, proj.id, "project", { since: 2024 });
+    await store.createLink(task.id, ada.id, "people", { role: "lead" });
     const edited = await store.updateNote(task.id, { content: "do it now" });
-    // The link goes out of step with the field (removed by hand; a rename repair or an old import can do the same).
-    await store.deleteLink(task.id, proj.id, "project");
-    const versions = await store.listNoteVersions(task.id);
-    const v = versions.find((x: any) => x.metadata?.project === "Projects/Alpha")!;
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
     await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not" });
     expect((await store.getNote(task.id))?.content).toBe("do it");
-    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.relationship === "project" && l.targetId === proj.id)).toBe(true);
+    expect(meta(task.id, proj.id, "project")).toEqual({ since: 2024 });
+    expect(meta(task.id, ada.id, "people")).toEqual({ role: "lead" });
+  });
+
+  it("a restore resolves with the restoring caller's scope: a hidden record is not linked", async () => {
+    await store.upsertTagSchema("task", { fields: { project: { type: "reference" } } });
+    const hidden = await store.createNote("secret", { path: "Projects/Secret", tags: ["private"] });
+    await store.createNote("open", { path: "Projects/Open" });
+    const task = await store.createNote("do it", { path: "Tasks/One", tags: ["task"], metadata: { project: "Projects/Secret" } });
+    const edited = await store.updateNote(task.id, { metadata: { project: "Projects/Open" } });
+    const v = (await store.listNoteVersions(task.id)).at(-1)!;
+    await store.restoreNoteVersion(task.id, v.version_ix, { if_updated_at: edited.updatedAt!, skillAuthority: "caller-may-not", linkVisible: (id: string) => id !== hidden.id });
+    expect((await store.getNote(task.id))?.metadata?.project).toBe("Projects/Secret");
+    expect(linkOps.getLinks(db, task.id, { direction: "outbound" }).some((l) => l.targetId === hidden.id)).toBe(false);
   });
 });

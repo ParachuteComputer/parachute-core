@@ -199,17 +199,17 @@ function shapeError(field: string, message: string, hint: string, index?: number
 }
 
 /**
- * Structured links (`links` on create, `links.add` / `links.remove` on update): each `{target, relationship}` with a
- * non-empty string target. Adding needs a relationship too, with no default: a link without one is refused (before
- * T-476 it crashed when the target existed and was lost when it didn't). On remove a relationship may be left out (#175).
- */
-/**
  * What a link's relationship should be (T-655 B12). It used to say "any word", which grew near-duplicate names
  * (`related`, `relates-to`, `related_to`) that a query by relationship then splits. Reusing the vault's own names
  * keeps one meaning per name.
  */
 const RELATIONSHIP_HINT = '"relationship": "mentions". Reuse a name the vault already uses (a record\'s links and its types\' relationships show them); a new one is lowercase-kebab-case, e.g. "part-of"';
 
+/**
+ * Structured links (`links` on create, `links.add` / `links.remove` on update): each `{target, relationship}` with a
+ * non-empty string target. Adding needs a relationship too, with no default: a link without one is refused (before
+ * T-476 it crashed when the target existed and was lost when it didn't). On remove a relationship may be left out (#175).
+ */
 function checkLinkEntries(links: unknown, field: string, index?: number, needsRelationship = true): void {
   if (links === undefined || links === null) return;
   if (!Array.isArray(links)) {

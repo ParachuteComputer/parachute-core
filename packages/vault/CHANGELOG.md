@@ -23,9 +23,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **A link's relationship hint** no longer says "any word"; it asks to reuse the vault's own names, in kebab-case.
 - **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
   `transcript_of` links stay as they are.
-- **A restore rebuilds reference-field links** from the restored values: a link that went missing while the field
-  kept its value comes back, and a field the restored version lacks loses its link. A link added by hand under a reference
-  field's name is cleared by a restore, as a changed scalar value already did.
+- **A restore resolves links with the restoring key's scope**, as other writes do: a restored reference value naming
+  a record the key can't see is not linked. Restore syncs reference fields as an update does (a value it changes
+  gets its link; a field it removes loses its link); links whose value didn't change are left as they are.
 
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,

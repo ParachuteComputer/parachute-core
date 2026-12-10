@@ -550,7 +550,7 @@ export interface Store {
   deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   listNoteVersions(id: string, opts?: { limit?: number; offset?: number }): Promise<VersionRow[]>;
   getNoteVersion(id: string, versionIx: number): Promise<(VersionRow & { content: string | null }) | null>;
-  restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<Note>;
+  restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean }): Promise<Note>;
   eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority }): Promise<{ versionsDeleted: number; blobsDeleted: number }>;
   /**
    * Delete a note and erase every version of it, in one transaction, with no tombstone (T-412). An id whose note is

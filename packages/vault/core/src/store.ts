@@ -315,27 +315,15 @@ export class BunSqliteStore implements Store {
     priorMetadata: Record<string, unknown> | undefined,
     /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
     linkVisible?: (noteId: string) => boolean,
-    /**
-     * T-655 D7 (a restore): clear each reference field's links and make them again from the current values, rather
-     * than touching only the values that changed. A link that went out of step with its field while the value stayed
-     * the same comes back, and a field the restored version lacks loses its link.
-     */
-    rebuild = false,
   ): void {
     const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: note.tags ?? [] });
     if (resolution.mergedFields.size === 0) return;
 
     const metadata = note.metadata ?? {};
-    const prior = rebuild ? {} : (priorMetadata ?? {});
+    const prior = priorMetadata ?? {};
 
     for (const [fieldName, { spec }] of resolution.mergedFields) {
       if (spec.type !== "reference") continue;
-
-      if (rebuild) {
-        linkOps.deleteLinksBySourceRelationship(this.db, note.id, fieldName);
-        clearQueuedLink(this.db, note.id, fieldName);
-        clearAmbiguousLink(this.db, note.id, fieldName);
-      }
 
       const nextValue = metadata[fieldName];
       const priorValue = prior[fieldName];
@@ -1135,9 +1123,8 @@ export class BunSqliteStore implements Store {
       // Reference-field auto-link sync (vault#typed-reference-field). Only
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
-      // A restore (T-655 D7) rebuilds every reference link from the restored values, not only the changed ones.
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible, updates.historyOp === "restore");
+        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible);
       }
 
       refreshCompactState(this.db, id);
@@ -1364,7 +1351,7 @@ export class BunSqliteStore implements Store {
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
     if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
@@ -1387,6 +1374,8 @@ export class BunSqliteStore implements Store {
         historyOp: "restore",
         skillAuthority: opts?.skillAuthority,
         standing: opts?.standing,
+        // A restore resolves links with the restoring key's scope, as any write does (T-655 Phase 0 follow-up).
+        ...(opts.linkVisible ? { linkVisible: opts.linkVisible } : {}),
       });
     }
     const tomb = latestTombstone(this.db, id);
@@ -1423,11 +1412,11 @@ export class BunSqliteStore implements Store {
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
-      if (note.content) syncWikilinks(this.db, id, note.content);
-      // T-655 D7: a deleted record's links went with it; its reference fields bring theirs back, as a create does.
+      if (note.content) syncWikilinks(this.db, id, note.content, opts.linkVisible);
+      // A deleted record's links went with it; its reference fields bring theirs back, as a create does (T-655 D7).
       // Today a restored deleted record comes back without its types (versions don't record them), so it has no
       // reference fields yet and this finds none; it takes effect once versions carry types.
-      this.syncReferenceFieldLinks(note, undefined);
+      this.syncReferenceFieldLinks(note, undefined, opts.linkVisible);
       if (note.path) resolveUnresolvedWikilinks(this.db, note.path, id);
       refreshCompactState(this.db, id);
       return { ...note, updatedAt: now };
