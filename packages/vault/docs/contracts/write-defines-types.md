@@ -46,9 +46,9 @@ types that single connection created):
    the in-use values and pointing to `migrate`). Adding a first `enum` is allowed when every existing non-null value
    conforms (or on the caller's own non-strict string field).
 4. **Lossless field type conversion**: changing an existing field's `type` (e.g. `string` → `reference`, `integer`,
-   `number`, `boolean`, `date`) or `target_tags` is allowed when EVERY existing non-null value on records of that type
-   (and subtypes) matches the target type and, for `reference`, resolves cleanly to an existing record matching
-   `target_tags` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
+   `number`, `boolean`, `date`) or `target_types` (`target_tags`, its old name, is still taken) is allowed when EVERY
+   existing non-null value on records of that type (and subtypes) matches the target type and, for `reference`,
+   resolves cleanly to an existing record matching `target_types` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
 5. **Rename, merge, and migrate**: `manage-types {action: "rename" | "merge" | "migrate"}` (and `POST /api/types/:name/rename`,
    `POST /api/types/merge`, `POST /api/types/:name/migrate`) are allowed for lossless/reversible transforms (dry-run and
    `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from

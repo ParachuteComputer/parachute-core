@@ -190,12 +190,12 @@ describe("T-678: update-record's precondition says what its description says", (
     seedVault("pre");
     const w = await tools("pre", "write");
     const desc = w.list.find((t) => t.name === "update-record")!.description;
-    expect(desc).toContain("is needed, except by an append/prepend alone");
+    expect(desc).toContain("Except a lone append/prepend, pass `if_updated_at`");
     await w.call("create-record", { path: "Notes/Log", body: "one" });
     await w.call("create-record", { path: "Notes/Other", body: "x" });
     await w.call("update-record", { id: "Notes/Log", append: "\ntwo" });
     const r = await refusal(w.call("update-record", { id: "Notes/Log", append: "\nthree", links: { add: [{ target: "Notes/Other", relationship: "follows" }] } }));
     expect((r as { code?: string }).code).toBe("PRECONDITION_REQUIRED");
-    expect(r.message).toContain("Only an append/prepend alone goes without; with links, fields, tags, types or a path beside it");
+    expect(r.message).toContain("Only a lone append/prepend goes without; with links, fields, tags, types or a path beside it");
   });
 });

@@ -6,6 +6,27 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-678: MCP seams from 48 cold-agent runs; no schema change)
+- **Link facts in the schema.** `create-record`'s link items list `fields` (a link's own facts) and say how to name a
+  relationship; `update-record`'s `links` says `{add: [{target, relationship, fields?}]}`. The record door takes
+  `fields` (what its replies call them) or `metadata`, not both; the note door keeps `metadata`.
+- **Words that say what to do.** `doctor` remedies that need an admin key say so (`declared_reference_gap` only when
+  some values name no record; its call uses `name` and `target_types`); `history_storage` is "Operator only".
+  `insufficient_scope` from `manage-types` reads "needs an admin key (scope 'vault:<v>:admin')". The precondition
+  refusal says a lone append/prepend goes without. `tag_field_conflict` names the other type, the vault-wide rule and
+  the call; write warnings say `(type 'x')` and `target_types`.
+- **`manage-types`:** `kind` beside merge, rename or delete is taken and ignored; `tag` (name's old word) is still taken
+  but no longer listed; the description states kebab-case names and the field-name rule.
+- **Queries:** `QUERY_HINTS` use `type`, say operators work on any field and that `exists: false` finds missing ones;
+  `include_links` points at `near` and `path_between`. The `search` parameter no longer repeats the description's line.
+- **Brief:** Shape says `[[Folder/Name]]` in the body is the link; the indexed-fields line reads "Indexed fields (fastest
+  filters)". A last fit stage cuts Pages and applets to its pointer on the largest vaults (worst case 3,042 of 3,200).
+
+### Fixed (T-678)
+- **A write key couldn't convert a field to a reference with `target_types`.** `fixedFieldProps` dropped only
+  `target_tags`, so `target_types` read as a changed constraint and every such change was admin-only; the lossy check
+  also read only `target_tags`. Both names count now.
+
 ### Added (T-668 Phase 1.4: `parachute/notification`)
 - **Built-in type `parachute/notification`** (open class, builder audience, no schema bump: `ensureBuiltinTypes` adds
   its row on open). Fields: `title` (required, ≤80), `target` (reference), `priority` (`low`/`normal`/`high`, default

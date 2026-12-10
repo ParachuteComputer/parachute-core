@@ -4507,7 +4507,7 @@ export class PreconditionRequiredError extends Error {
 
   constructor(noteId: string, notePath: string | null) {
     super(
-      `precondition required: update-note rejects an item without \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\` (explicit override). Only an append/prepend alone goes without; with links, metadata, tags, types or a path beside it, pass one of them too. note="${noteId}"`,
+      `precondition required: update-note rejects an item without \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\` (explicit override). Only a lone append/prepend goes without; with links, metadata, tags, types or a path beside it, pass one of them too. note="${noteId}"`,
     );
     this.name = "PreconditionRequiredError";
     this.note_id = noteId;

@@ -55,8 +55,8 @@ const LINKS = {
   items: obj(
     {
       target: str("Note path or id"),
-      relationship: str("Kebab-case verb from this note: mentors, part-of; reuse names in use"),
-      metadata: { type: "object", description: "Facts about the link itself (since, role)" },
+      relationship: str("Kebab-case verb from this note (mentors, part-of); reuse ones in use"),
+      metadata: { type: "object", description: "The link's own facts (since, role)" },
     },
     ["target", "relationship"],
   ),
@@ -75,9 +75,9 @@ export const SHORT_TOOLS: Record<string, ShortTool> = {
 - ${HYBRID_TEXT.line}
 Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted too. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj({
-      id: str("One note by id, path or title"),
+      id: str("One note"),
       tag: strs("Tag(s), subtypes included"),
-      type: strs("Type(s), subtypes included"),
+      type: strs("Type(s)"),
       // exclude_type and include_hidden (schema 34) are accepted, not listed: the 4,000-token budget (suites/mcp/budget);
       // the full reference (vault-info {help}) has them, and a reply that left hidden records out says `left_out`.
       tag_match: { type: "string", enum: ["any", "all"], description: "any (default) or all" },
@@ -86,7 +86,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       path_prefix: str('e.g. "Projects/"'),
       search: str(HYBRID_TEXT.param),
       search_mode: { type: "string", enum: ["literal", "advanced", "hybrid"], description: HYBRID_TEXT.mode },
-      metadata: { type: "object", description: "{field: value} or {field: {eq|ne|gt|gte|lt|lte|in|not_in|exists: v}}, on any field; exists: false finds notes without it" },
+      metadata: { type: "object", description: "{field: value} or {field: {eq|ne|gt|gte|lt|lte|in|not_in|exists: v}}; exists: false = field missing" },
       since: str("updated_at >= ISO date"),
       date_from: str("created_at >= ISO date"),
       date_to: str("created_at < ISO date"),
@@ -121,7 +121,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       offset: num(),
       include_content: bool(),
       include_metadata: bool(),
-      include_links: bool("Each note's links with both ends (heavy in a long list); near gives a neighbourhood, path_between a route"),
+      include_links: bool("Heavy on a list; near and path_between walk the graph"),
       include_attachments: bool(),
       lines: { type: "object" },
       find: str(),
@@ -136,7 +136,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       path: str('e.g. "Projects/Alder"'),
       extension: str('Default "md" (e.g. "tsx")'),
       tags: { type: "array", items: { type: "string" }, description: "Sparse labels (not types)" },
-      types: { type: "array", items: { type: "string" }, description: "Structured kinds with fields; lowercase kebab-case names" },
+      types: { type: "array", items: { type: "string" }, description: "Kinds with fields; lowercase kebab-case" },
       metadata: { type: "object" },
       links: LINKS,
       created_at: str("ISO timestamp, default now"),
@@ -149,7 +149,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     description: `Change a note (id, path or title), or several with \`notes: [{id, …}]\`.
 - Content: \`content\` (replace all), \`append\`/\`prepend\`, or \`content_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`metadata\` merges (null deletes a key); \`tags\`/\`links\` take {add, remove}.
-- \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\` is needed, except by an append/prepend alone.
+- Except a lone append/prepend, pass \`if_updated_at\` (the note's \`updatedAt\` as you read it) or \`force: true\`.
 - \`if_missing: "create"\` makes the note if missing. Docs: ${MCP_DOCS_URL}`,
     inputSchema: obj(
       {
@@ -443,7 +443,7 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`). Names are lowercase kebab-case (\`reading-session\`). A field name means the same in every type that declares it.`,
+    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`). Names: lowercase kebab-case. A field name means the same in every type that declares it.`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "promote", "rename", "merge", "delete", "prune", "migrate"] },

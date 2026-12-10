@@ -345,11 +345,11 @@ export const RECORD_DESCRIPTIONS: Readonly<Record<string, string>> = {
 - Records have \`id\`, \`path\` (last part = name; no \`title\`) and \`updatedAt\`. Replies: a record, array, \`{records, next_cursor?, warnings?}\`, or \`[{group, value}]\` for \`aggregate\`.
 - ${HYBRID_TEXT.line}
 ${DOCS_REF}`,
-  "create-record": `Create a record, or several with \`records: [...]\`. If \`path\` is taken, \`if_exists\` decides: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE} ${DOCS_REF}`,
+  "create-record": `Create a record, or several with \`records: [...]\`. A taken \`path\` goes by \`if_exists\`: error (default), ignore, update (merge into it) or replace. A record no existing type fits gets a new type in \`types\`, not the nearest one. ${LINK_LINE} ${DOCS_REF}`,
   "update-record": `Change a record (id, path or title), or several with \`records: [{id, …}]\`.
 - ${BODY[0]!.toUpperCase() + BODY.slice(1)}: \`${BODY}\` (replace all), \`append\`/\`prepend\`, or \`${BODY}_edit\`: a list, all or none, of {old_text, new_text, replace_all?} (old_text must occur once) or lines {from, to, text} (as read, unshifted; need \`if_body_rev\`).
 - \`${FIELDS}\` merges (null deletes a key); \`types\`/\`tags\`/\`links\` take {add, remove}.
-- \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\` is needed, except by an append/prepend alone.
+- Except a lone append/prepend, pass \`if_updated_at\` (its \`updatedAt\` as read) or \`force: true\`.
 - \`if_missing: "create"\` makes it if missing. ${LINK_LINE} ${DOCS_REF}`,
   "delete-record": "Delete a record (by id, path or title), with its tags and links.",
   "list-types": "Types with counts (`count` exact, `expanded_count` with subtypes) and `also: {tags, hidden}`. `name` gives one in full; `include_schema: true` all; `builtin: true` built-ins; `hidden: true` your hidden types.",
