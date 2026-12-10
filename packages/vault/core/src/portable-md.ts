@@ -96,7 +96,7 @@ import {
   validateBuiltinRecord,
 } from "./builtin-types.js";
 import type { BuiltinWriteStanding } from "./store.js";
-import { transactionAsync } from "./txn.js";
+import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 
@@ -2811,7 +2811,8 @@ export async function importVault(
   } else {
     await importVaultReplay(store, source, opts, stats);
   }
-  if (wipedPaths.length > 0) store.releaseUnreferencedAttachmentFiles?.(wipedPaths);
+  // After the commit, should a caller ever run the import inside a transaction of its own.
+  if (wipedPaths.length > 0) afterCommit(store.db, () => store.releaseUnreferencedAttachmentFiles?.(wipedPaths));
 
   return stats;
 }

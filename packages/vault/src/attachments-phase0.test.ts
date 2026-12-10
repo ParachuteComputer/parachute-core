@@ -245,6 +245,18 @@ describe("0.2 a record's permanent delete removes its files", () => {
     expect(existsSync(a.file)).toBe(true);
   });
 
+  test("a row stored before paths had one spelling still holds its file", async () => {
+    const a = await withFile(admin, "t684/legacy-a", ["work"], "made up legacy");
+    const b = await note(admin, "t684/legacy-b", ["work"]);
+    // What an older build stored as sent (no canonical form then): the same file, spelled with a leading slash.
+    const store = getVaultStore(V);
+    await store.addAttachment(b, `/${a.rel}`, "text/plain", undefined, { skillAuthority: "caller-may" });
+    await call(admin, `/api/notes/${a.id}`, { method: "DELETE" });
+    expect(existsSync(a.file)).toBe(true);
+    await call(admin, `/api/notes/${b}`, { method: "DELETE" });
+    expect(existsSync(a.file)).toBe(false);
+  });
+
   test("a file on disk no record owns is left alone", async () => {
     const loose = seedUploadShaped(5 * 60 * 60 * 1000, "made-up loose file");
     const { id } = await withFile(admin, "t684/del-loose", ["work"], "made up");

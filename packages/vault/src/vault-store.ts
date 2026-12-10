@@ -7,7 +7,7 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  */
 
 import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath } from "./config.ts";
-import { removeAssetFile } from "./asset-paths.ts";
+import { releaseAssetIfUnheld } from "./asset-paths.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -192,7 +192,7 @@ export function getVaultStore(name: string): SqliteStore {
       embeddingDisabledReason: embeddingProvider ? undefined : EMBEDDINGS_DISABLED_REASON,
       // T-684 0.2: an attachment file goes when the last row referencing it does (a record's delete included).
       releaseAttachmentFile: (path) => {
-        if (removeAssetFile(assetsDir(name), path)) invalidateUsageCache(name);
+        if (releaseAssetIfUnheld(db, assetsDir(name), path)) invalidateUsageCache(name);
       },
     });
     stores.set(name, store);

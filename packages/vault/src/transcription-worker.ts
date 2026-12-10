@@ -59,7 +59,8 @@ import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
 import { upsertTranscriptNote } from "./transcript-note.ts";
-import { confineAssetPath, removeAssetFile } from "./asset-paths.ts";
+import { confineAssetPath, releaseAssetIfUnheld, removeAssetFile } from "./asset-paths.ts";
+import type { Database } from "bun:sqlite";
 import {
   TranscriptionError,
   type TranscriptionProvider,
@@ -759,10 +760,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   ): Promise<void> {
     try {
       await store.setAttachmentMetadata(attachment.id, { ...written, file_released: true }, { skillAuthority });
+      const db = (store as { db?: Database }).db;
+      if (db) {
+        releaseAssetIfUnheld(db, assetsRoot, attachment.path, attachment.id);
+        return;
+      }
       const others = (await store.getAttachmentsByPath(attachment.path))
         .filter((a) => a.id !== attachment.id && a.metadata?.file_released !== true);
-      if (others.length > 0) return;
-      removeAssetFile(assetsRoot, attachment.path);
+      if (others.length === 0) removeAssetFile(assetsRoot, attachment.path);
     } catch (err) {
       logger.error(`[transcribe] retention unlink failed for ${attachment.path}:`, err);
     }

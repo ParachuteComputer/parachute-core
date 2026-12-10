@@ -511,7 +511,9 @@ export function registerTriggers(
                 logger.error(`[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`);
                 continue;
               }
-              await store.addAttachment(note.id, path, att.mimeType, att.meta, { skillAuthority: "caller-may-not" });
+              // `file_released` is the store's own mark (audio retention let the file go); an answer can't set it.
+              const { file_released: _released, ...meta } = (att.meta ?? {}) as Record<string, unknown>;
+              await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, { skillAuthority: "caller-may-not" });
             }
           }
 

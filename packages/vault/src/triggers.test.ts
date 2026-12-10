@@ -590,7 +590,7 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     return rel;
   }
 
-  async function fire(paths: string[]): Promise<{ attached: string[]; errors: string[]; refused: unknown }> {
+  async function fire(paths: string[]): Promise<{ attached: string[]; metas: unknown[]; errors: string[]; refused: unknown }> {
     const { Database } = await import("bun:sqlite");
     const { SqliteStore } = await import("../core/src/store.ts");
     const store = new SqliteStore(new Database(":memory:"));
@@ -601,7 +601,7 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     const ownFile = await fileAged(3 * 60 * 60 * 1000);
     await store.addAttachment(note.id, ownFile, "audio/ogg", undefined, { skillAuthority: "caller-may" });
     const named = paths.map((p) => (p === "HIDDEN" ? hiddenFile : p === "OWN" ? ownFile : p));
-    answer = { attachments: named.map((path) => ({ path, mimeType: "audio/ogg" })) };
+    answer = { attachments: named.map((path) => ({ path, mimeType: "audio/ogg", meta: { voice: "made-up", file_released: true } })) };
     const errors: string[] = [];
     const hooks = new HookRegistry();
     registerTriggers(hooks, [{ name: "t684", when: { tags: ["hooked"] }, action: { webhook: `http://127.0.0.1:${server.port}/hook` } }],
@@ -610,7 +610,8 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     await hooks.drain();
     const refused = (await store.getNote(note.id))!.metadata?.t684_attachments_refused;
     // The note's first row is its own file from setup; what the webhook added comes after it.
-    return { attached: (await store.getAttachments(note.id)).map((a) => a.path).slice(1), errors, refused };
+    const rows = (await store.getAttachments(note.id)).slice(1);
+    return { attached: rows.map((a) => a.path), metas: rows.map((a) => a.metadata), errors, refused };
   }
 
   it("another record's file is refused and logged", async () => {
@@ -636,6 +637,8 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     expect(r.attached.length).toBe(2);
     expect(r.attached[0]).toBe(fresh);
     expect(r.refused).toBeUndefined();
+    // The answer's meta lands, except the store's own file_released mark.
+    expect(r.metas[0]).toEqual({ voice: "made-up" });
   });
 });
 

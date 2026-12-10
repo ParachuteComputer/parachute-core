@@ -10,6 +10,7 @@
 
 import { existsSync, readdirSync, statSync, unlinkSync } from "fs";
 import { basename, dirname, join, relative, resolve, sep } from "path";
+import type { Database } from "bun:sqlite";
 import type { Note, Store } from "../core/src/types.ts";
 
 /** How long an uploaded file may wait for its first attachment row: one hour (T-684 0.1). */
@@ -90,6 +91,34 @@ export async function mayAttachPath(
   } catch {
     return false;
   }
+}
+
+/**
+ * Remove the file at `relPath` unless an attachment row still holds it under any spelling (T-684 0.2). The store's
+ * own check compares path strings; rows written before paths were stored in one spelling, or imported as an archive
+ * spelled them, can name the same file differently (`/2026-01-01/a.png`, `2026-01-01//a.png`). So this compares the
+ * files the rows resolve to. A row whose file audio retention let go (`metadata.file_released`) doesn't hold it, and
+ * neither does `exceptId`. Returns whether a file was removed.
+ */
+export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: string, exceptId?: string): boolean {
+  const target = confineAssetPath(assetsRoot, relPath);
+  if (!target) return false;
+  // Every spelling ends in the file's name; LIKE narrows the rows to those, then each is resolved and compared.
+  const like = `%${basename(target).replace(/[\\%_]/g, (c) => `\\${c}`)}`;
+  const rows = db.prepare("SELECT id, path, metadata FROM attachments WHERE path LIKE ? ESCAPE '\\'").all(like) as {
+    id: string;
+    path: string;
+    metadata: string | null;
+  }[];
+  for (const row of rows) {
+    if (row.id === exceptId || confineAssetPath(assetsRoot, row.path) !== target) continue;
+    let released = false;
+    try {
+      released = JSON.parse(row.metadata ?? "{}")?.file_released === true;
+    } catch {}
+    if (!released) return false;
+  }
+  return removeAssetFile(assetsRoot, relPath);
 }
 
 /**

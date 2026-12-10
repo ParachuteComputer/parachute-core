@@ -6,6 +6,16 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: attachments, Phase 0 (T-684, no schema change) [#PR]
+
+- A key held to a tag scope can no longer read a hidden note's file by attaching its path to a note it sees. Such a key
+  attaches a file it could already read or one it just uploaded (within the hour); a webhook's answer, a file its note
+  has or one just written.
+- Deleting a note removes its attachment files from disk, unless another note still has them.
+- An attachment made over REST records its original name, size and, for media, its dimensions and length.
+- `attachment-url` uploads no longer need `size_bytes`; `read-attachment` gives a transcribed recording's text.
+- Attachment lookups by path use an index, and the assets folder check no longer lets a sibling folder through.
+
 ## Unreleased: what cold agents tripped on, said plainly (T-678, no schema change) [#PR]
 
 From 48 runs of fresh agents (Haiku, Sonnet, Opus) on eight everyday tasks:
