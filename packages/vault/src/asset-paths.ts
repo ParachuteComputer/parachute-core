@@ -104,8 +104,8 @@ export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: 
   const target = confineAssetPath(assetsRoot, relPath);
   if (!target) return false;
   const held = fileId(target);
-  // Nothing to hold (already gone, or a link to nothing): removing is a no-op or clears the dangling link.
-  if (!held) return removeAssetFile(assetsRoot, relPath);
+  // Already gone, or unreadable: without the file's identity no row can be checked against it, so nothing goes.
+  if (!held) return false;
   // Every spelling names the file (`a.png`, `a.png/.`, and `A.PNG` too, as SQLite's LIKE ignores ASCII case); LIKE
   // narrows the rows to those, then each is resolved and compared by the file it reaches on disk. A spelling that
   // doesn't contain the file's name (a link named otherwise, a non-ASCII case variant) isn't seen.
