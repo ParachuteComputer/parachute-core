@@ -8,8 +8,8 @@
  * `assets`) is outside.
  */
 
-import { existsSync, statSync, unlinkSync } from "fs";
-import { join, resolve, sep } from "path";
+import { existsSync, readdirSync, statSync, unlinkSync } from "fs";
+import { basename, dirname, join, relative, resolve, sep } from "path";
 import type { Note, Store } from "../core/src/types.ts";
 
 /** How long an uploaded file may wait for its first attachment row: one hour (T-684 0.1). */
@@ -33,6 +33,17 @@ export function confineAssetPath(assetsRoot: string, relPath: string): string | 
   return file;
 }
 
+/**
+ * The one spelling a stored path gets (T-684): relative to the assets folder, `/` between parts, no `.`, `..`, empty
+ * or leading parts. `/a/./b.png`, `a//b.png` and `a/b.png` name one file, and the store compares paths as strings
+ * (which rows still hold a file, who owns it), so every writer stores this form. Null when it leaves the folder.
+ */
+export function canonicalAssetPath(assetsRoot: string, relPath: string): string | null {
+  const file = confineAssetPath(assetsRoot, relPath);
+  if (!file) return null;
+  return relative(resolve(assetsRoot), file).split(sep).join("/");
+}
+
 /** Whether `relPath` has the upload writers' shape and was written within {@link FRESH_UPLOAD_WINDOW_MS}. */
 export function isFreshUploadPath(relPath: string, now = Date.now()): boolean {
   const m = UPLOAD_PATH.exec(relPath);
@@ -50,7 +61,8 @@ export function isFreshUploadPath(relPath: string, now = Date.now()): boolean {
  *   that exists as a file inside the assets folder. An older unowned file (a deleted record's, or one an old
  *   client linked from a body without a row) stays unattachable.
  *
- * Refusals don't say which rule failed, so a caller learns nothing about files it can't see.
+ * Refusals don't say which rule failed, so a caller learns nothing about files it can't see. Pass `relPath` in its
+ * canonical form ({@link canonicalAssetPath}): owners are found by the exact string.
  */
 export async function mayAttachPath(
   store: Store,
@@ -72,7 +84,9 @@ export async function mayAttachPath(
   const file = confineAssetPath(assetsRoot, relPath);
   if (!file || !existsSync(file)) return false;
   try {
-    return statSync(file).isFile();
+    // The name on disk exactly, not one a case-insensitive filesystem (macOS) also answers to: `<uuid>.TXT` would find
+    // no owner of `<uuid>.txt` and then open its file.
+    return statSync(file).isFile() && readdirSync(dirname(file)).includes(basename(file));
   } catch {
     return false;
   }

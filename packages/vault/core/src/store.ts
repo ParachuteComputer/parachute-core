@@ -1672,7 +1672,7 @@ export class BunSqliteStore implements Store {
     const attachmentPaths = opts?.keepAttachmentFiles
       ? []
       : (this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(id) as { path: string }[]).map((r) => r.path);
-    if (attachmentPaths.length > 0) afterCommit(this.db, () => this.releaseUnreferencedFiles(attachmentPaths));
+    if (attachmentPaths.length > 0) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles(attachmentPaths));
     requeueInboundWikilinksForDelete(this.db, id);
     // vault#581 — the deleted note's resolution keys, captured BEFORE the row
     // goes away and swept AFTER, so a `[[Dup]]` that was ambiguous only
@@ -1691,12 +1691,14 @@ export class BunSqliteStore implements Store {
 
   /**
    * T-684 0.2: hand each path no attachment row references any more to the door's {@link releaseAttachmentFile}.
-   * Runs after the commit, so a delete that rolls back releases nothing and a path another row still holds stays.
+   * The deletes call it after their commit, so a delete that rolls back releases nothing and a path another row still
+   * holds stays; a blow-away import calls it once the import is done, for the paths it wiped. A row whose file audio
+   * retention already let go (`metadata.file_released`) doesn't hold the file.
    */
-  private releaseUnreferencedFiles(paths: Iterable<string>): void {
+  releaseUnreferencedAttachmentFiles(paths: Iterable<string>): void {
     const release = this.releaseAttachmentFile;
     if (!release) return;
-    const stillReferenced = this.db.prepare("SELECT 1 FROM attachments WHERE path = ? LIMIT 1");
+    const stillReferenced = this.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`);
     for (const path of new Set(paths)) {
       if (stillReferenced.get(path)) continue;
       try {
@@ -2758,7 +2760,7 @@ export class BunSqliteStore implements Store {
 
     // Orphan check: caller uses this to decide whether to unlink the file on disk.
     const other = this.db.prepare(
-      "SELECT 1 FROM attachments WHERE path = ? LIMIT 1",
+      `SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`,
     ).get(row.path);
 
     // Post-delete event for downstream consumers (e.g. the git-mirror's
@@ -2771,7 +2773,7 @@ export class BunSqliteStore implements Store {
       this,
     );
     // T-684 0.2: the file goes with its last row (the door's releaseAttachmentFile; was an unlink in the REST route).
-    if (!other) afterCommit(this.db, () => this.releaseUnreferencedFiles([row.path]));
+    if (!other) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles([row.path]));
 
     return { deleted: true, path: row.path, orphaned: !other };
   }
@@ -2874,6 +2876,12 @@ export class BunSqliteStore implements Store {
     });
   }
 }
+
+/**
+ * An attachment row that still holds its file: not one whose bytes audio retention already let go
+ * (`metadata.file_released`, T-684), which stays only so its transcript is addressable.
+ */
+const HOLDS_FILE = "(CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata, '$.file_released'), 0) ELSE 0 END) != 1";
 
 /** @deprecated Renamed to `BunSqliteStore` to make the runtime split explicit. Kept as an alias for backward compatibility. */
 export const SqliteStore = BunSqliteStore;

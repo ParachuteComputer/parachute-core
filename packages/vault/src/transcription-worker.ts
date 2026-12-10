@@ -54,6 +54,7 @@
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/providers/transcribe-cpp.ts";
 import { existsSync, readFileSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
+import type { SkillAuthority } from "../core/src/skills.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
@@ -605,13 +606,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         } else {
           logger.error(`[transcribe] giving up on attachment ${attachment.id} after ${nextAttempts} attempts:`, errMsg);
         }
-        await store.setAttachmentMetadata(attachment.id, {
+        const failedMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
           ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
-        }, { skillAuthority: attSkillAuthority });
+        };
+        await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
           await writeFailureTranscriptNote(store, attachment, errMsg, apiErr?.code, undefined);
         } else {
@@ -621,7 +623,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         // failure. The user opted in to "I don't want the audio kept around
         // regardless of outcome" — honor it.
         if (retentionFor(vault) === "never") {
-          await releaseRetainedAudio(store, attachment, assetsRoot, logger);
+          await releaseRetainedAudio(store, attachment, failedMeta, attSkillAuthority, assetsRoot, logger);
         }
         return;
       }
@@ -738,22 +740,27 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // addressable. "until_transcribed" and "never" both unlink on success.
     const retention = retentionFor(vault);
     if (retention === "until_transcribed" || retention === "never") {
-      await releaseRetainedAudio(store, attachment, assetsRoot, logger);
+      await releaseRetainedAudio(store, attachment, doneMeta, attSkillAuthority, assetsRoot, logger);
     }
   }
 
   /**
-   * Retention drops the audio but keeps this row, so its transcript stays addressable. The file goes only when no
-   * other attachment row references the same path (T-684 0.2): another record that attached it keeps its bytes.
+   * Retention drops the audio but keeps this row, so its transcript stays addressable. The row is marked
+   * `file_released`, so it no longer holds the file; the file goes now unless another row still holds it (T-684 0.2),
+   * and then it goes with that row's delete.
    */
   async function releaseRetainedAudio(
     store: Store,
     attachment: Attachment,
+    written: Record<string, unknown>,
+    skillAuthority: SkillAuthority,
     assetsRoot: string,
     logger: { error: (...args: unknown[]) => void },
   ): Promise<void> {
     try {
-      const others = (await store.getAttachmentsByPath(attachment.path)).filter((a) => a.id !== attachment.id);
+      await store.setAttachmentMetadata(attachment.id, { ...written, file_released: true }, { skillAuthority });
+      const others = (await store.getAttachmentsByPath(attachment.path))
+        .filter((a) => a.id !== attachment.id && a.metadata?.file_released !== true);
       if (others.length > 0) return;
       removeAssetFile(assetsRoot, attachment.path);
     } catch (err) {

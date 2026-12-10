@@ -193,6 +193,8 @@ describe("attachment tickets — upload lifecycle", () => {
     expect(res.status).toBe(413);
     const body = (await res.json()) as any;
     expect(body.limit).toBe(100 * 1024 * 1024);
+    // Declaring a size can't raise the cap, so the refusal doesn't send the caller back to mint with one.
+    expect(body.how_to).toContain("100 MiB upload cap");
     expect((await store.getAttachments(note.id)).length).toBe(0);
   });
 

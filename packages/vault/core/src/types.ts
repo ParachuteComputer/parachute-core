@@ -561,6 +561,12 @@ export interface Store {
    * already deleted has its leftover history erased. `deleted` says whether a note was there to delete. Fires
    * `deleted` like deleteNote when it was.
    */
+  /**
+   * T-684: hand the door each of these attachment paths that no row holds any more (the door removes the file). The
+   * deletes do this themselves; a blow-away import calls it for the paths it wiped, once it has restored what it
+   * restores. Optional: a store with no file seam leaves the files.
+   */
+  releaseUnreferencedAttachmentFiles?(paths: Iterable<string>): void;
   forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }>;
   /** Deleted notes that still have history, newest deletion first (T-412). */
   listDeletedNotes(opts?: { limit?: number; offset?: number }): Promise<{ notes: DeletedNoteRow[]; total: number }>;

@@ -32,7 +32,7 @@ import type { Note, Store, Attachment } from "../core/src/types.ts";
 import type { HookRegistry, HookEvent, NoteHookPayload } from "../core/src/hooks.ts";
 import { matchesOperator } from "../core/src/query-operators.ts";
 import type { TriggerConfig, TriggerWhen } from "./config.ts";
-import { confineAssetPath, mayAttachPath } from "./asset-paths.ts";
+import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import type { StoredTrigger } from "../core/src/triggers-store.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
 import { assetsDir } from "./routes.ts";
@@ -496,19 +496,22 @@ export function registerTriggers(
         // Phase 2: apply webhook response and mark as rendered
         try {
           // Add attachments first
+          let refusedAttachments = 0;
           if (webhookResult.attachments?.length) {
             const assetsRoot = resolveAssetsDir(store);
             for (const att of webhookResult.attachments) {
               // T-684 0.1: a webhook's answer names a path; it may attach only a file this note already has or one
               // just written (the upload path shape, at most an hour old, on disk: a send=content synthesis is).
-              // Any other path, a hidden record's file included, is skipped and logged.
-              const ok = typeof att?.path === "string" && typeof att.mimeType === "string" &&
-                await mayAttachPath(store, assetsRoot, att.path, (owner) => owner.id === note.id);
+              // Any other path, a hidden record's file included, is skipped, logged, and counted on the note.
+              const path = typeof att?.path === "string" ? canonicalAssetPath(assetsRoot, att.path) : null;
+              const ok = path !== null && typeof att.mimeType === "string" &&
+                await mayAttachPath(store, assetsRoot, path, (owner) => owner.id === note.id);
               if (!ok) {
+                refusedAttachments++;
                 logger.error(`[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`);
                 continue;
               }
-              await store.addAttachment(note.id, att.path, att.mimeType, att.meta, { skillAuthority: "caller-may-not" });
+              await store.addAttachment(note.id, path, att.mimeType, att.meta, { skillAuthority: "caller-may-not" });
             }
           }
 
@@ -522,6 +525,9 @@ export function registerTriggers(
             metadata: {
               ...restMeta,
               ...(webhookResult.metadata ?? {}),
+              // The answer named files the note may not take (T-684): say so, as a skip does, since the note is
+              // marked rendered and won't fire again.
+              ...(refusedAttachments > 0 ? { [`${trigger.name}_attachments_refused`]: refusedAttachments } : {}),
               [renderedKey]: new Date().toISOString(),
             },
             skipUpdatedAt: true,

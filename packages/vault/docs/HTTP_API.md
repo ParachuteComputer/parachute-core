@@ -2040,6 +2040,8 @@ Which `path` may be attached (T-684):
   that learned a hidden note's file path could attach it to a note it sees and then read the bytes.
 - An unscoped key reads every file already, so it may attach any path inside the assets folder, as a client that
   attaches long after uploading does.
+- The path is stored in one spelling, relative to the assets folder (`/2026-01-01/./a.png` is stored as
+  `2026-01-01/a.png`), since a file goes only once no row names it.
 
 There are **two transcription paths**; both feed the same worker but
 differ in how the transcript surface is materialized.

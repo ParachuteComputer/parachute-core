@@ -83,6 +83,26 @@ describe("attachment files released after a delete (T-684 0.2)", () => {
     expect(released).toEqual(["2026-12-01/s.png"]);
   });
 
+  it("a row whose file audio retention let go (file_released) doesn't hold the file", async () => {
+    const a = await store.createNote("made up", { path: "rel/retained" });
+    const b = await store.createNote("made up", { path: "rel/sharer" });
+    await store.addAttachment(a.id, "2026-12-01/v.webm", "audio/webm", { transcribe_status: "done", file_released: true }, OWNER);
+    await store.addAttachment(b.id, "2026-12-01/v.webm", "audio/webm", undefined, OWNER);
+    await store.deleteNote(b.id, OWNER);
+    expect(released).toEqual(["2026-12-01/v.webm"]);
+    expect((await store.getAttachments(a.id)).length).toBe(1);
+  });
+
+  it("a row with metadata that isn't JSON still counts as holding its file", async () => {
+    const a = await store.createNote("made up", { path: "rel/badjson-a" });
+    const b = await store.createNote("made up", { path: "rel/badjson-b" });
+    await store.addAttachment(a.id, "2026-12-01/j.png", "image/png", undefined, OWNER);
+    const attB = await store.addAttachment(b.id, "2026-12-01/j.png", "image/png", undefined, OWNER);
+    store.db.prepare("UPDATE attachments SET metadata = 'not json' WHERE id = ?").run(attB.id);
+    await store.deleteNote(a.id, OWNER);
+    expect(released).toEqual([]);
+  });
+
   it("a release that throws doesn't undo the delete", async () => {
     const throwing = new SqliteStore(new Database(":memory:"), {
       releaseAttachmentFile: () => {

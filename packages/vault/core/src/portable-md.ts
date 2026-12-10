@@ -2801,11 +2801,17 @@ export async function importVault(
   // see ImportEngineOptions.checkpoint). Its import runs unwrapped, as it always
   // did in effect: before the DO backend gave transactionAsync a real
   // transaction (audit L2-05) this wrapper was a no-op there.
+  // T-684: the wipe keeps the files of the attachments it deletes, since the import restores rows to the same
+  // paths. Once it is done, the files it didn't restore go, as a delete's would.
+  const wipedPaths = opts.blowAway && !opts.dryRun
+    ? (store.db.prepare("SELECT DISTINCT path FROM attachments").all() as { path: string }[]).map((r) => r.path)
+    : [];
   if (opts.blowAway && !opts.dryRun && !opts.checkpoint) {
     await transactionAsync(store.db, () => importVaultReplay(store, source, opts, stats));
   } else {
     await importVaultReplay(store, source, opts, stats);
   }
+  if (wipedPaths.length > 0) store.releaseUnreferencedAttachmentFiles?.(wipedPaths);
 
   return stats;
 }

@@ -15,8 +15,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **Deleting a note left its files on disk forever.** A permanent delete (REST `DELETE`, `erase_history`, MCP
   `delete-record`/`delete-note`, a notification's purge) removes each attachment file no other row references, after
   the delete commits (the store's new `releaseAttachmentFile` seam; the bun door unlinks under the assets folder).
-  Audio retention removes a file only when no other row references it. Files no row ever owned are left alone; a
-  replace import keeps the files.
+  Audio retention removes a file only when no other row references it; the retained row is marked
+  `metadata.file_released`, so the file goes with the last other row. Files no row ever owned are left alone; a
+  replace import keeps the files it restores rows for and releases the rest once it is done. REST attach stores the
+  path in one spelling (`/a/./b.png` as `a/b.png`), so one file is never two paths. A webhook's refused paths are
+  counted on the note as `<trigger>_attachments_refused`.
 - **The assets path check took a sibling folder as inside** (`assets-evil` beside `assets`). Every path into the
   assets folder now goes through one check that needs the separator.
 

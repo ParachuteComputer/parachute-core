@@ -167,8 +167,9 @@ describe("request-attachment-upload — mint", () => {
     const result = await callTool(findTool(tools, "request-attachment-upload"), { note: note.id, filename: "a.png" }) as any;
     expect(result.max_bytes).toBe(MAX_TICKET_UPLOAD_BYTES);
     const ticket = provider.tickets.get(result.url.split("/tickets/")[1] as string)!;
-    expect(ticket.sizeBytes).toBeUndefined();
-    expect(ticket.maxBytes).toBe(MAX_TICKET_UPLOAD_BYTES);
+    // The cap rides as the size, so a spend that predates the flag holds the upload to it too.
+    expect(ticket.sizeBytes).toBe(MAX_TICKET_UPLOAD_BYTES);
+    expect(ticket.sizeUndeclared).toBe(true);
   });
 
   test("size_bytes over the 100 MiB cap → file_too_large with limit/got/how_to", async () => {

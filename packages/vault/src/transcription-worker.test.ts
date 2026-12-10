@@ -8,6 +8,7 @@ import { startTranscriptionWorker, registerTranscriptionHook } from "./transcrip
 import { HookRegistry } from "../core/src/hooks.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { Store } from "../core/src/types.ts";
+import { removeAssetFile } from "./asset-paths.ts";
 
 let db: Database;
 let store: BunStore;
@@ -493,8 +494,16 @@ describe("transcription worker", () => {
       await worker.stop();
     }
 
-    expect((await store.getAttachments("rs1"))[0]!.metadata?.transcribe_status).toBe("done");
+    const [retained] = await store.getAttachments("rs1");
+    expect(retained!.metadata?.transcribe_status).toBe("done");
+    expect(retained!.metadata?.file_released).toBe(true);
     expect(existsSync(full)).toBe(true);
+
+    // The other record was all that kept the file: when it goes, so does the file, as retention asked.
+    store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
+    await store.deleteNote("rs2", { skillAuthority: "caller-may" });
+    expect(existsSync(full)).toBe(false);
+    expect((await store.getAttachments("rs1"))[0]!.metadata?.transcript).toBe("t");
   });
 
   test("retention=never unlinks the audio file after success", async () => {

@@ -655,7 +655,9 @@ async function readAudioTranscript(
       ? "the transcript isn't ready yet; read this attachment again later"
       : transcribeStatus === "failed"
         ? "transcription failed (see transcribe_error); the audio itself can still be fetched with request-attachment-download"
-        : "no transcript text is recorded on this attachment";
+        : result.transcript_note
+          ? "no transcript text is recorded on this attachment row; read transcript_note, which holds it"
+          : "no transcript text is recorded on this attachment";
     return result;
   }
   const bytes = new TextEncoder().encode(transcript);
@@ -3902,7 +3904,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             noteId: note.id,
             filename,
             mimeType,
-            ...(sizeBytes !== undefined ? { sizeBytes } : { maxBytes: MAX_TICKET_UPLOAD_BYTES }),
+            sizeBytes: sizeBytes ?? MAX_TICKET_UPLOAD_BYTES,
+            ...(sizeBytes === undefined ? { sizeUndeclared: true } : {}),
             transcribe: params.transcribe === true,
             ...(validSegment ? { segmentIndex: segIdx } : {}),
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),

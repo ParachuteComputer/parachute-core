@@ -881,6 +881,22 @@ describe("importPortableVault", async () => {
     expect(await targetStore.getNote("k1")).toBeTruthy();
   });
 
+  it("--blow-away keeps the files of attachments it restores, and releases the ones it doesn't (T-684)", async () => {
+    const outDir = join(tmpBase, "out-files");
+    const kept = await store.createNote("kept", { id: "kf1" });
+    await store.addAttachment(kept.id, "2026-12-01/kept.png", "image/png", undefined, { skillAuthority: "caller-may" });
+    await exportVaultToDir(store, { outDir, exportedAt: "2026-12-01T00:00:00.000Z" });
+
+    const released: string[] = [];
+    const target = new SqliteStore(new Database(":memory:"), { releaseAttachmentFile: (p) => released.push(p) });
+    const old = await target.createNote("will be wiped", { id: "of1" });
+    await target.addAttachment(old.id, "2026-12-01/kept.png", "image/png", undefined, { skillAuthority: "caller-may" });
+    await target.addAttachment(old.id, "2026-12-01/gone.png", "image/png", undefined, { skillAuthority: "caller-may" });
+
+    await importPortableVault(target, { inDir: outDir, blowAway: true });
+    expect(released).toEqual(["2026-12-01/gone.png"]);
+  });
+
   // FIX 1 (vault#589) — blow-away must be all-or-nothing. Before the fix, the
   // wipe + replay ran with NO enclosing transaction: a mid-replay throw (here a
   // PathConflictError from two source files declaring the same `path`) left the

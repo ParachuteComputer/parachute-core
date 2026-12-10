@@ -234,6 +234,17 @@ describe("0.2 a record's permanent delete removes its files", () => {
     expect(existsSync(file)).toBe(false);
   });
 
+  test("one file under two spellings is one file: stored canonical, kept while either row holds it", async () => {
+    const a = await withFile(admin, "t684/del-spell-a", ["work"], "made up spelled");
+    const b = await note(admin, "t684/del-spell-b", ["work"]);
+    const spelled = `/${a.rel.replace("/", "/./")}`;
+    const r = await postJson(admin, `/api/notes/${b}/attachments`, { path: spelled, mimeType: "text/plain" });
+    expect(r.status).toBe(201);
+    expect(((await r.json()) as any).path).toBe(a.rel);
+    await call(admin, `/api/notes/${b}`, { method: "DELETE" });
+    expect(existsSync(a.file)).toBe(true);
+  });
+
   test("a file on disk no record owns is left alone", async () => {
     const loose = seedUploadShaped(5 * 60 * 60 * 1000, "made-up loose file");
     const { id } = await withFile(admin, "t684/del-loose", ["work"], "made up");

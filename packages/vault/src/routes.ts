@@ -290,7 +290,7 @@ import {
 import { join, extname } from "path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "fs";
 import { assetsDir, readGlobalConfig, readVaultConfig, servedDescription } from "./config.ts";
-import { confineAssetPath, mayAttachPath } from "./asset-paths.ts";
+import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import {
   NO_PROVIDER_ERROR,
   noProviderErrorFor,
@@ -3314,10 +3314,13 @@ async function handleNotesInner(
       if (typeof body.path !== "string") {
         return json({ error: "path must be a string", error_type: "invalid_request", field: "path" }, 400);
       }
-      // T-684 0.5: a path that would leave the assets folder is never stored.
+      // T-684 0.5: a path that would leave the assets folder is never stored, and one inside it is stored in its one
+      // spelling (`/a/./b.png` as `a/b.png`), since which rows still hold a file is decided by comparing paths.
       const attachAssets = vault ? assetsDir(vault) : null;
-      if (attachAssets && !confineAssetPath(attachAssets, body.path)) {
-        return json({ error: "Invalid path", error_type: "invalid_path", field: "path" }, 400);
+      if (attachAssets) {
+        const canonical = canonicalAssetPath(attachAssets, body.path);
+        if (!canonical) return json({ error: "Invalid path", error_type: "invalid_path", field: "path" }, 400);
+        body.path = canonical;
       }
       // T-684 0.1: an attachment row makes its file readable to whoever sees the record, so a key held to a tag scope
       // or a skills pin may attach only a file it could already read (one on a record it sees) or one just uploaded

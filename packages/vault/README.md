@@ -386,6 +386,11 @@ triggers:
 | `attachment` | POST first audio attachment as multipart/form-data (Whisper API format) | `{ text }` — written to note.content | Transcription (e.g., scribe on :3200) |
 | `content` | POST `{ input: note.content, model, voice }` as JSON (OpenAI TTS format) | Binary audio — saved as attachment | Text-to-speech (e.g., narrate on :3100) |
 
+A `json` answer's `attachments: [{path, mimeType}]` may name only a file the note already has, or one written in the
+last hour in the upload shape (`<YYYY-MM-DD>/<ms>-<uuid><ext>` under the vault's assets folder, as
+`POST /api/storage/upload` writes it). Any other path is skipped, and the note gets `<name>_attachments_refused: <count>`
+(T-684): an answer can't hang another record's file on a note.
+
 **Example flow — voice note transcription:**
 1. Daily app uploads audio via `POST /api/storage/upload`, creates note tagged `voice` with no content
 2. Trigger `scribe` matches (tag=voice, has_content=false, missing transcribed_at)

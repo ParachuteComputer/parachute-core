@@ -590,7 +590,7 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     return rel;
   }
 
-  async function fire(paths: string[]): Promise<{ attached: string[]; errors: string[] }> {
+  async function fire(paths: string[]): Promise<{ attached: string[]; errors: string[]; refused: unknown }> {
     const { Database } = await import("bun:sqlite");
     const { SqliteStore } = await import("../core/src/store.ts");
     const store = new SqliteStore(new Database(":memory:"));
@@ -608,14 +608,17 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
       { error: (...a: unknown[]) => errors.push(a.map(String).join(" ")), info: () => {} });
     await hooks.dispatch("created", (await store.getNote(note.id))!, store);
     await hooks.drain();
+    const refused = (await store.getNote(note.id))!.metadata?.t684_attachments_refused;
     // The note's first row is its own file from setup; what the webhook added comes after it.
-    return { attached: (await store.getAttachments(note.id)).map((a) => a.path).slice(1), errors };
+    return { attached: (await store.getAttachments(note.id)).map((a) => a.path).slice(1), errors, refused };
   }
 
   it("another record's file is refused and logged", async () => {
     const r = await fire(["HIDDEN"]);
     expect(r.attached).toEqual([]);
     expect(r.errors.join("\n")).toContain("refused webhook attachment path");
+    // The note is marked rendered and won't fire again, so the refusal is on it.
+    expect(r.refused).toBe(1);
   });
 
   it("an old file or one outside the upload shape is refused", async () => {
@@ -632,6 +635,7 @@ describe("registerTriggers — webhook attachment paths (T-684)", () => {
     const r = await fire([fresh, "OWN"]);
     expect(r.attached.length).toBe(2);
     expect(r.attached[0]).toBe(fresh);
+    expect(r.refused).toBeUndefined();
   });
 });
 
