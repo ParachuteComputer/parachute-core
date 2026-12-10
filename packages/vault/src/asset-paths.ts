@@ -1,0 +1,95 @@
+/**
+ * Attachment files on disk: where a stored path may point, which paths a caller may attach, and how a file
+ * nobody references any more goes (T-684 Phase 0).
+ *
+ * Every place that turns an attachment's stored `path` into a file under the vault's assets folder goes through
+ * {@link confineAssetPath}. It requires the resolved file to sit strictly inside the folder: `root + sep` as the
+ * prefix, as export-tar.ts does, so a sibling folder whose name starts with the root's (`assets-evil` next to
+ * `assets`) is outside.
+ */
+
+import { existsSync, statSync, unlinkSync } from "fs";
+import { join, resolve, sep } from "path";
+import type { Note, Store } from "../core/src/types.ts";
+
+/** How long an uploaded file may wait for its first attachment row: one hour (T-684 0.1). */
+export const FRESH_UPLOAD_WINDOW_MS = 60 * 60 * 1000;
+
+/** Clock skew allowed for an upload stamped a little in the future. */
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+/**
+ * The path every upload writer makes: `<YYYY-MM-DD>/<ms>-<uuid><ext>` (REST `/storage/upload`, ticket spends,
+ * `add-attachment`, a webhook's synthesized audio). The extension can't hold a slash.
+ */
+const UPLOAD_PATH = /^\d{4}-\d{2}-\d{2}\/(\d{13})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[^/]*$/;
+
+/** The absolute file for a stored attachment path, or null when it would land outside the assets folder. */
+export function confineAssetPath(assetsRoot: string, relPath: string): string | null {
+  const root = resolve(assetsRoot);
+  // join, not resolve, for the stored path: a leading slash stays under the root, as every reader has treated it.
+  const file = resolve(join(root, relPath));
+  if (!file.startsWith(root + sep)) return null;
+  return file;
+}
+
+/** Whether `relPath` has the upload writers' shape and was written within {@link FRESH_UPLOAD_WINDOW_MS}. */
+export function isFreshUploadPath(relPath: string, now = Date.now()): boolean {
+  const m = UPLOAD_PATH.exec(relPath);
+  if (!m) return false;
+  const writtenAt = Number(m[1]);
+  return writtenAt >= now - FRESH_UPLOAD_WINDOW_MS && writtenAt <= now + FUTURE_SKEW_MS;
+}
+
+/**
+ * Whether a caller may attach the file at `relPath` (T-684 0.1). An attachment row makes a file readable to
+ * whoever can see the record it hangs on (`GET /api/storage` serves a file when one owning record is visible), so:
+ *
+ * - a path some record already owns may be attached only by a caller who can see one of those records;
+ * - a path nobody owns may be attached only while it is a fresh upload (the shape above, at most an hour old)
+ *   that exists as a file inside the assets folder. An older unowned file (a deleted record's, or one an old
+ *   client linked from a body without a row) stays unattachable.
+ *
+ * Refusals don't say which rule failed, so a caller learns nothing about files it can't see.
+ */
+export async function mayAttachPath(
+  store: Store,
+  assetsRoot: string,
+  relPath: string,
+  ownerVisible: (note: Note) => boolean | Promise<boolean>,
+  now = Date.now(),
+): Promise<boolean> {
+  if (typeof relPath !== "string" || relPath === "") return false;
+  const owners = await store.getAttachmentsByPath(relPath);
+  if (owners.length > 0) {
+    for (const att of owners) {
+      const note = await store.getNote(att.noteId);
+      if (note && (await ownerVisible(note))) return true;
+    }
+    return false;
+  }
+  if (!isFreshUploadPath(relPath, now)) return false;
+  const file = confineAssetPath(assetsRoot, relPath);
+  if (!file || !existsSync(file)) return false;
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove an attachment file the store says no row references any more (T-684 0.2). Stays inside the assets folder;
+ * a file already gone is fine. Returns whether a file was removed.
+ */
+export function removeAssetFile(assetsRoot: string, relPath: string): boolean {
+  const file = confineAssetPath(assetsRoot, relPath);
+  if (!file) return false;
+  try {
+    unlinkSync(file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    throw err;
+  }
+}

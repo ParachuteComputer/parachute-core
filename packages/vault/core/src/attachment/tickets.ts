@@ -35,6 +35,11 @@ export interface AttachmentTicket {
   expiresAt: number;
   mimeType?: string;
   sizeBytes?: number;
+  /**
+   * Upload only, T-684 0.4: the cap for an upload minted without a declared size (`MAX_TICKET_UPLOAD_BYTES`). The
+   * spend holds the upload to `sizeBytes` when declared, else to this; a ticket with neither takes nothing.
+   */
+  maxBytes?: number;
   /** Upload only. */
   noteId?: string;
   filename?: string;

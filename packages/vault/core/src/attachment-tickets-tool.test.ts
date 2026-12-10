@@ -135,7 +135,7 @@ describe("request-attachment-upload — mint", () => {
     expect(provider.tickets.get(ticketId)!.transcribe).toBe(true);
   });
 
-  test("missing note / filename / size_bytes → missing_required_field with how_to", async () => {
+  test("missing note / filename → missing_required_field with how_to; a malformed size_bytes → invalid_query", async () => {
     const provider = new FakeTicketProvider();
     const tools = generateMcpTools(store, {
       attachmentTickets: { provider, vaultName: "v1", urlBase: "https://host/vault/v1" },
@@ -151,9 +151,24 @@ describe("request-attachment-upload — mint", () => {
     expect(e2.error_type).toBe("missing_required_field");
     expect(e2.field).toBe("filename");
 
-    const e3 = await expectToolError(tool, { note: "x", filename: "a.png" });
-    expect(e3.error_type).toBe("invalid_query");
-    expect(e3.field).toBe("size_bytes");
+    for (const bad of [0, -1, "10", Number.NaN]) {
+      const e3 = await expectToolError(tool, { note: "x", filename: "a.png", size_bytes: bad });
+      expect(e3.error_type).toBe("invalid_query");
+      expect(e3.field).toBe("size_bytes");
+    }
+  });
+
+  test("T-684 0.4: size_bytes left out mints a ticket held to the 100 MiB cap", async () => {
+    const note = await store.createNote("# T\n", { path: "no-size" });
+    const provider = new FakeTicketProvider();
+    const tools = generateMcpTools(store, {
+      attachmentTickets: { provider, vaultName: "v1", urlBase: "https://host/vault/v1" },
+    });
+    const result = await callTool(findTool(tools, "request-attachment-upload"), { note: note.id, filename: "a.png" }) as any;
+    expect(result.max_bytes).toBe(MAX_TICKET_UPLOAD_BYTES);
+    const ticket = provider.tickets.get(result.url.split("/tickets/")[1] as string)!;
+    expect(ticket.sizeBytes).toBeUndefined();
+    expect(ticket.maxBytes).toBe(MAX_TICKET_UPLOAD_BYTES);
   });
 
   test("size_bytes over the 100 MiB cap → file_too_large with limit/got/how_to", async () => {

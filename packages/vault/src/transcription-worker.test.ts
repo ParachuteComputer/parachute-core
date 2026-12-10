@@ -479,6 +479,24 @@ describe("transcription worker", () => {
     expect(att.metadata?.transcript).toBe("t");
   });
 
+  test("retention keeps the audio while another record still attaches the same file (T-684 0.2)", async () => {
+    await store.createNote("s", { id: "rs1", metadata: { transcribe_stub: true } });
+    await store.createNote("other", { id: "rs2" });
+    const full = seedAudio("memos/rs.webm");
+    await store.addAttachment("rs1", "memos/rs.webm", "audio/webm", { transcribe_status: "pending" });
+    await store.addAttachment("rs2", "memos/rs.webm", "audio/webm");
+
+    const worker = makeWorker({ fetchImpl: mkFetchMock([{ text: "t" }]), retention: "until_transcribed" });
+    try {
+      await worker.tick();
+    } finally {
+      await worker.stop();
+    }
+
+    expect((await store.getAttachments("rs1"))[0]!.metadata?.transcribe_status).toBe("done");
+    expect(existsSync(full)).toBe(true);
+  });
+
   test("retention=never unlinks the audio file after success", async () => {
     await store.createNote("s", { id: "rn1", metadata: { transcribe_stub: true } });
     const full = seedAudio("memos/rn1.webm");

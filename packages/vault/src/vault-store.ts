@@ -6,7 +6,9 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { readVaultConfig, vaultDbPath, vaultConfigPath } from "./config.ts";
+import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath } from "./config.ts";
+import { removeAssetFile } from "./asset-paths.ts";
+import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
 import type { Store } from "../core/src/types.ts";
@@ -188,6 +190,10 @@ export function getVaultStore(name: string): SqliteStore {
       hooks: defaultHookRegistry,
       embeddingProvider,
       embeddingDisabledReason: embeddingProvider ? undefined : EMBEDDINGS_DISABLED_REASON,
+      // T-684 0.2: an attachment file goes when the last row referencing it does (a record's delete included).
+      releaseAttachmentFile: (path) => {
+        if (removeAssetFile(assetsDir(name), path)) invalidateUsageCache(name);
+      },
     });
     stores.set(name, store);
     const ino = vaultIdentity(name);

@@ -546,8 +546,12 @@ export interface Store {
    */
   /** `checkpoint`: awaited every few hundred notes (cloud import chunking; see ImportEngineOptions.checkpoint). */
   syncAllWikilinks(opts?: { checkpoint?: () => Promise<void> }): Promise<{ synced: number; totalAdded: number; totalRemoved: number }>;
-  /** vault#524: deletion captures a tombstone unless a blow-away import opts out. */
-  deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
+  /**
+   * vault#524: deletion captures a tombstone unless a blow-away import opts out. T-684: the record's attachment files
+   * no other row references are released to the door after the commit, unless `keepAttachmentFiles` (the blow-away
+   * import, which restores rows to the same paths).
+   */
+  deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; keepAttachmentFiles?: boolean; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding }): Promise<void>;
   listNoteVersions(id: string, opts?: { limit?: number; offset?: number }): Promise<VersionRow[]>;
   getNoteVersion(id: string, versionIx: number): Promise<(VersionRow & { content: string | null }) | null>;
   restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: import("./store.js").BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean }): Promise<Note>;

@@ -281,8 +281,8 @@ describe("v5 and v18 against each state of the path indexes", () => {
 /** sha256 of SCHEMA_SQL as of SCHEMA_VERSION 32 with T-412 (idx_notes_path left out of it) and 0.9's `kind` on tags, 0.9.1's `via_kind` on revisions, 0.9.3's field values in search (notes_fts_source, notes_field_text, three-column notes_fts; its insert trigger clears a leftover field-text row). */
 const SCHEMA_SQL_HASH_AT_34 = "f294e588778d2fe7578c411a680191c189a8e289aa1f129fc69e11cf3c11335f";
 
-/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"). */
-const INIT_SCHEMA_HASH_AT_34 = "45a114d3ba5b6e803a337fba7136398462f3feab8cfe135999f118a8c11a8fcd";
+/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
+const INIT_SCHEMA_HASH_AT_34 = "dcf06357d8be440adb632c7763f3f51f0bee1a7f5539e44557c7df9fa61f97b0";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a

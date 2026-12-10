@@ -2843,7 +2843,7 @@ async function importVaultReplay(
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
       if (batch.length === 0) break;
       for (const note of batch) {
-        await store.deleteNote(note.id, { captureHistory: false, skillAuthority: "owner-below-door", standing: belowDoorStanding });
+        await store.deleteNote(note.id, { captureHistory: false, keepAttachmentFiles: true, skillAuthority: "owner-below-door", standing: belowDoorStanding });
         stats.notes_wiped++;
       }
       if (opts.checkpoint) await opts.checkpoint();

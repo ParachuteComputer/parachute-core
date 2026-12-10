@@ -15,10 +15,10 @@
  */
 
 import { existsSync, statSync } from "fs";
-import { join, normalize } from "path";
 import type { Attachment } from "../core/src/types.ts";
 import type { AttachmentBytesProvider } from "../core/src/attachment/bytes-provider.ts";
 import { assetsDir } from "./config.ts";
+import { confineAssetPath } from "./asset-paths.ts";
 import { transcriptPathFor } from "./transcript-note.ts";
 import { getVaultStore } from "./vault-store.ts";
 
@@ -32,10 +32,7 @@ import { getVaultStore } from "./vault-store.ts";
  * "file doesn't exist" by every caller here).
  */
 function resolveConfinedPath(vaultName: string, attachment: Attachment): string | null {
-  const assets = assetsDir(vaultName);
-  const filePath = normalize(join(assets, attachment.path));
-  if (!filePath.startsWith(normalize(assets))) return null;
-  return filePath;
+  return confineAssetPath(assetsDir(vaultName), attachment.path);
 }
 
 class FsAttachmentBytesProvider implements AttachmentBytesProvider {

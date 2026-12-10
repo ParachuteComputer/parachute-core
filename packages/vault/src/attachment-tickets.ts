@@ -18,11 +18,12 @@
 
 import { getGrant, grantState } from "../core/src/grants.ts";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSync } from "fs";
-import { join, normalize } from "path";
+import { join } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
 import type { AttachmentTicket, AttachmentTicketProvider } from "../core/src/attachment/tickets.ts";
 import { sanitizeAttachmentExtension, contentTypeForAttachmentPath } from "../core/src/attachment/policy.ts";
 import { assetsDir, readVaultConfig } from "./config.ts";
+import { confineAssetPath } from "./asset-paths.ts";
 import {
   NO_PROVIDER_ERROR,
   noProviderErrorFor,
@@ -241,9 +242,10 @@ async function handleUploadSpend(
 
   // Declared size at mint IS the enforced cap here — tighter than the flat
   // REST ceiling, per the ticket's own promise (`max_bytes` in the mint
-  // response). A ticket somehow minted with no declared size fails closed
-  // (0 bytes allowed) rather than falling back to the flat 100 MiB cap.
-  const declaredMax = ticket.sizeBytes ?? 0;
+  // response). A mint that declared no size (T-684 0.4) carries `maxBytes`,
+  // the flat 100 MiB cap; the attachment then records the size that arrived.
+  // A ticket with neither fails closed (0 bytes allowed).
+  const declaredMax = ticket.sizeBytes ?? ticket.maxBytes ?? 0;
 
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader) {
@@ -251,7 +253,7 @@ async function handleUploadSpend(
     if (Number.isFinite(declared) && declared > declaredMax) {
       return json(
         {
-          error: `Upload exceeds the ticket's declared size (${declaredMax} bytes)`,
+          error: `Upload exceeds the ticket's ${ticket.sizeBytes !== undefined ? "declared size" : "upload limit"} (${declaredMax} bytes)`,
           error_type: "file_too_large",
           limit: declaredMax,
           got: declared,
@@ -266,7 +268,7 @@ async function handleUploadSpend(
   if (buffer.length > declaredMax) {
     return json(
       {
-        error: `Upload exceeds the ticket's declared size (${declaredMax} bytes)`,
+        error: `Upload exceeds the ticket's ${ticket.sizeBytes !== undefined ? "declared size" : "upload limit"} (${declaredMax} bytes)`,
         error_type: "file_too_large",
         limit: declaredMax,
         got: buffer.length,
@@ -307,9 +309,8 @@ async function handleDownloadSpend(
   if (!attachment) return ticketNotFound();
   if (!(await ticketNoteInScope(store, ticket, attachment.noteId))) return ticketNotFound();
 
-  const assets = assetsDir(vaultName);
-  const filePath = normalize(join(assets, attachment.path));
-  if (!filePath.startsWith(normalize(assets)) || !existsSync(filePath)) {
+  const filePath = confineAssetPath(assetsDir(vaultName), attachment.path);
+  if (!filePath || !existsSync(filePath)) {
     return json(
       {
         error: "Not found",

@@ -616,13 +616,15 @@ async function readImageAttachment(
 }
 
 /**
- * Audio/video branch: never bytes. Returns a transcript pointer built
- * entirely from metadata the transcription pipeline already stamps
- * (`attachment.metadata.transcribe_status`) plus the provider's OPTIONAL
- * sibling-note resolution — no bytes are read or even stat'd.
+ * Audio/video branch: never bytes. A finished transcription (`transcribe_status: "done"`, the transcript the worker
+ * records on the attachment row's `metadata.transcript`) comes back as `content`, windowed exactly as a text
+ * attachment is (T-684 0.4), with the pointers beside it: `note_id` (the owning note) and the provider's OPTIONAL
+ * sibling transcript note. Pending or failed: the status, its error, and `content: null`. No bytes are read or
+ * stat'd.
  */
-async function readAudioPointer(
+async function readAudioTranscript(
   attachment: Attachment,
+  params: Record<string, unknown>,
   provider: AttachmentBytesProvider,
 ): Promise<Record<string, unknown>> {
   const meta = attachment.metadata as Record<string, unknown> | undefined;
@@ -634,6 +636,8 @@ async function readAudioPointer(
         "re-attach with transcribe: true to get a transcript, or mint a download ticket with request-attachment-download to process the bytes locally",
     });
   }
+  // Checked before anything is read, as for a text attachment: a bad window is refused whatever the status.
+  const range = parseAttachmentContentRange(params.content_offset, params.content_length);
   const result: Record<string, unknown> = {
     attachment_id: attachment.id,
     transcribe_status: transcribeStatus,
@@ -643,7 +647,23 @@ async function readAudioPointer(
     const transcriptNote = await provider.resolveTranscriptNote(attachment);
     if (transcriptNote) result.transcript_note = transcriptNote;
   }
-  return result;
+  const transcript = typeof meta?.transcript === "string" ? meta.transcript : null;
+  if (transcribeStatus !== "done" || transcript === null) {
+    if (typeof meta?.transcribe_error === "string") result.transcribe_error = meta.transcribe_error;
+    result.content = null;
+    result.hint = transcribeStatus === "pending"
+      ? "the transcript isn't ready yet; read this attachment again later"
+      : transcribeStatus === "failed"
+        ? "transcription failed (see transcribe_error); the audio itself can still be fetched with request-attachment-download"
+        : "no transcript text is recorded on this attachment";
+    return result;
+  }
+  const bytes = new TextEncoder().encode(transcript);
+  const total = bytes.length;
+  const rawStart = Math.max(0, range.offset - 3);
+  const rawEnd = Math.min(total, range.offset + range.length + 1);
+  const raw = range.offset >= total ? new Uint8Array(0) : bytes.subarray(rawStart, rawEnd);
+  return { ...result, ...alignByteWindow(raw, rawStart, range, total) };
 }
 
 // ---------------------------------------------------------------------------
@@ -3815,15 +3835,16 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               how_to: "pass the original filename you're about to upload",
             });
           }
-          const sizeBytes = params.size_bytes;
-          if (typeof sizeBytes !== "number" || !Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+          // T-684 0.4: `size_bytes` is optional. Declared, it is the upload's cap; left out, the REST ceiling is.
+          const sizeBytes = params.size_bytes === undefined || params.size_bytes === null ? undefined : params.size_bytes;
+          if (sizeBytes !== undefined && (typeof sizeBytes !== "number" || !Number.isFinite(sizeBytes) || sizeBytes <= 0)) {
             throw structuredError("`size_bytes` must be a positive number", {
               error_type: "invalid_query",
               field: "size_bytes",
-              how_to: "pass the exact byte length of the file you're about to upload",
+              how_to: "pass the byte length of the file you're about to upload, or leave size_bytes out",
             });
           }
-          if (sizeBytes > MAX_TICKET_UPLOAD_BYTES) {
+          if (sizeBytes !== undefined && sizeBytes > MAX_TICKET_UPLOAD_BYTES) {
             throw structuredError(
               `size_bytes (${sizeBytes}) exceeds the ${MAX_TICKET_UPLOAD_BYTES} byte (100 MiB) upload cap`,
               {
@@ -3870,7 +3891,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
 
           const now = Date.now();
-          const expiresAt = now + computeTicketTtlMs(sizeBytes);
+          const expiresAt = now + computeTicketTtlMs(sizeBytes ?? MAX_TICKET_UPLOAD_BYTES);
           const id = generateTicketId();
           const ticket: AttachmentTicket = {
             id,
@@ -3881,7 +3902,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             noteId: note.id,
             filename,
             mimeType,
-            sizeBytes,
+            ...(sizeBytes !== undefined ? { sizeBytes } : { maxBytes: MAX_TICKET_UPLOAD_BYTES }),
             transcribe: params.transcribe === true,
             ...(validSegment ? { segmentIndex: segIdx } : {}),
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
@@ -3897,7 +3918,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             url,
             headers: { "content-type": mimeType },
             expires_at: new Date(expiresAt).toISOString(),
-            max_bytes: sizeBytes,
+            max_bytes: sizeBytes ?? MAX_TICKET_UPLOAD_BYTES,
             curl_example: `curl -X PUT -H 'content-type: ${mimeType}' --data-binary @${filename} '${url}'`,
           };
         },
@@ -4126,7 +4147,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           return out;
         }
         if (isAudioOrVideoMime(mimeType)) {
-          const out = await readAudioPointer(attachment, bytesSeam.provider);
+          const out = await readAudioTranscript(attachment, params, bytesSeam.provider);
           await verifyAfterRead();
           return out;
         }

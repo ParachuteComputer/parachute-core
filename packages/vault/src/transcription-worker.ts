@@ -52,13 +52,13 @@
  */
 
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/providers/transcribe-cpp.ts";
-import { join, normalize } from "path";
-import { existsSync, readFileSync, unlinkSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
 import { upsertTranscriptNote } from "./transcript-note.ts";
+import { confineAssetPath, removeAssetFile } from "./asset-paths.ts";
 import {
   TranscriptionError,
   type TranscriptionProvider,
@@ -541,8 +541,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     }
 
     const assetsRoot = opts.resolveAssetsDir(vault);
-    const filePath = normalize(join(assetsRoot, attachment.path));
-    if (!filePath.startsWith(normalize(assetsRoot)) || !existsSync(filePath)) {
+    const filePath = confineAssetPath(assetsRoot, attachment.path);
+    if (!filePath || !existsSync(filePath)) {
       // Audio gone — nothing to transcribe. Mark failed so we don't loop.
       await store.setAttachmentMetadata(attachment.id, {
         ...meta,
@@ -621,7 +621,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         // failure. The user opted in to "I don't want the audio kept around
         // regardless of outcome" — honor it.
         if (retentionFor(vault) === "never") {
-          unlinkIfSafe(filePath, assetsRoot, logger);
+          await releaseRetainedAudio(store, attachment, assetsRoot, logger);
         }
         return;
       }
@@ -738,21 +738,26 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // addressable. "until_transcribed" and "never" both unlink on success.
     const retention = retentionFor(vault);
     if (retention === "until_transcribed" || retention === "never") {
-      unlinkIfSafe(filePath, assetsRoot, logger);
+      await releaseRetainedAudio(store, attachment, assetsRoot, logger);
     }
   }
 
-  function unlinkIfSafe(
-    filePath: string,
+  /**
+   * Retention drops the audio but keeps this row, so its transcript stays addressable. The file goes only when no
+   * other attachment row references the same path (T-684 0.2): another record that attached it keeps its bytes.
+   */
+  async function releaseRetainedAudio(
+    store: Store,
+    attachment: Attachment,
     assetsRoot: string,
     logger: { error: (...args: unknown[]) => void },
-  ): void {
+  ): Promise<void> {
     try {
-      if (filePath.startsWith(normalize(assetsRoot)) && existsSync(filePath)) {
-        unlinkSync(filePath);
-      }
+      const others = (await store.getAttachmentsByPath(attachment.path)).filter((a) => a.id !== attachment.id);
+      if (others.length > 0) return;
+      removeAssetFile(assetsRoot, attachment.path);
     } catch (err) {
-      logger.error(`[transcribe] retention unlink failed for ${filePath}:`, err);
+      logger.error(`[transcribe] retention unlink failed for ${attachment.path}:`, err);
     }
   }
 

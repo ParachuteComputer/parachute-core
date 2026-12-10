@@ -211,12 +211,21 @@ export class BunSqliteStore implements Store {
    */
   public onNotification?: NotificationOutbox;
 
+  /**
+   * T-684 0.2 file seam: called after a delete commits, once for each attachment path that no attachment row
+   * references any more (a record's permanent delete, its erase, a notification's purge, or removing one
+   * attachment). The door removes the bytes: bun unlinks the file under the vault's assets folder. Core never
+   * touches files itself. A throw is logged, never undoes the delete. Unset: the bytes stay, as before.
+   */
+  public releaseAttachmentFile?: (path: string) => void;
+
   constructor(
     public readonly db: Database,
-    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string; onNotification?: NotificationOutbox },
+    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string; onNotification?: NotificationOutbox; releaseAttachmentFile?: (path: string) => void },
   ) {
     initSchema(db);
     this.onNotification = opts?.onNotification;
+    this.releaseAttachmentFile = opts?.releaseAttachmentFile;
     this.historyPolicy = resolveHistoryPolicy(opts?.history);
     this.hooks = opts?.hooks ?? new HookRegistry();
     this.embeddingProvider = opts?.embeddingProvider;
@@ -1546,7 +1555,7 @@ export class BunSqliteStore implements Store {
     return { deleted: existing !== null, ...erased };
   }
 
-  async deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+  async deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; keepAttachmentFiles?: boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, id);
     this.transaction(() => {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill");
@@ -1657,7 +1666,13 @@ export class BunSqliteStore implements Store {
   }
 
   /** deleteNote's writes, for one transaction (forgetNote shares them). */
-  private deleteNoteRows(id: string, existing: Note | null, opts?: { actor?: string | null; via?: string | null; captureHistory?: boolean }): void {
+  private deleteNoteRows(id: string, existing: Note | null, opts?: { actor?: string | null; via?: string | null; captureHistory?: boolean; keepAttachmentFiles?: boolean }): void {
+    // T-684 0.2: the record's attachment rows go with it (ON DELETE CASCADE); its files go too once the delete has
+    // committed and no other row references them. A blow-away import keeps them: it restores rows to the same paths.
+    const attachmentPaths = opts?.keepAttachmentFiles
+      ? []
+      : (this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(id) as { path: string }[]).map((r) => r.path);
+    if (attachmentPaths.length > 0) afterCommit(this.db, () => this.releaseUnreferencedFiles(attachmentPaths));
     requeueInboundWikilinksForDelete(this.db, id);
     // vault#581 — the deleted note's resolution keys, captured BEFORE the row
     // goes away and swept AFTER, so a `[[Dup]]` that was ambiguous only
@@ -1672,6 +1687,24 @@ export class BunSqliteStore implements Store {
     noteOps.deleteNote(this.db, id);
     refreshAmbiguousLinks(this.db, ambiguityKeys);
     refreshCompactState(this.db, id);
+  }
+
+  /**
+   * T-684 0.2: hand each path no attachment row references any more to the door's {@link releaseAttachmentFile}.
+   * Runs after the commit, so a delete that rolls back releases nothing and a path another row still holds stays.
+   */
+  private releaseUnreferencedFiles(paths: Iterable<string>): void {
+    const release = this.releaseAttachmentFile;
+    if (!release) return;
+    const stillReferenced = this.db.prepare("SELECT 1 FROM attachments WHERE path = ? LIMIT 1");
+    for (const path of new Set(paths)) {
+      if (stillReferenced.get(path)) continue;
+      try {
+        release(path);
+      } catch (err) {
+        console.warn(`[vault] could not remove attachment file ${path}:`, err);
+      }
+    }
   }
 
   /** What follows a delete's commit: config caches and the `deleted` hook. */
@@ -2737,6 +2770,8 @@ export class BunSqliteStore implements Store {
       { id: attachmentId, noteId, path: row.path },
       this,
     );
+    // T-684 0.2: the file goes with its last row (the door's releaseAttachmentFile; was an unlink in the REST route).
+    if (!other) afterCommit(this.db, () => this.releaseUnreferencedFiles([row.path]));
 
     return { deleted: true, path: row.path, orphaned: !other };
   }

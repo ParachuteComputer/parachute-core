@@ -789,7 +789,8 @@ export function unnumberedStepsDone(db: Database): boolean {
     (!hasTable(db, "note_versions") || hasColumn(db, "note_versions", "via_kind")) && // ensureRevisionKeyKind (0.9.1)
     (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "fields")) && // ensureFtsFields (0.9.3)
     (!hasTable(db, "notes") || ftsInsertTriggerIsCurrent(db)) && // ensureFtsInsertTrigger (0.9.3)
-    hasTable(db, "key_names") // ensureKeyNames (T-476 picks)
+    hasTable(db, "key_names") && // ensureKeyNames (T-476 picks)
+    (!hasTable(db, "attachments") || hasIndex(db, "idx_attachments_path")) // ensureAttachmentsPathIndex (T-684)
   );
 }
 
@@ -815,6 +816,7 @@ export function initSchema(db: Database): void {
       ensureFtsFields(db);
       ensureFtsInsertTrigger(db);
       ensureKeyNames(db);
+      ensureAttachmentsPathIndex(db);
       ensureBuiltinTypes(db);
     }
     rebuildIndexes(db);
@@ -984,6 +986,8 @@ export function initSchema(db: Database): void {
   ensureFtsInsertTrigger(db);
   // Each key's plain name and kind, for "who wrote it" (T-476 picks, key-names.ts).
   ensureKeyNames(db);
+  // Attachment rows by path: the storage gate, the attach check and file release look a path up (T-684).
+  ensureAttachmentsPathIndex(db);
   // v34 (T-643): split types & record_types from tags, register 15 built-in parachute/* types, reshape platform records.
   migrateToV34(db, preExistingNotes || preExistingTags);
 
@@ -2382,6 +2386,17 @@ function ensurePathNocaseIndex(db: Database): void {
     db.exec("DROP INDEX IF EXISTS idx_notes_path");
     db.exec("CREATE INDEX IF NOT EXISTS idx_notes_path_nocase ON notes(path COLLATE NOCASE) WHERE path IS NOT NULL");
   });
+}
+
+/**
+ * Index attachment rows by `path` (T-684 0.5). The byte-serve scope gate, the attach check and the file release after
+ * a delete each ask which rows hold a path; without this every ask read every attachment row. Not unique: one file
+ * may hang on several records. Deliberately NOT a SCHEMA_VERSION bump, as ensurePathNocaseIndex: an extra index
+ * changes nothing an older engine reads or writes. initSchema's fast path checks for it.
+ */
+function ensureAttachmentsPathIndex(db: Database): void {
+  if (!hasTable(db, "attachments")) return;
+  db.exec("CREATE INDEX IF NOT EXISTS idx_attachments_path ON attachments(path)");
 }
 
 /**
