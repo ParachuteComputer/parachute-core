@@ -55,7 +55,7 @@ const LINKS = {
   items: obj(
     {
       target: str("Note path or id"),
-      relationship: str("Kebab-case verb from this note (mentors, part-of); reuse ones in use"),
+      relationship: str("Kebab-case verb from this note (mentors, part-of); names in use fit best"),
       metadata: { type: "object", description: "The link's own facts (since, role)" },
     },
     ["target", "relationship"],

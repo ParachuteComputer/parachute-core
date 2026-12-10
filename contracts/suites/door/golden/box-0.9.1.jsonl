@@ -168,7 +168,7 @@
 {"key":"mcp/admin.tool.create-note.words","value":"41afe0fc9277e180"}
 {"key":"mcp/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"mcp/admin.tool.create-record.present","value":true}
-{"key":"mcp/admin.tool.create-record.schema","value":"e78f9cc523ebf23b"}
+{"key":"mcp/admin.tool.create-record.schema","value":"40e189f570551fca"}
 {"key":"mcp/admin.tool.create-record.words","value":"38d742c4f4926650"}
 {"key":"mcp/admin.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
 {"key":"mcp/admin.tool.delete-note.present","value":true}
@@ -377,7 +377,7 @@
 {"key":"mcp/write.tool.create-note.words","value":"41afe0fc9277e180"}
 {"key":"mcp/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"mcp/write.tool.create-record.present","value":true}
-{"key":"mcp/write.tool.create-record.schema","value":"e78f9cc523ebf23b"}
+{"key":"mcp/write.tool.create-record.schema","value":"40e189f570551fca"}
 {"key":"mcp/write.tool.create-record.words","value":"38d742c4f4926650"}
 {"key":"mcp/write.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
 {"key":"mcp/write.tool.delete-note.present","value":true}
