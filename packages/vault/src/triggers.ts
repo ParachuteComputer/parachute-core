@@ -512,7 +512,11 @@ export function registerTriggers(
                 continue;
               }
               // `file_released` is the store's own mark (audio retention let the file go); an answer can't set it.
-              const { file_released: _released, ...meta } = (att.meta ?? {}) as Record<string, unknown>;
+              let meta = att.meta;
+              if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+                const { file_released: _released, ...rest } = meta as Record<string, unknown>;
+                meta = rest;
+              }
               await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, { skillAuthority: "caller-may-not" });
             }
           }

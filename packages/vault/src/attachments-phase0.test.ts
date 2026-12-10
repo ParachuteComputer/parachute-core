@@ -11,7 +11,7 @@
  * Test data is made up.
  */
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
@@ -255,6 +255,25 @@ describe("0.2 a record's permanent delete removes its files", () => {
     expect(existsSync(a.file)).toBe(true);
     await call(admin, `/api/notes/${b}`, { method: "DELETE" });
     expect(existsSync(a.file)).toBe(false);
+  });
+
+  test("a spelling with a trailing /. or through a symlink still holds the file", async () => {
+    const store = getVaultStore(V);
+    for (const [i, spell] of [
+      (rel: string) => `${rel}/.`,
+      (rel: string) => {
+        // A link in the assets folder to the same file: another string, the same file on disk.
+        const link = `${dirname(rel)}/link-${rel.split("/").pop()}`;
+        symlinkSync(join(assetsDir(V), rel), join(assetsDir(V), link));
+        return link;
+      },
+    ].entries()) {
+      const a = await withFile(admin, `t684/spell-${i}-a`, ["work"], "made up spelling");
+      const b = await note(admin, `t684/spell-${i}-b`, ["work"]);
+      await store.addAttachment(b, spell(a.rel), "text/plain", undefined, { skillAuthority: "caller-may" });
+      await call(admin, `/api/notes/${a.id}`, { method: "DELETE" });
+      expect(existsSync(a.file)).toBe(true);
+    }
   });
 
   test("a file on disk no record owns is left alone", async () => {

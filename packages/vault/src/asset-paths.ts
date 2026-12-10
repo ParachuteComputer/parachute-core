@@ -102,16 +102,25 @@ export async function mayAttachPath(
  */
 export function releaseAssetIfUnheld(db: Database, assetsRoot: string, relPath: string, exceptId?: string): boolean {
   const target = confineAssetPath(assetsRoot, relPath);
-  if (!target) return false;
-  // Every spelling ends in the file's name; LIKE narrows the rows to those, then each is resolved and compared.
-  const like = `%${basename(target).replace(/[\\%_]/g, (c) => `\\${c}`)}`;
+  const held = target ? statSync(target, { throwIfNoEntry: false }) : undefined;
+  if (!target || !held) return false;
+  // Every spelling names the file (`a.png`, `a.png/.`, and `A.PNG` too, as SQLite's LIKE ignores ASCII case); LIKE
+  // narrows the rows to those, then each is resolved and compared by the file it reaches on disk.
+  const like = `%${basename(target).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   const rows = db.prepare("SELECT id, path, metadata FROM attachments WHERE path LIKE ? ESCAPE '\\'").all(like) as {
     id: string;
     path: string;
     metadata: string | null;
   }[];
   for (const row of rows) {
-    if (row.id === exceptId || confineAssetPath(assetsRoot, row.path) !== target) continue;
+    if (row.id === exceptId) continue;
+    const file = confineAssetPath(assetsRoot, row.path);
+    if (!file) continue;
+    if (file !== target) {
+      // A case-insensitive disk (macOS) or a symlinked spelling reaches the same file under another string.
+      const st = statSync(file, { throwIfNoEntry: false });
+      if (!st || st.ino !== held.ino || st.dev !== held.dev) continue;
+    }
     let released = false;
     try {
       released = JSON.parse(row.metadata ?? "{}")?.file_released === true;
