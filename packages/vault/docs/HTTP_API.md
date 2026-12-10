@@ -2017,10 +2017,29 @@ line" in the README.
 - `400 invalid_extension` — extension validation failed.
 
 #### `DELETE /vault/{name}/api/notes/{idOrPath}` — `vault:write`
-Returns `{deleted: true, id}`.
+Returns `{deleted: true, id}`. The note's attachment rows go with it, and each attachment file no other attachment row
+still references is removed from the vault's assets folder (T-684). A file on disk that no row ever owned (one an old
+client linked from a body without attaching it) is never touched. A replace import (`--replace`) keeps the files, since
+it restores rows to the same paths.
 
 #### `POST /vault/{name}/api/notes/{idOrPath}/attachments` — `vault:write`
-Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean}`.
+Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, "original_name"?: string,
+"size"?: number, "width"?: number, "height"?: number, "duration_ms"?: number}`.
+
+What the file is goes on the attachment's `metadata`, with the same keys an upload ticket records (T-684):
+`original_name` (or send it as `name`), `size` (the file's own size when it is in the assets folder, else the one sent),
+`width` and `height` (whole numbers above 0) and `duration_ms` (from 0). A value of the wrong kind is left out; the
+attach still succeeds.
+
+Which `path` may be attached (T-684):
+- A path that would leave the assets folder (`../x`) is `400 invalid_path`, for every key.
+- A key held to a tag scope (or a skills pin) may attach a path only when it could already read that file: a record it
+  sees has it attached, or it is a fresh upload, meaning the shape `POST /storage/upload` returns
+  (`<YYYY-MM-DD>/<ms>-<uuid><ext>`), written within the last hour and on disk. Anything else is `404 not_found`, the
+  answer a missing note gets, so the refusal tells nothing about a file the key can't see. Without this, a scoped key
+  that learned a hidden note's file path could attach it to a note it sees and then read the bytes.
+- An unscoped key reads every file already, so it may attach any path inside the assets folder, as a client that
+  attaches long after uploading does.
 
 There are **two transcription paths**; both feed the same worker but
 differ in how the transcript surface is materialized.
@@ -2080,7 +2099,7 @@ Returns `Attachment[]`.
 #### `DELETE /vault/{name}/api/notes/{idOrPath}/attachments/{attId}` — `vault:write`
 Returns `204 No Content`. The attachment record is removed and the
 underlying storage file is unlinked when no other attachment still
-references the same path (orphan-check). Returns `404` if the attachment
+references the same path (orphan-check; the same release a note's delete uses). Returns `404` if the attachment
 doesn't exist or belongs to a different note. Idempotent: a second delete
 of the same id returns `404`.
 
@@ -3004,7 +3023,9 @@ with a raw `400 Bad Request` + `Connection: close`. (App-level caps — the
 
 #### `GET /vault/{name}/api/storage/{date}/{filename}` — `vault:read`
 Serves the uploaded file bytes with the matching `Content-Type`. Path is
-sandboxed under the vault's assets dir; traversal attempts return `403`.
+sandboxed under the vault's assets dir; traversal attempts return `403`,
+including into a sibling folder whose name starts with the assets folder's
+(`assets-evil` beside `assets`): the file must be inside `assets/` itself.
 The `{date}/{filename}` slash may be sent either literally or
 `%2F`-encoded — both forms resolve to the same file. (Note the contrast
 with the single-note routes, which **require** `%2F` for a slash inside an
@@ -3049,7 +3070,9 @@ Spends a ticket minted by `request-attachment-upload`. `PUT` is what the
 mint response's `curl_example` advertises; `POST` is accepted too for
 runtimes/proxies that rewrite methods. Body is the raw file bytes. The
 ticket's declared `size_bytes` (set at mint time) is the enforced cap here
-— tighter than the flat 100MB REST `/storage/upload` ceiling — checked
+— tighter than the flat 100MB REST `/storage/upload` ceiling; a ticket
+minted without `size_bytes` (optional since T-684) is held to that 100MB
+ceiling, and the attachment records the size that arrived — checked
 against both the `Content-Length` header (when present) and the actual
 received body length; exceeding it is `413 file_too_large`. On success,
 writes the file under the vault's assets dir (same path convention as

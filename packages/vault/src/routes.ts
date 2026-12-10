@@ -122,7 +122,7 @@ import {
   tagVisibleInScope,
 } from "./tag-scope.ts";
 import { ParentCycleError, InvalidFieldDefaultError, InvalidFieldTypeError } from "../core/src/tag-schemas.ts";
-import { isSkillTags, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
+import { allowsSkillWrite, isSkillTags, skillAuthorityFromMay, skillRelabel, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
 import {
   buildSkillsSnapshot,
   computeSkillsRev,
@@ -3325,7 +3325,9 @@ async function handleNotesInner(
       // refusal says nothing about files it can't see. An unscoped key reads every file already (GET /api/storage),
       // so it keeps attaching any path, as old clients that attach long after uploading do.
       const attachRestricted = tagScope.raw !== null || Boolean(tagScope.skillsPin);
-      if (attachRestricted) {
+      // A skill the caller may not change refuses below with 403 skill_needs_admin, whatever the path (T-641 K0).
+      const skillRefusesFirst = !allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db));
+      if (attachRestricted && !skillRefusesFirst) {
         const allowed = attachAssets !== null && await mayAttachPath(store, attachAssets, body.path,
           (owner) => noteVisibleWithSkillsPin(db, owner, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
         if (!allowed) {

@@ -67,7 +67,7 @@
 {"key":"exit/file..parachute/types/exitfixture.yaml","value":"description: A made-up type for the exit contract\nfields:\n  due:\n    type: date\n  points:\n    indexed: true\n    type: integer\n  status:\n    enum:\n      - open\n      - done\n      - 'a:b'\n    strict: true\n    type: string\nname: exitfixture\n"}
 {"key":"exit/file.attachment","value":{"name":".parachute/attachments/<att>/<stored>.png","sha256":"a88873d7c64f89b94d073cababf05929ebac1bcea3df01c4dc44eebe22927e92"}}
 {"key":"exit/file.exit-fixture/plan.md","value":"---\ntypes:\n  - exitfixture\ntags:\n  - exit/nested-tag\ndone: false\ndue: 2027-02-03\nempty_text: ''\nmulti: \"line one\\nline two\"\nnested:\n  deep:\n    list:\n      - 1\n      - 2\n      - 3\n    'yes': true\npeople:\n  - address: mailto:sam@example.org\n    name: Sam\npoints: 5\nquote: it's \"quoted\"\nstatus: a:b\nurls:\n  - https://example.org/a\n  - plain\n  - http://example.org:8080/b?c=d#e\nparachute:\n  created_at: <time>\n  id: <id>\n  links:\n    - relationship: depends-on\n      target: <id>\n  path: exit-fixture/plan\n  updated_at: <time>\n---\n# Plan\n\nSee [[exit-fixture/target]] and [[exit-fixture/not-yet]].\n\nUmlauts stay: Grüße, 東京, 🪂.\n"}
-{"key":"exit/file.exit-fixture/target.md","value":"---\nparachute:\n  attachments:\n    - id: <id>\n      mime_type: image/png\n      path: <stored>.png\n  created_at: <time>\n  id: <id>\n  path: exit-fixture/target\n  updated_at: <time>\n---\nThe target.\n"}
+{"key":"exit/file.exit-fixture/target.md","value":"---\nparachute:\n  attachments:\n    - id: <id>\n      metadata:\n        size: 1032\n      mime_type: image/png\n      path: <stored>.png\n  created_at: <time>\n  id: <id>\n  path: exit-fixture/target\n  updated_at: <time>\n---\nThe target.\n"}
 {"key":"exit/file.pathless","value":{"name":"_unpathed/exit-fixture pathless note.md","text":"---\ntags:\n  - exit/nested-tag\nparachute:\n  created_at: <time>\n  id: <id>\n  updated_at: <time>\n---\nexit-fixture pathless note\n"}}
 {"key":"exit/file.vault.yaml.keys","value":["export_format_version","exported_at","name"]}
 {"key":"exit/http.headers","value":{"disposition":"attachment; filename=\"vault-<v>-<time>.tar\"","type":"application/x-tar"}}
@@ -78,8 +78,8 @@
 {"key":"files/add-attachment.refusal.too-large","value":{"field":"file.size","isError":true,"type":"inline_too_large"}}
 {"key":"files/add-attachment.result.shape","value":{"attachment":{"id":"string","mime_type":"string","path":"string","size":"number"},"record":"string"}}
 {"key":"files/add-attachment.schema","value":{"properties":{"file":{"properties":{"data":{"type":"string"},"digest":{"properties":{"algorithm":{"const":"sha-256"},"value":{"description":"base64url or hex","type":"string"}},"required":["algorithm","value"],"type":"object"},"id":{"type":"string"},"mimeType":{"type":"string"},"name":{"type":"string"},"size":{"type":"integer"}},"required":["id","mimeType","size","digest"],"type":"object"},"record":{"type":"string"},"transcribe":{"type":"boolean"}},"required":["record","file"],"type":"object"}}
-{"key":"files/attach.reply.shape","value":{"createdAt":"string","id":"string","mimeType":"string","noteId":"string","path":"string"}}
-{"key":"files/attachments.list.shape","value":[{"createdAt":"string","id":"string","mimeType":"string","noteId":"string","path":"string"}]}
+{"key":"files/attach.reply.shape","value":{"createdAt":"string","id":"string","metadata":{"size":"number"},"mimeType":"string","noteId":"string","path":"string"}}
+{"key":"files/attachments.list.shape","value":[{"createdAt":"string","id":"string","metadata":{"size":"number"},"mimeType":"string","noteId":"string","path":"string"}]}
 {"key":"files/detach.reply","value":{"shape":"null","status":204}}
 {"key":"files/download.headers","value":{"disposition":null,"nosniff":"nosniff","type":"image/png"}}
 {"key":"files/download.range","value":{"bytes":8,"status":206}}
@@ -161,7 +161,7 @@
 {"key":"mcp/admin.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
 {"key":"mcp/admin.tool.attachment-url.present","value":true}
 {"key":"mcp/admin.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
-{"key":"mcp/admin.tool.attachment-url.words","value":"ee8c7e50e951388b"}
+{"key":"mcp/admin.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
 {"key":"mcp/admin.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/admin.tool.create-note.present","value":true}
 {"key":"mcp/admin.tool.create-note.schema","value":"de54769232173731"}
@@ -233,7 +233,7 @@
 {"key":"mcp/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/admin.tool.read-attachment.present","value":true}
 {"key":"mcp/admin.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
-{"key":"mcp/admin.tool.read-attachment.words","value":"c034adf0cd5e438b"}
+{"key":"mcp/admin.tool.read-attachment.words","value":"aa81e6619cab6e33"}
 {"key":"mcp/admin.tool.rename-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Rename tag (deprecated)"}}
 {"key":"mcp/admin.tool.rename-tag.present","value":true}
 {"key":"mcp/admin.tool.rename-tag.schema","value":"c7668d8995009ba2"}
@@ -244,7 +244,7 @@
 {"key":"mcp/admin.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
 {"key":"mcp/admin.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Request attachment upload URL (deprecated)"}}
 {"key":"mcp/admin.tool.request-attachment-upload.present","value":true}
-{"key":"mcp/admin.tool.request-attachment-upload.schema","value":"3d376f61fa6b1f09"}
+{"key":"mcp/admin.tool.request-attachment-upload.schema","value":"5d8f20dc0daedccb"}
 {"key":"mcp/admin.tool.request-attachment-upload.words","value":"25fd34ae86ee8b1a"}
 {"key":"mcp/admin.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
 {"key":"mcp/admin.tool.update-note.present","value":true}
@@ -303,7 +303,7 @@
 {"key":"mcp/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Attachment upload/download URL"}}
 {"key":"mcp/read.tool.attachment-url.present","value":true}
 {"key":"mcp/read.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
-{"key":"mcp/read.tool.attachment-url.words","value":"ee8c7e50e951388b"}
+{"key":"mcp/read.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
 {"key":"mcp/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"mcp/read.tool.docs.present","value":true}
 {"key":"mcp/read.tool.docs.schema","value":"7e3411fe7a464e23"}
@@ -335,7 +335,7 @@
 {"key":"mcp/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/read.tool.read-attachment.present","value":true}
 {"key":"mcp/read.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
-{"key":"mcp/read.tool.read-attachment.words","value":"c034adf0cd5e438b"}
+{"key":"mcp/read.tool.read-attachment.words","value":"aa81e6619cab6e33"}
 {"key":"mcp/read.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
 {"key":"mcp/read.tool.request-attachment-download.present","value":true}
 {"key":"mcp/read.tool.request-attachment-download.schema","value":"159f5180c1009931"}
@@ -370,7 +370,7 @@
 {"key":"mcp/write.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
 {"key":"mcp/write.tool.attachment-url.present","value":true}
 {"key":"mcp/write.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
-{"key":"mcp/write.tool.attachment-url.words","value":"ee8c7e50e951388b"}
+{"key":"mcp/write.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
 {"key":"mcp/write.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/write.tool.create-note.present","value":true}
 {"key":"mcp/write.tool.create-note.schema","value":"de54769232173731"}
@@ -422,14 +422,14 @@
 {"key":"mcp/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
 {"key":"mcp/write.tool.read-attachment.present","value":true}
 {"key":"mcp/write.tool.read-attachment.schema","value":"d8a9d97eaf912aa4"}
-{"key":"mcp/write.tool.read-attachment.words","value":"c034adf0cd5e438b"}
+{"key":"mcp/write.tool.read-attachment.words","value":"aa81e6619cab6e33"}
 {"key":"mcp/write.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
 {"key":"mcp/write.tool.request-attachment-download.present","value":true}
 {"key":"mcp/write.tool.request-attachment-download.schema","value":"159f5180c1009931"}
 {"key":"mcp/write.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
 {"key":"mcp/write.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Request attachment upload URL (deprecated)"}}
 {"key":"mcp/write.tool.request-attachment-upload.present","value":true}
-{"key":"mcp/write.tool.request-attachment-upload.schema","value":"3d376f61fa6b1f09"}
+{"key":"mcp/write.tool.request-attachment-upload.schema","value":"5d8f20dc0daedccb"}
 {"key":"mcp/write.tool.request-attachment-upload.words","value":"25fd34ae86ee8b1a"}
 {"key":"mcp/write.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
 {"key":"mcp/write.tool.update-note.present","value":true}

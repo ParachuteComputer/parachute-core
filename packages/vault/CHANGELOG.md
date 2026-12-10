@@ -6,6 +6,29 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-684 Phase 0: attachments; no schema change)
+- **A tag-scoped key could read a hidden note's file.** It attached the file's storage path to a note it could see,
+  and `GET /api/storage/<path>` then served the bytes, since one owning note was visible. A scoped (or skills-pinned)
+  key may now attach only a file it could already read (on a record it sees) or a fresh upload (the upload path shape,
+  at most an hour old, on disk); anything else answers `404 not_found`. A webhook's answer may attach only a file its
+  note has or one just written. Unscoped keys attach as before.
+- **Deleting a note left its files on disk forever.** A permanent delete (REST `DELETE`, `erase_history`, MCP
+  `delete-record`/`delete-note`, a notification's purge) removes each attachment file no other row references, after
+  the delete commits (the store's new `releaseAttachmentFile` seam; the bun door unlinks under the assets folder).
+  Audio retention removes a file only when no other row references it. Files no row ever owned are left alone; a
+  replace import keeps the files.
+- **The assets path check took a sibling folder as inside** (`assets-evil` beside `assets`). Every path into the
+  assets folder now goes through one check that needs the separator.
+
+### Changed (T-684 Phase 0)
+- REST attach records `original_name` (or `name`), `size` (the file's own when on disk), `width`, `height` and
+  `duration_ms` on the attachment's metadata.
+- `request-attachment-upload` / `attachment-url {action: "upload"}`: `size_bytes` is optional. Left out, the upload is
+  held to the 100 MiB cap and the row records the size that arrived.
+- `read-attachment` on transcribed audio or video returns the transcript as `content`, windowed with
+  `content_offset`/`content_length` like a text file; pending or failed answers `content: null` with the status.
+- `attachments(path)` is indexed (`idx_attachments_path`, an un-numbered step like the path index: no version bump).
+
 ### Changed (T-678: MCP seams from 48 cold-agent runs; no schema change)
 - **Link facts in the schema.** `create-record`'s link items list `fields` (a link's own facts) and say how to name a
   relationship; `update-record`'s `links` says `{add: [{target, relationship, fields?}]}`. The record door takes

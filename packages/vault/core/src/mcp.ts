@@ -4076,7 +4076,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
   // `content_total_length`/`content_next_offset` (the exact query-notes
   // pagination contract); images come back as a real MCP image block (see
   // this tool's `resultContent`); audio/video never send bytes — a
-  // transcript pointer instead; PDF/other binary refuse with a
+  // transcript as windowed text instead (T-684); PDF/other binary refuse with a
   // download-ticket pointer. Unlike the ticket tools, bytes (or a base64
   // encoding of them) DO pass through this tool — that's the whole point
   // of the model lane.

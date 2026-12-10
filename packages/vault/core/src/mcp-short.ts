@@ -292,7 +292,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   },
 
   "read-attachment": {
-    description: "Read an attachment into the conversation: text in byte slices, images as images, audio and video as their transcript in byte slices.",
+    description: "Read an attachment into the conversation: text and transcripts in byte slices, images as images.",
     inputSchema: obj({ attachment_id: str(), content_offset: num(), content_length: num() }, ["attachment_id"]),
   },
 };
@@ -470,7 +470,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
     folds: { update: "update-tag", promote: "promote-tag", rename: "rename-tag", merge: "merge-tags", delete: "delete-tag", prune: "prune-schema", migrate: "migrate-field" },
   },
   "attachment-url": {
-    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\` and \`filename\` (\`size_bytes\` optional: a cap when given, else 100 MiB), then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
+    description: `A one-use URL for an attachment's bytes, if you can reach this host (else add-attachment). upload: \`record\`, \`filename\` (\`size_bytes\` optional), then PUT the bytes to \`url\`. download: \`attachment_id\` (from query-records \`include_attachments: true\`).`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["upload", "download"] },
