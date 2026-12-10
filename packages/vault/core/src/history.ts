@@ -17,6 +17,7 @@ import { isWhole, isDelta, wholeText, deltaBytes, wholeSql, BlobDecodeError, typ
 import { kindForWrite } from "./key-names.js";
 import { transaction } from "./txn.js";
 import { refreshCompactState } from "./history-compact-state.js";
+import { NOTIFICATION_LIMITS, NOTIFICATIONS_ROOT, safeSegment } from "./notifications.js";
 
 export type HistoryOp =
   | "import"
@@ -389,6 +390,30 @@ export function sweepDeletedHistory(
     LEFT JOIN notes n ON n.id = v.note_id WHERE n.id IS NULL GROUP BY v.note_id HAVING last < ?`,
     )
     .all(cutoff) as { note_id: string }[];
+  // T-668: a deleted notification's history goes 30 days after the delete, even when the vault keeps others longer.
+  // (Under keep-forever, where this sweep runs no query, the notification upkeep prunes them: pruneNotificationHistory.)
+  if (policy.deleted_retention_days > NOTIFICATION_LIMITS.historyDays) {
+    const swept = new Set(victims.map((v) => v.note_id));
+    for (const id of deletedNotificationsBefore(db, new Date(now.getTime() - NOTIFICATION_LIMITS.historyDays * 86_400_000))) {
+      if (!swept.has(id)) victims.push({ note_id: id });
+    }
+  }
+  return dropDeletedHistory(db, victims);
+}
+
+/**
+ * T-668: drop the history of notifications deleted more than 30 days before `now` (the notification upkeep's step).
+ * `windowMs` reads only tombstones that crossed the 30-day line in that window before it (what a new notification's
+ * write does, bounded); without it every older version is read (the upkeep on open).
+ */
+export function pruneNotificationHistory(db: Database, now = new Date(), windowMs?: number): { notesSwept: number; versionsDeleted: number; blobsDeleted: number } {
+  const cutoff = new Date(now.getTime() - NOTIFICATION_LIMITS.historyDays * 86_400_000);
+  const victims = deletedNotificationsBefore(db, cutoff, windowMs === undefined ? undefined : new Date(cutoff.getTime() - windowMs));
+  if (victims.length === 0) return { notesSwept: 0, versionsDeleted: 0, blobsDeleted: 0 };
+  return dropDeletedHistory(db, victims.map((note_id) => ({ note_id })));
+}
+
+function dropDeletedHistory(db: Database, victims: { note_id: string }[]): { notesSwept: number; versionsDeleted: number; blobsDeleted: number } {
   return transaction(db, () => {
     let versionsDeleted = 0;
     for (const v of victims) {
@@ -399,6 +424,32 @@ export function sweepDeletedHistory(
     }
     return { notesSwept: victims.length, versionsDeleted, ...gcBlobs(db) };
   });
+}
+/**
+ * Deleted records whose last version is a notification's delete tombstone older than `cutoff`. Versions don't carry
+ * types, so a notification is known by what only the engine writes together: its placed path
+ * (`Notifications/<for>/<source>/<name>`) with `for` matching the path, `title`, `priority` and `expires_at`.
+ */
+function deletedNotificationsBefore(db: Database, cutoff: Date, since?: Date): string[] {
+  const rows = db
+    .prepare(
+      `SELECT v.note_id, v.path, v.metadata FROM note_versions v INDEXED BY idx_note_versions_superseded
+        WHERE v.superseded_at < ? AND v.superseded_at >= ? AND v.op = 'delete' AND substr(v.path, 1, ?) = ?
+          AND v.version_ix = (SELECT MAX(version_ix) FROM note_versions w WHERE w.note_id = v.note_id)
+          AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.id = v.note_id)`,
+    )
+    .all(cutoff.toISOString(), since ? since.toISOString() : "", NOTIFICATIONS_ROOT.length + 1, `${NOTIFICATIONS_ROOT}/`) as { note_id: string; path: string; metadata: string | null }[];
+  const out: string[] = [];
+  for (const r of rows) {
+    let m: Record<string, unknown> = {};
+    try { m = r.metadata ? JSON.parse(r.metadata) : {}; } catch {}
+    const parts = r.path.split("/");
+    if (parts.length !== 4 || typeof m.for !== "string" || typeof m.expires_at !== "string" || typeof m.title !== "string") continue;
+    if (m.priority !== "low" && m.priority !== "normal" && m.priority !== "high") continue;
+    if (parts[1] !== safeSegment(m.for)) continue;
+    out.push(r.note_id);
+  }
+  return out;
 }
 const columns =
   "note_id, version_ix, content_hash, path, metadata, extension, superseded_at, actor, via, via_kind, op, content_len, encoding, created_at";

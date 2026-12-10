@@ -452,9 +452,9 @@ describe("T-643 Phase 2 (Schema 34)", () => {
     expect(tagCols).not.toContain("parent_names");
     expect(tagCols).not.toContain("relationships");
 
-    // All 15 built-ins registered with origin='builtin', hidden=1
+    // All 16 built-ins registered with origin='builtin', hidden=1
     const builtinRows = db.prepare("SELECT name, origin, hidden FROM types WHERE origin = 'builtin'").all() as any[];
-    expect(builtinRows.length).toBe(15);
+    expect(builtinRows.length).toBe(16);
     expect(builtinRows.every((r) => r.hidden === 1)).toBe(true);
 
     // guide & template hidden=1

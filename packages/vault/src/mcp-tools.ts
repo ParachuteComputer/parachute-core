@@ -448,6 +448,7 @@ export function generateScopedMcpTools(
       requireShellClaim: isShellClaimRequired(),
       actor: writeContext?.actor ?? null,
       via: writeContext?.via ?? null,
+      ...(auth?.person ? { person: auth.person } : {}),
     },
     ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.

@@ -6,6 +6,19 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: `parachute/notification` (T-668 Phase 1.4, no schema change) [#PR]
+
+- A 16th built-in type, `parachute/notification`: something to tell one person, shown in their Parachute and sent to
+  their devices. Its row appears when a vault opens; the schema stays 34.
+- Only a caller signed in as a person makes one (the door's account claim, wired per door later); it is written `for`
+  them and placed at `Notifications/<for>/<source>/<name>`. A caller's own `for`, `id` or `created_at` is refused.
+- Once made it is fixed: only the person it is for marks it read (`read_at`). It goes at `expires_at` (30 days after
+  delivery by default, 90 at most), its history 30 days after that, and it is never embedded.
+- Limits per person: 200 a day from one key, 400 a day in all, 500 kept (the oldest read one makes room), 200 unread
+  from one key; past them `429 notification_budget` or `notification_inbox_full`.
+- The store calls `onNotification` inside the write's transaction, so a door's outbox commits with the record.
+- `PUT /api/types/<name>` with a `parachute…` name that is no built-in answered 500; it is `422 reserved_namespace`.
+
 ## Unreleased: link fixes (T-655 Phase 0, no schema change) [#PR]
 
 - A link's `metadata` is kept when a record is created with links, and adding a link that already exists merges new

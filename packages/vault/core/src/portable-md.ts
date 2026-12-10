@@ -3412,7 +3412,7 @@ async function importVaultReplay(
         stats.links_restored++;
         continue;
       }
-      await store.createLink(sourceId, link.target, link.relationship, link.metadata);
+      await store.createLink(sourceId, link.target, link.relationship, link.metadata, { skillAuthority: "owner-below-door" });
       stats.links_restored++;
     }
   }

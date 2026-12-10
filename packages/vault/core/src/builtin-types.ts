@@ -1,5 +1,5 @@
 /**
- * Parachute's 15 built-in types (T-643, DESIGN-TYPE-SYSTEM-AND-PRIMITIVES §§4, 5, 6, 8).
+ * Parachute's 16 built-in types (T-643; `parachute/notification` T-668, DESIGN-TYPE-SYSTEM-AND-PRIMITIVES §§4, 5, 6, 8).
  * Pure module: no database or door imports, so core, box, cloud, and tests share one source of truth.
  *
  * A schema-34 vault keeps Parachute's own records under built-in types (`parachute/<name>`) with flat top-level
@@ -27,7 +27,8 @@ export type BuiltinType =
   | "parachute/approval"
   | "parachute/keys"
   | "parachute/allowed"
-  | "parachute/held";
+  | "parachute/held"
+  | "parachute/notification";
 
 export type BuiltinAudience = "builder" | "plumbing";
 export type BuiltinClass = "open" | "builder" | "admin" | "shell" | "trust";
@@ -87,8 +88,17 @@ export interface BuiltinDef {
   singleton?: true;
   pinned?: { exact: string } | { prefix: string };
   extensions?: readonly string[];
-  /** True for non-trust built-ins (unknown top-level fields kept & ignored); false for trust records (refused). */
+  /** True for most built-ins (unknown top-level fields kept & ignored); false for trust records and notifications (refused). */
   openTopLevel: boolean;
+  /**
+   * The record is fixed at create: the type can't be added to an existing record or taken off, and after create only
+   * these fields may change (T-668: `parachute/notification`, `["read_at"]`). Enforced in the store.
+   */
+  sealed?: readonly string[];
+  /** Records carry an `expires_at` and the vault's upkeep deletes them once it passes (store `purgeExpiredNotifications`). */
+  expires?: true;
+  /** False: records are never queued for embedding (the write hook and the pending-embeddings query skip them). */
+  embed?: false;
   body: string;
   fields: Readonly<Record<string, StructuredFieldSpec>>;
 }
@@ -684,6 +694,36 @@ export const BUILTINS: readonly BuiltinDef[] = [
       why: { type: "string", required: true, since: 1 },
     },
   },
+  {
+    type: "parachute/notification",
+    description:
+      "Something to tell one person: shown in their Parachute and sent to their devices. Others in a shared vault can read it. Write it in the person's own vault unless it is about a shared one.",
+    legacy: [],
+    blob: null,
+    audience: "builder",
+    // open, not builder: a script key held to this type may create notifications for its own person
+    cls: "open",
+    sealed: ["read_at"],
+    expires: true,
+    embed: false,
+    openTopLevel: false,
+    body: "What to tell the person, in a few plain lines.",
+    // Limits beyond the type (title 80, group 64, dates) are notifications.ts's.
+    fields: {
+      title: { type: "string", required: true, since: 16, description: "One line, at most 80 characters." },
+      target: { type: "reference", since: 16, description: "The record a tap opens; absent opens the inbox." },
+      priority: { type: "string", enum: ["low", "normal", "high"], default: "normal", since: 16 },
+      group: { type: "string", since: 16, description: "Notifications in one group replace each other on a device; at most 64 characters." },
+      deliver_at: { type: "date", since: 16, description: "When to deliver; absent is now; at most 366 days ahead." },
+      expires_at: {
+        type: "date",
+        since: 16,
+        description: "When it is deleted; absent is 30 days after delivery; at most 90 days after delivery.",
+      },
+      read_at: { type: "date", since: 16, description: "Set when the person has seen it; only they may set it." },
+      for: { type: "string", since: 16, description: "The person it is for. Written by the engine from the caller's sign-in; never sent by a caller." },
+    },
+  },
 ];
 
 const BY_TYPE = new Map<string, BuiltinDef>(BUILTINS.map((b) => [b.type, b]));
@@ -714,7 +754,7 @@ export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, BuiltinType>> = {
   "parachute-allowed": "parachute/allowed",
 };
 
-/** Exact check against the 15 built-in types (look-alikes are ordinary user types with no power: §5.1). */
+/** Exact check against the 16 built-in types (look-alikes are ordinary user types with no power: §5.1). */
 export const isBuiltinType = (name: unknown): name is BuiltinType =>
   typeof name === "string" && BY_TYPE.has(name);
 
@@ -745,14 +785,14 @@ export const inParachuteNamespace = (name: unknown): boolean => typeof name === 
 
 /**
  * §5.1: Any name whose lowercase NFKC form starts with `parachute` is reserved for the engine (type or tag).
- * Only the 15 exact registry names exist in that namespace; nobody else may create one.
+ * Only the 16 exact registry names exist in that namespace; nobody else may create one.
  */
 export function isReservedParachuteName(name: string): boolean {
   const clean = stripTagHash(name).normalize("NFKC").toLowerCase();
   return clean.startsWith("parachute");
 }
 
-/** Built-in type names matching a root/prefix query (`parachute` covers all 15 `parachute/*`). */
+/** Built-in type names matching a root/prefix query (`parachute` covers all 16 `parachute/*`). */
 export function expandParachuteRoot(name: string): BuiltinType[] {
   const clean = stripTagHash(name);
   if (clean === "parachute") return BUILTINS.map((b) => b.type);
@@ -841,7 +881,7 @@ export class BuiltinTypeLockedError extends Error {
 export class BuiltinRecordError extends Error {
   readonly code: string;
   readonly error_type: string;
-  readonly status: 400 | 403 | 409 | 422;
+  readonly status: 400 | 403 | 409 | 422 | 429;
   readonly field?: string;
   readonly hint?: string;
 
@@ -850,7 +890,7 @@ export class BuiltinRecordError extends Error {
     opts: {
       code?: string;
       error_type: string;
-      status: 400 | 403 | 409 | 422;
+      status: 400 | 403 | 409 | 422 | 429;
       field?: string;
       hint?: string;
     },
@@ -1083,7 +1123,7 @@ export function heldFields(fields: Record<string, unknown>, was: string, why: st
  * Guarantees:
  * - Moves values untouched (never re-parsed, trimmed, or re-ordered).
  * - Idempotent: calling `reshape(reshape(r))` returns the same shape.
- * - Matches App Phase 1 (`src/vault/builtins.ts`) 100% identically for all 15 built-ins.
+ * - Matches App Phase 1 (`src/vault/builtins.ts`) 100% identically for the 15 built-ins it knows; a notification has no blob.
  * - A record whose blob and top level disagree on a key becomes `parachute/held` whole with `was` + `why`.
  */
 export function reshape(r: ReshapeInput, opts: ReshapeOpts = {}): ShapedRecord {

@@ -217,6 +217,12 @@ export interface AuthResult {
    * shell client) or for the operator channel. False/undefined for AI connectors, app keys, and legacy keys.
    */
   shell?: boolean;
+  /**
+   * T-668: the account this credential signed in as, from a door's signed claim. Only a caller with a person may
+   * create a `parachute/notification` (core notifications.ts) or mark one read. Unset here: each door wires its own
+   * claim (parachute-cloud's token, the hub's JWT) in its own change; until then no credential on this box has one.
+   */
+  person?: string | null;
 }
 
 /**

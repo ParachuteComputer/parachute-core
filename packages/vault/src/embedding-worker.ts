@@ -33,6 +33,7 @@
 
 import type { Store, Note } from "../core/src/types.ts";
 import type { HookRegistry, NoteHookPayload } from "../core/src/hooks.ts";
+import { isNoEmbedNote } from "../core/src/notifications.ts";
 import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
 import { chunkNoteContent } from "../core/src/embedding/chunker.ts";
 import { planStaleness, contentHash } from "../core/src/embedding/staleness.ts";
@@ -244,6 +245,8 @@ export function registerEmbeddingHook(
   return registry.onNote({
     name: "embedding-on-write",
     event: ["created", "updated"],
+    // A record whose built-in type says `embed: false` (T-668: a notification) is never queued.
+    when: (payload: NoteHookPayload) => !isNoEmbedNote(payload as Note),
     handler: async (payload: NoteHookPayload, store: Store) => {
       const vault = resolveVault(store);
       if (!vault) {

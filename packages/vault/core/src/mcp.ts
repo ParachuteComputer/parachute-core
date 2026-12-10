@@ -1,3 +1,4 @@
+import { notificationCreatePlan, refuseNotificationSideChanges } from "./notifications.js";
 import type { ResultDeprecation } from "./mcp-result.js";
 import { getImportedVersion, parseHistorySelector, projectHistoryRow } from "./history-import.js";
 import { Database } from "bun:sqlite";
@@ -2210,6 +2211,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const effectiveExtension = extension ?? "md";
             const ifExists = (item.if_exists as string | undefined) ?? "error";
             const upsertMode = ifExists === "ignore" || ifExists === "update" || ifExists === "replace";
+            // T-668: a notification is placed by the engine (Notifications/<for>/<source>/<name>), so its `if_exists`
+            // looks there; only "ignore" applies, and only to the same person's notification.
+            const notice = notificationCreatePlan(item, ifExists, writeStanding);
+            if (notice) item.path = notice.path;
+            const sameNotice = (n: Note): Note => {
+              if (notice && !notice.matches(n)) throw new noteOps.PathConflictError(n.path ?? "");
+              return n;
+            };
 
             // Proactive existence check (vault#555) — only possible when a
             // path is set (a pathless create can never conflict). Handles
@@ -2239,6 +2248,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
             const itemIndex = batch ? items.indexOf(item) : undefined;
             if (existingNote) {
+              sameNotice(existingNote);
               const { note: resultNote, noMutate } = await applyExistingNote(item, existingNote, ifExists as "ignore" | "update" | "replace", itemIndex, repairExtension);
               recordExistedBranch(resultNote, noMutate);
               continue;
@@ -2278,6 +2288,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               if (upsertMode && err instanceof noteOps.PathConflictError) {
                 const winner = noteOps.getNoteByPath(db, err.path, effectiveExtension);
                 if (winner) {
+                  sameNotice(winner);
                   const { note: resultNote, noMutate } = await applyExistingNote(item, winner, ifExists as "ignore" | "update" | "replace", itemIndex);
                   recordExistedBranch(resultNote, noMutate);
                   continue;
@@ -2641,6 +2652,17 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   via: writeVia,
                   skillAuthority: callerSkillAuthority,
                 };
+                // T-668: a notification made here is refused what it never takes (links) before anything is written,
+                // and the item names it (its place's leaf), never its id.
+                const notice = notificationCreatePlan(
+                  { types: item.types, tags: createTags, path: createOpts.path ?? idOrPath, links: (item.links as any)?.add },
+                  undefined,
+                  writeStanding,
+                );
+                if (notice) {
+                  delete createOpts.id;
+                  createOpts.path = notice.path;
+                }
                 const content = (item.content as string | undefined) ?? "";
                 // Strict-schema gate (vault#299) — the if_missing:"create"
                 // branch is still a create, so it enforces too. Tags come from
@@ -2970,6 +2992,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               || updates.prepend !== undefined;
 
             let result: Note;
+            refuseNotificationSideChanges(note, { tags: item.tags as { add?: string[]; remove?: string[] } | undefined, links: item.links as { add?: unknown; remove?: unknown } | undefined });
             if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
               // Write-attribution (vault#298): stamp the most-recent-write
               // columns on the same UPDATE that bumps `updated_at`. Only set when
