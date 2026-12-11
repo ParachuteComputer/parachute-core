@@ -67,6 +67,19 @@ const readJson = (path: string): any => {
 };
 /** What the installed program brings back, so a restore moves it into the restored home as it is (backup.ts HOME_SKIP_TOP). */
 const INSTALLED = ["core", "bin", "transcription", ".bun"];
+/** Every vault folder of a home, in any layout (`vault/data/<name>`, `vaults/<name>`, `vault/vaults/<name>`). */
+function vaultFolders(home: string): string[] {
+  return ["vault/data", "vaults", "vault/vaults"].flatMap((folder) => {
+    try {
+      return readdirSync(join(home, folder), { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+        .map((d) => `${folder}/${d.name}`);
+    } catch {
+      return [];
+    }
+  });
+}
+
 /** A vault's database, or any file of a vault, in any of the folders vaults have lived in (home.ts VAULT_FOLDERS). */
 const VAULT_DB = /^(vault\/data|vaults|vault\/vaults)\/([^/]+)\/vault\.db$/;
 const VAULT_FILE = /^(vault\/data|vaults|vault\/vaults)\/([^/]+)\//;
@@ -385,14 +398,22 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
   try {
     // 1. Stage. A version 2 snapshot is the whole home; an older one is its databases, over the live home's other files.
     const dbVaults = Object.keys(snap.manifest.files).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []);
+    // An older snapshot: the live vault folders (any layout) whose database it doesn't hold are carried whole (step 4).
+    const notHeld = !snap.v2 && live ? vaultFolders(home).filter((dir) => !(`${dir}/vault.db` in snap.manifest.files)) : [];
     if (!snap.v2 && live) {
       // A vault the snapshot holds in another folder than the home does now (an older layout, which the vault moves on
-      // open): restoring it would leave two copies, the live one served. Refused before anything is written.
-      const where = (root: string[]) => new Map(root.flatMap((rel) => (VAULT_DB.exec(rel) ? [[VAULT_DB.exec(rel)![2]!, VAULT_DB.exec(rel)![1]!] as const] : [])));
-      const was = where(Object.keys(snap.manifest.files));
-      const now = where(databases(home, { hub: 0, vault: 0 }).map((d) => d.rel.split(sep).join("/")));
-      const moved = [...was].filter(([v, folder]) => now.has(v) && now.get(v) !== folder);
-      if (moved.length) throw new RestoreError(EXIT.failed, `this older snapshot keeps ${moved.map(([v, f]) => `${v} in ${f}/`).join(", ")}, and the home keeps ${moved.length === 1 ? "it" : "them"} in ${moved.map(([v]) => `${now.get(v)}/`).join(", ")} now; restoring would leave two copies. Nothing was changed.`);
+      // open), or that the home has in two folders: restoring would leave two copies. Refused before anything is written.
+      const now = new Map<string, Set<string>>();
+      for (const rel of databases(home, { hub: 0, vault: 0 }).map((d) => d.rel.split(sep).join("/"))) {
+        const m = VAULT_DB.exec(rel);
+        if (m) now.set(m[2]!, (now.get(m[2]!) ?? new Set()).add(m[1]!));
+      }
+      const moved = Object.keys(snap.manifest.files).flatMap((rel) => {
+        const m = VAULT_DB.exec(rel);
+        const live = m ? now.get(m[2]!) : undefined;
+        return m && live && [...live].some((f) => f !== m[1]) ? [`${m[2]} (the snapshot: ${m[1]}/, the home: ${[...live].map((f) => `${f}/`).join(" and ")})`] : [];
+      });
+      if (moved.length) throw new RestoreError(EXIT.failed, `this older snapshot and the home keep ${moved.join(", ")} in different folders; restoring would leave two copies. Nothing was changed.`);
       const unreadable: Unreadable[] = [];
       const { copy } = homeFiles(home, env, homeVaults(home), unreadable);
       for (const rel of copy) {
@@ -437,7 +458,8 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     // 3. Every note changed since the snapshot, exported beside the home before anything moves.
     if (live) {
       out.rescue_dir = join(parent, `${base}-restore-rescue-${t}`);
-      out.rescued_notes = exportChanged(home, staged, out.rescue_dir);
+      // A vault carried whole (step 4) comes back as it is: none of its notes need rescuing.
+      out.rescued_notes = exportChanged(home, staged, out.rescue_dir, notHeld.map((dir) => join(dir, "vault.db")));
     }
 
     // 4. The swap: the installed program goes along, the live home moves aside (never deleted), the staged one in.
@@ -450,12 +472,10 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
         for (const v of dbVaults) {
           const root = real(resolve(assetsRoot(home, v, env)));
           if (inside(root, home) && root !== home) carry.push(relative(home, root));
+          carry.push(join("vault", "data", v, "mirror")); // its git mirror: the backup never held it
         }
-        for (const d of databases(home, { hub: 0, vault: 0 })) {
-          if (d.rel in snap.manifest.files) continue;
-          if (d.rel === "hub.db") carry.push("hub.db", "hub.db-wal", "hub.db-shm");
-          else carry.push(dirname(d.rel));
-        }
+        if (!("hub.db" in snap.manifest.files)) carry.push("hub.db", "hub.db-wal", "hub.db-shm");
+        carry.push(...notHeld);
       }
       for (const rel of new Set(carry)) {
         if (!existsSync(join(home, rel)) || existsSync(join(staged, rel))) continue;
@@ -496,14 +516,20 @@ function putBack(err: unknown, w: { home: string; staged: string; aside: string;
     }
   }
   const allBack = !failures.length && (!w.live || (existsSync(w.home) && w.carried.every((rel) => !existsSync(join(w.staged, rel)))));
-  if (allBack) {
-    // The rescue export is a copy of the live notes, which are back in place: it goes with the staged copy.
-    attempt(() => rmSync(w.staged, { recursive: true, force: true }));
-    if (w.rescue) attempt(() => rmSync(w.rescue!, { recursive: true, force: true }));
-  }
-  if (!failures.length && allBack) return err;
   const first = err instanceof Error ? err.message : String(err);
-  return new RestoreError(EXIT.failed, `${first}; putting the home back failed too (${failures.join("; ") || "something carried is still in the staged copy"}). Nothing was deleted: the live home is ${existsSync(w.home) ? `at ${w.home}` : `in ${w.aside}`}, and the staged copy, with what was carried into it (${w.carried.join(", ") || "nothing"}), is in ${w.staged}. Move ${existsSync(w.home) ? `those back into ${w.home}` : `${w.aside} back to ${w.home}`} by hand.`);
+  if (allBack) {
+    // The home is back as it was. The staged copy goes, then the rescue export (a copy of the live notes, back in place).
+    const cleanup: string[] = [];
+    try {
+      rmSync(w.staged, { recursive: true, force: true });
+      if (w.rescue) rmSync(w.rescue, { recursive: true, force: true });
+    } catch (e) {
+      cleanup.push(e instanceof Error ? e.message : String(e));
+    }
+    if (!cleanup.length) return err;
+    return new RestoreError(EXIT.failed, `${first}. The home is back as it was; the staged copy ${w.staged}${w.rescue ? ` and the rescue export ${w.rescue}` : ""} could not be removed (${cleanup.join("; ")}): remove them by hand.`);
+  }
+  return new RestoreError(EXIT.failed, `${first}; putting the home back failed too (${failures.join("; ") || "something carried is still in the staged copy"}). Nothing was deleted: the live home is ${existsSync(w.home) ? `at ${w.home}` : `in ${w.aside}`}, and the staged copy, with what was carried into it (${w.carried.join(", ") || "nothing"}), is in ${w.staged}.${w.rescue ? ` The notes changed since the snapshot are exported in ${w.rescue}.` : ""} Move ${existsSync(w.home) ? `those back into ${w.home}` : `${w.aside} back to ${w.home}`} by hand.`);
 }
 
 /** What a whole-home restore says: what came back, what was kept, and what the revocations do and don't cover. */
@@ -551,9 +577,10 @@ export function renamedVaultYaml(text: string, name: string): string {
   let inKeys = false;
   let named = false;
   for (const line of text.split(/\r?\n/)) {
-    // The api_keys block runs to the next top-level `key:` line: indented lines, list items, blanks and comments are its.
-    const nextKey = /^[A-Za-z_][\w.-]*\s*:/.test(line);
-    if (inKeys && !nextKey) continue;
+    // The api_keys block runs to the next line at column 0 that is neither a comment nor a `- ` list item: indented
+    // lines, list items, blanks and comments are its.
+    const ends = /^[^\s#-]/.test(line) || /^-[^\s]/.test(line);
+    if (inKeys && !ends) continue;
     inKeys = false;
     if (/^api_keys:/.test(line)) {
       inKeys = true;

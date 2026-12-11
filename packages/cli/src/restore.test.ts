@@ -205,10 +205,31 @@ describe("parachute restore", () => {
     writeFileSync(join(h.home, "vaults", "legacy", "vault.yaml"), "name: legacy\n");
     const old = join(h.base, "parachute-upgrade", "legacy");
     upgradeBackup(h.home, old, "0.8", ["vaults/legacy/vault.db"]);
-    const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
+    mkdirSync(join(h.home, "vaults", "bare"));
+    writeFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "name: bare\n");
+    const r = run((o, e) => restoreCommand([old, "--yes", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
     expect(existsSync(join(h.home, "vaults", "legacy", "vault.db"))).toBe(true);
     expect(readFileSync(join(h.home, "vaults", "legacy", "vault.yaml"), "utf8")).toBe("name: legacy\n");
+    // Carried whole, its notes are not counted as changed since the snapshot; a vault folder with no database goes too.
+    expect(JSON.parse(r.out).rescued_notes).toBe(0);
+    expect(readFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "utf8")).toBe("name: bare\n");
+  }, 60_000);
+
+  test("an older snapshot keeps a vault in another folder than the home now does: refused, nothing changed", () => {
+    const h = makeHome();
+    const old = join(h.base, "parachute-upgrade", "moved");
+    mkdirSync(join(old, "home", "vaults", "notes"), { recursive: true });
+    const src = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    src.run("VACUUM INTO ?", [join(old, "home", "vaults", "notes", "vault.db")]);
+    src.close();
+    const hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(old, "home", "vaults", "notes", "vault.db"))).digest("hex");
+    writeFileSync(join(old, "manifest.json"), JSON.stringify({ from: "0.8", files: { "vaults/notes/vault.db": hash }, schemas: {} }));
+    const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("two copies");
+    expect(existsSync(join(h.home, "vaults"))).toBe(false);
+    expect(readdirSync(h.base).filter((n) => n.includes("restoring") || n.includes("before-restore") || n.includes("restore-rescue"))).toEqual([]);
   }, 60_000);
 
   test.skipIf(process.getuid?.() === 0)("a restore that fails mid-swap puts back everything it carried; nothing is lost", () => {
@@ -265,6 +286,8 @@ describe("parachute restore", () => {
     expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
     // A comment or a blank line inside the block, and an unindented list, don't end it.
     expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    // Any other top-level line ends it: a quoted key keeps its place.
+    expect(renamedVaultYaml('name: a\napi_keys:\n  - id: k1\n"private_tags": [x]\n', "b")).toBe('name: b\n"private_tags": [x]\n');
   });
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
