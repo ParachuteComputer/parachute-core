@@ -234,6 +234,35 @@ export function ignoredParamWarning(param: string, reason: string): QueryWarning
  * absence. Explicit `offset` is also exempt (vault#601): offset-paging is
  * deliberate pagination, not an accidental full default page.
  */
+/**
+ * The most notes one list call returns (T-700 F11). A larger `limit` on REST `GET /notes` or MCP `query-notes` is
+ * cut to this, with a `limit_clamped` warning saying so; before, `limit=1000000` sent a whole 50,000-note vault
+ * (75 MB) in one response. Page past it with a cursor. Code that needs every match (a scoped aggregate) calls the
+ * store directly and is not cut.
+ */
+export const MAX_LIST_LIMIT = 1000;
+
+/** A list call's page size: `requested` (or `fallback` when absent) cut to {@link MAX_LIST_LIMIT}, and the warning
+ *  when it was cut. */
+export function clampListLimit(
+  requested: number | undefined,
+  channel: "rest" | "mcp" = "rest",
+  fallback = 50,
+): { limit: number; warnings: QueryWarning[] } {
+  const want = requested ?? fallback;
+  if (!(want > MAX_LIST_LIMIT)) return { limit: want, warnings: [] };
+  const pageHint = channel === "mcp" ? `pass cursor: "" to page` : "pass ?cursor= to page";
+  return {
+    limit: MAX_LIST_LIMIT,
+    warnings: [{
+      code: "limit_clamped",
+      message: `limit ${want} is over the most one call returns, ${MAX_LIST_LIMIT}; returned up to ${MAX_LIST_LIMIT}. To read more, ${pageHint}.`,
+      requested: want,
+      limit: MAX_LIST_LIMIT,
+    }],
+  };
+}
+
 export function truncatedResultsWarning(
   limit: number,
   channel: "rest" | "mcp" = "rest",

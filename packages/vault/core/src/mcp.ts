@@ -16,6 +16,7 @@ import {
   emptySearchWarning,
   ignoredParamWarning,
   truncatedResultsWarning,
+  clampListLimit,
   computeSearchDidYouMean,
   collectScanWarnings,
   assertNoAggregateScan,
@@ -1517,7 +1518,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // `applyTagScopeWrappers` query-notes wrapper in `src/mcp-tools.ts`
         // before the result reaches the caller, so an out-of-scope tag name
         // never leaks via `did_you_mean`.
-        let queryWarnings: QueryWarning[] = [];
+        // T-700 F11: one call returns at most MAX_LIST_LIMIT notes, on every branch below.
+        const pageLimit = clampListLimit(params.limit as number | undefined, "mcp");
+        let queryWarnings: QueryWarning[] = [...pageLimit.warnings];
         // `near_text` only does anything alongside `semantic: true` (mirrors
         // the `search_mode`-without-`search` ignored_param case above).
         if (params.near_text !== undefined && !params.semantic) {
@@ -1594,7 +1597,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             dateFilter: params.date_filter as
               | { field?: string; from?: string; to?: string }
               | undefined,
-            limit: (params.limit as number) ?? 50,
+            limit: pageLimit.limit,
             // A tag-scoped session ranks over the notes it can see, so its page is full (0.9.3: this used to be
             // filtered after the limit, by the wrapper in src/mcp-tools.ts).
             ...(searchVisibility ? { visible: searchVisibility } : {}),
@@ -1691,7 +1694,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               dateFilter: params.date_filter as
                 | { field?: string; from?: string; to?: string }
                 | undefined,
-              limit: (params.limit as number) ?? 50,
+              limit: pageLimit.limit,
               mode,
               sort: params.sort as "asc" | "desc" | undefined,
               ...(searchVisibility ? { visible: searchVisibility } : {}),
@@ -1843,7 +1846,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               | undefined,
             sort: params.sort as "asc" | "desc" | undefined,
             orderBy: params.order_by as string | undefined,
-            limit: (params.limit as number) ?? 50,
+            limit: pageLimit.limit,
             offset: params.offset as number | undefined,
             cursor: cursorMode ? (params.cursor as string) : undefined,
           };

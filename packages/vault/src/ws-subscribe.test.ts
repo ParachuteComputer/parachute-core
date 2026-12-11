@@ -778,3 +778,53 @@ describe("WS live-query — the token keeps counting after the socket opens (T-7
     h.close();
   });
 });
+
+describe("WS live-query — changes_only=true skips the snapshot (T-700 F11)", () => {
+  // RED without the fix: drop the `changesOnly ? [CHANGES_ONLY_READY_FRAME] :` in ws-server.ts and the first frame is
+  // a snapshot; hold no ids for a scoped changes_only sub and the third test gets no `remove`.
+  it("sends one ready frame, no notes, then the live changes", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&changes_only=true`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+    expect(await h.nextMessage()).toEqual({ type: "ready", changes_only: true });
+
+    await store.createNote("live one", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBe("live one");
+    h.close();
+  });
+
+  it("without the flag (or with changes_only=false) the snapshot still comes first", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    for (const qs of ["tag=chat", "tag=chat&changes_only=false"]) {
+      const h = connect(server.port, `/vault/${VAULT}/api/subscribe?${qs}`);
+      await h.ready();
+      h.send({ type: "auth", token: "good" });
+      const snap = await h.readSnapshot();
+      expect(snap.notes.map((n: any) => n.content)).toEqual(["already here"]);
+      h.close();
+    }
+  });
+
+  it("a tag-scoped changes_only sub still gets the remove when a note it could see leaves its scope", async () => {
+    const eng = await store.createNote("eng note", { tags: ["shared", "work/eng"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?changes_only=1`);
+    await h.ready();
+    h.send({ type: "auth", token: "scoped-eng" });
+    expect(await h.nextMessage()).toEqual({ type: "ready", changes_only: true });
+
+    // Tag writes alone dispatch no live event here; the body edit after it does, and the sub sends the remove only
+    // because it holds the id (the note is out of its scope by then).
+    await store.untagNote(eng.id, ["work/eng"], { skillAuthority: "owner" } as any);
+    await store.updateNote(eng.id, { content: "eng note, moved" });
+    const m = await h.nextMessage();
+    expect(m).toMatchObject({ type: "remove", id: eng.id });
+    h.close();
+  });
+});
+

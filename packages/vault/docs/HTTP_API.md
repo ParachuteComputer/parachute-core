@@ -477,6 +477,11 @@ Warning codes today:
   `search=` (the mode only shapes how `search` text becomes an FTS5 query).
   Carries `param`. Structured-query only (by construction — this fires
   precisely because `search=` was absent).
+- `limit_clamped` (T-700 F11) — `limit` was over 1000, the most one list
+  call returns, so the page holds up to 1000. Carries `requested` and `limit`
+  (1000). A full page also carries `truncated`. Page with `cursor=` for more.
+  Every list branch (structured, `search=`, `semantic=true`); MCP
+  `query-notes` returns the same warning.
 - `truncated` (contracts-brief V1.3) — the page came back full (`limit`
   rows) without `cursor=` or `offset=`, so there may be more. Carries
   `limit`. Structured-query only. For a tag-scoped token it is decided on
@@ -1460,10 +1465,12 @@ Query params:
     `updated_at` (vault#585) sorts on the integer `updated_at_ms` mirror column — correct on
     non-canonical/imported timestamps, unlike a plain TEXT sort — with `id`
     as the tiebreaker instead of `created_at`.
-  - `limit=N` — default 50. Must be a non-negative integer; `limit=-1` or a
-    non-numeric value is a `400 invalid_query` (vault#550) — a negative
-    limit used to silently mean "unlimited" (SQLite semantics leaking
-    through).
+  - `limit=N` — default 50, at most 1000 (T-700 F11): a larger `limit`
+    returns 1000 with a `limit_clamped` warning (before, `limit=1000000`
+    sent the whole vault in one response). Must be a non-negative integer;
+    `limit=-1` or a non-numeric value is a `400 invalid_query` (vault#550) —
+    a negative limit used to silently mean "unlimited" (SQLite semantics
+    leaking through).
   - `offset=N` — default 0. Same non-negative-integer validation.
 
 - **Wikilink expansion**
@@ -1752,6 +1759,24 @@ Folding options:
   content in byte windows; the response gains `content_offset` /
   `content_total_length` / `content_next_offset`. See "Content range —
   bounded reads for large notes" above.
+
+### Live subscribe (`GET /api/subscribe`, WebSocket)
+
+`GET /vault/{name}/api/subscribe?<query>` with `Upgrade: websocket` streams the notes a structured query matches.
+The query takes the list filters (`tag`, `meta[...]`, `path_prefix` and the rest; not `search`, `near`, `cursor`,
+`has_links` or date filters, which answer `400 UNSUPPORTED_SUBSCRIPTION_QUERY`); `limit` and `offset` are ignored.
+The first message is `{"type":"auth","token":"..."}`. Then:
+
+- By default, the snapshot: one or more `{"type":"snapshot","notes":[...],"done":false|true}` frames holding every
+  matching note (concatenate until `done: true`, then replace your set), on every connect and reconnect.
+- `changes_only=true` (T-700 F11; `1` also works): no snapshot. One `{"type":"ready","changes_only":true}` frame
+  says the subscription is live; every change after it arrives. Use it when you already hold the set (from a REST
+  list or a cache) and would throw the snapshot away. Changes made between your list and the `ready` frame are not
+  sent; read the list again after `ready` (or with a `cursor`) if you can't miss one.
+- Then live frames: `{"type":"upsert","note":{...}}` and `{"type":"remove","id":"..."}`.
+
+`include_content=false` makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
+unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
 
 ### Imported git history references
 

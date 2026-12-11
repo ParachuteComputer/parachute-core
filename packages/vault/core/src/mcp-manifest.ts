@@ -285,7 +285,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
             description:
               'Sort by created_at. Under a structured query this is the only ordering (default "asc"). Under `search` (vault#551): omit for FTS5 relevance ranking (default, unchanged) — pass "asc"/"desc" to EXPLICITLY switch to created_at ordering instead of relevance.',
           },
-          limit: { type: "number", description: "Max results (default 50)" },
+          limit: { type: "number", description: "Max results (default 50, at most 1000: a larger limit returns 1000 with a `limit_clamped` warning; page with `cursor` for more)" },
           offset: { type: "number", description: "Pagination offset (default 0)" },
           cursor: {
             type: "string",
