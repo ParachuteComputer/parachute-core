@@ -69,7 +69,9 @@ a second settings singleton, a path it holds in any case) it keeps its own, unle
 (`parachute/allowed`) are never imported. Each record left out is in the stats' `skipped_builtins` (`path`, `kind`,
 `reason`; a `--dry-run` lists those too), and the CLI summary lists it; each record set aside as held is in
 `held_records` and listed too. Only records the vault had before the import count as its own. A shell record at a
-path another record of the same export took is left out and listed as well, in any mode (a dry run too). A held
+path another record of the same export took (one read earlier) is left out and listed as well, in any mode (a dry
+run too); a shell record read first keeps the path, and the later record stops the import as any path clash does. A
+clash only the store sees (a vault record at the path under `--include-shell`) is listed by the real run only. A held
 record whose id the vault holds as a live shell record is left out on a merge and listed (the vault keeps the live
 one); the other way round, a shell record replaces the vault's held copy of it, as a repair. A shell record at a path
 a different record holds is left out and listed even with `--include-shell` (which replaces the vault's own by id).

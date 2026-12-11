@@ -238,6 +238,20 @@ describe("merge into a vault that has records", () => {
     expect(stats.held_records?.map((h) => h.id)).toEqual([]);
     expect((await store.getNote(ids.held))?.types).toEqual(["parachute/held"]);
     expect(stats.skipped_builtins?.map((b) => [b.id, b.kind])).toEqual([[ids.pointer, "parachute/held"]]);
+    expect(stats.skipped_builtins?.[0]!.reason).toContain("held on import (");
+  });
+
+  it("a repaired record with no metadata block takes none of the held copy's fields", async () => {
+    write(".parachute/vault.yaml", "export_format_version: 1\n");
+    write("Pointers/garden.md", `---\nid: ${ids.pointer}\npath: Pointers/garden\ntags:\n  - parachute-pointer\n---\n`);
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { id: ids.pointer, path: "Pointers/garden", types: ["parachute/held"], metadata: { was: "parachute/pointer", why: "made up", hub: 42 }, skillAuthority: "caller-may", standing } as any);
+    const stats = await importPortableVault(store, { inDir: dir });
+    const rec = await store.getNote(ids.pointer);
+    expect(rec?.types).toEqual(["parachute/pointer"]);
+    expect(rec?.metadata ?? {}).not.toHaveProperty("was");
+    expect(stats.held_records).toEqual([]);
   });
 
   it("blow-away: a shell record at a path a plain note of the export took is left out, the rest restored", async () => {

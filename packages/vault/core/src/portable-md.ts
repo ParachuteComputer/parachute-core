@@ -3540,13 +3540,13 @@ async function importVaultReplay(
     ).get(id, ...SHELL_TYPES)) {
       // The import may have just set this record aside as held (a bad field, say): it was never written, so drop that.
       const heldAt = stats.held_records?.findIndex((h) => h.id === id) ?? -1;
-      if (heldAt >= 0) stats.held_records!.splice(heldAt, 1);
+      const heldWhy = heldAt >= 0 ? stats.held_records!.splice(heldAt, 1)[0]!.why : null;
       stats.skipped_builtins?.push({
         id,
         path,
         kind: "parachute/held",
         types: importedTypes,
-        reason: "this vault holds this record live under the same id; a merge keeps it (import with include-shell, or blow-away, to replace it)",
+        reason: `${heldWhy ? `held on import (${heldWhy}), and ` : ""}this vault holds this record live under the same id; a merge keeps it (import with include-shell, or blow-away, to replace it)`,
       });
       continue;
     }
@@ -3653,9 +3653,12 @@ async function importVaultReplay(
         }
       }
     };
+    // A record replacing the vault's held copy of it takes none of the held copy's fields (`was`, `why`, the bad
+    // value), even when its file declares no metadata.
+    const repairsHeld = !heldRec && !!existing && [...(existing.types ?? []), ...(existing.tags ?? [])].includes("parachute/held");
     try {
       if (heldRec) await writeHeld(types, tags, metadata);
-      else await writeNoteToStore(types, tags, metadata);
+      else await writeNoteToStore(types, tags, metadata ?? (repairsHeld ? {} : undefined));
     } catch (err: any) {
       // A shell record whose path is taken after all (one the checks above couldn't see) is left out and reported,
       // never aborting the import (T-700 F5). Before, a merge left out every shell record without a word. Other records

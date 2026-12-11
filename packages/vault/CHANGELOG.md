@@ -13,7 +13,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   vault has none of; one the vault has its own of (the same id, a second singleton, a taken path or unique value) is
   kept as the vault's and listed in `skipped_builtins` with `kind` (new field) and `reason`, in a dry run too. A
   clash with another record of the same import is not the vault's own: a shell record at a path another record of
-  the export took is left out and listed (dry run too), in any mode, never aborting the import. A merge leaves out a
+  the export took (read earlier) is left out and listed (dry run too), in any mode, rather than aborting the import. A merge leaves out a
   held copy of a shell record the vault holds live under the same id, and lists it; a shell record replaces the
   vault's held copy of it. Otherwise a held record is never left out:
   at a taken path it lands at `<path> (held <its id>)` (no path if that is taken too) and `held_records` says so. `includeShell` (CLI
