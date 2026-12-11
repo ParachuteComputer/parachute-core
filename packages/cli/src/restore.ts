@@ -19,12 +19,12 @@
 //   4. moves the installed program (core/, bin/, transcription/, .bun/) into the staged home, moves the live home aside
 //      to `<home>.before-restore-<time>`, and renames the staged home into its place.
 // A snapshot from before manifest version 2 (an upgrade's database backup) holds only databases: the live home's other
-// files and its attachment files are carried into the restored home, and the command says so.
+// files, its attachment files and any database it doesn't hold are carried into the restored home, and it says so.
 //
 // One vault (`--vault <name> --as <new-name>`) is added beside the live ones and touches nothing else, so it may run
 // while the server does: the vault's files are staged in vault/data/.restoring-<new-name>-<time>, checked, and renamed
 // to vault/data/<new-name>. It has a new name, no vault-local credentials (the copy's token rows and api_keys are
-// dropped) and no git mirror; only the box's admins reach it until it is shared.
+// dropped), no triggers and no git mirror; only the box's admins reach it until it is shared.
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -49,8 +49,8 @@ import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
-import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
-import { readDatabase } from "./home.ts";
+import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
 import { exportChanged, holders } from "./takeover.ts";
 
@@ -157,8 +157,12 @@ export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: s
   const problem = (path: string, why: string) => out.problems.push({ path, problem: why });
   for (const [rel, hash] of Object.entries(snap.manifest.files)) {
     if (only && !rel.startsWith(only.prefix)) continue;
-    const at = join(snap.path, "home", rel);
     out.files++;
+    const at = confineAssetPath(join(snap.path, "home"), rel);
+    if (!at) {
+      problem(rel, "its path leaves the snapshot's home/: refused");
+      continue;
+    }
     if (!existsSync(at)) {
       problem(rel, "missing");
       continue;
@@ -315,6 +319,13 @@ function putFilesBack(snap: Snapshot, vault: string, liveRoot: string, stageFrom
   }
 }
 
+/** `rel` under `root`, or a refusal: a manifest path never leads out of the folder it names a file in. */
+function under(root: string, rel: string): string {
+  const at = confineAssetPath(root, rel);
+  if (!at) throw new RestoreError(EXIT.failed, `the manifest names ${rel}, which leaves ${root}; nothing was changed`);
+  return at;
+}
+
 function checkDatabases(root: string, rels: string[]): void {
   for (const rel of rels.filter(isDb)) {
     const bad = integrity(join(root, rel));
@@ -342,7 +353,8 @@ export interface HomeRestored {
 export function restoreHome(home: string, snap: Snapshot, opts: { env: NodeJS.ProcessEnv; forget?: boolean; say?: (s: string) => void }): HomeRestored {
   const say = opts.say ?? (() => {});
   const env = opts.env;
-  home = resolve(home);
+  // A home that is a symlink (to a data disk) is restored where its data is: the link keeps pointing at it.
+  home = real(resolve(home));
   const live = existsSync(home);
   if (live) {
     const held = holders(home);
@@ -363,6 +375,9 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
   mkdir(parent);
   mkdirSync(staged, { mode: DIR_MODE });
   const got: FilesBack = { restored: 0, already: 0, kept_live: [] };
+  const aside = join(parent, `${base}.before-restore-${t}`);
+  const carried: string[] = [];
+  let asideDone = false;
   const out: HomeRestored = { restored: true, snapshot: snap.name, home, moved_aside: null, rescue_dir: null, rescued_notes: 0, revocations_kept: null, attachments_backed_up: snap.v2, attachments: got };
   try {
     // 1. Stage. A version 2 snapshot is the whole home; an older one is its databases, over the live home's other files.
@@ -378,7 +393,7 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
         chmodSync(join(staged, rel), FILE_MODE);
       }
     }
-    for (const [rel, hash] of Object.entries(snap.manifest.files)) copyChecked(join(snap.path, "home", rel), join(staged, rel), hash, rel);
+    for (const [rel, hash] of Object.entries(snap.manifest.files)) copyChecked(under(join(snap.path, "home"), rel), under(staged, rel), hash, rel);
     checkDatabases(staged, Object.keys(snap.manifest.files));
     // Where each vault reads its files once restored: the restored settings say (vault/.env's ASSETS_DIR), or the env.
     if (snap.v2) {
@@ -416,27 +431,64 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
 
     // 4. The swap: the installed program goes along, the live home moves aside (never deleted), the staged one in.
     if (live) {
-      // An older snapshot has no attachment files: the live ones go along, so the restored notes keep theirs.
-      const carry = [...INSTALLED, ...(snap.v2 ? [] : dbVaults.flatMap((v) => [join("vault", "data", v, "assets")]))];
-      out.moved_aside = join(parent, `${base}.before-restore-${t}`);
-      for (const rel of carry) {
+      const carry = [...INSTALLED];
+      if (!snap.v2) {
+        // An older snapshot holds only databases: the live attachment files go along (each vault's assets/, or a shared
+        // ASSETS_DIR inside the home), and so does every live database it doesn't list (one its backup skipped as
+        // unreadable, a vault it doesn't have), as the rollback leaves them in place.
+        for (const v of dbVaults) {
+          const root = real(resolve(assetsRoot(home, v, env)));
+          if (inside(root, home) && root !== home) carry.push(relative(home, root));
+        }
+        for (const d of databases(home, { hub: 0, vault: 0 })) {
+          if (d.rel in snap.manifest.files) continue;
+          if (d.rel === "hub.db") carry.push("hub.db", "hub.db-wal", "hub.db-shm");
+          else carry.push(dirname(d.rel));
+        }
+      }
+      for (const rel of new Set(carry)) {
         if (!existsSync(join(home, rel)) || existsSync(join(staged, rel))) continue;
         mkdir(dirname(join(staged, rel)));
         renameSync(join(home, rel), join(staged, rel));
+        carried.push(rel);
       }
-      renameSync(home, out.moved_aside);
+      renameSync(home, aside);
+      asideDone = true;
+      out.moved_aside = aside;
     }
     renameSync(staged, home);
     chmodSync(home, DIR_MODE);
   } catch (err) {
-    // Before the swap nothing of the home has changed but what was carried: put it back, and drop the staged copy.
-    if (existsSync(staged) && live && existsSync(home)) {
-      for (const rel of INSTALLED) if (existsSync(join(staged, rel)) && !existsSync(join(home, rel))) renameSync(join(staged, rel), join(home, rel));
-      rmSync(staged, { recursive: true, force: true });
-    } else if (existsSync(staged) && !live) rmSync(staged, { recursive: true, force: true });
-    throw err;
+    throw putBack(err, { home, staged, aside, asideDone, carried, live });
   }
   return out;
+}
+
+/**
+ * A restore that failed: undo what it moved (the live home back in place, what was carried into the staged copy back
+ * into it), then drop the staged copy, but only once all of that is back. Returns the error to throw: the first one,
+ * or, when putting back failed too, one that says where everything is.
+ */
+function putBack(err: unknown, w: { home: string; staged: string; aside: string; asideDone: boolean; carried: string[]; live: boolean }): unknown {
+  const failures: string[] = [];
+  const attempt = (fn: () => void) => {
+    try {
+      fn();
+    } catch (e) {
+      failures.push(e instanceof Error ? e.message : String(e));
+    }
+  };
+  if (w.asideDone && !existsSync(w.home)) attempt(() => renameSync(w.aside, w.home));
+  if (w.live && existsSync(w.home)) {
+    for (const rel of [...w.carried].reverse()) {
+      if (existsSync(join(w.staged, rel)) && !existsSync(join(w.home, rel))) attempt(() => renameSync(join(w.staged, rel), join(w.home, rel)));
+    }
+  }
+  const allBack = !failures.length && (!w.live || (existsSync(w.home) && w.carried.every((rel) => !existsSync(join(w.staged, rel)))));
+  if (allBack) rmSync(w.staged, { recursive: true, force: true });
+  if (!failures.length && allBack) return err;
+  const first = err instanceof Error ? err.message : String(err);
+  return new RestoreError(EXIT.failed, `${first}; putting the home back failed too (${failures.join("; ") || "something carried is still in the staged copy"}). Nothing was deleted: the live home is ${existsSync(w.home) ? `at ${w.home}` : `in ${w.aside}`}, and the staged copy, with what was carried into it (${w.carried.join(", ") || "nothing"}), is in ${w.staged}. Move ${existsSync(w.home) ? `those back into ${w.home}` : `${w.aside} back to ${w.home}`} by hand.`);
 }
 
 /** What a whole-home restore says: what came back, what was kept, and what the revocations do and don't cover. */
@@ -465,6 +517,7 @@ export interface VaultRestored {
   vault: string;
   as: string;
   path: string;
+  attachments_backed_up: boolean;
   attachments: FilesBack;
 }
 
@@ -478,14 +531,29 @@ function newVaultName(home: string, as: string | undefined): string {
 }
 
 /** vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). */
-function renamedVaultYaml(text: string, name: string): string {
-  let out = /^name:.*$/m.test(text) ? text.replace(/^name:.*$/m, `name: ${name}`) : `name: ${name}\n${text}`;
-  out = out.replace(/^api_keys:.*(?:\r?\n(?:[ \t-].*)?)*?(?=\r?\n\S|$)/m, "").replace(/\n{3,}/g, "\n\n");
-  return out.endsWith("\n") ? out : `${out}\n`;
+export function renamedVaultYaml(text: string, name: string): string {
+  const out: string[] = [];
+  let inKeys = false;
+  let named = false;
+  for (const line of text.split(/\r?\n/)) {
+    const top = /^\S/.test(line);
+    if (inKeys && !top) continue; // a line of the api_keys block (indented, or a list item under it)
+    inKeys = false;
+    if (/^api_keys:/.test(line)) {
+      inKeys = true;
+      continue;
+    }
+    if (/^name:/.test(line)) {
+      out.push(`name: ${name}`);
+      named = true;
+    } else out.push(line);
+  }
+  if (!named) out.unshift(`name: ${name}`);
+  return `${out.join("\n").replace(/\n+$/, "")}\n`;
 }
 
 export function restoreVault(home: string, snap: Snapshot, vault: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): VaultRestored {
-  home = resolve(home);
+  home = real(resolve(home));
   const name = newVaultName(home, asName);
   const prefix = `vault/data/${vault}/`;
   if (!snap.manifest.files[`${prefix}vault.db`]) {
@@ -505,14 +573,15 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
       if (!rel.startsWith(prefix)) continue;
       const sub = rel.slice(prefix.length);
       if (VAULT_SKIP.has(sub)) continue;
-      copyChecked(join(snap.path, "home", rel), join(staged, sub), hash, rel);
+      copyChecked(under(join(snap.path, "home"), rel), under(staged, sub), hash, rel);
     }
     const yaml = join(staged, "vault.yaml");
     writeFileSync(yaml, renamedVaultYaml(existsSync(yaml) ? readFileSync(yaml, "utf8") : "", name), { mode: FILE_MODE });
     // A fresh registration: the copy keeps none of the old vault's own credential rows (they name the old vault).
     const db = new Database(join(staged, "vault.db"));
     try {
-      for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger"]) {
+      // Its triggers too: a copy must not fire the live vault's webhooks.
+      for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger", "triggers"]) {
         if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) db.run(`DELETE FROM ${table}`);
       }
     } finally {
@@ -532,9 +601,10 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   const registered = register(home);
   say(`Restored ${vault} from ${snap.name} as a new vault, ${name} (${got.restored} attachment file${got.restored === 1 ? "" : "s"}${got.already ? `, ${got.already} already in the shared assets folder` : ""}). The vault ${vault} was not touched.`);
   if (got.kept_live.length) say(`  ${got.kept_live.length} file${got.kept_live.length === 1 ? "" : "s"} in the shared assets folder differ from the snapshot; the live one was kept: ${got.kept_live.slice(0, 5).join(", ")}`);
-  say(`  ${name} has no git mirror and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
+  if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
+  say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
-  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments: got };
+  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got };
 }
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not. */
@@ -643,7 +713,7 @@ function vaultCommand(home: string, args: string[], env: NodeJS.ProcessEnv): { c
 }
 
 export function restorePortable(home: string, src: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): { restored: true; from: string; as: string; import_exit: number } {
-  home = resolve(home);
+  home = real(resolve(home));
   const name = newVaultName(home, asName);
   // The import needs the new vault to itself (the vault's import refuses beside a running server, after the create).
   const served = existsSync(home) ? servedBy(home) : [];

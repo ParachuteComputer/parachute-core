@@ -19,11 +19,11 @@ the wire-level detail.
   revoked, so nothing revoked since works again. An account deleted since comes back (its tokens stay revoked), and
   roles and vault lists are the snapshot's again; the command names both. Every note changed since is exported to
   `<home>-restore-rescue-<time>/`, and the live home moves aside to `<home>.before-restore-<time>`. Nothing is
-  deleted. An older snapshot that holds only databases (an upgrade's backup) restores those, keeps the live settings
-  and attachment files, and says that attachment files weren't in it. Asks first; `--yes` where nobody can be asked.
+  deleted. An older snapshot that holds only databases (an upgrade's backup) restores those, keeps the live settings,
+  attachment files and any database it doesn't hold, and says that attachment files weren't in it. Asks first; `--yes` where nobody can be asked.
 - **`parachute restore <snapshot> --vault <name> --as <new-name>`** brings one vault back beside the live ones, under
   a new name, with its attachment files, while the server runs. The live vault is untouched. The copy has no git
-  mirror and no vault-local keys, and is registered so the server serves it at once. An existing name is refused.
+  mirror, no triggers and no vault-local keys, and is registered so the server serves it at once. An existing name is refused.
 - **`parachute restore <export.tar | folder> --as <new-name>`** creates a vault and imports a portable export
   (formats 1–4) into it, printing the import's full report. A tar entry that would leave its folder, or a link, is
   refused.

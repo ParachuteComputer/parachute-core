@@ -253,9 +253,17 @@ describe("parachute backup verify and parachute restore", () => {
     expect(existsSync(join(out.moved_aside, "vault", "data", `${name}-back`, "vault.db"))).toBe(true);
     expect(lstatSync(h).mode & 0o777).toBe(0o700);
     expect(dir).toBe(join(dirname(h), ".parachute-backups"));
-    // The restored home serves again.
-    const again = await cli(h, ["backup", "verify"]);
-    expect(again.code, tail(again.stderr)).toBe(0);
+    // The restored home serves again, the snapshot's note from it.
+    const s2 = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s2.proc.exitCode !== null || (await s2.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s2.proc.exitCode === null, tail(s2.log())).toBe(true);
+      const n1 = await s2.ask(`${origin}/vault/${name}/api/notes/n1`, operator);
+      expect(n1.status, JSON.stringify(n1.body)).toBe(200);
+      expect(JSON.stringify(n1.body)).toContain("as backed up");
+    } finally {
+      await s2.stop();
+    }
   }, 240_000);
 
   test("restore <export.tar> --as <new-name> imports a portable export into a new vault", async () => {

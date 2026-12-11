@@ -102,8 +102,8 @@ parachute restore <export.tar | folder> --as <new-name>      a portable export, 
 
 **One vault back** (the everyday case: something was deleted last week). `--vault notes --as notes-back` adds the
 snapshot's `notes` as a new vault, `notes-back`, with its attachment files. The live `notes` is not touched, and the
-server can keep running: the new vault is registered and served at once. It has no git mirror and none of the old
-vault's own keys; the box's admins reach it, and you share it like any vault. Copy back what you need, then remove it.
+server can keep running: the new vault is registered and served at once. It has no git mirror, no triggers (a copy
+must not fire the live vault's webhooks) and none of the old vault's own keys; the box's admins reach it, and you share it like any vault. Copy back what you need, then remove it.
 A name that is already taken is refused.
 
 **The whole home** (a broken disk, a bad change). Stop Parachute first: the restore refuses (exit 7) while anything
@@ -126,8 +126,13 @@ Attachment files added since the snapshot, and the vaults' git mirrors, are in t
 with `PARACHUTE_BACKUP_DIR` or the snapshot's path. It asks before it starts; add `--yes` where nobody can be asked.
 
 A snapshot from before manifest version 2 (an upgrade's database backup) holds only the databases: the restore puts
-those back over the live home's settings, keeps the live attachment files, and says that attachment files weren't in
-the snapshot.
+those back over the live home's settings, keeps the live attachment files and any live database the snapshot doesn't
+hold (one its backup skipped as unreadable, a vault it doesn't have), and says that attachment files weren't in the
+snapshot.
+
+A home that is a symlink (`~/.parachute` → a data disk) is restored where its data is; the link is left as it is. If
+a step fails, the restore puts back what it moved and removes its staged copy; if putting back fails too, it says
+where everything is.
 
 **A portable export.** `parachute restore notes.tar --as notes-2` (or an export folder) creates the vault `notes-2`
 and runs the vault's import into it, printing its report: what it created, and each record it held or skipped, and

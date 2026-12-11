@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
-import { findSnapshot, restoreCommand, untar, verifySnapshot } from "./restore.ts";
+import { findSnapshot, renamedVaultYaml, restoreCommand, untar, verifySnapshot } from "./restore.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -181,6 +181,63 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "utf8")).toContain("name: notes");
     expect(existsSync(join(h.home, "vault", "config.yaml"))).toBe(true);
   }, 60_000);
+
+  test("an older snapshot that skipped a database (unreadable then): the live one is kept, not lost", () => {
+    const h = makeHome();
+    expect(core(h.home, ["vault", "create", "other", "--no-mirror", "--json"]).code).toBe(0);
+    note(h.home, "other", "o1", "only live");
+    const old = join(h.base, "parachute-upgrade", "skipped");
+    upgradeBackup(h.home, old, "0.8", ["vault/data/other/vault.db"]);
+    const r = run((o, e) => restoreCommand([old, "--yes", "--json"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    const v = new Database(join(h.home, "vault", "data", "other", "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'o1'").get() as { content: string }).content).toBe("only live");
+    v.close();
+    expect(readFileSync(join(h.home, "vault", "data", "other", "vault.yaml"), "utf8")).toContain("name: other");
+  }, 60_000);
+
+  test.skipIf(process.getuid?.() === 0)("a restore that fails mid-swap puts back everything it carried; nothing is lost", () => {
+    const h = makeHome();
+    for (const d of ["core", "transcription"]) {
+      mkdirSync(join(h.home, d, "x"), { recursive: true });
+      writeFileSync(join(h.home, d, "x", "file"), `${d} bytes`);
+    }
+    // A folder without write permission can't be moved to another parent (its ".." can't be updated): the carry of
+    // core/ succeeds, then transcription/ fails, after core/ is already in the staged copy.
+    chmodSync(join(h.home, "transcription"), 0o500);
+    try {
+      const r = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
+      expect(r.code).toBe(1);
+    } finally {
+      chmodSync(join(h.home, "transcription"), 0o700);
+    }
+    expect(readFileSync(join(h.home, "core", "x", "file"), "utf8")).toBe("core bytes");
+    expect(readFileSync(join(h.home, "transcription", "x", "file"), "utf8")).toBe("transcription bytes");
+    expect(existsSync(join(h.home, "hub.db"))).toBe(true);
+    expect(readdirSync(h.base).filter((n) => n.includes("restoring") || n.includes("before-restore"))).toEqual([]);
+  }, 60_000);
+
+  test("a manifest path that leaves the snapshot is a fault, and nothing is written outside", () => {
+    const h = makeHome();
+    const m = join(h.dir, "snapshots", h.snapshot, "manifest.json");
+    const manifest = JSON.parse(readFileSync(m, "utf8"));
+    writeFileSync(join(h.dir, "snapshots", "planted"), "payload");
+    manifest.files["../planted"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
+    chmodSync(m, 0o600);
+    writeFileSync(m, JSON.stringify(manifest));
+    const v = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(v.code).toBe(1);
+    expect(JSON.parse(v.out).problems).toContainEqual({ path: "../planted", problem: expect.stringContaining("leaves") });
+    const r = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
+    expect(r.code).toBe(1);
+    expect(existsSync(join(h.base, "planted"))).toBe(false);
+  }, 60_000);
+
+  test("vault.yaml under a new name drops the copy's api_keys block, keeps the rest", () => {
+    const yaml = 'name: notes\ncreated_at: "2026-12-01"\napi_keys:\n  - id: k1\n    key_hash: sha256:made-up\n  - id: k2\n    key_hash: sha256:also\ndescription: |\n  kept\n';
+    expect(renamedVaultYaml(yaml, "notes-back")).toBe('name: notes-back\ncreated_at: "2026-12-01"\ndescription: |\n  kept\n');
+    expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
+  });
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
     const h = makeHome();
