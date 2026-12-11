@@ -218,6 +218,15 @@ describe("authenticateVaultRequest — hub JWT integration", () => {
     }
   });
 
+  test("the token's exp is carried as expires_at (ms), so the live socket stops at it (T-700 B2)", async () => {
+    seedVault("journal");
+    const token = await signJwt(kp, { iss: fixture.origin, aud: "vault.journal", scope: "vault:journal:read", ttlSeconds: 120 });
+    const exp = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).exp as number;
+    const result = await authenticateVaultRequest(bearer(token), readVaultConfig("journal")!);
+    expect("error" in result).toBe(false);
+    if (!("error" in result)) expect(result.expires_at).toBe(exp * 1000);
+  });
+
   test("narrowed read scope → permission='read'", async () => {
     seedVault("journal");
     const token = await signJwt(kp, {

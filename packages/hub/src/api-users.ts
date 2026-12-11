@@ -776,6 +776,8 @@ export const REVOCATION_LAG_SECONDS = 60;
  * scribe, etc.) cache the revocation list via scope-guard's
  * `REVOCATION_CACHE_TTL_MS = 60_000` — they may continue accepting
  * the revoked token for up to 60 seconds after this call returns.
+ * A vault live socket already open under the token closes on the vault's
+ * next check of it after that (every 10 s, T-700 B2), so up to ~70 s.
  *
  * - Friend-forgot-pw recovery path: fine. No adversary; the user
  *   re-authenticates and the lag is invisible.
