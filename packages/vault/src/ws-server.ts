@@ -100,6 +100,8 @@ export interface SubscribeWsData {
   token: string | null;
   /** The token's expiry (ms since the epoch); null when it has none (operator bearer, YAML key). No frame after it. */
   expiresAt: number | null;
+  /** Counts client re-auths, so an earlier one that answers late doesn't overwrite a later one's token. */
+  reauths?: number;
   /** Manager handle once the sub is live (null while pending). */
   handle: SubscriptionHandle | null;
   /** Pending-auth deadline timer (cleared on auth success / close). */
@@ -468,8 +470,9 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       closeWs(ws, WS_CLOSE.PROTOCOL, "vault not found");
       return;
     }
+    const seq = (ws.data.reauths = (ws.data.reauths ?? 0) + 1);
     const auth = await authenticateToken(vaultName, rawQuery, token, vaultConfig);
-    if (ws.data.handle === null) return; // closed while this ran
+    if (ws.data.handle === null || ws.data.reauths !== seq) return; // closed, or a later re-auth came, while this ran
     holdTo(ws, token, auth, "re-auth failed");
   }
 

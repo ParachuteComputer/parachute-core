@@ -26,9 +26,10 @@ afterAll(() => {
   for (const ws of open) ws.close();
 });
 
-/** The same pass, ending `seconds` from now. */
-function endingIn(token: string, seconds: number): string {
-  return resignClaims(token, { exp: Math.floor(Date.now() / 1000) + seconds });
+/** The same pass, ending `seconds` from now; with its exp in ms. */
+function endingIn(token: string, seconds: number): { token: string; exp: number } {
+  const exp = Math.floor(Date.now() / 1000) + seconds;
+  return { token: resignClaims(token, { exp }), exp: exp * 1000 };
 }
 
 /** Subscribe to `?tag=<TAG>` under `token`; also records how the socket closed. */
@@ -51,16 +52,18 @@ const upserts = (ws: LiveSocket) => ws.frames.filter((f) => f.type === "upsert")
 
 describe("a live socket stops when its token stops", () => {
   test("past the token's exp: no frame for a later write, closed 4401", async () => {
-    const ws = await watch(endingIn(await pass({ level: "read" }), 4));
+    const short = endingIn(await pass({ level: "read" }), 8);
+    const ws = await watch(short.token);
     await note(`${TAG}/before-exp.md`, "before exp", [TAG]);
     await ws.waitFor((f) => f.type === "upsert" && f.note.content === "before exp", "the write before exp");
 
-    await Bun.sleep(5_000);
+    // Write just after exp: the frame must not go out. (Written later, the 10 s check could close the socket first and
+    // hide a missing check before each frame; this leaves it a ~1% window.)
+    await Bun.sleep(short.exp - Date.now() + 150);
     await note(`${TAG}/after-exp.md`, "after exp", [TAG]);
-    // Closed at once by the write's event, or by the periodic check: within its 10 s either way.
     const closed = await Promise.race([ws.closed, Bun.sleep(15_000).then(() => ({ code: 0, reason: "still open" }))]);
     expect({ closed: closed.code, upserts: upserts(ws) }).toEqual({ closed: 4401, upserts: ["before exp"] });
-  }, 30_000);
+  }, 40_000);
 
   test("revoked at the hub: closed 4401 within the revocation window, no frame after, and REST refuses it too", async () => {
     const token = await pass({ level: "read" });
@@ -80,13 +83,13 @@ describe("a live socket stops when its token stops", () => {
 
   test("a client that re-auths with a fresh token before exp keeps its socket past the old exp", async () => {
     const token = await pass({ level: "read" });
-    const ws = await watch(endingIn(token, 4));
-    await Bun.sleep(1_000);
+    const short = endingIn(token, 8);
+    const ws = await watch(short.token);
     ws.send(JSON.stringify({ type: "auth", token })); // the same pass, ending later (an hour, the mint's default)
-    await Bun.sleep(4_500);
+    await Bun.sleep(short.exp - Date.now() + 1_000);
     await note(`${TAG}/after-refresh.md`, "after refresh", [TAG]);
     await ws.waitFor((f) => f.type === "upsert" && f.note.content === "after refresh", "the write after the old exp");
     const closed = await Promise.race([ws.closed, Bun.sleep(500).then(() => null)]);
     expect(closed).toBeNull();
-  }, 30_000);
+  }, 40_000);
 });
