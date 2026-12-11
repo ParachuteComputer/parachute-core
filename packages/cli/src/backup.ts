@@ -133,17 +133,24 @@ export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.en
     dir = resolve(expanded);
     if (!isAbsolute(expanded)) dirProblem = `backup.dir must be an absolute path (or start with ~/), not "${given}"`;
   } else {
-    // Beside the home: `~/.parachute` backs up to `~/.parachute-backups`. A home at the top of its disk (a container's
+    // Beside the home and named for it: `~/.parachute` backs up to `~/.parachute-backups`, `/srv/p/a` to
+    // `/srv/p/a-backups`, so two homes side by side never share one. A home at the top of its disk (a container's
     // /data) has no "beside" that survives the container, so it needs a folder named for it.
     const parent = dirname(absHome);
-    dir = join(parent, ".parachute-backups");
+    dir = join(parent, `${basename(absHome)}-backups`);
     if (parent === dirname(parent)) dirProblem = `the home ${absHome} is at the top of its disk, so there is no safe default; set backup.dir (env ${ENV.dir}) to a second disk or mount`;
   }
   const [rDir, rHome] = [real(dir), real(absHome)];
+  const owner = (readJson(join(dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
   if (dirProblem) {
     // already refused
   } else if (inside(rDir, rHome)) dirProblem = `the backup folder ${dir} is inside the home ${absHome}; a backup there goes with the home. Set backup.dir (env ${ENV.dir}) outside it`;
   else if (inside(rHome, rDir)) dirProblem = `the home ${absHome} is inside the backup folder ${dir}; set backup.dir (env ${ENV.dir}) beside it, not around it`;
+  // A folder you chose is never made: missing, it is most likely a disk not mounted, and a backup made in its place
+  // would fill the disk the home is on.
+  else if (given && !existsSync(dir)) dirProblem = `the backup folder ${dir} does not exist; is its disk mounted? Make the folder, or set backup.dir (env ${ENV.dir}) to one that exists`;
+  // One home per folder: another home's retention and sweep would remove this one's snapshots and files.
+  else if (typeof owner === "string" && owner !== rHome) dirProblem = `the backup folder ${dir} holds the backups of another home (${owner}); set backup.dir (env ${ENV.dir}) to a folder of this home's own (if this home moved there, remove ${join(dir, OWNER_FILE)})`;
   const postHook = pick("backup.post_hook", ENV.postHook);
   return { schedule, dir, ...(dirProblem ? { dirProblem } : {}), ...(postHook ? { postHook } : {}) };
 }
@@ -179,9 +186,15 @@ export interface LastBackup {
   /** The last run that ended ok (this one, or carried from before). */
   last_ok_at?: string;
   error?: string;
+  /** Another backup into the folder held the lock: this run did nothing and recorded nothing (never written). */
+  busy?: true;
 }
 
 export const LAST_FILE = "last-backup.json";
+/** In the backup folder: the home it belongs to (`{ "home": <real path> }`), so a second home is refused there. */
+export const OWNER_FILE = "home.json";
+/** `parachute backup now`'s exit code when another backup into the folder is running (EX_TEMPFAIL). */
+export const EXIT_BUSY = 75;
 /** Where the last run is written when the backup folder can't be (a disk not mounted): the home's run/ folder. */
 export const LAST_FALLBACK = join("run", LAST_FILE);
 
@@ -278,6 +291,8 @@ export interface Manifest {
   files: Record<string, string>;
   /** Each database's schema number. */
   schemas: Record<string, number | null>;
+  /** Databases in the home other than hub.db and the vaults', left out (a live database is copied by VACUUM INTO only). */
+  left_out?: string[];
   vaults: Record<
     string,
     {
@@ -329,9 +344,25 @@ function copyOnce(src: string, dest: string): void {
   chmodSync(dest, FILE_MODE);
 }
 
-/** VACUUM INTO: a consistent copy of a live database, its WAL included, with writers going on. */
+/** copyOnce, or false when the file went away (or can't be read) since it was listed; a half copy is removed. */
+function copyIfThere(src: string, dest: string): boolean {
+  try {
+    copyOnce(src, dest);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "EACCES" && code !== "EPERM") throw err;
+    rmSync(dest, { force: true });
+    return false;
+  }
+}
+
+/**
+ * VACUUM INTO: a consistent copy of a live database, its WAL included, with writers going on. Read-only, so the backup
+ * never changes the home (a read-write connection closing last would checkpoint the WAL into it).
+ */
 function vacuumInto(src: string, dest: string): void {
-  const db = new Database(src, { readwrite: true, create: false });
+  const db = new Database(src, { readonly: true });
   try {
     db.exec("PRAGMA busy_timeout = 30000");
     db.run("VACUUM INTO ?", [dest]);
@@ -371,14 +402,24 @@ export function assetsRoot(home: string, vault: string, env: NodeJS.ProcessEnv =
   return shared ? resolve(shared) : join(home, "vault", "data", vault, "assets");
 }
 
-/** In a vault's folder, what the snapshot leaves out: the database (copied by VACUUM), attachment files, the git mirror. */
-const VAULT_SKIP = new Set(["vault.db", "vault.db-wal", "vault.db-shm", "assets", "mirror"]);
-const skipVaultEntry = (name: string) => VAULT_SKIP.has(name) || /\.(db|db-wal|db-shm|lock|tmp)$/.test(name);
+/**
+ * What the snapshot leaves out of the home: what the next install brings back (the core runtime, bin, transcription
+ * models, bun's cache), run state and logs, attachment files and git mirrors (files/ has the attachments), and
+ * databases with their sidecars (hub.db and each vault.db are copied by VACUUM INTO; another database is named in the
+ * manifest's left_out, never copied live byte by byte).
+ */
+const HOME_SKIP_TOP = new Set(["run", "core", "bin", "transcription", ".bun"]);
+const HOME_SKIP_DIR = new Set(["node_modules", "logs", ".rename-backups"]);
+const isDbFile = (name: string) => /\.(db|sqlite|sqlite3)$/.test(name);
+const isSidecar = (name: string) => /\.(db-wal|db-shm|db-journal|sqlite-wal|sqlite-shm|lock|tmp|sock|pid)$/.test(name);
 
-/** Every regular file under `dir` (relative), skipping what `skip` names at the top. Symlinks are not followed. */
-function filesUnder(dir: string, skip: (name: string) => boolean = () => false): string[] {
+/**
+ * Every regular file under `dir` (relative paths), skipping what `skip(rel, isDir)` says, a skipped folder with all it
+ * holds. Symlinks are not followed.
+ */
+function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false): string[] {
   const out: string[] = [];
-  const walk = (rel: string, top: boolean) => {
+  const walk = (rel: string) => {
     let names: string[] = [];
     try {
       names = readdirSync(join(dir, rel)).sort();
@@ -386,15 +427,42 @@ function filesUnder(dir: string, skip: (name: string) => boolean = () => false):
       return;
     }
     for (const n of names) {
-      if (top && skip(n)) continue;
       const r = rel ? join(rel, n) : n;
-      const st = lstatSync(join(dir, r));
-      if (st.isDirectory()) walk(r, false);
-      else if (st.isFile()) out.push(r);
+      const st = lstatSync(join(dir, r), { throwIfNoEntry: false });
+      if (!st) continue; // gone since the listing
+      if (st.isDirectory()) {
+        if (!skip(r, true)) walk(r);
+      } else if (st.isFile() && !skip(r, false)) out.push(r);
     }
   };
-  walk("", true);
+  walk("");
   return out;
+}
+
+/** The home's files the snapshot copies as they are (see HOME_SKIP_TOP), and the databases it leaves out. */
+function homeFiles(home: string, env: NodeJS.ProcessEnv): { copy: string[]; leftOut: string[] } {
+  const realHome = real(resolve(home));
+  const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
+  const sharedAssets = shared ? real(resolve(shared)) : undefined;
+  const leftOut: string[] = [];
+  const copy = filesUnder(home, (rel, isDir) => {
+    const parts = rel.split(sep);
+    const name = parts[parts.length - 1]!;
+    if (isDir) {
+      if (parts.length === 1 && HOME_SKIP_TOP.has(name)) return true;
+      if (HOME_SKIP_DIR.has(name)) return true;
+      if (parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && (name === "assets" || name === "mirror")) return true;
+      return sharedAssets !== undefined && join(realHome, rel) === sharedAssets;
+    }
+    if (isSidecar(name)) return true;
+    if (isDbFile(name)) {
+      const vaultDb = parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && name === "vault.db";
+      if (rel !== "hub.db" && !vaultDb) leftOut.push(rel);
+      return true;
+    }
+    return false;
+  });
+  return { copy, leftOut };
 }
 
 /** The attachment paths a vault database names, each with whether every row naming it let its file go. */
@@ -460,6 +528,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     } catch (err) {
       if (isLockBusy(err)) {
         busy = true; // the backup that holds it records its own outcome; this one changes nothing
+        result.busy = true;
         throw new BackupError("another backup into this folder is running; this one did nothing");
       }
       throw err;
@@ -473,20 +542,28 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       if (have < need * 1.1 + 50e6) throw new BackupError(`not enough room in ${s.dir}: ${what} needs ${mb(need)} and the disk has ${mb(have)} free. Nothing was removed.`);
     };
 
-    // A run cut short (a crash, a full disk) leaves a .partial-* folder: the lock says none is running now.
-    for (const n of readdirSync(join(s.dir, "snapshots"))) if (n.startsWith(".partial-")) rmSync(join(s.dir, "snapshots", n), { recursive: true, force: true });
+    if (!existsSync(join(s.dir, OWNER_FILE))) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
 
-    // 1. Room for the databases and the small files.
+    // A run cut short (a crash, a full disk, serve stopping) leaves a .partial-* folder, a files/.incoming-* copy and
+    // *.tmp files: the lock says none is running now.
+    for (const n of readdirSync(join(s.dir, "snapshots"))) if (n.startsWith(".partial-")) rmSync(join(s.dir, "snapshots", n), { recursive: true, force: true });
+    for (const d of [s.dir, join(s.dir, "files")]) for (const n of readdirSync(d)) if (n.startsWith(".incoming-") || n.endsWith(".tmp")) rmSync(join(d, n), { force: true });
+
+    // 1. Room for the databases and the home's other files.
     const vaults = homeVaults(home);
     const dbs = [...(existsSync(join(home, "hub.db")) ? ["hub.db"] : []), ...vaults.map((v) => join("vault", "data", v, "vault.db"))];
-    const sizeOf = (p: string) => (existsSync(p) ? statSync(p).size : 0);
-    roomFor(dbs.reduce((n, rel) => n + sizeOf(join(home, rel)) + sizeOf(join(home, `${rel}-wal`)), 0), "the databases");
+    const sizeOf = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
+    const { copy: small, leftOut } = homeFiles(home, env);
+    roomFor(
+      dbs.reduce((n, rel) => n + sizeOf(join(home, rel)) + sizeOf(join(home, `${rel}-wal`)), 0) + small.reduce((n, rel) => n + sizeOf(join(home, rel)), 0),
+      "the databases and settings",
+    );
 
     const name = snapshotName(now);
     partial = join(s.dir, "snapshots", `.partial-${name}`);
     const snapHome = join(partial, "home");
     mkdir(snapHome);
-    const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {} };
+    const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {}, ...(leftOut.length ? { left_out: leftOut } : {}) };
 
     // 2. Databases first (VACUUM INTO: consistent under live writers), then the small files beside them.
     for (const rel of dbs) {
@@ -497,14 +574,10 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       manifest.schemas[rel] = schemaOf(to, s.dir) ?? null;
       say(`  ${rel}`);
     }
-    const small = [join("vault", "config.yaml"), join("vault", ".env"), "parachute.yaml"];
-    for (const v of vaults) for (const f of filesUnder(join(home, "vault", "data", v), skipVaultEntry)) small.push(join("vault", "data", v, f));
     for (const rel of small) {
-      const from = join(home, rel);
-      if (!existsSync(from) || !lstatSync(from).isFile()) continue;
       const to = join(snapHome, rel);
       mkdir(dirname(to));
-      copyOnce(from, to);
+      if (!copyIfThere(join(home, rel), to)) continue; // removed since the listing
       manifest.files[rel] = sha256File(to);
     }
 
@@ -551,7 +624,11 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     try {
       for (const p of plan) {
         const tmp = join(s.dir, "files", `.incoming-${process.pid}`);
-        copyOnce(p.src, tmp);
+        if (!copyIfThere(p.src, tmp)) {
+          manifest.vaults[p.vault]!.missing.push(p.path); // deleted (or made unreadable) while the backup ran
+          result.files_missing++;
+          continue;
+        }
         const sha256 = sha256File(tmp);
         const file = placeCopy(s.dir, p.key, tmp, sha256);
         index[p.key] = { size: p.size, mtime_ms: p.mtime, sha256, file };
@@ -766,17 +843,16 @@ export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = p
     } catch (err) {
       return { removed: 0, skipped: `the live vault ${v} can't be read (${err instanceof Error ? err.message : String(err)})` };
     }
-    // The live vault names a path: its current copy stays (and, should the index not know it, the path's own place).
+    // The live vault names a path: its current copy stays (the path's own place, should the index not know it).
     for (const p of paths.keys()) {
       const c = canonicalAssetPath(root, p);
       if (!c) continue;
-      named.add(`${v}/${c}`);
-      const cur = index[`${v}/${c}`]?.file;
-      if (cur) named.add(cur);
+      const known = index[`${v}/${c}`];
+      named.add(known ? (known.file ?? `${v}/${c}`) : `${v}/${c}`);
     }
   }
   let removed = 0;
-  for (const rel of filesUnder(filesDir, (n) => n === "index.json" || n.startsWith("."))) {
+  for (const rel of filesUnder(filesDir, (rel) => !rel.includes(sep) && (rel === "index.json" || rel.startsWith(".")))) {
     const file = rel.split(sep).join("/");
     if (named.has(file)) continue;
     unlinkSync(join(filesDir, rel));
@@ -860,7 +936,7 @@ export function armBackupSchedule(home: string, opts: { say?: (s: string) => voi
         if (running === child) running = null;
         // A child that stopped before recording anything (refused by a check, killed) is recorded here, so health says
         // failed rather than never or stale.
-        if (code === 0 || stopped) return;
+        if (code === 0 || code === EXIT_BUSY || stopped) return; // busy: the backup that holds the lock records itself
         const dir = backupSettings(home, env).dir;
         const last = readLastBackup(home, dir);
         if (last && last.at >= startedAt) return;
@@ -928,7 +1004,7 @@ export function oldBackupArgs(args: string[]): string[] {
   return ["now", ...args];
 }
 
-/** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed, 2 usage. */
+/** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed, 2 usage, 75 another backup is running. */
 export function backupCommand(args: string[], home: string, env: NodeJS.ProcessEnv = process.env, out = console.log, err = console.error): number {
   const [verb = "now", ...rest] = args;
   const json = rest.includes("--json");
@@ -948,7 +1024,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);
     } else err(`parachute backup: failed: ${r.error}`);
-    return r.result === "ok" ? 0 : 1;
+    return r.result === "ok" ? 0 : r.busy ? EXIT_BUSY : 1;
   }
   if (verb === "status") {
     const h = backupHealth(home, env);

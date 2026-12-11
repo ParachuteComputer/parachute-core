@@ -3,7 +3,7 @@
 // full disk. Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   backupHealth,
   backupSettings,
   catchUpDue,
+  EXIT_BUSY,
   keepSet,
   listSnapshots,
   nextDue,
@@ -185,6 +186,20 @@ describe("parachute backup: the home, databases first, files once", () => {
     }
   });
 
+  test("a changed file's older copy is swept once no snapshot names it; its current copy stays", () => {
+    const h = makeHome();
+    const live = join(h.vault, "assets", "2026-12-01", "photo.png");
+    runBackup(h.home, { now: day(0), env: h.env });
+    writeFileSync(live, "made-up image bytes, edited");
+    const r = runBackup(h.home, { now: day(1), env: h.env });
+    const cur = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8")).vaults.notes.attachments["2026-12-01/photo.png"].file;
+    expect(cur).not.toBe("notes/2026-12-01/photo.png");
+    prune(h.dir, day(1), { daily: 1, weekly: 0, monthly: 0, yearly: 0 });
+    expect(sweepFiles(h.home, h.dir, h.env).removed).toBe(1);
+    expect(existsSync(join(h.dir, "files", "notes", "2026-12-01", "photo.png"))).toBe(false);
+    expect(readFileSync(join(h.dir, "files", cur), "utf8")).toBe("made-up image bytes, edited");
+  });
+
   test("a second backup while one holds the lock does nothing and records nothing", () => {
     const h = makeHome();
     runBackup(h.home, { now: day(0), env: h.env });
@@ -192,13 +207,85 @@ describe("parachute backup: the home, databases first, files once", () => {
     const lock = takeFileLock(join(h.dir, ".lock"), 0);
     try {
       const r = runBackup(h.home, { now: day(1), env: h.env });
-      expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another backup") });
+      expect(r).toMatchObject({ result: "failed", busy: true, error: expect.stringContaining("another backup") });
+      expect(backupCommand(["now", "--scheduled"], h.home, h.env, () => {}, () => {})).toBe(EXIT_BUSY);
     } finally {
       lock.close();
     }
     expect(readFileSync(join(h.dir, "last-backup.json"), "utf8")).toBe(before);
     expect(listSnapshots(h.dir)).toEqual([snapshotName(day(0))]);
     expect(backupHealth(h.home, h.env, day(0)).status).toBe("same-disk");
+  });
+
+  test("the home's state beside its databases is in the snapshot; installed software, run state, logs and other databases are not", () => {
+    const h = makeHome();
+    const put = (rel: string, text = "made-up") => {
+      mkdirSync(dirname(join(h.home, rel)), { recursive: true });
+      writeFileSync(join(h.home, rel), text);
+    };
+    for (const rel of ["agent-grants.json", "connections.json", "services.json", "well-known/x.json", "cloudflared/config.yml", "hub/git/repo/HEAD"]) put(rel);
+    for (const rel of ["core/runtime/bun", "run/serve.pid", "vault/logs/today.log", "transcription/model.bin", "hub.db-wal", "scribe.db"]) put(rel);
+    const r = runBackup(h.home, { now: day(0), env: h.env });
+    expect(r.result).toBe("ok");
+    const snap = join(h.dir, "snapshots", r.snapshot!);
+    const m = JSON.parse(readFileSync(join(snap, "manifest.json"), "utf8"));
+    for (const rel of ["agent-grants.json", "connections.json", "services.json", "well-known/x.json", "cloudflared/config.yml", "hub/git/repo/HEAD", "vault/config.yaml", "vault/.env", "vault/data/notes/vault.yaml"]) {
+      expect(m.files[rel], rel).toBeString();
+      expect(readFileSync(join(snap, "home", rel), "utf8")).toBe(rel.startsWith("vault/") ? readFileSync(join(h.home, rel), "utf8") : "made-up");
+    }
+    for (const rel of ["core/runtime/bun", "run/serve.pid", "vault/logs/today.log", "transcription/model.bin", "hub.db-wal", "scribe.db", "vault/data/notes/assets/2026-12-01/photo.png"]) {
+      expect(existsSync(join(snap, "home", rel)), rel).toBe(false);
+    }
+    expect(m.left_out).toEqual(["scribe.db"]);
+  });
+
+  test("an attachment that can't be read when it is copied is recorded missing; the backup goes on", () => {
+    const h = makeHome();
+    const live = join(h.vault, "assets", "2026-12-01", "photo.png");
+    chmodSync(live, 0o000); // listed (stat works), then the copy fails, as for a file deleted mid-run
+    try {
+      const r = runBackup(h.home, { now: day(0), env: h.env });
+      expect(r.result, r.error).toBe("ok");
+      const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
+      expect(m.vaults.notes.missing).toContain("2026-12-01/photo.png");
+      expect(readdirSync(join(h.dir, "files")).filter((n) => n.startsWith("."))).toEqual([]);
+    } finally {
+      chmodSync(live, 0o600);
+    }
+  });
+
+  test("leftovers of a run cut short (.incoming copy, .tmp files, .partial snapshot) are removed by the next", () => {
+    const h = makeHome();
+    runBackup(h.home, { now: day(0), env: h.env });
+    const left = [join(h.dir, "files", ".incoming-99999"), join(h.dir, "files", "index.json.99999.tmp"), join(h.dir, "last-backup.json.99999.tmp")];
+    for (const f of left) writeFileSync(f, "x".repeat(1000));
+    mkdirSync(join(h.dir, "snapshots", ".partial-x"));
+    runBackup(h.home, { now: day(1), env: h.env });
+    for (const f of [...left, join(h.dir, "snapshots", ".partial-x")]) expect(existsSync(f), f).toBe(false);
+  });
+
+  test("two homes side by side get a folder each; a folder that holds another home's backups is refused", () => {
+    const a = makeHome();
+    const b = join(dirname(a.home), "second");
+    mkdirSync(b);
+    new Database(join(b, "hub.db")).close();
+    expect(backupSettings(a.home, {}).dir).toBe(join(dirname(a.home), ".parachute-backups"));
+    expect(backupSettings(b, {}).dir).toBe(join(dirname(a.home), "second-backups"));
+    expect(runBackup(a.home, { now: day(0), env: {} }).result).toBe("ok");
+    const shared = { PARACHUTE_BACKUP_DIR: a.dir };
+    const r = runBackup(b, { now: day(1), env: shared });
+    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another home") });
+    expect(listSnapshots(a.dir)).toEqual([snapshotName(day(0))]);
+    expect(backupHealth(b, shared, day(1)).status).toBe("failed");
+  });
+
+  test("a chosen folder that doesn't exist (a disk not mounted) is never made", () => {
+    const h = makeHome();
+    const env = { PARACHUTE_BACKUP_DIR: join(root, `unmounted-${seq}`, "parachute") };
+    const r = runBackup(h.home, { now: day(0), env });
+    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("does not exist") });
+    expect(existsSync(env.PARACHUTE_BACKUP_DIR)).toBe(false);
+    expect(backupHealth(h.home, env, day(0)).status).toBe("failed");
   });
 
   test("a folder that can't be made: the failure is recorded in the home's run/ instead", () => {
@@ -355,6 +442,21 @@ describe("parachute backup: the schedule and the command", () => {
     await s.stop();
     expect(backupHealth(h.home, h.env).status).toBe("failed");
     expect(readLastBackup(h.home, h.dir)?.error).toContain("exited 5");
+  });
+
+  test("a scheduled child that found another backup running records nothing", async () => {
+    const h = makeHome();
+    runBackup(h.home, { now: new Date(Date.now() - 3 * 86400000), env: h.env }); // due again
+    const before = readFileSync(join(h.dir, "last-backup.json"), "utf8");
+    const done = Promise.withResolvers<void>();
+    const s = armBackupSchedule(h.home, {
+      say: () => {},
+      env: h.env,
+      spawn: () => ({ exited: Promise.resolve(EXIT_BUSY).finally(() => setTimeout(done.resolve, 10)), kill() {} }),
+    });
+    await done.promise;
+    await s.stop();
+    expect(readFileSync(join(h.dir, "last-backup.json"), "utf8")).toBe(before);
   });
 
   test("schedule off|on|HH:MM writes parachute.yaml; the old vault arguments map onto the new ones", () => {

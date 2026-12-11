@@ -2,13 +2,13 @@
 // `.parachute-backups` beside it (hub.db and each vault.db by VACUUM INTO, the settings, a version 2 manifest), folders
 // 0700 and files 0600; `parachute backup status` says why it isn't ok (never, same-disk); the vault's old name runs the
 // same backup; `parachute serve` backs a never-backed-up home up at its start, in a child, and a vault admin's
-// /vault/<name>/api/health reports it while the unauthenticated /health says nothing of it. Restore and verify are PR 1D.
+// /vault/<name>/api/health and the root /health report it to an admin, never to a reader or the unauthenticated. Restore and verify are PR 1D.
 //
 // Runs on the candidate (`TMPDIR=/tmp bun run candidate -- suites/lifecycle/box-backup.test.ts`), made-up data only.
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cli, freePort, newHome, until } from "../candidate-lib.ts";
 import { serveInNs } from "./_ns-serve.ts";
@@ -92,19 +92,33 @@ describe("parachute backup", () => {
     const { h, name, dir } = await home("backup-serve");
     const port = await freePort();
     const origin = `http://127.0.0.1:${port}`;
-    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin });
+    // Two callers the root /health accepts: a legacy config.yaml key that may only read, and the server-wide operator
+    // token (an admin).
+    const readKey = `pvk_${randomBytes(16).toString("hex")}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const keyHash = `sha256:${createHash("sha256").update(readKey).digest("hex")}`;
+    appendFileSync(join(h, "vault", "config.yaml"), `api_keys:\n  - id: k_reader\n    label: reader\n    scope: read\n    key_hash: ${keyHash}\n    created_at: "2026-12-01T00:00:00.000Z"\n`);
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator });
     try {
       const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
       expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
       const done = await until(() => existsSync(join(dir, "last-backup.json")), 60_000);
       expect(done, tail(s.log())).toBe(true);
       expect(JSON.parse(readFileSync(join(dir, "last-backup.json"), "utf8")), tail(s.log())).toMatchObject({ result: "ok" });
-      expect(s.log()).toContain("backing up (no backup yet)");
+      // No one ran `backup now`: the server did, at its start. (Its "backing up" line is not checked: the server's
+      // stdout to a pipe is flushed late, often after the child's own lines.)
 
       const open = await s.ask("http://127.0.0.1:1940/health");
       expect(open.status).toBe(200);
       expect(JSON.stringify(open.body)).not.toContain("backup");
       expect(JSON.stringify(open.body)).not.toContain(dir);
+      const rootReader = await s.ask("http://127.0.0.1:1940/health", readKey);
+      expect(rootReader.status).toBe(200);
+      expect(rootReader.body.vaults, JSON.stringify(rootReader.body)).toBeDefined(); // the key was accepted
+      expect(rootReader.body.backup).toBeUndefined();
+      const rootAdmin = await s.ask("http://127.0.0.1:1940/health", operator);
+      expect(rootAdmin.body.backup, JSON.stringify(rootAdmin.body)).toMatchObject({ status: "same-disk" });
+      expect(JSON.stringify(rootAdmin.body)).not.toContain(dir);
       const mint = async (scope: string) => {
         const m = await cli(h, ["auth", "mint-token", "--scope", `vault:${name}:${scope}`, "--ephemeral"], { env: { PARACHUTE_HUB_ORIGIN: origin } });
         expect(m.code, tail(m.stderr)).toBe(0);

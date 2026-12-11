@@ -500,8 +500,10 @@ export async function route(
     if ("error" in auth) {
       return Response.json({ status: "ok", embeddings });
     }
-    // The home's backup (T-700 F6, §5.5): its status and last run, for a caller with a pass. Never the folder's path.
-    const backup = backupHealthForHttp();
+    // The home's backup (T-700 F6, §5.5): its status and last run, for an admin (of any vault, as at
+    // /vault/<name>/api/health), never a reader. Never the folder's path.
+    const admin = listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
+    const backup = admin ? backupHealthForHttp() : null;
     return Response.json({ status: "ok", vaults: listVaults(), embeddings, ...(backup ? { backup } : {}) });
   }
 

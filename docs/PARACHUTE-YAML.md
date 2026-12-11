@@ -17,7 +17,7 @@ vaults:
     description: "What this vault is for."  # beats `description` in vault/data/notes/vault.yaml
 backup:                           # the home's nightly backup (docs/BACKUPS.md)
   schedule: "03:00"               # or "off" (env PARACHUTE_BACKUP_SCHEDULE)
-  dir: /mnt/second-disk/parachute # default: .parachute-backups beside the home (env PARACHUTE_BACKUP_DIR)
+  dir: /mnt/second-disk/parachute # default: <home>-backups beside the home; must exist (env PARACHUTE_BACKUP_DIR)
   post_hook: restic backup "$1"   # run after each backup with the snapshot's path (env PARACHUTE_BACKUP_POST_HOOK)
 ```
 

@@ -14,14 +14,21 @@ parachute backup schedule on          daily at 03:00 again
 parachute backup schedule 04:30       daily at 04:30
 ```
 
-`parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. An authenticated `GET /health`
-answers `backup: { status, last_at }`. The unauthenticated `/health` says nothing about backups and never shows a path.
+`parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,
+`GET /vault/<name>/api/health` (and the root `GET /health` with an admin key) answers `backup: { status, last_at }`.
+A reader's token and the unauthenticated `/health` get nothing about backups, and no answer ever shows a path.
 
 ## Where it goes
 
-By default the backups go in `.parachute-backups` beside the home: `~/.parachute` is backed up to `~/.parachute-backups`.
-They never go inside the home, because a backup there would be lost with the home. A backup holds password hashes and
-signing keys, so its folders are 0700 and its files 0600.
+By default the backups go beside the home, in a folder named for it: `~/.parachute` is backed up to
+`~/.parachute-backups`, `/srv/parachute/home` to `/srv/parachute/home-backups`. They never go inside the home, because a
+backup there would be lost with the home. A backup holds password hashes and signing keys, so its folders are 0700 and
+its files 0600.
+
+A folder holds one home's backups (`home.json` in it names the home): another home's backup there is refused, since
+each home's clean-up would remove the other's snapshots. A `backup.dir` you set must already exist. The backup never
+makes it, because a missing folder is most often a disk that isn't mounted, and a backup made in its place would land on
+the home's own disk.
 
 ```
 ~/.parachute-backups/
@@ -32,10 +39,17 @@ signing keys, so its folders are 0700 and its files 0600.
                                         each vault's attachments and its released and missing files
     home/hub.db
     home/vault/data/<vault>/vault.db, vault.yaml, …
-    home/vault/config.yaml, home/vault/.env, home/parachute.yaml
+    home/…                              the rest of the home (below)
+  home.json                             the home these backups are of
   last-backup.json                      the last run: when, ok or failed, bytes, files missing, same disk
 ```
 
+- **The whole home.** Besides the databases: the settings (`vault/config.yaml`, `vault/.env`, `parachute.yaml`), the
+  hub's state files (services, connections, agent grants, the tunnel's config, well-known files, the hub's git
+  repositories) and each vault's own files. Left out: what an install brings back (`core/`, `bin/`, `transcription/`
+  models, `.bun/`, `node_modules/`), run state (`run/`), logs, attachments and git mirrors (`files/` has the
+  attachments), and database sidecars. A database other than `hub.db` and the vaults' is never copied byte by byte
+  while live; the manifest names it under `left_out`.
 - **Databases first, then files.** Each database is copied with SQLite's `VACUUM INTO`, which gives a consistent copy
   while the server keeps writing. The attachment list is then read from the copied databases, so every file a snapshot
   names was on disk when its database was copied, or is listed as missing.
@@ -46,14 +60,15 @@ signing keys, so its folders are 0700 and its files 0600.
   means.
 - **Released and missing.** An audio file the vault deleted after transcription counts as released. A file the
   database names but the disk doesn't have counts as missing (`files_missing` in last-backup.json). The backup still
-  succeeds in both cases.
+  succeeds in both cases, and when a file is deleted while the backup runs.
 - **Room first.** Before anything is written the backup checks free space. If there isn't enough it fails, says how much
   it needs, and removes nothing.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an
   extra run in a day doesn't push older days out. A file in `files/` is removed only
   when no remaining snapshot and no live vault names it. If any snapshot's manifest can't be read, no file is removed.
 - **One at a time.** A lock in the folder stops two backups from running into it at once. A second one does nothing,
-  says so, and records nothing.
+  says so, records nothing and exits 75. What a run cut short leaves (a half snapshot, a half-copied file) is removed
+  by the next one.
 - **Your folder.** Folders the backup makes are 0700. A `backup.dir` you made yourself keeps its own mode, but
   everything the backup writes in it is 0700/0600.
 
