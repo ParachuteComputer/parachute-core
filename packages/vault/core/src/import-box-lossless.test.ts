@@ -221,6 +221,35 @@ describe("merge into a vault that has records", () => {
     expect((live!.metadata as any).theme).toBe("noon");
   });
 
+  it("a repaired record replaces the vault's held copy of it, and an import-held copy of a live record isn't counted as held", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    // The vault holds its settings as held (set aside earlier); the export has them repaired, under the same id.
+    await store.createNote("", { id: ids.settings, path: "Parachute/Settings", types: ["parachute/held"], metadata: { was: "parachute/settings", why: "made up" }, skillAuthority: "caller-may", standing } as any);
+    // The vault's pointer is live; the export's copy of it has a bad field, so the import would hold it.
+    await store.createNote("", { id: ids.pointer, path: "Pointers/garden", types: ["parachute/pointer"], metadata: { hub: "https://hub.example", vault: "own", kind: "applet", name: "Own" }, skillAuthority: "caller-may", standing } as any);
+    write("Pointers/garden.md", `---\nid: ${ids.pointer}\npath: Pointers/garden\ntags:\n  - parachute-pointer\nmetadata:\n  pointer:\n    hub: 42\n---\n`);
+    const stats = await importPortableVault(store, { inDir: dir });
+    const settings = await store.getNote(ids.settings);
+    expect(settings?.types).toEqual(["parachute/settings"]);
+    expect((settings!.metadata as any).theme).toBe("dusk");
+    expect(((await store.getNote(ids.pointer))!.metadata as any).vault).toBe("own");
+    expect(stats.held_records?.map((h) => h.id)).toEqual([]);
+    expect((await store.getNote(ids.held))?.types).toEqual(["parachute/held"]);
+    expect(stats.skipped_builtins?.map((b) => [b.id, b.kind])).toEqual([[ids.pointer, "parachute/held"]]);
+  });
+
+  it("blow-away: a shell record at a path a plain note of the export took is left out, the rest restored", async () => {
+    writeLegacyExport();
+    write("Parachute/Settings/A-note.md", `---\nid: 01JF5TW1N00000000000000000\npath: Parachute/Settings/Tasks\n---\nmade up\n`);
+    const store = freshStore();
+    await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
+    const stats = await importPortableVault(store, { inDir: dir, blowAway: true });
+    expect(stats.skipped_builtins?.map((b) => [b.kind, b.path])).toEqual([["parachute/applet-settings", "Parachute/Settings/Tasks"]]);
+    for (const id of ["01JF5TW1N00000000000000000", ids.settings, ids.held, ids.plain]) expect(await store.getNote(id)).not.toBeNull();
+  });
+
   it("a held record at a path the vault's own record holds is kept beside it", async () => {
     writeLegacyExport();
     const store = freshStore();

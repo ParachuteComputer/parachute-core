@@ -14,9 +14,11 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   kept as the vault's and listed in `skipped_builtins` with `kind` (new field) and `reason`, in a dry run too. A
   clash with another record of the same import is not the vault's own: a shell record at a path another record of
   the export took is left out and listed (dry run too), in any mode, never aborting the import. A merge leaves out a
-  held copy of a record the vault holds live under the same id, and lists it. Otherwise a held record is never left out:
+  held copy of a shell record the vault holds live under the same id, and lists it; a shell record replaces the
+  vault's held copy of it. Otherwise a held record is never left out:
   at a taken path it lands at `<path> (held <its id>)` (no path if that is taken too) and `held_records` says so. `includeShell` (CLI
-  `--include-shell`) imports them over the vault's own, as before. The CLI summary and the mirror import's warnings
+  `--include-shell`) imports them over the vault's own (by id), as before; one at a path a different record holds is
+  left out and listed, where the import used to stop. The CLI summary and the mirror import's warnings
   now list every skipped built-in and every held record.
 - **Format 1/2 imports promote legacy skills** (F5). A record of the old `skill` type, or of a type under it, becomes
   `parachute/skill` (the subtype keeps its name, without `skill` as a parent), and a path-only

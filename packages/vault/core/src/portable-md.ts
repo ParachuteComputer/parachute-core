@@ -3533,11 +3533,14 @@ async function importVaultReplay(
         continue;
       }
     }
-    // A held copy of a record the vault holds live under the same id: a merge keeps the live one (an update by id would
+    // A held copy of a shell record the vault holds live under the same id: a merge keeps the live one (an update by id would
     // turn it back into the held copy) and reports the held one.
     if (keepOwnShell && heldRec && store.db.prepare(
-      "SELECT 1 FROM notes n WHERE n.id = ? AND NOT EXISTS (SELECT 1 FROM record_types rt WHERE rt.note_id = n.id AND rt.type_name = 'parachute/held')",
-    ).get(id)) {
+      `SELECT 1 FROM record_types WHERE note_id = ? AND type_name IN (${SHELL_TYPES.map(() => "?").join(", ")})`,
+    ).get(id, ...SHELL_TYPES)) {
+      // The import may have just set this record aside as held (a bad field, say): it was never written, so drop that.
+      const heldAt = stats.held_records?.findIndex((h) => h.id === id) ?? -1;
+      if (heldAt >= 0) stats.held_records!.splice(heldAt, 1);
       stats.skipped_builtins?.push({
         id,
         path,
@@ -3997,6 +4000,9 @@ function exportVaultIdOf(source: ImportSource): string | null {
   }
 }
 
+/** The shell built-in types (settings, applet settings, pointers, receipts), held aside. */
+const SHELL_TYPES = Object.values(BUILTIN_TYPES).filter((d) => d.cls === "shell" && d.type !== "parachute/held").map((d) => d.type);
+
 /**
  * Why a shell record from an import clashes with a record the vault had before the import, or null when it doesn't
  * (T-700 F5): the vault holds the same record, the record's path, the type's one record (a singleton), or a unique
@@ -4008,8 +4014,10 @@ function vaultOwnShellClash(
   rec: { id: string; path: string | undefined; extension: string; metadata: Record<string, unknown> | undefined },
   seen: ReadonlyMap<string, unknown>,
 ): string | null {
-  const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id));
-  if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
+  // A held copy the vault has of this record is not its own: the export's record replaces it, by id, as a repair.
+  const heldCopy = !!db.prepare("SELECT 1 FROM record_types WHERE note_id = ? AND type_name = 'parachute/held'").get(rec.id);
+  const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id) && !(heldCopy && r.id === rec.id));
+  if (!heldCopy && db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
   // The normalized path, as the store stores it, in any (ASCII) case: path lookups (getNoteByPath, wikilinks, if_exists)
   // fold case, so a shell record at a case-twin of the vault's path is the vault's own too. Shell records only; other
   // records merge by path as they always have.

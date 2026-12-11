@@ -70,7 +70,9 @@ a second settings singleton, a path it holds in any case) it keeps its own, unle
 `reason`; a `--dry-run` lists those too), and the CLI summary lists it; each record set aside as held is in
 `held_records` and listed too. Only records the vault had before the import count as its own. A shell record at a
 path another record of the same export took is left out and listed as well, in any mode (a dry run too). A held
-record whose id the vault holds as a live record is left out on a merge and listed (the vault keeps the live one).
+record whose id the vault holds as a live shell record is left out on a merge and listed (the vault keeps the live
+one); the other way round, a shell record replaces the vault's held copy of it, as a repair. A shell record at a path
+a different record holds is left out and listed even with `--include-shell` (which replaces the vault's own by id).
 Otherwise a held record is never left out: when its path is taken it lands at `<path> (held <its id>)` (or with no path, if that is taken too) and
 `held_records` says so (a dry run writes nothing, so it can't show that move). Any other record at a taken path stops a merge, as it always has. A format
 1 or 2 export (from before schema 34) has its skills made `parachute/skill` on the way in, as the in-place upgrade
