@@ -231,6 +231,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     return k;
   };
   const gone: OldLink[] = [];
+  // Which gone record's orphan holds a key, so a twin finds its pair.
+  const goneHolder = new Map<string, string>();
   for (const row of old) {
     if (!note(row.source_id)) {
       dropped++;
@@ -291,10 +293,12 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       written = words;
     } else if (isReference(row.source_id, rel)) {
       const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
-      // The first value no other link took. With none free (a live link holds what the field names now), it stays a
-      // direct orphan under the gone record's id: its metadata stays its own and it heals on restore (as a direct
-      // link, shown and removable like any other), rather than lending its metadata to another record's link.
-      const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
+      // The first value no other link took, or the one its own twin (same gone record) took, so the pair merges below.
+      // With neither (a live link, or another gone record's orphan, holds what the field names), it stays a direct
+      // orphan under the gone record's id: its metadata stays its own and it heals on restore (as a direct link, shown
+      // and removable like any other), rather than lending its metadata to another record's link.
+      const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))))
+        ?? named.find((v) => goneHolder.get(pk(row.source_id, "field", rel, linkTextKey(v))) === row.target_id);
       if (free !== undefined) {
         via = "field";
         written = free;
@@ -302,11 +306,12 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     }
     const key = linkTextKey(written);
     used.add(pk(row.source_id, via, rel, key));
+    if (!goneHolder.has(pk(row.source_id, via, rel, key))) goneHolder.set(pk(row.source_id, via, rel, key), row.target_id);
     const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
     if (res.changes > 0) orphaned++;
     else {
-      // A `transcript_of` row meeting its `transcript-of` twin (same gone record, same words): one link, both rows'
-      // metadata.
+      // A `transcript_of` row meeting its `transcript-of` twin (same gone record, same words, body, field or direct):
+      // one link, both rows' metadata.
       merged++;
       const have = existing.get(row.source_id, via, rel, key) as { metadata: string } | null;
       setMeta.run(JSON.stringify({ ...parseObject(meta), ...parseObject(have?.metadata ?? "{}") }), row.source_id, via, rel, key);

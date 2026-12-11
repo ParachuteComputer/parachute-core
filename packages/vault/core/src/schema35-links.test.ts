@@ -213,6 +213,24 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect(JSON.parse((lead.find((r) => r.via === "direct") as any).metadata)).toEqual({ role: "owner", since: 2020 });
   });
 
+  test("twins to a gone record that a reference field names merge into one field orphan", async () => {
+    const db = openFixture();
+    const grace = idOf(db, "People/Grace");
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("UPDATE types SET fields = ? WHERE name = 'project'").run(JSON.stringify({ lead: { type: "reference" }, "transcript-of": { type: "reference" } }));
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, 'project')").run(grace);
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ "transcript-of": "Audio/Old" }), grace);
+    db.prepare("INSERT INTO note_versions (note_id, version_ix, path, superseded_at, op, content_len) VALUES ('01OLDAUDIOOLDAUDIOOLDAUDIO', 1, 'Audio/Old', '2026-11-01T00:00:00.000Z', 'delete', 0)").run();
+    const link = db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, '01OLDAUDIOOLDAUDIOOLDAUDIO', ?, ?, ?)");
+    link.run(grace, "transcript-of", JSON.stringify({ a: 1 }), "2026-10-01T00:00:00.000Z");
+    link.run(grace, "transcript_of", JSON.stringify({ b: 2 }), "2026-10-02T00:00:00.000Z");
+    db.exec("PRAGMA foreign_keys = ON");
+    initSchema(db);
+    const got = rows(db).filter((r) => r.was_id === "01OLDAUDIOOLDAUDIOOLDAUDIO");
+    expect(got).toEqual([expect.objectContaining({ via: "field", relationship: "transcript-of", written: "Audio/Old", state: "orphaned" })]);
+    expect(JSON.parse((got[0] as any).metadata)).toEqual({ a: 1, b: 2 });
+  });
+
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
     const db = openFixture();
     const store = new SqliteStore(db);
