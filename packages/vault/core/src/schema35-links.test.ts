@@ -13,7 +13,8 @@ import { readFileSync } from "node:fs";
 import { initSchema, SCHEMA_VERSION } from "./schema.ts";
 import { SqliteStore } from "./store.ts";
 import { linksAtV35 } from "./link-schema.ts";
-import { resolveUnresolvedWikilinks } from "./wikilinks.ts";
+import { addDirectLink, resolveUnresolvedWikilinks, setLinkScopeResolver } from "./wikilinks.ts";
+import { getNoteTags } from "./notes.ts";
 
 const FIXTURE = readFileSync(new URL("./__fixtures__/v34-links/links.sql", import.meta.url), "utf8");
 const own = { skillAuthority: "owner" as const };
@@ -133,6 +134,21 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     // The declared reference fields' links are still the fields'.
     const lead = rows(db).filter((r) => r.source_id === engine && r.relationship === "lead");
     expect(lead.map((r) => r.via)).toEqual(["field"]);
+  });
+
+  test("an old link whose record is gone doesn't stop the migration: a missing target is orphaned, a missing source dropped", () => {
+    const db = openFixture();
+    const ada = idOf(db, "People/Ada");
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'cites', '{}', '2026-12-01T00:00:00.000Z')").run(ada, "01GONEGONEGONEGONEGONEGONE");
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'cites', '{}', '2026-12-01T00:00:00.000Z')").run("01NOSOURCENOSOURCENOSOURC", ada);
+    db.exec("PRAGMA foreign_keys = ON");
+    initSchema(db);
+    expect(rows(db).filter((r) => r.relationship === "cites" && r.source_id === ada)).toEqual([
+      expect.objectContaining({ state: "orphaned", target_id: null, was_id: "01GONEGONEGONEGONEGONEGONE" }),
+    ]);
+    expect(rows(db).filter((r) => r.source_id === "01NOSOURCENOSOURCENOSOURC")).toEqual([]);
+    expect((db.prepare("PRAGMA foreign_key_check").all() as unknown[]).length).toBe(0);
   });
 
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
@@ -286,6 +302,55 @@ describe("D7: a deleted record's links come back with it", () => {
     expect(rows(db).filter((r) => r.target_id === doc.id).map((r) => r.source_id).sort()).toEqual([ada.id, other.id].sort());
     expect(rows(db).filter((r) => r.state === "orphaned")).toEqual([]);
     expect(grace.id).toBeTruthy();
+    db.close();
+  });
+
+  test("restoring a record puts a narrow key's body link back in that key's view, not the restorer's", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const work = (id: string) => getNoteTags(db, id).includes("work");
+    setLinkScopeResolver(db, (s) => (s === scope ? work : null));
+    await store.createNote("secret", { path: "Secret", tags: ["personal"], ...own });
+    const n = await store.createNote("see [[Secret]]", { path: "Work/N", tags: ["work"], linkVisible: work, linkScope: scope, ...own });
+    expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ state: "missing", scope })]);
+    await store.deleteNote(n.id, own);
+    const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(n.id) as { version_ix: number };
+    await store.restoreNoteVersion(n.id, tomb.version_ix, own); // an unscoped restorer: the text binds in its view
+    expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ state: "missing", target_id: null, scope })]);
+    setLinkScopeResolver(db, null);
+    db.close();
+  });
+
+  test("an orphan whose words turn ambiguous still heals when its record is restored", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const x = await store.createNote("# Ada\nx", { path: "X", ...own });
+    const n = await store.createNote("see [[Ada]]", { path: "N", ...own });
+    await store.deleteNote(x.id, own);
+    expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ state: "orphaned", was_id: x.id })]);
+    // Two records come to be named "Ada" with no heal in between (as a scoped orphan sees two visible ones).
+    const y = await store.createNote("# Bob\ny", { path: "Y", ...own });
+    const z = await store.createNote("# Bob\nz", { path: "Z", ...own });
+    db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Y/Ada", y.id);
+    db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Z/Ada", z.id);
+    await store.updateNote(n.id, { content: "see [[Ada]] again" }, own);
+    expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ was_id: x.id })]);
+    const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(x.id) as { version_ix: number };
+    await store.restoreNoteVersion(x.id, tomb.version_ix, own);
+    expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ state: "bound", target_id: x.id })]);
+    db.close();
+  });
+
+  test("adding a link whose words are bound to another record answers with the record it holds", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const x = await store.createNote("# Ada\nx", { path: "People/Ada", ...own });
+    const a = await store.createNote("a", { path: "A", ...own });
+    expect(addDirectLink(db, a.id, { target: "Ada", relationship: "knows" })).toEqual({ status: "resolved", note_id: x.id });
+    await store.updateNote(x.id, { content: "# Ada Lovelace\nx", path: "People/Lovelace" }, own);
+    await store.createNote("# Ada\ny", { path: "Other/Ada", ...own });
+    expect(addDirectLink(db, a.id, { target: "Ada", relationship: "knows" })).toEqual({ status: "resolved", note_id: x.id });
     db.close();
   });
 

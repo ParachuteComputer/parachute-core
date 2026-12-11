@@ -16,6 +16,7 @@ import type { Note } from "./types.js";
 import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
 import { linkTextKey } from "./link-schema.js";
 import { transaction } from "./txn.js";
+import { NOTIFICATION_TYPE } from "./notifications.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
 import type { QueryWarning } from "./query-warnings.js";
 
@@ -118,7 +119,7 @@ export function planLinkEdits(
     for (const r of fieldGone) {
       const v = out[r.relationship];
       const external = r.state === "external";
-      const hit = (x: unknown) => typeof x === "string" && valueKey(x, external) === r.text_key;
+      const hit = (x: unknown) => typeof x === "string" && (linkTextKey(x.trim(), external) === r.text_key || valueKey(x, external) === r.text_key);
       if (Array.isArray(v)) {
         const kept = v.filter((x) => !hit(x));
         if (kept.length !== v.length) {
@@ -244,7 +245,7 @@ export interface MergeRelationshipsResult {
   /** Links that met their twin under `into` and became one (metadata combined). */
   merged: number;
   /** Pairs left as they were because their metadata disagrees: both stay, under their own names. */
-  skipped: { source_id: string; target_id: string | null; written: string; conflicts: string[] }[];
+  skipped: { source_id: string; target_id: string | null; written: string; conflicts: string[]; reason?: "notification_sealed" }[];
   /** `from` links that live in a body or a field: their record's text names them, so they stay (rename the field). */
   left_in_text: number;
 }
@@ -288,7 +289,15 @@ export function mergeRelationships(db: Database, from: string, into: string, rev
       `INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at)
        VALUES (?, 'direct', ?, ?, ?, 'bound', ?, NULL, ?, ?, ?, ?)`,
     );
+    // A notification's links are fixed once made (T-668): a link out of one, or one a reverse merge would make out of
+    // one, stays and is listed.
+    const sealed = db.prepare("SELECT 1 FROM record_types WHERE note_id = ? AND type_name = ? LIMIT 1");
+    const isSealed = (id: string | null) => id !== null && sealed.get(id, NOTIFICATION_TYPE) !== null;
     for (const r of rows) {
+      if (isSealed(r.source_id) || (reverse && isSealed(r.target_id))) {
+        result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: [], reason: "notification_sealed" });
+        continue;
+      }
       if (reverse) {
         if (r.state !== "bound" || !r.target_id || r.target_id === r.source_id) {
           result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: [] });

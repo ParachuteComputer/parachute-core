@@ -3006,6 +3006,12 @@ async function importVaultReplay(
     actor: null,
     via: "import",
   };
+  // A restore into a fresh vault (no records, no id of its own yet) takes the export's id back (step 4b); a
+  // blow-away import over a vault in use keeps its own, so another vault's scopes don't come along.
+  const freshVault = !opts.dryRun
+    && !(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()
+      && store.db.prepare("SELECT 1 FROM vault_meta WHERE key = 'vault_id'").get())
+    && !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get();
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3596,9 +3602,9 @@ async function importVaultReplay(
   // waits again — so none is skipped. Its `scope` (the narrow view it was written in) is kept only on an import into
   // the vault the export came from (D3): another vault's keys aren't this one's.
   const exportedVaultId = exportVaultIdOf(source);
-  // A blow-away import is a restore: the vault takes back the id it was exported with, so its links keep their scope
-  // and a re-export reads the same.
-  if (opts.blowAway && exportedVaultId && !opts.dryRun) {
+  // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
+  // keep their scope and a re-export reads the same.
+  if (opts.blowAway && exportedVaultId && !opts.dryRun && freshVault) {
     vaultId(store.db);
     store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
   }

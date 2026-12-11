@@ -13,7 +13,7 @@ import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
 import type { AuthResult } from "./auth.ts";
-import { handleUnresolvedWikilinks, type TagScopeCtx } from "./routes.ts";
+import { handleUnresolvedWikilinks, handleNotes, handleTags, type TagScopeCtx } from "./routes.ts";
 
 let tmpHome: string;
 let prevHome: string | undefined;
@@ -170,6 +170,21 @@ describe("T-655 links.remove works wherever the link lives", () => {
   });
 });
 
+describe("T-655 links.remove of a field link written as [[words]]", () => {
+  test("the value leaves the field with its row", async () => {
+    const store = seedVault("fieldbr");
+    const owner = await tools("fieldbr", "admin");
+    await owner.call("manage-types", { name: "project", fields: { lead: { type: "reference" } } });
+    await owner.call("create-note", { path: "People/Ada", content: "a" });
+    const p = await owner.call("create-note", { path: "P", content: "p", tags: ["project"], metadata: { lead: "[[People/Ada]]" } });
+    expect(rows(store, p.id)).toEqual([expect.objectContaining({ via: "field", relationship: "lead", written: "[[People/Ada]]" })]);
+    await owner.call("update-note", { id: p.id, force: true, links: { remove: [{ target: "[[People/Ada]]", relationship: "lead" }] } });
+    expect(rows(store, p.id)).toEqual([]);
+    const after = await owner.call("query-notes", { id: p.id });
+    expect(after.metadata?.lead ?? null).toBeNull();
+  });
+});
+
 describe("T-655 D4: links.point", () => {
   test("[[words]] that name two records are pointed at one, as [[path|words]]: the text reads the same", async () => {
     const store = seedVault("point");
@@ -205,6 +220,30 @@ describe("T-655 D6: a field's link is written in the field", () => {
     await narrow.call("update-note", { force: true, id: p.id, links: { add: [{ target: "Work/Bo", relationship: "mentor" }] } });
     expect(rows(store, p.id).map((r) => r.via)).toEqual(["direct"]);
   });
+
+  test("an if_missing create is checked like a create, on both doors; PATCH echoes the slice form of include_links", async () => {
+    const store = seedVault("field-upsert");
+    const admin = await tools("field-upsert", "admin");
+    await admin.call("manage-types", { name: "person", fields: { mentor: { type: "reference" } } });
+    const mcp = await refusal(admin.call("update-note", { id: "People/New", if_missing: "create", content: "n", tags: ["person"], links: { add: [{ target: "People/Ada", relationship: "mentor" }] } }));
+    expect(mcp.error_type).toBe("link_is_field");
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM notes").get()).toEqual({ n: 0 });
+    const patch = (sub: string, body: unknown, q = "") =>
+      handleNotes(new Request(`http://x/api/notes${sub}${q}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), store, sub);
+    const rest = await patch("/People%2FNew", { if_missing: "create", content: "n", tags: ["person"], links: { add: [{ target: "People/Ada", relationship: "mentor" }] } });
+    expect(rest.status).toBe(422);
+    expect(((await rest.json()) as any).error_type).toBe("link_is_field");
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM notes").get()).toEqual({ n: 0 });
+
+    const a = await admin.call("create-note", { path: "A", content: "[[B]] [[C]] [[D]]" });
+    for (const n of ["B", "C", "D"]) await admin.call("create-note", { path: n, content: n });
+    const q = `?include_links=${encodeURIComponent(JSON.stringify({ direction: "out", limit: 1 }))}`;
+    const echoed = (await (await patch(`/${a.id}`, { force: true, content: "[[B]] [[C]] [[D]] more" }, q)).json()) as any;
+    expect(echoed.links.items).toHaveLength(1);
+    expect(echoed.links.next_offset).toBe(1);
+    const bad = await patch(`/${a.id}`, { force: true, content: "x" }, `?include_links=${encodeURIComponent("{\"limit\": -1}")}`);
+    expect(bad.status).toBe(400);
+  });
 });
 
 describe("T-655 D8: merging relationships", () => {
@@ -229,6 +268,28 @@ describe("T-655 D8: merging relationships", () => {
     const has = (s: string, rel: string, t: string) => all.some((x) => x.source_id === ids[s] && x.relationship === rel && x.target_id === ids[t]);
     expect(has("B", "mentors", "A") && has("D", "mentors", "C") && has("F", "mentors", "E") && has("E", "mentored-by", "F")).toBe(true);
     expect(has("A", "mentored-by", "B") || has("C", "mentored-by", "D")).toBe(false);
+  });
+
+  test("`wikilink` can't be merged from or into, on either door; a notification's links stay where they are", async () => {
+    const store = seedVault("merge-reserved");
+    const admin = await tools("merge-reserved", "admin");
+    for (const [sources, target] of [[["wikilink"], "mentions"], [["mentions"], " WikiLink "]] as const) {
+      const r = await refusal(admin.call("manage-types", { action: "merge", kind: "relationship", sources, target }));
+      expect(r.error_type).toBe("invalid_query");
+      const rest = await handleTags(new Request("http://x/api/tags/merge", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "relationship", sources, target }) }), store, "/merge");
+      expect(rest.status).toBe(400);
+    }
+    const b = await admin.call("create-note", { path: "B", content: "b" });
+    const plain = await admin.call("create-note", { path: "P", content: "p" });
+    await admin.call("update-note", { force: true, id: plain.id, links: { add: [{ target: "B", relationship: "about" }] } });
+    const notice = await store.createNote("Water the ferns", { types: ["parachute/notification"], metadata: { title: "Plants" }, via: "key:reminders", skillAuthority: "caller-may-not", standing: { person: "alice", via: "key:reminders" } } as any);
+    store.db.prepare("INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, metadata, created_at, bound_at) VALUES (?, 'direct', 'about', ?, ?, 'bound', ?, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')").run(notice.id, "B", "b", b.id);
+    const r = await admin.call("manage-types", { action: "merge", kind: "relationship", sources: ["about"], target: "concerns" });
+    expect(r.merged[0].moved).toBe(1);
+    expect(r.merged[0].skipped).toEqual([expect.objectContaining({ source_id: notice.id, reason: "notification_sealed" })]);
+    const rels = (id: string) => (store.db.prepare("SELECT relationship FROM links WHERE source_id = ?").all(id) as { relationship: string }[]).map((x) => x.relationship);
+    expect(rels(notice.id)).toEqual(["about"]);
+    expect(rels(plain.id)).toEqual(["concerns"]);
   });
 
   test("a write key, a tag-scoped admin or a skills-pinned admin may not merge relationships", async () => {

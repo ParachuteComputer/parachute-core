@@ -2582,11 +2582,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           checkPointEntries(item.links.point, batch ? n : undefined);
           // D6: a link that lives in a field is written in the field.
           const existing = typeof item.id === "string" ? resolveNote(db, item.id, resolveVisibility) : null;
-          if (existing && Array.isArray(item.links.add)) {
-            const tags = new Set<string>(existing.tags ?? []);
+          if (Array.isArray(item.links.add) && (existing || item.if_missing === "create")) {
+            // The if_missing create branch is a create: it's checked with the types and tags it will be made with.
+            const tags = new Set<string>(existing?.tags ?? []);
+            const named = (v: unknown): string[] => (Array.isArray(v) ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
+            if (!existing) for (const t of [...named(item.tags), ...named(item.types)]) tags.add(stripTagHash(t));
             for (const t of (item.tags?.add as string[] | undefined) ?? []) tags.add(stripTagHash(t));
             for (const t of (item.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
-            refuseFieldLinks(existing.id, [...tags], item.links.add, "links.add", batch ? n : undefined);
+            refuseFieldLinks(existing?.id ?? null, [...tags], item.links.add, "links.add", batch ? n : undefined);
           }
         });
 

@@ -179,6 +179,19 @@ describe("Format 4 import", () => {
     setLinkScopeResolver(db, null);
   });
 
+  it("a blow-away import over another vault in use keeps that vault's id, so the export's scopes don't come along", async () => {
+    const { store } = await source();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const other = new SqliteStore(db);
+    await other.createNote("mine", { path: "Mine", ...own });
+    const ownId = vaultId(db);
+    await importPortableVault(other, { inDir: dir, blowAway: true });
+    expect(vaultId(db)).toBe(ownId);
+    const doc = byPath(db, "Projects/Doc");
+    expect(rows(db, doc.id).find((r) => r.written === "People/Later")!.scope).toBeNull();
+  });
+
   it("reads a hand-written map: a bare [[file]], a list, and an unreadable value left out", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

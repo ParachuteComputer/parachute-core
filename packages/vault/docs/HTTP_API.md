@@ -2719,7 +2719,9 @@ allowlist.
 across the vault instead of tags: every direct link under a source name moves to `target` (with `reverse: true`, it
 is also turned around). A link that meets its twin under `target` becomes one when their metadata agrees; a pair
 whose metadata disagrees stays as it was and is listed under `skipped` with its `conflicts`. Links written in a body
-or a field stay (their text names them) and are counted as `left_in_text`. Returns
+or a field stay (their text names them) and are counted as `left_in_text`. A notification's links are fixed once
+made: one that would move stays and is listed in `skipped` with `reason: "notification_sealed"`. `wikilink` is
+reserved for body links, so naming it as a source or the target is refused (`400 invalid_request`). Returns
 `{ "kind": "relationship", "target", "merged": [{from, into, reverse, moved, merged, skipped, left_in_text}] }`.
 Needs an admin key that isn't tag-scoped or skills-pinned (`403 insufficient_scope`). MCP: `manage-types
 {action: "merge", kind: "relationship", ...}`.

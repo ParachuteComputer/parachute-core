@@ -17,6 +17,7 @@
  * new name can never do more than the old one did.
  */
 import { mergeRelationships } from "./link-writes.js";
+import { isReservedRelationship } from "./links.js";
 import type { Database } from "bun:sqlite";
 import type { McpToolDef } from "./mcp.js";
 import { MCP_TOOL_REFERENCE, acceptedParams } from "./mcp-manifest.js";
@@ -276,6 +277,13 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
             throw Object.assign(new Error(`${name}: merging relationships needs \`sources\` (the names that go) and \`target\` (the one that stays).`), {
               error_type: "invalid_query",
               field: sources.length === 0 ? "sources" : "target",
+            });
+          }
+          const reserved = [...sources, into].find((r) => isReservedRelationship(r));
+          if (reserved !== undefined) {
+            throw Object.assign(new Error(`${name}: \`wikilink\` is reserved for [[...]] links written in a record's body; it can't be merged from or into.`), {
+              error_type: "invalid_query",
+              field: isReservedRelationship(into) ? "target" : "sources",
             });
           }
           const merged = sources.map((from) => mergeRelationships(opts.db, from, into, rest.reverse === true));

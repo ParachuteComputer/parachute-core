@@ -208,8 +208,28 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
   const used = new Set<string>();
   const pk = (s: string, via: string, rel: string, key: string): string => `${s}\u0000${via}\u0000${rel}\u0000${key}`;
   let merged = 0;
+  // Rows an earlier migration left dangling (it ran with foreign keys off): a link from a record that is gone goes; a
+  // link to a record that is gone is kept as an orphan (it heals if that record comes back). Counted for the check.
+  let dropped = 0;
+  let orphaned = 0;
+  const orphanInsert = db.prepare(
+    `INSERT OR IGNORE INTO ${into} (source_id, via, relationship, written, text_key, state, was_id, metadata, created_at)
+     VALUES (?, 'direct', ?, ?, ?, 'orphaned', ?, ?, ?)`,
+  );
   for (const row of old) {
+    if (!note(row.source_id)) {
+      dropped++;
+      continue;
+    }
     const target = note(row.target_id);
+    if (!target) {
+      const rel = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
+      const meta = row.metadata && row.metadata !== "" ? row.metadata : "{}";
+      const res = orphanInsert.run(row.source_id, rel, row.target_id, linkTextKey(row.target_id), row.target_id, meta, row.created_at);
+      if (res.changes > 0) orphaned++;
+      else dropped++;
+      continue;
+    }
     const relationship = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
     let via: "body" | "field" | "direct" = "direct";
     let candidates: string[] = [];
@@ -280,8 +300,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
   // Lossless: every resolved link is a bound row, or merged into its twin.
   const before = (db.prepare("SELECT COUNT(*) AS n FROM links").get() as { n: number }).n;
   const bound = (db.prepare("SELECT COUNT(*) AS n FROM links_v35 WHERE state = 'bound'").get() as { n: number }).n;
-  if (bound !== before - merged) {
-    throw new Error(`schema 35: ${before} links became ${bound} bound rows and ${merged} merges; nothing was changed`);
+  if (bound !== before - merged - dropped - orphaned) {
+    throw new Error(`schema 35: ${before} links became ${bound} bound rows, ${merged} merges, ${orphaned} orphans and ${dropped} dropped; nothing was changed`);
   }
   db.exec("DROP TABLE links");
   db.exec("ALTER TABLE links_v35 RENAME TO links");

@@ -638,8 +638,9 @@ function redecide(db: Database, row: LinkRow, writer?: LinkWriter): LinkState | 
     setState(db, row, { state: "bound", target: d.target });
     return "bound";
   }
-  // An orphan stays an orphan until its words find another record (it still remembers what it pointed at).
-  if (row.state === "orphaned" && d.state === "missing") return null;
+  // An orphan stays an orphan until its words find another record: it still remembers what it pointed at, so a
+  // restore of that record heals it (healOrphansOf looks it up by was_id).
+  if (row.state === "orphaned") return null;
   if (d.state !== row.state) {
     setState(db, row, { state: d.state });
     return d.state;
@@ -913,7 +914,9 @@ export function addDirectLink(
   if (have && have.state === "bound" && visible && !visible(have.target_id!)) return { status: "queued" };
   if (have) {
     setMetadata(db, have, mergeMeta(parseMeta(have.metadata), metadata));
-    if (have.state !== "bound" && !(have.state === "orphaned" && d.state === "missing")) {
+    // D2: the words keep their binding; the answer is the record the link holds, not what the words name now.
+    if (have.state === "bound") return { status: "resolved", note_id: have.target_id! };
+    if (!(have.state === "orphaned" && d.state === "missing")) {
       if (d.state === "bound") setState(db, have, { state: "bound", target: d.target });
       else if (d.state !== have.state) setState(db, have, { state: d.state });
     }
@@ -1554,9 +1557,9 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
     if (have) {
       const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
       setMetadata(db, have, merged);
-      if (s.scope && !have.scope && have.state !== "external") {
-        db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
-          .run(s.scope, sourceId, s.via, s.relationship, key);
+      // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
+      if (s.scope && !have.scope && have.state !== "external" && s.via !== "direct") {
+        restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
       }
       continue;
     }

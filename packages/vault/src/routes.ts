@@ -3908,12 +3908,18 @@ async function handleNotesInner(
       // T-655 B1, B5: refuse a link the vault won't add before anything is written (update and if_missing create).
       const linksRefused = linkEntriesRefusal(body.links?.add, "links.add") ?? linkPointRefusal(body.links?.point);
       if (linksRefused) return linksRefused;
+      // D11/D12: the echo's `include_links` takes the forms a read does.
+      const echoLinksForm = includeLinksQuery(url);
+      const echoLinksRefused = includeLinksRefusal(echoLinksForm);
+      if (echoLinksRefused) return echoLinksRefused;
       const note = await resolveNote(store, idOrPath, scopeVisible);
-      if (note && Array.isArray(body.links?.add)) {
-        const tags = new Set<string>(note.tags ?? []);
-        for (const t of (body.tags?.add as string[] | undefined) ?? []) tags.add(stripTagHash(t));
+      if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
+        // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
+        const tags = new Set<string>(note ? note.tags ?? [] : []);
+        const named = (v: unknown): string[] => (Array.isArray(v) ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
+        for (const t of [...named(body.tags), ...named(body.types)]) tags.add(stripTagHash(t));
         for (const t of (body.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
-        const refused = fieldLinkRefusal(db, note.id, [...tags], body.links.add, "links.add", tagScope);
+        const refused = fieldLinkRefusal(db, note ? note.id : null, [...tags], body.links.add, "links.add", tagScope);
         if (refused) return refused;
       }
       if (!note) {
@@ -4443,8 +4449,9 @@ async function handleNotesInner(
       // only when mutated or requested. Mirrors the GET / query-notes
       // hydration call form exactly (`linkOps.getLinksHydrated`).
       const linkMutated = body.links?.add !== undefined || body.links?.remove !== undefined || body.links?.point !== undefined;
-      const includeLinksResp = linkMutated || parseBool(parseQuery(url, "include_links"), false);
-      if (includeLinksResp) {
+      if (echoLinksForm.form === "slice") {
+        validated.links = linksForRecord(db, updatedNote.id, echoLinksForm, linkViewFor(db, tagScope));
+      } else if (linkMutated || echoLinksForm.form === "grouped") {
         // T-655 D11: the record's links, grouped, read in the writer's view: a write token tag-scoped to #work
         // mustn't learn about a #personal note it happened to link to.
         validated.links = groupedLinks(db, updatedNote.id, linkViewFor(db, tagScope));
@@ -4707,6 +4714,9 @@ export async function handleTags(
       }
       if (writeCtx.typeWriteOnly || tagScope.raw !== null || tagScope.skillsPin) {
         return json({ error: "Merging relationships changes links across the vault: it needs an admin key that isn't tag-scoped.", error_type: "insufficient_scope" }, 403);
+      }
+      if ([...(sources as string[]), target].some((r) => linkOps.isReservedRelationship(r))) {
+        return json({ error: "`wikilink` is reserved for [[...]] links written in a record's body; it can't be merged from or into.", error_type: "invalid_request", field: linkOps.isReservedRelationship(target) ? "target" : "sources" }, 400);
       }
       const merged = [];
       for (const from of sources as string[]) merged.push(await store.mergeRelationships(from, target, body.reverse === true));
