@@ -36,6 +36,17 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   carries the vault's id; a link's `scope` is kept only on import into the same vault. Formats 1-3 are still written
   with `--format` and read forever.
 
+### Fixed (T-700 B2: an open live socket stops when its token stops; no schema change)
+- **A live socket outlived its token.** `/api/subscribe` checked the token once, at the first `auth` message, and
+  then streamed every write for as long as the socket stayed open: past the token's `exp`, and after the hub revoked
+  it (a key revoked, a member removed, a password reset), while REST with the same token answered 401. The socket now
+  keeps the token and its `exp`. No frame goes out past `exp` (checked before each event and on each client frame);
+  every 10 s (`WS_REVALIDATE_MS`) each socket's token goes through the full auth seam again, so a revoked jti closes
+  it once the vault's revocation list (cached up to 60 s) has it, about 70 s at most. Both close `4401`; a token that
+  no longer reads the vault or has a different tag scope or skills pin closes `4403`. A re-auth with a fresh token
+  replaces the held one, so a client that refreshes before `exp` keeps its socket. A re-auth that no longer holds
+  read on the vault now closes `4403` (it was kept). `AuthResult.expires_at` carries a hub JWT's `exp` in ms.
+
 ### Fixed (T-684 Phase 0: attachments; no schema change)
 - **A tag-scoped key could read a hidden note's file.** It attached the file's storage path to a note it could see,
   and `GET /api/storage/<path>` then served the bytes, since one owning note was visible. A scoped (or skills-pinned)

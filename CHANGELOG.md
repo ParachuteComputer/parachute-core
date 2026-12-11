@@ -6,6 +6,13 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: an open live socket stops when its token stops (T-700 B2, no schema change) [#PR]
+
+- A live socket (`/api/subscribe`) kept streaming after its token expired or was revoked (a key revoked, a member
+  removed, a password reset), while REST refused the same token. Now no frame goes out after the token's `exp`, and a
+  revoked token's socket closes within about 70 s (the vault's 60 s revocation cache plus a 10 s check). Both close
+  `4401`, so an app signs in again. An app that re-sends `auth` with a fresh token before `exp` keeps its socket.
+
 ## Unreleased: a device chooses a record's id (T-679 Phase 1A, no schema change) [#PR]
 
 - A create over REST (`POST /api/notes`, single or batch, and `POST /api/records`) may carry the record's `id` (a

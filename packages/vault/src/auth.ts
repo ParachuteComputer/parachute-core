@@ -153,6 +153,12 @@ export interface AuthResult {
    */
   caller_jti: string | null;
   /**
+   * When this credential stops being valid, in ms since the epoch: a hub JWT's `exp`. Null or absent for a credential
+   * that doesn't expire on its own (the operator bearer, a legacy YAML key). The live socket (ws-server.ts) holds it so
+   * no frame goes out after it, without waiting for the next full re-check.
+   */
+  expires_at?: number | null;
+  /**
    * Write-attribution axis 1 — WHO (vault#298). The principal a write is
    * attributed to:
    *   - Hub JWT  → the validated `sub` claim (the human or the identity an
@@ -866,6 +872,7 @@ async function authenticateHubJwt(
       // through verbatim — manage-token's session-pin will be null in that
       // case, and list/revoke from that session sees no mints.
       caller_jti: claims.jti ?? null,
+      expires_at: typeof payload.exp === "number" ? payload.exp * 1000 : null,
       // Write-attribution (vault#298). WHO = the validated JWT subject (the
       // human, or the identity an agent runs as — note agent-grant tokens are
       // minted with `sub = <user-on-whose-behalf>`, so today an agent's writes

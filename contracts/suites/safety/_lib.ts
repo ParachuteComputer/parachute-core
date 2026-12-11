@@ -71,6 +71,8 @@ export interface LiveSocket {
   frames: any[];
   /** Wait until a frame matches, or fail after `ms`. */
   waitFor(match: (f: any) => boolean, what: string, ms?: number): Promise<any>;
+  /** Send a raw frame (e.g. a re-auth `{"type":"auth","token"}`). */
+  send(frame: string): void;
   close(): void;
 }
 
@@ -125,7 +127,7 @@ export async function subscribe(token: string, query = ""): Promise<LiveSocket> 
   });
   ws.send(JSON.stringify({ type: "auth", token }));
   await waitFor((f) => f.type === "snapshot" && f.done === true, "end of snapshot");
-  return { frames, waitFor, close: () => ws.close() };
+  return { frames, waitFor, send: (frame) => ws.send(frame), close: () => ws.close() };
 }
 
 // ── a pass as another minter signed it ───────────────────────────────────────────────────────────────────────
