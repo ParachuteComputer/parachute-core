@@ -1,0 +1,148 @@
+/**
+ * T-700 F5: an import loses nothing without saying so, and a pre-schema-34 export's skills arrive as skills.
+ *
+ * Before: `import <dir>` (a merge, the default) skipped every shell record (settings, applet settings, pointers,
+ * receipts) and every held record (a person's own data set aside until repaired), even into an empty vault, and the
+ * CLI said nothing about them. A format 1/2 export (what a Cloud vault before schema 34 wrote) kept its skills as a
+ * plain `skill` type, so on a box they were no longer skills: the in-place upgrade (migrateToV34) converts them, the
+ * import did not.
+ *
+ * RED without the fix: restore the old skip in importVaultReplay (`if (!opts.blowAway && !opts.includeShell &&
+ * builtinDefs.some((d) => d.cls === "shell")) continue;`) and the first test loses five records; drop
+ * `migrateSkills: true, skillSubtypes` from the format 1/2 reshape and its skill assertions fail.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { SqliteStore } from "./store.ts";
+import { initSchema } from "./schema.ts";
+import { importPortableVault } from "./portable-md.ts";
+import { hasSkillType, isSkillTags, skillTypeNames } from "./skills.ts";
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "t700-f5-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+function write(rel: string, text: string): void {
+  mkdirSync(dirname(join(dir, rel)), { recursive: true });
+  writeFileSync(join(dir, rel), text);
+}
+
+const ids = {
+  settings: "01JF5SETT1NGS000000000000A",
+  appletSettings: "01JF5APPSETT1NGS0000000000",
+  pointer: "01JF5P01NTER0000000000000A",
+  receipt: "01JF5RECE1PT0000000000000A",
+  held: "01JF5HE1D00000000000000000",
+  skill: "01JF5SK1110000000000000000",
+  subSkill: "01JF5SK1115VB000000000000A",
+  plain: "01JF5P1A1N0000000000000000",
+};
+
+/** A format 1 export as a vault before schema 34 (Cloud's, say) wrote it. Made-up data. */
+function writeLegacyExport(): void {
+  write(".parachute/vault.yaml", "export_format_version: 1\nexported_at: 2026-11-01T00:00:00.000Z\n");
+  write(".parachute/schemas/skill.yaml", "name: skill\nfields:\n  description:\n    type: string\n");
+  write(".parachute/schemas/brand-voice.yaml", "name: brand-voice\nparent_names:\n  - skill\n");
+  const note = (rel: string, id: string, path: string, tags: string[], metadata: string | null, body: string) =>
+    write(
+      rel,
+      `---\nid: ${id}\npath: ${path}\n${tags.length ? `tags:\n${tags.map((t) => `  - ${t}\n`).join("")}` : ""}` +
+        `${metadata ? `metadata:\n${metadata}` : ""}created_at: 2026-10-01T10:00:00.000Z\nupdated_at: 2026-10-02T10:00:00.000Z\n---\n${body}\n`,
+    );
+  note("Parachute/Settings.md", ids.settings, "Parachute/Settings", ["parachute-settings"], "  parachute:\n    theme: dusk\n", "");
+  note("Parachute/Settings/Tasks.md", ids.appletSettings, "Parachute/Settings/Tasks", [], "  sort: due\n", "");
+  note("Pointers/garden.md", ids.pointer, "Pointers/garden", ["parachute-pointer"], "  pointer:\n    hub: https://hub.example\n    vault: shared\n    kind: applet\n    name: Garden\n", "");
+  note("Receipts/starter.md", ids.receipt, "Receipts/starter", ["parachute-receipt"], "  receipt:\n    contract: 1\n    slug: starter\n", "");
+  note("Held/old-settings.md", ids.held, "Held/old-settings", ["parachute/held"], "  was: parachute/settings\n  why: made up, hand-edited\n  theme: 42\n", "kept whole");
+  note("Skills/brand.md", ids.skill, "Skills/brand", ["skill"], "  description: Write in the house voice\n", "Use short sentences.");
+  note("Skills/brand-voice/email.md", ids.subSkill, "Skills/brand-voice/email", ["brand-voice"], "  description: Emails in the house voice\n", "Sign off plainly.");
+  note("Notes/plain.md", ids.plain, "Notes/plain", ["errand"], null, "A made-up errand.");
+}
+
+function freshStore(): SqliteStore {
+  const db = new Database(":memory:");
+  initSchema(db);
+  return new SqliteStore(db);
+}
+
+describe("import into an empty vault keeps everything (merge, the default)", () => {
+  it("settings, applet settings, pointers, receipts and held records arrive, and legacy skills are skills", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    const stats = await importPortableVault(store, { inDir: dir });
+    expect(stats.skipped_builtins).toEqual([]);
+    expect(stats.held_records).toEqual([]);
+    expect(stats.notes_created).toBe(Object.keys(ids).length);
+
+    const typesOf = async (id: string) => (await store.getNote(id))?.types ?? null;
+    expect(await typesOf(ids.settings)).toEqual(["parachute/settings"]);
+    expect(((await store.getNote(ids.settings))!.metadata as any).theme).toBe("dusk");
+    expect(await typesOf(ids.appletSettings)).toEqual(["parachute/applet-settings"]);
+    expect(((await store.getNote(ids.appletSettings))!.metadata as any)).toMatchObject({ applet: "Tasks", sort: "due" });
+    expect(await typesOf(ids.pointer)).toEqual(["parachute/pointer"]);
+    expect(await typesOf(ids.receipt)).toEqual(["parachute/receipt"]);
+    expect(await typesOf(ids.held)).toEqual(["parachute/held"]);
+    expect(((await store.getNote(ids.held))!.metadata as any)).toMatchObject({ was: "parachute/settings", theme: 42 });
+
+    // Skills: `skill` became parachute/skill; a type under it keeps its name, loses `skill` as a parent, and its
+    // records are parachute/skill too (as migrateToV34 does in place).
+    const skill = (await store.getNote(ids.skill))!;
+    expect(skill.types).toEqual(["parachute/skill"]);
+    expect(hasSkillType(skill.types)).toBe(true);
+    expect((skill.metadata as any).description).toBe("Write in the house voice");
+    const sub = (await store.getNote(ids.subSkill))!;
+    expect(sub.types).toContain("parachute/skill");
+    expect(sub.types).toContain("brand-voice");
+    expect(isSkillTags(sub.types, skillTypeNames(store.db))).toBe(true);
+    expect((await store.getTagRecord("brand-voice"))?.parent_names ?? []).toEqual([]);
+    expect(await store.getTagRecord("skill")).toBeNull();
+    const listed = await store.queryNotes({ types: ["parachute/skill"], includeHidden: true });
+    expect(listed.map((n) => n.id).sort()).toEqual([ids.skill, ids.subSkill].sort());
+
+    expect((await store.getNote(ids.plain))!.tags).toEqual(["errand"]);
+  });
+});
+
+describe("merge into a vault that has records", () => {
+  it("keeps held records, imports shell records the vault has none of, and reports each one it kept its own of", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { path: "Parachute/Settings", types: ["parachute/settings"], metadata: { theme: "noon" }, skillAuthority: "caller-may", standing });
+    await store.createNote("A made-up receipt of the vault's own.", { id: ids.receipt, path: "Receipts/starter", types: ["parachute/receipt"], metadata: { contract: 1, slug: "own" }, skillAuthority: "caller-may", standing } as any);
+
+    const stats = await importPortableVault(store, { inDir: dir });
+
+    // Held: always imported.
+    expect((await store.getNote(ids.held))?.types).toEqual(["parachute/held"]);
+    // No clash: imported.
+    expect((await store.getNote(ids.pointer))?.types).toEqual(["parachute/pointer"]);
+    expect((await store.getNote(ids.appletSettings))?.types).toEqual(["parachute/applet-settings"]);
+    // Clashes: the vault keeps its own, and each skipped record is named with its path, kind and reason.
+    const settings = await store.queryNotes({ types: ["parachute/settings"], includeHidden: true });
+    expect(settings.map((n) => (n.metadata as any).theme)).toEqual(["noon"]);
+    expect(((await store.getNote(ids.receipt))!.metadata as any).slug).toBe("own");
+    const skipped = (stats.skipped_builtins ?? []).map(({ path, kind, reason }) => ({ path, kind, keeps: reason.includes("keeps the vault's own") }));
+    expect(skipped.sort((a, b) => a.path!.localeCompare(b.path!))).toEqual([
+      { path: "Parachute/Settings", kind: "parachute/settings", keeps: true },
+      { path: "Receipts/starter", kind: "parachute/receipt", keeps: true },
+    ]);
+    // Nothing else went missing: every other record of the export is in the vault.
+    for (const id of [ids.held, ids.pointer, ids.appletSettings, ids.skill, ids.subSkill, ids.plain]) expect(await store.getNote(id)).not.toBeNull();
+  });
+
+  it("includeShell imports the export's shell records over the vault's own", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { id: ids.settings, path: "Parachute/Settings", types: ["parachute/settings"], metadata: { theme: "noon" }, skillAuthority: "caller-may", standing } as any);
+    const stats = await importPortableVault(store, { inDir: dir, includeShell: true });
+    expect(stats.skipped_builtins).toEqual([]);
+    expect(((await store.getNote(ids.settings))!.metadata as any).theme).toBe("dusk");
+  });
+});

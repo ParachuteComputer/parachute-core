@@ -2648,9 +2648,12 @@ export interface ImportOptions {
    */
   dryRun?: boolean;
   /**
-   * Schema 34 (T-643 §2.7): on a merge import (`blowAway !== true`), shell records (`parachute/settings`,
-   * `parachute/applet-settings`, `parachute/pointer`, `parachute/receipt`) are skipped unless `includeShell: true`.
-   * Carried Allows (`parachute/allowed`) are ALWAYS skipped on every import.
+   * Shell records (`parachute/settings`, `parachute/applet-settings`, `parachute/pointer`, `parachute/receipt`) on a
+   * merge into a vault that already has records (T-700 F5): each one is imported unless the vault has its own (the
+   * same record, or a singleton or unique value it already holds), which is kept, and the import's copy reported in
+   * `skipped_builtins`. `includeShell: true` imports every one over the vault's own, as a blow-away does. Into an
+   * empty vault every shell record is imported. Held records (`parachute/held`) are always imported. Carried Allows
+   * (`parachute/allowed`) are ALWAYS skipped on every import.
    */
   includeShell?: boolean;
 }
@@ -2715,8 +2718,11 @@ export interface ImportStats {
   indexes_declared: number;
   /** Schema 34 (§2.7): imported built-in records that failed validation/pin/uniqueness and were kept whole as `parachute/held`. */
   held_records?: Array<{ id: string; path?: string; was: string[]; why: string }>;
-  /** Schema 34 (§2.7): built-in records skipped by policy (carried Allows always; shell records on merge unless `includeShell`). */
-  skipped_builtins?: Array<{ id: string; path?: string; types: string[]; reason: string }>;
+  /**
+   * Built-in records not imported, each with why (§2.7, T-700 F5): carried Allows always; on a merge into a vault that
+   * has records, a shell record the vault already has its own of. `kind` is the built-in type.
+   */
+  skipped_builtins?: Array<{ id: string; path?: string; kind: string; types: string[]; reason: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2879,7 +2885,8 @@ export class FsImportSource implements ImportSource {
 export interface ImportEngineOptions {
   blowAway?: boolean;
   dryRun?: boolean;
-  /** Schema 34 (§2.7): include shell-class built-in records on merge import (default false; always true on blowAway). */
+  /** Import shell records over the vault's own on a merge (default false: a merge into a vault with records keeps the
+   *  vault's own and reports the import's; T-700 F5). Always true on blowAway. */
   includeShell?: boolean;
   /**
    * Awaited while the import replays: after each wipe batch, every
@@ -3015,6 +3022,9 @@ async function importVaultReplay(
   // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
   // of its own (only an export of a vault that has had records makes one, so a vault whose id has gone out never takes another).
   const freshVault = !vaultHasBeenUsed(store.db) && storedVaultId(store.db) === null;
+  // T-700 F5: a merge into a vault that has records keeps the vault's own shell records (settings and the like) where
+  // the import carries one too; into a vault with none, nothing clashes and every one is imported.
+  const keepOwnShell = !opts.blowAway && !opts.includeShell && store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() != null;
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3050,14 +3060,30 @@ async function importVaultReplay(
   const schemaEntries = [
     ...(source.readTypeFiles?.() ?? []).map((f) => ({ ...f, fromTypesDir: true })),
     ...source.readSchemaFiles().map((f) => ({ ...f, fromTypesDir: false })),
-  ];
-  for (const { name, text, fromTypesDir } of schemaEntries) {
-    const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
-    const { frontmatter } = parseFrontmatter(wrapped, reading, importKeyWarning(`${fromTypesDir ? "type" : "schema"} ${name}`));
+  ].map((entry) => {
+    const wrapped = `---\n${entry.text}${entry.text.endsWith("\n") ? "" : "\n"}---\n`;
+    const { frontmatter } = parseFrontmatter(wrapped, reading, importKeyWarning(`${entry.fromTypesDir ? "type" : "schema"} ${entry.name}`));
+    return { ...entry, frontmatter };
+  });
+  // T-700 F5: a format 1/2 export comes from before schema 34, where a skill was a record of the user type `skill`
+  // (or of a type under it). The in-place upgrade (migrateToV34) makes those `parachute/skill`; an import of such an
+  // export does the same, or a Cloud vault's skills would land on a box as plain records. Lower-cased, as there.
+  const skillSubtypes = format <= 2 ? legacySkillSubtypes(schemaEntries.map((e) => e.frontmatter)) : new Set<string>();
+  for (const { fromTypesDir, frontmatter: rawFrontmatter } of schemaEntries) {
+    let frontmatter = rawFrontmatter;
     const tagName = typeof frontmatter.name === "string" ? frontmatter.name : null;
     if (!tagName) continue;
     // Legacy format 1/2 platform names (`parachute-*`) are already registered as `parachute/*` built-ins.
     if (!fromTypesDir && isLegacyParachuteName(tagName)) continue;
+    if (format <= 2 && !fromTypesDir) {
+      // The legacy `skill` type is `parachute/skill` now; a type under it keeps its own name and loses `skill` as a
+      // parent (built-ins have no subtypes), as migrateToV34 does.
+      if (tagName.toLowerCase() === "skill") continue;
+      if (skillSubtypes.has(tagName.toLowerCase()) && Array.isArray(frontmatter.parent_names)) {
+        // It named a parent, so it was a type; it stays one without `skill`.
+        frontmatter = { ...frontmatter, kind: "type", parent_names: (frontmatter.parent_names as unknown[]).filter((p) => typeof p !== "string" || p.toLowerCase() !== "skill") };
+      }
+    }
     if (opts.dryRun) {
       stats.schemas_restored++;
       continue;
@@ -3321,7 +3347,9 @@ async function importVaultReplay(
     const rawMetadata = (frontmatter.metadata && typeof frontmatter.metadata === "object" && !Array.isArray(frontmatter.metadata))
       ? frontmatter.metadata as Record<string, unknown>
       : undefined;
-    // Schema 34 (§8.2): Format 1 and 2 imports reshape platform records into Schema 34 shape.
+    // Schema 34 (§8.2): Format 1 and 2 imports reshape platform records into Schema 34 shape, as migrateToV34 does
+    // in place: legacy skills become `parachute/skill` and path-only applet settings `parachute/applet-settings`
+    // (T-700 F5).
     let importedTypes: string[] = rawTypes ? [...rawTypes] : [];
     let importedTags: string[] = rawTags ? [...rawTags] : [];
     let importedMeta: Record<string, unknown> | undefined = rawMetadata ? { ...rawMetadata } : undefined;
@@ -3332,7 +3360,7 @@ async function importVaultReplay(
         types: importedTypes,
         tags: importedTags,
         fields: importedMeta ?? {},
-      });
+      }, { migrateSkills: true, skillSubtypes, migrateAppletSettingsByPath: true });
       importedTypes = reshaped.types;
       importedTags = reshaped.tags;
       importedMeta = Object.keys(reshaped.fields).length > 0 ? reshaped.fields : rawMetadata ? {} : undefined;
@@ -3340,27 +3368,23 @@ async function importVaultReplay(
 
     // Schema 34 (§2.7): Built-in import policy table:
     // - Carried Allows (`parachute/allowed`): ALWAYS skipped (no write stamp in export).
-    // - Shell class (`settings`, `applet-settings`, `pointer`, `receipt`): kept on blowAway, skipped on merge unless `includeShell: true`.
+    // - Held records (`parachute/held`): always imported; they are a person's own data set aside.
+    // - Other shell records (`settings`, `applet-settings`, `pointer`, `receipt`; T-700 F5): imported, except on a
+    //   merge into a vault with records, which keeps its own where it has one (`keepOwnShell`, below) and reports the
+    //   import's copy. Before, a merge dropped every one, even into an empty vault, without a word.
     // - Builder, open, admin, signed trust (`approval`, `keys`): kept.
     const builtinDefs = builtinsIn([...importedTypes, ...importedTags]);
     if (builtinDefs.some((d) => d.type === "parachute/allowed")) {
       stats.skipped_builtins?.push({
         id,
         path,
+        kind: "parachute/allowed",
         types: importedTypes,
         reason: "carried Allows (parachute/allowed) are skipped on import because exports carry no hub write stamp",
       });
       continue;
     }
-    if (!opts.blowAway && !opts.includeShell && builtinDefs.some((d) => d.cls === "shell")) {
-      stats.skipped_builtins?.push({
-        id,
-        path,
-        types: importedTypes,
-        reason: "shell records are skipped on merge import unless includeShell: true",
-      });
-      continue;
-    }
+    const shellDef = builtinDefs.find((d) => d.cls === "shell" && d.type !== "parachute/held");
 
     // Schema 34 (§2.7): Validate imported built-in records (and trust paths); any non-conforming or hand-edited
     // built-in lands whole as `parachute/held` (never dropped, never aborts).
@@ -3479,6 +3503,18 @@ async function importVaultReplay(
     // seenNotes drops repeated ids), so skip the lookup (T-318: it is one of the
     // per-note costs that kept a 2,700-note import over cloud's limits).
     const existing = opts.blowAway ? null : await store.getNote(id);
+    // A shell record this import would write as itself (not one it already set aside as held).
+    const ownShellKept = keepOwnShell && shellDef !== undefined && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held");
+    if (ownShellKept && existing) {
+      stats.skipped_builtins?.push({
+        id,
+        path,
+        kind: shellDef!.type,
+        types: importedTypes,
+        reason: `this vault already has this ${shellDef!.type} record; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
+      });
+      continue;
+    }
     const writeNoteToStore = async (
       finalTypes: string[] | undefined,
       finalTags: string[] | undefined,
@@ -3535,6 +3571,18 @@ async function importVaultReplay(
     try {
       await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
+      // A shell record that clashes with the vault's own (a second singleton, a unique value or a path it holds) on a merge
+      // into a vault with records: the vault keeps its own; the import's copy is reported, not held (T-700 F5).
+      if (err && (err.name === "BuiltinRecordError" || err.code === "PATH_CONFLICT") && ownShellKept) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef!.type,
+          types: importedTypes,
+          reason: `clashes with this vault's own ${shellDef!.type}: ${err.message || String(err)}; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
+        });
+        continue;
+      }
       // Singleton / unique / pinned conflict on an imported built-in -> hold whole as `parachute/held` (§2.7).
       if (err && err.name === "BuiltinRecordError" && nonHeldBuiltins.length > 0) {
         const why = err.message || String(err);
@@ -3861,6 +3909,34 @@ function exportVaultIdOf(source: ImportSource): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The lower-cased names of every type under the legacy `skill` type, at any depth, from a format 1/2 export's schema
+ * files (`parent_names`). migrateToV34 collects the same set from the vault's own types.
+ */
+function legacySkillSubtypes(schemas: Record<string, unknown>[]): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const fm of schemas) {
+    if (typeof fm.name !== "string" || !Array.isArray(fm.parent_names)) continue;
+    for (const p of fm.parent_names) {
+      if (typeof p !== "string") continue;
+      const key = p.toLowerCase();
+      const list = childrenByParent.get(key);
+      if (list) list.push(fm.name.toLowerCase());
+      else childrenByParent.set(key, [fm.name.toLowerCase()]);
+    }
+  }
+  const out = new Set<string>();
+  const stack = ["skill"];
+  while (stack.length > 0) {
+    for (const child of childrenByParent.get(stack.pop()!) ?? []) {
+      if (child === "skill" || out.has(child)) continue;
+      out.add(child);
+      stack.push(child);
+    }
+  }
+  return out;
 }
 
 function exportFormatOf(source: ImportSource): number {

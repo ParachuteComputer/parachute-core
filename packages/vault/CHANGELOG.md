@@ -6,6 +6,26 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-700 F5, F10, F11: lossless import, fast unwritten links, bounded lists; no schema change)
+- **Import keeps shell and held records** (F5). A merge import (the default) skipped every shell record (settings,
+  applet settings, pointers, receipts) and every held record, even into an empty vault, with no word in the CLI. Into
+  an empty vault it now imports them all. Into a vault with records it imports held records and the shell records the
+  vault has none of; one the vault has its own of (the same id, a second singleton, a taken path or unique value) is
+  kept as the vault's and listed in `skipped_builtins` with `kind` (new field) and `reason`. `includeShell` (CLI
+  `--include-shell`) imports them over the vault's own, as before. The CLI summary and the mirror import's warnings
+  now list every skipped built-in and every held record.
+- **Format 1/2 imports promote legacy skills** (F5). A record of the old `skill` type, or of a type under it, becomes
+  `parachute/skill` (the subtype keeps its name, without `skill` as a parent), and a path-only
+  `Parachute/Settings/<Name>` record becomes `parachute/applet-settings`, as migrateToV34 does in place.
+- **Wikilinks to pages not written yet no longer read every note** (F10). The basename step and the H1-title fallback
+  ask `notes_fts` for the target's words and check the candidates exactly; a target with no letter or digit still
+  reads every note. Same answers (checked against the all-notes lookup); ~20 ms → under 1 ms per save at 5,000 notes.
+- **List `limit` at most 1000** (F11). REST `GET /notes` (structured, `search`, `semantic`) and MCP `query-notes`
+  cut a larger `limit` to 1000 with a `limit_clamped` warning (`requested`, `limit`). A scoped aggregate still counts
+  every match.
+- **`changes_only=true` on `/api/subscribe`** (F11). No snapshot: one `{type:"ready", changes_only:true}` frame,
+  then live `upsert`/`remove`. Default unchanged. See HTTP_API.md "Live subscribe".
+
 ### Changed (T-655 Phase 2: schema 35, one links table)
 - **Schema 35: every link is one row, whatever became of it.** `links`, `unresolved_wikilinks` and
   `ambiguous_wikilinks` are one `links` table keyed by (source, via, relationship, words), with a `state`

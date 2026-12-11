@@ -932,12 +932,26 @@ describe("T-643 Phase 2 (Schema 34)", () => {
       expect(existsSync(join(dir, SIDECAR_DIR, "types", "parachute__applet.yaml"))).toBe(true);
       expect(existsSync(join(dir, SIDECAR_DIR, "types", "parachute__settings.yaml"))).toBe(false);
 
-      // 1) Merge import (default): skips carried Allows AND skips shell records unless includeShell=true
+      // 1) Merge import (default) into an empty vault: skips carried Allows; imports shell records (T-700 F5: it used
+      //    to drop them without a word, even here, where nothing can clash)
       const dbMerge = new Database(":memory:");
       initSchema(dbMerge);
       const mergeStore = new SqliteStore(dbMerge);
       const mergeStats = await importPortableVault(mergeStore, { inDir: dir, blowAway: false });
-      expect(mergeStats.skipped_builtins?.length).toBe(2); // allowed + settings
+      expect(mergeStats.skipped_builtins?.map((b) => b.kind)).toEqual(["parachute/allowed"]);
+      expect((await mergeStore.queryNotes({ types: ["parachute/settings"], includeHidden: true })).map((n) => (n.metadata as any).theme)).toEqual(["dusk"]);
+
+      // 1b) Merge into a vault with its own settings: the vault keeps its own, and the import's is reported by path,
+      //     kind and reason
+      const dbOwn = new Database(":memory:");
+      initSchema(dbOwn);
+      const ownStore = new SqliteStore(dbOwn);
+      await ownStore.createNote("", { path: "Parachute/Settings", types: ["parachute/settings"], metadata: { theme: "noon" }, skillAuthority: "caller-may", standing: OWNER_ADMIN });
+      const ownStats = await importPortableVault(ownStore, { inDir: dir, blowAway: false });
+      const keptOwn = ownStats.skipped_builtins?.find((b) => b.kind === "parachute/settings");
+      expect(keptOwn).toMatchObject({ path: "Parachute/Settings", kind: "parachute/settings" });
+      expect(keptOwn!.reason).toContain("keeps the vault's own");
+      expect((await ownStore.queryNotes({ types: ["parachute/settings"], includeHidden: true })).map((n) => (n.metadata as any).theme)).toEqual(["noon"]);
       const importedScene = (await mergeStore.getNote(scene.id))!;
       expect(importedScene.types).toEqual(["scene"]);
       expect(importedScene.tags).toContain("draft");
