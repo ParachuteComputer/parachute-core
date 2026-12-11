@@ -170,17 +170,33 @@ describe("merge into a vault that has records", () => {
     expect(await store.getNote(ids.pointer)).toBeNull();
   });
 
-  it("a shell or held record at a path another record of the same export took is left out and listed; the import finishes", async () => {
+  it("at a path another record of the same export took: a shell record is left out and listed (dry run too), a held one moves aside", async () => {
     writeLegacyExport();
     // Plain notes of the export at the applet settings' and the held record's paths, read first (file order).
     write("Held/A-note.md", `---\nid: 01JF5TW1N00000000000000001\npath: Held/old-settings\n---\nmade up\n`);
     write("Parachute/Settings/A-note.md", `---\nid: 01JF5TW1N00000000000000000\npath: Parachute/Settings/Tasks\n---\nmade up\n`);
     const store = freshStore();
     await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
+    const dry = await importPortableVault(store, { inDir: dir, dryRun: true });
     const real = await importPortableVault(store, { inDir: dir });
-    expect(real.skipped_builtins?.map((b) => b.kind).sort()).toEqual(["parachute/applet-settings", "parachute/held"]);
-    expect(real.skipped_builtins?.every((b) => b.reason.includes("path_conflict"))).toBe(true);
+    for (const stats of [dry, real]) {
+      expect(stats.skipped_builtins?.map((b) => [b.kind, b.path, b.reason.includes("another record of this export")])).toEqual([
+        ["parachute/applet-settings", "Parachute/Settings/Tasks", true],
+      ]);
+    }
+    // The held record is kept, at a free path beside the one it had, and the summary says where.
+    expect((await store.getNote(ids.held))?.path).toBe("Held/old-settings (held)");
+    expect(real.held_records).toEqual([expect.objectContaining({ id: ids.held, path: "Held/old-settings (held)" })]);
     for (const id of ["01JF5TW1N00000000000000000", "01JF5TW1N00000000000000001", ids.plain, ids.skill]) expect(await store.getNote(id)).not.toBeNull();
+  });
+
+  it("a held record at a path the vault's own record holds is kept beside it", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    await store.createNote("The vault's own made-up note.", { path: "Held/old-settings" });
+    const stats = await importPortableVault(store, { inDir: dir });
+    expect((await store.getNote(ids.held))?.path).toBe("Held/old-settings (held)");
+    expect(stats.held_records?.map((h) => h.id)).toEqual([ids.held]);
   });
 
   it("a dry run lists what the real run will leave out", async () => {

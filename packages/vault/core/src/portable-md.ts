@@ -3239,6 +3239,13 @@ async function importVaultReplay(
   // Track per-import (id → portable) so we can replay typed links after all
   // notes exist.
   const seenNotes = new Map<string, PortableNote>();
+  // T-700 F5: the normalized path and extension of each record this import has taken in, so a shell record at a path
+  // another record of the export took is found before the write (a dry run lists it too).
+  const importPaths = new Map<string, string>();
+  const importPathKey = (p: string | undefined, ext: string): string | null => {
+    const norm = normalizePath(p);
+    return norm ? `${norm}\u0000${ext}` : null;
+  };
   const fileOfId = new Map<string, string>();
   let sinceCheckpoint = 0;
   for (const relPath of source.listContentFiles()) {
@@ -3498,6 +3505,18 @@ async function importVaultReplay(
     // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
     // vault's own: it is written as before (a built-in clash held; a path clash caught below, in a real run only).
     if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && ![...(types ?? []), ...(tags ?? [])].includes("parachute/held")) {
+      const twinKey = importPathKey(path, extension);
+      const twin = twinKey ? importPaths.get(twinKey) : undefined;
+      if (twin) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `another record of this export (${twin}) is at the same path; left out`,
+        });
+        continue;
+      }
       const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
       if (own) {
         stats.skipped_builtins?.push({
@@ -3511,6 +3530,8 @@ async function importVaultReplay(
       }
     }
     seenNotes.set(id, portable);
+    const pathKey = importPathKey(path, extension);
+    if (pathKey && !importPaths.has(pathKey)) importPaths.set(pathKey, id);
 
     if (opts.dryRun) {
       const existing = await store.getNote(id);
@@ -3527,11 +3548,12 @@ async function importVaultReplay(
       finalTypes: string[] | undefined,
       finalTags: string[] | undefined,
       finalMeta: Record<string, unknown> | undefined,
+      atPath: string | undefined = path,
     ) => {
       if (existing) {
         await store.updateNote(id, {
           content,
-          ...(path !== undefined ? { path } : {}),
+          ...(atPath !== undefined ? { path: atPath } : {}),
           ...(finalMeta ? { metadata: finalMeta } : {}),
           extension,
           skillAuthority: "owner-below-door",
@@ -3556,7 +3578,7 @@ async function importVaultReplay(
       } else {
         await store.createNote(content, {
           id,
-          ...(path ? { path } : {}),
+          ...(atPath ? { path: atPath } : {}),
           ...(finalTypes && finalTypes.length > 0 ? { types: finalTypes } : {}),
           ...(finalTags && finalTags.length > 0 ? { tags: finalTags } : {}),
           ...(finalMeta ? { metadata: finalMeta } : {}),
@@ -3576,20 +3598,50 @@ async function importVaultReplay(
         if (!isBuiltinType(t) && getPlainTag(store.db, t)) await store.upsertTagRecord(t, { kind: "type" });
       }
     }
+    // A held record is never left out (T-700 F5): when its path is taken, it lands at the first free
+    // `<path> (held)`, `<path> (held 2)`, …, and its held_records entry says where.
+    const writeHeld = async (finalTypes: string[] | undefined, finalTags: string[] | undefined, finalMeta: Record<string, unknown> | undefined): Promise<void> => {
+      try {
+        await writeNoteToStore(finalTypes, finalTags, finalMeta);
+        return;
+      } catch (err: any) {
+        if (!(err && err.code === "PATH_CONFLICT" && path)) throw err;
+        for (let n = 1; n <= 50; n++) {
+          const at = n === 1 ? `${path} (held)` : `${path} (held ${n})`;
+          try {
+            await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
+          } catch (again: any) {
+            if (again && again.code === "PATH_CONFLICT") continue;
+            throw again;
+          }
+          const why = `its path "${path}" was taken, so it was imported at "${at}"`;
+          const entry = stats.held_records?.find((h) => h.id === id);
+          if (entry) {
+            entry.path = at;
+            entry.why = `${entry.why}; ${why}`;
+          } else {
+            stats.held_records?.push({ id, path: at, was: ["parachute/held"], why });
+          }
+          return;
+        }
+        throw err;
+      }
+    };
+    const heldNow = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
     try {
-      await writeNoteToStore(types, tags, metadata);
+      if (heldNow) await writeHeld(types, tags, metadata);
+      else await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
-      // A shell or held record whose path is taken after all (by a record this import wrote, or one the check above
-      // couldn't see): on a merge into a vault with records it is left out and reported, never aborting the import
-      // (T-700 F5). Before, a merge left out every such record without a word. Other records abort on a taken path,
-      // as they always have.
-      const heldNow = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
-      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && (heldNow || (shellDef && nonHeldBuiltins.length === 1))) {
+      // A shell record whose path is taken after all (one the checks above couldn't see): on a merge into a vault
+      // with records it is left out and reported, never aborting the import (T-700 F5). Before, a merge left out every
+      // shell record without a word. Other records abort on a taken path, as they always have.
+      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1) {
         seenNotes.delete(id);
+        if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
         stats.skipped_builtins?.push({
           id,
           path,
-          kind: heldNow ? "parachute/held" : shellDef!.type,
+          kind: shellDef.type,
           types: importedTypes,
           reason: `${err.message || String(err)}; left out`,
         });
@@ -3601,7 +3653,7 @@ async function importVaultReplay(
         const was = [...new Set([...(types ?? []), ...(tags ?? [])])];
         const heldMeta = heldFields(metadata ?? {}, nonHeldBuiltins[0]!.type, why);
         stats.held_records?.push({ id, path, was, why });
-        await writeNoteToStore(["parachute/held"], [], heldMeta);
+        await writeHeld(["parachute/held"], [], heldMeta);
       } else {
         throw err;
       }
