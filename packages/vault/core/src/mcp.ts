@@ -7,7 +7,7 @@ import { transactionAsync } from "./txn.js";
 import * as noteOps from "./notes.js";
 import { filterMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, validatePath } from "./notes.js";
 import { normalizePath } from "./paths.js";
-import { isNoteIdShape } from "./ulid.js";
+import { isNoteIdShape, ULID_REGEX } from "./ulid.js";
 import { countNoteVersions } from "./history.js";
 import { QueryError } from "./query-operators.js";
 import { TAG_EXPAND_MODES, stripTagHash, suggestSimilarTag, type TagExpandMode } from "./tag-hierarchy.js";
@@ -2698,6 +2698,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                   metadata: createOpts.metadata,
                   defaultTags: createOpts.tags,
                 });
+                // T-679: a deleted record's id stays with its history; a new record under it would inherit that. As on
+                // REST: refused for a ULID, and for any id when the session is scoped or pinned (resolveVisibility).
+                if (createOpts.id !== undefined && (resolveVisibility !== undefined || ULID_REGEX.test(createOpts.id)) && countNoteVersions(db, createOpts.id) > 0) {
+                  throw new noteOps.IdConflictError(createOpts.id);
+                }
                 const created = await store.createNote(content, { ...createOpts, ...linkOpt, skillAuthority: callerSkillAuthority, standing: writeStanding });
                 await applySchemaDefaults(store, db, [created.id], created.tags ?? [], callerSkillAuthority);
                 // Defer links.add resolution to the second pass (vault#555)

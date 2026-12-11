@@ -13,9 +13,9 @@ import { getImportedVersion, importStorageIndex, parseHistorySelector, projectHi
  * and the Request, and returns a Response.
  */
 
-import { HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
+import { countNoteVersions, HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
-import { isNoteIdShape } from "../core/src/ulid.js";
+import { isNoteIdShape, ULID_REGEX } from "../core/src/ulid.js";
 import type { Database } from "bun:sqlite";
 import { attachNameWarnings, attachNearTypeWarnings, nearSchemaWarnings, holdTypes, markTypes, mergeTypesIntoTags, nearTypeWarnings, prepareCallTypes, refreshTypes, translateTagNames, type LegacyNameWarning, type NearTypeWarning } from "../core/src/tag-kind.ts";
 import type { Store, Note, QueryOpts, AggregateSpec } from "../core/src/types.ts";
@@ -60,7 +60,7 @@ import { SCHEMA_VERSION } from "../core/src/schema.ts";
 import { notificationCreatePlan, refuseNotificationSideChanges } from "../core/src/notifications.ts";
 import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
 import type { BuiltinWriteStanding } from "../core/src/store.ts";
-import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName } from "../core/src/notes.ts";
+import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName, validateClientId, validateCreatedAt, CreateFieldError, IdConflictError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
   parseContentRange,
@@ -472,6 +472,49 @@ function conflictResponse(e: any): Response | null {
     hint: e.reason === "delta_orphan" ? "this version's stored delta cannot be rebuilt — its base blob is missing or corrupt; run GET /api/doctor for the `history_delta_orphan` finding" : "this version is an overflow tombstone — the note's size and deletion were recorded but its content never was",
   }, 409);
   return null;
+}
+
+/**
+ * T-679: a create's caller-chosen `id` / `created_at` that the vault refuses (400), or an id a record already has
+ * (409). The 409 names only the id the caller sent, the same bytes whether the record is one the caller can see or
+ * not, so a tag-scoped key learns nothing about a hidden record beyond what it already knew.
+ */
+function createFieldResponse(e: any, index?: number): Response | null {
+  if (e instanceof CreateFieldError || e?.code === "INVALID_CREATE_FIELD") {
+    return json({ error: e.error_type, error_type: e.error_type, field: e.field, ...(index !== undefined ? { index } : {}), message: e.message, hint: e.hint }, 400);
+  }
+  if (e instanceof IdConflictError || e?.code === "ID_CONFLICT") {
+    return json(
+      {
+        error: "id_conflict",
+        error_type: "id_conflict",
+        id: e.id,
+        message: e.message,
+        hint: "a record already has this id. If this is a resend of your own create, GET the id: if it answers, the create is done; if it is 404 (deleted, or not yours to see), the id is used up, so create again with a new id or none",
+      },
+      409,
+    );
+  }
+  return null;
+}
+
+/**
+ * T-679: refuse a create's malformed `id` / `created_at` (or `createdAt`) before anything is written, and put the
+ * item in the store's words: a null id or time is none (as before); `created_at` as the vault stamps its own (UTC).
+ */
+function createFieldsRefusal(item: Record<string, unknown>, index?: number): Response | null {
+  try {
+    validateClientId(item.id);
+    const when = validateCreatedAt(item.createdAt ?? item.created_at);
+    if (item.createdAt !== undefined && item.createdAt !== null) validateCreatedAt(item.created_at);
+    if (item.id === null) delete item.id;
+    delete item.createdAt;
+    if (when === undefined) delete item.created_at;
+    else item.created_at = when;
+    return null;
+  } catch (e) {
+    return createFieldResponse(e, index);
+  }
 }
 
 function json(data: unknown, status = 200): Response {
@@ -1780,6 +1823,9 @@ async function handleNotesBase(
     PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
+    // T-679: a malformed `created_at`, or an id a record already has, on any create (PATCH `if_missing: "create"`).
+    const createRefused = createFieldResponse(e);
+    if (createRefused) return createRefused;
     if (e && (e.code === "SKILL_NEEDS_ADMIN" || e.code === "SKILLS_CHANGED" || e instanceof BuiltinTypeLockedError || e instanceof BuiltinRecordError)) return conflictResponse(e)!;
     throw e;
   }
@@ -2841,6 +2887,33 @@ async function handleNotesInner(
         }
       }
 
+      // T-679: a device may choose a record's `id` (a ULID) and `created_at`, so a queued create sent twice can
+      // never make two records. Malformed ones are refused (400); an id a record (or the history of a deleted one)
+      // already has, or one repeated within this batch, is a 409 before anything is written. A race past this check
+      // meets the same 409 from the store's own check.
+      {
+        const seenIds = new Set<string>();
+        for (let i = 0; i < items.length; i++) {
+          const refused = createFieldsRefusal(items[i], body.notes === undefined ? undefined : i);
+          if (refused) return refused;
+          const item = items[i];
+          const id = item.id as string | undefined;
+          if (id === undefined) continue;
+          if (seenIds.has(id)) return createFieldResponse(new IdConflictError(id))!;
+          seenIds.add(id);
+          // An upsert resent with its own id and path finds its record by path (`if_exists` answers it, below).
+          const upsert = item.if_exists === "ignore" || item.if_exists === "update" || item.if_exists === "replace";
+          // Only for a record this caller sees: for a hidden one the answer stays id_conflict wherever it is, so a
+          // scoped key can't test paths against an id it holds.
+          const atPath = upsert && typeof item.path === "string" ? normalizePath(item.path) : null;
+          const holder = getNote(db, id);
+          // The same lookup the if_exists branch makes below (COLLATE NOCASE, the extension).
+          const holdsPath = holder !== null && atPath !== null && getNoteByPath(db, atPath, String(item.extension ?? "md"))?.id === id;
+          if (holder && holdsPath && noteVisibleWithSkillsPin(db, holder, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) continue;
+          if (holder || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
+        }
+      }
+
       const created: Note[] = [];
       // Structured `links` are resolved in a second pass, after every note
       // in this batch has been created (vault#555) — resolving inline (the
@@ -2893,6 +2966,9 @@ async function handleNotesInner(
         if (!noteVisibleWithSkillsPin(db, existingNote, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           throw new PathConflictError(existingNote.path ?? "");
         }
+        // T-679: a create that chose its id answers only for that record. The path held by another record is a path
+        // conflict, never that record handed back under an id the caller will go on to name.
+        if (item.id !== undefined && existingNote.id !== item.id) throw new PathConflictError(existingNote.path ?? "");
         if (mode === "ignore") {
           return { note: existingNote, noMutate: true };
         }
@@ -3026,7 +3102,7 @@ async function handleNotesInner(
               path: item.path,
               tags: item.tags,
               metadata: item.metadata,
-              created_at: item.createdAt ?? item.created_at,
+              created_at: item.created_at,
               ...(extension !== undefined ? { extension } : {}),
               // Write-attribution (vault#298) — REST batch create.
               actor: writeCtx.actor,
@@ -3155,6 +3231,8 @@ async function handleNotesInner(
         await (mayTouchSkillCreate ? withSerializedAsyncTxn(db, runCreateAll) : batched ? transactionAsync(db, runCreateAll) : runCreateAll());
       } catch (e: any) {
         if (e && e.code === "SKILLS_CHANGED") return conflictResponse(e)!;
+        const idRefusal = createFieldResponse(e);
+        if (idRefusal) return idRefusal;
         // T-476: a write key making a skill (core skills.ts) — the same 403 as an update's (conflictResponse).
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
@@ -3823,12 +3901,15 @@ async function handleNotesInner(
           // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
           // Covers both the explicit `path` and the idOrPath-as-path shape.
           validatePath(explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
+          // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
+          // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
+          const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);
+          if (body.createdAt !== undefined && body.createdAt !== null) validateCreatedAt(body.created_at);
           const createOpts: Parameters<Store["createNote"]>[1] = {
             ...(idLooksLikePath ? { path: explicitPath ?? idOrPathStr } : { id: idOrPathStr, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
             ...(tagsArr.length > 0 ? { tags: tagsArr } : {}),
             ...(body.metadata !== undefined ? { metadata: body.metadata as Record<string, unknown> } : {}),
-            ...(body.created_at !== undefined ? { created_at: body.created_at as string } : {}),
-            ...(body.createdAt !== undefined ? { created_at: body.createdAt as string } : {}),
+            ...(upsertCreatedAt !== undefined ? { created_at: upsertCreatedAt } : {}),
             ...(createExt !== undefined ? { extension: createExt } : {}),
             // Write-attribution (vault#298) — REST upsert-create branch.
             actor: writeCtx.actor,
@@ -3842,6 +3923,12 @@ async function handleNotesInner(
             delete createOpts.id;
             createOpts.path = notice.path;
           }
+          // T-679: a device-chosen (ULID) id of a deleted record stays with its history, as on POST. A legacy or slug id
+          // here is a sync loop's key and recreates its note after a delete, as before.
+          // A scoped or pinned key never recreates one: the deleted record may have been hidden from it, and its history
+          // would come with the new one.
+          const narrowed = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+          if (createOpts.id !== undefined && (narrowed || ULID_REGEX.test(createOpts.id)) && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
           gateStrictWrite(store, writeCtx, {

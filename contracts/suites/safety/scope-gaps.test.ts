@@ -18,6 +18,9 @@
 //  9. Deliberate and documented: a hidden note's path answers 409 on create (pinned below: it names nothing more).
 // 10. A scoped writer that learned a hidden note's file path attached it to a note it sees, and the byte-serve route then
 //     served it, as one owning note was visible (T-684, written red against `next` at 71601f7).
+// 11. Deliberate, as 9: a create naming a hidden note's id (a device chooses its records' ids, T-679) answers 409
+//     id_conflict, the same bytes as for a note the pass sees, naming nothing more (written red against `next` at
+//     a4bffa0, where it was a 500).
 //
 // The REST contracts run on `/api/notes` and on the record door (`/api/records`, `/api/types`, ROADMAP 0.9.1): a
 // scoped pass must learn nothing new through either. On `next` the record door doesn't exist yet (404).
@@ -238,6 +241,29 @@ describe("gap 9 (deliberate): a hidden note's path answers 409 on create, and na
     expect(r.body.error_type).toBe("path_conflict");
     const said = JSON.stringify(r.body);
     must(!said.includes(hiddenId) && !said.includes(SECRET) && !said.includes(OTHER), `the 409 named the hidden note: ${said.slice(0, 300)}`);
+  });
+});
+
+// Gap 11, deliberate like gap 9 (packages/vault/docs/contracts/tag-scoped-tokens.md): ids are one namespace for the
+// whole vault, so a create naming a hidden note's id answers 409 id_conflict. A pass can only send an id it already
+// holds (a ULID can't be guessed); the answer is the same bytes as for a note the pass sees, and the hidden note is
+// untouched.
+describe("gap 11 (deliberate): a hidden note's id answers 409 on create, as a visible one's does, naming nothing", () => {
+  for (const { door, words } of DOORS) test(`/api/${door}: 409 id_conflict, the same for a hidden and a visible note`, async () => {
+    const hiddenId = await note(`${R}/g11/${door}-hidden`, `hidden ${SECRET}`, [OTHER]);
+    const visibleId = await note(`${R}/g11/${door}-visible`, "a visible note", [MINE]);
+    const w = rest(s.vaultViaHub, await pass({ level: "write", tags: [MINE] }));
+    const probe = (id: string) => w.post(`/${door}`, words({ id, content: "mine", tags: [MINE] }));
+    const hidden = await probe(hiddenId);
+    const visible = await probe(visibleId);
+    expect(hidden.status).toBe(409);
+    expect(hidden.body.error_type).toBe("id_conflict");
+    const masked = (r: Reply, id: string) => JSON.stringify(r.body).split(id).join("<id>");
+    expect(masked(hidden, hiddenId)).toBe(masked(visible, visibleId));
+    const said = JSON.stringify(hidden.body);
+    must(!said.includes(SECRET) && !said.includes(OTHER) && !said.includes(`${R}/g11`), `the 409 named the hidden note: ${said.slice(0, 300)}`);
+    const after = await op.get(`/notes/${enc(hiddenId)}`);
+    expect(after.body.content).toBe(`hidden ${SECRET}`);
   });
 });
 

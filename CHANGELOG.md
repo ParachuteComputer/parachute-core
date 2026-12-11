@@ -6,6 +6,24 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a device chooses a record's id (T-679 Phase 1A, no schema change) [#PR]
+
+- A create over REST (`POST /api/notes`, single or batch, and `POST /api/records`) may carry the record's `id` (a
+  ULID) and `created_at`, so an app can save offline and later name the record at once. Both were passed through
+  before without checks. Now an `id` that isn't a ULID is refused `400 invalid_id` (a client that sent its own
+  slug-style ids must leave `id` out), an unreadable time `400 invalid_created_at`, and a time is kept in UTC as the
+  vault stamps its own (`+05:30` or a space sorted wrong among them), so the answer may spell it differently from
+  what was sent. Both are wire changes for a client that relied on the old pass-through. `null` still means none.
+- A resent create with its own `id` and `path` under `if_exists` is answered by its record; a path another record
+  holds is `409 path_conflict`.
+- An id a record already has (or a deleted one's history, or a sibling in the batch) is refused `409 id_conflict`
+  instead of a `500`, so a create resent after a lost answer can never make a second record. The answer names only the
+  id, the same for a record a tag-scoped key can't see as for one it can. `PATCH … if_missing: "create"` gives the
+  same 409 for a taken id. For a deleted record's id it does so when the id is a ULID or the key is tag-scoped or skills-pinned
+  (here, and in MCP `update-note` for a ULID or a pinned session; a tag-scoped one never creates there), since the new record would carry the deleted one's history, which such a key may
+  never have seen. A scoped sync loop can no longer recreate a slug note it deleted; an unrestricted key's slug id
+  recreates its note after a delete, as before.
+
 ## Unreleased: attachments, Phase 0 (T-684, no schema change) [#PR]
 
 - A key held to a tag scope can no longer read a hidden note's file by attaching its path to a note it sees. Such a key
