@@ -144,7 +144,7 @@ export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.en
     if (parent === dirname(parent)) dirProblem = `the home ${absHome} is at the top of its disk, so there is no safe default; set backup.dir (env ${ENV.dir}) to a second disk or mount`;
   }
   const [rDir, rHome] = [real(dir), real(absHome)];
-  const owner = (readJson(join(dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
+  const owner = folderOwner(dir, absHome);
   if (dirProblem) {
     // already refused
   } else if (inside(rDir, rHome)) dirProblem = `the backup folder ${dir} is inside the home ${absHome}; a backup there goes with the home. Set backup.dir (env ${ENV.dir}) outside it`;
@@ -153,7 +153,7 @@ export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.en
   // would fill the disk the home is on.
   else if (given && !existsSync(dir)) dirProblem = `the backup folder ${dir} does not exist; is its disk mounted? Make the folder, or set backup.dir (env ${ENV.dir}) to one that exists`;
   // One home per folder: another home's retention and sweep would remove this one's snapshots and files.
-  else if (typeof owner === "string" && owner !== rHome) dirProblem = `the backup folder ${dir} holds the backups of another home (${owner}); set backup.dir (env ${ENV.dir}) to a folder of this home's own (if this home moved there, remove ${join(dir, OWNER_FILE)})`;
+  else if (owner && !owner.mine) dirProblem = `the backup folder ${dir} holds the backups of another home (${owner.who}); set backup.dir (env ${ENV.dir}) to a folder of this home's own (if this home moved there, remove ${join(dir, OWNER_FILE)})`;
   const postHook = pick("backup.post_hook", ENV.postHook);
   return { schedule, dir, ...(dirProblem ? { dirProblem } : {}), ...(postHook ? { postHook } : {}) };
 }
@@ -194,6 +194,18 @@ export interface LastBackup {
 }
 
 export const LAST_FILE = "last-backup.json";
+
+/**
+ * Whose backups a folder holds: null when it has no home.json (free to claim); `mine: false` names another home, or a
+ * home.json that can't be read (never taken over: it may be another home's).
+ */
+function folderOwner(dir: string, home: string): null | { mine: boolean; who: string } {
+  const at = join(dir, OWNER_FILE);
+  if (!existsSync(at)) return null;
+  const v = (readJson(at) as { home?: unknown } | undefined)?.home;
+  if (typeof v !== "string") return { mine: false, who: `${at} can't be read` };
+  return { mine: v === real(resolve(home)), who: v };
+}
 /** In the backup folder: the home it belongs to (`{ "home": <real path> }`), so a second home is refused there. */
 export const OWNER_FILE = "home.json";
 /** `parachute backup now`'s exit code when another backup into the folder is running (EX_TEMPFAIL). */
@@ -212,9 +224,8 @@ const readJson = (path: string): any => {
 /** The newer of `<dir>/last-backup.json` and the home's fallback copy. */
 export function readLastBackup(home: string, dir: string): LastBackup | undefined {
   // A folder that is another home's holds that home's record, not this one's.
-  const owner = (readJson(join(dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
-  const theirs = typeof owner === "string" && owner !== real(resolve(home));
-  const all = [theirs ? undefined : readJson(join(dir, LAST_FILE)), readJson(join(home, LAST_FALLBACK))].filter(
+  const owner = folderOwner(dir, home);
+  const all = [owner && !owner.mine ? undefined : readJson(join(dir, LAST_FILE)), readJson(join(home, LAST_FALLBACK))].filter(
     (r): r is LastBackup => !!r && typeof r.at === "string" && (r.result === "ok" || r.result === "failed"),
   );
   return all.sort((a, b) => b.at.localeCompare(a.at))[0];
@@ -365,7 +376,7 @@ function copyIfThere(src: string, dest: string): "copied" | "gone" | "unreadable
   } catch (err) {
     rmSync(dest, { force: true });
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" && !existsSync(src)) return "gone";
+    if ((code === "ENOENT" || code === "ENOTDIR") && !existsSync(src)) return "gone";
     if (code === "EACCES" || code === "EPERM") {
       try {
         accessSync(src, fsc.R_OK);
@@ -401,8 +412,8 @@ function vacuumInto(src: string, dest: string): void {
     rmSync(dest, { force: true });
     try {
       copy({ readwrite: true, create: false });
-    } catch {
-      throw err;
+    } catch (again) {
+      throw new Error(`${again instanceof Error ? again.message : String(again)} (opening it to recover it, after: ${err instanceof Error ? err.message : String(err)})`);
     }
   }
   chmodSync(dest, FILE_MODE);
@@ -449,25 +460,33 @@ const HOME_SKIP_DIR = new Set(["node_modules", "logs", ".rename-backups"]);
 const isDbFile = (name: string) => /\.(db|sqlite|sqlite3)$/.test(name);
 const isSidecar = (name: string) => /\.(db-wal|db-shm|db-journal|sqlite-wal|sqlite-shm|lock|tmp|sock|pid)$/.test(name);
 
+/** An error that says the path is no longer there (removed, or a folder replaced by a file) since it was listed. */
+const gone = (err: unknown) => ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
+
 /**
  * Every regular file under `dir` (relative paths), skipping what `skip(rel, isDir)` says, a skipped folder with all it
  * holds. A folder that can't be read goes to `unreadable`. Symlinks are not followed.
  */
-function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false, unreadable?: (rel: string) => void): string[] {
+function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false, unreadable?: (rel: string, isDir: boolean) => void): string[] {
   const out: string[] = [];
   const walk = (rel: string) => {
     let names: string[] = [];
     try {
       names = readdirSync(join(dir, rel)).sort();
     } catch (err) {
-      // A folder removed since it was listed is nothing; one that can't be read is reported (when asked), not skipped.
-      if (rel && unreadable && (err as NodeJS.ErrnoException).code !== "ENOENT") unreadable(rel);
+      // A folder removed (or replaced) since it was listed is nothing; one that can't be read is reported (when asked).
+      if (rel && unreadable && !gone(err)) unreadable(rel, true);
       return;
     }
     for (const n of names) {
       const r = rel ? join(rel, n) : n;
-      const st = lstatSync(join(dir, r), { throwIfNoEntry: false });
-      if (!st) continue; // gone since the listing
+      let st: import("node:fs").Stats | undefined;
+      try {
+        st = lstatSync(join(dir, r));
+      } catch (err) {
+        if (unreadable && !gone(err)) unreadable(r, false); // in a folder that can be listed but not searched
+        continue;
+      }
       if (st.isDirectory()) {
         if (!skip(r, true)) walk(r);
       } else if (st.isFile() && !skip(r, false)) out.push(r);
@@ -500,7 +519,7 @@ function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], un
       return true;
     }
     return false;
-  }, (rel) => unreadable.push(`${rel}/`));
+  }, (rel, isDir) => unreadable.push(isDir ? `${rel}/` : rel));
   return { copy, leftOut };
 }
 
@@ -583,11 +602,11 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     };
 
     // One home per folder, checked again now the lock is held: another home's first run may have claimed it since.
-    const owner = (readJson(join(s.dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
-    if (owner === undefined) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
-    else if (owner !== real(resolve(home))) {
+    const owner = folderOwner(s.dir, home);
+    if (!owner) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
+    else if (!owner.mine) {
       refused = true;
-      throw new BackupError(`the backup folder ${s.dir} holds the backups of another home (${String(owner)}); set backup.dir (env ${ENV.dir}) to a folder of this home's own`);
+      throw new BackupError(`the backup folder ${s.dir} holds the backups of another home (${owner.who}); set backup.dir (env ${ENV.dir}) to a folder of this home's own`);
     }
 
     // A run cut short (a crash, a full disk, serve stopping) leaves a .partial-* folder, a files/.incoming-* copy and
@@ -649,7 +668,16 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
           continue;
         }
         const src = confineAssetPath(root, path)!;
-        const st = statSync(src, { throwIfNoEntry: false });
+        let st: import("node:fs").Stats | undefined;
+        try {
+          st = statSync(src);
+        } catch (err) {
+          if (!gone(err)) {
+            unreadable.push(shownPath(home, src)); // an assets folder that can't be searched
+            entry.missing.push(path);
+            continue;
+          }
+        }
         if (!st?.isFile()) {
           if (released) entry.released++;
           else entry.missing.push(path);
@@ -679,7 +707,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
         const tmp = join(s.dir, "files", `.incoming-${process.pid}`);
         const got = copyIfThere(p.src, tmp);
         if (got === "unreadable") {
-          unreadable.push(join("vault", "data", p.vault, "assets", p.path));
+          unreadable.push(shownPath(home, p.src));
+          manifest.vaults[p.vault]!.missing.push(p.path); // in the snapshot's vault entry, so a restore accounts for it
           continue;
         }
         if (got === "gone") {
@@ -710,17 +739,24 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     result.snapshot = name;
     say(`Snapshot ${final}`);
 
-    // 4. Retention, then the file sweep.
-    result.pruned = prune(s.dir, now);
-    const sweep = sweepFiles(home, s.dir, env);
-    result.swept = sweep.removed;
-    if (sweep.skipped) result.sweep_skipped = sweep.skipped;
+    // A snapshot that lacks what it couldn't read: the run fails, naming them.
+    const incomplete = unreadable.length
+      ? `the snapshot was made (${name}) without ${plural(unreadable.length, "file or folder", "files or folders")} that can't be read (${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : ""}): fix their permissions`
+      : undefined;
+
+    // 4. Retention, then the file sweep. Not after an incomplete snapshot: it must never push a complete one out.
+    if (!incomplete) {
+      result.pruned = prune(s.dir, now);
+      const sweep = sweepFiles(home, s.dir, env);
+      result.swept = sweep.removed;
+      if (sweep.skipped) result.sweep_skipped = sweep.skipped;
+    }
 
     // 5. The post_hook: the way off this disk (restic, rclone, rsync).
     if (s.postHook) {
       // Bounded: a hook stuck on a dead remote must not hold the lock (and so every later backup) for ever.
       const hook = Bun.spawnSync(["sh", "-c", s.postHook, "post_hook", final], {
-        env: { ...env, PARACHUTE_BACKUP_SNAPSHOT: final, PARACHUTE_BACKUP_DIR: s.dir },
+        env: { ...env, PARACHUTE_BACKUP_SNAPSHOT: final, PARACHUTE_BACKUP_DIR: s.dir, ...(incomplete ? { PARACHUTE_BACKUP_INCOMPLETE: "1" } : {}) },
         stdout: "inherit",
         stderr: "inherit",
         timeout: HOOK_TIMEOUT_MS,
@@ -728,12 +764,9 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       });
       const timedOut = hook.exitCode === null || hook.signalCode === "SIGKILL";
       result.post_hook = { exit_code: hook.exitCode, ...(timedOut ? { error: `stopped after ${HOOK_TIMEOUT_MS / 3_600_000} h` } : {}) };
-      if (hook.exitCode !== 0) throw new BackupError(`the snapshot was made (${name}), but backup.post_hook ${timedOut ? `did not finish within ${HOOK_TIMEOUT_MS / 3_600_000} h` : `exited ${hook.exitCode}`}`);
+      if (hook.exitCode !== 0) throw new BackupError(`${incomplete ? `${incomplete}; and ` : `the snapshot was made (${name}), but `}backup.post_hook ${timedOut ? `did not finish within ${HOOK_TIMEOUT_MS / 3_600_000} h` : `exited ${hook.exitCode}`}`);
     }
-    if (unreadable.length) {
-      const shown = unreadable.slice(0, 5).join(", ") + (unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : "");
-      throw new BackupError(`the snapshot was made (${name}) without ${unreadable.length} that can't be read (${shown}): fix their permissions`);
-    }
+    if (incomplete) throw new BackupError(incomplete);
     result.result = "ok";
     result.last_ok_at = started;
   } catch (err) {
@@ -770,9 +803,15 @@ function placeCopy(dir: string, key: string, tmp: string, sha256: string): strin
   throw new BackupError(`no place in files/ for a new copy of ${key}`);
 }
 
+/** A path as the backup names it: relative to the home when inside it, else as it is (ASSETS_DIR). */
+function shownPath(home: string, p: string): string {
+  const h = resolve(home) + sep;
+  return p.startsWith(h) ? p.slice(h.length) : p;
+}
+
 /** "1 file", "2 files". */
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+function plural(count: number, noun: string, nouns = `${noun}s`): string {
+  return `${count} ${count === 1 ? noun : nouns}`;
 }
 
 function mb(n: number): string {

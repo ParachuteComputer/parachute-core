@@ -260,23 +260,33 @@ describe("parachute backup: the home, databases first, files once", () => {
     const h = makeHome();
     const env = join(h.home, "vault", ".env");
     const locked = join(h.home, "hub", "state");
+    const peek = join(h.home, "hub", "peek"); // can be listed, not searched
     mkdirSync(locked, { recursive: true });
+    mkdirSync(peek, { recursive: true });
     writeFileSync(join(locked, "x.json"), "{}");
+    writeFileSync(join(peek, "y.json"), "{}");
+    const first = runBackup(h.home, { now: new Date(day(0).getTime() - 3600_000), env: h.env }); // complete, same day
+    expect(first.result).toBe("ok");
     chmodSync(env, 0o000);
     chmodSync(locked, 0o000);
+    chmodSync(peek, 0o400);
     try {
       const r = runBackup(h.home, { now: day(0), env: h.env });
       expect(r.result, JSON.stringify(r)).toBe("failed");
       expect(r.error).toContain("can't be read");
       expect(r.error).toContain("vault/.env");
-      expect(r.last_ok_at).toBeUndefined();
+      expect(r.last_ok_at).toBe(first.at); // the last good run, not this one
       const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
-      expect(m.unreadable).toEqual(["hub/state/", "vault/.env"].sort());
+      expect(m.unreadable).toEqual(["hub/peek/y.json", "hub/state/", "vault/.env"]);
+      expect(r.error).toContain("3 files or folders");
       expect(m.files["hub.db"]).toBeString(); // the rest is backed up
       expect(backupHealth(h.home, h.env, day(0)).status).toBe("failed");
+      // An incomplete snapshot never pushes a complete one out: the same day's earlier, complete one stays.
+      expect(listSnapshots(h.dir)).toEqual([first.snapshot!, r.snapshot!]);
     } finally {
       chmodSync(env, 0o600);
       chmodSync(locked, 0o700);
+      chmodSync(peek, 0o700);
     }
   });
 
@@ -325,6 +335,10 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(backupHealth(b, shared, day(1)).status).toBe("failed");
     expect(readLastBackup(a.home, a.dir)).toMatchObject({ result: "ok" }); // the owner's record stands
     expect(backupHealth(a.home, {}, day(0)).status).toBe("same-disk");
+    // A home.json that can't be read is never taken over: it may be another home's.
+    writeFileSync(join(a.dir, "home.json"), "{ broken");
+    expect(runBackup(b, { now: day(2), env: shared })).toMatchObject({ result: "failed", error: expect.stringContaining("can't be read") });
+    expect(readFileSync(join(a.dir, "home.json"), "utf8")).toBe("{ broken");
   });
 
   test("a chosen folder that doesn't exist (a disk not mounted) is never made", () => {

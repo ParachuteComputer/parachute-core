@@ -63,7 +63,7 @@ the home's own disk.
   succeeds in both cases, and when a file is deleted while the backup runs.
 - **Unreadable.** A file or folder in the home the backup can't read (its permissions) doesn't stop the backup: the
   snapshot is made without it, its manifest lists it under `unreadable`, and the run is recorded as failed, naming it,
-  until the permissions are fixed.
+  until the permissions are fixed. Such a run removes no older snapshot or file.
 - **Room first.** Before anything is written the backup checks free space. If there isn't enough it fails, says how much
   it needs, and removes nothing.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an
@@ -104,7 +104,8 @@ says `same-disk`. Two things clear it:
 - a `backup.post_hook` that copies each backup off the machine and exits 0.
 
 The hook runs as `sh -c '<post_hook>' post_hook <snapshot path>` once the snapshot is complete, so the path is `$1`.
-`PARACHUTE_BACKUP_SNAPSHOT` and `PARACHUTE_BACKUP_DIR` are set too. If the hook exits non-zero, or runs longer than six
+`PARACHUTE_BACKUP_SNAPSHOT` and `PARACHUTE_BACKUP_DIR` are set too, and `PARACHUTE_BACKUP_INCOMPLETE=1` when the
+snapshot lacks something it couldn't read. If the hook exits non-zero, or runs longer than six
 hours, the run is recorded as failed and the snapshot is kept. Some hooks:
 
 ```sh
