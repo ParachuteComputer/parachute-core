@@ -84,7 +84,6 @@ import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
 import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
 import { normalizePath } from "./paths.js";
-import { asciiLower } from "./notes.js";
 import { IndexedFieldLimitError, pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import {
   BUILTIN_TYPES,
@@ -3240,13 +3239,14 @@ async function importVaultReplay(
   // Track per-import (id → portable) so we can replay typed links after all
   // notes exist.
   const seenNotes = new Map<string, PortableNote>();
-  // T-700 F5: the normalized path (in any ASCII case, as path lookups fold it) and extension of each record this import
-  // has taken in, so a shell record at a path another record of the export took is found before the write (a dry run
-  // lists it too).
+  // T-700 F5: the normalized path and extension of each record this import has taken in, so a shell record at a path
+  // another record of the export took is found before the write (a dry run lists it too). Exact case, as the store's
+  // unique index: an export of a vault that holds case-twins brings both back. (Against the vault's own records the
+  // check folds case, so an import never adds a case-twin of a path the vault had.)
   const importPaths = new Map<string, string>();
   const importPathKey = (p: string | undefined, ext: string): string | null => {
     const norm = normalizePath(p);
-    return norm ? `${asciiLower(norm)}\u0000${ext}` : null;
+    return norm ? `${norm}\u0000${ext}` : null;
   };
   const fileOfId = new Map<string, string>();
   let sinceCheckpoint = 0;
@@ -3600,21 +3600,28 @@ async function importVaultReplay(
         if (!isBuiltinType(t) && getPlainTag(store.db, t)) await store.upsertTagRecord(t, { kind: "type" });
       }
     }
-    // A held record is never left out of a merge (T-700 F5): when its path is taken, it lands at
-    // `<path> (held <its id>)`, a path no other record can hold (ids are unique), and its held_records entry says
-    // where. A dry run writes nothing, so it can't show the move. Blow-away keeps its rule: a taken path stops it.
+    // A held record is never left out (T-700 F5): when its path is taken, it lands at `<path> (held <its id>)` (with
+    // its id in it, so no other record of the export is at it), or with no path if even that is taken, and its
+    // held_records entry says where. A dry run writes nothing, so it can't show the move.
     const writeHeld = async (finalTypes: string[] | undefined, finalTags: string[] | undefined, finalMeta: Record<string, unknown> | undefined): Promise<void> => {
       try {
         await writeNoteToStore(finalTypes, finalTags, finalMeta);
         return;
       } catch (err: any) {
         const base = normalizePath(path);
-        if (!(err && err.code === "PATH_CONFLICT" && base && !opts.blowAway)) throw err;
-        const at = `${base} (held ${id})`;
-        await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
+        if (!(err && err.code === "PATH_CONFLICT" && base)) throw err;
+        let at: string | undefined = `${base} (held ${id})`;
+        try {
+          await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
+        } catch (again: any) {
+          if (!(again && again.code === "PATH_CONFLICT")) throw again;
+          at = undefined;
+          await writeNoteToStore(finalTypes, finalTags, finalMeta, "");
+        }
+        if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
         const atKey = importPathKey(at, extension);
         if (atKey && !importPaths.has(atKey)) importPaths.set(atKey, id);
-        const why = `its path "${base}" was taken, so it was imported at "${at}"`;
+        const why = at ? `its path "${base}" was taken, so it was imported at "${at}"` : `its path "${base}" was taken, so it was imported with no path`;
         const entry = stats.held_records?.find((h) => h.id === id);
         if (entry) {
           entry.path = at;

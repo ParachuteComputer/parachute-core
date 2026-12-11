@@ -70,8 +70,8 @@ a second settings singleton, a path it holds in any case) it keeps its own, unle
 `reason`; a `--dry-run` lists those too), and the CLI summary lists it; each record set aside as held is in
 `held_records` and listed too. Only records the vault had before the import count as its own. A shell record at a
 path another record of the same export took is left out and listed as well (a dry run too). A held record is never
-left out of a merge: when its path is taken it lands at `<path> (held <its id>)` and `held_records` says so (a dry
-run writes nothing, so it can't show that move). Any other record at a taken path stops a merge, as it always has. A format
+left out: when its path is taken it lands at `<path> (held <its id>)` (or with no path, if that is taken too) and
+`held_records` says so (a dry run writes nothing, so it can't show that move). Any other record at a taken path stops a merge, as it always has. A format
 1 or 2 export (from before schema 34) has its skills made `parachute/skill` on the way in, as the in-place upgrade
 does: a record of the old `skill` type, or of a type under it (which keeps its name and loses `skill` as a parent).
 A path-only record at `Parachute/Settings/<Name>` becomes that applet's `parachute/applet-settings`, as there.

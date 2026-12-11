@@ -199,6 +199,18 @@ describe("merge into a vault that has records", () => {
     expect(stats.held_records?.map((h) => h.id)).toEqual([ids.held]);
   });
 
+  it("a held record whose aside path is taken too lands with no path, still kept", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    await store.createNote("The vault's own made-up note.", { path: "Held/old-settings" });
+    await store.createNote("Another made-up note.", { path: `Held/old-settings (held ${ids.held})` });
+    const stats = await importPortableVault(store, { inDir: dir });
+    const held = await store.getNote(ids.held);
+    expect(held?.types).toEqual(["parachute/held"]);
+    expect(held?.path ?? null).toBeNull();
+    expect(stats.held_records?.[0]?.why).toContain("with no path");
+  });
+
   it("a dry run lists what the real run will leave out", async () => {
     writeLegacyExport();
     const store = freshStore();
