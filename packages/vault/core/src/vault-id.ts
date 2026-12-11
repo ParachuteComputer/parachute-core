@@ -16,3 +16,11 @@ export function storedVaultId(db: Database): string | null {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()) return null;
   return (db.prepare("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null;
 }
+
+/**
+ * Whether the vault has had records, live or deleted. An export carries the vault's id only then, and a restore takes
+ * an export's id only into a vault that hasn't (and has no id of its own).
+ */
+export function vaultHasBeenUsed(db: Database): boolean {
+  return !!(db.prepare("SELECT 1 FROM notes LIMIT 1").get() || db.prepare("SELECT 1 FROM note_versions LIMIT 1").get());
+}

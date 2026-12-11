@@ -99,7 +99,7 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
-import { vaultId, storedVaultId } from "./vault-id.js";
+import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
 import { restoreLinkScope, scopeView } from "./wikilinks.js";
 
 // ---------------------------------------------------------------------------
@@ -1725,8 +1725,7 @@ export async function exportVault(
   // The vault's id goes out with an export of a vault that has had records, live or deleted (made then, if it has none
   // yet), the same test an import's "fresh" uses. A never-used vault's export makes none, so a restore into that vault
   // later still takes its backup's id.
-  const used = store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() || store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get();
-  const exportId = format < 4 ? null : used ? vaultId(store.db) : storedVaultId(store.db);
+  const exportId = format < 4 ? null : vaultHasBeenUsed(store.db) ? vaultId(store.db) : storedVaultId(store.db);
   const vaultMeta: PortableVaultMeta = {
     export_format_version: format,
     exported_at: opts.exportedAt ?? new Date().toISOString(),
@@ -3015,9 +3014,7 @@ async function importVaultReplay(
   // A restore into a fresh vault takes the export's id back (step 4b); a blow-away import over a vault in use keeps
   // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
   // of its own (only an export of a vault that has had records makes one, so a vault whose id has gone out never takes another).
-  const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get()
-    && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get()
-    && storedVaultId(store.db) === null;
+  const freshVault = !vaultHasBeenUsed(store.db) && storedVaultId(store.db) === null;
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });

@@ -113,6 +113,9 @@ interface Pending { source_id: string; target_path: string; relationship: string
  * - Queued and ambiguous rows become `missing` and `ambiguous` rows with their own words; their `created_at` is
  *   the source's last change (the old tables had no time).
  * - Body text with external links (`[label](uri)`, `<uri>`) gets its `external` rows.
+ * - A dangling row (an old migration ran with foreign keys off): from a record that is gone, it goes; to one, it is
+ *   an orphan (it heals on restore) under the words that name the gone record, once every live link has its own. A
+ *   body link nothing in the body names goes; a field link whose value a live link holds merges into that link.
  *
  * One transaction: a crash leaves the old tables, and the next open does it again.
  */
@@ -289,15 +292,10 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     } else if (isReference(row.source_id, rel)) {
       const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
       if (named.length > 0) {
-        // The first value no live link took. With none free, a live link holds what the field names now: the gone
-        // record's link is superseded and goes (a direct row would be a second edge the field can't show).
-        const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
-        if (free === undefined) {
-          dropped++;
-          continue;
-        }
+        // The first value no other link took. With none free, the link that holds the value (a live link, or this
+        // one's twin) takes this one's metadata below: one edge per field value, nothing lost.
         via = "field";
-        written = free;
+        written = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v)))) ?? named[0]!;
       }
     }
     const key = linkTextKey(written);
@@ -305,7 +303,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
     if (res.changes > 0) orphaned++;
     else {
-      // A `transcript_of` row meeting its `transcript-of` twin: one link, both rows' metadata.
+      // It met the row holding its words (its `transcript-of` twin, or a live link to what the field names now): one
+      // link, both rows' metadata, the holder's winning a clash.
       merged++;
       const have = existing.get(row.source_id, via, rel, key) as { metadata: string } | null;
       setMeta.run(JSON.stringify({ ...parseObject(meta), ...parseObject(have?.metadata ?? "{}") }), row.source_id, via, rel, key);

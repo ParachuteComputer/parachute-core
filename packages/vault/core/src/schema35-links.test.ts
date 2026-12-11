@@ -194,16 +194,17 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     const link = db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, ?, '{}', ?)");
     link.run(ada, "01OLDENGINEOLDENGINEOLDENG", "wikilink", "2026-10-01T00:00:00.000Z");
     link.run(ada, engine, "wikilink", "2026-12-01T00:00:00.000Z");
-    link.run(grace, "01OLDENGINEOLDENGINEOLDENG", "lead", "2026-10-01T00:00:00.000Z");
-    link.run(grace, engine, "lead", "2026-12-01T00:00:00.000Z");
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'lead', ?, '2026-10-01T00:00:00.000Z')").run(grace, "01OLDENGINEOLDENGINEOLDENG", JSON.stringify({ role: "owner", since: 2020 }));
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'lead', ?, '2026-12-01T00:00:00.000Z')").run(grace, engine, JSON.stringify({ since: 2026 }));
     db.exec("PRAGMA foreign_keys = ON");
     initSchema(db);
     const body = rows(db).filter((r) => r.source_id === ada && r.via === "body" && r.text_key === "projects/engine");
     expect(body).toEqual([expect.objectContaining({ state: "bound", target_id: engine })]);
     expect(rows(db).filter((r) => r.source_id === ada && r.was_id === "01OLDENGINEOLDENGINEOLDENG")).toEqual([]);
     const lead = rows(db).filter((r) => r.source_id === grace && r.relationship === "lead");
-    // The field names the live record, which holds the words: the gone record's link is superseded.
+    // The field names the live record, whose link holds the value: the gone record's link merges into it.
     expect(lead).toEqual([expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine })]);
+    expect(JSON.parse((lead[0] as any).metadata)).toEqual({ role: "owner", since: 2026 });
   });
 
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
