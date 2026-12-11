@@ -2253,9 +2253,11 @@ the broken and ambiguous links the existing filters and listings report.
   before it filled (a key that can see few of a record's links) says `more: true`. `limit: 0` gives counts instead:
   `{out: [{relationship, via, count}], in: [...]}`.
 
-A reader sees links in its own view: a far end it can't see is left out, `types` holds only the types it may see,
-and a row's bookkeeping (state, scope, the deleted record's id) is never in a reply. Anything else is refused with
-`400 invalid_query`, `field: "include_links"`.
+`false`, `0` or nothing means no links. `PATCH /api/notes/{id}` takes the same forms for its reply, on the
+`if_missing: "create"` branch too; a write that changes links (`links.add`, `links.remove`, `links.point`) answers with
+them grouped. A reader sees links in its own view: a far end it can't see is left out, `types` holds only the types
+it may see, and a row's bookkeeping (state, scope, the deleted record's id) is never in a reply. Anything else is
+refused with `400 invalid_query`, `field: "include_links"`.
 
 **Records linking out to a URI.** `GET /api/notes?href=<uri>` returns the records with a link out to exactly that
 URI (as written), scoped like every filter.

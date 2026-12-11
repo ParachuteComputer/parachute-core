@@ -3915,10 +3915,11 @@ async function handleNotesInner(
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
         // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
-        // The tags it will carry: its own, plus those added (a list or `add`), less those removed. `types` aren't
-        // counted: this door doesn't apply them (the record door turns them into tags before here).
+        // The tags it will carry: its own plus `tags.add` less `tags.remove` on an update; on the create branch, the
+        // tags it is made with (a list or `add`). `types` aren't counted: this door doesn't apply them (the record door
+        // turns them into tags before here).
         const tags = new Set<string>(note ? note.tags ?? [] : []);
-        const named = (v: unknown): string[] => (Array.isArray(v) ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
+        const named = (v: unknown): string[] => (Array.isArray(v) && !note ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
         for (const t of named(body.tags)) tags.add(stripTagHash(t));
         for (const t of (body.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
         const refused = fieldLinkRefusal(db, note ? note.id : null, [...tags], body.links.add, "links.add", tagScope);
@@ -4051,7 +4052,7 @@ async function handleNotesInner(
           }
           // The links the caller asked for (D11/D12), read in its view, as the update branch answers.
           if (echoLinksForm.form === "slice") validated.links = linksForRecord(db, created.id, echoLinksForm, linkViewFor(db, tagScope));
-          else if (echoLinksForm.form === "grouped") validated.links = groupedLinks(db, created.id, linkViewFor(db, tagScope));
+          else if (echoLinksForm.form === "grouped" || Array.isArray(body.links?.add)) validated.links = groupedLinks(db, created.id, linkViewFor(db, tagScope));
           const includeUpsertRev = upsertRevAfter !== undefined && !patchHideSkills && (patchIfSkillsRev !== undefined || createWasSkill);
           const upsertHeaders = includeUpsertRev ? { "X-Parachute-Skills-Rev-After": upsertRevAfter } : undefined;
           const includeContentResp = body.include_content !== false;

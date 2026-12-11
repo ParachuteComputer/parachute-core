@@ -2583,10 +2583,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // D6: a link that lives in a field is written in the field.
           const existing = typeof item.id === "string" ? resolveNote(db, item.id, resolveVisibility) : null;
           if (Array.isArray(item.links.add) && (existing || item.if_missing === "create")) {
-            // The tags it will carry (as REST counts them): its own, or none on the if_missing create branch, plus those
-            // added (a list or `add`), less those removed.
+            // The tags it will carry (as REST counts them): its own plus `tags.add` less `tags.remove` on an update; on
+            // the if_missing create branch, the tags it is made with (a list or `add`).
             const tags = new Set<string>(existing?.tags ?? []);
-            const named = (v: unknown): string[] => (Array.isArray(v) ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
+            const named = (v: unknown): string[] => (Array.isArray(v) && !existing ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
             for (const t of named(item.tags)) tags.add(stripTagHash(t));
             for (const t of (item.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
             refuseFieldLinks(existing?.id ?? null, [...tags], item.links.add, "links.add", batch ? n : undefined);

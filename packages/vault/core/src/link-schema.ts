@@ -209,15 +209,24 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
   const pk = (s: string, via: string, rel: string, key: string): string => `${s}\u0000${via}\u0000${rel}\u0000${key}`;
   let merged = 0;
   // Rows an earlier migration left dangling (it ran with foreign keys off). A link from a record that is gone goes. A
-  // body link to a record that is gone goes too: its words are still in the body, and the record's next save lists
-  // them as missing. Any other link to a record that is gone is kept as an orphan under its own via (it heals if that
-  // record comes back). Counted for the check.
+  // link to a record that is gone is kept as an orphan (it heals if that record comes back), under the words that name
+  // it: its id, or the path its history last gave it. A body link whose words name it nowhere in the body goes (the
+  // record's next save lists what its body names). Counted for the check.
   let dropped = 0;
   let orphaned = 0;
   const orphanInsert = db.prepare(
     `INSERT OR IGNORE INTO ${into} (source_id, via, relationship, written, text_key, state, was_id, metadata, created_at)
      VALUES (?, ?, ?, ?, ?, 'orphaned', ?, ?, ?)`,
   );
+  const lastSeen = hasTable(db, "note_versions")
+    ? db.prepare("SELECT path, extension FROM note_versions WHERE note_id = ? AND path IS NOT NULL ORDER BY version_ix DESC LIMIT 1")
+    : null;
+  const goneKeys = (id: string): Set<string> => {
+    const v = lastSeen?.get(id) as { path: string; extension: string | null } | null | undefined;
+    const k = new Set<string>([id.toLowerCase()]);
+    if (v) for (const key of helpers.noteKeys({ path: v.path, extension: v.extension, content: "" })) k.add(key);
+    return k;
+  };
   for (const row of old) {
     if (!note(row.source_id)) {
       dropped++;
@@ -226,15 +235,28 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     const target = note(row.target_id);
     if (!target) {
       const rel = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
-      if (rel === "wikilink") {
-        dropped++;
-        continue;
-      }
       const meta = row.metadata && row.metadata !== "" ? row.metadata : "{}";
-      const inField = isReference(row.source_id, rel) && fieldValues(note(row.source_id), rel).some((v) => v === row.target_id);
-      const via = inField ? "field" : "direct";
-      const key = linkTextKey(row.target_id);
-      const res = orphanInsert.run(row.source_id, via, rel, row.target_id, key, row.target_id, meta, row.created_at);
+      const k = goneKeys(row.target_id);
+      let via: "body" | "field" | "direct" = "direct";
+      let written = row.target_id;
+      if (rel === "wikilink") {
+        const words = bracketsOf(row.source_id).find((w) => k.has(w.trim().toLowerCase()) && !used.has(pk(row.source_id, "body", rel, linkTextKey(w))));
+        if (words === undefined) {
+          dropped++;
+          continue;
+        }
+        via = "body";
+        written = words;
+      } else if (isReference(row.source_id, rel)) {
+        const named = fieldValues(note(row.source_id), rel).find((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
+        if (named !== undefined) {
+          via = "field";
+          written = named;
+        }
+      }
+      const key = linkTextKey(written);
+      used.add(pk(row.source_id, via, rel, key));
+      const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
       if (res.changes > 0) orphaned++;
       else {
         // A `transcript_of` row meeting its `transcript-of` twin: one link, both rows' metadata.

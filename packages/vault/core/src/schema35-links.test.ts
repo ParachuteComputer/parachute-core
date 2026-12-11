@@ -152,8 +152,20 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     const meta = JSON.parse((db.prepare("SELECT metadata FROM notes WHERE id = ?").get(engine) as { metadata: string }).metadata || "{}");
     db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ ...meta, lead: "01GONELEADGONELEADGONELEAD" }), engine);
     db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'lead', '{}', '2026-12-01T00:00:00.000Z')").run(engine, "01GONELEADGONELEADGONELEAD");
+    // Gone records its history still names: a body link and a field link to them, written by that path.
+    const version = db.prepare("INSERT INTO note_versions (note_id, version_ix, path, superseded_at, op, content_len) VALUES (?, 1, ?, '2026-12-01T00:00:00.000Z', 'delete', 0)");
+    version.run("01GONEPATHGONEPATHGONEPATH", "People/Gone");
+    version.run("01GONEFLDPGONEFLDPGONEFLDP", "People/Lead");
+    const adaBody = (db.prepare("SELECT content FROM notes WHERE id = ?").get(ada) as { content: string }).content;
+    db.prepare("UPDATE notes SET content = ? WHERE id = ?").run(`${adaBody}\nSee [[People/Gone]].`, ada);
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'wikilink', '{}', '2026-12-01T00:00:00.000Z')").run(ada, "01GONEPATHGONEPATHGONEPATH");
+    const grace = idOf(db, "People/Grace");
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, 'project')").run(grace);
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ lead: "People/Lead" }), grace);
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'lead', '{}', '2026-12-01T00:00:00.000Z')").run(grace, "01GONEFLDPGONEFLDPGONEFLDP");
     db.exec("PRAGMA foreign_keys = ON");
     initSchema(db);
+    expect(rows(db).filter((r) => r.was_id === "01GONEPATHGONEPATHGONEPATH")).toEqual([expect.objectContaining({ via: "body", written: "People/Gone", state: "orphaned" })]);
     expect(rows(db).filter((r) => r.relationship === "cites" && r.source_id === ada)).toEqual([
       expect.objectContaining({ state: "orphaned", target_id: null, was_id: "01GONEGONEGONEGONEGONEGONE" }),
     ]);
@@ -162,6 +174,7 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect(twin).toEqual([expect.objectContaining({ via: "direct", relationship: "transcript-of", state: "orphaned" })]);
     expect(JSON.parse((twin[0] as any).metadata)).toEqual({ a: 1, b: 2 });
     expect(rows(db).filter((r) => r.was_id === "01GONELEADGONELEADGONELEAD")).toEqual([expect.objectContaining({ via: "field", relationship: "lead", state: "orphaned" })]);
+    expect(rows(db).filter((r) => r.was_id === "01GONEFLDPGONEFLDPGONEFLDP")).toEqual([expect.objectContaining({ via: "field", written: "People/Lead", state: "orphaned" })]);
     expect(rows(db).filter((r) => r.source_id === "01NOSOURCENOSOURCENOSOURC")).toEqual([]);
     expect((db.prepare("PRAGMA foreign_key_check").all() as unknown[]).length).toBe(0);
   });
@@ -368,7 +381,7 @@ describe("D7: a deleted record's links come back with it", () => {
     const z = await store.createNote("z", { path: "Z", ...own });
     db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Y/Ada", y.id);
     db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Z/Ada", z.id);
-    addDirectLink(db, a.id, { target: "Ada", relationship: "knows" });
+    expect(addDirectLink(db, a.id, { target: "Ada", relationship: "knows" })).toEqual({ status: "queued" });
     expect(rows(db).filter((r) => r.source_id === a.id)).toEqual([expect.objectContaining({ state: "orphaned", was_id: x.id })]);
     const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(x.id) as { version_ix: number };
     await store.restoreNoteVersion(x.id, tomb.version_ix, own);

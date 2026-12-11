@@ -193,6 +193,18 @@ describe("Format 4 import", () => {
     expect(rows(db, doc.id).find((r) => r.written === "People/Later")!.scope).not.toBeNull();
   });
 
+  it("a vault whose records were all deleted isn't fresh: its history keeps its id", async () => {
+    const { store } = await source();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const other = new SqliteStore(db);
+    const gone = await other.createNote("mine", { path: "Mine", ...own });
+    const ownId = vaultId(db);
+    await other.deleteNote(gone.id, own);
+    await importPortableVault(other, { inDir: dir, blowAway: true });
+    expect(vaultId(db)).toBe(ownId);
+  });
+
   it("a blow-away import over another vault in use keeps that vault's id, so the export's scopes don't come along", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

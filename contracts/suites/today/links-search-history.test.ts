@@ -43,6 +43,20 @@ describe("links", () => {
     expect(await linksOf(s.body.id)).toEqual([]);
   });
 
+  test("include_links=0 (or false) means no links, on a read and on an update's reply", async () => {
+    const r = runId("links");
+    await api.post("/notes", { content: "t", path: `${r}/T` });
+    const s = await api.post("/notes", { content: `[[${r}/T]]`, path: `${r}/S` });
+    for (const off of ["0", "false"]) {
+      const got = await api.get(`/notes/${s.body.id}?include_links=${off}`);
+      expect(got.status).toBe(200);
+      expect(got.body.links).toBeUndefined();
+    }
+    const upd = await api.patch(`/notes/${s.body.id}?include_links=0`, { content: `[[${r}/T]] again`, if_updated_at: s.body.updatedAt });
+    expect(upd.status).toBe(200);
+    expect(upd.body.links).toBeUndefined();
+  });
+
   test("a note's neighbourhood follows links two steps out", async () => {
     const r = runId("links");
     await api.post("/notes", { content: "c", path: `${r}/C` });

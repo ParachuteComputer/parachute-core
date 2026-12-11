@@ -3006,10 +3006,11 @@ async function importVaultReplay(
     actor: null,
     via: "import",
   };
-  // A restore into a fresh vault (no records yet, live or deleted) takes the export's id back (step 4b); a blow-away
-  // import over a vault in use keeps its own, so another vault's scopes don't come along. Judged by records, not by
-  // whether an id exists: an earlier import or a dry run may have made one.
-  const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get();
+  // A restore into a fresh vault (no records yet, live or deleted: no history either) takes the export's id back
+  // (step 4b); a blow-away import over a vault in use keeps its own, so another vault's scopes don't come along. Judged
+  // by records, not by whether an id exists: an earlier import or a dry run may have made one.
+  const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get()
+    && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get();
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });

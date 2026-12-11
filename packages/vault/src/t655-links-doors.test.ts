@@ -234,6 +234,12 @@ describe("T-655 D6: a field's link is written in the field", () => {
     expect(rest.status).toBe(422);
     expect(((await rest.json()) as any).error_type).toBe("link_is_field");
     expect(store.db.prepare("SELECT COUNT(*) AS n FROM notes").get()).toEqual({ n: 0 });
+    // An update counts only the tags it applies (`tags.add`), not a plain list it ignores.
+    const plain = await admin.call("create-note", { path: "People/Plain", content: "p" });
+    const upd = await admin.call("update-note", { force: true, id: plain.id, tags: ["person"], links: { add: [{ target: "People/Ada", relationship: "mentor" }] } }).catch((e: any) => e);
+    expect(JSON.stringify(upd)).not.toContain("link_is_field");
+    const viaRest = await patch(`/${plain.id}`, { force: true, tags: ["person"], links: { add: [{ target: "People/Ada", relationship: "mentor" }] } });
+    expect(((await viaRest.json()) as any).error_type).not.toBe("link_is_field");
 
     const a = await admin.call("create-note", { path: "A", content: "[[B]] [[C]] [[D]]" });
     for (const n of ["B", "C", "D"]) await admin.call("create-note", { path: n, content: n });
@@ -247,6 +253,9 @@ describe("T-655 D6: a field's link is written in the field", () => {
     const made = (await (await patch("/New%2FOne", { if_missing: "create", content: "[[B]] [[C]]" }, q)).json()) as any;
     expect(made.created).toBe(true);
     expect(made.links.items).toHaveLength(1);
+    // Links written on the create branch come back grouped, as an update's do.
+    const withLinks = (await (await patch("/New%2FTwo", { if_missing: "create", content: "two", links: { add: [{ target: "B", relationship: "cites" }] } })).json()) as any;
+    expect(withLinks.links.out).toEqual([expect.objectContaining({ via: "direct", relationship: "cites", count: 1 })]);
     // `0` means none, as it did when the echo read a boolean.
     const zero = await patch(`/${a.id}`, { force: true, content: "y" }, "?include_links=0");
     expect(zero.status).toBe(200);
