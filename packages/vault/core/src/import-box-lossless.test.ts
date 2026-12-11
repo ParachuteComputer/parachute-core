@@ -209,6 +209,28 @@ describe("merge into a vault that has records", () => {
     expect(held?.types).toEqual(["parachute/held"]);
     expect(held?.path ?? null).toBeNull();
     expect(stats.held_records?.[0]?.why).toContain("with no path");
+    // The record itself says where it was.
+    expect((held!.metadata as any).why).toContain('its path "Held/old-settings" was taken');
+  });
+
+  it("blow-away: a held record at a path another record of the export took moves aside too", async () => {
+    writeLegacyExport();
+    write("Held/A-note.md", `---\nid: 01JF5TW1N00000000000000001\npath: Held/old-settings\n---\nmade up\n`);
+    const store = freshStore();
+    const stats = await importPortableVault(store, { inDir: dir, blowAway: true });
+    expect((await store.getNote(ids.held))?.path).toBe(`Held/old-settings (held ${ids.held})`);
+    expect(stats.held_records?.map((h) => h.id)).toEqual([ids.held]);
+  });
+
+  it("an export with case-twin paths (a vault may hold both) brings both back on a merge", async () => {
+    writeLegacyExport();
+    write("Parachute/Settings/A-twin.md", `---\nid: 01JF5TW1N00000000000000002\npath: parachute/settings/tasks\n---\nmade up\n`);
+    const store = freshStore();
+    await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
+    const stats = await importPortableVault(store, { inDir: dir });
+    expect(stats.skipped_builtins).toEqual([]);
+    expect((await store.getNote(ids.appletSettings))?.path).toBe("Parachute/Settings/Tasks");
+    expect(await store.getNote("01JF5TW1N00000000000000002")).not.toBeNull();
   });
 
   it("a dry run lists what the real run will leave out", async () => {

@@ -3242,7 +3242,7 @@ async function importVaultReplay(
   // T-700 F5: the normalized path and extension of each record this import has taken in, so a shell record at a path
   // another record of the export took is found before the write (a dry run lists it too). Exact case, as the store's
   // unique index: an export of a vault that holds case-twins brings both back. (Against the vault's own records the
-  // check folds case, so an import never adds a case-twin of a path the vault had.)
+  // shell check folds case, so a shell record never adds a case-twin of a path the vault had.)
   const importPaths = new Map<string, string>();
   const importPathKey = (p: string | undefined, ext: string): string | null => {
     const norm = normalizePath(p);
@@ -3610,13 +3610,16 @@ async function importVaultReplay(
       } catch (err: any) {
         const base = normalizePath(path);
         if (!(err && err.code === "PATH_CONFLICT" && base)) throw err;
+        // The record itself keeps where it was (in its `why`), so a repair can put it back once the stats are gone.
+        const priorWhy = typeof finalMeta?.why === "string" ? finalMeta.why : "";
+        const movedMeta = { ...(finalMeta ?? {}), why: `${priorWhy}${priorWhy ? "; " : ""}its path "${base}" was taken on import` };
         let at: string | undefined = `${base} (held ${id})`;
         try {
-          await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
+          await writeNoteToStore(finalTypes, finalTags, movedMeta, at);
         } catch (again: any) {
           if (!(again && again.code === "PATH_CONFLICT")) throw again;
           at = undefined;
-          await writeNoteToStore(finalTypes, finalTags, finalMeta, "");
+          await writeNoteToStore(finalTypes, finalTags, movedMeta, "");
         }
         if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
         const atKey = importPathKey(at, extension);
