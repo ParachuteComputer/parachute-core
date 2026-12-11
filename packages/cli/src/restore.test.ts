@@ -1,0 +1,248 @@
+// `parachute backup verify` and `parachute restore` (restore.ts, T-700 F6 restore half) on real homes in a temp folder:
+// each home is made by the real program (`vault create`, `auth set-password`, `auth mint-token`, `auth revoke-token`),
+// backed up by the real backup, and restored for real. Notes and attachment rows go in by SQL on the vault's own schema.
+// Made-up data only.
+import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { backupCommand, runBackup } from "./backup.ts";
+import { snapshot as upgradeBackup } from "./release.ts";
+import { findSnapshot, restoreCommand, untar, verifySnapshot } from "./restore.ts";
+
+const root = mkdtempSync(join(tmpdir(), "box-restore-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const CORE = join(import.meta.dir, "parachute-core.ts");
+let seq = 0;
+
+function core(home: string, args: string[]): { code: number; stdout: string; stderr: string } {
+  const r = Bun.spawnSync([process.execPath, CORE, ...args], { env: { ...process.env, PARACHUTE_HOME: home, HOME: join(dirname(home), "user") }, stdout: "pipe", stderr: "pipe" });
+  return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+}
+
+function note(home: string, vault: string, id: string, content: string, path = id): void {
+  const db = new Database(join(home, "vault", "data", vault, "vault.db"));
+  db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z', ?)", [id, content, path, new Date().toISOString()]);
+  db.close();
+}
+
+function attach(home: string, vault: string, noteId: string, path: string, bytes: string): void {
+  const db = new Database(join(home, "vault", "data", vault, "vault.db"));
+  db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES (?, ?, ?, 'image/png', '2026-12-01')", [`a-${path}`, noteId, path]);
+  db.close();
+  const at = join(home, "vault", "data", vault, "assets", path);
+  mkdirSync(dirname(at), { recursive: true });
+  writeFileSync(at, bytes);
+}
+
+/** A real home: one vault with a note and an attachment, an account, a live token. Backed up once. */
+function makeHome() {
+  const base = join(root, `h${++seq}`);
+  const home = join(base, ".parachute");
+  mkdirSync(base, { recursive: true });
+  const made = core(home, ["vault", "create", "notes", "--no-mirror", "--json"]);
+  expect(made.code, made.stderr).toBe(0);
+  // A port of its own: the vault's import refuses while a server answers on the home's port (1940 may be a real box's).
+  const cfg = join(home, "vault", "config.yaml");
+  writeFileSync(cfg, `${readFileSync(cfg, "utf8").replace(/^port:.*\n?/m, "")}port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
+  expect(core(home, ["auth", "set-password", "--username", "owner", "--password", "pw-made-up-123456"]).code).toBe(0);
+  note(home, "notes", "n1", "first made-up note");
+  attach(home, "notes", "n1", "2026-12-01/photo.png", "made-up image bytes");
+  const mint = core(home, ["auth", "mint-token", "--scope", "vault:notes:read", "--ephemeral"]);
+  expect(mint.code, mint.stderr).toBe(0);
+  const token = mint.stdout.trim().split("\n").pop()!;
+  const jti = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).jti as string;
+  const b = runBackup(home, { env: {} });
+  expect(b.result, b.error).toBe("ok");
+  return { base, home, dir: join(base, ".parachute-backups"), snapshot: b.snapshot!, jti };
+}
+
+const run = (fn: (out: (s: string) => void, err: (s: string) => void) => number) => {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = fn((s) => out.push(s), (s) => err.push(s));
+  return { code, out: out.join("\n"), err: err.join("\n") };
+};
+
+describe("parachute backup verify", () => {
+  test("a good snapshot passes; a corrupted database byte and a tampered or missing attachment file each fail it, named", () => {
+    const h = makeHome();
+    const ok = run((o, e) => backupCommand(["verify", "--json"], h.home, {}, o, e));
+    expect(ok.code, ok.err).toBe(0);
+    expect(JSON.parse(ok.out)).toMatchObject({ ok: true, snapshot: h.snapshot, databases: 2, attachments: 1, problems: [] });
+
+    // One byte of the vault's database, flipped in the middle of a page.
+    const dbPath = join(h.dir, "snapshots", h.snapshot, "home", "vault", "data", "notes", "vault.db");
+    const bytes = readFileSync(dbPath);
+    const mid = Math.floor(bytes.length / 2);
+    bytes[mid] = bytes[mid]! ^ 0xff;
+    chmodSync(dbPath, 0o600);
+    writeFileSync(dbPath, bytes);
+    const bad = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(bad.code).toBe(1);
+    const v = JSON.parse(bad.out);
+    expect(v.ok).toBe(false);
+    expect(v.problems.map((p: { path: string }) => p.path)).toContain("vault/data/notes/vault.db");
+
+    // A fresh backup, then its attachment copy tampered with, then removed.
+    const h2 = makeHome();
+    const snap = findSnapshot(h2.home, {}, h2.snapshot);
+    const file = join(h2.dir, "files", "notes", "2026-12-01", "photo.png");
+    writeFileSync(file, "other bytes");
+    expect(verifySnapshot(snap).problems).toEqual([{ path: "files/notes/2026-12-01/photo.png", problem: expect.stringContaining("sha256") }]);
+    rmSync(file);
+    const gone = run((o, e) => backupCommand(["verify"], h2.home, {}, o, e));
+    expect(gone.code).toBe(1);
+    expect(gone.err).toContain("files/notes/2026-12-01/photo.png: missing");
+  }, 60_000);
+});
+
+describe("parachute restore", () => {
+  test("no arguments lists the snapshots: when, size, vaults, attachment files, manifest version", () => {
+    const h = makeHome();
+    const r = run((o, e) => restoreCommand(["--json"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    const l = JSON.parse(r.out);
+    expect(l.snapshots).toEqual([expect.objectContaining({ name: h.snapshot, vaults: ["notes"], attachments: 1, attachments_absent: 0, manifest_version: 2, complete: true })]);
+    expect(l.snapshots[0].bytes).toBeGreaterThan(0);
+  }, 60_000);
+
+  test("the whole home: revocations since carried forward, notes since rescued, the old home moved aside, databases and files back", async () => {
+    const h = makeHome();
+    // After the snapshot: the token is revoked, a note is edited and one added, a vault file changed.
+    const revoked = core(h.home, ["auth", "revoke-token", h.jti, "--break-glass"]);
+    expect(revoked.code, revoked.stderr).toBe(0);
+    note(h.home, "notes", "n1", "edited after the snapshot");
+    note(h.home, "notes", "n2", "written after the snapshot");
+    writeFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "changed after");
+
+    // Without --yes and no one to ask: refused, nothing changed.
+    const asked = run((o, e) => restoreCommand([h.snapshot], h.home, {}, o, e, () => null));
+    expect(asked.code).toBe(2);
+    expect(readdirSync(h.base).filter((n) => n.includes("before-restore"))).toEqual([]);
+
+    // While something holds the home's databases: refused (exit 7), nothing changed.
+    const holder = Bun.spawn([process.execPath, "-e", `const { Database } = require("bun:sqlite"); const db = new Database(process.argv[1]); db.query("SELECT 1").get(); console.log("ready"); setInterval(() => {}, 1000);`, join(h.home, "hub.db")], { stdout: "pipe" });
+    try {
+      await holder.stdout.getReader().read();
+      const held = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
+      expect(held.code).toBe(7);
+      expect(held.err).toContain("holds this home's data");
+      expect(readdirSync(h.base).filter((n) => n.includes("before-restore") || n.includes("restoring"))).toEqual([]);
+    } finally {
+      holder.kill();
+      await holder.exited;
+    }
+
+    const r = run((o, e) => restoreCommand([h.snapshot, "--yes", "--json"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    const out = JSON.parse(r.out);
+    expect(out).toMatchObject({ restored: true, snapshot: h.snapshot, attachments_backed_up: true, attachments: { restored: 1 } });
+    expect(out.revocations_kept).toBeGreaterThanOrEqual(1);
+
+    // The revocation made after the snapshot is in the restored hub.db.
+    const hub = new Database(join(h.home, "hub.db"), { readonly: true });
+    expect((hub.query("SELECT revoked_at FROM tokens WHERE jti = ?").get(h.jti) as { revoked_at: string | null }).revoked_at).not.toBeNull();
+    expect((hub.query("SELECT username FROM users").all() as { username: string }[]).map((u) => u.username)).toContain("owner");
+    hub.close();
+    // The vault is the snapshot's: the edit and the new note are gone from it, and its file is the snapshot's.
+    const v = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content).toBe("first made-up note");
+    expect(v.query("SELECT 1 FROM notes WHERE id = 'n2'").get()).toBeNull();
+    expect((v.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok");
+    v.close();
+    expect(readFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    // What was edited since is rescued, beside the home.
+    const rescued = JSON.parse(readFileSync(join(out.rescue_dir, "notes.json"), "utf8"));
+    expect(rescued.changed.map((n: { id: string; content: string }) => [n.id, n.content]).sort()).toEqual([["n1", "edited after the snapshot"], ["n2", "written after the snapshot"]]);
+    expect(dirname(out.rescue_dir)).toBe(h.base);
+    // The live home moved aside whole, never deleted; the restored home is 0700 and its files 0600.
+    expect(readFileSync(join(out.moved_aside, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("changed after");
+    expect(existsSync(join(out.moved_aside, "hub.db"))).toBe(true);
+    expect(statSync(h.home).mode & 0o777).toBe(0o700);
+    expect(statSync(join(h.home, "hub.db")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(h.base).filter((n) => n.includes("restoring"))).toEqual([]);
+  }, 120_000);
+
+  test("an older (pre-v2) snapshot, databases only: they come back, the live settings and attachment files stay, and it says so", () => {
+    const h = makeHome();
+    const old = join(h.base, "parachute-upgrade", "0.8-to-test");
+    upgradeBackup(h.home, old, "0.8"); // the upgrade's own database backup: manifest without a version, no files/
+    note(h.home, "notes", "n3", "after the old backup");
+    const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toContain("Attachment files were not backed up in it");
+    const v = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    expect(v.query("SELECT 1 FROM notes WHERE id = 'n3'").get()).toBeNull();
+    expect(v.query("SELECT 1 FROM notes WHERE id = 'n1'").get()).not.toBeNull();
+    v.close();
+    expect(readFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "utf8")).toContain("name: notes");
+    expect(existsSync(join(h.home, "vault", "config.yaml"))).toBe(true);
+  }, 60_000);
+
+  test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
+    const h = makeHome();
+    note(h.home, "notes", "n1", "live edit, kept");
+    const liveDb = readFileSync(join(h.home, "vault", "data", "notes", "vault.db"));
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-back", "--json"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "notes", as: "notes-back", attachments: { restored: 1 } });
+    const back = join(h.home, "vault", "data", "notes-back");
+    const v = new Database(join(back, "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content).toBe("first made-up note");
+    v.close();
+    expect(readFileSync(join(back, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    expect(readFileSync(join(back, "vault.yaml"), "utf8")).toMatch(/^name: notes-back$/m);
+    expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.db")).equals(liveDb)).toBe(true);
+    // Registered as `vault create` registers one: the hub routes /vault/<name> by services.json.
+    expect(readFileSync(join(h.home, "services.json"), "utf8")).toContain("/vault/notes-back");
+    // The vault's own program lists it.
+    expect(core(h.home, ["vault", "list"]).stdout).toContain("notes-back");
+
+    const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-back"], h.home, {}, o, e));
+    expect(again.code).toBe(1);
+    expect(again.err).toContain("already exists");
+    const none = run((o, e) => restoreCommand([h.snapshot, "--vault", "nope", "--as", "other"], h.home, {}, o, e));
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("has no vault nope");
+    expect(existsSync(join(h.home, "vault", "data", "other"))).toBe(false);
+  }, 60_000);
+
+  test("a portable export (a tar) into a new vault, with the import's report", () => {
+    const h = makeHome();
+    // `vault export` writes a folder; the door's download is the same folder as a tar (pax headers for long names).
+    const folder = join(h.base, "notes-export");
+    const f = core(h.home, ["vault", "export", folder, "--vault", "notes"]);
+    expect(f.code, f.stderr).toBe(0);
+    const tar = join(h.base, "notes.tar");
+    expect(Bun.spawnSync(["tar", "--format=pax", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+    const r = run((o, e) => restoreCommand([tar, "--as", "from-export", "--json"], h.home, { ...process.env, HOME: join(h.base, "user") }, o, e));
+    expect(r.code, r.err).toBe(0);
+    const v = new Database(join(h.home, "vault", "data", "from-export", "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string } | null)?.content.trim()).toBe("first made-up note");
+    v.close();
+    expect(r.err).toContain("created 1 note"); // the import's own report
+    // The folder itself restores too, under another name.
+    const r2 = run((o, e) => restoreCommand([folder, "--as", "from-folder"], h.home, { ...process.env, HOME: join(h.base, "user") }, o, e));
+    expect(r2.code, r2.err).toBe(0);
+    expect(existsSync(join(h.home, "vault", "data", "from-folder", "vault.db"))).toBe(true);
+    const taken = run((o, e) => restoreCommand([tar, "--as", "from-export"], h.home, {}, o, e));
+    expect(taken.code).toBe(1);
+    expect(taken.err).toContain("already exists");
+  }, 120_000);
+
+  test("an archive entry that would leave its folder, or a link, is refused", () => {
+    const dir = mkdtempSync(join(root, "tar-"));
+    const evil = join(dir, "evil.tar");
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "a"), "x");
+    expect(Bun.spawnSync(["tar", "-cf", evil, "-C", join(dir, "src"), "--transform", "s,^,../../,", "a"]).exitCode).toBe(0);
+    expect(() => untar(evil, join(dir, "out"))).toThrow(/would leave/);
+    Bun.spawnSync(["ln", "-s", "/etc/passwd", join(dir, "src", "link")]);
+    const linked = join(dir, "link.tar");
+    expect(Bun.spawnSync(["tar", "-cf", linked, "-C", join(dir, "src"), "link"]).exitCode).toBe(0);
+    expect(() => untar(linked, join(dir, "out2"))).toThrow(/not a file or folder/);
+  });
+});

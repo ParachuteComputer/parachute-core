@@ -28,7 +28,7 @@
 // now --scheduled`), so the server never waits on it. This replaced the vault's tarball backup and its macOS-only
 // launchd agent (vault src/backup-health.ts removes it at the server's start).
 //
-// Restore and `backup verify` are T-700 PR 1D.
+// Checking a snapshot (`parachute backup verify`) and putting one back (`parachute restore`) are restore.ts.
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -61,6 +61,7 @@ import core from "../../../package.json" with { type: "json" };
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
 import { schemaOf } from "./home.ts";
 import { loadSettings, setSetting, unsetSetting } from "./parachute-yaml.ts";
+import { verifyCommand } from "./restore.ts";
 
 // ── settings ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -92,10 +93,10 @@ export function parseTime(v: string): { hour: number; minute: number } | null {
 }
 
 const expand = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
-const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+export const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
 
 /** A path with its symlinks resolved, as far up as it exists (the rest is joined back on). */
-function real(p: string): string {
+export function real(p: string): string {
   let head = p;
   const rest: string[] = [];
   while (!existsSync(head) && dirname(head) !== head) {
@@ -339,7 +340,7 @@ const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 const mkdir = (p: string) => mkdirSync(p, { recursive: true, mode: DIR_MODE });
 
-function sha256File(path: string): string {
+export function sha256File(path: string): string {
   const h = createHash("sha256");
   const fd = openSync(path, "r");
   try {
@@ -463,7 +464,7 @@ const isSidecar = (name: string) => /\.(db-wal|db-shm|db-journal|sqlite-wal|sqli
 /** An error that says the path is no longer there (removed, or a folder replaced by a file) since it was listed. */
 const gone = (err: unknown) => ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
 /** Something the backup couldn't read: its path (a folder's ending in /) and the error's code. */
-interface Unreadable {
+export interface Unreadable {
   path: string;
   code: string;
 }
@@ -508,7 +509,7 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
 }
 
 /** The home's files the snapshot copies as they are (see HOME_SKIP_TOP), and the databases it leaves out. */
-function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], unreadable: Unreadable[]): { copy: string[]; leftOut: string[] } {
+export function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], unreadable: Unreadable[]): { copy: string[]; leftOut: string[] } {
   const vaults = new Set(vaultList);
   const realHome = real(resolve(home));
   const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
@@ -1111,10 +1112,11 @@ const USAGE = [
   "usage: parachute backup [now]              back the whole home up now",
   "       parachute backup status [--json]    is it backed up: ok, never, stale, failed, off or same-disk",
   "       parachute backup list [--json]      the snapshots kept",
+  "       parachute backup verify [<snapshot>] [--json]   check a snapshot (default the newest): hashes, integrity, files",
   "       parachute backup schedule [off|on|HH:MM]   when the running server backs up (default daily 03:00)",
   "",
   "Settings (parachute.yaml, or env): backup.dir (PARACHUTE_BACKUP_DIR), backup.schedule (PARACHUTE_BACKUP_SCHEDULE),",
-  "backup.post_hook (PARACHUTE_BACKUP_POST_HOOK). See docs/BACKUPS.md.",
+  "backup.post_hook (PARACHUTE_BACKUP_POST_HOOK). Restore with `parachute restore`. See docs/BACKUPS.md.",
 ].join("\n");
 
 /** Old `parachute-vault backup` arguments, in today's words. */
@@ -1129,7 +1131,7 @@ export function oldBackupArgs(args: string[]): string[] {
   return ["now", ...args];
 }
 
-/** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed, 2 usage, 75 another backup is running. */
+/** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed (or `verify` found a fault), 2 usage, 75 another backup is running. */
 export function backupCommand(args: string[], home: string, env: NodeJS.ProcessEnv = process.env, out = console.log, err = console.error): number {
   const [verb = "now", ...rest] = args;
   const json = rest.includes("--json");
@@ -1174,6 +1176,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     for (const n of names) out(`  ${n}`);
     return 0;
   }
+  if (verb === "verify") return verifyCommand(rest, home, env, out, err);
   if (verb === "schedule") {
     const v = (rest.find((a) => !a.startsWith("-")) ?? "").trim().toLowerCase();
     if (!v) {

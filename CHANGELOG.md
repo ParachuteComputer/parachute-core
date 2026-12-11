@@ -6,6 +6,30 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: put a backup back, and check one (T-700 F6, restore half; no schema change) [#PR]
+
+- **`parachute backup verify [<snapshot>] [--json]`** checks a snapshot (the newest by default): every file against
+  its manifest sha256, `PRAGMA integrity_check` on hub.db and every vault.db, and every attachment file in `files/`
+  hashed again. It names each missing or damaged file and exits 1 on any fault.
+- **`parachute restore`** lists the snapshots: when, size, vaults, attachment files (and any missing from `files/`),
+  manifest version.
+- **`parachute restore <snapshot>`** puts the whole home back. It refuses (exit 7) while anything holds the home's
+  databases. It checks the snapshot, stages it beside the home, and checks every file and database again there.
+  Every revocation made since the snapshot is carried into the restored hub.db, and tokens minted since are
+  revoked, so nothing revoked since works again. An account deleted since comes back (its tokens stay revoked), and
+  roles and vault lists are the snapshot's again; the command names both. Every note changed since is exported to
+  `<home>-restore-rescue-<time>/`, and the live home moves aside to `<home>.before-restore-<time>`. Nothing is
+  deleted. An older snapshot that holds only databases (an upgrade's backup) restores those, keeps the live settings
+  and attachment files, and says that attachment files weren't in it. Asks first; `--yes` where nobody can be asked.
+- **`parachute restore <snapshot> --vault <name> --as <new-name>`** brings one vault back beside the live ones, under
+  a new name, with its attachment files, while the server runs. The live vault is untouched. The copy has no git
+  mirror and no vault-local keys, and is registered so the server serves it at once. An existing name is refused.
+- **`parachute restore <export.tar | folder> --as <new-name>`** creates a vault and imports a portable export
+  (formats 1–4) into it, printing the import's full report. A tar entry that would leave its folder, or a link, is
+  refused.
+- `packages/vault/core/src/client-ids.test.ts` failed about 1 run in 32 (a generated id ending in `A` matched the
+  path it checked for); it now uses a path no id can contain.
+
 ## Unreleased: the whole home is backed up every night, beside it (T-700 F6, no schema change) [#PR]
 
 - **Backups are on by default.** `parachute serve` backs up the whole home every day at 03:00 local time, and at its
@@ -26,8 +50,7 @@ the wire-level detail.
 - **Replaced.** The vault's own tarball backup (`parachute-vault backup`, its `backup:` destinations in
   `vault/config.yaml`) and its macOS-only launchd agent are gone. `parachute-vault backup [status] [--schedule]` runs
   the home backup (`--schedule manual` turns it off; `hourly` and `weekly` become the one daily schedule), and
-  `parachute serve` removes the old agent at its first start. `parachute restore` and
-  `parachute backup verify` come next (PR 1D).
+  `parachute serve` removes the old agent at its first start. Restore and verify: the section above.
 
 ## Unreleased: imports lose nothing silently, unwritten links stop scanning the vault, lists stop at 1,000 (T-700 F5, F10, F11; no schema change) [#PR]
 

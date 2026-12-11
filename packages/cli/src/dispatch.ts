@@ -79,7 +79,7 @@ function coreHelp(): string {
 export function route(
   role: Role,
   argv: string[],
-): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { backup: string[]; old?: true } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
+): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { backup: string[]; old?: true } | { restore: string[] } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
   if (role === "core" && argv[0] === "install") return { install: argv.slice(1) };
   if (role === "core" && argv[0] === "probe") return { probe: argv.slice(1) };
   // `parachute jobs run` too: the name a box owner types (the hub's CLI has no `jobs`)
@@ -100,6 +100,7 @@ export function route(
   // `backup` is core's (backup.ts): the whole home. The vault's old `backup [status] [--schedule]` comes here too.
   if (cli === "hub" && cmd === "backup") return { backup: rest };
   if (cli === "vault" && cmd === "backup") return { backup: rest, old: true };
+  if (cli === "hub" && cmd === "restore") return { restore: rest };
   if (cli === "hub" && cmd === "serve" && rest.includes("--embedded")) return { embedded: rest };
   if (cli === "hub" && cmd === "bootstrap") return { bootstrap: rest };
   return { cli, argv: args };
@@ -238,6 +239,13 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
       announce(notice, home);
     }
     process.exit(backupCommand(r.old ? oldBackupArgs(r.backup) : r.backup, home));
+  }
+  // `restore` (restore.ts) puts a snapshot back: it takes the release lock itself (exclusive) and refuses while anything
+  // holds the home, so it runs before the checks that would hold that lock shared, or take a release step, on the home
+  // it is about to move aside. A missing home (the disk it was on died) is restored too.
+  if ("restore" in r) {
+    const { restoreCommand } = await import("./restore.ts");
+    process.exit(restoreCommand(r.restore, home));
   }
   // Every command but `version` (answered above) runs behind the check, help included: the moved CLIs do work on
   // the home before they read their arguments (the vault moves older layouts first), so `serve --help` is a command.

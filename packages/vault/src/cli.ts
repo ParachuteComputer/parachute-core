@@ -5207,7 +5207,8 @@ Config:
   parachute-vault config unset <key>       Remove a config value
 
 Backup:
-  parachute backup [now|status|list|schedule]   The whole home (every vault, its files, the hub), nightly
+  parachute backup [now|status|list|verify|schedule]   The whole home (every vault, its files, the hub), nightly
+  parachute restore <snapshot> --vault <name> --as <new>   One vault from a backup, beside the live ones
 
 Import/Export:
   parachute-vault import <path>                       Import portable-md export OR legacy

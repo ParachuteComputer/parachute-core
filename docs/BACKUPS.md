@@ -9,6 +9,7 @@ container.
 parachute backup now                  back up now
 parachute backup status [--json]      ok, never, stale, failed, off or same-disk, and why
 parachute backup list [--json]        the snapshots kept
+parachute backup verify [<snapshot>]  check one (the newest by default): hashes, integrity, attachment files
 parachute backup schedule off         no scheduled backups (`backup now` still works)
 parachute backup schedule on          daily at 03:00 again
 parachute backup schedule 04:30       daily at 04:30
@@ -76,8 +77,61 @@ the home's own disk.
 - **Your folder.** Folders the backup makes are 0700. A `backup.dir` you made yourself keeps its own mode, but
   everything the backup writes in it is 0700/0600.
 
-Restoring from these snapshots (`parachute restore`) and checking them (`parachute backup verify`) come in the next
-release.
+## Checking a snapshot
+
+`parachute backup verify [<snapshot>] [--json]` checks the newest snapshot, or the one named:
+
+- every file under `home/` against the sha256 in its manifest;
+- `PRAGMA integrity_check` on hub.db and every vault.db (read-only: nothing is written beside them);
+- every attachment file the manifest names, hashed again in `files/`.
+
+It names each file that is missing or damaged and exits 1 if there is any. Run it on a copy you made with a post_hook
+too: `PARACHUTE_BACKUP_DIR=<the copy> parachute backup verify`.
+
+## Restoring
+
+```
+parachute restore [--json]                                   the snapshots, newest first
+parachute restore <snapshot> [--yes] [--forget-revocations]  the whole home
+parachute restore <snapshot> --vault <name> --as <new-name>  one vault, beside the live ones
+parachute restore <export.tar | folder> --as <new-name>      a portable export, into a new vault
+```
+
+`<snapshot>` is a name from the list, or a snapshot folder's path (a copy elsewhere, or an upgrade's backup in
+`parachute-upgrade/`). Nothing a restore does deletes anything.
+
+**One vault back** (the everyday case: something was deleted last week). `--vault notes --as notes-back` adds the
+snapshot's `notes` as a new vault, `notes-back`, with its attachment files. The live `notes` is not touched, and the
+server can keep running: the new vault is registered and served at once. It has no git mirror and none of the old
+vault's own keys; the box's admins reach it, and you share it like any vault. Copy back what you need, then remove it.
+A name that is already taken is refused.
+
+**The whole home** (a broken disk, a bad change). Stop Parachute first: the restore refuses (exit 7) while anything
+holds the home's databases. Then it:
+
+1. checks the snapshot as `backup verify` does, and refuses one that doesn't check out;
+2. copies it beside the home (`.<home>.restoring-<time>`) and checks every file and database again there;
+3. carries every revocation made since the snapshot from the live hub.db into the restored one: a token, session,
+   app, invite or signing key revoked since stays revoked, a password changed since stays changed, and a token minted
+   since is revoked (the restored hub wouldn't know it). Not carried: an account deleted since comes back (its tokens
+   stay revoked), and an account's role and vaults are the snapshot's again. The command names those accounts. A live
+   hub.db that can't be read, or is another hub's, stops the restore; `--forget-revocations` goes on without (whatever
+   was revoked since then works again);
+4. exports every note changed or added since the snapshot to `<home>-restore-rescue-<time>/`, one JSON file a vault;
+5. moves the installed program (`core/`, `bin/`, `transcription/`) into the restored home, moves the live home aside to
+   `<home>.before-restore-<time>`, and puts the restored home in its place (0700).
+
+Attachment files added since the snapshot, and the vaults' git mirrors, are in the home moved aside. With no live home
+(the disk is gone), the restore puts the snapshot in place and has nothing to carry or rescue; point it at the backups
+with `PARACHUTE_BACKUP_DIR` or the snapshot's path. It asks before it starts; add `--yes` where nobody can be asked.
+
+A snapshot from before manifest version 2 (an upgrade's database backup) holds only the databases: the restore puts
+those back over the live home's settings, keeps the live attachment files, and says that attachment files weren't in
+the snapshot.
+
+**A portable export.** `parachute restore notes.tar --as notes-2` (or an export folder) creates the vault `notes-2`
+and runs the vault's import into it, printing its report: what it created, and each record it held or skipped, and
+why. Stop Parachute first; the import needs the new vault to itself.
 
 ## Settings
 
