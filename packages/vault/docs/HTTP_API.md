@@ -1591,7 +1591,8 @@ a lost answer can never make a second record.
   holds, is the same `409 id_conflict` (a deleted record's history holds
   a ULID id, or any id for a tag-scoped or skills-pinned key, which can't
   read a deleted record's history either; MCP `update-note` with `if_missing:
-  "create"` does the same; an unrestricted key's slug id recreates its note
+  "create"` does the same for a ULID or a skills-pinned session, and a
+  tag-scoped session never creates through it (it answers `not_found`); an unrestricted key's slug id recreates its note
   after a delete, as before).
   MCP `create-note` / `create-record` take no `id`.
 

@@ -20,7 +20,7 @@ the wire-level detail.
   instead of a `500`, so a create resent after a lost answer can never make a second record. The answer names only the
   id, the same for a record a tag-scoped key can't see as for one it can. `PATCH … if_missing: "create"` gives the
   same 409 for a taken id. For a deleted record's id it does so when the id is a ULID or the key is tag-scoped or skills-pinned
-  (here and in MCP `update-note`), since the new record would carry the deleted one's history, which such a key may
+  (here, and in MCP `update-note` for a ULID or a pinned session; a tag-scoped one never creates there), since the new record would carry the deleted one's history, which such a key may
   never have seen. A scoped sync loop can no longer recreate a slug note it deleted; an unrestricted key's slug id
   recreates its note after a delete, as before.
 
