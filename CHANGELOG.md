@@ -6,6 +6,16 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a device chooses a record's id (T-679 Phase 1A, no schema change) [#PR]
+
+- A create over REST (`POST /api/notes`, single or batch, and `POST /api/records`) may carry the record's `id` (a
+  ULID) and `created_at`, so an app can save offline and later name the record at once. Both were passed through
+  before without checks; now a malformed one is refused `400 invalid_id` / `invalid_created_at`.
+- An id a record already has (or a deleted one's history, or a sibling in the batch) is refused `409 id_conflict`
+  instead of a `500`, so a create resent after a lost answer can never make a second record. The answer names only the
+  id, the same for a record a tag-scoped key can't see as for one it can. `PATCH … if_missing: "create"` gives the
+  same 409.
+
 ## Unreleased: attachments, Phase 0 (T-684, no schema change) [#PR]
 
 - A key held to a tag scope can no longer read a hidden note's file by attaching its path to a note it sees. Such a key

@@ -122,6 +122,12 @@
 {"key":"history/restore.reply.shape","value":{"content":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","recreated":"boolean","restored_from":"number","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"history/version.shape","value":{"actor":"string","content":"string","content_hash":"string","content_len":"number","created_at":"string","encoding":"null","extension":"string","metadata":{},"note_id":"string","op":"string","path":"string","superseded_at":"string","version_ix":"number","via":"string","via_kind":"null"}}
 {"key":"history/versions.shape","value":{"total":"number","versions":[{"actor":"string","content_hash":"string","content_len":"number","created_at":"string","encoding":"null","extension":"string","metadata":{},"note_id":"string","op":"string","path":"string","superseded_at":"string","version_ix":"number","via":"string","via_kind":"null"}]}}
+{"key":"ids/create.keeps","value":{"batch":201,"created_at":true,"id":true,"read":200}}
+{"key":"ids/records.keeps","value":{"created_at":true,"id":true}}
+{"key":"ids/refusal.created_at","value":{"error":"invalid_created_at","hint":"7bfb38ae62c4373b","keys":["error","error_type","field","hint","message"],"status":400,"type":"invalid_created_at"}}
+{"key":"ids/refusal.id","value":{"error":"invalid_id","hint":"5f85bcde0703715d","keys":["error","error_type","field","hint","message"],"status":400,"type":"invalid_id"}}
+{"key":"ids/refusal.resent","value":{"error":"id_conflict","hint":"4b24bfd5db836fa2","keys":["error","error_type","hint","id","message"],"status":409,"type":"id_conflict"}}
+{"key":"ids/refusal.resent.records","value":{"error":"id_conflict","hint":"4b24bfd5db836fa2","keys":["error","error_type","hint","id","message"],"status":409,"type":"id_conflict"}}
 {"key":"keys/app-key.lifetime-days","value":365}
 {"key":"keys/app-key.list.item.shape","value":{"can":"string","created_at":"string","expires_at":"string","last_used_at":"string","name":"string","revoked_at":"null","status":"string","vault":"string"}}
 {"key":"keys/app-key.mint.shape","value":{"can":"string","created_at":"string","expires_at":"string","last_used_at":"null","name":"string","revoked_at":"null","scopes":["string"],"status":"string","token":"string","vault":"string"}}

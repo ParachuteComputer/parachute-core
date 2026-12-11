@@ -1,0 +1,261 @@
+/**
+ * T-679 Phase 1A: a device chooses a record's `id` (a ULID) and `created_at` when it saves offline, so a queued
+ * create sent twice can never make two records. End to end through the real REST router (`route`), a hub JWT for
+ * the caller, both doors (`/api/notes`, `/api/records`):
+ * - a valid id and created_at are kept, on a single create, a batch, the record door and PATCH if_missing;
+ * - a malformed one is a 400, never a 500;
+ * - an id a record already has (or only its history, once deleted; or a sibling in the same batch) is a 409 that
+ *   leaves the record untouched;
+ * - a tag-scoped key that sends the id of a record it can't see gets the same 409 bytes, naming nothing of it.
+ */
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
+import { mkdirSync, rmSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { writeVaultConfig } from "./config.ts";
+import { clearVaultStoreCache, getVaultStore } from "./vault-store.ts";
+import { resetJwksCache, resetRevocationCache } from "./hub-jwt.ts";
+import { route } from "./routing.ts";
+import { generateUlid } from "../core/src/ulid.ts";
+
+const V = "t679vault";
+let privateKey: CryptoKey;
+let hubServer: ReturnType<typeof Bun.serve>;
+let hubOrigin: string;
+let tmpHome: string;
+const saved: Record<string, string | undefined> = {};
+
+async function mintJwt(scopedTags: string[] | null): Promise<string> {
+  const payload: Record<string, unknown> = {
+    scope: [`vault:${V}:read`, `vault:${V}:write`].join(" "),
+    client_id: "test-client",
+    jti: `jti-${Math.random().toString(36).slice(2)}`,
+    vault_scope: [V],
+  };
+  if (scopedTags) payload.permissions = { scoped_tags: scopedTags };
+  return await new SignJWT(payload)
+    .setProtectedHeader({ alg: "RS256", kid: "k1" })
+    .setIssuer(hubOrigin).setSubject("writer").setAudience(`vault.${V}`)
+    .setIssuedAt().setExpirationTime("10m").sign(privateKey);
+}
+
+async function api(method: string, path: string, token: string, body?: unknown): Promise<{ status: number; body: any; text: string }> {
+  const headers = new Headers({ Authorization: `Bearer ${token}` });
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  const full = `/vault/${V}${path}`;
+  const res = await route(new Request(`http://localhost${full}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }), full.split("?")[0]!);
+  const text = await res.text();
+  let parsed: any = text;
+  try { parsed = JSON.parse(text); } catch {}
+  return { status: res.status, body: parsed, text };
+}
+
+beforeAll(async () => {
+  const kp = await generateKeyPair("RS256", { extractable: true });
+  privateKey = kp.privateKey;
+  const jwk = await exportJWK(kp.publicKey);
+  const publicJwk = { kty: "RSA", n: jwk.n!, e: jwk.e!, kid: "k1", alg: "RS256", use: "sig" };
+  hubServer = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === "/.well-known/jwks.json") return Response.json({ keys: [publicJwk] });
+      if (p === "/.well-known/parachute-revocation.json") return Response.json({ generated_at: new Date().toISOString(), jtis: [] });
+      return new Response("not found", { status: 404 });
+    },
+  });
+  hubOrigin = `http://127.0.0.1:${hubServer.port}`;
+});
+afterAll(() => hubServer.stop(true));
+
+beforeEach(() => {
+  tmpHome = join(tmpdir(), `vault-t679-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(join(tmpHome, "vault", "data"), { recursive: true });
+  for (const k of ["PARACHUTE_HOME", "PARACHUTE_HUB_ORIGIN", "PARACHUTE_HUB_JWKS_ORIGIN"]) saved[k] = process.env[k];
+  process.env.PARACHUTE_HOME = tmpHome;
+  process.env.PARACHUTE_HUB_ORIGIN = hubOrigin;
+  process.env.PARACHUTE_HUB_JWKS_ORIGIN = hubOrigin;
+  resetJwksCache();
+  resetRevocationCache();
+  clearVaultStoreCache();
+  writeVaultConfig({ name: V, api_keys: [], created_at: new Date().toISOString() });
+  getVaultStore(V);
+});
+afterEach(() => {
+  clearVaultStoreCache();
+  for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  if (existsSync(tmpHome)) rmSync(tmpHome, { recursive: true, force: true });
+});
+
+const WHEN = "2026-11-30T08:15:00.000Z";
+
+describe("T-679: a device-chosen id and created_at are kept", () => {
+  test("single create on /api/notes, read back by id", async () => {
+    const tok = await mintJwt(null);
+    const id = generateUlid();
+    const made = await api("POST", "/api/notes", tok, { id, created_at: WHEN, content: "saved offline", path: "Offline/one" });
+    expect(made.status).toBe(201);
+    expect(made.body.id).toBe(id);
+    expect(made.body.createdAt).toBe(WHEN);
+    const read = await api("GET", `/api/notes/${id}`, tok);
+    expect(read.status).toBe(200);
+    expect(read.body.id).toBe(id);
+    expect(read.body.createdAt).toBe(WHEN);
+    expect(read.body.content).toBe("saved offline");
+  });
+
+  test("batch create, and the record door's create, read back through the record door", async () => {
+    const tok = await mintJwt(null);
+    const [a, b, c] = [generateUlid(), generateUlid(), generateUlid()];
+    const batch = await api("POST", "/api/notes", tok, { notes: [{ id: a, created_at: WHEN, content: "a" }, { id: b, createdAt: "2026-11-29T10:00:00+02:00", content: "b" }] });
+    expect(batch.status).toBe(201);
+    expect(batch.body.map((n: any) => n.id)).toEqual([a, b]);
+    const rec = await api("POST", "/api/records", tok, { id: c, created_at: WHEN, body: "from the record door", path: "Offline/rec" });
+    expect(rec.status).toBe(201);
+    expect(rec.body.id).toBe(c);
+    expect(rec.body.body).toBe("from the record door");
+    for (const [id, when] of [[a, WHEN], [b, "2026-11-29T10:00:00+02:00"], [c, WHEN]] as const) {
+      const r = await api("GET", `/api/records/${id}`, tok);
+      expect(r.status).toBe(200);
+      expect(r.body.id).toBe(id);
+      expect(r.body.createdAt).toBe(when);
+    }
+  });
+
+  test("no id: the vault still makes a ULID and stamps now", async () => {
+    const tok = await mintJwt(null);
+    const before = Date.now();
+    const made = await api("POST", "/api/notes", tok, { content: "plain" });
+    expect(made.status).toBe(201);
+    expect(made.body.id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(Date.parse(made.body.createdAt)).toBeGreaterThanOrEqual(before - 1000);
+  });
+});
+
+describe("T-679: a malformed id or created_at is a 400, before anything is written", () => {
+  const badIds: unknown[] = [
+    "", "01JF3Q8Z9X", "01JF3Q8Z9X4K7M2N5P6R8T0V1WX", "01jf3q8z9x4k7m2n5p6r8t0v1w", "01JF3Q8Z9X4K7M2N5P6R8T0V1I",
+    "01JF3Q8Z9X4K7M2N5P6R8T0V1U", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "../../../../etc/passwdAAAAA", "01JF3Q8Z9X4K7M2N5P6R8T0V/W",
+    "1' OR '1'='1--AAAAAAAAAAAA", "note-1", "2020-01-02-03-04-05", 12345, null, { id: "x" },
+  ];
+  test.each(badIds.map((v) => [JSON.stringify(v), v]))("id %s", async (_label, id) => {
+    const tok = await mintJwt(null);
+    for (const [path, body] of [
+      ["/api/notes", { id, content: "x" }],
+      ["/api/notes", { notes: [{ content: "ok" }, { id, content: "x" }] }],
+      ["/api/records", { id, body: "x" }],
+    ] as const) {
+      const r = await api("POST", path, tok, body);
+      expect(r.status, `${path} ${JSON.stringify(body)}`).toBe(400);
+      expect(r.body.error_type).toBe("invalid_id");
+      expect(r.body.field).toBe("id");
+    }
+    const all = await api("GET", "/api/notes", tok);
+    expect(all.body).toEqual([]);
+  });
+
+  const badTimes: unknown[] = ["", "yesterday", "2026-13-01T00:00:00Z", "2026-02-30", "2026-11-30T25:00:00Z", "2026-11-30T08:15:00+25:00", "1733800000000", 1733800000000, "2026-11-30T08:15:00Z; DROP TABLE notes"];
+  test.each(badTimes.map((v) => [JSON.stringify(v), v]))("created_at %s", async (_label, when) => {
+    const tok = await mintJwt(null);
+    for (const [path, body] of [
+      ["/api/notes", { id: generateUlid(), created_at: when, content: "x" }],
+      ["/api/notes", { createdAt: when, content: "x" }],
+      ["/api/notes", { notes: [{ content: "ok" }, { created_at: when, content: "x" }] }],
+      ["/api/records", { created_at: when, body: "x" }],
+    ] as const) {
+      const r = await api("POST", path, tok, body);
+      expect(r.status, `${path} ${JSON.stringify(body)}`).toBe(400);
+      expect(r.body.error_type).toBe("invalid_created_at");
+    }
+    const upsert = await api("PATCH", "/api/notes/Offline%2Fupsert", tok, { if_missing: "create", content: "x", created_at: when });
+    expect(upsert.status).toBe(400);
+    expect(upsert.body.error_type).toBe("invalid_created_at");
+    expect((await api("GET", "/api/notes", tok)).body).toEqual([]);
+  });
+
+  test("ISO-8601 shapes the vault already reads are kept as sent", async () => {
+    const tok = await mintJwt(null);
+    for (const when of ["2026-11-30", "2026-11-30T08:15:00Z", "2026-11-30T08:15Z", "2026-11-30 08:15:00", "2026-11-30T08:15:00.123456+0530"]) {
+      const r = await api("POST", "/api/notes", tok, { id: generateUlid(), created_at: when, content: when });
+      expect(r.status, when).toBe(201);
+      expect(r.body.createdAt).toBe(when);
+    }
+  });
+});
+
+describe("T-679: an id a record already has is a 409, and the record is untouched", () => {
+  test("a resent create, single and batch, on both doors", async () => {
+    const tok = await mintJwt(null);
+    const id = generateUlid();
+    const first = await api("POST", "/api/notes", tok, { id, created_at: WHEN, content: "first", path: "Offline/first", tags: ["kept"] });
+    expect(first.status).toBe(201);
+    const before = (await api("GET", `/api/notes/${id}`, tok)).body;
+    for (const [path, body] of [
+      ["/api/notes", { id, created_at: WHEN, content: "first", path: "Offline/first", tags: ["kept"] }], // the exact resend
+      ["/api/notes", { id, content: "second", path: "Offline/other" }],
+      ["/api/notes", { notes: [{ content: "new one", path: "Offline/new" }, { id, content: "second" }] }],
+      ["/api/records", { id, body: "second" }],
+    ] as const) {
+      const r = await api("POST", path, tok, body);
+      expect(r.status, `${path} ${JSON.stringify(body)}`).toBe(409);
+      expect(r.body.error_type).toBe("id_conflict");
+      expect(r.body.id).toBe(id);
+    }
+    expect((await api("GET", `/api/notes/${id}`, tok)).body).toEqual(before);
+    // The batch was all-or-nothing: its first item never landed.
+    expect((await api("GET", "/api/notes/Offline%2Fnew", tok)).status).toBe(404);
+  });
+
+  test("the same id twice in one batch", async () => {
+    const tok = await mintJwt(null);
+    const id = generateUlid();
+    const r = await api("POST", "/api/notes", tok, { notes: [{ id, content: "a" }, { id, content: "b" }] });
+    expect(r.status).toBe(409);
+    expect(r.body.error_type).toBe("id_conflict");
+    expect((await api("GET", "/api/notes", tok)).body).toEqual([]);
+  });
+
+  test("the id of a deleted record: its history still holds it", async () => {
+    const tok = await mintJwt(null);
+    const id = generateUlid();
+    expect((await api("POST", "/api/notes", tok, { id, content: "will go" })).status).toBe(201);
+    expect((await api("DELETE", `/api/notes/${id}`, tok)).status).toBe(200);
+    const r = await api("POST", "/api/notes", tok, { id, content: "again" });
+    expect(r.status).toBe(409);
+    expect(r.body.error_type).toBe("id_conflict");
+  });
+});
+
+describe("T-679: a tag-scoped key can't learn about a hidden record through its id", () => {
+  test("the 409 for a hidden record is byte-identical to the one for a visible record, and names nothing of it", async () => {
+    const owner = await mintJwt(null);
+    const scoped = await mintJwt(["mine"]);
+    const hiddenId = generateUlid();
+    const visibleId = generateUlid();
+    expect((await api("POST", "/api/notes", owner, { id: hiddenId, content: "secret body", path: "Secret/Plans", tags: ["secret-tag"] })).status).toBe(201);
+    expect((await api("POST", "/api/notes", owner, { id: visibleId, content: "mine body", path: "Mine/Note", tags: ["mine"] })).status).toBe(201);
+    const hiddenBefore = (await api("GET", `/api/notes/${hiddenId}`, owner)).body;
+
+    const shapeOf = (r: { status: number; body: any }) => ({ status: r.status, body: { ...r.body, id: "<id>", message: String(r.body.message).replace(/"[^"]+"/, '"<id>"') } });
+    for (const [path, mk] of [
+      ["/api/notes", (id: string) => ({ id, content: "probe", tags: ["mine"] })],
+      ["/api/notes", (id: string) => ({ notes: [{ id, content: "probe", tags: ["mine"] }] })],
+      ["/api/records", (id: string) => ({ id, body: "probe", tags: ["mine"] })],
+    ] as const) {
+      const hidden = await api("POST", path, scoped, mk(hiddenId));
+      const visible = await api("POST", path, scoped, mk(visibleId));
+      expect(hidden.status).toBe(409);
+      expect(shapeOf(hidden)).toEqual(shapeOf(visible));
+      for (const word of ["Secret", "Plans", "secret-tag", "secret body"]) expect(hidden.text).not.toContain(word);
+    }
+    // PATCH if_missing: the hidden record is "missing" to this key, so this is a create: the same 409, not a 500.
+    const upsert = await api("PATCH", `/api/notes/${hiddenId}`, scoped, { if_missing: "create", content: "probe", tags: ["mine"] });
+    expect(upsert.status).toBe(409);
+    expect(upsert.body.error_type).toBe("id_conflict");
+    for (const word of ["Secret", "Plans", "secret-tag", "secret body"]) expect(upsert.text).not.toContain(word);
+
+    expect((await api("GET", `/api/notes/${hiddenId}`, owner)).body).toEqual(hiddenBefore);
+    expect((await api("GET", `/api/notes/${hiddenId}`, scoped)).status).toBe(404);
+  });
+});

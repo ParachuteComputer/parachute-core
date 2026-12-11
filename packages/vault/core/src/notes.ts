@@ -37,7 +37,7 @@ import {
   SEARCH_BM25_WEIGHTS,
   type SearchMode,
 } from "./search-query.js";
-import { generateUlid } from "./ulid.js";
+import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import { tagKinds, typeNamesAmong } from "./tag-kind.js";
@@ -142,6 +142,9 @@ export function createNote(
   // row never lands with a NULL keyset key. Import's `restoreNoteTimestamps`
   // overwrites both columns from the exported bytes immediately after.
   const updatedAtMs = timestampToMs(createdAt) ?? Date.now();
+  // A caller-chosen id a record already has (T-679): a clean conflict, checked before the insert so it wins over a
+  // path conflict on the same resend, never SQLite's raw UNIQUE error.
+  if (opts?.id !== undefined && db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id)) throw new IdConflictError(id);
   try {
     db.prepare(
       `INSERT INTO notes (id, content, path, metadata, created_at, updated_at, updated_at_ms, extension, created_by, created_via, last_updated_by, last_updated_via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -565,6 +568,78 @@ export class TransitionConflictError extends Error {
     this.to = to;
     this.current = current;
   }
+}
+
+/**
+ * Thrown by `createNote` when the caller chose an `id` that a record already has (T-679: a device picks the id of
+ * a record it saved offline, so a resent create must never make a second one). 409 at the HTTP layer. It carries
+ * only the id the caller sent: never the existing record's path, title or tags, which a tag-scoped caller may not
+ * see. The REST door also raises it for an id that only the history still holds (a deleted record).
+ */
+export class IdConflictError extends Error {
+  code = "ID_CONFLICT" as const;
+  error_type = "id_conflict" as const;
+  id: string;
+
+  constructor(id: string) {
+    super(`id_conflict: a record with id "${id}" already exists`);
+    this.name = "IdConflictError";
+    this.id = id;
+  }
+}
+
+/** Thrown by `validateClientId` / `validateCreatedAt` (T-679): a create's caller-chosen `id` or `created_at` is not
+ *  one the vault takes. 400 at the HTTP layer. */
+export class CreateFieldError extends Error {
+  code = "INVALID_CREATE_FIELD" as const;
+  error_type: "invalid_id" | "invalid_created_at";
+  field: "id" | "created_at";
+  hint: string;
+
+  constructor(field: "id" | "created_at", message: string, hint: string) {
+    super(message);
+    this.name = "CreateFieldError";
+    this.field = field;
+    this.error_type = field === "id" ? "invalid_id" : "invalid_created_at";
+    this.hint = hint;
+  }
+}
+
+/**
+ * A create's caller-chosen `id` (T-679): a ULID as `generateId` makes them, 26 upper-case Crockford base32
+ * characters whose first is 0–7 (a ULID's 48-bit time fits). Anything else is refused, so a device can't choose
+ * a path-like, legacy or look-alike id. `undefined` (no id) passes: the vault makes one.
+ */
+export function validateClientId(id: unknown): string | undefined {
+  if (id === undefined) return undefined;
+  const hint = "omit `id` to let the vault make one, or send a ULID: 26 upper-case Crockford base32 characters (0-9, A-Z without I, L, O, U), e.g. 01JF3Q8Z9X4K7M2N5P6R8T0V1W";
+  if (typeof id !== "string") throw new CreateFieldError("id", "invalid_id: `id` must be a string", hint);
+  if (!ULID_REGEX.test(id) || id.charCodeAt(0) > 0x37) {
+    throw new CreateFieldError("id", `invalid_id: ${JSON.stringify(id.slice(0, 64))} is not a ULID`, hint);
+  }
+  return id;
+}
+
+const CREATED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,9})?(Z|z|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
+ * A create's caller-chosen `created_at` (T-679): an ISO-8601 date or date-time (`T` or a space between, an optional
+ * zone `Z` or `±HH:MM`), with a real calendar date and time. Kept as sent, as before. `undefined` passes: the
+ * vault stamps now.
+ */
+export function validateCreatedAt(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const hint = "omit `created_at` to stamp now, or send an ISO-8601 time, e.g. 2026-12-10T09:30:00.000Z";
+  const bad = () => new CreateFieldError("created_at", `invalid_created_at: ${typeof value === "string" ? JSON.stringify(value.slice(0, 64)) : "a non-string"} is not an ISO-8601 time`, hint);
+  if (typeof value !== "string") throw bad();
+  const m = CREATED_AT_RE.exec(value);
+  if (!m) throw bad();
+  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4] ?? "0", m[5] ?? "0", m[6] ?? "0"].map(Number) as number[];
+  const date = new Date(Date.UTC(y!, mo! - 1, d!));
+  const zone = m[7];
+  const zoneOk = !zone || zone.length === 1 || (Number(zone.slice(1, 3)) <= 23 && Number(zone.replace(":", "").slice(3, 5)) <= 59);
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo! - 1 || date.getUTCDate() !== d || h! > 23 || mi! > 59 || s! > 59 || !zoneOk) throw bad();
+  return value;
 }
 
 /**

@@ -13,7 +13,7 @@ import { getImportedVersion, importStorageIndex, parseHistorySelector, projectHi
  * and the Request, and returns a Response.
  */
 
-import { HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
+import { countNoteVersions, HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
 import { isNoteIdShape } from "../core/src/ulid.js";
 import type { Database } from "bun:sqlite";
@@ -60,7 +60,7 @@ import { SCHEMA_VERSION } from "../core/src/schema.ts";
 import { notificationCreatePlan, refuseNotificationSideChanges } from "../core/src/notifications.ts";
 import { BUILTIN_TYPES, BuiltinRecordError, BuiltinTypeLockedError, isBuiltinTypeName, isLegacyParachuteName, reshape, typeOfLegacy } from "../core/src/builtin-types.ts";
 import type { BuiltinWriteStanding } from "../core/src/store.ts";
-import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName } from "../core/src/notes.ts";
+import { countHiddenExcluded, getNote, getNoteByPath, getNotes, getNoteTags, getNoteByTitle, toNoteIndex, filterMetadata, mergeMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, PathConflictError, BodyConflictError, validatePath, PathValidationError, getVaultMap, isValidIfUpdatedAt, IF_UPDATED_AT_HINT, AmbiguousPathError, groupsByTypeName, validateClientId, validateCreatedAt, CreateFieldError, IdConflictError } from "../core/src/notes.ts";
 import { normalizePath } from "../core/src/paths.ts";
 import {
   parseContentRange,
@@ -472,6 +472,42 @@ function conflictResponse(e: any): Response | null {
     hint: e.reason === "delta_orphan" ? "this version's stored delta cannot be rebuilt — its base blob is missing or corrupt; run GET /api/doctor for the `history_delta_orphan` finding" : "this version is an overflow tombstone — the note's size and deletion were recorded but its content never was",
   }, 409);
   return null;
+}
+
+/**
+ * T-679: a create's caller-chosen `id` / `created_at` that the vault refuses (400), or an id a record already has
+ * (409). The 409 names only the id the caller sent, the same bytes whether the record is one the caller can see or
+ * not, so a tag-scoped key learns nothing about a hidden record beyond what it already knew.
+ */
+function createFieldResponse(e: any, index?: number): Response | null {
+  if (e instanceof CreateFieldError || e?.code === "INVALID_CREATE_FIELD") {
+    return json({ error: e.error_type, error_type: e.error_type, field: e.field, ...(index !== undefined ? { index } : {}), message: e.message, hint: e.hint }, 400);
+  }
+  if (e instanceof IdConflictError || e?.code === "ID_CONFLICT") {
+    return json(
+      {
+        error: "id_conflict",
+        error_type: "id_conflict",
+        id: e.id,
+        message: e.message,
+        hint: "a record already has this id. If this is a resend of your own create, read it (GET the id) and treat the create as done; otherwise omit `id` or choose a new one",
+      },
+      409,
+    );
+  }
+  return null;
+}
+
+/** T-679: refuse a create's malformed `id` / `created_at` / `createdAt` before anything is written. */
+function createFieldsRefusal(item: Record<string, unknown>, index?: number): Response | null {
+  try {
+    validateClientId(item.id);
+    validateCreatedAt(item.created_at);
+    validateCreatedAt(item.createdAt);
+    return null;
+  } catch (e) {
+    return createFieldResponse(e, index);
+  }
 }
 
 function json(data: unknown, status = 200): Response {
@@ -1780,6 +1816,9 @@ async function handleNotesBase(
     PENDING_TYPES.get(req)?.release();
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;
+    // T-679: a malformed `created_at`, or an id a record already has, on any create (PATCH `if_missing: "create"`).
+    const createRefused = createFieldResponse(e);
+    if (createRefused) return createRefused;
     if (e && (e.code === "SKILL_NEEDS_ADMIN" || e.code === "SKILLS_CHANGED" || e instanceof BuiltinTypeLockedError || e instanceof BuiltinRecordError)) return conflictResponse(e)!;
     throw e;
   }
@@ -2841,6 +2880,22 @@ async function handleNotesInner(
         }
       }
 
+      // T-679: a device may choose a record's `id` (a ULID) and `created_at`, so a queued create sent twice can
+      // never make two records. Malformed ones are refused (400); an id a record (or the history of a deleted one)
+      // already has, or one repeated within this batch, is a 409 before anything is written. A race past this check
+      // meets the same 409 from the store's own check.
+      {
+        const seenIds = new Set<string>();
+        for (let i = 0; i < items.length; i++) {
+          const refused = createFieldsRefusal(items[i], body.notes === undefined ? undefined : i);
+          if (refused) return refused;
+          const id = items[i].id as string | undefined;
+          if (id === undefined) continue;
+          if (seenIds.has(id) || db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id) || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
+          seenIds.add(id);
+        }
+      }
+
       const created: Note[] = [];
       // Structured `links` are resolved in a second pass, after every note
       // in this batch has been created (vault#555) — resolving inline (the
@@ -3155,6 +3210,8 @@ async function handleNotesInner(
         await (mayTouchSkillCreate ? withSerializedAsyncTxn(db, runCreateAll) : batched ? transactionAsync(db, runCreateAll) : runCreateAll());
       } catch (e: any) {
         if (e && e.code === "SKILLS_CHANGED") return conflictResponse(e)!;
+        const idRefusal = createFieldResponse(e);
+        if (idRefusal) return idRefusal;
         // T-476: a write key making a skill (core skills.ts) — the same 403 as an update's (conflictResponse).
         if (e && e.code === "SKILL_NEEDS_ADMIN") {
           return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
@@ -3823,6 +3880,10 @@ async function handleNotesInner(
           // Reject NUL / `..` paths at the write surface (vault#589 / FIX 2).
           // Covers both the explicit `path` and the idOrPath-as-path shape.
           validatePath(explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
+          // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
+          // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
+          validateCreatedAt(body.created_at);
+          validateCreatedAt(body.createdAt);
           const createOpts: Parameters<Store["createNote"]>[1] = {
             ...(idLooksLikePath ? { path: explicitPath ?? idOrPathStr } : { id: idOrPathStr, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
             ...(tagsArr.length > 0 ? { tags: tagsArr } : {}),

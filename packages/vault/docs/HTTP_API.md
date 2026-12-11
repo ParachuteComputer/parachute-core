@@ -668,6 +668,8 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `skills_changed` | 409 | `expected_skills_rev`, `current_skills_rev` | A write's `if_skills_rev` didn't match the vault's skills revision: a skill changed since that read (T-641). Re-read `GET /api/skills` and retry. A pass whose `skills_pin` withholds skills gets no `current_skills_rev`. |
 | `transition_conflict` | 409 | `note_id`, `path`, `field`, `expected_from`, `to`, `current` | `state_transition`'s compare-and-set: the field's CURRENT value didn't equal `from`. Distinct vocabulary from `conflict` — a value mismatch, not a stale `updated_at` token. |
 | `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). |
+| `id_conflict` | 409 | `id` | A create's caller-chosen `id` is already a record's (or a deleted one's history's), or repeats within the batch (T-679). Names nothing else of that record. |
+| `invalid_id` / `invalid_created_at` | 400 | `field`, `index` (batch) | A create's caller-chosen `id` isn't a ULID, or its `created_at` isn't an ISO-8601 time (T-679). |
 | `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note sharing a path but differing extension. Pass `extension` to disambiguate, or use the candidate's ID. |
 | `schema_validation` | 422 | `violations[]` (`{field, reason, message, strict}`) | One or more `strict: true` field constraints were violated — **or** an `indexed: true` field's TYPE was violated (vault#553 Decision A: an indexed field's type is a query contract, enforced unconditionally, independent of that field's own `strict` flag — a `type_mismatch` violation carries `strict: true` either way). Carries EVERY violation in one response — nothing was written. |
 | `precondition_required` | 428 | `note_id`, `path` | A mutating update needs `if_updated_at` or `force: true` and got neither. Append/prepend-only, transition-only, and body-only updates carrying `if_body_rev` are exempt. |
@@ -1510,11 +1512,11 @@ Single:
 ```json
 {
   "content": "...",                // required (defaults to "" for an empty note)
-  "id": "optional-client-id",
+  "id": "01JF3Q8Z9X4K7M2N5P6R8T0V1W", // optional: a ULID the client chose (below)
   "path": "Projects/Foo",
   "tags": ["a", "b"],
   "metadata": { "status": "draft" },
-  "createdAt": "2026-04-07T...",
+  "created_at": "2026-04-07T...",    // optional (`createdAt` also read); default now
   "extension": "md",
   "links": [
     { "target": "<id-or-path>", "relationship": "cites", "metadata": { "page": 12 } }
@@ -1546,6 +1548,38 @@ Error shapes:
 - `409 path_conflict` — UNIQUE(path) tripped; body carries `path`.
 - `400 invalid_extension` — extension validation failed (vault#328); body
   carries `extension`, `reason`.
+- `409 id_conflict` — a record already has the `id` you chose (below); body
+  carries `id`.
+- `400 invalid_id` / `400 invalid_created_at` — a malformed `id` or
+  `created_at` (below); body carries `field` (and `index` in a batch).
+
+**A client-chosen `id` and `created_at` (T-679, offline saves).** A client
+that saves a record while offline picks its `id` and `created_at` there, so
+later queued actions can name the record at once, and a create resent after
+a lost answer can never make a second record.
+
+- `id`: a ULID — 26 upper-case Crockford base32 characters (`0-9`, `A-Z`
+  without `I L O U`), the first `0`–`7`. Anything else (a path, a legacy or
+  lower-case id, an empty string, a number) is `400 invalid_id`. Omitted: the
+  vault makes one, as before.
+- `created_at` (or `createdAt`): an ISO-8601 date or date-time (`T` or a
+  space between; optional zone `Z` or `±HH:MM`) with a real calendar date and
+  time; kept as sent. Anything else is `400 invalid_created_at`. Omitted:
+  now, as before.
+- An `id` a record already has — or a deleted record's history still holds,
+  or a sibling in the same batch — is `409 id_conflict`, before anything is
+  written (a batch is all or nothing), and the record is untouched. It is
+  checked before the path, so a resend that repeats both is `id_conflict`.
+  **A resent create:** on `409 id_conflict` for an id you chose, `GET` that id;
+  if it answers, your first send landed.
+- The 409 names only the `id` you sent. A tag-scoped key gets the same bytes
+  for a record it can't see as for one it can (scope gap 11 in
+  `docs/contracts/tag-scoped-tokens.md`).
+- The same rules hold on the record door (`POST /api/records`). On `PATCH
+  /api/notes/{id}` with `if_missing: "create"` the URL's id is taken as
+  before (any note-id shape), `created_at` is checked as here, and an id a
+  record the caller can't see already has is the same `409 id_conflict`.
+  MCP `create-note` / `create-record` take no `id`.
 
 **Structured `links` resolution (vault#555, title-fallback + ambiguity
 additive — vault#570).** A `links` entry's `target` resolves with the SAME
