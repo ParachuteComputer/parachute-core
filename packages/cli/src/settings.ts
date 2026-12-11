@@ -37,6 +37,7 @@ export function applyParachuteYaml(home: string, opts: { env?: NodeJS.ProcessEnv
   const descriptions = new Map<string, { description?: string }>();
   for (const [key, value] of settings) {
     const info = keyInfo(key)!;
+    if (info.live) continue; // read where used (backup.ts), so an edit reaches a running server
     if (info.env) {
       if (opts.server === false || !unset(env[info.env])) continue;
       env[info.env] = Array.isArray(value) ? value.join(",") : value;

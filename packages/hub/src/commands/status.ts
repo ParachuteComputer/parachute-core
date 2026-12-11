@@ -1,3 +1,4 @@
+import { backupHealth } from "../backup-health.ts";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { servingCoreVaultDir } from "../core-host.ts";
@@ -369,6 +370,9 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
     sup,
   });
   renderRows(rows, print);
+  // The home's backup (T-700 F6): one line, from core's probe (backup-health.ts); nothing when the hub runs alone.
+  const backup = backupHealth();
+  if (backup) print(`backup: ${backup.status}: ${backup.detail}`);
   // A row is `healthy: false` + `!skipped` only when the supervisor (or the
   // hub-row manager/health composition) says so (crashed / failing). A
   // stopped/inactive row is expected (skipped, exit 0); a `failing` one exits 1.

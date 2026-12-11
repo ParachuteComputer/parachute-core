@@ -81,11 +81,11 @@ A mental model for "where is my data?" and "what can I poke at?" after the one-c
 
 `config.yaml` is the one file written at 0600 because it holds the bcrypt owner-password hash and the plaintext TOTP secret (legacy fields kept for hub's expose-posture-check; the standalone consent flow they used to gate was retired in 0.4.x — workstream E). `.env` is written with your umask default (typically 0644); if you add webhook API keys there, tighten the mode yourself. SQLite DBs follow your umask.
 
-The vault SQLite database runs in **WAL** (write-ahead logging) journal mode for multi-process concurrent access — the daemon, CLI tools, and out-of-process consumers (e.g. `parachute-runner` polling `tag:job`) can read concurrently while the daemon writes, without lock contention. WAL adds two sidecar files alongside `vault.db`: `vault.db-wal` (the journal) and `vault.db-shm` (shared-memory index). Both are recreated on demand; **don't back them up separately** — `parachute-vault backup` snapshots only `vault.db` via `VACUUM INTO`, which produces a consistent full-DB copy without needing the sidecars. If you copy a vault by hand, `vault.db` alone is sufficient on a checkpointed database; if you must capture an in-flight write, copy all three files. If WAL can't be enabled (NFS, some FUSE / Docker volume drivers don't support the `-shm` region), vault logs `[vault] WAL mode could not be enabled` on startup and falls back to the legacy single-writer mode.
+The vault SQLite database runs in **WAL** (write-ahead logging) journal mode for multi-process concurrent access — the daemon, CLI tools, and out-of-process consumers (e.g. `parachute-runner` polling `tag:job`) can read concurrently while the daemon writes, without lock contention. WAL adds two sidecar files alongside `vault.db`: `vault.db-wal` (the journal) and `vault.db-shm` (shared-memory index). Both are recreated on demand; **don't back them up separately** — `parachute backup` snapshots only `vault.db` via `VACUUM INTO`, which produces a consistent full-DB copy without needing the sidecars. If you copy a vault by hand, `vault.db` alone is sufficient on a checkpointed database; if you must capture an in-flight write, copy all three files. If WAL can't be enabled (NFS, some FUSE / Docker volume drivers don't support the `-shm` region), vault logs `[vault] WAL mode could not be enabled` on startup and falls back to the legacy single-writer mode.
 
 ### Registered externally
 
-- **macOS**: a launchd user agent labelled `computer.parachute.vault` (plus `computer.parachute.vault.backup` if you ran `vault backup --schedule`).
+- **macOS**: a launchd user agent labelled `computer.parachute.vault` (an older `computer.parachute.vault.backup` agent is removed by `parachute serve` and by `uninstall`).
 - **Linux + systemd**: a user service named `parachute-vault.service` (managed via `systemctl --user`).
 - **Neither of the above**: `vault init` prints a reminder to start the server yourself (`bun src/server.ts` or Docker). No service registration.
 
@@ -246,10 +246,9 @@ parachute-vault restart                    # apply config changes (bounces the d
 parachute-vault serve                      # run the server in the foreground (no daemon)
 parachute-vault logs                       # stream vault.log + vault.err (tail -f)
 
-# Backup
-parachute-vault backup                         # one-shot backup to configured destinations
-parachute-vault backup --schedule daily        # hourly | daily | weekly | manual (macOS launchd)
-parachute-vault backup status                  # schedule, last run, destinations, next run
+# Backup (the whole home; docs/BACKUPS.md)
+parachute backup now                           # back up now; the server also does it nightly at 03:00
+parachute backup status                        # ok, never, stale, failed, off or same-disk
 ```
 
 ## MCP tools (13 core, + attachments + admin)
@@ -459,48 +458,19 @@ In every mode the attachment row (and any stored transcript) is preserved; only 
 
 ### Backing up your vault
 
-Your vault is just SQLite DBs + a handful of YAML files under `~/.parachute/vault/`. `parachute-vault backup` snapshots everything into a single timestamped tarball, for a one-shot or a scheduled run.
+`parachute serve` backs up the whole home every night at 03:00: every vault's database and attachment files, the hub's
+accounts and keys, and the settings, into a folder beside the home (`~/.parachute` → `~/.parachute-backups`). Nothing to install or schedule.
 
 ```bash
-parachute-vault backup                         # one-shot — snapshot + ship to destinations
-parachute-vault backup --schedule daily        # register a launchd agent (macOS)
-parachute-vault backup --schedule manual       # stop scheduled backups
-parachute-vault backup status                  # schedule, last run, destinations, next run
+parachute backup now          # back up now
+parachute backup status       # ok, never, stale, failed, off or same-disk
+parachute backup schedule off # or on, or a time such as 04:30
 ```
 
-Configure destinations in `~/.parachute/vault/config.yaml`:
-
-```yaml
-backup:
-  schedule: daily       # hourly | daily | weekly | manual
-  retention:
-    daily: 7            # last 7 daily snapshots
-    weekly: 4           # last-of-week for 4 weeks
-    monthly: 12         # last-of-month for 12 months
-    yearly: null        # last-of-year, unbounded (null = keep every year forever)
-  destinations:
-    - kind: local
-      path: ~/Library/Mobile Documents/com~apple~CloudDocs/parachute-backups
-```
-
-**Retention is tiered** (grandfather / father / son). After each run, the pruner keeps the union of four tiers:
-
-| Tier    | What it keeps                                          |
-|---------|--------------------------------------------------------|
-| daily   | The N most recent snapshots.                           |
-| weekly  | The last snapshot of each of the last N ISO weeks.     |
-| monthly | The last snapshot of each of the last N calendar months.|
-| yearly  | The last snapshot of each year — `null` means unbounded.|
-
-A snapshot that qualifies for multiple tiers is kept once. Set any tier to `0` to disable it; sparse data (days without a backup) just means some tiers contribute nothing that day. Bucketing uses your local timezone, so calendars line up with what you see, not UTC.
-
-**What's in a snapshot**: atomic `VACUUM INTO` copies of every `vaults/<name>/vault.db`, your `config.yaml`, and each vault's `vault.yaml`, bundled as `parachute-backup-<timestamp>.tar.gz`. Safe under concurrent reads/writes — no need to stop the daemon.
-
-**Restore**: extract the tarball into a fresh `~/.parachute/vault/` and run `parachute-vault init` to re-register the daemon. The DBs and configs drop in place; you don't need any special restore command (for now — a dedicated `vault restore` is coming soon).
-
-Destination kinds shipping in this release: `local` (any filesystem path — including iCloud Drive, a mounted external disk, or an rsync/Syncthing-backed folder). `s3`, `rsync`, and `cloud` destinations are planned but not yet implemented.
-
-On Linux, scheduled runs via systemd timers are a follow-up; for now `parachute-vault backup` works on Linux but you'll need to wire the cron yourself.
+`parachute-vault backup [status] [--schedule]` still answers, and runs the same home backup. The old tarball backup,
+its `backup:` destinations in `config.yaml`, and the macOS launchd agent are gone; `parachute serve` removes the agent
+at its first start. Where the backups go, what's kept, and how to copy them off the machine (`backup.post_hook` with
+restic, rclone or rsync): [docs/BACKUPS.md](../../docs/BACKUPS.md).
 
 #### Pull a backup with cron (0.9.3)
 
@@ -915,8 +885,6 @@ The checks, in the order they're emitted:
 | bun on PATH | `bun` is resolvable via your shell's PATH. Not required once the daemon is installed (`start.sh` embeds an absolute bun path at init time) but missing bun is the #1 first-time-user failure. | `curl -fsSL https://bun.sh/install \| bash` and restart the shell. |
 | MCP entry in `~/.claude.json` | An entry is present. When it is, two follow-ups: the URL's port matches the running vault's port, and the MCP URL is reachable over HTTP (any response — even 401 — counts as reachable). | `parachute-vault mcp-install` to rewrite the entry, or `parachute-vault restart` if the daemon is down. |
 | port `1940` availability | Probes via `lsof` / `ss` and classifies: free, held by our daemon (pass), held by a foreign process (warn), or unknown (tool unavailable → check silently omitted). | Stop the conflicting process, or set a different `PORT` in `~/.parachute/vault/.env` and re-run `vault init`. |
-| backup agent (macOS, only when `backup.schedule != manual`) | The scheduled-backup launchd agent is loaded. | `parachute-vault backup --schedule <hourly\|daily\|weekly>` to reinstall the agent. |
-| backup destinations (only when `backup.schedule != manual`) | At least one destination is configured; each configured destination is writable. | Edit `~/.parachute/vault/config.yaml` under `backup.destinations`, or fix the path's permissions. |
 
 ### Common failure modes
 
@@ -924,7 +892,7 @@ The checks, in the order they're emitted:
 - **MCP entry is stale after moving the repo.** launchd/systemd keeps pointing at the old path. `doctor` flags this as a failed `server.ts at pointer target` check; `parachute-vault init` from the new location rewrites the pointer, wrapper, and daemon registration.
 - **Claude Code shows no vault tools.** Check in order: (1) is the daemon up (`parachute-vault status`)? (2) does `~/.claude.json` have a `parachute-vault` entry with both `url` and a valid `Authorization` header? (3) does the URL's vault name match an existing vault? `parachute-vault doctor` catches the first two. A missing or stale `Authorization` header after a bare `vault mcp-install` is the usual culprit for #2 — see the Claude Code section of [Connecting a client](#connecting-a-client) for how to rewrite it.
 - **Claude Desktop / Daily won't connect via OAuth.** Check the hub is installed and running (`parachute status hub`) — OAuth runs there, not on vault. If you're upgrading from a standalone-vault install where vault used to render its own consent page, run `parachute install hub` to bring up the issuer. See [`UPGRADING.md`](UPGRADING.md#workstream-e--standalone-oauth-retired).
-- **Scheduled backups aren't running.** On macOS: `doctor` flags `backup agent: not loaded` when `schedule` isn't `manual` but the launchd agent is missing — rerun `parachute-vault backup --schedule <freq>` to reinstall it. On Linux: systemd-timer support for backup isn't shipped yet, so `--schedule daily` silently skips the scheduler. Run `parachute-vault backup` from cron (or similar) until that lands.
+- **Backups aren't running.** `parachute doctor` (not `parachute-vault doctor`) has a Backups check, and `parachute backup status` says why: off, never, stale, failed or same-disk. See [docs/BACKUPS.md](../../docs/BACKUPS.md).
 - **Manual `curl` against `/vault/<name>/mcp` returns `406 Not Acceptable`.** The MCP HTTP transport requires both `application/json` and `text/event-stream` in the `Accept` header (it negotiates between the JSON response and the SSE streaming variant). Claude Code's `--mcp-config` http transport sets this automatically — the symptom only shows up when you probe the endpoint by hand. The fix:
 
   ```bash

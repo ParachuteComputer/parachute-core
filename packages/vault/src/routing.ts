@@ -18,7 +18,7 @@
  *                                        is DERIVED FROM THE TOKEN, then the
  *                                        request re-dispatches through the same
  *                                        per-vault machinery (U1)
- *   /health                            — liveness ping, vault names leaked
+ *   /health                            — liveness ping; vault names and the backup's status
  *                                        only to authenticated callers
  *   /vaults/list                       — public vault-name discovery (can be
  *                                        disabled globally via config)
@@ -52,6 +52,7 @@
  * UX audit, 2026-05-25).
  */
 
+import { backupHealthForHttp } from "./backup-health.ts";
 import { countName, restRouteName, typesRouteName } from "./name-usage.ts";
 import { recordsRoute } from "../core/src/rest-records.ts";
 import { handleRecordsRest } from "./records-rest.ts";
@@ -499,7 +500,11 @@ export async function route(
     if ("error" in auth) {
       return Response.json({ status: "ok", embeddings });
     }
-    return Response.json({ status: "ok", vaults: listVaults(), embeddings });
+    // The home's backup (T-700 F6, §5.5): its status and last run, for an admin (of any vault, as at
+    // /vault/<name>/api/health), never a reader. Never the folder's path.
+    const admin = auth.scopes.includes(SCOPE_ADMIN) || listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
+    const backup = admin ? backupHealthForHttp() : null;
+    return Response.json({ status: "ok", vaults: listVaults(), embeddings, ...(backup ? { backup } : {}) });
   }
 
   // Public vault-name discovery. Lets unauthenticated clients (e.g. the
@@ -1519,7 +1524,11 @@ export async function route(
   }
   if (apiPath === "/unresolved-wikilinks") return handleUnresolvedWikilinks(req, store, tagScope);
   if (apiPath.startsWith("/storage")) return handleStorage(req, apiPath.slice(8), vaultName, store, tagScope);
-  if (apiPath === "/health") return Response.json({ status: "ok", vault: vaultName, embeddings: await resolveEmbeddingCapability(getSharedEmbeddingProvider()) });
+  if (apiPath === "/health") {
+    // The home's backup (T-700 F6, §5.5): status and last run, for the vault's admins only, never the folder's path.
+    const backup = hasScopeForVault(auth.scopes, vaultName, "admin") ? backupHealthForHttp() : null;
+    return Response.json({ status: "ok", vault: vaultName, embeddings: await resolveEmbeddingCapability(getSharedEmbeddingProvider()), ...(backup ? { backup } : {}) });
+  }
 
   return Response.json({ error: "Not found" }, { status: 404 });
 }
