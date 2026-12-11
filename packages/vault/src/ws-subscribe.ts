@@ -101,7 +101,7 @@ function json(data: unknown, status = 200): Response {
  * mirrors the REST route's `parseBool` (`true`/`1` → full; anything else → lean)
  * so the two doors read the flag identically.
  */
-export function validateWsSubscribeQuery(url: URL): { error: Response } | { queryOpts: QueryOpts; includeContent: boolean } {
+export function validateWsSubscribeQuery(url: URL): { error: Response } | { queryOpts: QueryOpts; includeContent: boolean; snapshotNone: boolean } {
   if (url.searchParams.get("search")) {
     return {
       error: json(
@@ -139,7 +139,25 @@ export function validateWsSubscribeQuery(url: URL): { error: Response } | { quer
   // a subscriber opts into the lean shape with `include_content=false`.
   const rawIncludeContent = url.searchParams.get("include_content");
   const includeContent = rawIncludeContent === null ? true : rawIncludeContent === "true" || rawIncludeContent === "1";
-  return { queryOpts, includeContent };
+  // `snapshot` (T-700 F11): omitted or `full` sends the snapshot as before; `none` sends no snapshot, only the changes
+  // after subscribe. Anything else is refused, so a typo can't silently mean "full".
+  const rawSnapshot = url.searchParams.get("snapshot");
+  if (rawSnapshot !== null && rawSnapshot !== "full" && rawSnapshot !== "none") {
+    return {
+      error: json(
+        {
+          error: `\`snapshot\` must be "full" or "none", got ${JSON.stringify(rawSnapshot)}`,
+          error_type: "invalid_query",
+          code: "INVALID_QUERY",
+          field: "snapshot",
+          got: rawSnapshot,
+          hint: "pass snapshot=none to skip the snapshot, or omit it (snapshot=full) for the snapshot first",
+        },
+        400,
+      ),
+    };
+  }
+  return { queryOpts, includeContent, snapshotNone: rawSnapshot === "none" };
 }
 
 /** 503 body for the per-vault WS-subscription cap (mirrors the SSE 503). */
@@ -193,6 +211,13 @@ export function buildSnapshotFrames(notes: Array<Note | NoteIndex>): string[] {
   frames.push(JSON.stringify({ type: "snapshot", notes: batch, done: true }));
   return frames;
 }
+
+/**
+ * The one frame a `snapshot=none` subscription gets in place of the snapshot: `{type:"snapshot", mode:"none", notes:[],
+ * done:true}`, sent once the subscription is live, so a client knows from when changes reach it. `mode:"none"` says the
+ * empty `notes` is not "the set is empty": the client keeps the set it already has, from a REST list or its cache.
+ */
+export const SNAPSHOT_NONE_FRAME = JSON.stringify({ type: "snapshot", mode: "none", notes: [], done: true });
 
 /** A parsed client message (auth / re-auth / other / malformed). */
 export type ParsedClientMessage =

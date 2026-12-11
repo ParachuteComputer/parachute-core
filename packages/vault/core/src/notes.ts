@@ -249,18 +249,19 @@ export function extractH1Title(content: string): string | null {
  * id/path/basename gets one more chance against notes whose displayed
  * title differs from their path.
  *
- * This is a full-content scan: no index exists on "first heading line," so
- * every note's content is read once and matched in JS. Acceptable because
- * every call site reaches this ONLY after the cheap indexed lookups (id,
- * path, basename) have already missed — a rare fallback path, not the hot
- * resolution route.
+ * No index holds "first heading line", but the search index (`notes_fts`) holds every word of every body: a note
+ * whose H1 is `title` contains `title`'s words in a row, so the phrase query on the `content` column finds a
+ * superset of the answer, and each candidate is checked in JS. Before T-700 F10 this read the body of every note in
+ * the vault, and it runs for each `[[link]]` to a page not written yet on every save (260-760 ms per link at
+ * 50,000 notes). A title with no letter or digit gives the index no word to look up; only then is every body read.
  */
 export function findNotesByTitle(db: Database, title: string): { id: string; path: string | null }[] {
   const needle = title.trim().toLowerCase();
   if (!needle) return [];
   const index = resolutionIndexes.get(db);
   if (index) return index.titles.get(needle) ?? [];
-  const rows = db.prepare("SELECT id, path, content FROM notes").all() as {
+  const rows = (ftsCandidates(db, "content", needle, "n.id AS id, n.path AS path, n.content AS content") ??
+    db.prepare("SELECT id, path, content FROM notes").all()) as {
     id: string;
     path: string | null;
     content: string;
@@ -273,6 +274,24 @@ export function findNotesByTitle(db: Database, title: string): { id: string; pat
     }
   }
   return matches;
+}
+
+/**
+ * Notes the search index (`notes_fts`) finds for `text` as a phrase in one column, or null when it can't answer: the
+ * text has no letter or digit (unicode61 makes no token of it, so a phrase can't narrow), or the index is missing.
+ * The tokenizer folds case and stems the same way on both sides, so any note whose `column` holds `text` (in any
+ * ASCII case) is among the rows; callers check each row exactly. Rows come in table order.
+ */
+function ftsCandidates(db: Database, column: "path" | "content", text: string, select: string): unknown[] | null {
+  if (!/[\p{L}\p{N}]/u.test(text)) return null;
+  const phrase = `${column} : "${text.replace(/"/g, '""')}"`;
+  try {
+    return db.prepare(
+      `SELECT ${select} FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH ? ORDER BY n.rowid`,
+    ).all(phrase);
+  } catch {
+    return null;
+  }
 }
 
 /** A basename candidate, with what the SQL orders it by. */
@@ -402,6 +421,18 @@ export async function withTitleIndexAsync<T>(db: Database, fn: (rows: IndexedNot
 export function findNotesByBasename(db: Database, target: string): { id: string; path: string }[] {
   const index = resolutionIndexes.get(db);
   if (!index) {
+    // The words of `target` sit in a row in any path that equals it or ends with `/target`, so the search index's
+    // `path` column narrows to a few notes; each is checked as the SQL below would (ASCII case, whole suffix). The
+    // SQL form reads every path, so it is kept only for a target with no letter or digit.
+    const hits = ftsCandidates(db, "path", target, "n.id AS id, n.path AS path, n.extension AS extension") as PathHit[] | null;
+    if (hits) {
+      const key = asciiLower(target);
+      const suffix = `/${key}`;
+      return hits
+        .filter((h) => h.path !== null && (asciiLower(h.path) === key || asciiLower(h.path).endsWith(suffix)))
+        .sort((a, b) => compareBinary(a.path, b.path) || compareBinary(a.extension, b.extension))
+        .map(({ id, path }) => ({ id, path }));
+    }
     return db.prepare(`
       SELECT id, path FROM notes
       WHERE path IS NOT NULL

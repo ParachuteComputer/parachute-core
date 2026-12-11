@@ -222,6 +222,48 @@ export function ignoredParamWarning(param: string, reason: string): QueryWarning
 }
 
 /**
+ * The most notes one list call returns (T-700 F11). A larger `limit` on REST `GET /notes` or MCP `query-notes` is
+ * cut to this, with a `limit_clamped` warning saying so; before, `limit=1000000` sent a whole 50,000-note vault
+ * (75 MB) in one response. Page past it with a cursor. A structured list paged by offset refuses a larger limit
+ * instead ({@link offsetPagingRefusal}). Code that needs every match (a scoped aggregate) calls the store directly
+ * and is not cut.
+ */
+export const MAX_LIST_LIMIT = 1000;
+
+/** A list call's page size: `requested` (or `fallback` when absent) cut to {@link MAX_LIST_LIMIT}, and the warning
+ *  when it was cut. */
+export function clampListLimit(
+  requested: number | undefined,
+  channel: "rest" | "mcp" = "rest",
+  fallback = 50,
+): { limit: number; warnings: QueryWarning[] } {
+  const want = requested ?? fallback;
+  if (!(want > MAX_LIST_LIMIT)) return { limit: want, warnings: [] };
+  const pageHint = channel === "mcp" ? `pass cursor: "" to page` : "pass ?cursor= to page";
+  return {
+    limit: MAX_LIST_LIMIT,
+    warnings: [{
+      code: "limit_clamped",
+      message: `limit ${want} is over the most one call returns, ${MAX_LIST_LIMIT}; returned up to ${MAX_LIST_LIMIT}. To read more, ${pageHint}.`,
+      requested: want,
+      limit: MAX_LIST_LIMIT,
+    }],
+  };
+}
+
+/**
+ * The refusal for paging by offset with a cut limit (T-700 F11), or null when the limit wasn't cut: a page of 1000
+ * reads as "the last page" (shorter than the limit asked), or the next offset jumps past notes never returned, and
+ * `truncated` isn't sent under offset. Only the structured list with an explicit offset and no cursor refuses; search,
+ * semantic, aggregate and subscribe ignore offset and keep the cut-and-warn answer.
+ */
+export function offsetPagingRefusal(limitWarnings: readonly QueryWarning[] | undefined, channel: "rest" | "mcp" = "rest"): string | null {
+  const cut = limitWarnings?.find((w) => w.code === "limit_clamped");
+  if (!cut) return null;
+  return `limit ${cut.requested} is over the most one call returns, ${MAX_LIST_LIMIT}, and paging by offset with a cut page would skip notes. Pass limit ${MAX_LIST_LIMIT} or less with offset, or drop offset and page with ${channel === "mcp" ? 'cursor: ""' : "?cursor="}.`;
+}
+
+/**
  * `truncated` warning (vault contracts-brief V1.3) — a structured, non-
  * cursor list query returned exactly `limit` rows with no watermark to page
  * from. That's ambiguous on its own: it might be the whole result set

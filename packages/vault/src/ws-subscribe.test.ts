@@ -778,3 +778,68 @@ describe("WS live-query — the token keeps counting after the socket opens (T-7
     h.close();
   });
 });
+
+describe("WS live-query — snapshot=none skips the snapshot (T-700 F11)", () => {
+  // RED without the fix: drop the `snapshotNone ? [SNAPSHOT_NONE_FRAME] :` in ws-server.ts and the first frame carries
+  // the notes; hold no ids for a scoped snapshot=none sub and the remove test gets no `remove`.
+  const NONE_FRAME = { type: "snapshot", mode: "none", notes: [], done: true };
+  it("sends one empty snapshot frame with mode none, then the live changes", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&snapshot=none`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
+
+    await store.createNote("live one", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBe("live one");
+    h.close();
+  });
+
+  it("without the param (or with snapshot=full) the snapshot still comes first", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    for (const qs of ["tag=chat", "tag=chat&snapshot=full"]) {
+      const h = connect(server.port, `/vault/${VAULT}/api/subscribe?${qs}`);
+      await h.ready();
+      h.send({ type: "auth", token: "good" });
+      const snap = await h.readSnapshot();
+      expect(snap.notes.map((n: any) => n.content)).toEqual(["already here"]);
+      h.close();
+    }
+  });
+
+  it("a tag-scoped snapshot=none sub still gets the remove when a note it could see leaves its scope", async () => {
+    const eng = await store.createNote("eng note", { tags: ["shared", "work/eng"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?snapshot=none`);
+    await h.ready();
+    h.send({ type: "auth", token: "scoped-eng" });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
+
+    // Tag writes alone dispatch no live event here; the body edit after it does, and the sub sends the remove only
+    // because it holds the id (the note is out of its scope by then).
+    await store.untagNote(eng.id, ["work/eng"], { skillAuthority: "owner" } as any);
+    await store.updateNote(eng.id, { content: "eng note, moved" });
+    const m = await h.nextMessage();
+    expect(m).toMatchObject({ type: "remove", id: eng.id });
+    h.close();
+  });
+
+  it("refuses any other snapshot value at upgrade with 400 invalid_query naming snapshot", async () => {
+    const { server } = makeServer();
+    for (const v of ["true", "None", "", "full&x"]) {
+      const res = await fetch(`http://localhost:${server.port}/vault/${VAULT}/api/subscribe?snapshot=${encodeURIComponent(v)}`, {
+        headers: { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "13" },
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.error_type).toBe("invalid_query");
+      expect(body.field).toBe("snapshot");
+      expect(body.code).toBe("INVALID_QUERY");
+      expect(body.got).toBe(v);
+    }
+  });
+});

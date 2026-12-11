@@ -6,6 +6,26 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: imports lose nothing silently, unwritten links stop scanning the vault, lists stop at 1,000 (T-700 F5, F10, F11; no schema change) [#PR]
+
+- **Import.** `parachute-vault import <dir>` (a merge) dropped every settings, applet settings, pointer, receipt and
+  held record, even into an empty vault, and said nothing. Into an empty vault it now brings them all. Into a vault
+  that has records it brings held records and the shell records the vault has none of; where the vault has its own,
+  it keeps its own and the summary lists the import's by path, kind and reason (`--include-shell` takes the
+  export's instead). An export from before schema 34 (format 1 or 2, as Cloud wrote before) has its skills made
+  real skills on the way in, as the in-place upgrade does; before, they arrived as records of a plain `skill` type.
+- **Saving a note with `[[links]]` to pages not written yet** read every note's body once per such link, on every
+  save. It now asks the search index, so a save on a 5,000-note vault takes under 1 ms instead of ~20 ms here (and
+  hundreds of ms per link at 50,000). Links resolve exactly as before.
+- **Lists.** REST `GET /api/notes` and MCP `query-notes` return at most 1,000 notes per call: a larger `limit` gives
+  1,000 and a `limit_clamped` warning (with `truncated`, page on with `cursor`). Before, `limit=1000000` sent the
+  whole vault in one response. A wire change: a list paged by `offset` (no cursor) with a `limit` over 1,000 is now
+  refused (`400 invalid_query`), since a cut page would make offset paging skip notes; a client that paged that way
+  pages by 1,000 or by cursor.
+- **Live subscribe.** `/api/subscribe?snapshot=none` skips the snapshot: one
+  `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame, then only the changes. Omitted or `snapshot=full`
+  nothing changes; any other value is `400 invalid_query`.
+
 ## Unreleased: an open live socket stops when its token stops (T-700 B2, no schema change) [#PR]
 
 - A live socket (`/api/subscribe`) kept streaming after its token expired or was revoked (a key revoked, a member

@@ -27,6 +27,8 @@ import {
   emptySearchWarning,
   ignoredParamWarning,
   truncatedResultsWarning,
+  clampListLimit,
+  offsetPagingRefusal,
   computeSearchDidYouMean,
   searchDidYouMeanWarning,
   searchAnyWordWarning,
@@ -1450,6 +1452,8 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   hasNear: boolean;
   hasCursor: boolean;
   error?: Response;
+  /** `limit_clamped` when `?limit=` was over MAX_LIST_LIMIT (T-700 F11); each list branch adds it to its warnings. */
+  limitWarnings?: QueryWarning[];
 } {
   const hasSearch = parseQuery(url, "search") !== null && parseQuery(url, "search") !== "";
   const hasNear = parseQuery(url, "near[note_id]") !== null;
@@ -1497,6 +1501,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   if (limitParsed.error) return { hasSearch, hasNear, hasCursor, error: limitParsed.error };
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
+  const pageLimit = clampListLimit(limitParsed.value);
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const pathVal = parseQuery(url, "path") ?? undefined;
@@ -1556,7 +1561,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     ...(bracket.dateFilter ? { dateFilter: bracket.dateFilter } : {}),
     sort: (parseQuery(url, "sort") as "asc" | "desc") ?? undefined,
     orderBy: parseQuery(url, "order_by") ?? undefined,
-    limit: limitParsed.value ?? 50,
+    limit: pageLimit.limit,
     offset: offsetParsed.value,
     cursor: cursorParam ?? undefined,
   };
@@ -1566,6 +1571,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     hasSearch,
     hasNear,
     hasCursor,
+    limitWarnings: pageLimit.warnings,
   };
 }
 
@@ -2032,7 +2038,7 @@ async function handleNotesInner(
             visible: buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin),
           });
           // `scan` (0.9.2): a metadata operator or date_filter on a field that isn't indexed.
-          const semanticWarnings: QueryWarning[] = [...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter })];
+          const semanticWarnings: QueryWarning[] = [...(parsed.limitWarnings ?? []), ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter })];
           if (semanticResult.pendingCount > 0) {
             semanticWarnings.push(
               embeddingsPendingWarning(semanticResult.pendingCount, semanticResult.totalCandidates),
@@ -2173,6 +2179,7 @@ async function handleNotesInner(
 
         const searchWarnings: QueryWarning[] = [
           ...nearTextIgnored,
+          ...(parsed.limitWarnings ?? []),
           // `scan` (0.9.2): a metadata operator or date_filter on a field that isn't indexed.
           ...collectScanWarnings(db, { metadata: parsed.queryOpts?.metadata, dateFilter: parsed.queryOpts?.dateFilter }),
         ];
@@ -2576,8 +2583,14 @@ async function handleNotesInner(
       // without `search` (vault#551) also carries no tag information — this
       // IS the structured-query path precisely because `search` was absent
       // or empty, so a `search_mode` param here is always a no-op.
+      // T-700 F11: offset paging with a cut limit would skip notes; refuse it (cursor paging is fine).
+      const offsetRefused = !cursorMode && queryOpts.offset !== undefined ? offsetPagingRefusal(parsed.limitWarnings) : null;
+      if (offsetRefused) {
+        return json({ error: offsetRefused, error_type: "invalid_query", code: "INVALID_QUERY", field: "limit", got: parseQuery(url, "limit"), hint: "pass limit=1000 or less with offset, or drop offset and page with ?cursor=" }, 400);
+      }
       const queryWarnings: QueryWarning[] = [
         ...nearTextIgnored,
+        ...(parsed.limitWarnings ?? []),
         ...collectRemovedParamWarnings(url),
         ...(parseQuery(url, "search_mode")
           ? [

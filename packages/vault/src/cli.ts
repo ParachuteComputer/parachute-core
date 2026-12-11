@@ -2932,6 +2932,7 @@ async function cmdImport(args: string[]) {
   let sourcePath = "";
   let dryRun = false;
   let blowAway = false;
+  let includeShell = false;
   let assumeYes = false;
   // `--format <name>` / `--obsidian` retained as no-op hints — autodetect
   // now drives the format choice (presence of `.parachute/vault.yaml`).
@@ -2956,6 +2957,8 @@ async function cmdImport(args: string[]) {
       // no-op; autodetect.
     } else if (arg === "--blow-away") {
       blowAway = true;
+    } else if (arg === "--include-shell") {
+      includeShell = true;
     } else if (arg === "--yes" || arg === "-y") {
       assumeYes = true;
     } else {
@@ -2965,7 +2968,7 @@ async function cmdImport(args: string[]) {
   sourcePath = positional[0] ?? "";
 
   if (!sourcePath) {
-    console.error("Usage: parachute-vault import <path> [--vault <name>] [--blow-away] [--yes] [--dry-run]");
+    console.error("Usage: parachute-vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]");
     console.error("\nImports a portable-md export OR a legacy Obsidian vault. Format is");
     console.error("autodetected by the presence of `.parachute/vault.yaml` in the input dir.");
     console.error("\nOptions:");
@@ -2973,6 +2976,9 @@ async function cmdImport(args: string[]) {
     console.error("  --blow-away      DESTRUCTIVE: wipe the target vault first, then replay");
     console.error("                   the import. Disaster-recovery path. Confirms unless");
     console.error("                   `--yes` is set.");
+    console.error("  --include-shell  Into a vault that has records, import the export's settings, applet");
+    console.error("                   settings, pointers and receipts over the vault's own (by default the");
+    console.error("                   vault keeps its own and the summary lists each one it kept).");
     console.error("  --yes, -y        Skip the destructive-action confirm prompt.");
     console.error("  --dry-run        Show what would be imported without writing.");
     process.exit(1);
@@ -3044,6 +3050,7 @@ async function cmdImport(args: string[]) {
     const stats = await importPortableVault(store, {
       inDir: fullPath,
       blowAway,
+      includeShell,
       assetsDir: assetsDir(vaultName),
       dryRun,
     });
@@ -3075,6 +3082,17 @@ async function cmdImport(args: string[]) {
         `Skipped ${stats.skipped_duplicate_ids.length} file(s) with duplicate/blank note id(s) — ` +
         `kept the first of each collision; see warnings above.`,
       );
+    }
+    // T-700 F5: every record the import didn't write as it came, by path, kind and reason.
+    const heldRecords = stats.held_records ?? [];
+    if (heldRecords.length > 0) {
+      console.log(`Held ${heldRecords.length} record(s) as parachute/held (imported whole, set aside until repaired):`);
+      for (const h of heldRecords) console.log(`  ${h.path ?? h.id} (was ${h.was.join(", ") || "untyped"}): ${h.why}`);
+    }
+    const skippedBuiltins = stats.skipped_builtins ?? [];
+    if (skippedBuiltins.length > 0) {
+      console.log(`Skipped ${skippedBuiltins.length} built-in record(s):`);
+      for (const b of skippedBuiltins) console.log(`  ${b.path ?? b.id} (${b.kind}): ${b.reason}`);
     }
     return;
   }
