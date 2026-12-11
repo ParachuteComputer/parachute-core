@@ -202,9 +202,15 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect(body).toEqual([expect.objectContaining({ state: "bound", target_id: engine })]);
     expect(rows(db).filter((r) => r.source_id === ada && r.was_id === "01OLDENGINEOLDENGINEOLDENG")).toEqual([]);
     const lead = rows(db).filter((r) => r.source_id === grace && r.relationship === "lead");
-    // The field names the live record, whose link holds the value: the gone record's link merges into it.
-    expect(lead).toEqual([expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine })]);
-    expect(JSON.parse((lead[0] as any).metadata)).toEqual({ role: "owner", since: 2026 });
+    // The field names the live record, whose link holds the value: the gone record's link stays its own, direct under
+    // its id, with its own metadata, and heals if that record comes back.
+    expect(lead).toEqual(expect.arrayContaining([
+      expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine }),
+      expect.objectContaining({ via: "direct", written: "01OLDENGINEOLDENGINEOLDENG", state: "orphaned", was_id: "01OLDENGINEOLDENGINEOLDENG" }),
+    ]));
+    expect(lead).toHaveLength(2);
+    expect(JSON.parse((lead.find((r) => r.via === "field") as any).metadata)).toEqual({ since: 2026 });
+    expect(JSON.parse((lead.find((r) => r.via === "direct") as any).metadata)).toEqual({ role: "owner", since: 2020 });
   });
 
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {

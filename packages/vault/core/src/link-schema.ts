@@ -115,7 +115,7 @@ interface Pending { source_id: string; target_path: string; relationship: string
  * - Body text with external links (`[label](uri)`, `<uri>`) gets its `external` rows.
  * - A dangling row (an old migration ran with foreign keys off): from a record that is gone, it goes; to one, it is
  *   an orphan (it heals on restore) under the words that name the gone record, once every live link has its own. A
- *   body link nothing in the body names goes; a field link whose value a live link holds merges into that link.
+ *   body link nothing in the body names goes; a field link whose value a live link holds stays direct, under the id.
  *
  * One transaction: a crash leaves the old tables, and the next open does it again.
  */
@@ -291,11 +291,13 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       written = words;
     } else if (isReference(row.source_id, rel)) {
       const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
-      if (named.length > 0) {
-        // The first value no other link took. With none free, the link that holds the value (a live link, or this
-        // one's twin) takes this one's metadata below: one edge per field value, nothing lost.
+      // The first value no other link took. With none free (a live link holds what the field names now), it stays a
+      // direct orphan under the gone record's id: its metadata stays its own and it heals on restore (as a direct
+      // link, shown and removable like any other), rather than lending its metadata to another record's link.
+      const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
+      if (free !== undefined) {
         via = "field";
-        written = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v)))) ?? named[0]!;
+        written = free;
       }
     }
     const key = linkTextKey(written);
@@ -303,8 +305,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
     if (res.changes > 0) orphaned++;
     else {
-      // It met the row holding its words (its `transcript-of` twin, or a live link to what the field names now): one
-      // link, both rows' metadata, the holder's winning a clash.
+      // A `transcript_of` row meeting its `transcript-of` twin (same gone record, same words): one link, both rows'
+      // metadata.
       merged++;
       const have = existing.get(row.source_id, via, rel, key) as { metadata: string } | null;
       setMeta.run(JSON.stringify({ ...parseObject(meta), ...parseObject(have?.metadata ?? "{}") }), row.source_id, via, rel, key);
@@ -345,7 +347,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     }
   }
 
-  // Lossless: every resolved link is a bound row, or merged into its twin.
+  // Lossless: every resolved link is a bound row or merged into its twin; every dangling one is an orphan, merged into
+  // its twin, or dropped (its source is gone, or its body no longer names it).
   const before = (db.prepare("SELECT COUNT(*) AS n FROM links").get() as { n: number }).n;
   const bound = (db.prepare("SELECT COUNT(*) AS n FROM links_v35 WHERE state = 'bound'").get() as { n: number }).n;
   if (bound !== before - merged - dropped - orphaned) {
