@@ -15,7 +15,7 @@ import { getImportedVersion, importStorageIndex, parseHistorySelector, projectHi
 
 import { countNoteVersions, HistoryNotFoundError, latestTombstone } from "../core/src/history.js";
 import { projectHistoryProvenance } from "../core/src/history-visibility.js";
-import { isNoteIdShape } from "../core/src/ulid.js";
+import { isNoteIdShape, ULID_REGEX } from "../core/src/ulid.js";
 import type { Database } from "bun:sqlite";
 import { attachNameWarnings, attachNearTypeWarnings, nearSchemaWarnings, holdTypes, markTypes, mergeTypesIntoTags, nearTypeWarnings, prepareCallTypes, refreshTypes, translateTagNames, type LegacyNameWarning, type NearTypeWarning } from "../core/src/tag-kind.ts";
 import type { Store, Note, QueryOpts, AggregateSpec } from "../core/src/types.ts";
@@ -2903,9 +2903,16 @@ async function handleNotesInner(
           seenIds.add(id);
           // An upsert resent with its own id and path finds its record by path (`if_exists` answers it, below).
           const upsert = item.if_exists === "ignore" || item.if_exists === "update" || item.if_exists === "replace";
+          // Only for a record this caller sees: for a hidden one the answer stays id_conflict wherever it is, so a
+          // scoped key can't test paths against an id it holds.
           const atPath = upsert && typeof item.path === "string" ? normalizePath(item.path) : null;
-          if (atPath && db.prepare("SELECT 1 FROM notes WHERE id = ? AND path = ? COLLATE NOCASE AND LOWER(extension) = ?").get(id, atPath, String(item.extension ?? "md").toLowerCase())) continue;
-          if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id) || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
+          const holder = getNote(db, id);
+          if (
+            holder && atPath && holder.path?.toLowerCase() === atPath.toLowerCase() &&
+            (holder.extension ?? "md").toLowerCase() === String(item.extension ?? "md").toLowerCase() &&
+            noteVisibleWithSkillsPin(db, holder, tagScope.allowed, tagScope.raw, tagScope.skillsPin)
+          ) continue;
+          if (holder || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
         }
       }
 
@@ -3899,6 +3906,7 @@ async function handleNotesInner(
           // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
           // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
           const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);
+          if (body.createdAt !== undefined && body.createdAt !== null) validateCreatedAt(body.created_at);
           const createOpts: Parameters<Store["createNote"]>[1] = {
             ...(idLooksLikePath ? { path: explicitPath ?? idOrPathStr } : { id: idOrPathStr, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
             ...(tagsArr.length > 0 ? { tags: tagsArr } : {}),
@@ -3917,8 +3925,9 @@ async function handleNotesInner(
             delete createOpts.id;
             createOpts.path = notice.path;
           }
-          // T-679: the id of a deleted record stays with its history; a new record under it would inherit that.
-          if (createOpts.id !== undefined && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
+          // T-679: a device-chosen (ULID) id of a deleted record stays with its history, as on POST. A legacy or slug id
+          // here is a sync loop's key and recreates its note after a delete, as before.
+          if (createOpts.id !== undefined && ULID_REGEX.test(createOpts.id) && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
           gateStrictWrite(store, writeCtx, {

@@ -245,6 +245,12 @@ describe("T-679: an id a record already has is a 409, and the record is untouche
     const upsert = await api("PATCH", `/api/notes/${id}`, tok, { if_missing: "create", content: "again" });
     expect(upsert.status).toBe(409);
     expect(upsert.body.error_type).toBe("id_conflict");
+    // A slug id is a sync loop's key: it recreates its note after a delete, as before T-679.
+    expect((await api("PATCH", "/api/notes/daily-2026-12-10", tok, { if_missing: "create", content: "one" })).status).toBe(200);
+    expect((await api("DELETE", "/api/notes/daily-2026-12-10", tok)).status).toBe(200);
+    const slug = await api("PATCH", "/api/notes/daily-2026-12-10", tok, { if_missing: "create", content: "two" });
+    expect(slug.status).toBe(200);
+    expect(slug.body.id).toBe("daily-2026-12-10");
   });
 
   test("if_exists: a resend with its own id and path is answered by its record; another record's path is a path conflict", async () => {
@@ -290,6 +296,11 @@ describe("T-679: a tag-scoped key can't learn about a hidden record through its 
       expect(shapeOf(hidden)).toEqual(shapeOf(visible));
       for (const word of ["Secret", "Plans", "secret-tag", "secret body"]) expect(hidden.text).not.toContain(word);
     }
+    // An upsert naming the hidden record's id with its real path answers as with any other path: no path test.
+    const atItsPath = await api("POST", "/api/notes", scoped, { id: hiddenId, path: "Secret/Plans", content: "probe", tags: ["mine"], if_exists: "ignore" });
+    const elsewhere = await api("POST", "/api/notes", scoped, { id: hiddenId, path: "Mine/Note", content: "probe", tags: ["mine"], if_exists: "ignore" });
+    expect(atItsPath.status).toBe(409);
+    expect(atItsPath.text).toBe(elsewhere.text);
     // PATCH if_missing: the hidden record is "missing" to this key, so this is a create: the same 409, not a 500.
     const upsert = await api("PATCH", `/api/notes/${hiddenId}`, scoped, { if_missing: "create", content: "probe", tags: ["mine"] });
     expect(upsert.status).toBe(409);

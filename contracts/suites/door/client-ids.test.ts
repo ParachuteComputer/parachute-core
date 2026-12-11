@@ -81,6 +81,35 @@ describe("a device-chosen id", () => {
     expect((await api.get(`/notes/${id}`)).body).toEqual(before);
   });
 
+  test("created_at is kept as the door stamps its own times (UTC, milliseconds), so records sort by it as text", async () => {
+    const base = runId("ids");
+    for (const [when, kept] of [
+      ["2026-11-30T10:15:00+02:00", "2026-11-30T08:15:00.000Z"],
+      ["2026-11-30", "2026-11-30T00:00:00.000Z"],
+      ["2026-11-30 08:15:00", "2026-11-30T08:15:00.000Z"],
+    ]) {
+      const r = await api.post("/notes", { id: ulid(), created_at: when, content: when, path: `${base}/${when.replace(/[^0-9]/g, "")}` });
+      expect(r.status, when).toBe(201);
+      expect(r.body.createdAt).toBe(kept);
+    }
+    const none = await api.post("/notes", { id: null, created_at: null, content: "null means none", path: `${base}/none` });
+    expect(none.status).toBe(201);
+    expect(none.body.id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+  });
+
+  test("if_exists: a resend with its own id and path is answered by its record; another record's path is path_conflict", async () => {
+    const base = runId("ids");
+    const id = ulid();
+    const body = { id, content: "first", path: `${base}/upsert`, if_exists: "ignore" };
+    expect((await api.post("/notes", body)).status).toBe(201);
+    const again = await api.post("/notes", body);
+    expect(again.status).toBe(201);
+    expect([again.body.id, again.body.existed]).toEqual([id, true]);
+    const other = await api.post("/notes", { ...body, id: ulid() });
+    expect(other.status).toBe(409);
+    expect(other.body.error_type).toBe("path_conflict");
+  });
+
   test("a malformed id or created_at is refused 400, and nothing is made", async () => {
     const base = runId("ids");
     for (const id of ["", "note-1", "01jf3q8z9x4k7m2n5p6r8t0v1w", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "../../etc/passwdAAAAAAAAAA", "1' OR '1'='1--AAAAAAAAAAAA", 42]) {
