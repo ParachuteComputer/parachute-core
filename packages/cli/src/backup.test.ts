@@ -259,39 +259,44 @@ describe("parachute backup: the home, databases first, files once", () => {
   test.skipIf(process.getuid?.() === 0)("a file or folder the backup can't read: the snapshot is made without it, named, and the run fails", () => {
     const h = makeHome();
     const env = join(h.home, "vault", ".env");
-    const locked = join(h.home, "hub", "state");
+    const locked = join(h.home, "hub", "my state"); // a space in the name, reported whole
     const peek = join(h.home, "hub", "peek"); // can be listed, not searched
     mkdirSync(locked, { recursive: true });
     mkdirSync(peek, { recursive: true });
     writeFileSync(join(locked, "x.json"), "{}");
     writeFileSync(join(peek, "y.json"), "{}");
-    const first = runBackup(h.home, { now: new Date(day(0).getTime() - 5 * 60_000), env: h.env }); // complete, same day
+    writeFileSync(join(peek, "logs"), "a file named like a skipped folder: still reported");
+    // Local times, so the two runs share a local day in any time zone.
+    const at = (d: number, hh: number, mm = 0) => new Date(2026, 11, 1 + d, hh, mm);
+    const first = runBackup(h.home, { now: at(0, 9, 55), env: h.env }); // complete, same day
     expect(first.result).toBe("ok");
     chmodSync(env, 0o000);
     chmodSync(locked, 0o000);
     chmodSync(peek, 0o400);
+    let bad = "";
     try {
-      const r = runBackup(h.home, { now: day(0), env: h.env });
+      const r = runBackup(h.home, { now: at(0, 10), env: h.env });
+      bad = r.snapshot!;
       expect(r.result, JSON.stringify(r)).toBe("failed");
       expect(r.error).toContain("can't be read");
       expect(r.error).toContain("vault/.env");
       expect(r.last_ok_at).toBe(first.at); // the last good run, not this one
       const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
-      expect(m.unreadable).toEqual(["hub/peek/y.json", "hub/state/", "vault/.env"]);
-      expect(r.error).toContain("3 files or folders");
+      expect(m.unreadable).toEqual(["hub/my state/", "hub/peek/logs", "hub/peek/y.json", "vault/.env"]);
+      expect(r.error).toContain("4 files or folders");
       expect(m.files["hub.db"]).toBeString(); // the rest is backed up
-      expect(backupHealth(h.home, h.env, day(0)).status).toBe("failed");
-      // An incomplete snapshot never pushes a complete one out: the same day's earlier, complete one stays.
+      expect(backupHealth(h.home, h.env, at(0, 10)).status).toBe("failed");
+      // The newest complete snapshot always stays, beside the newest.
       expect(listSnapshots(h.dir)).toEqual([first.snapshot!, r.snapshot!]);
     } finally {
       chmodSync(env, 0o600);
       chmodSync(locked, 0o700);
       chmodSync(peek, 0o700);
     }
-    // Fixed, and the next day backs up whole: day 0 is the complete snapshot, the incomplete one is gone.
-    const next = runBackup(h.home, { now: day(1), env: h.env });
+    // Fixed, and the next day backs up whole: retention is the plain policy again (day 0's newest stands for it).
+    const next = runBackup(h.home, { now: at(1, 10), env: h.env });
     expect(next.result, next.error).toBe("ok");
-    expect(listSnapshots(h.dir)).toEqual([first.snapshot!, next.snapshot!]);
+    expect(listSnapshots(h.dir)).toEqual([bad, next.snapshot!]);
   });
 
   test("a database a crash left mid-write (a hot journal) is recovered and copied", () => {
@@ -334,7 +339,7 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(runBackup(a.home, { now: day(0), env: {} }).result).toBe("ok");
     const shared = { PARACHUTE_BACKUP_DIR: a.dir };
     const r = runBackup(b, { now: day(1), env: shared });
-    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another home's") });
+    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("belongs to another home") });
     expect(listSnapshots(a.dir)).toEqual([snapshotName(day(0))]);
     expect(backupHealth(b, shared, day(1)).status).toBe("failed");
     expect(readLastBackup(a.home, a.dir)).toMatchObject({ result: "ok" }); // the owner's record stands
@@ -383,10 +388,7 @@ describe("parachute backup: retention and the file sweep", () => {
     const kept = keepSet(busy, { daily: 7, weekly: 0, monthly: 0, yearly: 0 });
     expect([...kept].sort()).toEqual(busy.filter((_, i) => i % 3 === 2).slice(-7));
     expect(keepSet(["not-a-snapshot", "2026-12-31T12-00-00.000Z"])).toEqual(new Set(["2026-12-31T12-00-00.000Z"]));
-    // An incomplete snapshot stands for its day only when no complete one does.
-    const [a, b] = ["2026-12-31T08-00-00.000Z", "2026-12-31T09-00-00.000Z"];
-    expect(keepSet([a, b], { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, new Set([b]))).toEqual(new Set([a]));
-    expect(keepSet([a, b], { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, new Set([a, b]))).toEqual(new Set([b]));
+
   });
 
   test("a pruned snapshot's file goes only when no snapshot left and no live database names it; an unreadable manifest stops the sweep", () => {
@@ -418,6 +420,20 @@ describe("parachute backup: retention and the file sweep", () => {
     expect(existsSync(liveOnly)).toBe(true);
     expect(existsSync(old)).toBe(false); // with every manifest readable, the file nobody names goes
     expect(Object.keys(JSON.parse(readFileSync(join(h.dir, "files", "index.json"), "utf8")))).toEqual(["notes/2026-12-01/new.png"]);
+  });
+
+  test("weeks of incomplete snapshots never age the last complete one out", () => {
+    const dir = join(root, `prune-incomplete-${++seq}`);
+    const make = (d: number, unreadable?: string[]) => {
+      const name = snapshotName(day(d));
+      mkdirSync(join(dir, "snapshots", name), { recursive: true });
+      writeFileSync(join(dir, "snapshots", name, "manifest.json"), JSON.stringify({ version: 2, vaults: {}, ...(unreadable ? { unreadable } : {}) }));
+      return name;
+    };
+    const whole = make(0);
+    for (let d = 1; d <= 40; d++) make(d, ["vault/.env"]);
+    prune(dir, day(40), { daily: 3, weekly: 0, monthly: 0, yearly: 0 });
+    expect(listSnapshots(dir)).toEqual([whole, snapshotName(day(38)), snapshotName(day(39)), snapshotName(day(40))]);
   });
 
   test("prune removes what the policy drops, keeping the newest", () => {

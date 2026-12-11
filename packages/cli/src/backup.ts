@@ -153,7 +153,7 @@ export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.en
   // would fill the disk the home is on.
   else if (given && !existsSync(dir)) dirProblem = `the backup folder ${dir} does not exist; is its disk mounted? Make the folder, or set backup.dir (env ${ENV.dir}) to one that exists`;
   // One home per folder: another home's retention and sweep would remove this one's snapshots and files.
-  else if (owner && !owner.mine) dirProblem = `the backup folder ${dir} belongs to ${owner.who}. Set backup.dir (env ${ENV.dir}) to a folder of this home's own (if this home moved, remove ${join(dir, OWNER_FILE)})`;
+  else if (owner && !owner.mine) dirProblem = `the backup folder ${dir} is refused: ${owner.who}. Set backup.dir (env ${ENV.dir}) to a folder of this home's own, or, if the folder is this home's, remove ${join(dir, OWNER_FILE)}`;
   const postHook = pick("backup.post_hook", ENV.postHook);
   return { schedule, dir, ...(dirProblem ? { dirProblem } : {}), ...(postHook ? { postHook } : {}) };
 }
@@ -203,8 +203,8 @@ function folderOwner(dir: string, home: string): null | { mine: boolean; who: st
   const at = join(dir, OWNER_FILE);
   if (!existsSync(at)) return null;
   const v = (readJson(at) as { home?: unknown } | undefined)?.home;
-  if (typeof v !== "string") return { mine: false, who: `${at} can't be read; if the folder is this home's, remove it` };
-  return { mine: v === real(resolve(home)), who: `another home's, ${v}` };
+  if (typeof v !== "string") return { mine: false, who: `${at} can't be read` };
+  return { mine: v === real(resolve(home)), who: `it belongs to another home, ${v}` };
 }
 /** In the backup folder: the home it belongs to (`{ "home": <real path> }`), so a second home is refused there. */
 export const OWNER_FILE = "home.json";
@@ -462,17 +462,21 @@ const isSidecar = (name: string) => /\.(db-wal|db-shm|db-journal|sqlite-wal|sqli
 
 /** An error that says the path is no longer there (removed, or a folder replaced by a file) since it was listed. */
 const gone = (err: unknown) => ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
-/** A path that can't be read, with why when it isn't its permissions (a symlink loop, an I/O error). */
-const why = (path: string, err: unknown) => {
-  const code = (err as NodeJS.ErrnoException).code ?? "";
-  return code === "EACCES" || code === "EPERM" ? path : `${path} (${code || "error"})`;
-};
+/** Something the backup couldn't read: its path (a folder's ending in /) and the error's code. */
+interface Unreadable {
+  path: string;
+  code: string;
+}
+const codeOf = (err: unknown) => (err as NodeJS.ErrnoException).code ?? "error";
+/** The path, with why when it isn't its permissions (a symlink loop, an I/O error), for a message. */
+const said = (u: Unreadable) => (u.code === "EACCES" || u.code === "EPERM" ? u.path : `${u.path} (${u.code})`);
 
 /**
- * Every regular file under `dir` (relative paths), skipping what `skip(rel, isDir)` says, a skipped folder with all it
- * holds. A folder that can't be read goes to `unreadable`. Symlinks are not followed.
+ * Every regular file under `dir` (relative paths), skipping what `skip(rel, isDir)` says (a skipped folder with all it
+ * holds; `skip` must have no side effects). What can't be read goes to `unreadable`, unless the walk would have left it
+ * out whatever it is. Symlinks are not followed.
  */
-function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false, unreadable?: (rel: string, isDir: boolean) => void): string[] {
+function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false, unreadable?: (u: Unreadable) => void): string[] {
   const out: string[] = [];
   const walk = (rel: string) => {
     let names: string[] = [];
@@ -480,7 +484,7 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
       names = readdirSync(join(dir, rel)).sort();
     } catch (err) {
       // A folder removed (or replaced) since it was listed is nothing; one that can't be read is reported (when asked).
-      if (rel && unreadable && !gone(err)) unreadable(why(rel, err), true);
+      if (rel && unreadable && !gone(err)) unreadable({ path: `${rel}/`, code: codeOf(err) });
       return;
     }
     for (const n of names) {
@@ -489,8 +493,9 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
       try {
         st = lstatSync(join(dir, r));
       } catch (err) {
-        // In a folder that can be listed but not searched; what the walk would leave out anyway isn't reported.
-        if (unreadable && !gone(err) && !skip(r, false) && !skip(r, true)) unreadable(why(r, err), false);
+        // In a folder that can be listed but not searched: its type is unknown, so it is reported unless the walk would
+        // leave it out as a file and as a folder alike.
+        if (unreadable && !gone(err) && !(skip(r, false) && skip(r, true))) unreadable({ path: r, code: codeOf(err) });
         continue;
       }
       if (st.isDirectory()) {
@@ -503,30 +508,33 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
 }
 
 /** The home's files the snapshot copies as they are (see HOME_SKIP_TOP), and the databases it leaves out. */
-function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], unreadable: string[]): { copy: string[]; leftOut: string[] } {
+function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], unreadable: Unreadable[]): { copy: string[]; leftOut: string[] } {
   const vaults = new Set(vaultList);
   const realHome = real(resolve(home));
   const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
   const sharedAssets = shared ? real(resolve(shared)) : undefined;
-  const leftOut: string[] = [];
-  const copy = filesUnder(home, (rel, isDir) => {
+  const isDb = (rel: string) => isDbFile(basename(rel));
+  const listed = filesUnder(
+    home,
+    (rel, isDir) => {
+      const parts = rel.split(sep);
+      const name = parts[parts.length - 1]!;
+      if (isDir) {
+        if (parts.length === 1 && HOME_SKIP_TOP.has(name)) return true;
+        if (HOME_SKIP_DIR.has(name)) return true;
+        if (parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && (name === "assets" || name === "mirror")) return true;
+        return sharedAssets !== undefined && join(realHome, rel) === sharedAssets;
+      }
+      return isSidecar(name);
+    },
+    (u) => unreadable.push(u),
+  );
+  // Databases: hub.db and each listed vault's vault.db are copied by VACUUM INTO; any other is named, never copied live.
+  const vaultDb = (rel: string) => {
     const parts = rel.split(sep);
-    const name = parts[parts.length - 1]!;
-    if (isDir) {
-      if (parts.length === 1 && HOME_SKIP_TOP.has(name)) return true;
-      if (HOME_SKIP_DIR.has(name)) return true;
-      if (parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && (name === "assets" || name === "mirror")) return true;
-      return sharedAssets !== undefined && join(realHome, rel) === sharedAssets;
-    }
-    if (isSidecar(name)) return true;
-    if (isDbFile(name)) {
-      const vaultDb = parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && vaults.has(parts[2]!) && name === "vault.db";
-      if (rel !== "hub.db" && !vaultDb) leftOut.push(rel);
-      return true;
-    }
-    return false;
-  }, (rel, isDir) => unreadable.push(isDir ? rel.replace(/^([^ ]*)/, "$1/") : rel));
-  return { copy, leftOut };
+    return parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && vaults.has(parts[2]!) && parts[3] === "vault.db";
+  };
+  return { copy: listed.filter((rel) => !isDb(rel)), leftOut: listed.filter((rel) => isDb(rel) && rel !== "hub.db" && !vaultDb(rel)) };
 }
 
 /** The attachment paths a vault database names, each with whether every row naming it let its file go. */
@@ -612,7 +620,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     if (!owner) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
     else if (!owner.mine) {
       refused = true;
-      throw new BackupError(`the backup folder ${s.dir} belongs to ${owner.who}. Set backup.dir (env ${ENV.dir}) to a folder of this home's own (if this home moved, remove ${join(s.dir, OWNER_FILE)})`);
+      throw new BackupError(`the backup folder ${s.dir} is refused: ${owner.who}. Set backup.dir (env ${ENV.dir}) to a folder of this home's own, or, if the folder is this home's, remove ${join(s.dir, OWNER_FILE)}`);
     }
 
     // A run cut short (a crash, a full disk, serve stopping) leaves a .partial-* folder, a files/.incoming-* copy and
@@ -628,7 +636,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const vaults = homeVaults(home);
     const dbs = [...(existsSync(join(home, "hub.db")) ? ["hub.db"] : []), ...vaults.map((v) => join("vault", "data", v, "vault.db"))];
     const sizeOf = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
-    const unreadable: string[] = [];
+    const unreadable: Unreadable[] = [];
     const { copy: small, leftOut } = homeFiles(home, env, vaults, unreadable);
     roomFor(
       dbs.reduce((n, rel) => n + sizeOf(join(home, rel)) + sizeOf(join(home, `${rel}-wal`)), 0) + small.reduce((n, rel) => n + sizeOf(join(home, rel)), 0),
@@ -654,7 +662,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       const to = join(snapHome, rel);
       mkdir(dirname(to));
       const got = copyIfThere(join(home, rel), to);
-      if (got === "unreadable") unreadable.push(rel);
+      if (got === "unreadable") unreadable.push({ path: rel, code: "EACCES" });
       if (got !== "copied") continue; // removed since the listing, or unreadable
       manifest.files[rel] = sha256File(to);
     }
@@ -679,7 +687,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
           st = statSync(src);
         } catch (err) {
           if (!gone(err)) {
-            unreadable.push(why(shownPath(home, src), err)); // an assets folder that can't be searched
+            unreadable.push({ path: shownPath(home, src), code: codeOf(err) }); // an assets folder that can't be searched
             entry.missing.push(path);
             continue;
           }
@@ -713,7 +721,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
         const tmp = join(s.dir, "files", `.incoming-${process.pid}`);
         const got = copyIfThere(p.src, tmp);
         if (got === "unreadable") {
-          unreadable.push(shownPath(home, p.src));
+          unreadable.push({ path: shownPath(home, p.src), code: "EACCES" });
           manifest.vaults[p.vault]!.missing.push(p.path); // in the snapshot's vault entry, so a restore accounts for it
           result.files_missing++;
           continue;
@@ -737,7 +745,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       writeJsonAtomic(indexPath, index);
     }
 
-    if (unreadable.length) manifest.unreadable = unreadable;
+    if (unreadable.length) manifest.unreadable = unreadable.map((u) => u.path);
     writeJsonAtomic(join(partial, "manifest.json"), manifest);
     result.bytes += filesUnder(partial).reduce((n, f) => n + statSync(join(partial!, f)).size, 0);
     const final = join(s.dir, "snapshots", name);
@@ -748,10 +756,10 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
 
     // A snapshot that lacks what it couldn't read: the run fails, naming them.
     const incomplete = unreadable.length
-      ? `the snapshot was made (${name}) without ${plural(unreadable.length, "file or folder", "files or folders")} that can't be read (${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : ""}): check their permissions`
+      ? `the snapshot was made (${name}) without ${plural(unreadable.length, "file or folder", "files or folders")} that can't be read (${unreadable.slice(0, 5).map(said).join(", ")}${unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : ""}): check their permissions`
       : undefined;
 
-    // 4. Retention (an incomplete snapshot never stands in for a complete one), then the file sweep.
+    // 4. Retention (the newest complete snapshot always stays), then the file sweep.
     result.pruned = prune(s.dir, now);
     const sweep = sweepFiles(home, s.dir, env);
     result.swept = sweep.removed;
@@ -884,11 +892,10 @@ function isoWeek(d: Date): string {
 
 /**
  * The snapshots a policy keeps: the newest of each of the newest `daily` days, `weekly` ISO weeks, `monthly` months and
- * `yearly` years (local calendar), so extra runs in a day (a manual one, a catch-up) don't push older days out. A
- * snapshot in `incomplete` (made without files it couldn't read) stands for its day, week, month or year only when no
- * complete one does. `names` in any order.
+ * `yearly` years (local calendar), so extra runs in a day (a manual one, a catch-up) don't push older days out.
+ * `names` in any order.
  */
-export function keepSet(names: string[], policy: Policy = RETENTION, incomplete: Set<string> = new Set()): Set<string> {
+export function keepSet(names: string[], policy: Policy = RETENTION): Set<string> {
   const entries = names
     .map((name) => ({ name, date: snapshotDate(name) }))
     .filter((e): e is { name: string; date: Date } => e.date !== null)
@@ -897,11 +904,7 @@ export function keepSet(names: string[], policy: Policy = RETENTION, incomplete:
   const tier = (key: (d: Date) => string, n: number) => {
     if (n <= 0) return;
     const newest = new Map<string, string>();
-    for (const e of entries) {
-      const k = key(e.date);
-      const held = newest.get(k);
-      if (!incomplete.has(e.name) || held === undefined || incomplete.has(held)) newest.set(k, e.name);
-    }
+    for (const e of entries) newest.set(key(e.date), e.name);
     for (const k of [...newest.keys()].sort().reverse().slice(0, n)) keep.add(newest.get(k)!);
   };
   tier(ymd, policy.daily);
@@ -922,12 +925,18 @@ export function listSnapshots(dir: string): string[] {
   }
 }
 
-/** Remove the snapshots the retention policy doesn't keep; the newest is always kept. Returns how many went. */
+/** Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. Returns how many went. */
 export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION): number {
   const all = listSnapshots(dir);
-  const incomplete = new Set(all.filter((n) => (readJson(join(dir, "snapshots", n, "manifest.json")) as Manifest | undefined)?.unreadable?.length));
-  const keep = keepSet(all, policy, incomplete);
+  const keep = keepSet(all, policy);
   if (all.length) keep.add(all[all.length - 1]!);
+  // And the newest complete one: snapshots made without files they couldn't read (a permission problem left for weeks)
+  // never age the last whole snapshot out. A manifest that can't be read doesn't count as complete.
+  const complete = [...all].reverse().find((n) => {
+    const m = readJson(join(dir, "snapshots", n, "manifest.json")) as Manifest | undefined;
+    return m?.version === 2 && !m.unreadable?.length;
+  });
+  if (complete) keep.add(complete);
   let n = 0;
   for (const name of all) {
     if (keep.has(name)) continue;

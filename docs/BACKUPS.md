@@ -63,11 +63,12 @@ the home's own disk.
   succeeds in both cases, and when a file is deleted while the backup runs.
 - **Unreadable.** A file or folder in the home the backup can't read (its permissions) doesn't stop the backup: the
   snapshot is made without it, its manifest lists it under `unreadable`, and the run is recorded as failed, naming it,
-  until the permissions are fixed. Such a run removes no older snapshot or file.
+  until the permissions are fixed. Retention keeps the newest complete snapshot whatever its age, so weeks of
+  permission trouble never leave only incomplete ones.
 - **Room first.** Before anything is written the backup checks free space. If there isn't enough it fails, says how much
   it needs, and removes nothing.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an
-  extra run in a day doesn't push older days out. A file in `files/` is removed only
+  extra run in a day doesn't push older days out, plus the newest complete snapshot (see Unreadable). A file in `files/` is removed only
   when no remaining snapshot and no live vault names it. If any snapshot's manifest can't be read, no file is removed.
 - **One at a time.** A lock in the folder stops two backups from running into it at once. A second one does nothing,
   says so, records nothing and exits 75. What a run cut short leaves (a half snapshot, a half-copied file) is removed
