@@ -4,8 +4,11 @@
  * MAX_LIST_LIMIT with a `limit_clamped` warning, and the full page carries the usual `truncated` warning. A scoped
  * aggregate, which reads every match itself, still counts them all.
  *
+ * With an explicit offset a limit over 1000 is refused (400 / invalid_query): a cut page would make offset paging skip
+ * notes without a sign (`truncated` is not sent under offset).
+ *
  * RED without the fix: make clampListLimit in core/src/query-warnings.ts return `{ limit: want, warnings: [] }` and
- * the REST, search and MCP tests fail (1,005 notes come back, no warning).
+ * the REST, search, offset and MCP tests fail (1,005 notes come back, no warning, no refusal).
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -54,6 +57,18 @@ describe("list limit is capped at 1000", () => {
     const res = await get("limit=1000");
     expect(((await res.json()) as any[]).length).toBe(1000);
     expect(warnings(res).some((x) => x.code === "limit_clamped")).toBe(false);
+  });
+
+  it("REST: offset paging with a limit over 1000 is refused, not cut (a cut page would skip notes)", async () => {
+    const res = await get("limit=5000&offset=0");
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_type: "invalid_query", field: "limit" });
+    expect((await get("limit=1000&offset=1000")).status).toBe(200);
+  });
+
+  it("MCP: offset paging with a limit over 1000 is refused too", async () => {
+    const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
+    await expect(query.execute({ limit: 5000, offset: 0 })).rejects.toMatchObject({ error_type: "invalid_query", field: "limit" });
   });
 
   it("REST: a cursor walk with limit=1000000 pages 1000 at a time and reaches every note", async () => {

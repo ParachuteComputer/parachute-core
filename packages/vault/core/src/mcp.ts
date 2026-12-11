@@ -1519,7 +1519,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // before the result reaches the caller, so an out-of-scope tag name
         // never leaks via `did_you_mean`.
         // T-700 F11: one call returns at most MAX_LIST_LIMIT notes, on every branch below.
-        const pageLimit = clampListLimit(params.limit as number | undefined, "mcp");
+        const pageLimit = clampListLimit(params.limit as number | undefined, "mcp", params.offset as number | undefined);
+        if (pageLimit.refused) {
+          throw structuredError(pageLimit.refused, { error_type: "invalid_query", field: "limit", hint: 'pass limit: 1000 or less with offset, or page with cursor: ""' });
+        }
         let queryWarnings: QueryWarning[] = [...pageLimit.warnings];
         // `near_text` only does anything alongside `semantic: true` (mirrors
         // the `search_mode`-without-`search` ignored_param case above).

@@ -67,7 +67,8 @@ until repaired) included. Into a vault that has records, a merge brings held rec
 (settings, applet settings, pointers, receipts) the vault has none of; where the vault has its own (the same record,
 a second settings singleton, a path it holds) it keeps its own, unless `--include-shell`. Carried Allows
 (`parachute/allowed`) are never imported. Each record left out is in the stats' `skipped_builtins` (`path`, `kind`,
-`reason`), and the CLI summary lists it; each record set aside as held is in `held_records` and listed too. A format
+`reason`; a `--dry-run` lists them too), and the CLI summary lists it; each record set aside as held is in
+`held_records` and listed too. Only records the vault had before the import count as its own. A format
 1 or 2 export (from before schema 34) has its skills made `parachute/skill` on the way in, as the in-place upgrade
 does: a record of the old `skill` type, or of a type under it (which keeps its name and loses `skill` as a parent).
 A path-only record at `Parachute/Settings/<Name>` becomes that applet's `parachute/applet-settings`, as there.

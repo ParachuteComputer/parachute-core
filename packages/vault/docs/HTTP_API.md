@@ -480,6 +480,8 @@ Warning codes today:
 - `limit_clamped` (T-700 F11) — `limit` was over 1000, the most one list
   call returns, so the page holds up to 1000. Carries `requested` and `limit`
   (1000). A full page also carries `truncated`. Page with `cursor=` for more.
+  With `offset=`, a `limit` over 1000 is refused (`400 invalid_query`, field
+  `limit`) rather than cut. A tag-scoped MCP session sees this warning too.
   Every list branch (structured, `search=`, `semantic=true`); MCP
   `query-notes` returns the same warning.
 - `truncated` (contracts-brief V1.3) — the page came back full (`limit`
@@ -1467,7 +1469,9 @@ Query params:
     as the tiebreaker instead of `created_at`.
   - `limit=N` — default 50, at most 1000 (T-700 F11): a larger `limit`
     returns 1000 with a `limit_clamped` warning (before, `limit=1000000`
-    sent the whole vault in one response). Must be a non-negative integer;
+    sent the whole vault in one response). With `offset`, a `limit` over
+    1000 is a `400 invalid_query` instead (a cut page would make offset
+    paging skip notes); page with `cursor=`. Must be a non-negative integer;
     `limit=-1` or a non-numeric value is a `400 invalid_query` (vault#550) —
     a negative limit used to silently mean "unlimited" (SQLite semantics
     leaking through).

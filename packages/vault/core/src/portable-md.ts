@@ -79,6 +79,7 @@
 
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync, openSync, readSync, closeSync } from "fs";
 import { basename, join, relative, extname, dirname, posix, resolve as resolvePath, sep as pathSep } from "path";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
 import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
@@ -87,6 +88,7 @@ import {
   BUILTIN_TYPES,
   builtinsIn,
   BuiltinTypeLockedError,
+  type BuiltinDef,
   heldFields,
   isBuiltinType,
   isLegacyParachuteName,
@@ -3490,6 +3492,23 @@ async function importVaultReplay(
       console.warn(`[import] skipped "${relPath}": duplicate id "${id}" (kept the first file's note; this file's content is NOT imported)`);
       continue;
     }
+    // T-700 F5: a merge into a vault with records keeps the vault's own shell records. One the vault has its own of
+    // is left out here, before `seenNotes` (so no later pass adds its links or files to anything) and before the
+    // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
+    // vault's own: it goes on to be held, as any built-in clash is.
+    if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
+      const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
+      if (own) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `${own}; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
+        });
+        continue;
+      }
+    }
     seenNotes.set(id, portable);
 
     if (opts.dryRun) {
@@ -3503,18 +3522,6 @@ async function importVaultReplay(
     // seenNotes drops repeated ids), so skip the lookup (T-318: it is one of the
     // per-note costs that kept a 2,700-note import over cloud's limits).
     const existing = opts.blowAway ? null : await store.getNote(id);
-    // A shell record this import would write as itself (not one it already set aside as held).
-    const ownShellKept = keepOwnShell && shellDef !== undefined && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held");
-    if (ownShellKept && existing) {
-      stats.skipped_builtins?.push({
-        id,
-        path,
-        kind: shellDef!.type,
-        types: importedTypes,
-        reason: `this vault already has this ${shellDef!.type} record; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
-      });
-      continue;
-    }
     const writeNoteToStore = async (
       finalTypes: string[] | undefined,
       finalTags: string[] | undefined,
@@ -3571,18 +3578,6 @@ async function importVaultReplay(
     try {
       await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
-      // A shell record that clashes with the vault's own (a second singleton, a unique value or a path it holds) on a merge
-      // into a vault with records: the vault keeps its own; the import's copy is reported, not held (T-700 F5).
-      if (err && (err.name === "BuiltinRecordError" || err.code === "PATH_CONFLICT") && ownShellKept) {
-        stats.skipped_builtins?.push({
-          id,
-          path,
-          kind: shellDef!.type,
-          types: importedTypes,
-          reason: `clashes with this vault's own ${shellDef!.type}: ${err.message || String(err)}; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
-        });
-        continue;
-      }
       // Singleton / unique / pinned conflict on an imported built-in -> hold whole as `parachute/held` (§2.7).
       if (err && err.name === "BuiltinRecordError" && nonHeldBuiltins.length > 0) {
         const why = err.message || String(err);
@@ -3909,6 +3904,38 @@ function exportVaultIdOf(source: ImportSource): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Why a shell record from an import clashes with a record the vault had before the import, or null when it doesn't
+ * (T-700 F5): the vault holds the same record, the record's path, the type's one record (a singleton), or a unique
+ * value of it. Records this import wrote (`seen`) don't count: they are not the vault's own.
+ */
+function vaultOwnShellClash(
+  db: Database,
+  def: BuiltinDef,
+  rec: { id: string; path: string | undefined; extension: string; metadata: Record<string, unknown> | undefined },
+  seen: ReadonlyMap<string, unknown>,
+): string | null {
+  const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id));
+  if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
+  if (rec.path) {
+    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? COLLATE NOCASE AND extension = ?").all(rec.path, rec.extension) as { id: string; path: string | null }[]);
+    if (holder) return `the vault's record ${holder.id} already holds the path "${holder.path}"`;
+  }
+  const ofType = (extra = "", ...args: SQLQueryBindings[]) =>
+    db.prepare(`SELECT n.id, n.path FROM record_types rt JOIN notes n ON n.id = rt.note_id WHERE rt.type_name = ?${extra}`).all(def.type, ...args) as { id: string; path: string | null }[];
+  if (def.singleton) {
+    const one = own(ofType());
+    if (one) return `this vault has its own ${def.type} ("${one.path ?? one.id}"), and a vault holds one`;
+  }
+  for (const [field, spec] of Object.entries(def.fields)) {
+    const value = rec.metadata?.[field];
+    if (!(spec as { unique?: boolean }).unique || value === undefined || value === null || typeof value === "object") continue;
+    const taken = own(ofType(" AND json_extract(n.metadata, ?) = ?", `$.${field}`, value as SQLQueryBindings));
+    if (taken) return `the vault's ${def.type} "${taken.path ?? taken.id}" already has ${field} ${JSON.stringify(value)}`;
+  }
+  return null;
 }
 
 /**

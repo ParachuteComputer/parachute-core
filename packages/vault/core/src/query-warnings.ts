@@ -222,23 +222,11 @@ export function ignoredParamWarning(param: string, reason: string): QueryWarning
 }
 
 /**
- * `truncated` warning (vault contracts-brief V1.3) — a structured, non-
- * cursor list query returned exactly `limit` rows with no watermark to page
- * from. That's ambiguous on its own: it might be the whole result set
- * (coincidence), or there might be more rows silently cut off. Combined
- * with the engine's default order (`created_at ASC` — oldest first,
- * core/src/notes.ts) this is the concrete failure mode: a bare `GET
- * /api/notes` on a >limit-note vault returns the OLDEST rows with zero
- * signal that the NEWEST ones didn't make it. `?cursor=` (bootstrap or
- * watermark) sidesteps this entirely — the warning only fires in its
- * absence. Explicit `offset` is also exempt (vault#601): offset-paging is
- * deliberate pagination, not an accidental full default page.
- */
-/**
  * The most notes one list call returns (T-700 F11). A larger `limit` on REST `GET /notes` or MCP `query-notes` is
  * cut to this, with a `limit_clamped` warning saying so; before, `limit=1000000` sent a whole 50,000-note vault
- * (75 MB) in one response. Page past it with a cursor. Code that needs every match (a scoped aggregate) calls the
- * store directly and is not cut.
+ * (75 MB) in one response. Page past it with a cursor. With an explicit offset a larger limit is refused instead
+ * (`refused`), since a cut page would make offset paging skip notes. Code that needs every match (a scoped aggregate)
+ * calls the store directly and is not cut.
  */
 export const MAX_LIST_LIMIT = 1000;
 
@@ -247,10 +235,20 @@ export const MAX_LIST_LIMIT = 1000;
 export function clampListLimit(
   requested: number | undefined,
   channel: "rest" | "mcp" = "rest",
+  offset?: number,
   fallback = 50,
-): { limit: number; warnings: QueryWarning[] } {
+): { limit: number; warnings: QueryWarning[]; refused?: string } {
   const want = requested ?? fallback;
   if (!(want > MAX_LIST_LIMIT)) return { limit: want, warnings: [] };
+  // Paging by offset with a page over the cap would skip rows unseen: a page of 1000 reads as "the last page" (shorter
+  // than the limit asked), or the next offset jumps past rows never returned. So that combination is refused.
+  if (offset !== undefined) {
+    return {
+      limit: MAX_LIST_LIMIT,
+      warnings: [],
+      refused: `limit ${want} is over the most one call returns, ${MAX_LIST_LIMIT}; with offset paging that would skip notes. Pass limit ${MAX_LIST_LIMIT} or less, or page with ${channel === "mcp" ? 'cursor: ""' : "?cursor="}.`,
+    };
+  }
   const pageHint = channel === "mcp" ? `pass cursor: "" to page` : "pass ?cursor= to page";
   return {
     limit: MAX_LIST_LIMIT,
@@ -263,6 +261,19 @@ export function clampListLimit(
   };
 }
 
+/**
+ * `truncated` warning (vault contracts-brief V1.3) — a structured, non-
+ * cursor list query returned exactly `limit` rows with no watermark to page
+ * from. That's ambiguous on its own: it might be the whole result set
+ * (coincidence), or there might be more rows silently cut off. Combined
+ * with the engine's default order (`created_at ASC` — oldest first,
+ * core/src/notes.ts) this is the concrete failure mode: a bare `GET
+ * /api/notes` on a >limit-note vault returns the OLDEST rows with zero
+ * signal that the NEWEST ones didn't make it. `?cursor=` (bootstrap or
+ * watermark) sidesteps this entirely — the warning only fires in its
+ * absence. Explicit `offset` is also exempt (vault#601): offset-paging is
+ * deliberate pagination, not an accidental full default page.
+ */
 export function truncatedResultsWarning(
   limit: number,
   channel: "rest" | "mcp" = "rest",

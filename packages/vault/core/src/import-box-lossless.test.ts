@@ -136,6 +136,46 @@ describe("merge into a vault that has records", () => {
     for (const id of [ids.held, ids.pointer, ids.appletSettings, ids.skill, ids.subSkill, ids.plain]) expect(await store.getNote(id)).not.toBeNull();
   });
 
+  it("a record the vault kept its own of takes nothing along: its links don't land, and the import finishes", async () => {
+    writeLegacyExport();
+    // The export's settings (another id than the vault's) links to a note of the export.
+    write(
+      "Parachute/Settings.md",
+      `---\nid: ${ids.settings}\npath: Parachute/Settings\ntags:\n  - parachute-settings\nmetadata:\n  parachute:\n    theme: dusk\nlinks:\n  - target: ${ids.plain}\n    relationship: cites\n---\n`,
+    );
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { path: "Settings home", types: ["parachute/settings"], metadata: { theme: "noon" }, skillAuthority: "caller-may", standing });
+    const stats = await importPortableVault(store, { inDir: dir });
+    expect(stats.skipped_builtins?.map((b) => b.kind)).toEqual(["parachute/settings"]);
+    expect(stats.skipped_builtins?.[0]!.reason).toContain("has its own parachute/settings");
+    expect(await store.getNote(ids.settings)).toBeNull();
+    expect((store.db.prepare("SELECT COUNT(*) AS n FROM links WHERE source_id = ?").get(ids.settings) as { n: number }).n).toBe(0);
+    expect(await store.getNote(ids.plain)).not.toBeNull();
+  });
+
+  it("a dry run lists what the real run will leave out", async () => {
+    writeLegacyExport();
+    const store = freshStore();
+    await importPortableVault(store, { inDir: dir });
+    const dry = await importPortableVault(store, { inDir: dir, dryRun: true });
+    const real = await importPortableVault(store, { inDir: dir });
+    expect(dry.skipped_builtins?.map((b) => b.path).sort()).toEqual(real.skipped_builtins!.map((b) => b.path).sort());
+    expect(dry.skipped_builtins?.length).toBe(4);
+  });
+
+  it("two settings records in one export into a vault with other records: neither is dropped as the vault's own", async () => {
+    writeLegacyExport();
+    write("Parachute/Settings2.md", `---\nid: 01JF5SETT1NGS0000000000002\npath: Parachute/Settings2\ntags:\n  - parachute-settings\nmetadata:\n  parachute:\n    theme: dawn\n---\n`);
+    const store = freshStore();
+    await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
+    const stats = await importPortableVault(store, { inDir: dir });
+    // The second clashes only with a record this import wrote, which is not the vault's own.
+    expect(stats.skipped_builtins).toEqual([]);
+    const kept = [ids.settings, "01JF5SETT1NGS0000000000002"].map((id) => store.db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id) !== null);
+    expect(kept).toEqual([true, true]);
+  });
+
   it("includeShell imports the export's shell records over the vault's own", async () => {
     writeLegacyExport();
     const store = freshStore();

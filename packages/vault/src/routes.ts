@@ -1500,7 +1500,15 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   if (limitParsed.error) return { hasSearch, hasNear, hasCursor, error: limitParsed.error };
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
-  const pageLimit = clampListLimit(limitParsed.value);
+  const pageLimit = clampListLimit(limitParsed.value, "rest", offsetParsed.value);
+  if (pageLimit.refused) {
+    return {
+      hasSearch,
+      hasNear,
+      hasCursor,
+      error: json({ error: pageLimit.refused, error_type: "invalid_query", code: "INVALID_QUERY", field: "limit", got: limitParsed.value, hint: "pass limit=1000 or less with offset, or page with ?cursor=" }, 400),
+    };
+  }
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const pathVal = parseQuery(url, "path") ?? undefined;
