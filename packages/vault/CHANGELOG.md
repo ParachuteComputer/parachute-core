@@ -6,6 +6,36 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-655 Phase 2: schema 35, one links table)
+- **Schema 35: every link is one row, whatever became of it.** `links`, `unresolved_wikilinks` and
+  `ambiguous_wikilinks` are one `links` table keyed by (source, via, relationship, words), with a `state`
+  (`bound`, `missing`, `ambiguous`, `orphaned`, `external`). A link no longer loses its metadata, its words or its
+  writer when its target appears, collides or goes. The v34 → v35 migration is lossless (checked on a real schema 34
+  vault) and runs on first open; a 0.9 program before this one refuses a vault at 35.
+- **A deleted record's links wait for it.** Links into a deleted record become `orphaned` and heal when it is
+  restored, or when another record matches their words. Its own links ride on its delete version and come back with
+  a restore.
+- **`include_links` is grouped.** `true` on one record answers `{out, in}` groups of
+  `{relationship, via, count, items}` (5 items, counts to 100, 12 groups each way); on a list page, 5 links each way.
+  An object `{direction, relationship?, via?, limit?, offset?, context?}` reads one page; `limit: 0` gives counts.
+  The flat list of hydrated links (a record with a million backlinks returned a million) is gone. Replies are in the
+  reader's view: hidden far ends and types are left out.
+- **Links out of the vault.** `[label](https://…)` and `<https://…>` in a body, a URI in an undeclared field, and
+  `links.add {href, label?}` are kept as external links: never broken, never healed, never flagged by doctor.
+  `GET /api/notes?href=<uri>` (and `query-notes {href}`) finds the records linking out to one.
+- **Link writes.** `links.remove` removes a link wherever it lives (body, field or direct); `links.point
+  [{words, target}]` says which record a `[[words]]` link means; a `links.add` that names a reference field is
+  refused (`link_is_field`) with the call that writes the field. A tag-scoped key's links heal only onto records its
+  view can see, across restarts.
+- **Merging relationship names.** `manage-types {action: "merge", kind: "relationship", reverse?}` and
+  `POST /api/tags/merge {kind: "relationship"}` (admin, unscoped).
+- **doctor.** `frozen_links`: a narrow key's waiting links whose view can no longer be placed. `near_names` covers
+  relationship names, with the merge as its remedy.
+- **Portable Markdown Format 4** is the export default: a record's direct links are a `parachute.links` map
+  (relationship → `"[[file|Title]]"` or `{link, metadata?, scope?}` or `{href, label?, metadata?}`), and the export
+  carries the vault's id; a link's `scope` is kept only on import into the same vault. Formats 1-3 are still written
+  with `--format` and read forever.
+
 ### Fixed (T-684 Phase 0: attachments; no schema change)
 - **A tag-scoped key could read a hidden note's file.** It attached the file's storage path to a note it could see,
   and `GET /api/storage/<path>` then served the bytes, since one owning note was visible. A scoped (or skills-pinned)

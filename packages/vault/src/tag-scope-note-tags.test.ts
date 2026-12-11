@@ -175,9 +175,9 @@ describe("vault#568 — REST door: a note's own .tags is filtered to the in-scop
 
   test("include_links — a SURVIVING in-scope neighbour's summary.tags is scrubbed (the second door on the same field)", async () => {
     const store = seedVault("v");
-    // Neighbour is IN scope via `mine`, so `filterHydratedLinksByTagScope`
-    // keeps the link — but the neighbour is itself co-tagged, so its
-    // NoteSummary.tags carried the out-of-scope name.
+    // Neighbour is IN scope via `mine`, so the link is kept — but the
+    // neighbour is itself co-tagged, so its out-of-scope name must not ride
+    // along on the item.
     const neighbour = await store.createNote("neighbour", {
       path: "Neighbour",
       tags: ["mine", OUT_OF_SCOPE],

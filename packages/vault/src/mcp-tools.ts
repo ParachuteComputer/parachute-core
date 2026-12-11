@@ -48,8 +48,6 @@ import {
   scopedCountFilterWithSkillsPin,
   doctorNoteTagsPredicate,
   doctorScopeWithSkillsPin,
-  filterHydratedLinksByTagScope,
-  filterHydratedLinksByVisibility,
   noteVisibleWithSkillsPin,
   noteWithinTagScope,
   tagScopeVisibility,
@@ -728,9 +726,9 @@ function applyTagScopeWrappers(
 
   // Apply every scope scrub a returned note needs, in one place:
   //
-  //  1. hydrated `links` (present when the caller set `include_links`) — drop
-  //     out-of-scope NEIGHBOR summaries (id/path/tags) and scrub the
-  //     surviving summaries' own `.tags`; symmetric with REST.
+  //  1. `links` (present when the caller set `include_links`) need nothing
+  //     here: since T-655 the grouped read takes this key's view and leaves
+  //     out hidden far ends and the types it may not see (core link-reads.ts).
   //  2. `validation_status` (vault#555 auth review) — a note the caller can
   //     see may ALSO carry an out-of-scope co-tag whose schema would
   //     otherwise leak (field name / type / enum values, the #560 class).
@@ -746,16 +744,12 @@ function applyTagScopeWrappers(
   // `await getAllowed()` (which populates the holder) before `orig(params)`
   // and before this scrub runs. So by the time we read `holder.value` it is
   // the resolved allowlist, never the initial `null`. The `?? null` fallback
-  // is the unscoped/holder-absent path; `filterHydratedLinksByTagScope` then
-  // keys off `rawTags` (non-null here) for the actual scope check.
+  // is the unscoped/holder-absent path.
   const scrubNoteForScope = (n: any): any => {
     // 0.9.2: a near_name warning on a new type names an existing type; keep it only when that type is in scope.
     if (scoped && n && Array.isArray(n.warnings)) {
       const allowed = allowedHolder?.value ?? null;
       n.warnings = n.warnings.filter((w: any) => w?.code !== "near_name" || w?.kind !== "type" || (allowed !== null && allowed.has(w.nearest)));
-    }
-    if (n && Array.isArray(n.links)) {
-      n.links = filterHydratedLinksByVisibility(store.db, n.links, allowedHolder?.value ?? null, rawTags, skillsPin);
     }
     if (scoped && n && n.validation_status) {
       const scrubbed = scrubValidationStatusByScope(n.validation_status, allowedHolder?.value ?? null, rawTags);
@@ -1230,10 +1224,8 @@ function applyTagScopeWrappers(
     }
     // vault#568 — scrub the echoed note(s). Without this a no-op update-note
     // is a one-call bypass of the read-path `.tags` scrub. Also closes two
-    // pre-existing parity gaps on this tool: the echoed hydrated `links`
-    // (REST's PATCH already scrubbed them at the `filterHydratedLinksByTagScope`
-    // call; MCP did not) and `validation_status` (#555 wired the scrub to the
-    // read paths only).
+    // pre-existing parity gap on this tool: `validation_status` (#555 wired
+    // the scrub to the read paths only).
     return scrubWriteResult(await orig(params));
   });
 

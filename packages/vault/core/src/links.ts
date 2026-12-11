@@ -282,8 +282,8 @@ function hydrateLinks(db: Database, links: Link[]): HydratedLink[] {
 }
 
 /**
- * Batch variant of `getLinksHydrated` for the `include_links` enrichment
- * loops (MCP query-notes list path, REST GET /api/notes): hydrates links for
+ * Batch variant of `getLinksHydrated`, for REST `?format=graph` (since
+ * T-655 `include_links` reads through link-reads.ts): hydrates links for
  * a whole PAGE of notes in a constant number of queries — two indexed
  * IN-list scans over `links` per chunk, one summary fetch, one batched tag
  * lookup — instead of (1 link query + 1 summary query + N tag queries) per

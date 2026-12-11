@@ -97,8 +97,6 @@ import {
   buildNoteVisibility,
   doctorNoteTagsPredicate,
   doctorScopeWithSkillsPin,
-  filterHydratedLinksByTagScope,
-  filterHydratedLinksByVisibility,
   filterNotesByTagScope,
   filterNotesByVisibility,
   noteVisibleWithSkillsPin,
