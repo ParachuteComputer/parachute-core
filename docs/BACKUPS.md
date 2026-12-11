@@ -61,6 +61,9 @@ the home's own disk.
 - **Released and missing.** An audio file the vault deleted after transcription counts as released. A file the
   database names but the disk doesn't have counts as missing (`files_missing` in last-backup.json). The backup still
   succeeds in both cases, and when a file is deleted while the backup runs.
+- **Unreadable.** A file or folder in the home the backup can't read (its permissions) doesn't stop the backup: the
+  snapshot is made without it, its manifest lists it under `unreadable`, and the run is recorded as failed, naming it,
+  until the permissions are fixed.
 - **Room first.** Before anything is written the backup checks free space. If there isn't enough it fails, says how much
   it needs, and removes nothing.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an

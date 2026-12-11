@@ -256,17 +256,45 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(readdirSync(join(h.dir, "files")).filter((n) => n.startsWith("."))).toEqual([]);
   });
 
-  test.skipIf(process.getuid?.() === 0)("a file the backup can't read fails the run; it is not left out quietly", () => {
+  test.skipIf(process.getuid?.() === 0)("a file or folder the backup can't read: the snapshot is made without it, named, and the run fails", () => {
     const h = makeHome();
     const env = join(h.home, "vault", ".env");
+    const locked = join(h.home, "hub", "state");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "x.json"), "{}");
     chmodSync(env, 0o000);
+    chmodSync(locked, 0o000);
     try {
       const r = runBackup(h.home, { now: day(0), env: h.env });
-      expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("EACCES") });
-      expect(listSnapshots(h.dir)).toEqual([]);
+      expect(r.result, JSON.stringify(r)).toBe("failed");
+      expect(r.error).toContain("can't be read");
+      expect(r.error).toContain("vault/.env");
+      expect(r.last_ok_at).toBeUndefined();
+      const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
+      expect(m.unreadable).toEqual(["hub/state/", "vault/.env"].sort());
+      expect(m.files["hub.db"]).toBeString(); // the rest is backed up
+      expect(backupHealth(h.home, h.env, day(0)).status).toBe("failed");
     } finally {
       chmodSync(env, 0o600);
+      chmodSync(locked, 0o700);
     }
+  });
+
+  test("a database a crash left mid-write (a hot journal) is recovered and copied", () => {
+    const h = makeHome();
+    const db = join(h.home, "hub.db");
+    const crash = Bun.spawnSync([process.execPath, "-e", `
+      const { Database } = require("bun:sqlite");
+      const db = new Database(process.argv[1]);
+      db.exec("PRAGMA journal_mode = DELETE; PRAGMA cache_size = 1; BEGIN; INSERT INTO users SELECT 'x', randomblob(5000) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) SELECT x FROM c)");
+      process.kill(process.pid, "SIGKILL");`, db]);
+    expect(crash.signalCode).toBe("SIGKILL");
+    expect(existsSync(`${db}-journal`)).toBe(true);
+    const r = runBackup(h.home, { now: day(0), env: h.env });
+    expect(r.result, r.error).toBe("ok");
+    const copy = new Database(join(h.dir, "snapshots", r.snapshot!, "home", "hub.db"), { readonly: true });
+    expect(copy.query("SELECT count(*) AS n FROM users").get()).toEqual({ n: 1 }); // the half write rolled back
+    copy.close();
   });
 
   test("leftovers of a run cut short (.incoming copy, .tmp files, .partial snapshot) are removed by the next", () => {

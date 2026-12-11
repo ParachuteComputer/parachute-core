@@ -32,6 +32,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
   closeSync,
   constants as fsc,
@@ -298,6 +299,8 @@ export interface Manifest {
   schemas: Record<string, number | null>;
   /** Databases in the home other than hub.db and the vaults', left out (a live database is copied by VACUUM INTO only). */
   left_out?: string[];
+  /** Files (and folders, ending in /) of the home that couldn't be read, so this snapshot lacks them; the run failed. */
+  unreadable?: string[];
   vaults: Record<
     string,
     {
@@ -350,18 +353,27 @@ function copyOnce(src: string, dest: string): void {
 }
 
 /**
- * copyOnce, or false when the source went away since it was listed (a file deleted while the backup runs). Any other
- * error (a source that can't be read, a folder that can't be written) fails the run: a backup that silently lacks a
- * file it could see is worse than one that says it failed.
+ * copyOnce. "gone": the source went away since it was listed (deleted while the backup runs). "unreadable": the source
+ * can't be read; the snapshot is still made (one bad file must not stop every backup of the home) and the run ends
+ * failed, naming it, since a backup that silently lacks a file it could see is worse than one that says it failed.
+ * Anything else (the backup folder can't be written) fails the run at once.
  */
-function copyIfThere(src: string, dest: string): boolean {
+function copyIfThere(src: string, dest: string): "copied" | "gone" | "unreadable" {
   try {
     copyOnce(src, dest);
-    return true;
+    return "copied";
   } catch (err) {
     rmSync(dest, { force: true });
-    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(src)) return false;
-    throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && !existsSync(src)) return "gone";
+    if (code === "EACCES" || code === "EPERM") {
+      try {
+        accessSync(src, fsc.R_OK);
+      } catch {
+        return "unreadable"; // the source: the run goes on and fails at the end, naming it
+      }
+    }
+    throw err; // the backup folder can't be written, or worse: the run fails now
   }
 }
 
@@ -381,10 +393,17 @@ function vacuumInto(src: string, dest: string): void {
   };
   try {
     copy({ readonly: true });
-  } catch {
-    // A database left mid-write by a crash (a hot journal) can only be opened by a connection that may recover it.
+  } catch (err) {
+    // A database left mid-write by a crash (a hot journal: SQLITE_READONLY_ROLLBACK) can only be opened by a connection that
+    // may recover it. Any other error (busy, a full disk, a broken file) is the error.
+    const why = `${(err as { code?: string }).code ?? ""} ${err instanceof Error ? err.message : ""}`;
+    if (!/SQLITE_READONLY_(ROLLBACK|RECOVERY|CANTINIT)/.test(why)) throw err;
     rmSync(dest, { force: true });
-    copy({ readwrite: true, create: false });
+    try {
+      copy({ readwrite: true, create: false });
+    } catch {
+      throw err;
+    }
   }
   chmodSync(dest, FILE_MODE);
 }
@@ -432,15 +451,17 @@ const isSidecar = (name: string) => /\.(db-wal|db-shm|db-journal|sqlite-wal|sqli
 
 /**
  * Every regular file under `dir` (relative paths), skipping what `skip(rel, isDir)` says, a skipped folder with all it
- * holds. Symlinks are not followed.
+ * holds. A folder that can't be read goes to `unreadable`. Symlinks are not followed.
  */
-function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false): string[] {
+function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean = () => false, unreadable?: (rel: string) => void): string[] {
   const out: string[] = [];
   const walk = (rel: string) => {
     let names: string[] = [];
     try {
       names = readdirSync(join(dir, rel)).sort();
-    } catch {
+    } catch (err) {
+      // A folder removed since it was listed is nothing; one that can't be read is reported (when asked), not skipped.
+      if (rel && unreadable && (err as NodeJS.ErrnoException).code !== "ENOENT") unreadable(rel);
       return;
     }
     for (const n of names) {
@@ -457,8 +478,8 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
 }
 
 /** The home's files the snapshot copies as they are (see HOME_SKIP_TOP), and the databases it leaves out. */
-function homeFiles(home: string, env: NodeJS.ProcessEnv): { copy: string[]; leftOut: string[] } {
-  const vaults = new Set(homeVaults(home));
+function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: string[], unreadable: string[]): { copy: string[]; leftOut: string[] } {
+  const vaults = new Set(vaultList);
   const realHome = real(resolve(home));
   const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
   const sharedAssets = shared ? real(resolve(shared)) : undefined;
@@ -479,7 +500,7 @@ function homeFiles(home: string, env: NodeJS.ProcessEnv): { copy: string[]; left
       return true;
     }
     return false;
-  });
+  }, (rel) => unreadable.push(`${rel}/`));
   return { copy, leftOut };
 }
 
@@ -535,6 +556,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
   let lock: Database | undefined;
   let partial: string | undefined;
   let busy = false;
+  let refused = false;
   try {
     if (s.dirProblem) throw new BackupError(s.dirProblem);
     if (!existsSync(join(home, "hub.db")) && homeVaults(home).length === 0) throw new BackupError(`${home} has no hub.db and no vault: nothing to back up`);
@@ -560,7 +582,13 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       if (have < need * 1.1 + 50e6) throw new BackupError(`not enough room in ${s.dir}: ${what} needs ${mb(need)} and the disk has ${mb(have)} free. Nothing was removed.`);
     };
 
-    if (!existsSync(join(s.dir, OWNER_FILE))) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
+    // One home per folder, checked again now the lock is held: another home's first run may have claimed it since.
+    const owner = (readJson(join(s.dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
+    if (owner === undefined) writeJsonAtomic(join(s.dir, OWNER_FILE), { home: real(resolve(home)) });
+    else if (owner !== real(resolve(home))) {
+      refused = true;
+      throw new BackupError(`the backup folder ${s.dir} holds the backups of another home (${String(owner)}); set backup.dir (env ${ENV.dir}) to a folder of this home's own`);
+    }
 
     // A run cut short (a crash, a full disk, serve stopping) leaves a .partial-* folder, a files/.incoming-* copy and
     // *.tmp files: the lock says none is running now.
@@ -575,7 +603,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const vaults = homeVaults(home);
     const dbs = [...(existsSync(join(home, "hub.db")) ? ["hub.db"] : []), ...vaults.map((v) => join("vault", "data", v, "vault.db"))];
     const sizeOf = (p: string) => statSync(p, { throwIfNoEntry: false })?.size ?? 0;
-    const { copy: small, leftOut } = homeFiles(home, env);
+    const unreadable: string[] = [];
+    const { copy: small, leftOut } = homeFiles(home, env, vaults, unreadable);
     roomFor(
       dbs.reduce((n, rel) => n + sizeOf(join(home, rel)) + sizeOf(join(home, `${rel}-wal`)), 0) + small.reduce((n, rel) => n + sizeOf(join(home, rel)), 0),
       "the databases and settings",
@@ -599,7 +628,9 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     for (const rel of small) {
       const to = join(snapHome, rel);
       mkdir(dirname(to));
-      if (!copyIfThere(join(home, rel), to)) continue; // removed since the listing
+      const got = copyIfThere(join(home, rel), to);
+      if (got === "unreadable") unreadable.push(rel);
+      if (got !== "copied") continue; // removed since the listing, or unreadable
       manifest.files[rel] = sha256File(to);
     }
 
@@ -646,8 +677,13 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     try {
       for (const p of plan) {
         const tmp = join(s.dir, "files", `.incoming-${process.pid}`);
-        if (!copyIfThere(p.src, tmp)) {
-          manifest.vaults[p.vault]!.missing.push(p.path); // deleted (or made unreadable) while the backup ran
+        const got = copyIfThere(p.src, tmp);
+        if (got === "unreadable") {
+          unreadable.push(join("vault", "data", p.vault, "assets", p.path));
+          continue;
+        }
+        if (got === "gone") {
+          manifest.vaults[p.vault]!.missing.push(p.path); // deleted while the backup ran
           result.files_missing++;
           continue;
         }
@@ -665,6 +701,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       writeJsonAtomic(indexPath, index);
     }
 
+    if (unreadable.length) manifest.unreadable = unreadable;
     writeJsonAtomic(join(partial, "manifest.json"), manifest);
     result.bytes += filesUnder(partial).reduce((n, f) => n + statSync(join(partial!, f)).size, 0);
     const final = join(s.dir, "snapshots", name);
@@ -693,6 +730,10 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       result.post_hook = { exit_code: hook.exitCode, ...(timedOut ? { error: `stopped after ${HOOK_TIMEOUT_MS / 3_600_000} h` } : {}) };
       if (hook.exitCode !== 0) throw new BackupError(`the snapshot was made (${name}), but backup.post_hook ${timedOut ? `did not finish within ${HOOK_TIMEOUT_MS / 3_600_000} h` : `exited ${hook.exitCode}`}`);
     }
+    if (unreadable.length) {
+      const shown = unreadable.slice(0, 5).join(", ") + (unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : "");
+      throw new BackupError(`the snapshot was made (${name}) without ${unreadable.length} that can't be read (${shown}): fix their permissions`);
+    }
     result.result = "ok";
     result.last_ok_at = started;
   } catch (err) {
@@ -701,7 +742,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
   } finally {
     result.same_disk = sameDisk(home, s.dir);
     result.finished_at = new Date().toISOString();
-    if (!busy) writeLast(home, s.dirProblem ? undefined : s.dir, result);
+    if (!busy) writeLast(home, s.dirProblem || refused ? undefined : s.dir, result);
     lock?.close();
   }
   return result;

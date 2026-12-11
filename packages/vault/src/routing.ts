@@ -74,7 +74,7 @@ import {
   extractApiKey,
   type AuthResult,
 } from "./auth.ts";
-import { hasScope, hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, scopeForMethod, verbForMethod } from "./scopes.ts";
+import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, scopeForMethod, verbForMethod } from "./scopes.ts";
 import { getSharedEmbeddingProvider, getVaultStore } from "./vault-store.ts";
 import { resolveEmbeddingCapability } from "./embedding/capability.ts";
 import { handleScopedMcp } from "./mcp-http.ts";
@@ -502,7 +502,7 @@ export async function route(
     }
     // The home's backup (T-700 F6, §5.5): its status and last run, for an admin (of any vault, as at
     // /vault/<name>/api/health), never a reader. Never the folder's path.
-    const admin = hasScope(auth.scopes, SCOPE_ADMIN) || listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
+    const admin = auth.scopes.includes(SCOPE_ADMIN) || listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
     const backup = admin ? backupHealthForHttp() : null;
     return Response.json({ status: "ok", vaults: listVaults(), embeddings, ...(backup ? { backup } : {}) });
   }
