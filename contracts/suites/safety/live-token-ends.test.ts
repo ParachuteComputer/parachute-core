@@ -57,12 +57,13 @@ describe("a live socket stops when its token stops", () => {
     await note(`${TAG}/before-exp.md`, "before exp", [TAG]);
     await ws.waitFor((f) => f.type === "upsert" && f.note.content === "before exp", "the write before exp");
 
-    // Write just after exp: the frame must not go out. (Written later, the 10 s check could close the socket first and
-    // hide a missing check before each frame; this leaves it a ~1% window.)
+    // Write just after exp: the frame must not go out.
     await Bun.sleep(short.exp - Date.now() + 150);
     await note(`${TAG}/after-exp.md`, "after exp", [TAG]);
     const closed = await Promise.race([ws.closed, Bun.sleep(15_000).then(() => ({ code: 0, reason: "still open" }))]);
-    expect({ closed: closed.code, upserts: upserts(ws) }).toEqual({ closed: 4401, upserts: ["before exp"] });
+    // The reason pins which check closed it: the one before each frame, not the 10 s one (which says "token no longer
+    // valid"), so a missing per-frame check can't hide behind a check that happened to run in between.
+    expect({ closed: closed.code, reason: closed.reason, upserts: upserts(ws) }).toEqual({ closed: 4401, reason: "token expired", upserts: ["before exp"] });
   }, 40_000);
 
   test("revoked at the hub: closed 4401 within the revocation window, no frame after, and REST refuses it too", async () => {

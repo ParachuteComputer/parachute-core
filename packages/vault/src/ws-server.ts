@@ -252,11 +252,12 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     ws: ServerWebSocket<SubscribeWsData>,
     token: string,
     auth: { error: Response } | AuthResult,
-    failReason: string,
+    source: "re-auth" | "recheck",
   ): void {
+    const reauth = source === "re-auth";
     const { vaultName, grantedScopes, grantedTagScope, grantedSkillsPin } = ws.data;
     if ("error" in auth) {
-      closeWs(ws, closeCodeForAuthError(auth.error), failReason);
+      closeWs(ws, closeCodeForAuthError(auth.error), reauth ? "re-auth failed" : "token no longer valid");
       return;
     }
     if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
@@ -264,16 +265,16 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       return;
     }
     if (vaultVerbRank(auth.scopes, vaultName) > vaultVerbRank(grantedScopes, vaultName)) {
-      closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth widens scope");
+      closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth widens scope" : "scope changed");
       return;
     }
     if (!sameTagScope(auth.scoped_tags, grantedTagScope)) {
-      closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes tag scope");
+      closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth changes tag scope" : "tag scope changed");
       return;
     }
     // The same for the skills pin: a subscription opened unpinned (or under another pin) must not keep streaming skills.
     if ((auth.skills_pin ?? null) !== (grantedSkillsPin ?? null)) {
-      closeWs(ws, WS_CLOSE.FORBIDDEN, "re-auth changes skills pin");
+      closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth changes skills pin" : "skills pin changed");
       return;
     }
     ws.data.grantedScopes = auth.scopes;
@@ -327,7 +328,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
           }
           // Closed meanwhile, or the client re-authed with a newer token: this answer is about a token it no longer holds.
           if (ws.data.handle === null || ws.data.token !== token) return;
-          holdTo(ws, token, auth, "token no longer valid");
+          holdTo(ws, token, auth, "recheck");
         }),
       );
     } finally {
@@ -454,6 +455,8 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     ws.data.handle = handle;
     ensureRevalidating();
 
+    // The snapshot was built after awaits: a token that ran out meanwhile gets none of it.
+    if (closeIfExpired(ws)) return;
     for (const frame of frames) if (!wsSink.sendRaw(frame)) break;
   }
 
@@ -473,7 +476,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     const seq = (ws.data.reauths = (ws.data.reauths ?? 0) + 1);
     const auth = await authenticateToken(vaultName, rawQuery, token, vaultConfig);
     if (ws.data.handle === null || ws.data.reauths !== seq) return; // closed, or a later re-auth came, while this ran
-    holdTo(ws, token, auth, "re-auth failed");
+    holdTo(ws, token, auth, "re-auth");
   }
 
   function tryUpgrade(req: Request, server: Server<SubscribeWsData>, path: string): WsUpgradeVerdict {
