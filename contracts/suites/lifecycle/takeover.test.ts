@@ -13,7 +13,7 @@
 // parachute-vault.service (a box can have both unit files), and a stock home made by those old programs. The
 // takeover must pause only the units that are active or enabled.
 //
-// The stock home's vaults are at schema 32 and this core's is 34 (T-643), so opening the home migrates them, and an
+// The stock home's vaults are at schema 32 and this core's is 35 (T-643, T-655), so opening the home migrates them, and an
 // older engine refuses a migrated vault: the takeover reports the migration, and going back is restoring the backup
 // ("restore-backup"; T-643 spec §8.4: "This ends 'going back … is code-only' … Backup first; restore is the way
 // back"). So the rollback here exports every note changed under core, then puts the backup back. The code-only
@@ -208,10 +208,10 @@ describe("takeover", () => {
     for (const h of rep.running as any[]) expect(h.unit).toBe(HUB_UNIT);
     expect(rep.vaults).toEqual([{ name: s.vaultName, notes: noteCount, schema: vaultSchema }]);
     expect(rep.hub_schema).toBe(hubSchema);
-    // The stock vault is below core's schema (32 < 34, T-643): opening it migrates the vault, not the hub, and an older
+    // The stock vault is below core's schema (32 < 35, T-643, T-655): opening it migrates the vault, not the hub, and an older
     // engine can't open it after, so going back is restoring the backup.
-    expect(vaultSchema).toBeLessThan(34);
-    expect(rep.migrations).toEqual([`vault ${s.vaultName}: schema ${vaultSchema} → 34`]);
+    expect(vaultSchema).toBeLessThan(35);
+    expect(rep.migrations).toEqual([`vault ${s.vaultName}: schema ${vaultSchema} → 35`]);
     expect(rep.rollback).toBe("restore-backup");
     expect(Array.isArray(rep.plan) && rep.plan.length > 0).toBe(true);
   }, 120_000);
@@ -227,7 +227,7 @@ describe("takeover", () => {
     for (const want of [old.hubVersion, old.vaultVersion, HUB_UNIT, VAULT_UNIT, s.vaultName]) expect(text).toContain(want);
     expect(text).toMatch(new RegExp(`\\b${noteCount} notes\\b`));
     // The migration, by name, and that going back means restoring the backup (not just starting the old programs).
-    expect(text).toContain(`vault ${s.vaultName}: schema ${schemaOf(vaultDb(m, s))} → 34`);
+    expect(text).toContain(`vault ${s.vaultName}: schema ${schemaOf(vaultDb(m, s))} → 35`);
     expect(text).toMatch(/restor\w* the backup/i);
     expect(text).not.toMatch(/nothing is converted/i);
     expect(await snapshot(m, true)).toEqual(before);
@@ -335,9 +335,9 @@ describe("takeover", () => {
     } finally {
       await c.stop();
     }
-    // The vault is at core's schema now (T-643: 32 → 34); the hub's number didn't move. The backup, taken before
+    // The vault is at core's schema now (T-643, T-655: 32 → 35); the hub's number didn't move. The backup, taken before
     // core first opened the home, holds the vault at the schema the old programs open.
-    expect(schemaOf(vaultDb(m, s))).toBe(34);
+    expect(schemaOf(vaultDb(m, s))).toBe(35);
     expect(schemaOf(hubDb(m))).toBe(hubSchema);
     const backup = String(json(r, "takeover --yes --json").backup);
     const manifest = readManifest(backup);
@@ -879,7 +879,7 @@ describe("takeover", () => {
     const calls = m.systemctlCalls().length;
     const r = await core(m, ["takeover", "--rollback", "--yes", "--json"]);
     must(r.code === 0, `takeover --rollback --yes exited ${r.code}: ${r.stderr.slice(-600)}`);
-    // Core migrated the vault (32 → 34, T-643), which the old programs can't open: the rollback restores the backup,
+    // Core migrated the vault (32 → 35, T-643, T-655), which the old programs can't open: the rollback restores the backup,
     // after exporting every note changed since, so the note written under core is kept beside it.
     const out = json(r, "takeover --rollback --yes --json");
     expect(out).toMatchObject({ rolled_back: true, rollback: "restore-backup" });
