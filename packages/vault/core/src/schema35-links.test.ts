@@ -179,6 +179,36 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect((db.prepare("PRAGMA foreign_key_check").all() as unknown[]).length).toBe(0);
   });
 
+  test("a gone record's old path, now a live record's, stays the live record's link in a body and in a field", () => {
+    const db = openFixture();
+    const ada = idOf(db, "People/Ada");
+    const grace = idOf(db, "People/Grace");
+    const engine = idOf(db, "Projects/Engine");
+    db.exec("PRAGMA foreign_keys = OFF");
+    // An earlier record lived at Projects/Engine; the dangling rows to it are older than the live ones.
+    db.prepare("INSERT INTO note_versions (note_id, version_ix, path, superseded_at, op, content_len) VALUES (?, 1, 'Projects/Engine', '2026-11-01T00:00:00.000Z', 'delete', 0)").run("01OLDENGINEOLDENGINEOLDENG");
+    const adaBody = (db.prepare("SELECT content FROM notes WHERE id = ?").get(ada) as { content: string }).content;
+    db.prepare("UPDATE notes SET content = ? WHERE id = ?").run(`${adaBody}\nOn [[Projects/Engine]].`, ada);
+    db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, 'project')").run(grace);
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ lead: "Projects/Engine" }), grace);
+    const link = db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, ?, '{}', ?)");
+    link.run(ada, "01OLDENGINEOLDENGINEOLDENG", "wikilink", "2026-10-01T00:00:00.000Z");
+    link.run(ada, engine, "wikilink", "2026-12-01T00:00:00.000Z");
+    link.run(grace, "01OLDENGINEOLDENGINEOLDENG", "lead", "2026-10-01T00:00:00.000Z");
+    link.run(grace, engine, "lead", "2026-12-01T00:00:00.000Z");
+    db.exec("PRAGMA foreign_keys = ON");
+    initSchema(db);
+    const body = rows(db).filter((r) => r.source_id === ada && r.via === "body" && r.text_key === "projects/engine");
+    expect(body).toEqual([expect.objectContaining({ state: "bound", target_id: engine })]);
+    expect(rows(db).filter((r) => r.source_id === ada && r.was_id === "01OLDENGINEOLDENGINEOLDENG")).toEqual([]);
+    const lead = rows(db).filter((r) => r.source_id === grace && r.relationship === "lead");
+    expect(lead).toEqual(expect.arrayContaining([
+      expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine }),
+      expect.objectContaining({ via: "field", written: "01OLDENGINEOLDENGINEOLDENG", state: "orphaned" }),
+    ]));
+    expect(lead).toHaveLength(2);
+  });
+
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
     const db = openFixture();
     const store = new SqliteStore(db);

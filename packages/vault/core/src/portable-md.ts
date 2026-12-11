@@ -3006,11 +3006,12 @@ async function importVaultReplay(
     actor: null,
     via: "import",
   };
-  // A restore into a fresh vault (no records yet, live or deleted: no history either) takes the export's id back
-  // (step 4b); a blow-away import over a vault in use keeps its own, so another vault's scopes don't come along. Judged
-  // by records, not by whether an id exists: an earlier import or a dry run may have made one.
+  // A restore into a fresh vault takes the export's id back (step 4b); a blow-away import over a vault in use keeps
+  // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
+  // of its own (only an export makes one, so a vault whose id has gone out in an export never takes another).
   const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get()
-    && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get();
+    && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get()
+    && storedVaultId(store.db) === null;
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3608,8 +3609,8 @@ async function importVaultReplay(
     vaultId(store.db);
     store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
   }
-  // A dry run reads the id without making one.
-  const sameVault = exportedVaultId !== null && (adopt || exportedVaultId === (opts.dryRun ? storedVaultId(store.db) : vaultId(store.db)));
+  // An import reads the id without making one: a vault with no id yet isn't the one the export came from.
+  const sameVault = exportedVaultId !== null && (adopt || exportedVaultId === storedVaultId(store.db));
   for (const [sourceId, portable] of seenNotes) {
     if (!portable.direct_links) continue;
     for (const link of portable.direct_links) {

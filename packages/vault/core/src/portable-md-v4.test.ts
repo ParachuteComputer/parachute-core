@@ -205,6 +205,22 @@ describe("Format 4 import", () => {
     expect(vaultId(db)).toBe(ownId);
   });
 
+  it("a vault whose id went out in an export keeps it, even with its records and their history gone", async () => {
+    const { store } = await source();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const other = new SqliteStore(db);
+    const gone = await other.createNote("mine", { path: "Mine", ...own });
+    const otherOut = mkdtempSync(join(tmpdir(), "pmd-v4-other-"));
+    await exportVaultToDir(other, { outDir: otherOut, exportedAt: "2026-12-10T00:00:00.000Z" });
+    rmSync(otherOut, { recursive: true, force: true });
+    const ownId = vaultId(db);
+    await other.deleteNote(gone.id, own);
+    db.exec("DELETE FROM note_versions"); // history swept
+    await importPortableVault(other, { inDir: dir, blowAway: true });
+    expect(vaultId(db)).toBe(ownId);
+  });
+
   it("a blow-away import over another vault in use keeps that vault's id, so the export's scopes don't come along", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

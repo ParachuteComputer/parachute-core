@@ -227,6 +227,7 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     if (v) for (const key of helpers.noteKeys({ path: v.path, extension: v.extension, content: "" })) k.add(key);
     return k;
   };
+  const gone: OldLink[] = [];
   for (const row of old) {
     if (!note(row.source_id)) {
       dropped++;
@@ -234,36 +235,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     }
     const target = note(row.target_id);
     if (!target) {
-      const rel = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
-      const meta = row.metadata && row.metadata !== "" ? row.metadata : "{}";
-      const k = goneKeys(row.target_id);
-      let via: "body" | "field" | "direct" = "direct";
-      let written = row.target_id;
-      if (rel === "wikilink") {
-        const words = bracketsOf(row.source_id).find((w) => k.has(w.trim().toLowerCase()) && !used.has(pk(row.source_id, "body", rel, linkTextKey(w))));
-        if (words === undefined) {
-          dropped++;
-          continue;
-        }
-        via = "body";
-        written = words;
-      } else if (isReference(row.source_id, rel)) {
-        const named = fieldValues(note(row.source_id), rel).find((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
-        if (named !== undefined) {
-          via = "field";
-          written = named;
-        }
-      }
-      const key = linkTextKey(written);
-      used.add(pk(row.source_id, via, rel, key));
-      const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
-      if (res.changes > 0) orphaned++;
-      else {
-        // A `transcript_of` row meeting its `transcript-of` twin: one link, both rows' metadata.
-        merged++;
-        const have = existing.get(row.source_id, via, rel, key) as { metadata: string } | null;
-        setMeta.run(JSON.stringify({ ...parseObject(meta), ...parseObject(have?.metadata ?? "{}") }), row.source_id, via, rel, key);
-      }
+      // After every live link has its words, so an orphan never takes words that name a record still here.
+      gone.push(row);
       continue;
     }
     const relationship = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
@@ -296,6 +269,40 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       const have = existing.get(row.source_id, via, relationship, key) as { metadata: string } | null;
       const both = { ...parseObject(metadata), ...parseObject(have?.metadata ?? "{}") };
       setMeta.run(JSON.stringify(both), row.source_id, via, relationship, key);
+    }
+  }
+
+  for (const row of gone) {
+    const rel = row.relationship === "transcript_of" ? "transcript-of" : row.relationship;
+    const meta = row.metadata && row.metadata !== "" ? row.metadata : "{}";
+    const k = goneKeys(row.target_id);
+    let via: "body" | "field" | "direct" = "direct";
+    let written = row.target_id;
+    if (rel === "wikilink") {
+      const words = bracketsOf(row.source_id).find((w) => k.has(w.trim().toLowerCase()) && !used.has(pk(row.source_id, "body", rel, linkTextKey(w))));
+      if (words === undefined) {
+        dropped++;
+        continue;
+      }
+      via = "body";
+      written = words;
+    } else if (isReference(row.source_id, rel)) {
+      const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
+      if (named.length > 0) {
+        // As a bound row: the first value no other link took, else the gone record's id.
+        via = "field";
+        written = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v)))) ?? row.target_id;
+      }
+    }
+    const key = linkTextKey(written);
+    used.add(pk(row.source_id, via, rel, key));
+    const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
+    if (res.changes > 0) orphaned++;
+    else {
+      // A `transcript_of` row meeting its `transcript-of` twin: one link, both rows' metadata.
+      merged++;
+      const have = existing.get(row.source_id, via, rel, key) as { metadata: string } | null;
+      setMeta.run(JSON.stringify({ ...parseObject(meta), ...parseObject(have?.metadata ?? "{}") }), row.source_id, via, rel, key);
     }
   }
 
