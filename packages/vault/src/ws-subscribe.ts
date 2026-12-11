@@ -50,6 +50,12 @@ export const MAX_WS_SUBSCRIPTIONS = 100;
  *  plain per-socket timer — there is no hibernation to defeat with it. */
 export const WS_AUTH_DEADLINE_MS = 10_000;
 
+/** How often an open socket's token is checked again through the full auth seam, as a fresh request would be: a
+ *  token revoked at the hub (a key revoked, a member removed, a password reset), a grant ended, a key taken out of
+ *  vault.yaml. The vault's revocation list is cached for up to 60 s, so a revoked token's socket closes within about
+ *  70 s; a token past its `exp` never gets another frame (ws-server.ts checks before each one). */
+export const WS_REVALIDATE_MS = 10_000;
+
 /** Conservative per-frame byte budget for chunked snapshots — well under the
  *  ~1 MiB WebSocket message ceiling. A single note larger than this still ships
  *  as its own one-note chunk (documented residual — note bodies are markdown,

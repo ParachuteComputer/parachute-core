@@ -30,9 +30,19 @@ const vaultConfig = { name: VAULT, created_at: new Date().toISOString(), api_key
 
 /** A stub auth seam keyed on the Bearer token, exercising every close-code path
  *  without a live hub JWKS. Mirrors the AuthResult the real seam returns. */
+/** Tokens the fake hub has revoked (a key revoked, a member removed, a password reset): refused from now on. */
+const revoked = new Set<string>();
+
 async function fakeAuth(req: Request, _cfg: VaultConfig): Promise<{ error: Response } | AuthResult> {
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (revoked.has(token)) return { error: Response.json({ error: "Unauthorized", message: "token has been revoked" }, { status: 401 }) };
+  // `exp:<ms since epoch>:<anything>`: a read token that expires then, refused after it as the real seam does.
+  if (token.startsWith("exp:")) {
+    const exp = Number(token.split(":")[1]);
+    if (Date.now() >= exp) return { error: Response.json({ error: "Unauthorized", message: "token expired" }, { status: 401 }) };
+    return { permission: "read", scopes: ["vault:read"], legacyDerived: false, scoped_tags: null, vault_name: null, caller_jti: token, expires_at: exp, actor: "test", via: "api" };
+  }
   const mk = (scopes: string[], scoped_tags: string[] | null = null): AuthResult => ({
     permission: "full",
     scopes,
@@ -177,6 +187,7 @@ beforeEach(() => {
   store = getVaultStore(VAULT);
   manager = new SubscriptionManager(store.hooks, { resolveVault: () => VAULT });
   servers = [];
+  revoked.clear();
 });
 
 afterEach(async () => {
@@ -657,6 +668,113 @@ describe("WS live-query — lean list subscriptions (include_content=false)", ()
     const m = await h.nextMessage();
     expect(m.type).toBe("remove");
     expect(m.id).toBe(note.id);
+    h.close();
+  });
+});
+
+describe("WS live-query — the token keeps counting after the socket opens (T-700 B2)", () => {
+  /** A ready subscription to `?tag=chat` under `token`. */
+  async function live(token: string, overrides: Parameters<typeof createSubscribeWsBinding>[0] = {}) {
+    const { server } = makeServer(overrides);
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token });
+    await h.readSnapshot();
+    return h;
+  }
+
+  /** No frame arrives within `ms` (a frame, or the socket's close, fails it). */
+  async function silent(h: ReturnType<typeof connect>, ms = 150): Promise<void> {
+    const got = await h.nextMessage(ms).then((m) => m, () => null);
+    expect(got).toBeNull();
+  }
+
+  it("A: past exp, a write sends no frame and the socket closes 4401", async () => {
+    const exp = Date.now() + 300;
+    const h = await live(`exp:${exp}:a`, { revalidateMs: 60_000 }); // the periodic check can't be what closes it
+    await store.createNote("before exp", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("before exp");
+
+    await Bun.sleep(exp - Date.now() + 20);
+    await store.createNote("after exp", { tags: ["chat"] });
+    const closed = await h.waitClose();
+    expect(closed).toEqual({ code: 4401, reason: "token expired" });
+    await silent(h);
+  });
+
+  it("A: past exp with nothing written, the periodic check closes it 4401", async () => {
+    const h = await live(`exp:${Date.now() + 200}:a2`, { revalidateMs: 50 });
+    expect((await h.waitClose(2000)).code).toBe(4401);
+  });
+
+  it("A: past exp, a ping gets no pong, the socket closes 4401", async () => {
+    const exp = Date.now() + 200;
+    const h = await live(`exp:${exp}:a3`, { revalidateMs: 60_000 });
+    await Bun.sleep(exp - Date.now() + 20);
+    h.send("ping");
+    expect(await h.waitClose()).toEqual({ code: 4401, reason: "token expired" });
+  });
+
+  it("B: a token the hub revokes closes 4401 on the next check, and no later write reaches it", async () => {
+    const h = await live("good", { revalidateMs: 50 });
+    await store.createNote("before revoke", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("before revoke");
+
+    revoked.add("good");
+    expect(await h.waitClose(2000)).toEqual({ code: 4401, reason: "token no longer valid" });
+    await store.createNote("after revoke", { tags: ["chat"] });
+    await silent(h);
+  });
+
+  it("C: a client that re-auths with a fresh token before exp stays live past the old exp", async () => {
+    const exp1 = Date.now() + 300;
+    const h = await live(`exp:${exp1}:c1`, { revalidateMs: 50 });
+    h.send({ type: "auth", token: `exp:${Date.now() + 60_000}:c2` });
+    await Bun.sleep(exp1 - Date.now() + 150); // past the first token's exp, several checks later
+
+    await store.createNote("after the old exp", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBe("after the old exp");
+    h.close();
+  });
+
+  it("C: the refreshed token is the one checked: revoking the old one leaves the socket live", async () => {
+    const h = await live("good", { revalidateMs: 50 });
+    h.send({ type: "auth", token: "readonly" });
+    await settle();
+    revoked.add("good");
+    await Bun.sleep(200);
+    await store.createNote("still live", { tags: ["chat"] });
+    expect((await h.nextMessage()).type).toBe("upsert");
+    revoked.add("readonly");
+    expect((await h.waitClose(2000)).code).toBe(4401);
+  });
+
+  it("D: a re-auth with a revoked token closes 4401", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    revoked.add("readonly");
+    h.send({ type: "auth", token: "readonly" });
+    expect(await h.waitClose()).toEqual({ code: 4401, reason: "re-auth failed" });
+  });
+
+  it("D: a re-auth with an expired token closes 4401", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    h.send({ type: "auth", token: `exp:${Date.now() - 1000}:d` });
+    expect((await h.waitClose()).code).toBe(4401);
+  });
+
+  it("a re-auth with a token that no longer reads the vault closes 4403", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    h.send({ type: "auth", token: "noscope" });
+    expect(await h.waitClose()).toEqual({ code: 4403, reason: "insufficient scope" });
+  });
+
+  it("a token with no exp, still valid, stays live across checks", async () => {
+    const h = await live("good", { revalidateMs: 30 });
+    await Bun.sleep(200);
+    await store.createNote("long-lived", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("long-lived");
     h.close();
   });
 });
