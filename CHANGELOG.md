@@ -19,9 +19,9 @@ the wire-level detail.
   hundreds of ms per link at 50,000). Links resolve exactly as before.
 - **Lists.** REST `GET /api/notes` and MCP `query-notes` return at most 1,000 notes per call: a larger `limit` gives
   1,000 and a `limit_clamped` warning (with `truncated`, page on with `cursor`). Before, `limit=1000000` sent the
-  whole vault in one response. A wire change: with `offset`, a `limit` over 1,000 is now refused (`400
-  invalid_query`), since a cut page would make offset paging skip notes; a client that paged that way pages by
-  1,000 or by cursor.
+  whole vault in one response. A wire change: a list paged by `offset` (no cursor) with a `limit` over 1,000 is now
+  refused (`400 invalid_query`), since a cut page would make offset paging skip notes; a client that paged that way
+  pages by 1,000 or by cursor.
 - **Live subscribe.** `/api/subscribe?changes_only=true` skips the snapshot: one `{"type":"ready","changes_only":true}`
   frame, then only the changes. Without it nothing changes.
 

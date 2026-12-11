@@ -83,6 +83,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
 import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
+import { normalizePath } from "./paths.js";
 import { IndexedFieldLimitError, pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import {
   BUILTIN_TYPES,
@@ -3495,7 +3496,7 @@ async function importVaultReplay(
     // T-700 F5: a merge into a vault with records keeps the vault's own shell records. One the vault has its own of
     // is left out here, before `seenNotes` (so no later pass adds its links or files to anything) and before the
     // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
-    // vault's own: it goes on to be held, as any built-in clash is.
+    // vault's own: it is written as before (a built-in clash held; a path clash caught below).
     if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
       const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
       if (own) {
@@ -3578,6 +3579,19 @@ async function importVaultReplay(
     try {
       await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
+      // A shell record whose path is taken after all (by a record this import wrote, or one the check above couldn't
+      // see): on a merge into a vault with records it is left out and reported, never aborting the import (T-700 F5).
+      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1) {
+        seenNotes.delete(id);
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `${err.message || String(err)}; left out (import with include-shell, or blow-away, to replace it)`,
+        });
+        continue;
+      }
       // Singleton / unique / pinned conflict on an imported built-in -> hold whole as `parachute/held` (§2.7).
       if (err && err.name === "BuiltinRecordError" && nonHeldBuiltins.length > 0) {
         const why = err.message || String(err);
@@ -3919,8 +3933,10 @@ function vaultOwnShellClash(
 ): string | null {
   const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id));
   if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
-  if (rec.path) {
-    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? COLLATE NOCASE AND extension = ?").all(rec.path, rec.extension) as { id: string; path: string | null }[]);
+  // As the store stores and checks it: the normalized path, case and all, with the extension (idx_notes_path_ext_unique).
+  const path = normalizePath(rec.path);
+  if (path) {
+    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? AND extension = ?").all(path, rec.extension) as { id: string; path: string | null }[]);
     if (holder) return `the vault's record ${holder.id} already holds the path "${holder.path}"`;
   }
   const ofType = (extra = "", ...args: SQLQueryBindings[]) =>

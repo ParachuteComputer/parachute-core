@@ -17,6 +17,7 @@ import {
   ignoredParamWarning,
   truncatedResultsWarning,
   clampListLimit,
+  offsetPagingRefusal,
   computeSearchDidYouMean,
   collectScanWarnings,
   assertNoAggregateScan,
@@ -1519,10 +1520,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // before the result reaches the caller, so an out-of-scope tag name
         // never leaks via `did_you_mean`.
         // T-700 F11: one call returns at most MAX_LIST_LIMIT notes, on every branch below.
-        const pageLimit = clampListLimit(params.limit as number | undefined, "mcp", params.offset as number | undefined);
-        if (pageLimit.refused) {
-          throw structuredError(pageLimit.refused, { error_type: "invalid_query", field: "limit", hint: 'pass limit: 1000 or less with offset, or page with cursor: ""' });
-        }
+        const pageLimit = clampListLimit(params.limit as number | undefined, "mcp");
         let queryWarnings: QueryWarning[] = [...pageLimit.warnings];
         // `near_text` only does anything alongside `semantic: true` (mirrors
         // the `search_mode`-without-`search` ignored_param case above).
@@ -1853,6 +1851,11 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             offset: params.offset as number | undefined,
             cursor: cursorMode ? (params.cursor as string) : undefined,
           };
+          // T-700 F11: offset paging with a cut limit would skip notes; refuse it (cursor paging is fine).
+          const offsetRefused = !cursorMode && queryOpts.offset !== undefined ? offsetPagingRefusal(pageLimit.warnings, "mcp") : null;
+          if (offsetRefused) {
+            throw structuredError(offsetRefused, { error_type: "invalid_query", field: "limit", hint: 'pass limit: 1000 or less with offset, or drop offset and page with cursor: ""' });
+          }
           // Concatenate (not overwrite) — `queryWarnings` may already carry
           // the `ignored_param` warning for a stray `search_mode` pushed
           // above (vault#551).

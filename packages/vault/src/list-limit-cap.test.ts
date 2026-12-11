@@ -66,9 +66,20 @@ describe("list limit is capped at 1000", () => {
     expect((await get("limit=1000&offset=1000")).status).toBe(200);
   });
 
+  it("REST: where offset does nothing (search) or a cursor pages, a limit over 1000 is cut, not refused", async () => {
+    const search = await get("search=made&offset=0&limit=5000");
+    expect(search.status).toBe(200);
+    expect(((await search.json()) as any[]).length).toBe(1000);
+    const cursor = await get("limit=5000&offset=0&cursor=");
+    expect(cursor.status).toBe(200);
+    expect(((await cursor.json()) as any).notes.length).toBe(1000);
+  });
+
   it("MCP: offset paging with a limit over 1000 is refused too", async () => {
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     await expect(query.execute({ limit: 5000, offset: 0 })).rejects.toMatchObject({ error_type: "invalid_query", field: "limit" });
+    const search = (await query.execute({ search: "made", offset: 0, limit: 5000 })) as any;
+    expect((Array.isArray(search) ? search : search.notes).length).toBe(1000);
   });
 
   it("REST: a cursor walk with limit=1000000 pages 1000 at a time and reaches every note", async () => {

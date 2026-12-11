@@ -28,6 +28,7 @@ import {
   ignoredParamWarning,
   truncatedResultsWarning,
   clampListLimit,
+  offsetPagingRefusal,
   computeSearchDidYouMean,
   searchDidYouMeanWarning,
   searchAnyWordWarning,
@@ -1500,15 +1501,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   if (limitParsed.error) return { hasSearch, hasNear, hasCursor, error: limitParsed.error };
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
-  const pageLimit = clampListLimit(limitParsed.value, "rest", offsetParsed.value);
-  if (pageLimit.refused) {
-    return {
-      hasSearch,
-      hasNear,
-      hasCursor,
-      error: json({ error: pageLimit.refused, error_type: "invalid_query", code: "INVALID_QUERY", field: "limit", got: limitParsed.value, hint: "pass limit=1000 or less with offset, or page with ?cursor=" }, 400),
-    };
-  }
+  const pageLimit = clampListLimit(limitParsed.value);
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const pathVal = parseQuery(url, "path") ?? undefined;
@@ -2590,6 +2583,11 @@ async function handleNotesInner(
       // without `search` (vault#551) also carries no tag information — this
       // IS the structured-query path precisely because `search` was absent
       // or empty, so a `search_mode` param here is always a no-op.
+      // T-700 F11: offset paging with a cut limit would skip notes; refuse it (cursor paging is fine).
+      const offsetRefused = !cursorMode && queryOpts.offset !== undefined ? offsetPagingRefusal(parsed.limitWarnings) : null;
+      if (offsetRefused) {
+        return json({ error: offsetRefused, error_type: "invalid_query", code: "INVALID_QUERY", field: "limit", got: parseQuery(url, "limit"), hint: "pass limit=1000 or less with offset, or drop offset and page with ?cursor=" }, 400);
+      }
       const queryWarnings: QueryWarning[] = [
         ...nearTextIgnored,
         ...(parsed.limitWarnings ?? []),

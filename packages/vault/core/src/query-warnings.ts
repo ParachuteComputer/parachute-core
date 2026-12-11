@@ -224,9 +224,9 @@ export function ignoredParamWarning(param: string, reason: string): QueryWarning
 /**
  * The most notes one list call returns (T-700 F11). A larger `limit` on REST `GET /notes` or MCP `query-notes` is
  * cut to this, with a `limit_clamped` warning saying so; before, `limit=1000000` sent a whole 50,000-note vault
- * (75 MB) in one response. Page past it with a cursor. With an explicit offset a larger limit is refused instead
- * (`refused`), since a cut page would make offset paging skip notes. Code that needs every match (a scoped aggregate)
- * calls the store directly and is not cut.
+ * (75 MB) in one response. Page past it with a cursor. A structured list paged by offset refuses a larger limit
+ * instead ({@link offsetPagingRefusal}). Code that needs every match (a scoped aggregate) calls the store directly
+ * and is not cut.
  */
 export const MAX_LIST_LIMIT = 1000;
 
@@ -235,20 +235,10 @@ export const MAX_LIST_LIMIT = 1000;
 export function clampListLimit(
   requested: number | undefined,
   channel: "rest" | "mcp" = "rest",
-  offset?: number,
   fallback = 50,
-): { limit: number; warnings: QueryWarning[]; refused?: string } {
+): { limit: number; warnings: QueryWarning[] } {
   const want = requested ?? fallback;
   if (!(want > MAX_LIST_LIMIT)) return { limit: want, warnings: [] };
-  // Paging by offset with a page over the cap would skip rows unseen: a page of 1000 reads as "the last page" (shorter
-  // than the limit asked), or the next offset jumps past rows never returned. So that combination is refused.
-  if (offset !== undefined) {
-    return {
-      limit: MAX_LIST_LIMIT,
-      warnings: [],
-      refused: `limit ${want} is over the most one call returns, ${MAX_LIST_LIMIT}; with offset paging that would skip notes. Pass limit ${MAX_LIST_LIMIT} or less, or page with ${channel === "mcp" ? 'cursor: ""' : "?cursor="}.`,
-    };
-  }
   const pageHint = channel === "mcp" ? `pass cursor: "" to page` : "pass ?cursor= to page";
   return {
     limit: MAX_LIST_LIMIT,
@@ -259,6 +249,18 @@ export function clampListLimit(
       limit: MAX_LIST_LIMIT,
     }],
   };
+}
+
+/**
+ * The refusal for paging by offset with a cut limit (T-700 F11), or null when the limit wasn't cut: a page of 1000
+ * reads as "the last page" (shorter than the limit asked), or the next offset jumps past notes never returned, and
+ * `truncated` isn't sent under offset. Only the structured list with an explicit offset and no cursor refuses; search,
+ * semantic, aggregate and subscribe ignore offset and keep the cut-and-warn answer.
+ */
+export function offsetPagingRefusal(limitWarnings: readonly QueryWarning[] | undefined, channel: "rest" | "mcp" = "rest"): string | null {
+  const cut = limitWarnings?.find((w) => w.code === "limit_clamped");
+  if (!cut) return null;
+  return `limit ${cut.requested} is over the most one call returns, ${MAX_LIST_LIMIT}, and paging by offset with a cut page would skip notes. Pass limit ${MAX_LIST_LIMIT} or less with offset, or drop offset and page with ${channel === "mcp" ? 'cursor: ""' : "?cursor="}.`;
 }
 
 /**

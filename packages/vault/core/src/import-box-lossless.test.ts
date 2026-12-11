@@ -154,6 +154,21 @@ describe("merge into a vault that has records", () => {
     expect(await store.getNote(ids.plain)).not.toBeNull();
   });
 
+  it("a path clash is judged as the store judges it: case counts, and the path is normalized", async () => {
+    writeLegacyExport();
+    // The export's applet settings, written with a leading slash, at the path the vault's own record holds.
+    write("Parachute/Settings/Tasks.md", `---\nid: ${ids.appletSettings}\npath: /Parachute/Settings/Tasks\nmetadata:\n  sort: due\n---\n`);
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { path: "Parachute/Settings/Tasks", types: ["parachute/applet-settings"], metadata: { applet: "Tasks" }, skillAuthority: "caller-may", standing });
+    // A pointer at a path that differs from a vault record's only in case: no clash in the store, so it is imported.
+    await store.createNote("", { path: "pointers/garden", types: ["parachute/pointer"], metadata: {}, skillAuthority: "caller-may", standing });
+    const stats = await importPortableVault(store, { inDir: dir });
+    expect(stats.skipped_builtins?.map((b) => b.path)).toEqual(["/Parachute/Settings/Tasks"]);
+    expect(await store.getNote(ids.appletSettings)).toBeNull();
+    expect((await store.getNote(ids.pointer))?.path).toBe("Pointers/garden");
+  });
+
   it("a dry run lists what the real run will leave out", async () => {
     writeLegacyExport();
     const store = freshStore();

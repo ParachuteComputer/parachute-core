@@ -12,7 +12,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   an empty vault it now imports them all. Into a vault with records it imports held records and the shell records the
   vault has none of; one the vault has its own of (the same id, a second singleton, a taken path or unique value) is
   kept as the vault's and listed in `skipped_builtins` with `kind` (new field) and `reason`, in a dry run too. A
-  clash with another record of the same import is not the vault's own, and imports as before. `includeShell` (CLI
+  clash with another record of the same import is not the vault's own, and imports as before; a shell record whose
+  path turns out taken is left out and reported, never aborting the import. `includeShell` (CLI
   `--include-shell`) imports them over the vault's own, as before. The CLI summary and the mirror import's warnings
   now list every skipped built-in and every held record.
 - **Format 1/2 imports promote legacy skills** (F5). A record of the old `skill` type, or of a type under it, becomes
@@ -23,9 +24,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   reads every note. Same answers (checked against the all-notes lookup); ~20 ms → under 1 ms per save at 5,000 notes.
 - **List `limit` at most 1000** (F11). REST `GET /notes` (structured, `search`, `semantic`) and MCP `query-notes`
   cut a larger `limit` to 1000 with a `limit_clamped` warning (`requested`, `limit`; kept for tag-scoped MCP
-  sessions). With an explicit `offset` a `limit` over 1000 is refused, `400 invalid_query` / MCP `invalid_query`
-  on `limit` (wire change: a cut page would make offset paging skip notes). A scoped aggregate still counts every
-  match.
+  sessions). A structured list paged by `offset` (no cursor) refuses a `limit` over 1000, `400 invalid_query` /
+  MCP `invalid_query` on `limit` (wire change: a cut page would make offset paging skip notes); search, semantic and
+  aggregate ignore offset and cut. A scoped aggregate still counts every match.
 - **`changes_only=true` on `/api/subscribe`** (F11). No snapshot: one `{type:"ready", changes_only:true}` frame,
   then live `upsert`/`remove`. Default unchanged. See HTTP_API.md "Live subscribe".
 
