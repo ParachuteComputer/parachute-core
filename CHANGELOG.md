@@ -6,6 +6,27 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: the whole home is backed up every night, beside it (T-700 F6, no schema change) [#PR]
+
+- **Backups are on by default.** `parachute serve` backs up the whole home every day at 03:00 local time, and at its
+  start when the last good backup is over a day old. That covers every vault's database and attachment files, the
+  hub's accounts and keys (`hub.db`) and the settings. Each run is a child process, so requests never wait on it. The
+  backups go in `.parachute-backups` beside the home (folders 0700, files 0600). Each night's snapshot holds the
+  databases (`VACUUM INTO`, consistent under live writes) and a manifest; each attachment file is copied once into a
+  shared `files/` folder. Kept: 7 daily, 4 weekly, 12 monthly, 1 yearly. If the disk is short of room the backup
+  fails and removes nothing. See `docs/BACKUPS.md`.
+- **`parachute backup now | status | list | schedule [off|on|HH:MM]`.** Settings `backup.schedule`, `backup.dir` and
+  `backup.post_hook` go in parachute.yaml or the env (`PARACHUTE_BACKUP_*`). A post_hook (restic, rclone, rsync) runs
+  with each snapshot's path.
+- **Backup health.** `parachute status`, `parachute doctor` and an authenticated `GET /health` report `ok`, `never`,
+  `stale` (no good backup in two days), `failed`, `off`, or `same-disk`. `same-disk` means the backups share the home's
+  disk; a `backup.dir` on another device or a post_hook clears it. The unauthenticated `/health` is unchanged.
+- **Replaced.** The vault's own tarball backup (`parachute-vault backup`, its `backup:` destinations in
+  `vault/config.yaml`) and its macOS-only launchd agent are gone. `parachute-vault backup [status] [--schedule]` runs
+  the home backup (`--schedule manual` turns it off; `hourly` and `weekly` become the one daily schedule), and
+  `parachute serve` removes the old agent at its first start. `parachute restore` and
+  `parachute backup verify` come next (PR 1D).
+
 ## Unreleased: imports lose nothing silently, unwritten links stop scanning the vault, lists stop at 1,000 (T-700 F5, F10, F11; no schema change) [#PR]
 
 - **Import.** `parachute-vault import <dir>` (a merge) dropped every settings, applet settings, pointer, receipt and

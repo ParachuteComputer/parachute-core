@@ -137,7 +137,7 @@ describe("formatMissingDependency — message anatomy", () => {
 
   test("foundational dep with no recipe still shows docs + sysadmin", () => {
     const msg = formatMissingDependency("tar", tar, linuxX64);
-    expect(msg).toContain("tar is required to compress your vault backups");
+    expect(msg).toContain("tar is required to unpack archives");
     expect(msg).not.toContain("Install it");
     expect(msg).toContain("Docs: https://www.gnu.org/software/tar/");
     expect(msg).toContain("Or ask your system administrator");

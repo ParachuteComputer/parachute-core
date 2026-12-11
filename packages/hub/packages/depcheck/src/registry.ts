@@ -174,7 +174,7 @@ export const DEPENDENCY_REGISTRY: Readonly<Record<string, DepSpec>> = Object.fre
   },
   tar: {
     binary: "tar",
-    why: "compress your vault backups",
+    why: "unpack archives (an imported export, a transcription install)",
     docsUrl: "https://www.gnu.org/software/tar/",
     install: {},
   },

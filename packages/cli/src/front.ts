@@ -66,8 +66,8 @@ export interface Door {
 type Rewrite = (rest: string[]) => string[];
 
 /**
- * New verbs, mapped onto today's commands (longest prefix first). `keys` and `changes` are answered by core itself
- * (keys.ts, changes below), so they pass through unchanged.
+ * New verbs, mapped onto today's commands (longest prefix first). `keys`, `changes` and `backup` are answered by core
+ * itself (keys.ts, changes below, backup.ts), so they pass through unchanged.
  */
 const VERBS: [string[], Rewrite][] = [
   [["user", "list"], (r) => ["auth", "list-users", ...r]],
@@ -85,11 +85,6 @@ const VERBS: [string[], Rewrite][] = [
   [["vault", "channel", "detach"], (r) => ["vault", "detach-channel", ...r]],
   [["vault", "channel", "list"], (r) => ["vault", "list-channels", ...r]],
   [["vault", "channel", "sync"], (r) => ["vault", "sync-channels", ...r]],
-  [["backup", "now"], (r) => ["vault", "backup", ...r]],
-  [["backup", "list"], (r) => ["vault", "backup", "status", ...r]],
-  [["backup", "status"], (r) => ["vault", "backup", "status", ...r]],
-  [["backup", "schedule"], (r) => ["vault", "backup", "--schedule", ...r]],
-  [["backup"], (r) => ["vault", "backup", ...r]],
   // `tokens` is what agents type looking for their keys (DESIGN §1, real use): an alias of `keys`, with no notice.
   [["tokens"], (r) => ["keys", ...r]],
 ];
@@ -217,7 +212,7 @@ export function frontHelp(): string {
     "  config get|set|unset          the settings file, parachute.yaml (port, origin, vault descriptions)",
     "",
     "Safety",
-    "  backup [now|list|schedule]    the vaults' backups",
+    "  backup [now|status|list|schedule]   the whole home, nightly (docs/BACKUPS.md)",
     "  doctor [--fix]                check, and repair what is safe to repair",
     "",
     "About",

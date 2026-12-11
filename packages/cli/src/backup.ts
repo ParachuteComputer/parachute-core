@@ -1,0 +1,1007 @@
+// The home's backup (T-700 F6): one primitive, one folder, one timer.
+//
+//   parachute backup [now]                 back the whole home up now
+//   parachute backup status [--json]       ok | never | stale | failed | off | same-disk, and why
+//   parachute backup list [--json]         the snapshots kept
+//   parachute backup schedule [off|on|HH:MM]   the daily time the running server backs up (default 03:00)
+//
+// The folder (`backup.dir`, default `.parachute-backups` beside the home, never inside it; folders 0700, files 0600,
+// as it holds password hashes and signing keys):
+//
+//   files/<vault>/<attachment path>      each attachment copied once (a reflink where the disk can, never a hard link)
+//   files/index.json                     "<vault>/<path>" -> { size, sha256 }, hashed once when first copied
+//   snapshots/<ISO time>/manifest.json   version 2: release, schema numbers, a sha256 per file, each vault's
+//                                        attachments (path -> sha256) and its released and missing files
+//   snapshots/<ISO time>/home/…          hub.db and every vault.db (VACUUM INTO), vault.yaml and the vault's other
+//                                        small files, vault/config.yaml, vault/.env, parachute.yaml
+//   last-backup.json                     the last run: when, how it ended, how big, files missing, same disk
+//
+// Databases first, then files: the attachment list is read from each copied vault.db, so every file a snapshot names
+// was on disk when its database was copied (or is recorded as missing). Retention keeps 7 daily, 4 weekly, 12 monthly
+// and 1 yearly snapshot; a file in files/ goes only when no snapshot left and no live database names it, and not at all
+// while any snapshot's manifest can't be read.
+//
+// The schedule: `parachute serve` arms one timer for the next due time (armBackupSchedule). At start, a home whose last
+// good backup is missing or older than a day is backed up at once. Each run is a child process (`parachute-core backup
+// now --scheduled`), so the server never waits on it. This replaced the vault's tarball backup and its macOS-only
+// launchd agent (vault src/backup-health.ts removes it at the server's start).
+//
+// Restore and `backup verify` are T-700 PR 1D.
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsc,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statfsSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { canonicalAssetPath, confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
+import core from "../../../package.json" with { type: "json" };
+import { isLockBusy, takeFileLock } from "./file-lock.ts";
+import { schemaOf } from "./home.ts";
+import { loadSettings, setSetting, unsetSetting } from "./parachute-yaml.ts";
+
+// ── settings ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+export const ENV = { schedule: "PARACHUTE_BACKUP_SCHEDULE", dir: "PARACHUTE_BACKUP_DIR", postHook: "PARACHUTE_BACKUP_POST_HOOK" } as const;
+export const DEFAULT_TIME = "03:00";
+/** How often a scheduled backup is due; stale is older than twice this. */
+export const INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const RETENTION = { daily: 7, weekly: 4, monthly: 12, yearly: 1 } as const;
+/** How long a post_hook may run before it is stopped and the run recorded as failed. */
+export const HOOK_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+
+export interface BackupSettings {
+  /** "off", or the daily local time as HH:MM. */
+  schedule: string;
+  /** The backup folder, absolute. */
+  dir: string;
+  /** Why `dir` can't be used (inside the home, or no safe default); a backup refuses to run while set. */
+  dirProblem?: string;
+  postHook?: string;
+}
+
+/** HH:MM (24-hour), or null. */
+export function parseTime(v: string): { hour: number; minute: number } | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  return hour < 24 && minute < 60 ? { hour, minute } : null;
+}
+
+const expand = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
+const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+
+/** A path with its symlinks resolved, as far up as it exists (the rest is joined back on). */
+function real(p: string): string {
+  let head = p;
+  const rest: string[] = [];
+  while (!existsSync(head) && dirname(head) !== head) {
+    rest.unshift(basename(head));
+    head = dirname(head);
+  }
+  try {
+    return join(realpathSync(head), ...rest);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * The settings in force, read fresh each time (the running server's timer sees `parachute backup schedule off`
+ * at its next due time): an env var, then parachute.yaml (`backup.schedule`, `backup.dir`, `backup.post_hook`), then
+ * the default. A broken parachute.yaml counts as no file.
+ */
+export function backupSettings(home: string, env: NodeJS.ProcessEnv = process.env): BackupSettings {
+  let yaml = new Map<string, string | string[]>();
+  try {
+    yaml = loadSettings(home);
+  } catch {}
+  const pick = (key: string, name: string): string | undefined => {
+    const e = env[name];
+    if (e !== undefined && e !== "") return e;
+    const y = yaml.get(key);
+    return typeof y === "string" && y !== "" ? y : undefined;
+  };
+  const rawSchedule = (pick("backup.schedule", ENV.schedule) ?? DEFAULT_TIME).trim().toLowerCase();
+  const schedule = rawSchedule === "off" ? "off" : rawSchedule === "on" ? DEFAULT_TIME : parseTime(rawSchedule) ? normTime(rawSchedule) : DEFAULT_TIME;
+  const absHome = resolve(home);
+  const given = pick("backup.dir", ENV.dir);
+  let dir: string;
+  let dirProblem: string | undefined;
+  if (given) {
+    const expanded = expand(given);
+    dir = resolve(expanded);
+    if (!isAbsolute(expanded)) dirProblem = `backup.dir must be an absolute path (or start with ~/), not "${given}"`;
+  } else {
+    // Beside the home: `~/.parachute` backs up to `~/.parachute-backups`. A home at the top of its disk (a container's
+    // /data) has no "beside" that survives the container, so it needs a folder named for it.
+    const parent = dirname(absHome);
+    dir = join(parent, ".parachute-backups");
+    if (parent === dirname(parent)) dirProblem = `the home ${absHome} is at the top of its disk, so there is no safe default; set backup.dir (env ${ENV.dir}) to a second disk or mount`;
+  }
+  const [rDir, rHome] = [real(dir), real(absHome)];
+  if (dirProblem) {
+    // already refused
+  } else if (inside(rDir, rHome)) dirProblem = `the backup folder ${dir} is inside the home ${absHome}; a backup there goes with the home. Set backup.dir (env ${ENV.dir}) outside it`;
+  else if (inside(rHome, rDir)) dirProblem = `the home ${absHome} is inside the backup folder ${dir}; set backup.dir (env ${ENV.dir}) beside it, not around it`;
+  const postHook = pick("backup.post_hook", ENV.postHook);
+  return { schedule, dir, ...(dirProblem ? { dirProblem } : {}), ...(postHook ? { postHook } : {}) };
+}
+
+function normTime(v: string): string {
+  const t = parseTime(v)!;
+  return `${String(t.hour).padStart(2, "0")}:${String(t.minute).padStart(2, "0")}`;
+}
+
+// ── last-backup.json and health ──────────────────────────────────────────────────────────────────────────────
+
+export interface LastBackup {
+  at: string;
+  finished_at: string;
+  result: "ok" | "failed";
+  /** The backup folder. */
+  destination: string;
+  /** The snapshot this run made (its folder name under snapshots/), when it made one. */
+  snapshot?: string;
+  /** Bytes written by this run: the snapshot plus the files copied into files/. */
+  bytes: number;
+  files_copied: number;
+  files_reused: number;
+  files_missing: number;
+  files_released: number;
+  pruned: number;
+  swept: number;
+  /** Why the file sweep did not run (a manifest or a live database it could not read). */
+  sweep_skipped?: string;
+  /** The backup folder sits on the same disk (device) as the home. */
+  same_disk: boolean;
+  post_hook?: { exit_code: number | null; error?: string };
+  /** The last run that ended ok (this one, or carried from before). */
+  last_ok_at?: string;
+  error?: string;
+}
+
+export const LAST_FILE = "last-backup.json";
+/** Where the last run is written when the backup folder can't be (a disk not mounted): the home's run/ folder. */
+export const LAST_FALLBACK = join("run", LAST_FILE);
+
+const readJson = (path: string): any => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+/** The newer of `<dir>/last-backup.json` and the home's fallback copy. */
+export function readLastBackup(home: string, dir: string): LastBackup | undefined {
+  const all = [readJson(join(dir, LAST_FILE)), readJson(join(home, LAST_FALLBACK))].filter(
+    (r): r is LastBackup => !!r && typeof r.at === "string" && (r.result === "ok" || r.result === "failed"),
+  );
+  return all.sort((a, b) => b.at.localeCompare(a.at))[0];
+}
+
+export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk";
+
+export interface BackupHealth {
+  status: BackupStatus;
+  /** One plain line: what the status means here and what to do. */
+  detail: string;
+  schedule: string;
+  dir: string;
+  last_at?: string;
+  last_ok_at?: string;
+}
+
+/** Device ids of two paths, or undefined when either can't be read. */
+function devOf(path: string): number | undefined {
+  try {
+    return statSync(path).dev;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the backup folder (or the nearest folder above it that exists) is on the home's disk. */
+export function sameDisk(home: string, dir: string): boolean {
+  let probe = dir;
+  while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe);
+  const a = devOf(home);
+  const b = devOf(probe);
+  return a !== undefined && a === b;
+}
+
+/**
+ * The home's backup health (§5.5): off (no schedule), never, failed (the last run), stale (no good backup for two
+ * days), same-disk (the backups die with the home's disk: cleared by a folder on another device or a post_hook that
+ * copies them off), else ok.
+ */
+export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env, now = new Date()): BackupHealth {
+  const s = backupSettings(home, env);
+  const last = readLastBackup(home, s.dir);
+  const base = { schedule: s.schedule, dir: s.dir, ...(last ? { last_at: last.at } : {}), ...(last?.last_ok_at ? { last_ok_at: last.last_ok_at } : {}) };
+  if (s.schedule === "off") return { ...base, status: "off", detail: "scheduled backups are off: `parachute backup schedule on` turns them on, `parachute backup now` runs one" };
+  if (s.dirProblem) return { ...base, status: "failed", detail: s.dirProblem };
+  if (!last) return { ...base, status: "never", detail: `no backup yet; the server backs up at ${s.schedule} daily and at its start, or run \`parachute backup now\`` };
+  if (last.result === "failed") return { ...base, status: "failed", detail: `the backup at ${last.at} failed: ${last.error ?? "unknown error"}` };
+  const okAt = Date.parse(last.last_ok_at ?? last.at);
+  if (!(now.getTime() - okAt <= 2 * INTERVAL_MS)) return { ...base, status: "stale", detail: `the last good backup is from ${last.last_ok_at ?? last.at}, more than two days ago; is the server running? \`parachute backup now\` runs one` };
+  const offDisk = s.postHook ? last.post_hook?.exit_code === 0 : !sameDisk(home, s.dir);
+  if (!offDisk) {
+    const why = s.postHook ? "its post_hook did not finish" : `${s.dir} is on the same disk as the home`;
+    return { ...base, status: "same-disk", detail: `backed up at ${last.at}, but ${why}: one failing disk loses both. Set backup.dir to another disk, or a backup.post_hook that copies it off (docs/BACKUPS.md)` };
+  }
+  return { ...base, status: "ok", detail: `backed up at ${last.at}${s.postHook ? " and copied off by its post_hook" : ""}` };
+}
+
+// ── the backup ───────────────────────────────────────────────────────────────────────────────────────────────
+
+export class BackupError extends Error {}
+
+/** Snapshot folder names: an ISO time with `-` for `:` (portable to every disk); sorts in time order. */
+const SNAPSHOT_NAME = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(\.\d{3})?Z$/;
+export const snapshotName = (d: Date) => d.toISOString().replace(/:/g, "-");
+export function snapshotDate(name: string): Date | null {
+  const m = SNAPSHOT_NAME.exec(name);
+  if (!m) return null;
+  const d = new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}${m[5] ?? ""}Z`);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+export interface Manifest {
+  version: 2;
+  release: string;
+  at: string;
+  /** The home this snapshot is of. */
+  home: string;
+  /** Every file under home/, by its path relative to the home: its sha256. */
+  files: Record<string, string>;
+  /** Each database's schema number. */
+  schemas: Record<string, number | null>;
+  vaults: Record<
+    string,
+    {
+      /** The vault's attachments by stored path: the content's sha256, and where its copy is under files/
+       *  (`<vault>/<path>`, or `<vault>/<path>@<sha256 prefix>` for a file whose content changed since an older
+       *  snapshot took its copy: a copy in files/ is never rewritten). */
+      attachments: Record<string, { sha256: string; file: string }>;
+      /** Paths whose file the vault let go on purpose (kept as a transcript only). */
+      released: number;
+      /** Paths whose file was not on disk. */
+      missing: string[];
+    }
+  >;
+}
+
+export interface BackupOptions {
+  now?: Date;
+  env?: NodeJS.ProcessEnv;
+  /** Free bytes on the folder's disk (tests make a full disk). */
+  freeBytes?: (path: string) => number;
+  say?: (line: string) => void;
+}
+
+const FILE_MODE = 0o600;
+const DIR_MODE = 0o700;
+const mkdir = (p: string) => mkdirSync(p, { recursive: true, mode: DIR_MODE });
+
+function sha256File(path: string): string {
+  const h = createHash("sha256");
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0; ) h.update(buf.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
+  return h.digest("hex");
+}
+
+function writeJsonAtomic(path: string, value: unknown): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { mode: FILE_MODE });
+  renameSync(tmp, path);
+}
+
+/** Copy one file: a reflink (clonefile on macOS, FICLONE on Linux) where the disk has them, else bytes. Never a link. */
+function copyOnce(src: string, dest: string): void {
+  copyFileSync(src, dest, fsc.COPYFILE_FICLONE);
+  chmodSync(dest, FILE_MODE);
+}
+
+/** VACUUM INTO: a consistent copy of a live database, its WAL included, with writers going on. */
+function vacuumInto(src: string, dest: string): void {
+  const db = new Database(src, { readwrite: true, create: false });
+  try {
+    db.exec("PRAGMA busy_timeout = 30000");
+    db.run("VACUUM INTO ?", [dest]);
+  } finally {
+    db.close();
+  }
+  chmodSync(dest, FILE_MODE);
+}
+
+/** The vaults of a home: folders under vault/data with a vault.db. */
+export function homeVaults(home: string): string[] {
+  const data = join(home, "vault", "data");
+  try {
+    return readdirSync(data)
+      .filter((n) => !n.startsWith(".") && existsSync(join(data, n, "vault.db")))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** `KEY=value` lines of the vault's .env (for ASSETS_DIR), as the vault reads them. */
+function envFile(home: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    for (const line of readFileSync(join(home, "vault", ".env"), "utf8").split("\n")) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+      if (m) out[m[1]!] = m[2]!.replace(/^(["'])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return out;
+}
+
+/** Where a vault's attachment files are: ASSETS_DIR (env, then vault/.env) for every vault, else the vault's assets/. */
+export function assetsRoot(home: string, vault: string, env: NodeJS.ProcessEnv = process.env): string {
+  const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
+  return shared ? resolve(shared) : join(home, "vault", "data", vault, "assets");
+}
+
+/** In a vault's folder, what the snapshot leaves out: the database (copied by VACUUM), attachment files, the git mirror. */
+const VAULT_SKIP = new Set(["vault.db", "vault.db-wal", "vault.db-shm", "assets", "mirror"]);
+const skipVaultEntry = (name: string) => VAULT_SKIP.has(name) || /\.(db|db-wal|db-shm|lock|tmp)$/.test(name);
+
+/** Every regular file under `dir` (relative), skipping what `skip` names at the top. Symlinks are not followed. */
+function filesUnder(dir: string, skip: (name: string) => boolean = () => false): string[] {
+  const out: string[] = [];
+  const walk = (rel: string, top: boolean) => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(join(dir, rel)).sort();
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      if (top && skip(n)) continue;
+      const r = rel ? join(rel, n) : n;
+      const st = lstatSync(join(dir, r));
+      if (st.isDirectory()) walk(r, false);
+      else if (st.isFile()) out.push(r);
+    }
+  };
+  walk("", true);
+  return out;
+}
+
+/** The attachment paths a vault database names, each with whether every row naming it let its file go. */
+function attachmentsIn(dbPath: string): Map<string, boolean> {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const has = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get();
+    if (!has) return new Map();
+    const rows = db.query("SELECT path, metadata FROM attachments").all() as { path: string; metadata: string | null }[];
+    const out = new Map<string, boolean>();
+    for (const r of rows) {
+      let released = false;
+      try {
+        released = JSON.parse(r.metadata ?? "{}")?.file_released === true;
+      } catch {}
+      out.set(r.path, (out.get(r.path) ?? true) && released);
+    }
+    return out;
+  } finally {
+    db.close();
+  }
+}
+
+export type BackupResult = LastBackup;
+
+/**
+ * Back the home up into `settings.dir`. Writes last-backup.json either way and returns what it wrote; a failure
+ * removes the half-made snapshot and leaves every earlier one as it was.
+ */
+export function runBackup(home: string, opts: BackupOptions = {}): BackupResult {
+  const env = opts.env ?? process.env;
+  const s = backupSettings(home, env);
+  const now = opts.now ?? new Date();
+  const say = opts.say ?? (() => {});
+  const started = now.toISOString();
+  const prev = readLastBackup(home, s.dir);
+  const result: LastBackup = {
+    at: started,
+    finished_at: started,
+    result: "failed",
+    destination: s.dir,
+    bytes: 0,
+    files_copied: 0,
+    files_reused: 0,
+    files_missing: 0,
+    files_released: 0,
+    pruned: 0,
+    swept: 0,
+    same_disk: false,
+    ...(prev?.last_ok_at ? { last_ok_at: prev.last_ok_at } : {}),
+  };
+  let lock: Database | undefined;
+  let partial: string | undefined;
+  let busy = false;
+  try {
+    if (s.dirProblem) throw new BackupError(s.dirProblem);
+    if (!existsSync(join(home, "hub.db")) && homeVaults(home).length === 0) throw new BackupError(`${home} has no hub.db and no vault: nothing to back up`);
+    // A folder this makes is 0700; one the person chose and made is left as they made it (what goes in it is 0700/0600).
+    mkdir(join(s.dir, "snapshots"));
+    mkdir(join(s.dir, "files"));
+    try {
+      lock = takeFileLock(join(s.dir, ".lock"), 0);
+    } catch (err) {
+      if (isLockBusy(err)) {
+        busy = true; // the backup that holds it records its own outcome; this one changes nothing
+        throw new BackupError("another backup into this folder is running; this one did nothing");
+      }
+      throw err;
+    }
+    const free = opts.freeBytes ?? ((p: string) => {
+      const f = statfsSync(p);
+      return f.bavail * f.bsize;
+    });
+    const roomFor = (need: number, what: string) => {
+      const have = free(s.dir);
+      if (have < need * 1.1 + 50e6) throw new BackupError(`not enough room in ${s.dir}: ${what} needs ${mb(need)} and the disk has ${mb(have)} free. Nothing was removed.`);
+    };
+
+    // A run cut short (a crash, a full disk) leaves a .partial-* folder: the lock says none is running now.
+    for (const n of readdirSync(join(s.dir, "snapshots"))) if (n.startsWith(".partial-")) rmSync(join(s.dir, "snapshots", n), { recursive: true, force: true });
+
+    // 1. Room for the databases and the small files.
+    const vaults = homeVaults(home);
+    const dbs = [...(existsSync(join(home, "hub.db")) ? ["hub.db"] : []), ...vaults.map((v) => join("vault", "data", v, "vault.db"))];
+    const sizeOf = (p: string) => (existsSync(p) ? statSync(p).size : 0);
+    roomFor(dbs.reduce((n, rel) => n + sizeOf(join(home, rel)) + sizeOf(join(home, `${rel}-wal`)), 0), "the databases");
+
+    const name = snapshotName(now);
+    partial = join(s.dir, "snapshots", `.partial-${name}`);
+    const snapHome = join(partial, "home");
+    mkdir(snapHome);
+    const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {} };
+
+    // 2. Databases first (VACUUM INTO: consistent under live writers), then the small files beside them.
+    for (const rel of dbs) {
+      const to = join(snapHome, rel);
+      mkdir(dirname(to));
+      vacuumInto(join(home, rel), to);
+      manifest.files[rel] = sha256File(to);
+      manifest.schemas[rel] = schemaOf(to, s.dir) ?? null;
+      say(`  ${rel}`);
+    }
+    const small = [join("vault", "config.yaml"), join("vault", ".env"), "parachute.yaml"];
+    for (const v of vaults) for (const f of filesUnder(join(home, "vault", "data", v), skipVaultEntry)) small.push(join("vault", "data", v, f));
+    for (const rel of small) {
+      const from = join(home, rel);
+      if (!existsSync(from) || !lstatSync(from).isFile()) continue;
+      const to = join(snapHome, rel);
+      mkdir(dirname(to));
+      copyOnce(from, to);
+      manifest.files[rel] = sha256File(to);
+    }
+
+    // 3. Files: every attachment path the copied databases name, into files/<vault>/ once.
+    const indexPath = join(s.dir, "files", "index.json");
+    const index: Index = readJson(indexPath) ?? {};
+    const plan: { vault: string; path: string; key: string; src: string; size: number; mtime: number }[] = [];
+    for (const v of vaults) {
+      const root = assetsRoot(home, v, env);
+      const entry: Manifest["vaults"][string] = { attachments: {}, released: 0, missing: [] };
+      manifest.vaults[v] = entry;
+      for (const [stored, released] of attachmentsIn(join(snapHome, "vault", "data", v, "vault.db"))) {
+        const path = canonicalAssetPath(root, stored);
+        if (!path) {
+          entry.missing.push(stored); // a path that would leave the assets folder: never followed
+          continue;
+        }
+        const src = confineAssetPath(root, path)!;
+        const st = statSync(src, { throwIfNoEntry: false });
+        if (!st?.isFile()) {
+          if (released) entry.released++;
+          else entry.missing.push(path);
+          continue;
+        }
+        if (!confineAssetPath(join(s.dir, "files", v), path)) {
+          entry.missing.push(path);
+          continue;
+        }
+        // Copied before, and the live file is the same size and age: its copy stands, unread and unhashed.
+        const key = `${v}/${path}`;
+        const have = index[key];
+        const haveFile = have?.file ?? key;
+        if (have && have.size === st.size && have.mtime_ms === st.mtimeMs && statSync(join(s.dir, "files", haveFile), { throwIfNoEntry: false })?.size === st.size) {
+          entry.attachments[path] = { sha256: have.sha256, file: haveFile };
+          result.files_reused++;
+          continue;
+        }
+        plan.push({ vault: v, path, key, src, size: st.size, mtime: st.mtimeMs });
+      }
+      result.files_missing += entry.missing.length;
+      result.files_released += entry.released;
+    }
+    roomFor(plan.reduce((n, p) => n + p.size, 0), "the attachment files not yet copied");
+    try {
+      for (const p of plan) {
+        const tmp = join(s.dir, "files", `.incoming-${process.pid}`);
+        copyOnce(p.src, tmp);
+        const sha256 = sha256File(tmp);
+        const file = placeCopy(s.dir, p.key, tmp, sha256);
+        index[p.key] = { size: p.size, mtime_ms: p.mtime, sha256, file };
+        manifest.vaults[p.vault]!.attachments[p.path] = { sha256, file };
+        if (existsSync(tmp)) rmSync(tmp, { force: true });
+        else {
+          result.files_copied++;
+          result.bytes += p.size;
+        }
+      }
+    } finally {
+      writeJsonAtomic(indexPath, index);
+    }
+
+    writeJsonAtomic(join(partial, "manifest.json"), manifest);
+    result.bytes += filesUnder(partial).reduce((n, f) => n + statSync(join(partial!, f)).size, 0);
+    const final = join(s.dir, "snapshots", name);
+    renameSync(partial, final);
+    partial = undefined;
+    result.snapshot = name;
+    say(`Snapshot ${final}`);
+
+    // 4. Retention, then the file sweep.
+    result.pruned = prune(s.dir, now);
+    const sweep = sweepFiles(home, s.dir, env);
+    result.swept = sweep.removed;
+    if (sweep.skipped) result.sweep_skipped = sweep.skipped;
+
+    // 5. The post_hook: the way off this disk (restic, rclone, rsync).
+    if (s.postHook) {
+      // Bounded: a hook stuck on a dead remote must not hold the lock (and so every later backup) for ever.
+      const hook = Bun.spawnSync(["sh", "-c", s.postHook, "post_hook", final], {
+        env: { ...env, PARACHUTE_BACKUP_SNAPSHOT: final, PARACHUTE_BACKUP_DIR: s.dir },
+        stdout: "inherit",
+        stderr: "inherit",
+        timeout: HOOK_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+      });
+      const timedOut = hook.exitCode === null || hook.signalCode === "SIGKILL";
+      result.post_hook = { exit_code: hook.exitCode, ...(timedOut ? { error: `stopped after ${HOOK_TIMEOUT_MS / 3_600_000} h` } : {}) };
+      if (hook.exitCode !== 0) throw new BackupError(`the snapshot was made (${name}), but backup.post_hook ${timedOut ? `did not finish within ${HOOK_TIMEOUT_MS / 3_600_000} h` : `exited ${hook.exitCode}`}`);
+    }
+    result.result = "ok";
+    result.last_ok_at = started;
+  } catch (err) {
+    result.error = err instanceof Error ? err.message : String(err);
+    if (partial) rmSync(partial, { recursive: true, force: true });
+  } finally {
+    result.same_disk = sameDisk(home, s.dir);
+    result.finished_at = new Date().toISOString();
+    if (!busy) writeLast(home, s.dir, result);
+    lock?.close();
+  }
+  return result;
+}
+
+/** files/index.json: `<vault>/<path>` -> the copy of its current content (size and mtime as last seen, to skip it). */
+type Index = Record<string, { size: number; mtime_ms?: number; sha256: string; file?: string }>;
+
+/**
+ * Put a fresh copy (`tmp`, content `sha256`) of the file `key` (`<vault>/<path>`) in files/, never over a copy another
+ * snapshot names: at `<key>` when that is free, else at `<key>@<sha256 prefix>`. A place already holding these bytes is
+ * used as it is (`tmp` is left for the caller to remove). Returns the place, relative to files/.
+ */
+function placeCopy(dir: string, key: string, tmp: string, sha256: string): string {
+  for (const file of [key, `${key}@${sha256.slice(0, 16)}`, `${key}@${sha256}`]) {
+    const at = join(dir, "files", file);
+    if (!inside(at, join(dir, "files") + sep)) continue;
+    if (!existsSync(at)) {
+      mkdir(dirname(at));
+      renameSync(tmp, at);
+      return file;
+    }
+    if (sha256File(at) === sha256) return file;
+  }
+  throw new BackupError(`no place in files/ for a new copy of ${key}`);
+}
+
+/** "1 file", "2 files". */
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function mb(n: number): string {
+  return n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} kB`;
+}
+
+/** Record a run that failed before runBackup could record it (the scheduled child died or was refused). */
+export function recordFailure(home: string, dir: string, at: string, error: string, prev = readLastBackup(home, dir)): void {
+  writeLast(home, dir, {
+    at,
+    finished_at: new Date().toISOString(),
+    result: "failed",
+    destination: dir,
+    bytes: 0,
+    files_copied: 0,
+    files_reused: 0,
+    files_missing: 0,
+    files_released: 0,
+    pruned: 0,
+    swept: 0,
+    same_disk: sameDisk(home, dir),
+    ...(prev?.last_ok_at ? { last_ok_at: prev.last_ok_at } : {}),
+    error,
+  });
+}
+
+/** last-backup.json in the backup folder; where that can't be written (the disk is gone), in the home's run/. */
+function writeLast(home: string, dir: string, r: LastBackup): void {
+  try {
+    if (!existsSync(dir)) throw new Error("no folder");
+    writeJsonAtomic(join(dir, LAST_FILE), r);
+    rmSync(join(home, LAST_FALLBACK), { force: true });
+  } catch {
+    if (!existsSync(home)) return; // never makes a home to say there was nothing to back up
+    try {
+      mkdir(join(home, "run"));
+      writeJsonAtomic(join(home, LAST_FALLBACK), r);
+    } catch {}
+  }
+}
+
+// ── retention and the file sweep ─────────────────────────────────────────────────────────────────────────────
+
+export interface Policy {
+  daily: number;
+  weekly: number;
+  monthly: number;
+  yearly: number;
+}
+
+const ymd = (d: Date) => new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+
+/** ISO week (local calendar): `YYYY-Www`. */
+function isoWeek(d: Date): string {
+  const [y, m, day] = ymd(d).split("-").map(Number) as [number, number, number];
+  const t = new Date(Date.UTC(y, m - 1, day));
+  t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() + 6) % 7) + 3); // the Thursday of its week
+  const jan4 = new Date(Date.UTC(t.getUTCFullYear(), 0, 4));
+  const week = 1 + Math.round(((t.getTime() - jan4.getTime()) / 86400000 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7);
+  return `${t.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+/**
+ * The snapshots a policy keeps: the newest of each of the newest `daily` days, `weekly` ISO weeks, `monthly` months and
+ * `yearly` years (local calendar), so extra runs in a day (a manual one, a catch-up) don't push older days out.
+ * `names` in any order.
+ */
+export function keepSet(names: string[], policy: Policy = RETENTION): Set<string> {
+  const entries = names
+    .map((name) => ({ name, date: snapshotDate(name) }))
+    .filter((e): e is { name: string; date: Date } => e.date !== null)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const keep = new Set<string>();
+  const tier = (key: (d: Date) => string, n: number) => {
+    if (n <= 0) return;
+    const newest = new Map<string, string>();
+    for (const e of entries) newest.set(key(e.date), e.name);
+    for (const k of [...newest.keys()].sort().reverse().slice(0, n)) keep.add(newest.get(k)!);
+  };
+  tier(ymd, policy.daily);
+  tier(isoWeek, policy.weekly);
+  tier((d) => ymd(d).slice(0, 7), policy.monthly);
+  tier((d) => ymd(d).slice(0, 4), policy.yearly);
+  return keep;
+}
+
+/** The snapshot folders in a backup folder, oldest first. */
+export function listSnapshots(dir: string): string[] {
+  try {
+    return readdirSync(join(dir, "snapshots"))
+      .filter((n) => snapshotDate(n) !== null)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Remove the snapshots the retention policy doesn't keep; the newest is always kept. Returns how many went. */
+export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION): number {
+  const all = listSnapshots(dir);
+  const keep = keepSet(all, policy);
+  if (all.length) keep.add(all[all.length - 1]!);
+  let n = 0;
+  for (const name of all) {
+    if (keep.has(name)) continue;
+    rmSync(join(dir, "snapshots", name), { recursive: true, force: true });
+    n++;
+  }
+  return n;
+}
+
+/**
+ * Remove each file in files/ that no snapshot left and no live database names. Refuses (removes nothing) when any
+ * snapshot's manifest or any live vault database can't be read: a file it can't prove unneeded stays.
+ */
+export function sweepFiles(home: string, dir: string, env: NodeJS.ProcessEnv = process.env): { removed: number; skipped?: string } {
+  const named = new Set<string>();
+  for (const snap of listSnapshots(dir)) {
+    const m = readJson(join(dir, "snapshots", snap, "manifest.json")) as Manifest | undefined;
+    if (!m || m.version !== 2 || typeof m.vaults !== "object" || m.vaults === null) return { removed: 0, skipped: `snapshots/${snap}/manifest.json can't be read` };
+    for (const [v, e] of Object.entries(m.vaults)) for (const [p, a] of Object.entries(e.attachments ?? {})) named.add(a?.file ?? `${v}/${p}`);
+  }
+  const filesDir = join(dir, "files");
+  const indexPath = join(filesDir, "index.json");
+  const index: Index = readJson(indexPath) ?? {};
+  for (const v of homeVaults(home)) {
+    const root = assetsRoot(home, v, env);
+    let paths: Map<string, boolean>;
+    try {
+      paths = attachmentsIn(join(home, "vault", "data", v, "vault.db"));
+    } catch (err) {
+      return { removed: 0, skipped: `the live vault ${v} can't be read (${err instanceof Error ? err.message : String(err)})` };
+    }
+    // The live vault names a path: its current copy stays (and, should the index not know it, the path's own place).
+    for (const p of paths.keys()) {
+      const c = canonicalAssetPath(root, p);
+      if (!c) continue;
+      named.add(`${v}/${c}`);
+      const cur = index[`${v}/${c}`]?.file;
+      if (cur) named.add(cur);
+    }
+  }
+  let removed = 0;
+  for (const rel of filesUnder(filesDir, (n) => n === "index.json" || n.startsWith("."))) {
+    const file = rel.split(sep).join("/");
+    if (named.has(file)) continue;
+    unlinkSync(join(filesDir, rel));
+    removed++;
+    // Empty folders left behind go too, up to files/<vault>.
+    for (let d = dirname(join(filesDir, rel)); inside(d, filesDir) && d !== filesDir; d = dirname(d)) {
+      try {
+        rmdirSync(d);
+      } catch {
+        break;
+      }
+    }
+  }
+  for (const [key, e] of Object.entries(index)) if (!existsSync(join(filesDir, e.file ?? key))) delete index[key];
+  if (existsSync(filesDir)) writeJsonAtomic(indexPath, index);
+  return { removed };
+}
+
+// ── the schedule ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The next local time at `HH:MM` strictly after `now`. */
+export function nextDue(now: Date, time: string): Date {
+  const t = parseTime(time) ?? parseTime(DEFAULT_TIME)!;
+  const d = new Date(now);
+  d.setHours(t.hour, t.minute, 0, 0);
+  if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
+  return d;
+}
+
+/** Whether a scheduled backup is due now: on, and no good backup in the last interval. */
+export function catchUpDue(home: string, env: NodeJS.ProcessEnv = process.env, now = new Date()): boolean {
+  const s = backupSettings(home, env);
+  if (s.schedule === "off") return false;
+  const last = readLastBackup(home, s.dir);
+  const ok = last?.last_ok_at ? Date.parse(last.last_ok_at) : Number.NaN;
+  return !(now.getTime() - ok < INTERVAL_MS);
+}
+
+const CORE_ENTRY = fileURLToPath(new URL("./parachute-core.ts", import.meta.url));
+
+/** A running backup: the spawned `parachute-core backup now`. */
+export interface Child {
+  exited: Promise<number>;
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+export interface Schedule {
+  /** When the timer fires next. */
+  next: Date;
+  /** End the timer, and a backup under way (waiting up to 2 s for it to go). */
+  stop(): Promise<void>;
+}
+
+/**
+ * The server's one backup timer. At start: a home due a backup gets one now. Then one timer for the next due time;
+ * when it fires it reads the settings again (a schedule turned off since is skipped) and arms the next. Each backup
+ * is a child process, so requests never wait on it; one at a time. `stop` ends the timer and a backup under way.
+ */
+export function armBackupSchedule(home: string, opts: { say?: (s: string) => void; spawn?: () => Child; env?: NodeJS.ProcessEnv } = {}): Schedule {
+  const env = opts.env ?? process.env;
+  const say = opts.say ?? ((s: string) => console.log(`parachute serve: ${s}`));
+  let running: Child | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const spawn =
+    opts.spawn ??
+    (() =>
+      Bun.spawn([process.execPath, CORE_ENTRY, "backup", "now", "--scheduled"], {
+        env,
+        stdout: "inherit",
+        stderr: "inherit",
+      }));
+  const run = (why: string) => {
+    if (running || stopped) return;
+    say(`backing up (${why})`);
+    const startedAt = new Date().toISOString();
+    const child = spawn();
+    running = child;
+    void child.exited.then(
+      (code) => {
+        if (running === child) running = null;
+        // A child that stopped before recording anything (refused by a check, killed) is recorded here, so health says
+        // failed rather than never or stale.
+        if (code === 0 || stopped) return;
+        const dir = backupSettings(home, env).dir;
+        const last = readLastBackup(home, dir);
+        if (last && last.at >= startedAt) return;
+        say(`the backup exited ${code} without recording a result`);
+        recordFailure(home, dir, startedAt, `the scheduled backup exited ${code} before it finished; run \`parachute backup now\` to see why`, last);
+      },
+      () => {
+        if (running === child) running = null;
+      },
+    );
+  };
+  const sched: Schedule = {
+    next: new Date(),
+    // Serve is stopping: no new backup, and one under way stops too (its half snapshot is removed by the next run),
+    // so nothing of this server holds the home once it has stopped.
+    async stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      const child = running;
+      if (!child) return;
+      child.kill("SIGTERM");
+      await Promise.race([child.exited, Bun.sleep(2_000)]);
+    },
+  };
+  let fired = 0;
+  const arm = () => {
+    if (stopped) return;
+    const s = backupSettings(home, env);
+    // Off still arms the daily check, at the default time: `backup schedule on` then takes effect within a day. The next
+    // time is counted from a minute past the last one that fired, so a clock stepped back can't fire the same 03:00 twice.
+    sched.next = nextDue(new Date(Math.max(Date.now(), fired + 60_000)), s.schedule === "off" ? DEFAULT_TIME : s.schedule);
+    timer = setTimeout(() => {
+      fired = sched.next.getTime();
+      if (backupSettings(home, env).schedule !== "off") run("scheduled");
+      arm();
+    }, Math.max(1000, sched.next.getTime() - Date.now()));
+    timer.unref?.();
+  };
+  if (catchUpDue(home, env)) run(readLastBackup(home, backupSettings(home, env).dir) ? "the last good backup is over a day old" : "no backup yet");
+  arm();
+  return sched;
+}
+
+// ── parachute backup ─────────────────────────────────────────────────────────────────────────────────────────
+
+const USAGE = [
+  "usage: parachute backup [now]              back the whole home up now",
+  "       parachute backup status [--json]    is it backed up: ok, never, stale, failed, off or same-disk",
+  "       parachute backup list [--json]      the snapshots kept",
+  "       parachute backup schedule [off|on|HH:MM]   when the running server backs up (default daily 03:00)",
+  "",
+  "Settings (parachute.yaml, or env): backup.dir (PARACHUTE_BACKUP_DIR), backup.schedule (PARACHUTE_BACKUP_SCHEDULE),",
+  "backup.post_hook (PARACHUTE_BACKUP_POST_HOOK). See docs/BACKUPS.md.",
+].join("\n");
+
+/** Old `parachute-vault backup` arguments, in today's words. */
+export function oldBackupArgs(args: string[]): string[] {
+  if (args[0] === "status") return ["status", ...args.slice(1)];
+  const i = args.indexOf("--schedule");
+  if (i >= 0) {
+    const v = args[i + 1];
+    // One schedule now, daily: the old hourly and weekly become it (CHANGELOG), manual is off.
+    return ["schedule", v === "manual" ? "off" : v === "daily" || v === "hourly" || v === "weekly" ? "on" : (v ?? "")];
+  }
+  return ["now", ...args];
+}
+
+/** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed, 2 usage. */
+export function backupCommand(args: string[], home: string, env: NodeJS.ProcessEnv = process.env, out = console.log, err = console.error): number {
+  const [verb = "now", ...rest] = args;
+  const json = rest.includes("--json");
+  if (verb === "help" || verb === "--help" || verb === "-h") {
+    out(USAGE);
+    return 0;
+  }
+  if (verb === "now") {
+    const scheduled = rest.includes("--scheduled");
+    const s = backupSettings(home, env);
+    if (!scheduled && !json) out(`Backing up ${home} to ${s.dir}`);
+    const r = runBackup(home, { env, say: json || scheduled ? undefined : (l) => out(l) });
+    if (json) out(JSON.stringify(r, null, 1));
+    else if (r.result === "ok") {
+      out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
+      if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
+      const h = backupHealth(home, env);
+      if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);
+    } else err(`parachute backup: failed: ${r.error}`);
+    return r.result === "ok" ? 0 : 1;
+  }
+  if (verb === "status") {
+    const h = backupHealth(home, env);
+    if (json) out(JSON.stringify(h, null, 1));
+    else {
+      out(`backup: ${h.status}: ${h.detail}`);
+      out(`  folder:   ${h.dir}`);
+      out(`  schedule: ${h.schedule === "off" ? "off" : `daily at ${h.schedule}`}`);
+      const legacy = legacyVaultBackup(home);
+      if (legacy) out(`  note: ${legacy}`);
+    }
+    return 0;
+  }
+  if (verb === "list") {
+    const s = backupSettings(home, env);
+    const names = listSnapshots(s.dir);
+    if (json) {
+      out(JSON.stringify({ dir: s.dir, snapshots: names }, null, 1));
+      return 0;
+    }
+    if (!names.length) out(`No snapshots in ${s.dir}`);
+    for (const n of names) out(`  ${n}`);
+    return 0;
+  }
+  if (verb === "schedule") {
+    const v = (rest.find((a) => !a.startsWith("-")) ?? "").trim().toLowerCase();
+    if (!v) {
+      const s = backupSettings(home, env);
+      out(s.schedule === "off" ? "off" : `daily at ${s.schedule}`);
+      return 0;
+    }
+    if (v === "on") unsetSetting(home, "backup.schedule");
+    else if (v === "off" || parseTime(v)) setSetting(home, "backup.schedule", v === "off" ? "off" : normTime(v));
+    else {
+      err(`parachute backup schedule: "${v}" is not off, on or a time such as 03:00`);
+      return 2;
+    }
+    const s = backupSettings(home, env);
+    if (env[ENV.schedule]) out(`note: ${ENV.schedule}=${env[ENV.schedule]} is set and wins over parachute.yaml`);
+    out(s.schedule === "off" ? "Scheduled backups: off. `parachute backup now` still runs one." : `Scheduled backups: daily at ${s.schedule}. A running server uses the new time after its next due backup, or at its next start.`);
+    return 0;
+  }
+  err(`parachute backup: unknown command "${verb}"\n${USAGE}`);
+  return 2;
+}
+
+/** The vault's old backup settings (config.yaml `backup:` destinations), which nothing reads any more. */
+function legacyVaultBackup(home: string): string | null {
+  try {
+    const text = readFileSync(join(home, "vault", "config.yaml"), "utf8");
+    if (/^backup:\s*$/m.test(text) && /^\s+destinations:\s*$/m.test(text) && /^\s+-\s*kind:/m.test(text)) {
+      return "vault/config.yaml still names backup destinations; they are no longer used. To copy backups there, set backup.post_hook (docs/BACKUPS.md)";
+    }
+  } catch {}
+  return null;
+}

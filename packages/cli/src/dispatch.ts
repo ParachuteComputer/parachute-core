@@ -79,7 +79,7 @@ function coreHelp(): string {
 export function route(
   role: Role,
   argv: string[],
-): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
+): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { backup: string[]; old?: true } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
   if (role === "core" && argv[0] === "install") return { install: argv.slice(1) };
   if (role === "core" && argv[0] === "probe") return { probe: argv.slice(1) };
   // `parachute jobs run` too: the name a box owner types (the hub's CLI has no `jobs`)
@@ -97,6 +97,9 @@ export function route(
   if (cli === "hub" && cmd === "changes") return { changes: rest };
   // `config` (settings.ts) is the home's parachute.yaml; `parachute-vault config` stays the vault's own.
   if (role !== "vault" && cli === "hub" && cmd === "config") return { config: rest };
+  // `backup` is core's (backup.ts): the whole home. The vault's old `backup [status] [--schedule]` comes here too.
+  if (cli === "hub" && cmd === "backup") return { backup: rest };
+  if (cli === "vault" && cmd === "backup") return { backup: rest, old: true };
   if (cli === "hub" && cmd === "serve" && rest.includes("--embedded")) return { embedded: rest };
   if (cli === "hub" && cmd === "bootstrap") return { bootstrap: rest };
   return { cli, argv: args };
@@ -223,6 +226,18 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
     const { upgradeUsage } = await import("./upgrade.ts");
     console.error(`parachute vault upgrade: the vault is part of this program; upgrade it with \`parachute upgrade\`\n${upgradeUsage()}`);
     process.exit(2);
+  }
+  // `backup` only reads the home (VACUUM INTO, file copies), so it runs before the newer-data and rolled-back checks:
+  // a backup of a home this program can't serve is still a backup, and the scheduled one must never stop at them
+  // (a large database with a live WAL can't be checked on macOS, home.ts readDatabase). It writes only its own folder
+  // (and parachute.yaml, for `schedule`).
+  if ("backup" in r) {
+    const { backupCommand, oldBackupArgs } = await import("./backup.ts");
+    if (notice) {
+      const { announce } = await import("./front.ts");
+      announce(notice, home);
+    }
+    process.exit(backupCommand(r.old ? oldBackupArgs(r.backup) : r.backup, home));
   }
   // Every command but `version` (answered above) runs behind the check, help included: the moved CLIs do work on
   // the home before they read their arguments (the vault moves older layouts first), so `serve --help` is a command.
@@ -420,6 +435,11 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if (r.cli === "hub" && r.argv[0] === "serve") {
     const { processModel, serveInProcess } = await import("./serve.ts");
     if (processModel() === "in-process") await serveInProcess(r.argv.slice(1));
+  }
+  // `status` and `doctor` report the home's backup (backup.ts): the hub's code asks through this probe.
+  if (r.cli === "hub") {
+    const [{ setBackupHealthProbe }, { backupHealth }] = await Promise.all([import("@openparachute/hub/src/backup-health.ts"), import("./backup.ts")]);
+    setBackupHealthProbe(() => backupHealth(home));
   }
   const entry = r.cli === "hub" ? HUB_CLI : VAULT_CLI;
   // Both CLIs read process.argv.slice(2) when they load, and may start themselves again from process.argv[1].

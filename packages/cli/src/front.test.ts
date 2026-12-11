@@ -14,7 +14,7 @@ describe("parachute: the 0.9 front door", () => {
       [["setup", "expose", "tailnet"], ["expose", "tailnet"]],
       [["setup", "mcp", "claude"], ["vault", "mcp-install"]],
       [["setup", "--embedded", "--json"], ["bootstrap", "--embedded", "--json"]],
-      [["backup", "schedule"], ["vault", "backup", "--schedule"]],
+      [["backup", "schedule", "off"], ["backup", "schedule", "off"]], // core answers it (backup.ts)
       [["tokens", "list"], ["keys", "list"]],
     ];
     for (const [argv, want] of cases) expect({ argv, run: frontDoor(argv).argv, notice: frontDoor(argv).notice }).toEqual({ argv, run: want, notice: undefined });

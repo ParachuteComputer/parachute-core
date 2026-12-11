@@ -47,6 +47,7 @@
  * network/manager/db call — same discipline as `status.ts`.
  */
 
+import { backupHealth } from "../backup-health.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -124,7 +125,7 @@ export interface CheckResult {
 }
 
 /** A logical group of checks in the human report. */
-const GROUP_ORDER = ["Hub", "Modules", "Configuration", "Grants", "Migration", "Exposure", "Data"] as const;
+const GROUP_ORDER = ["Hub", "Modules", "Configuration", "Grants", "Migration", "Exposure", "Data", "Backups"] as const;
 type Group = (typeof GROUP_ORDER)[number];
 
 interface GroupedCheck extends CheckResult {
@@ -1681,7 +1682,27 @@ async function runChecks(
   add("Migration", [...migration, ...checkOldUnits(configDir)]);
   add("Exposure", [exposure, versionDrift]);
   add("Data", dataChecks(findDataProblems(configDir, deps.data)));
+  add("Backups", checkBackup());
   return grouped;
+}
+
+/**
+ * The home's backup (T-700 F6, §5.5), from core's probe: ok passes; off, never, stale and same-disk warn; a failed last
+ * run fails. Nothing when the hub runs without core.
+ */
+function checkBackup(): CheckResult[] {
+  const b = backupHealth();
+  if (!b) return [];
+  const status: CheckStatus = b.status === "ok" ? "pass" : b.status === "failed" ? "fail" : "warn";
+  const fix =
+    b.status === "same-disk"
+      ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
+      : b.status === "off"
+        ? "parachute backup schedule on"
+        : b.status === "ok"
+          ? undefined
+          : "parachute backup now";
+  return [{ name: "backup", title: `Home backup: ${b.status}`, status, detail: `${b.detail} (folder ${b.dir})`, ...(fix ? { fix } : {}) }];
 }
 
 const MARK: Record<CheckStatus, string> = { pass: "✓", warn: "⚠", fail: "✗" };
