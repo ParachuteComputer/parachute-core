@@ -779,16 +779,17 @@ describe("WS live-query — the token keeps counting after the socket opens (T-7
   });
 });
 
-describe("WS live-query — changes_only=true skips the snapshot (T-700 F11)", () => {
-  // RED without the fix: drop the `changesOnly ? [CHANGES_ONLY_READY_FRAME] :` in ws-server.ts and the first frame is
-  // a snapshot; hold no ids for a scoped changes_only sub and the third test gets no `remove`.
-  it("sends one ready frame, no notes, then the live changes", async () => {
+describe("WS live-query — snapshot=none skips the snapshot (T-700 F11)", () => {
+  // RED without the fix: drop the `snapshotNone ? [SNAPSHOT_NONE_FRAME] :` in ws-server.ts and the first frame carries
+  // the notes; hold no ids for a scoped snapshot=none sub and the remove test gets no `remove`.
+  const NONE_FRAME = { type: "snapshot", mode: "none", notes: [], done: true };
+  it("sends one empty snapshot frame with mode none, then the live changes", async () => {
     await store.createNote("already here", { tags: ["chat"] });
     const { server } = makeServer();
-    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&changes_only=true`);
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&snapshot=none`);
     await h.ready();
     h.send({ type: "auth", token: "good" });
-    expect(await h.nextMessage()).toEqual({ type: "ready", changes_only: true });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
 
     await store.createNote("live one", { tags: ["chat"] });
     const m = await h.nextMessage();
@@ -797,10 +798,10 @@ describe("WS live-query — changes_only=true skips the snapshot (T-700 F11)", (
     h.close();
   });
 
-  it("without the flag (or with changes_only=false) the snapshot still comes first", async () => {
+  it("without the param (or with snapshot=full) the snapshot still comes first", async () => {
     await store.createNote("already here", { tags: ["chat"] });
     const { server } = makeServer();
-    for (const qs of ["tag=chat", "tag=chat&changes_only=false"]) {
+    for (const qs of ["tag=chat", "tag=chat&snapshot=full"]) {
       const h = connect(server.port, `/vault/${VAULT}/api/subscribe?${qs}`);
       await h.ready();
       h.send({ type: "auth", token: "good" });
@@ -810,13 +811,13 @@ describe("WS live-query — changes_only=true skips the snapshot (T-700 F11)", (
     }
   });
 
-  it("a tag-scoped changes_only sub still gets the remove when a note it could see leaves its scope", async () => {
+  it("a tag-scoped snapshot=none sub still gets the remove when a note it could see leaves its scope", async () => {
     const eng = await store.createNote("eng note", { tags: ["shared", "work/eng"] });
     const { server } = makeServer();
-    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?changes_only=1`);
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?snapshot=none`);
     await h.ready();
     h.send({ type: "auth", token: "scoped-eng" });
-    expect(await h.nextMessage()).toEqual({ type: "ready", changes_only: true });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
 
     // Tag writes alone dispatch no live event here; the body edit after it does, and the sub sends the remove only
     // because it holds the id (the note is out of its scope by then).
@@ -826,5 +827,17 @@ describe("WS live-query — changes_only=true skips the snapshot (T-700 F11)", (
     expect(m).toMatchObject({ type: "remove", id: eng.id });
     h.close();
   });
-});
 
+  it("refuses any other snapshot value at upgrade with 400 invalid_query naming snapshot", async () => {
+    const { server } = makeServer();
+    for (const v of ["true", "None", ""]) {
+      const res = await fetch(`http://localhost:${server.port}/vault/${VAULT}/api/subscribe?snapshot=${v}`, {
+        headers: { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "13" },
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.error_type).toBe("invalid_query");
+      expect(body.field).toBe("snapshot");
+    }
+  });
+});

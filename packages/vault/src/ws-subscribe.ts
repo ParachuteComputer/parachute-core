@@ -101,7 +101,7 @@ function json(data: unknown, status = 200): Response {
  * mirrors the REST route's `parseBool` (`true`/`1` → full; anything else → lean)
  * so the two doors read the flag identically.
  */
-export function validateWsSubscribeQuery(url: URL): { error: Response } | { queryOpts: QueryOpts; includeContent: boolean; changesOnly: boolean } {
+export function validateWsSubscribeQuery(url: URL): { error: Response } | { queryOpts: QueryOpts; includeContent: boolean; snapshotNone: boolean } {
   if (url.searchParams.get("search")) {
     return {
       error: json(
@@ -139,11 +139,25 @@ export function validateWsSubscribeQuery(url: URL): { error: Response } | { quer
   // a subscriber opts into the lean shape with `include_content=false`.
   const rawIncludeContent = url.searchParams.get("include_content");
   const includeContent = rawIncludeContent === null ? true : rawIncludeContent === "true" || rawIncludeContent === "1";
-  // `changes_only=true` (T-700 F11): no snapshot, only the changes after subscribe. Default false, so every existing
-  // subscriber still gets the snapshot. Read as include_content is (`true`/`1`).
-  const rawChangesOnly = url.searchParams.get("changes_only");
-  const changesOnly = rawChangesOnly === "true" || rawChangesOnly === "1";
-  return { queryOpts, includeContent, changesOnly };
+  // `snapshot` (T-700 F11): omitted or `full` sends the snapshot as before; `none` sends no snapshot, only the changes
+  // after subscribe. Anything else is refused, so a typo can't silently mean "full".
+  const rawSnapshot = url.searchParams.get("snapshot");
+  if (rawSnapshot !== null && rawSnapshot !== "full" && rawSnapshot !== "none") {
+    return {
+      error: json(
+        {
+          error: `\`snapshot\` must be "full" or "none", got ${JSON.stringify(rawSnapshot)}`,
+          error_type: "invalid_query",
+          code: "INVALID_QUERY",
+          field: "snapshot",
+          got: rawSnapshot,
+          hint: "pass snapshot=none to skip the snapshot, or omit it (snapshot=full) for the snapshot first",
+        },
+        400,
+      ),
+    };
+  }
+  return { queryOpts, includeContent, snapshotNone: rawSnapshot === "none" };
 }
 
 /** 503 body for the per-vault WS-subscription cap (mirrors the SSE 503). */
@@ -199,11 +213,11 @@ export function buildSnapshotFrames(notes: Array<Note | NoteIndex>): string[] {
 }
 
 /**
- * The one frame a `changes_only=true` subscription gets in place of the snapshot: `{type:"ready", changes_only:true}`,
- * sent once the subscription is live, so a client knows from when changes reach it. It is not a snapshot (an empty
- * one would read as "the set is empty"); the client keeps the set it already has, from a REST list or its cache.
+ * The one frame a `snapshot=none` subscription gets in place of the snapshot: `{type:"snapshot", mode:"none", notes:[],
+ * done:true}`, sent once the subscription is live, so a client knows from when changes reach it. `mode:"none"` says the
+ * empty `notes` is not "the set is empty": the client keeps the set it already has, from a REST list or its cache.
  */
-export const CHANGES_ONLY_READY_FRAME = JSON.stringify({ type: "ready", changes_only: true });
+export const SNAPSHOT_NONE_FRAME = JSON.stringify({ type: "snapshot", mode: "none", notes: [], done: true });
 
 /** A parsed client message (auth / re-auth / other / malformed). */
 export type ParsedClientMessage =

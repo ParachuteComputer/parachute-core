@@ -1774,12 +1774,15 @@ The query takes the list filters (`tag`, `meta[...]`, `path_prefix` and the rest
 `has_links` or date filters, which answer `400 UNSUPPORTED_SUBSCRIPTION_QUERY`); `limit` and `offset` are ignored.
 The first message is `{"type":"auth","token":"..."}`. Then:
 
-- By default, the snapshot: one or more `{"type":"snapshot","notes":[...],"done":false|true}` frames holding every
-  matching note (concatenate until `done: true`, then replace your set), on every connect and reconnect.
-- `changes_only=true` (T-700 F11; `1` also works): no snapshot. One `{"type":"ready","changes_only":true}` frame
-  says the subscription is live; every change after it arrives. Use it when you already hold the set (from a REST
-  list or a cache) and would throw the snapshot away. Changes made between your list and the `ready` frame are not
-  sent; read the list again after `ready` (or with a `cursor`) if you can't miss one.
+- By default (or `snapshot=full`), the snapshot: one or more `{"type":"snapshot","notes":[...],"done":false|true}`
+  frames holding every matching note (concatenate until `done: true`, then replace your set), on every connect and
+  reconnect.
+- `snapshot=none` (T-700 F11): no snapshot. One `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame
+  says the subscription is live; every change after it arrives. `mode: "none"` means "no snapshot", not "the set is
+  empty": keep the set you already hold (from a REST list or a cache). Changes made between your list and that frame
+  are not sent; read the list again after it (or with a `cursor`) if you can't miss one. A tag-scoped or skills-pinned
+  token still gets `remove` when a note leaves its scope. Any other `snapshot` value answers `400 invalid_query`
+  with `field: "snapshot"`.
 - Then live frames: `{"type":"upsert","note":{...}}` and `{"type":"remove","id":"..."}`.
 
 `include_content=false` makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`

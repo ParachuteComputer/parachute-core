@@ -72,7 +72,7 @@ import {
   WS_CLOSE,
   WS_REVALIDATE_MS,
   buildSnapshotFrames,
-  CHANGES_ONLY_READY_FRAME,
+  SNAPSHOT_NONE_FRAME,
   parseClientMessage,
   sameTagScope,
   subscriptionCapResponse,
@@ -380,10 +380,10 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     // Lean list subscriptions (`include_content=false`) ship the `NoteIndex`
     // projection — snapshot + live upserts — instead of full note bodies.
     const lean = !validated.includeContent;
-    // `changes_only=true` (T-700 F11): no snapshot frames, one `ready` frame instead. A tag-scoped or skills-pinned
-    // sub still reads the matching set, because it holds those ids (`heldIds`) to know which removals to send; an
-    // unscoped one holds nothing, so it skips the read too.
-    const changesOnly = validated.changesOnly;
+    // `snapshot=none` (T-700 F11): no snapshot notes, one `{type:"snapshot", mode:"none", notes:[], done:true}` frame
+    // instead. A tag-scoped or skills-pinned sub still reads the matching set, because it holds those ids (`heldIds`)
+    // to know which removals to send; an unscoped one holds nothing, so it skips the read too.
+    const snapshotNone = validated.snapshotNone;
 
     let tagScopeAllowed: Set<string> | null;
     let matcher;
@@ -400,7 +400,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       const scopedOpts = scopeQueryTags(validated.queryOpts, tagScopeAllowed, auth.scoped_tags);
       matcher = await buildLiveMatcher(store, scopedOpts);
       const holdsIds = auth.scoped_tags !== null || !!auth.skills_pin;
-      if (changesOnly && !holdsIds) {
+      if (snapshotNone && !holdsIds) {
         snapshotNotes = [];
       } else {
         // Snapshot = the COMPLETE scoped matching set — strip paging so snapshot ⊇ live.
@@ -424,7 +424,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     // of a visible note's out-of-scope co-tags any more than `GET /api/notes`
     // does. Scrubbing AFTER the projection keeps the filter reading the full
     // tag set. No-op for an unscoped subscription.
-    const frames = changesOnly ? [CHANGES_ONLY_READY_FRAME] : buildSnapshotFrames(
+    const frames = snapshotNone ? [SNAPSHOT_NONE_FRAME] : buildSnapshotFrames(
       lean
         ? scrubNotesTagsByScope(snapshotNotes.map(toNoteIndex), tagScopeAllowed, auth.scoped_tags)
         : scrubNotesTagsByScope(snapshotNotes, tagScopeAllowed, auth.scoped_tags),

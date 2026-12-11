@@ -31,8 +31,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   sessions). A structured list paged by `offset` (no cursor) refuses a `limit` over 1000, `400 invalid_query` /
   MCP `invalid_query` on `limit` (wire change: a cut page would make offset paging skip notes); search, semantic and
   aggregate ignore offset and cut. A scoped aggregate still counts every match.
-- **`changes_only=true` on `/api/subscribe`** (F11). No snapshot: one `{type:"ready", changes_only:true}` frame,
-  then live `upsert`/`remove`. Default unchanged. See HTTP_API.md "Live subscribe".
+- **`snapshot=none` on `/api/subscribe`** (F11). No snapshot: one `{type:"snapshot", mode:"none", notes:[], done:true}`
+  frame, then live `upsert`/`remove`. Omitted or `snapshot=full` unchanged; any other value is `400 invalid_query`.
+  See HTTP_API.md "Live subscribe".
 
 ### Changed (T-655 Phase 2: schema 35, one links table)
 - **Schema 35: every link is one row, whatever became of it.** `links`, `unresolved_wikilinks` and

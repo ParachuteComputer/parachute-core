@@ -22,8 +22,9 @@ the wire-level detail.
   whole vault in one response. A wire change: a list paged by `offset` (no cursor) with a `limit` over 1,000 is now
   refused (`400 invalid_query`), since a cut page would make offset paging skip notes; a client that paged that way
   pages by 1,000 or by cursor.
-- **Live subscribe.** `/api/subscribe?changes_only=true` skips the snapshot: one `{"type":"ready","changes_only":true}`
-  frame, then only the changes. Without it nothing changes.
+- **Live subscribe.** `/api/subscribe?snapshot=none` skips the snapshot: one
+  `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame, then only the changes. Omitted or `snapshot=full`
+  nothing changes; any other value is `400 invalid_query`.
 
 ## Unreleased: an open live socket stops when its token stops (T-700 B2, no schema change) [#PR]
 
