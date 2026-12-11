@@ -196,6 +196,21 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "vault", "data", "other", "vault.yaml"), "utf8")).toContain("name: other");
   }, 60_000);
 
+  test("an older snapshot that skipped a vault in an older folder (vaults/<name>): the live one is carried whole", () => {
+    const h = makeHome();
+    mkdirSync(join(h.home, "vaults", "legacy"), { recursive: true });
+    const src = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    src.run("VACUUM INTO ?", [join(h.home, "vaults", "legacy", "vault.db")]);
+    src.close();
+    writeFileSync(join(h.home, "vaults", "legacy", "vault.yaml"), "name: legacy\n");
+    const old = join(h.base, "parachute-upgrade", "legacy");
+    upgradeBackup(h.home, old, "0.8", ["vaults/legacy/vault.db"]);
+    const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    expect(existsSync(join(h.home, "vaults", "legacy", "vault.db"))).toBe(true);
+    expect(readFileSync(join(h.home, "vaults", "legacy", "vault.yaml"), "utf8")).toBe("name: legacy\n");
+  }, 60_000);
+
   test.skipIf(process.getuid?.() === 0)("a restore that fails mid-swap puts back everything it carried; nothing is lost", () => {
     const h = makeHome();
     for (const d of ["core", "transcription"]) {
@@ -214,14 +229,14 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "core", "x", "file"), "utf8")).toBe("core bytes");
     expect(readFileSync(join(h.home, "transcription", "x", "file"), "utf8")).toBe("transcription bytes");
     expect(existsSync(join(h.home, "hub.db"))).toBe(true);
-    expect(readdirSync(h.base).filter((n) => n.includes("restoring") || n.includes("before-restore"))).toEqual([]);
+    expect(readdirSync(h.base).filter((n) => n.includes("restoring") || n.includes("before-restore") || n.includes("restore-rescue"))).toEqual([]);
   }, 60_000);
 
   test("a manifest path that leaves the snapshot is a fault, and nothing is written outside", () => {
     const h = makeHome();
     const m = join(h.dir, "snapshots", h.snapshot, "manifest.json");
     const manifest = JSON.parse(readFileSync(m, "utf8"));
-    writeFileSync(join(h.dir, "snapshots", "planted"), "payload");
+    writeFileSync(join(h.dir, "snapshots", h.snapshot, "planted"), "payload"); // where ../planted from home/ is
     manifest.files["../planted"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
     chmodSync(m, 0o600);
     writeFileSync(m, JSON.stringify(manifest));
@@ -231,12 +246,25 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
     expect(r.code).toBe(1);
     expect(existsSync(join(h.base, "planted"))).toBe(false);
+    // One vault: a path inside the snapshot's home/ (so verify passes it) that leaves the vault's folder is refused
+    // when it would be written.
+    delete manifest.files["../planted"];
+    writeFileSync(join(h.dir, "snapshots", h.snapshot, "home", "x"), "payload");
+    manifest.files["vault/data/notes/../../../x"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
+    writeFileSync(m, JSON.stringify(manifest));
+    const one = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-x"], h.home, {}, o, e));
+    expect(one.code).toBe(1);
+    expect(one.err).toContain("leaves");
+    expect(existsSync(join(h.home, "x"))).toBe(false);
+    expect(existsSync(join(h.home, "vault", "data", "notes-x"))).toBe(false);
   }, 60_000);
 
   test("vault.yaml under a new name drops the copy's api_keys block, keeps the rest", () => {
     const yaml = 'name: notes\ncreated_at: "2026-12-01"\napi_keys:\n  - id: k1\n    key_hash: sha256:made-up\n  - id: k2\n    key_hash: sha256:also\ndescription: |\n  kept\n';
     expect(renamedVaultYaml(yaml, "notes-back")).toBe('name: notes-back\ncreated_at: "2026-12-01"\ndescription: |\n  kept\n');
     expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
+    // A comment or a blank line inside the block, and an unindented list, don't end it.
+    expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
   });
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {

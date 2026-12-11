@@ -128,7 +128,8 @@ with `PARACHUTE_BACKUP_DIR` or the snapshot's path. It asks before it starts; ad
 A snapshot from before manifest version 2 (an upgrade's database backup) holds only the databases: the restore puts
 those back over the live home's settings, keeps the live attachment files and any live database the snapshot doesn't
 hold (one its backup skipped as unreadable, a vault it doesn't have), and says that attachment files weren't in the
-snapshot.
+snapshot. A vault such a snapshot keeps in an older folder than the home keeps it in now (`vaults/` before
+`vault/data/`) is refused, since restoring it would leave two copies.
 
 A home that is a symlink (`~/.parachute` → a data disk) is restored where its data is; the link is left as it is. If
 a step fails, the restore puts back what it moved and removes its staged copy; if putting back fails too, it says
