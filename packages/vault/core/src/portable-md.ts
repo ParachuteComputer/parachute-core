@@ -3496,24 +3496,8 @@ async function importVaultReplay(
     // T-700 F5: a merge into a vault with records keeps the vault's own shell records. One the vault has its own of
     // is left out here, before `seenNotes` (so no later pass adds its links or files to anything) and before the
     // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
-    // vault's own: it is written as before (a built-in clash held; a path clash caught below).
-    if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
-      // Another record of this export at the same path would make the write fail (a path the import itself took),
-      // in a real run only; found here, a dry run lists it too.
-      const samePath = normalizePath(path);
-      const twin = samePath
-        ? [...seenNotes.values()].find((n) => n.extension === extension && normalizePath(n.path) === samePath)
-        : undefined;
-      if (twin) {
-        stats.skipped_builtins?.push({
-          id,
-          path,
-          kind: shellDef.type,
-          types: importedTypes,
-          reason: `another record of this export (${twin.id}) is at the same path; left out`,
-        });
-        continue;
-      }
+    // vault's own: it is written as before (a built-in clash held; a path clash caught below, in a real run only).
+    if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && ![...(types ?? []), ...(tags ?? [])].includes("parachute/held")) {
       const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
       if (own) {
         stats.skipped_builtins?.push({
@@ -3595,14 +3579,17 @@ async function importVaultReplay(
     try {
       await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
-      // A shell record whose path is taken after all (by a record this import wrote, or one the check above couldn't
-      // see): on a merge into a vault with records it is left out and reported, never aborting the import (T-700 F5).
-      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
+      // A shell or held record whose path is taken after all (by a record this import wrote, or one the check above
+      // couldn't see): on a merge into a vault with records it is left out and reported, never aborting the import
+      // (T-700 F5). Before, a merge left out every such record without a word. Other records abort on a taken path,
+      // as they always have.
+      const heldNow = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
+      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && (heldNow || (shellDef && nonHeldBuiltins.length === 1))) {
         seenNotes.delete(id);
         stats.skipped_builtins?.push({
           id,
           path,
-          kind: shellDef.type,
+          kind: heldNow ? "parachute/held" : shellDef!.type,
           types: importedTypes,
           reason: `${err.message || String(err)}; left out`,
         });
@@ -3949,8 +3936,9 @@ function vaultOwnShellClash(
 ): string | null {
   const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id));
   if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
-  // The normalized path, as the store stores it, in any case: every path lookup (getNoteByPath, wikilinks, if_exists)
-  // folds case, so a second record at a case-twin of the vault's path would make those lookups ambiguous.
+  // The normalized path, as the store stores it, in any (ASCII) case: path lookups (getNoteByPath, wikilinks, if_exists)
+  // fold case, so a shell record at a case-twin of the vault's path is the vault's own too. Shell records only; other
+  // records merge by path as they always have.
   const path = normalizePath(rec.path);
   if (path) {
     const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? COLLATE NOCASE AND extension = ?").all(path, rec.extension) as { id: string; path: string | null }[]);

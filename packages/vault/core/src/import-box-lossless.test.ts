@@ -170,19 +170,17 @@ describe("merge into a vault that has records", () => {
     expect(await store.getNote(ids.pointer)).toBeNull();
   });
 
-  it("a shell record at a path another record of the same export took is left out and listed, in a dry run too", async () => {
+  it("a shell or held record at a path another record of the same export took is left out and listed; the import finishes", async () => {
     writeLegacyExport();
-    // A plain note of the export at the applet settings' path, read first (file order: "Parachute/Settings/A..."
-    // sorts before "Tasks"); the applet settings can't land there.
+    // Plain notes of the export at the applet settings' and the held record's paths, read first (file order).
+    write("Held/A-note.md", `---\nid: 01JF5TW1N00000000000000001\npath: Held/old-settings\n---\nmade up\n`);
     write("Parachute/Settings/A-note.md", `---\nid: 01JF5TW1N00000000000000000\npath: Parachute/Settings/Tasks\n---\nmade up\n`);
     const store = freshStore();
     await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
-    const dry = await importPortableVault(store, { inDir: dir, dryRun: true });
     const real = await importPortableVault(store, { inDir: dir });
-    for (const stats of [dry, real]) {
-      expect(stats.skipped_builtins?.map((b) => [b.kind, b.reason.includes("another record of this export")])).toEqual([["parachute/applet-settings", true]]);
-    }
-    expect(await store.getNote("01JF5TW1N00000000000000000")).not.toBeNull();
+    expect(real.skipped_builtins?.map((b) => b.kind).sort()).toEqual(["parachute/applet-settings", "parachute/held"]);
+    expect(real.skipped_builtins?.every((b) => b.reason.includes("path_conflict"))).toBe(true);
+    for (const id of ["01JF5TW1N00000000000000000", "01JF5TW1N00000000000000001", ids.plain, ids.skill]) expect(await store.getNote(id)).not.toBeNull();
   });
 
   it("a dry run lists what the real run will leave out", async () => {
