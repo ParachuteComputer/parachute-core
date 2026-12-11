@@ -189,11 +189,11 @@ describe("vault#568 — REST door: a note's own .tags is filtered to the in-scop
     const scope = await restScope(store, ["mine"]);
 
     const { body } = await rest(store, scope, "GET", `/${anchor.id}`, "?include_links=true");
-    expect(body.links.length).toBeGreaterThan(0);
-    const summaries = body.links.flatMap((l: any) => [l.sourceNote, l.targetNote].filter(Boolean));
-    expect(summaries.some((s: any) => s.id === neighbour.id)).toBe(true);
-    for (const s of summaries) {
-      if (Array.isArray(s.tags)) expect(s.tags).not.toContain(OUT_OF_SCOPE);
+    // T-655 D11: grouped; each item names the far end with its types, only the ones this key may see.
+    const items = [...body.links.out, ...body.links.in].flatMap((g: any) => g.items);
+    expect(items.some((i: any) => i.id === neighbour.id)).toBe(true);
+    for (const i of items) {
+      if (Array.isArray(i.types)) expect(i.types).not.toContain(OUT_OF_SCOPE);
     }
     expect(JSON.stringify(body)).not.toContain(OUT_OF_SCOPE);
   });

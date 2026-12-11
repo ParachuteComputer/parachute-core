@@ -14,6 +14,14 @@ import { transactionAsync } from "./txn.js";
 let store: SqliteStore;
 let db: Database;
 
+/** Flatten a record's grouped `links` ({out, in} of groups) to edges. */
+function linkEdges(links: any, recordId: string): { sourceId: string; targetId: string; relationship: string }[] {
+  const edges: { sourceId: string; targetId: string; relationship: string }[] = [];
+  for (const g of links.out ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: recordId, targetId: i.id, relationship: g.relationship });
+  for (const g of links.in ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: i.id, targetId: recordId, relationship: g.relationship });
+  return edges;
+}
+
 beforeEach(() => {
   db = new Database(":memory:");
   store = new SqliteStore(db);
@@ -3220,15 +3228,12 @@ describe("MCP tools", async () => {
       links: { add: [{ target: "b", relationship: "mentions" }] },
       force: true,
     }) as any;
-    expect(Array.isArray(result.links)).toBe(true);
-    expect(result.links).toHaveLength(1);
-    // Hydrated shape matches query-notes' include_links output.
-    const link = result.links[0];
-    expect(link.sourceId).toBe("a");
-    expect(link.targetId).toBe("b");
-    expect(link.relationship).toBe("mentions");
-    expect(link.targetNote.path).toBe("beta");
-    expect(link.targetNote.tags).toEqual(["t"]);
+    // Grouped shape matches query-notes' include_links output.
+    expect(result.links.out).toHaveLength(1);
+    const group = result.links.out[0];
+    expect(group.relationship).toBe("mentions");
+    expect(group.items[0].id).toBe("b");
+    expect(group.items[0].path).toBe("beta");
   });
 
   it("update-note echoes links on removal (post-removal set)", async () => {
@@ -3244,8 +3249,7 @@ describe("MCP tools", async () => {
       links: { remove: [{ target: "b", relationship: "mentions" }] },
       force: true,
     }) as any;
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].targetId).toBe("c");
+    expect(linkEdges(result.links, "a").map((e) => e.targetId)).toEqual(["c"]);
   });
 
   it("update-note with include_links echoes links even without a mutation", async () => {
@@ -3261,8 +3265,7 @@ describe("MCP tools", async () => {
       force: true,
     }) as any;
     expect(result.content).toBe("updated");
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].targetId).toBe("b");
+    expect(linkEdges(result.links, "a").map((e) => e.targetId)).toEqual(["b"]);
   });
 
   it("update-note without a link mutation or flag does NOT echo links", async () => {
@@ -3291,8 +3294,7 @@ describe("MCP tools", async () => {
       ],
     }) as any[];
     expect(result).toHaveLength(2);
-    expect(result[0].links).toHaveLength(1);
-    expect(result[0].links[0].targetId).toBe("b");
+    expect(linkEdges(result[0].links, "a").map((e) => e.targetId)).toEqual(["b"]);
     expect(result[1]).not.toHaveProperty("links");
   });
 
@@ -3311,8 +3313,8 @@ describe("MCP tools", async () => {
     }) as any;
     expect(result.created).toBe(true);
     expect(result.content).toBe("brand new");
-    expect(Array.isArray(result.links)).toBe(true);
-    expect(result.links).toHaveLength(0);
+    expect(result.links).toBeDefined();
+    expect(linkEdges(result.links, result.id)).toHaveLength(0);
   });
 
   it("update-note removes wikilink brackets when removing wikilink-type link", async () => {
@@ -4418,7 +4420,7 @@ describe("MCP tools", async () => {
     await store.deleteNote(drop.id);
     expect((await query.execute({ has_ambiguous_links: true }) as any[]).length).toBe(0);
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([keep.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([keep.id]);
   });
 
   it("renaming one colliding candidate out of the way resolves a structured link's ambiguity", async () => {
@@ -4438,7 +4440,7 @@ describe("MCP tools", async () => {
     await store.updateNote(moved.id, { path: "move/Elsewhere" });
     expect((await query.execute({ has_ambiguous_links: true }) as any[]).length).toBe(0);
     const links = await query.execute({ id: created.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => [l.targetId, l.relationship])).toEqual([[keep.id, "depends-on"]]);
+    expect(linkEdges(links.links, links.id).map((l: any) => [l.targetId, l.relationship])).toEqual([[keep.id, "depends-on"]]);
   });
 
   it("renaming a colliding candidate also clears a content wikilink's ambiguity (via cascadeRename)", async () => {
@@ -4461,7 +4463,7 @@ describe("MCP tools", async () => {
     expect((await query.execute({ has_ambiguous_links: true }) as any[]).length).toBe(0);
     expect((await store.getNote(src.id))!.content).toBe("see [[Rename]]");
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([keep.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([keep.id]);
   });
 
   // ---- vault#239: the visibility model reaches the BROKEN-links surface ----
@@ -4601,7 +4603,7 @@ describe("MCP tools", async () => {
     expect((await store.getNote(src.id))!.content).toBe("see [[keep/Rename]]");
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([keep.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([keep.id]);
   });
 
   it("cascadeRename follows an unambiguous BASENAME bracket and keeps it a basename", async () => {
@@ -4613,7 +4615,7 @@ describe("MCP tools", async () => {
     expect((await store.getNote(src.id))!.content).toBe("see [[Elsewhere]]");
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([moved.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([moved.id]);
   });
 
   it("cascadeRename widens a basename bracket to the full path when the NEW basename is ambiguous", async () => {
@@ -4628,7 +4630,7 @@ describe("MCP tools", async () => {
     expect((await store.getNote(src.id))!.content).toBe("see [[a/Bar]]");
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([moved.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([moved.id]);
     expect((await query.execute({ has_ambiguous_links: true }) as any[]).length).toBe(0);
   });
 
@@ -4655,7 +4657,7 @@ describe("MCP tools", async () => {
     expect((await store.getNote(src.id))!.content).toBe("see [[move/Info.csv]]");
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([moved.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([moved.id]);
   });
 
   it("cascadeRename rewrites the renamed note's OWN self-referencing bracket", async () => {
@@ -4677,7 +4679,7 @@ describe("MCP tools", async () => {
     expect((await store.getNote(src.id))!.content).toBe("see [[Distinct Title]]");
     const query = generateMcpTools(store).find((t) => t.name === "query-notes")!;
     const links = await query.execute({ id: src.id, include_links: true }) as any;
-    expect(links.links.map((l: any) => l.targetId)).toEqual([moved.id]);
+    expect(linkEdges(links.links, links.id).map((l: any) => l.targetId)).toEqual([moved.id]);
   });
 
   it("deleting BOTH colliding candidates turns the ambiguous link into a broken one", async () => {
@@ -4923,8 +4925,7 @@ describe("MCP tools", async () => {
     const tools = generateMcpTools(store);
     const query = tools.find((t) => t.name === "query-notes")!;
     const result = await query.execute({ id: "a", include_links: true }) as any;
-    expect(result.links).toBeDefined();
-    expect(result.links).toHaveLength(1);
+    expect(linkEdges(result.links, "a").map((e) => e.targetId)).toEqual(["b"]);
   });
 
   it("query-notes include_metadata: true returns all metadata (single)", async () => {

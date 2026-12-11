@@ -27,6 +27,7 @@ import {
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "./search-query.js";
 import { anyTermsQuery, anyWordFallbackQuery, effectiveHybridAuto, HYBRID_TEXT, isQuestionShaped } from "./hybrid.js";
 import * as linkOps from "./links.js";
+import * as linkReads from "./link-reads.js";
 import { planLinkEdits, fieldLinkProblem, unpointedWarning } from "./link-writes.js";
 import type * as linkWrites from "./link-writes.js";
 import {
@@ -987,6 +988,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
     if (problem) throw structuredError(problem.message, { error_type: "link_is_field", field: problem.field, hint: problem.hint, ...(index !== undefined ? { index } : {}) });
   };
   const linkOpt = linkVisible ? { linkVisible, linkScope } : {};
+  /** The view a reply's links are read in (D5, D11): far ends this session can see, and only types it can see. */
+  const linkView: linkReads.LinkReadView = { ...(ambiguityVisible ? { visible: ambiguityVisible } : {}), ...(tagSeen ? { typeSeen: tagSeen } : {}) };
+  const includeLinksForm = (raw: unknown) => {
+    const form = linkReads.parseIncludeLinks(raw);
+    if (form.form === "error") throw structuredError(form.message, { error_type: "invalid_query", field: "include_links", hint: 'include_links: true, or {direction: "in", relationship: "mentors", limit: 20}' });
+    return form;
+  };
   /** A markdown record that is a copy of the applet being written: a `parachute/applet`, or one with the same `slug`. */
   const isAppletCopy = (copy: Note, metadata: unknown): boolean => {
     if ((copy.tags ?? []).some((t) => stripTagHash(t) === APPLET_TAG)) return true;
@@ -1275,7 +1283,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           }
           result = filterMetadata(result, params.include_metadata as boolean | string[] | undefined);
           if (params.include_links) {
-            result.links = linkOps.getLinksHydrated(db, note.id);
+            // T-655 D11/D12: grouped (`true`), or one slice (an object; `limit: 0` gives counts), in this session's view.
+            result.links = linkReads.linksForRecord(db, note.id, includeLinksForm(params.include_links), linkView);
           }
           if (params.include_broken_links) {
             result.broken_links = getUnresolvedLinksForNote(db, note.id, ambiguityVisible);
@@ -1420,6 +1429,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             hasLinks: sqlLinks,
             hasBrokenLinks: sqlHasBroken,
             hasAmbiguousLinks: sqlHasAmbiguous,
+            ...(typeof params.href === "string" ? { linksOutTo: params.href } : {}),
             path: params.path as string | undefined,
             pathPrefix: params.path_prefix as string | undefined,
             excludePathPrefix: normalizeTags(params.exclude_path_prefix ?? params.excludePathPrefix),
@@ -1567,6 +1577,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             hasLinks: sqlLinks,
             hasBrokenLinks: sqlHasBroken,
             hasAmbiguousLinks: sqlHasAmbiguous,
+            ...(typeof params.href === "string" ? { linksOutTo: params.href } : {}),
             path: params.path as string | undefined,
             pathPrefix: params.path_prefix as string | undefined,
             excludePathPrefix: normalizeTags(params.exclude_path_prefix ?? params.excludePathPrefix),
@@ -1665,6 +1676,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               hasLinks: sqlLinks,
               hasBrokenLinks: sqlHasBroken,
               hasAmbiguousLinks: sqlHasAmbiguous,
+            ...(typeof params.href === "string" ? { linksOutTo: params.href } : {}),
               path: params.path as string | undefined,
               pathPrefix: params.path_prefix as string | undefined,
               excludePathPrefix: normalizeTags(params.exclude_path_prefix ?? params.excludePathPrefix),
@@ -1808,6 +1820,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             hasLinks: sqlLinks,
             hasBrokenLinks: sqlHasBroken,
             hasAmbiguousLinks: sqlHasAmbiguous,
+            ...(typeof params.href === "string" ? { linksOutTo: params.href } : {}),
             path: params.path as string | undefined,
             pathPrefix: params.path_prefix as string | undefined,
             excludePathPrefix: normalizeTags(params.exclude_path_prefix ?? params.excludePathPrefix),
@@ -1961,9 +1974,15 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // queries (see getLinksHydratedForNotes) — the per-note variant
           // cost (1 link query + 1 summary query + N tag queries) × page
           // size. 2026-06-10 perf measurements.
-          const linksByNote = params.include_links
-            ? linkOps.getLinksHydratedForNotes(db, (output as any[]).map((n: any) => n.id))
-            : null;
+          // T-655 D12: on a list page, `true` gives each record up to 5 links each way, without counts; an object
+          // gives each record its slice.
+          const pageLinkForm = params.include_links ? includeLinksForm(params.include_links) : null;
+          const pageIds = (output as any[]).map((n: any) => n.id as string);
+          const linksByNote: Map<string, unknown> | null = !pageLinkForm
+            ? null
+            : pageLinkForm.form === "grouped"
+              ? linkReads.listPageLinks(db, pageIds, linkView)
+              : new Map(pageIds.map((id) => [id, linkReads.linksForRecord(db, id, pageLinkForm, linkView)]));
           // Same one-batched-query-for-the-page shape as links (vault#555).
           const brokenLinksByNote = params.include_broken_links
             ? getUnresolvedLinksForNotes(db, (output as any[]).map((n: any) => n.id), ambiguityVisible)
@@ -1975,7 +1994,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const enrichedOut: any[] = [];
           for (const n of output as any[]) {
             const enriched: any = { ...n };
-            if (linksByNote) enriched.links = linksByNote.get(n.id) ?? [];
+            if (linksByNote) enriched.links = linksByNote.get(n.id) ?? { out: [], in: [] };
             if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
             if (ambiguousLinksByNote) enriched.ambiguous_links = ambiguousLinksByNote.get(n.id) ?? [];
             if (params.include_attachments) enriched.attachments = await store.getAttachments(n.id);
@@ -3199,7 +3218,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           const warnings = applet ? [...(linkWarningsByNote.get(n.id) ?? []), applet] : linkWarningsByNote.get(n.id);
           if (includeContent) {
             const full: any = { ...validated, created };
-            if (echoLinks) full.links = linkOps.getLinksHydrated(db, n.id);
+            if (echoLinks) full.links = linkReads.groupedLinks(db, n.id, linkView);
             if (warnings && warnings.length > 0) full.warnings = warnings;
             if (edited) Object.assign(full, edited);
             Object.assign(full, links(n));
@@ -3211,7 +3230,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           lean.created = created;
           // Carry the link echo across the lean conversion — `toNoteIndex`
           // drops unknown fields.
-          if (echoLinks) lean.links = linkOps.getLinksHydrated(db, n.id);
+          if (echoLinks) lean.links = linkReads.groupedLinks(db, n.id, linkView);
           if (warnings && warnings.length > 0) lean.warnings = warnings;
           if (edited) Object.assign(lean, edited);
           Object.assign(lean, links(n));

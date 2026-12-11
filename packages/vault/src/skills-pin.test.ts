@@ -576,7 +576,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
         const expanded: any = await q.execute({ id: noteA.id, expand_links: true, expand_mode: mode, include_links: true });
         expect(expanded.id).toBe(noteA.id);
         expect(expanded.body).toContain("[[Skills/Brand]]");
-        expect(expanded.links).toEqual([]); // hydrated link to skill dropped!
+        expect(expanded.links).toEqual({ out: [], in: [] }); // the link to the skill is not there (T-655 D11 grouped shape)
         assertZeroSkillLeak(`${label} MCP expand_links=${mode}`, expanded);
       }
 
@@ -718,7 +718,7 @@ describe("Full visibility sweep across EVERY MCP tool & REST route for skills_pi
         const rExp = await api(`/api/notes/${noteA.id}?expand_links=true&expand_mode=${mode}&include_links=true`, memberTok);
         expect(rExp.status).toBe(200);
         const expBody = await rExp.json();
-        expect(expBody.links).toEqual([]);
+        expect(expBody.links).toEqual({ out: [], in: [] });
         assertZeroSkillLeak(`${label} REST expand_mode=${mode}`, expBody);
       }
 

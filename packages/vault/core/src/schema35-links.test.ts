@@ -211,6 +211,15 @@ describe("every link lookup uses its index (EXPLAIN QUERY PLAN)", () => {
     expect(plan("SELECT source_id FROM links WHERE state = 'external' AND text_key = ? AND relationship = ?", "https://x", "r"))
       .toMatch(/links_ext \(text_key=\? AND relationship=\?\)/);
   });
+  test("the reply reads (include_links) walk the primary key outward and links_in inward", () => {
+    expect(plan("SELECT via, relationship, target_id FROM links WHERE source_id = ? AND (target_id IS NOT NULL OR state = 'external') LIMIT ?", "a", 10))
+      .toMatch(/USING INDEX sqlite_autoindex_links_1 \(source_id=\?\)/);
+    expect(plan("SELECT via, relationship, source_id FROM links WHERE target_id = ? LIMIT ?", "a", 10)).toMatch(/USING INDEX links_in \(target_id=\?\)/);
+  });
+  test("query-notes {href}: the reverse lookup of a link out uses links_ext", () => {
+    expect(plan("SELECT n.id FROM notes n WHERE n.id IN (SELECT lx.source_id FROM links lx WHERE lx.state = 'external' AND lx.text_key = ?)", "https://x"))
+      .toMatch(/links_ext \(text_key=\?\)/);
+  });
   test("orphans of a restored record: links_by_was", () => {
     expect(plan("SELECT * FROM links WHERE was_id = ? AND state = 'orphaned'", "a")).toMatch(/USING INDEX links_by_was \(was_id=\?\)/);
   });

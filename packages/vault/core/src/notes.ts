@@ -1440,6 +1440,12 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
     conditions.push(opts.hasBrokenLinks ? has : `NOT ${has}`);
   }
 
+  // T-655 Phase 2: reverse lookup of a link out, by its URI as written (the `links_ext` index).
+  if (opts.linksOutTo !== undefined) {
+    conditions.push(`n.id IN (SELECT lx.source_id FROM links lx WHERE lx.state = 'external' AND lx.text_key = ?)`);
+    params.push(opts.linksOutTo.trim());
+  }
+
   // Presence: has_ambiguous_links (vault#581) — an outbound link whose words match two or more records.
   if (opts.hasAmbiguousLinks !== undefined) {
     const has = `EXISTS (SELECT 1 FROM links ual WHERE ual.source_id = n.id AND ual.state = 'ambiguous')`;
@@ -2149,6 +2155,7 @@ function toQueryHashInputs(opts: QueryOpts): QueryHashInputs {
     hasLinks: opts.hasLinks,
     hasBrokenLinks: opts.hasBrokenLinks,
     hasAmbiguousLinks: opts.hasAmbiguousLinks,
+    ...(opts.linksOutTo !== undefined ? { linksOutTo: opts.linksOutTo } : {}),
     path: opts.path,
     pathPrefix: opts.pathPrefix,
     excludePathPrefix: opts.excludePathPrefix,

@@ -40,6 +40,8 @@ export function linkScopeView(store: Store, db: Database, scope: string): ((note
   const tags = Array.isArray(parsed.tags) && parsed.tags.every((t) => typeof t === "string") ? (parsed.tags as string[]) : null;
   const pin = typeof parsed.pin === "string" ? parsed.pin : null;
   if (!tags && !pin) return null;
+  // A view whose every type and tag is gone can't be placed any more: its rows stay as they are (doctor frozen_links).
+  if (tags && !tags.some((t) => db.prepare("SELECT 1 FROM tags WHERE name = ? UNION ALL SELECT 1 FROM types WHERE name = ? LIMIT 1").get(t, t))) return null;
   const allowed = expandTokenTagScopeNow(store, tags);
   return (noteId: string) =>
     noteVisibleWithSkillsPin(db, { id: noteId, tags: getNoteTags(db, noteId) } as Note, allowed, tags, pin);

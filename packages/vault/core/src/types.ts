@@ -221,6 +221,12 @@ export interface QueryOpts {
    * been ambiguous) — `true` matches nothing, `false` is a no-op.
    */
   hasAmbiguousLinks?: boolean;
+  /**
+   * T-655 Phase 2: only notes with a link out of the vault to exactly this URI (as written), in a body, a field or
+   * their own links. Read through the `links_ext` index. Scoped like every other filter: a narrow key gets only the
+   * notes it can see.
+   */
+  linksOutTo?: string;
   path?: string;        // exact path match (case-insensitive)
   pathPrefix?: string;  // e.g., "Projects/Parachute" matches "Projects/Parachute/README"
   /**

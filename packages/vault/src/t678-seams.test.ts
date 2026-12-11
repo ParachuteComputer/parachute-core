@@ -178,7 +178,8 @@ describe("T-678: links on the record tools", () => {
     await w.call("create-record", { path: "People/Maya", body: "M", links: [{ target: "People/Jonas", relationship: "mentors", fields: { since: "2024" } }] });
     await w.call("update-record", { id: "People/Maya", force: true, links: { add: [{ target: "People/Jonas", relationship: "knows", metadata: { where: "school" } }] } });
     const read = await w.call("query-records", { id: "People/Maya", include_links: true });
-    const facts = Object.fromEntries(read.links.filter((l: any) => l.relationship !== "wikilink").map((l: any) => [l.relationship, l.fields]));
+    // T-655 D11: grouped by relationship; a link's facts ride its item.
+    const facts = Object.fromEntries(read.links.out.filter((g: any) => g.relationship !== "wikilink").map((g: any) => [g.relationship, g.items[0].fields]));
     expect(facts).toEqual({ mentors: { since: "2024" }, knows: { where: "school" } });
     const both = await refusal(w.call("create-record", { path: "X", links: [{ target: "People/Jonas", relationship: "r", fields: {}, metadata: {} }] }));
     expect(both.message).toContain("not both");

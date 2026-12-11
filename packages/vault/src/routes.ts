@@ -198,6 +198,25 @@ function fieldLinkRefusal(db: Database, noteId: string | null, tags: string[], l
   return json({ error: problem.message, error_type: "link_is_field", field: problem.field, hint: problem.hint, ...(index === undefined ? {} : { index }) }, 422);
 }
 
+/** T-655 D5/D11: the view a reply's links are read in: far ends the caller can see, and only types it can see. */
+function linkViewFor(db: Database, tagScope: TagScopeCtx): LinkReadView {
+  const visible = ambiguityVisibilityFor(db, tagScope);
+  return {
+    ...(visible ? { visible } : {}),
+    ...(tagScope.raw !== null ? { typeSeen: (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw) } : {}),
+  };
+}
+
+/** `?include_links=` as given: `true`, or an object as JSON (D12). A bad one is a 400 naming the forms. */
+function includeLinksQuery(url: URL): ReturnType<typeof parseIncludeLinks> {
+  return parseIncludeLinks(parseQuery(url, "include_links"));
+}
+
+function includeLinksRefusal(form: ReturnType<typeof parseIncludeLinks>): Response | null {
+  if (form.form !== "error") return null;
+  return json({ error: form.message, error_type: "invalid_query", field: "include_links", hint: 'include_links=true, or include_links={"direction":"in","limit":20}' }, 400);
+}
+
 /** D4: `links.point` is `[{words, target}]`. */
 function linkPointRefusal(point: unknown): Response | null {
   if (point === undefined || point === null) return null;
@@ -340,6 +359,7 @@ import {
   type TypeRefusal,
 } from "../core/src/type-write.ts";
 import { linkScopeName } from "./link-scope.ts";
+import { groupedLinks, linksForRecord, listPageLinks, parseIncludeLinks, type LinkReadView } from "../core/src/link-reads.ts";
 import { planLinkEdits, fieldLinkProblem, unpointedWarning, type LinkRemoveItem, type LinkPointItem, type LinkEditPlan } from "../core/src/link-writes.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
@@ -1516,6 +1536,8 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
       parseBoolOrUndef(parseQuery(url, "has_ambiguous_links")),
       hasVisibilityFilter,
     ),
+    // T-655 Phase 2: notes linking out to this URI (exact, as written).
+    ...(parseQuery(url, "href") !== null ? { linksOutTo: parseQuery(url, "href")! } : {}),
     path: parseQuery(url, "path") ?? undefined,
     pathPrefix: parseQuery(url, "path_prefix") ?? undefined,
     excludePathPrefix: parseQueryList(url, "exclude_path_prefix"),
@@ -1909,17 +1931,12 @@ async function handleNotesInner(
         // document it would have received unpaged.
         if (contentRange.range && includeContent) applyContentRange(result, contentRange.range);
         result = filterMetadata(result, parseIncludeMetadata(url));
-        if (parseBool(parseQuery(url, "include_links"), false)) {
-          // Tag-scope: drop links whose neighbor is out of scope so the
-          // hydrated sourceNote/targetNote summaries can't leak out-of-scope
-          // ids/paths/tags. No-op for unscoped tokens.
-          result.links = filterHydratedLinksByVisibility(
-            db,
-            linkOps.getLinksHydrated(db, note.id),
-            tagScope.allowed,
-            tagScope.raw,
-            tagScope.skillsPin,
-          );
+        {
+          // T-655 D11/D12: grouped, or one slice, read in the caller's view (a far end it can't see isn't there).
+          const form = includeLinksQuery(url);
+          const refused = includeLinksRefusal(form);
+          if (refused) return refused;
+          if (form.form !== "none") result.links = linksForRecord(db, note.id, form, linkViewFor(db, tagScope));
         }
         if (parseBool(parseQuery(url, "include_broken_links"), false)) {
           // No tag-scope filtering needed (unlike include_links above): a
@@ -2674,7 +2691,10 @@ async function handleNotesInner(
       const includeContent = parseBool(parseQuery(url, "include_content"), false);
       const contentRange = parseContentRangeQuery(url, includeContent);
       if (contentRange.error) return contentRange.error;
-      const includeLinks = parseBool(parseQuery(url, "include_links"), false);
+      const includeLinksForm = includeLinksQuery(url);
+      const includeLinksRefused = includeLinksRefusal(includeLinksForm);
+      if (includeLinksRefused) return includeLinksRefused;
+      const includeLinks = includeLinksForm.form !== "none";
       const includeBrokenLinks = parseBool(parseQuery(url, "include_broken_links"), false);
       const includeAmbiguousLinks = parseBool(parseQuery(url, "include_ambiguous_links"), false);
       const includeAttachments = parseBool(parseQuery(url, "include_attachments"), false);
@@ -2789,9 +2809,14 @@ async function handleNotesInner(
         // Whole-page link hydration in a constant number of queries — the
         // per-note variant cost (1 link query + 1 summary query + N tag
         // queries) × page size. 2026-06-10 perf measurements.
-        const linksByNote = includeLinks
-          ? linkOps.getLinksHydratedForNotes(db, output.map((n: any) => n.id))
-          : null;
+        // T-655 D12: on a list page, `true` gives each record up to 5 links each way, without counts.
+        const pageIds = output.map((n: any) => n.id as string);
+        const pageView = linkViewFor(db, tagScope);
+        const linksByNote: Map<string, unknown> | null = !includeLinks
+          ? null
+          : includeLinksForm.form === "grouped"
+            ? listPageLinks(db, pageIds, pageView)
+            : new Map(pageIds.map((id: string) => [id, linksForRecord(db, id, includeLinksForm, pageView)]));
         // Same batched-per-page shape as links (vault#555). No tag-scope
         // filtering needed — a broken-link `target` never resolved to a
         // note, so there's no neighbor identity to leak.
@@ -2805,16 +2830,7 @@ async function handleNotesInner(
         const enrichedOut: any[] = [];
         for (const n of output) {
           const enriched: any = { ...n };
-          if (linksByNote) {
-            // Tag-scope: strip out-of-scope-neighbor links (no-op unscoped).
-            enriched.links = filterHydratedLinksByVisibility(
-              db,
-              linksByNote.get(n.id) ?? [],
-              tagScope.allowed,
-              tagScope.raw,
-              tagScope.skillsPin,
-            );
-          }
+          if (linksByNote) enriched.links = linksByNote.get(n.id) ?? { out: [], in: [] };
           if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
           if (ambiguousLinksByNote) enriched.ambiguous_links = ambiguousLinksByNote.get(n.id) ?? [];
           if (includeAttachments) enriched.attachments = await store.getAttachments(n.id);
@@ -3852,15 +3868,12 @@ async function handleNotesInner(
       }
     }
     result = filterMetadata(result, parseIncludeMetadata(url));
-    if (parseBool(parseQuery(url, "include_links"), false)) {
-      // Tag-scope: drop out-of-scope-neighbor links (no-op unscoped).
-      result.links = filterHydratedLinksByVisibility(
-        db,
-        linkOps.getLinksHydrated(db, note.id),
-        tagScope.allowed,
-        tagScope.raw,
-        tagScope.skillsPin,
-      );
+    {
+      // T-655 D11/D12: grouped, or one slice, read in the caller's view.
+      const form = includeLinksQuery(url);
+      const refused = includeLinksRefusal(form);
+      if (refused) return refused;
+      if (form.form !== "none") result.links = linksForRecord(db, note.id, form, linkViewFor(db, tagScope));
     }
     if (parseBool(parseQuery(url, "include_attachments"), false)) {
       result.attachments = await store.getAttachments(note.id);
@@ -4432,19 +4445,12 @@ async function handleNotesInner(
       // had just added/removed. Additive field, scoped to UPDATE: present
       // only when mutated or requested. Mirrors the GET / query-notes
       // hydration call form exactly (`linkOps.getLinksHydrated`).
-      const linkMutated = body.links?.add !== undefined || body.links?.remove !== undefined;
+      const linkMutated = body.links?.add !== undefined || body.links?.remove !== undefined || body.links?.point !== undefined;
       const includeLinksResp = linkMutated || parseBool(parseQuery(url, "include_links"), false);
       if (includeLinksResp) {
-        // Tag-scope: strip out-of-scope-neighbor links from the echoed set
-        // (no-op unscoped). A write token tag-scoped to #work mustn't learn
-        // about a #personal note it happened to link to.
-        validated.links = filterHydratedLinksByVisibility(
-          db,
-          linkOps.getLinksHydrated(db, updatedNote.id),
-          tagScope.allowed,
-          tagScope.raw,
-          tagScope.skillsPin,
-        );
+        // T-655 D11: the record's links, grouped, read in the writer's view: a write token tag-scoped to #work
+        // mustn't learn about a #personal note it happened to link to.
+        validated.links = groupedLinks(db, updatedNote.id, linkViewFor(db, tagScope));
       }
       const scopedLinkWarnings = narrowWriteWarnings(db, linkWarnings, tagScope);
       if (scopedLinkWarnings.length > 0) validated.warnings = scopedLinkWarnings;

@@ -121,7 +121,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       offset: num(),
       include_content: bool(),
       include_metadata: bool(),
-      include_links: bool("Heavy on a list; near and path_between walk the graph"),
+      // T-655 D11/D12: `true` or an object; no `type`, so a client checking arguments takes both.
+      include_links: { description: 'true: grouped; {direction: "in", relationship?, limit?, offset?, context?}: one page' },
       include_attachments: bool(),
       lines: { type: "object" },
       find: str(),

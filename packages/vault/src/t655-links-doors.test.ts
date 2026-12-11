@@ -240,3 +240,82 @@ describe("T-655 D8: merging relationships", () => {
     expect(s.error_type).toBe("insufficient_scope");
   });
 });
+
+describe("T-655 D5/D11: a narrow key reads links in its own view", () => {
+  test("a link to a record it can't see isn't there; a visible far end shows only types it may see; no bookkeeping", async () => {
+    const store = seedVault("read");
+    const owner = await tools("read", "admin");
+    await owner.call("manage-types", { name: "work", fields: {} });
+    await owner.call("manage-types", { name: "personal", fields: {} });
+    const seen = await owner.call("create-note", { path: "Work/Seen", content: "s", tags: ["work", "personal"] });
+    await owner.call("create-note", { path: "Personal/Hidden", content: "h", tags: ["personal"] });
+    const src = await owner.call("create-note", { path: "Work/Src", content: "[[Work/Seen]] [[Personal/Hidden]] [x](https://example.org/x)", tags: ["work"] });
+    const narrow = await tools("read", "write", ["work"]);
+    const got = await narrow.call("query-records", { id: src.id, include_links: true });
+    const text = JSON.stringify(got.links);
+    expect(text).not.toContain("Hidden");
+    expect(text).not.toContain("personal");
+    for (const k of ["scope", "state", "was_id", "bound_at"]) expect(text).not.toContain(`"${k}"`);
+    const body = got.links.out.find((g: any) => g.via === "body");
+    expect(body.items).toEqual(expect.arrayContaining([{ id: seen.id, path: "Work/Seen", types: ["work"] }, { href: "https://example.org/x", label: "x" }]));
+    expect(body.count).toBe(2);
+    // The owner sees all three.
+    expect((await owner.call("query-records", { id: src.id, include_links: true })).links.out[0].count).toBe(3);
+  });
+
+  test("href finds only records the narrow key can see", async () => {
+    seedVault("href-scope");
+    const owner = await tools("href-scope", "admin");
+    await owner.call("create-note", { path: "Work/A", content: "[a](https://example.org/s)", tags: ["work"] });
+    await owner.call("create-note", { path: "Personal/B", content: "[b](https://example.org/s)", tags: ["personal"] });
+    const narrow = await tools("href-scope", "write", ["work"]);
+    const got = await narrow.call("query-records", { href: "https://example.org/s" });
+    expect((Array.isArray(got) ? got : got.records).map((r: any) => r.path)).toEqual(["Work/A"]);
+  });
+
+  test("a narrow key's [[words]] naming one record it sees and one it doesn't bind to the one it sees, never ambiguous", async () => {
+    const store = seedVault("amb");
+    const owner = await tools("amb", "admin");
+    const mine = await owner.call("create-note", { path: "Work/Dup", content: "w", tags: ["work"] });
+    await owner.call("create-note", { path: "Personal/Dup", content: "p", tags: ["personal"] });
+    const narrow = await tools("amb", "write", ["work"]);
+    const r = await narrow.call("create-note", { path: "Work/Note", content: "see [[Dup]]", tags: ["work"] });
+    expect(JSON.stringify(r)).not.toContain("ambiguous");
+    expect(rows(store, r.id)).toEqual([expect.objectContaining({ via: "body", state: "bound", target_id: mine.id })]);
+    // Two it can see: ambiguous, and it is told about two (not three).
+    await owner.call("create-note", { path: "Work/Other/Dup", content: "w2", tags: ["work"] });
+    const r2 = await narrow.call("create-note", { path: "Work/Note2", content: "see [[Dup]]", tags: ["work"] });
+    const amb = await narrow.call("query-notes", { id: r2.id, include_ambiguous_links: true });
+    expect(amb.ambiguous_links).toEqual([expect.objectContaining({ target: "Dup", candidate_count: 2 })]);
+  });
+});
+
+describe("T-655 doctor", () => {
+  test("frozen_links: a narrow key's waiting links whose types are gone can't heal, and doctor says so; a link out is never flagged", async () => {
+    const store = seedVault("frozen");
+    const owner = await tools("frozen", "admin");
+    const src = await owner.call("create-note", { path: "Src", content: "Read [x](https://example.org/x).", tags: ["proj"], metadata: { site: "https://example.org/y" } });
+    expect((await owner.call("doctor", {})).findings.filter((f: any) => f.type === "frozen_links" || f.type === "declared_reference_gap")).toEqual([]);
+    const narrow = await tools("frozen", "write", ["proj"]);
+    await narrow.call("update-note", { force: true, id: src.id, links: { add: [{ target: "Later", relationship: "follows" }] } });
+    expect((await owner.call("doctor", {})).findings.some((f: any) => f.type === "frozen_links")).toBe(false);
+    await store.untagNote(src.id, ["proj"], { skillAuthority: "owner" } as any);
+    await store.deleteTag("proj");
+    const f = (await owner.call("doctor", {})).findings.find((x: any) => x.type === "frozen_links");
+    expect(f).toMatchObject({ severity: "info", subject: "1 link that can't heal" });
+    // It doesn't heal when a matching record appears.
+    await owner.call("create-note", { path: "Later", content: "l" });
+    expect(rows(store, src.id).find((r) => r.relationship === "follows")).toMatchObject({ state: "missing" });
+  });
+
+  test("near_names lists relationship names one letter apart, with the merge that fixes it", async () => {
+    seedVault("near");
+    const owner = await tools("near", "admin");
+    const a = await owner.call("create-note", { path: "A", content: "a" });
+    const b = await owner.call("create-note", { path: "B", content: "b" });
+    await owner.call("update-note", { force: true, id: a.id, links: { add: [{ target: "B", relationship: "mentors" }] } });
+    await owner.call("update-note", { force: true, id: b.id, links: { add: [{ target: "A", relationship: "mentor" }] } });
+    const f = (await owner.call("doctor", {})).findings.find((x: any) => x.type === "near_names" && x.subject.includes("mentor"));
+    expect(f.remedy).toContain('manage-types {action: "merge", kind: "relationship"');
+  });
+});
