@@ -132,6 +132,34 @@ describe("Format 4 import", () => {
     setLinkScopeResolver(db, null);
   });
 
+  it("a restore keeps a narrow key's body and field links in its view too: scope kept, a hidden record never bound", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const work = (id: string) => getNoteTags(db, id).includes("work");
+    setLinkScopeResolver(db, (s) => (s === scope ? work : null));
+    await store.upsertTagSchema("work", { fields: { lead: { type: "reference" } } });
+    const seen = await store.createNote("s", { path: "Work/Seen", tags: ["work"], ...own });
+    await store.createNote("h", { path: "Personal/Plan", tags: ["personal"], ...own });
+    const mine = await store.createNote("[[Personal/Plan]] and [[Work/Seen]]", {
+      path: "Work/Mine", tags: ["work"], metadata: { lead: "Personal/Plan" }, linkVisible: work, linkScope: scope, ...own,
+    });
+    const view = (id: string) => rows(db, id).map(({ via, written, state, target_id, scope }) => ({ via, written, state, target_id, scope }));
+    expect(view(mine.id)).toEqual([
+      { via: "body", written: "Personal/Plan", state: "missing", target_id: null, scope },
+      { via: "body", written: "Work/Seen", state: "bound", target_id: seen.id, scope },
+      { via: "field", written: "Personal/Plan", state: "missing", target_id: null, scope },
+    ]);
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    await importPortableVault(store, { inDir: dir, blowAway: true });
+    expect(view(byPath(db, "Work/Mine").id)).toEqual([
+      { via: "body", written: "Personal/Plan", state: "missing", target_id: null, scope },
+      { via: "body", written: "Work/Seen", state: "bound", target_id: byPath(db, "Work/Seen").id, scope },
+      { via: "field", written: "Personal/Plan", state: "missing", target_id: null, scope },
+    ]);
+    setLinkScopeResolver(db, null);
+  });
+
   it("reads a hand-written map: a bare [[file]], a list, and an unreadable value left out", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

@@ -490,6 +490,26 @@ export function scopeView(db: Database, scope: string): (noteId: string) => bool
   return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
 }
 
+/**
+ * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
+ * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
+ * waits again, and one that view can bind is bound.
+ */
+export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+  const row = db.prepare(
+    `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  ).get(sourceId, via, relationship, linkTextKey(words)) as LinkRow | null;
+  if (!row || row.state === "external") return;
+  db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
+    .run(scope, row.source_id, row.via, row.relationship, row.text_key);
+  const view = scopeView(db, scope);
+  if (row.state === "bound" && row.target_id && view(row.target_id)) return;
+  if (row.state === "orphaned") return;
+  const d = decide(db, row.via, row.written, view);
+  if (d.state === row.state && (d.state !== "bound" || d.target === row.target_id)) return;
+  setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
+}
+
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
 export function isScopeFrozen(db: Database, scope: string | null): boolean {
   if (!scope) return false;

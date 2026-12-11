@@ -100,7 +100,7 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId } from "./vault-id.js";
-import { scopeView } from "./wikilinks.js";
+import { restoreLinkScope, scopeView } from "./wikilinks.js";
 
 // ---------------------------------------------------------------------------
 // Format constants
@@ -193,6 +193,8 @@ export interface PortableNote {
   links?: PortableLink[];
   /** Format 4 (T-655 D10): the record's own links (added with `links`, not its body's or fields'), any state. */
   direct_links?: PortableDirectLink[];
+  /** Format 4: the narrow views the record's body and field links were written in (D1/D3). */
+  link_scopes?: PortableLinkScope[];
   attachments?: PortableAttachmentRef[];
   created_at: string;
   updated_at?: string;
@@ -223,6 +225,18 @@ export interface PortableDirectLink {
   metadata?: Record<string, unknown>;
   /** The narrow view the link was written in; kept on import into the same vault only (D3). */
   scope?: string;
+}
+
+/**
+ * A body or field link a narrow key wrote, in a Format 4 export: `parachute.link_scopes` lists `{via, relationship,
+ * words, scope}`. The link itself comes back from the text or the field; this says whose view it lives in, so an
+ * import into the same vault resolves it in that view again (D1, D3).
+ */
+export interface PortableLinkScope {
+  via: "body" | "field";
+  relationship: string;
+  words: string;
+  scope: string;
 }
 
 /** Attachment reference in frontmatter. Binary file lives at
@@ -693,6 +707,7 @@ function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean, format:
   if (format >= 4) {
     const map = directLinksMap(note.direct_links ?? []);
     if (map) own.links = map;
+    if (note.link_scopes && note.link_scopes.length > 0) own.link_scopes = note.link_scopes;
   } else if (note.links && note.links.length > 0) own.links = note.links;
   if (note.attachments && note.attachments.length > 0) own.attachments = note.attachments;
   if (note.updated_at) own.updated_at = note.updated_at;
@@ -725,6 +740,20 @@ export function directLinksMap(links: PortableDirectLink[]): Record<string, unkn
   }
   const out: Record<string, unknown> = {};
   for (const [rel, values] of by) out[rel] = values.length === 1 ? values[0] : values;
+  return out;
+}
+
+/** Read Format 4's `parachute.link_scopes`; an entry it can't read is left out. */
+function linkScopesFrom(raw: unknown): PortableLinkScope[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PortableLinkScope[] = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object") continue;
+    const { via, relationship, words, scope } = e as Record<string, unknown>;
+    if ((via === "body" || via === "field") && typeof relationship === "string" && typeof words === "string" && typeof scope === "string" && scope !== "") {
+      out.push({ via, relationship, words, scope });
+    }
+  }
   return out;
 }
 
@@ -1216,6 +1245,12 @@ export async function noteToPortable(
     directLinks.push({ relationship: r.relationship, file, ...(title ? { title } : {}), ...(metadata ? { metadata } : {}), ...(r.scope ? { scope: r.scope } : {}) });
   }
 
+  // A narrow key's body and field links: which view each lives in (the link comes back from the text or field).
+  const linkScopes = (store.db.prepare(
+    "SELECT via, relationship, written, scope FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
+  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string }[])
+    .map((r) => ({ via: r.via, relationship: r.relationship, words: r.written, scope: r.scope }));
+
   const atts = await store.getAttachments(note.id);
   const attachments: PortableAttachmentRef[] = atts
     .map((a) => ({
@@ -1241,6 +1276,7 @@ export async function noteToPortable(
     ...(note.tags && note.tags.length > 0 ? { tags: [...note.tags].sort() } : {}),
     ...(typedLinks.length > 0 ? { links: typedLinks } : {}),
     ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
+    ...(linkScopes.length > 0 ? { link_scopes: linkScopes } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     created_at: note.createdAt,
     ...(note.updatedAt ? { updated_at: note.updatedAt } : {}),
@@ -3359,6 +3395,7 @@ async function importVaultReplay(
     const directLinks = format >= 4 && !Array.isArray(frontmatter.links)
       ? directLinksFromMap(frontmatter.links, (rel, why) => console.warn(`[import] "${relPath}": a link under "${rel}" was left out: ${why}`))
       : [];
+    const linkScopes = format >= 4 ? linkScopesFrom(frontmatter.link_scopes) : [];
     let attachments = Array.isArray(frontmatter.attachments) ? frontmatter.attachments : undefined;
     // Undo the export's attachment-link rewrite, exactly where it recorded one.
     if (attachments) ({ content, attachments } = fromExportedAttachmentLinks(content, attachments, extension));
@@ -3375,6 +3412,7 @@ async function importVaultReplay(
       ...(metadata ? { metadata } : {}),
       ...(links ? { links: links as PortableLink[] } : {}),
       ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
+      ...(linkScopes.length > 0 ? { link_scopes: linkScopes } : {}),
       ...(attachments ? { attachments: attachments as PortableAttachmentRef[] } : {}),
     };
 
@@ -3635,6 +3673,14 @@ async function importVaultReplay(
   // rebuild link rows for the imported notes.
   if (!opts.dryRun) {
     await store.syncAllWikilinks(opts.checkpoint ? { checkpoint: opts.checkpoint } : undefined);
+  }
+
+  // 6b. Format 4: a narrow key's body and field links, rebuilt above as the importer's, go back to that key's view
+  // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
+  if (!opts.dryRun && sameVault) {
+    for (const [sourceId, portable] of seenNotes) {
+      for (const l of portable.link_scopes ?? []) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
+    }
   }
 
   // 7. Re-declare indexed fields (belt-and-suspenders + authoritative count).

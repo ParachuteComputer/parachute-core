@@ -151,7 +151,10 @@ A value is `"[[file|Title]]"`, `{link: "[[file|Title]]", metadata?, scope?}` or 
 body or a field are not written here: they come back from the text and the fields. On import `file` resolves as a
 link's target does; one that matches nothing waits for its record, so no link is skipped. `scope` (the narrow view a
 link was written in) is kept only when the export's `vault_id` (in `vault.yaml`) is the importing vault's; a blow-away
-import (a restore) takes the export's `vault_id`. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
+import (a restore) takes the export's `vault_id`. A body or field link a narrow key wrote is listed under
+`parachute.link_scopes` as `{via, relationship, words, scope}` (the link itself comes back from the text or field); an
+import into the same vault resolves it in that key's view again, so a link that waited for a record the key can't see
+waits again. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
 target id included). Git-history import reads format 4 as format 3 (it keeps bodies and fields). Pinned by
 `core/src/portable-md-v4.test.ts`.
 

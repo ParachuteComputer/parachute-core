@@ -172,7 +172,8 @@ function walkEdges(
     if (rows.length < chunk) return { edges, exhausted: true };
     chunk = Math.min(chunk * 2, budget - read);
   }
-  return { edges, exhausted: false };
+  // The budget is spent: is there a row past it?
+  return { edges, exhausted: stmt.all(noteId, ...filters.params, 1, read).length === 0 };
 }
 
 function parseMeta(raw: string | null): Record<string, unknown> | undefined {
