@@ -118,6 +118,23 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect(rows(db)).toEqual(after);
   });
 
+  test("a direct link whose name matches a field that isn't a declared reference stays direct", () => {
+    const db = openFixture();
+    // Before 35, `links.add {relationship: "project"}` beside a plain `project` field naming the same record: a direct
+    // link. Only a declared reference field's links are the field's.
+    const grace = idOf(db, "People/Grace");
+    const engine = idOf(db, "Projects/Engine");
+    const meta = JSON.parse((db.prepare("SELECT metadata FROM notes WHERE id = ?").get(grace) as { metadata: string }).metadata || "{}");
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ ...meta, project: "Projects/Engine" }), grace);
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'project', '{}', '2026-12-01T00:00:00.000Z')").run(grace, engine);
+    initSchema(db);
+    const got = rows(db).filter((r) => r.source_id === grace && r.relationship === "project");
+    expect(got).toEqual([expect.objectContaining({ via: "direct", state: "bound", target_id: engine })]);
+    // The declared reference fields' links are still the fields'.
+    const lead = rows(db).filter((r) => r.source_id === engine && r.relationship === "lead");
+    expect(lead.map((r) => r.via)).toEqual(["field"]);
+  });
+
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
     const db = openFixture();
     const store = new SqliteStore(db);

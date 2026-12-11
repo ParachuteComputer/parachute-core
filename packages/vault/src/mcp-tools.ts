@@ -504,6 +504,7 @@ export function generateScopedMcpTools(
     ...(auth ? { hasVerb: (verb: "read" | "write" | "admin") => hasScopeForVault(auth.scopes, vaultName, verb) } : {}),
     onUse: (name, kind) => countName(`mcp ${name}`, kind),
     onUnknownParam: countUnknownParam,
+    ...(scoped || skillsPin ? { narrow: true } : {}),
     ...(scoped
       ? {
           tagVisible: async () => {

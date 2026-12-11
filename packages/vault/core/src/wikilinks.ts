@@ -482,6 +482,14 @@ function rowView(db: Database, row: Pick<LinkRow, "scope">, writer?: LinkWriter)
   return resolver ? resolver(row.scope) : null;
 }
 
+/**
+ * The view of the key named `scope`, for writing its rows again (a restore import): what the door's resolver says,
+ * or nothing visible when the key can't be placed, so its links wait rather than bind outside its view.
+ */
+export function scopeView(db: Database, scope: string): (noteId: string) => boolean {
+  return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
+}
+
 /** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
 export function isScopeFrozen(db: Database, scope: string | null): boolean {
   if (!scope) return false;
@@ -1107,13 +1115,17 @@ function bracketWordsOf(db: Database, sourceIds: string[]): Map<string, Set<stri
   return out;
 }
 
-/** List broken links (missing or orphaned) across the vault. */
-export function listUnresolvedWikilinks(db: Database, limit = 50): { unresolved: UnresolvedWikilink[]; count: number } {
-  const total = (db.prepare(
-    "SELECT COUNT(*) AS c FROM links WHERE state IN ('missing', 'orphaned')",
-  ).get() as { c: number }).c;
+/**
+ * List broken links (missing or orphaned) across the vault. `narrow` (a tag-scoped or skills-pinned reader) leaves
+ * out orphaned direct links: their words may name the deleted record, which that reader may never have been able to
+ * see, and before schema 35 such a link went with its record. A body or field link's words are in its source's text
+ * or value, which the reader sees anyway.
+ */
+export function listUnresolvedWikilinks(db: Database, limit = 50, opts: { narrow?: boolean } = {}): { unresolved: UnresolvedWikilink[]; count: number } {
+  const where = `state IN ('missing', 'orphaned')${opts.narrow ? " AND NOT (state = 'orphaned' AND via = 'direct')" : ""}`;
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM links WHERE ${where}`).get() as { c: number }).c;
   const rows = db.prepare(
-    "SELECT source_id, written, relationship FROM links WHERE state IN ('missing', 'orphaned') ORDER BY source_id, relationship, text_key LIMIT ?",
+    `SELECT source_id, written, relationship FROM links WHERE ${where} ORDER BY source_id, relationship, text_key LIMIT ?`,
   ).all(limit) as { source_id: string; written: string; relationship: string }[];
   if (rows.length === 0) return { unresolved: [], count: total };
   const paths = sourcePaths(db, rows.map((r) => r.source_id));
@@ -1186,7 +1198,8 @@ export interface BrokenLink {
  *
  * `visible` (vault#239, #714), for a TAG-SCOPED reader, adds what is broken in its own sub-vault: ambiguous rows none
  * of whose candidates it can see, and bound body/field links whose target it can't see (by the words the source's
- * own text or value used). An unscoped reader does no extra work.
+ * own text or value used); it leaves out orphaned direct links (see listUnresolvedWikilinks). An unscoped reader
+ * does no extra work.
  */
 export function getUnresolvedLinksForNotes(
   db: Database,
@@ -1203,6 +1216,8 @@ export function getUnresolvedLinksForNotes(
     : [];
   const words = hiddenBody.length > 0 ? bracketWordsOf(db, hiddenBody) : new Map<string, Set<string>>();
   for (const row of rows) {
+    // A narrow reader isn't told of someone's direct link to a deleted record (see listUnresolvedWikilinks).
+    if (visible && row.state === "orphaned" && row.via === "direct") continue;
     let broken = row.state === "missing" || row.state === "orphaned";
     if (!broken && visible) {
       if (row.state === "ambiguous") broken = candidateCount(db, row, visible) === 0;

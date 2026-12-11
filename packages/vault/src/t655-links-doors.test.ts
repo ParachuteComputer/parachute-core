@@ -13,6 +13,7 @@ import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
 import type { AuthResult } from "./auth.ts";
+import { handleUnresolvedWikilinks, type TagScopeCtx } from "./routes.ts";
 
 let tmpHome: string;
 let prevHome: string | undefined;
@@ -230,7 +231,7 @@ describe("T-655 D8: merging relationships", () => {
     expect(has("A", "mentored-by", "B") || has("C", "mentored-by", "D")).toBe(false);
   });
 
-  test("a write key or a tag-scoped admin may not merge relationships", async () => {
+  test("a write key, a tag-scoped admin or a skills-pinned admin may not merge relationships", async () => {
     seedVault("merge-deny");
     const w = await tools("merge-deny", "write");
     const r = await refusal(w.call("manage-types", { action: "merge", kind: "relationship", sources: ["a"], target: "b" }));
@@ -238,6 +239,10 @@ describe("T-655 D8: merging relationships", () => {
     const scoped = await tools("merge-deny", "admin", ["work"]);
     const s = await refusal(scoped.call("manage-types", { action: "merge", kind: "relationship", sources: ["a"], target: "b" }));
     expect(s.error_type).toBe("insufficient_scope");
+    // A skills-pinned admin sees part of the vault too.
+    const pinned = await generateScopedMcpTools("merge-deny", { ...authFor("merge-deny", "admin"), skills_pin: "pin-1" } as AuthResult);
+    const p = await refusal(Promise.resolve(pinned.find((t) => t.name === "manage-types")!.execute({ action: "merge", kind: "relationship", sources: ["a"], target: "b" })));
+    expect(p.error_type).toBe("insufficient_scope");
   });
 });
 
@@ -287,6 +292,31 @@ describe("T-655 D5/D11: a narrow key reads links in its own view", () => {
     const r2 = await narrow.call("create-note", { path: "Work/Note2", content: "see [[Dup]]", tags: ["work"] });
     const amb = await narrow.call("query-notes", { id: r2.id, include_ambiguous_links: true });
     expect(amb.ambiguous_links).toEqual([expect.objectContaining({ target: "Dup", candidate_count: 2 })]);
+  });
+});
+
+describe("T-655 D1: a deleted hidden record's name doesn't reach a narrow key", () => {
+  test("someone's direct link to a hidden record that is deleted isn't a broken link to a narrow key, on any read", async () => {
+    const store = seedVault("orph");
+    const owner = await tools("orph", "admin");
+    const n = await owner.call("create-note", { path: "Work/N", content: "n", tags: ["work"] });
+    const h = await owner.call("create-note", { path: "Personal/Diary Secret", content: "x", tags: ["personal"] });
+    await owner.call("update-note", { id: n.id, force: true, links: { add: [{ target: "Personal/Diary Secret", relationship: "see-also" }] } });
+    const narrow = await tools("orph", "write", ["work"]);
+    const before = await narrow.call("query-notes", { id: n.id, include_broken_links: true });
+    expect(before.broken_links).toEqual([]);
+    await owner.call("delete-note", { id: h.id });
+    expect(rows(store, n.id)).toEqual([expect.objectContaining({ via: "direct", state: "orphaned" })]);
+    // The owner is told; the narrow key's answers are the ones it had before the delete.
+    expect((await owner.call("query-notes", { id: n.id, include_broken_links: true })).broken_links).toEqual([{ target: "Personal/Diary Secret", relationship: "see-also" }]);
+    const after = await narrow.call("query-notes", { id: n.id, include_broken_links: true });
+    expect(after.broken_links).toEqual([]);
+    const page = await narrow.call("query-notes", { has_broken_links: true });
+    expect(JSON.stringify(page)).not.toContain(n.id);
+    const scope: TagScopeCtx = { allowed: new Set(["work"]), raw: ["work"] };
+    const listed = await handleUnresolvedWikilinks(new Request("http://x/unresolved-wikilinks"), store, scope).json();
+    expect(JSON.stringify(listed)).not.toContain("Diary Secret");
+    expect(listed.count).toBe(0);
   });
 });
 

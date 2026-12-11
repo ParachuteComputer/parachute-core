@@ -11,7 +11,8 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { SqliteStore } from "./store.js";
 import { exportVaultToDir, importPortableVault, SIDECAR_DIR } from "./portable-md.js";
-import { addDirectLink } from "./wikilinks.js";
+import { addDirectLink, setLinkScopeResolver } from "./wikilinks.js";
+import { getNoteTags } from "./notes.js";
 import { vaultId } from "./vault-id.js";
 
 const own = { skillAuthority: "owner" as const };
@@ -101,6 +102,34 @@ describe("Format 4 import", () => {
     expect(vaultId(fresh.db)).toBe(vaultId(db));
     const freshDoc = byPath(fresh.db, "Projects/Doc");
     expect(rows(fresh.db, freshDoc.id).find((r) => r.written === "People/Later")!.scope).toBe("view:{\"tags\":[\"project\"],\"pin\":null}");
+  });
+
+  it("a restore resolves a narrow key's links in that key's view: a hidden record is never bound (D1)", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const work = (id: string) => getNoteTags(db, id).includes("work");
+    setLinkScopeResolver(db, (s) => (s === scope ? work : null));
+    const mine = await store.createNote("m", { path: "Work/Mine", tags: ["work"], ...own });
+    const seen = await store.createNote("s", { path: "Work/Seen", tags: ["work"], ...own });
+    const hidden = await store.createNote("h", { path: "Personal/Plan", tags: ["personal"], ...own });
+    addDirectLink(db, mine.id, { target: "Personal/Plan", relationship: "follows" }, { visible: work, scope });
+    addDirectLink(db, mine.id, { target: "Work/Seen", relationship: "cites" }, { visible: work, scope });
+    const before = rows(db, mine.id).map(({ relationship, state, target_id, scope }) => ({ relationship, state, target_id, scope }));
+    expect(before).toEqual([
+      { relationship: "cites", state: "bound", target_id: seen.id, scope },
+      { relationship: "follows", state: "missing", target_id: null, scope },
+    ]);
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    await importPortableVault(store, { inDir: dir, blowAway: true });
+    const m2 = byPath(db, "Work/Mine");
+    const after = rows(db, m2.id).map(({ relationship, state, target_id, scope }) => ({ relationship, state, target_id, scope }));
+    expect(after).toEqual([
+      { relationship: "cites", state: "bound", target_id: byPath(db, "Work/Seen").id, scope },
+      { relationship: "follows", state: "missing", target_id: null, scope },
+    ]);
+    expect(byPath(db, "Personal/Plan").id).toBe(hidden.id);
+    setLinkScopeResolver(db, null);
   });
 
   it("reads a hand-written map: a bare [[file]], a list, and an unreadable value left out", async () => {

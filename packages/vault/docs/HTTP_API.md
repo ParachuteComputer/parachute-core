@@ -2249,7 +2249,8 @@ the broken and ambiguous links the existing filters and listings report.
 - `true` on a list page: `{out: [item], in: [item]}`, at most 5 each way, each item with `relationship` and `via`.
 - An object (or its JSON in a query string): `{direction: "out" | "in", relationship?, via?, limit?, offset?,
   context?}` reads one page of a record's links (of each record's, on a list): `{direction, items, next_offset?}` (`limit` 20 by default, at most 100).
-  `context: true` adds the line of the source's text a body link sits in. `limit: 0` gives counts instead:
+  `context: true` adds the line of the source's text a body link sits in. A page that stopped at its read budget
+  before it filled (a key that can see few of a record's links) says `more: true`. `limit: 0` gives counts instead:
   `{out: [{relationship, via, count}], in: [...]}`.
 
 A reader sees links in its own view: a far end it can't see is left out, `types` holds only the types it may see,

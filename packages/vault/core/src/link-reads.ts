@@ -6,7 +6,7 @@
  *   counts up to 100 links (`more: true` past that) and shows 5 (`items`); a record shows at most 12 groups each way,
  *   and `also` says how many groups and links the rest hold. The read stops at 2,000 index rows (`more: true` on the
  *   whole). On a list page, `true` gives each record up to 5 links each way, without counts.
- * - `{direction, relationship?, via?, limit?, offset?, context?}`: one page of one slice, `{items, next_offset?}`;
+ * - `{direction, relationship?, via?, limit?, offset?, context?}`: one page of one slice, `{items, next_offset?, more?}`;
  *   `context: true` adds the line of text a body link sits in. `limit: 0` gives the counts only.
  *
  * Only links that point somewhere are here: bound links between records, and links out (`href`). A link still waiting
@@ -78,6 +78,8 @@ export interface LinkSlice {
   via?: string;
   items: LinkItem[];
   next_offset?: number;
+  /** The walk stopped at its row budget before the page filled: there may be more than `items` and `next_offset` say. */
+  more?: true;
 }
 
 export interface LinkCounts {
@@ -130,6 +132,47 @@ function readEdges(db: Database, noteId: string, dir: "out" | "in", cap: number,
     edges.push({ via: r.via, relationship: r.relationship, other: external ? null : r.other, source: r.source, written: r.written, external, metadata: r.metadata });
   }
   return { edges, read: taken.length, stopped };
+}
+
+/**
+ * Walk one way in index order, in growing chunks, until `want` edges in the reader's view (aliased words counted once)
+ * are found, the rows run out, or `budget` rows have been read. `filters` narrow the walk (relationship, via).
+ * `exhausted` says every row was seen.
+ */
+function walkEdges(
+  db: Database,
+  noteId: string,
+  dir: "out" | "in",
+  want: number,
+  budget: number,
+  view: LinkReadView,
+  filters: { sql: string; params: string[] } = { sql: "", params: [] },
+): { edges: Edge[]; exhausted: boolean } {
+  const base = dir === "out" ? OUT_SQL : IN_SQL;
+  const sql = base.replace(" LIMIT ?", `${filters.sql} LIMIT ? OFFSET ?`);
+  const stmt = db.prepare(sql);
+  const seen = new Set<string>();
+  const edges: Edge[] = [];
+  let read = 0;
+  let chunk = Math.min(want + 1, budget);
+  while (chunk > 0) {
+    const rows = stmt.all(noteId, ...filters.params, chunk, read) as {
+      via: Edge["via"]; relationship: string; other: string | null; source: string; written: string; state: string; metadata: string | null;
+    }[];
+    read += rows.length;
+    for (const r of rows) {
+      const external = r.state === "external";
+      if (!external && view.visible && r.other && !view.visible(r.other)) continue;
+      const key = `${r.relationship}\u0000${r.via}\u0000${external ? `>${r.written}` : r.other}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ via: r.via, relationship: r.relationship, other: external ? null : r.other, source: r.source, written: r.written, external, metadata: r.metadata });
+      if (edges.length >= want) return { edges, exhausted: false };
+    }
+    if (rows.length < chunk) return { edges, exhausted: true };
+    chunk = Math.min(chunk * 2, budget - read);
+  }
+  return { edges, exhausted: false };
 }
 
 function parseMeta(raw: string | null): Record<string, unknown> | undefined {
@@ -225,12 +268,13 @@ export function groupedLinks(db: Database, noteId: string, view: LinkReadView = 
 /** D12: a list page's links: up to 5 each way per record, no counts (`include_links: true` on a list). */
 export function listPageLinks(db: Database, noteIds: string[], view: LinkReadView = {}): Map<string, { out: LinkItem[]; in: LinkItem[] }> {
   const per = new Map<string, { out: Edge[]; in: Edge[] }>();
-  // A narrow reader may lose some to its view: read a few more than it shows, still a bounded index walk.
-  const cap = view.visible ? LIST_ITEMS * 8 : LIST_ITEMS;
+  // Walk until 5 are found. Aliased words (two rows, one link) cost a row more each; a narrow reader may lose many
+  // rows to its view, so its walk stops sooner: still a bounded index walk per record.
+  const budget = view.visible ? LIST_ITEMS * 8 : READ_CAP;
   for (const id of new Set(noteIds)) {
     per.set(id, {
-      out: readEdges(db, id, "out", cap, view).edges.slice(0, LIST_ITEMS),
-      in: readEdges(db, id, "in", cap, view).edges.slice(0, LIST_ITEMS),
+      out: walkEdges(db, id, "out", LIST_ITEMS, budget, view).edges,
+      in: walkEdges(db, id, "in", LIST_ITEMS, budget, view).edges,
     });
   }
   const ends = farEnds(db, [...per.values()].flatMap((p) => [...p.out, ...p.in]).filter((e) => e.other).map((e) => e.other!), view);
@@ -281,33 +325,18 @@ export function linkSlice(db: Database, noteId: string, spec: LinkSliceSpec, vie
   const limit = Math.min(Math.max(0, Math.floor(spec.limit ?? SLICE_LIMIT_DEFAULT)), SLICE_LIMIT_MAX);
   const offset = Math.max(0, Math.floor(spec.offset ?? 0));
   const want = offset + limit + 1;
-  // Walk the index in order, filtered, until one more than the page is found.
-  const filters: string[] = [];
-  const params: (string | number)[] = [noteId];
+  // Walk the index in order, filtered, until one more than the page is found (aliased words counted once).
+  const filters = { sql: "", params: [] as string[] };
   if (spec.relationship) {
-    filters.push("relationship = ?");
-    params.push(spec.relationship);
+    filters.sql += " AND relationship = ?";
+    filters.params.push(spec.relationship);
   }
   if (spec.via) {
-    filters.push("via = ?");
-    params.push(spec.via);
+    filters.sql += " AND via = ?";
+    filters.params.push(spec.via);
   }
-  const base = direction === "out" ? OUT_SQL : IN_SQL;
-  const sql = filters.length ? base.replace(" LIMIT ?", ` AND ${filters.join(" AND ")} LIMIT ?`) : base;
-  const rows = db.prepare(sql).all(...params, view.visible ? Math.max(want * 4, READ_CAP) : want) as {
-    via: Edge["via"]; relationship: string; other: string | null; source: string; written: string; state: string; metadata: string | null;
-  }[];
-  const seen = new Set<string>();
-  const edges: Edge[] = [];
-  for (const r of rows) {
-    const external = r.state === "external";
-    if (!external && view.visible && r.other && !view.visible(r.other)) continue;
-    const key = `${r.relationship}\u0000${r.via}\u0000${external ? `>${r.written}` : r.other}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({ via: r.via, relationship: r.relationship, other: external ? null : r.other, source: r.source, written: r.written, external, metadata: r.metadata });
-    if (edges.length >= want) break;
-  }
+  const walk = walkEdges(db, noteId, direction, want, Math.max(want * 4, READ_CAP), view, filters);
+  const edges = walk.edges;
   const page = edges.slice(offset, offset + limit);
   const ends = farEnds(db, page.filter((e) => e.other).map((e) => e.other!), view);
   const items = page.map((e) => toItem(e, ends, true));
@@ -331,6 +360,7 @@ export function linkSlice(db: Database, noteId: string, spec: LinkSliceSpec, vie
     ...(spec.via ? { via: spec.via } : {}),
     items,
     ...(edges.length > offset + limit ? { next_offset: offset + limit } : {}),
+    ...(edges.length < want && !walk.exhausted ? { more: true as const } : {}),
   };
 }
 

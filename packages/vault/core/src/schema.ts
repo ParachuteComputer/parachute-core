@@ -6,6 +6,7 @@ import { transaction } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { ensureRelationshipColumn, parseWikilinks, parseExternalLinks, noteResolutionKeys } from "./wikilinks.js";
 import { linksTableSql, migrateToV35 } from "./link-schema.js";
+import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
 import { rebuildCompactState } from "./history-compact-state.js";
 import { ensureKeyNames } from "./key-names.js";
 import {
@@ -991,6 +992,7 @@ export function initSchema(db: Database): void {
     parseWikilinks,
     parseExternalLinks,
     noteKeys: (n) => noteResolutionKeys({ path: n.path ?? undefined, extension: n.extension ?? undefined, content: n.content ?? "" } as Parameters<typeof noteResolutionKeys>[0]),
+    referenceFields: referenceFieldsReader(db),
   });
 
   // Rebuild any generated columns + indexes declared in indexed_fields.
@@ -2942,4 +2944,27 @@ export function migrateToV34(db: Database, preExisting = true): void {
   if (preExisting) {
     console.log(`[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered ${BUILTINS.length} built-in types.`);
   }
+}
+
+
+/**
+ * For the v35 migration: the fields declared `reference` on a record's types (and their parents), as the store's
+ * field-link sync reads them. Only those fields' links are field links; another link under a field's name is direct.
+ * A vault whose schemas can't be read gets none, so its links stay direct (what they were before 35).
+ */
+function referenceFieldsReader(db: Database): (noteId: string) => Set<string> {
+  let config: ReturnType<typeof loadSchemaConfig> | null | undefined;
+  const names = db.prepare("SELECT name FROM record_names WHERE note_id = ?");
+  return (noteId) => {
+    const refs = new Set<string>();
+    try {
+      if (config === undefined) config = loadSchemaConfig(db);
+      if (!config) return refs;
+      const tags = (names.all(noteId) as { name: string }[]).map((r) => r.name);
+      for (const [field, { spec }] of resolveNoteSchemas(config, { tags }).mergedFields) if (spec.type === "reference") refs.add(field);
+    } catch {
+      config = null;
+    }
+    return refs;
+  };
 }

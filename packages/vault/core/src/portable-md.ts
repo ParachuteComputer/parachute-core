@@ -100,7 +100,7 @@ import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId } from "./vault-id.js";
-import { linkTextKey } from "./link-schema.js";
+import { scopeView } from "./wikilinks.js";
 
 // ---------------------------------------------------------------------------
 // Format constants
@@ -3576,14 +3576,12 @@ async function importVaultReplay(
         stats.links_restored++;
         continue;
       }
-      const outcome = await store.addLink(sourceId, link.href
+      // A narrow key's link is written again as that key: resolved in its view, so a link that waited for a record
+      // the key can't see waits again rather than binding to it (D1).
+      const scoped = link.scope && sameVault && !link.href ? { linkVisible: scopeView(store.db, link.scope), linkScope: link.scope } : {};
+      await store.addLink(sourceId, link.href
         ? { href: link.href, relationship: link.relationship, metadata: link.metadata ?? null, ...(link.label ? { label: link.label } : {}) }
-        : { target: link.file ?? "", relationship: link.relationship, metadata: link.metadata ?? null }, { skillAuthority: "owner-below-door" });
-      if (link.scope && sameVault && !link.href) {
-        store.db.prepare(
-          "UPDATE links SET scope = ? WHERE source_id = ? AND via = 'direct' AND relationship = ? AND scope IS NULL AND (text_key = ? OR target_id = ?)",
-        ).run(link.scope, sourceId, link.relationship, linkTextKey(link.file ?? ""), outcome.status === "resolved" ? outcome.note_id : null);
-      }
+        : { target: link.file ?? "", relationship: link.relationship, metadata: link.metadata ?? null }, { skillAuthority: "owner-below-door", ...scoped });
       stats.links_restored++;
     }
   }

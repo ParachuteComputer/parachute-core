@@ -78,6 +78,8 @@ export interface RecordSurfaceOpts {
   /** A tag-scoped caller's view: does it see this tag name? Omitted: every name, so a door with tag-scoped keys MUST
    *  pass it, or the type-in-tags refusal tells a scoped caller the kind of a tag it can't see. */
   tagVisible?: () => Promise<(name: string) => boolean>;
+  /** The caller sees part of the vault (a tag-scoped or skills-pinned key): vault-wide link changes are refused. */
+  narrow?: boolean;
   /** References for tools the door adds itself (`manage-token`, `manage-keys`). */
   doorTool?: (name: string) => DoorToolReference | undefined;
   /** The caller's write stamp (`by`, `via`), as its record writes carry it. A type it defines records it, and write
@@ -262,9 +264,9 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
         // T-655 D8: manage-types {action: "merge", kind: "relationship"} merges link relationships, vault-wide: admin
         // and unscoped only (a narrow key would move links it can't see).
         if (name === "manage-types" && action === "merge" && rest.kind === "relationship") {
-          if ((opts.hasVerb && !opts.hasVerb("admin")) || opts.tagVisible !== undefined) {
+          if ((opts.hasVerb && !opts.hasVerb("admin")) || opts.tagVisible !== undefined || opts.narrow) {
             throw Object.assign(
-              new Error(`Forbidden: ${name} {action: "merge", kind: "relationship"} changes links across the vault: ${needsKey(opts.vaultName, "admin")}, not tag-scoped.`),
+              new Error(`Forbidden: ${name} {action: "merge", kind: "relationship"} changes links across the vault: ${needsKey(opts.vaultName, "admin")}, not tag-scoped or skills-pinned.`),
               { error_type: "insufficient_scope" },
             );
           }

@@ -5737,10 +5737,11 @@ export function handleUnresolvedWikilinks(
   const limitStr = url.searchParams.get("limit");
   const limit = limitStr ? parseInt(limitStr, 10) : 50;
   const db = store.db;
-  const result = listUnresolvedWikilinks(db, limit);
+  const narrow = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+  const result = listUnresolvedWikilinks(db, limit, { narrow });
 
   // Unscoped and unpinned token → return as-is (unchanged behavior).
-  if (tagScope.raw === null && !tagScope.skillsPin) return Response.json(result);
+  if (!narrow) return Response.json(result);
 
   // Tag-scope confidentiality (security review): each unresolved row carries
   // a `source_id` (+ `source_path`) plus the raw `target_path` wikilink

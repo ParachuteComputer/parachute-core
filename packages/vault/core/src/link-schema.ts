@@ -122,6 +122,8 @@ export function migrateToV35(
     parseWikilinks: (content: string) => { target: string }[];
     parseExternalLinks: (content: string) => { uri: string; label?: string; embed: boolean }[];
     noteKeys: (note: { path: string | null; extension: string | null; content: string | null }) => string[];
+    /** The fields declared `reference` on a record's types: only their links become field links. */
+    referenceFields?: (noteId: string) => Set<string>;
   },
 ): void {
   if (!hasTable(db, "links")) return;
@@ -174,6 +176,12 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     }
     return b;
   };
+  const refs = new Map<string, Set<string>>();
+  const isReference = (id: string, field: string): boolean => {
+    let r = refs.get(id);
+    if (!r) refs.set(id, (r = helpers.referenceFields?.(id) ?? new Set()));
+    return r.has(field);
+  };
   const fieldValues = (n: NoteRow | null, field: string): string[] => {
     if (!n?.metadata) return [];
     let m: unknown;
@@ -210,7 +218,7 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       const k = keys(row.target_id);
       candidates = bracketsOf(row.source_id).filter((w) => k.has(w.trim().toLowerCase()));
       if (target?.path) candidates.push(target.path);
-    } else {
+    } else if (isReference(row.source_id, relationship)) {
       const k = keys(row.target_id);
       const named = fieldValues(note(row.source_id), relationship)
         .filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
@@ -248,7 +256,7 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       const lower = row.target_path.trim().toLowerCase();
       const via = relationship === "wikilink"
         ? "body"
-        : fieldValues(src, relationship).some((v) => v.trim().toLowerCase() === lower) ? "field" : "direct";
+        : isReference(row.source_id, relationship) && fieldValues(src, relationship).some((v) => v.trim().toLowerCase() === lower) ? "field" : "direct";
       insert.run(row.source_id, via, relationship, row.target_path, linkTextKey(row.target_path), state, null, null, "{}",
         src.updated_at ?? src.created_at);
     }

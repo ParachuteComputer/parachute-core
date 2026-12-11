@@ -284,7 +284,7 @@ const SCHEMA_SQL_HASH_AT_35 = "a13a913858b5205a5b29b8a40e84eab4c34d73632bd7a648e
 
 /** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
 /** Schema 35 (T-655 Phase 2): migrateToV35 after migrateToV34. */
-const INIT_SCHEMA_HASH_AT_35 = "80c7e79337f7bcf2459e4cabb6c6861d2591a33889c97b513665ca676df3a771";
+const INIT_SCHEMA_HASH_AT_35 = "bc7ebc0ac2f88f3ce060e9d3a69d6711fa1cbd1aa7435ca19d7c3f5c2b0fddd8";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a

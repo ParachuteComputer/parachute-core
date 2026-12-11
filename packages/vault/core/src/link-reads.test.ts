@@ -113,6 +113,25 @@ describe("include_links as an object: one slice (D12)", () => {
     expect(counts.in).toEqual([{ relationship: "wikilink", via: "body", count: 5 }, { relationship: "part-of", via: "direct", count: 1 }]);
   });
 
+  test("two words for one record count once and don't end the paging early, on a slice or a list page", async () => {
+    await store.createNote("# Aaa\nbody", { path: "Ab/Aaa", ...own });
+    await many(6, (i) => `O${i}`);
+    // [[Aaa]] (its title) and [[Ab/Aaa]] are two rows for one link, first in the index; the walk must look past them.
+    const src = (await store.createNote("[[Aaa]] [[Ab/Aaa]] [[O0]] [[O1]] [[O2]] [[O3]] [[O4]] [[O5]]", { path: "Src", ...own })).id;
+    const paths: string[] = [];
+    let offset: number | undefined = 0;
+    for (let pages = 0; offset !== undefined && pages < 10; pages++) {
+      const page: any = (await query({ id: src, include_links: { direction: "out", limit: 2, offset } })).links;
+      expect(page.items.length === 2 || page.next_offset === undefined).toBe(true);
+      paths.push(...page.items.map((i: any) => i.path));
+      offset = page.next_offset;
+    }
+    expect(paths.sort()).toEqual(["Ab/Aaa", "O0", "O1", "O2", "O3", "O4", "O5"]);
+    const listed = await query({ path_prefix: "Src", include_links: true });
+    const row = (Array.isArray(listed) ? listed : listed.notes).find((n: any) => n.id === src);
+    expect(row.links.out).toHaveLength(5);
+  });
+
   test("an object it can't read is refused, naming what it takes", async () => {
     const hub = (await store.createNote("hub", { path: "Hub", ...own })).id;
     await expect(query({ id: hub, include_links: { direction: "sideways" } })).rejects.toMatchObject({ error_type: "invalid_query", field: "include_links" });
