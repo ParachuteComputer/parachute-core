@@ -265,7 +265,7 @@ describe("parachute backup: the home, databases first, files once", () => {
     mkdirSync(peek, { recursive: true });
     writeFileSync(join(locked, "x.json"), "{}");
     writeFileSync(join(peek, "y.json"), "{}");
-    const first = runBackup(h.home, { now: new Date(day(0).getTime() - 3600_000), env: h.env }); // complete, same day
+    const first = runBackup(h.home, { now: new Date(day(0).getTime() - 5 * 60_000), env: h.env }); // complete, same day
     expect(first.result).toBe("ok");
     chmodSync(env, 0o000);
     chmodSync(locked, 0o000);
@@ -288,6 +288,10 @@ describe("parachute backup: the home, databases first, files once", () => {
       chmodSync(locked, 0o700);
       chmodSync(peek, 0o700);
     }
+    // Fixed, and the next day backs up whole: day 0 is the complete snapshot, the incomplete one is gone.
+    const next = runBackup(h.home, { now: day(1), env: h.env });
+    expect(next.result, next.error).toBe("ok");
+    expect(listSnapshots(h.dir)).toEqual([first.snapshot!, next.snapshot!]);
   });
 
   test("a database a crash left mid-write (a hot journal) is recovered and copied", () => {
@@ -330,7 +334,7 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(runBackup(a.home, { now: day(0), env: {} }).result).toBe("ok");
     const shared = { PARACHUTE_BACKUP_DIR: a.dir };
     const r = runBackup(b, { now: day(1), env: shared });
-    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another home") });
+    expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another home's") });
     expect(listSnapshots(a.dir)).toEqual([snapshotName(day(0))]);
     expect(backupHealth(b, shared, day(1)).status).toBe("failed");
     expect(readLastBackup(a.home, a.dir)).toMatchObject({ result: "ok" }); // the owner's record stands
@@ -379,6 +383,10 @@ describe("parachute backup: retention and the file sweep", () => {
     const kept = keepSet(busy, { daily: 7, weekly: 0, monthly: 0, yearly: 0 });
     expect([...kept].sort()).toEqual(busy.filter((_, i) => i % 3 === 2).slice(-7));
     expect(keepSet(["not-a-snapshot", "2026-12-31T12-00-00.000Z"])).toEqual(new Set(["2026-12-31T12-00-00.000Z"]));
+    // An incomplete snapshot stands for its day only when no complete one does.
+    const [a, b] = ["2026-12-31T08-00-00.000Z", "2026-12-31T09-00-00.000Z"];
+    expect(keepSet([a, b], { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, new Set([b]))).toEqual(new Set([a]));
+    expect(keepSet([a, b], { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, new Set([a, b]))).toEqual(new Set([b]));
   });
 
   test("a pruned snapshot's file goes only when no snapshot left and no live database names it; an unreadable manifest stops the sweep", () => {
