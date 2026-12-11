@@ -164,8 +164,8 @@ Response shape (vault#550 — three variants, pick by what you passed):
           },
           has_tags: { type: "boolean", description: "Presence filter: true = only notes with at least one tag; false = only untagged notes. Ignored when `tag` is set." },
           has_links: { type: "boolean", description: "Presence filter: true = only notes with at least one inbound or outbound link; false = only orphaned notes (no links in either direction). For a TAG-SCOPED session both endpoints must be visible. Both polarities are decided after the page is drawn, so a scoped page may be shorter than `limit` while more results remain; this filter does not participate in a scoped cursor query hash." },
-          has_broken_links: { type: "boolean", description: "Presence filter (vault#555): true = only notes with at least one dangling outbound link — a [[wikilink]] or structured `links` target that never resolved to a note; false = only notes with none. Backed by the unresolved_wikilinks table (same data `doctor`/list-unresolved surfaces); safe on a vault where no link has ever gone unresolved (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see (vault#239): a target whose candidates are ALL out of scope matches nothing in that session's sub-vault, so it counts as broken there even though the vault-wide record calls it ambiguous or a content wikilink resolves to an invisible note. Resolved structured links cannot recover the original caller string and are not named as broken — otherwise the note would only become broken once the last invisible candidate was deleted. Decided after the page is drawn, so a scoped page may come back shorter than `limit` while more results remain." },
-          has_ambiguous_links: { type: "boolean", description: "Presence filter (vault#581): true = only notes with at least one AMBIGUOUS outbound link — a [[wikilink]] or structured `links` target that matched TWO OR MORE notes, so no link was created and none was guessed at; false = only notes with none. Disjoint from `has_broken_links` (dangling = matched nothing; ambiguous = matched too much). Backed by the ambiguous_wikilinks table — the same source `create-note`/`update-note`'s `ambiguous_link` warning draws from; safe on a vault where no link has ever been ambiguous (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see — a collision between a visible and an invisible note is neither reported by `true` nor excluded by `false` — so a scoped page may come back shorter than `limit` while more results remain." },
+          has_broken_links: { type: "boolean", description: "Presence filter (vault#555): true = only notes with at least one dangling outbound link — a [[wikilink]] or structured `links` target that never resolved to a note; false = only notes with none. Backed by the links table's missing and orphaned rows (same data `doctor`/list-unresolved surfaces); safe on a vault where no link has ever gone unresolved (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see (vault#239): a target whose candidates are ALL out of scope matches nothing in that session's sub-vault, so it counts as broken there even though the vault-wide record calls it ambiguous or a content wikilink resolves to an invisible note. A structured link resolved to an invisible note is not named as broken, so the hidden note's path is never disclosed. Decided after the page is drawn, so a scoped page may come back shorter than `limit` while more results remain." },
+          has_ambiguous_links: { type: "boolean", description: "Presence filter (vault#581): true = only notes with at least one AMBIGUOUS outbound link — a [[wikilink]] or structured `links` target that matched TWO OR MORE notes, so no link was created and none was guessed at; false = only notes with none. Disjoint from `has_broken_links` (dangling = matched nothing; ambiguous = matched too much). Backed by the links table's ambiguous rows — the same source `create-note`/`update-note`'s `ambiguous_link` warning draws from; safe on a vault where no link has ever been ambiguous (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see — a collision between a visible and an invisible note is neither reported by `true` nor excluded by `false` — so a scoped page may come back shorter than `limit` while more results remain." },
           path: { type: "string", description: "Exact path match (case-insensitive)" },
           path_prefix: { type: "string", description: "Path prefix match (e.g., 'Projects/')" },
           exclude_path_prefix: {
@@ -317,7 +317,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
             description: "Control metadata in response: true (all, default), false (none), or array of field names to include",
           },
           include_links: { type: "boolean", description: "Include inbound + outbound links per note, each with both ends summarized (default: false). Heavy on a long list of well-linked notes: for the notes around one note use `near`, for the route between two use `path_between`." },
-          include_broken_links: { type: "boolean", description: "Include each note's dangling outbound links as `broken_links: [{target, relationship}]` (default: false; vault#555). `target` is the unresolved path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string for a structured link. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_broken_links` (same backing table) and `include_links`. For a TAG-SCOPED session this also lists a target whose candidates are all out of scope, including a content wikilink resolved to an invisible note (vault#239, vault#714). Resolved structured links to invisible targets are suppressed but not named as broken: their original caller string is no longer stored, and the hidden target path must not be disclosed." },
+          include_broken_links: { type: "boolean", description: "Include each note's dangling outbound links as `broken_links: [{target, relationship}]` (default: false; vault#555). `target` is the unresolved path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string for a structured link. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_broken_links` (same backing table) and `include_links`. For a TAG-SCOPED session this also lists a target whose candidates are all out of scope, including a content wikilink resolved to an invisible note (vault#239, vault#714). Resolved structured links to invisible targets are suppressed but not named as broken: the hidden target must not be disclosed." },
           include_ambiguous_links: { type: "boolean", description: "Include each note's ambiguous outbound links as `ambiguous_links: [{target, relationship, candidate_count}]` (default: false; vault#581). `target` is the path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string; `candidate_count` is how many notes it matched. For a TAG-SCOPED session the candidates are re-counted within the session's scope, and a target with fewer than two visible candidates is omitted — a scoped reader gets exactly what an unscoped one would get on a vault holding only the notes it can see. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_ambiguous_links` (same backing table) and `include_broken_links`." },
           include_link_count: {
             type: "boolean",
@@ -367,12 +367,14 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
               type: "object",
               properties: {
                 target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
+                href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                label: { type: "string", description: "With `href`: the link's text." },
                 relationship: { type: "string", description: "What the link means, as a kebab-case verb phrase read from this note to the target (Maya `mentors` Jonas; a note `part-of` a project). The names the vault already uses fit best. A `[[wikilink]]` in the content is already a link (relationship \"wikilink\"): a mention needs no entry here." },
                 metadata: { type: "object", description: "Facts about the link itself (since, role), kept on the link. Adding a link that exists merges these into its facts; null deletes a key." },
               },
-              required: ["target", "relationship"],
+              required: ["relationship"],
             },
-            description: "Links to create from this note. `target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback. A target created LATER in the same `notes` batch, or by a future call, resolves automatically (queued + backfilled) — the response carries an `unresolved_link` warning naming the target in the meantime; never silently dropped.",
+            description: "Links to create from this note (each with `target`, or `href` for a link out). `target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback. A target created LATER in the same `notes` batch, or by a future call, resolves automatically (queued + backfilled) — the response carries an `unresolved_link` warning naming the target in the meantime; never silently dropped.",
           },
           created_at: { type: "string", description: "ISO timestamp (defaults to now)" },
           if_exists: {
@@ -423,8 +425,8 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
   - \`content_edit: [ … ]\` — several of either kind in one call (up to 100). Each is located in the content as it was before the call, so their order doesn't matter and line numbers don't shift between them; edits that touch the same text are refused (\`content_edit_overlap\`); all are applied or none.
   - Every \`content_edit\`, \`append\` and \`prepend\` reply carries \`changed: [{from, to, text}]\` (the lines each edit left, numbered, with one line of context each side; a long block shows its first and last lines, a line over 400 characters is cut short) \`total_lines\` and the new \`body_rev\` (for the next edit by line number), so the edit can be checked without reading the note again. A \`content_edit\` reply also has \`replaced\` (how many places changed), \`changed_more: true\` when more places changed than the 40 blocks \`changed\` shows, and \`lines_shifted\` (how many lines the content grew or shrank by) when its line count moved: line numbers read earlier are then stale below the first change, so read again before another edit by line number.
 - \`tags: { add: ["x"], remove: ["y"] }\` — add/remove tags
-- \`links: { add: [{ target, relationship, metadata? }], remove: [{ target, relationship }] }\` — add/remove links (\`metadata\`: facts about the link itself)
-- When removing a wikilink-type link, \`[[brackets]]\` are also removed from content.
+- \`links: { add: [{ target (or href), relationship, metadata? }], remove: [{ target (or href), relationship? }], point: [{ words, target }] }\` — add/remove links (\`metadata\`: facts about the link itself); \`point\` says which note a body link's words mean
+- A removed link goes wherever it lives: a body link loses its \`[[brackets]]\`, a field link its value.
 - For batch: pass a \`notes\` array, each with an \`id\` field.
 - **Optimistic concurrency is required by default.** Pass \`if_updated_at\` with the note's \`updatedAt\` as you last read it — the update is rejected with a conflict error if the note has changed since. Re-read, reconcile, and retry. To skip the safety check (e.g. bulk migration), pass \`force: true\` instead; the update then runs unconditionally. \`force\` only waives the *requirement to supply* \`if_updated_at\` — if you pass both, the precondition you supplied still applies and a mismatch returns a conflict error. \`append\` / \`prepend\` only updates are exempt from the precondition (no-conflict-by-design); an append or prepend that also changes links, metadata, tags, types or the path needs it like any other change. **Batch default (vault#554):** a top-level \`force\` and/or \`if_updated_at\` alongside a \`notes\` array applies as the DEFAULT for every item that doesn't set its own — e.g. \`{force: true, notes: [{id: "a", content: "..."}, {id: "b", content: "...", if_updated_at: "..."}]}\` forces item "a" but still enforces the precondition on item "b" (its own \`if_updated_at\` wins). Per-item values always take precedence over the top-level default.
 - **Idempotent upsert via \`if_missing: "create"\`** — when the note doesn't exist, create it from this same payload (content/path/tags/metadata become the create fields; OC precondition skipped — nothing to conflict with). Response carries \`created: true\`. Useful for nightly sync loops that don't know ahead of time whether the note exists. Default \`"fail"\` (current behavior — missing note errors). See vault#309.
@@ -478,10 +480,12 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                   type: "object",
                   properties: {
                     target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                    relationship: { type: "string", description: "A kebab-case verb phrase read from this note to the target (`mentors`, `part-of`); names already in use fit best" },
+                    href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                    label: { type: "string", description: "With `href`: the link's text." },
+                    relationship: { type: "string", description: "A kebab-case verb phrase read from this note to the target (`mentors`, `part-of`); names already in use fit best. A relationship that is a field of this note (a reference field, or a field holding links) is refused (`link_is_field`) with the update that writes it in the field." },
                     metadata: { type: "object", description: "Facts about the link itself (since, role). Re-adding an existing link merges these; null deletes a key." },
                   },
-                  required: ["target", "relationship"],
+                  required: ["relationship"],
                 },
               },
               remove: {
@@ -489,14 +493,26 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 items: {
                   type: "object",
                   properties: {
-                    target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                    relationship: { type: "string" },
+                    target: { type: "string", description: "Target note ID, path, or (fallback) H1 title; or the words a waiting link was written with" },
+                    href: { type: "string", description: "A link out, by its URI" },
+                    relationship: { type: "string", description: "Only links of this relationship (any when left out)" },
                   },
-                  required: ["target", "relationship"],
                 },
               },
+              point: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    words: { type: "string", description: "The words of a [[link]] in the body" },
+                    target: { type: "string", description: "The note they mean (ID, path or title)" },
+                  },
+                  required: ["words", "target"],
+                },
+                description: "Say which note a body link's words mean: `[[Ada]]` becomes `[[People/Ada|Ada]]`, so the text reads the same. For words that name two notes (an `ambiguous_link`), or the wrong one. Words not in the body, or a target that isn't one note, come back as a `link_not_pointed` warning.",
+              },
             },
-            description: "Links to add/remove. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop.",
+            description: "Links to add/remove. A link lives where it was written: in the body as [[words]], in a field, or in the note's own list (`add`). `remove` takes it out wherever it lives: a body link loses its brackets (the words stay), a field link its value, a listed link its entry. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop.",
           },
           include_content: {
             type: "boolean",
@@ -717,6 +733,8 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
         properties: {
           sources: { type: "array", items: { type: "string" }, description: "Tag names to merge away into target." },
           target: { type: "string", description: "The tag that survives; sources are retagged onto it and dropped." },
+          kind: { type: "string", enum: ["tag", "type", "relationship"], description: "\"relationship\" (T-655 D8): merge link relationships instead. Each source's direct links move to target; a link that meets its twin under target becomes one when their metadata agrees, and is left as it is (listed in `skipped`) when it disagrees. Links written in a body or a field stay (`left_in_text`): rename the field." },
+          reverse: { type: "boolean", description: "With kind \"relationship\": each source is target read the other way (mentored-by into mentors), so A -source-> B becomes B -target-> A." },
         },
         required: ["sources", "target"],
       },

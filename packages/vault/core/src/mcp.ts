@@ -27,8 +27,9 @@ import {
 import { SEARCH_MODES, buildLiteralSearchQuery, isValidSearchMode, type SearchMode } from "./search-query.js";
 import { anyTermsQuery, anyWordFallbackQuery, effectiveHybridAuto, HYBRID_TEXT, isQuestionShaped } from "./hybrid.js";
 import * as linkOps from "./links.js";
+import { planLinkEdits, fieldLinkProblem, unpointedWarning } from "./link-writes.js";
+import type * as linkWrites from "./link-writes.js";
 import {
-  resolveOrQueueLink,
   resolveStructuredLinkNote,
   getUnresolvedLinksForNote,
   getUnresolvedLinksForNotes,
@@ -220,8 +221,9 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
     if (!isPlainObject(link)) {
       throw shapeError(`${field}.${i}`, `\`${field}[${i}]\` must be an object {target, relationship}.`, '{"target": "People/Ada", "relationship": "mentions"}', index);
     }
-    if (!isNameString(link.target)) {
-      throw shapeError(`${field}.${i}.target`, `\`${field}[${i}].target\` must be a record's path, title or id.`, '"target": "People/Ada"', index);
+    // T-655 Phase 2: a link out of the vault names `href` instead of `target`.
+    if (!isNameString(link.target) && !(typeof link.href === "string" && link.href.trim() !== "")) {
+      throw shapeError(`${field}.${i}.target`, `\`${field}[${i}].target\` must be a record's path, title or id (or \`href\`, a URI, for a link out).`, '"target": "People/Ada"', index);
     }
     const rel = link.relationship;
     if (needsRelationship ? !isNameString(rel) : rel !== undefined && rel !== null && typeof rel !== "string") {
@@ -230,8 +232,8 @@ function checkLinkEntries(links: unknown, field: string, index?: number, needsRe
     }
     // T-655 B1, B5: an added link may not be a `wikilink` (that name is the body's), and its metadata is an object.
     // Removing a wikilink stays allowed: it takes the [[...]] out of the body too.
-    if (needsRelationship) {
-      const problem = linkOps.linkEntryProblem(link);
+    if (needsRelationship || link.href !== undefined) {
+      const problem = needsRelationship ? linkOps.linkEntryProblem(link) : linkOps.linkEntryProblem({ href: link.href });
       if (problem) throw shapeError(`${field}.${i}.${problem.field}`, `\`${field}[${i}]\`: ${problem.message}`, problem.hint, index);
     }
   });
@@ -266,6 +268,13 @@ function readFieldsArg(item: Record<string, unknown>, index?: number): void {
     }
   }
   throw shapeError("metadata", "`metadata` must be an object of field names to values.", '{"status": "open", "due": "2026-12-05"}', index);
+}
+
+/** D4: `links.point` is `[{words, target}]`: which record a body link's words mean. */
+function checkPointEntries(point: unknown, index?: number): void {
+  if (point === undefined || point === null) return;
+  const ok = Array.isArray(point) && point.every((p) => isPlainObject(p) && isNameString(p.words) && isNameString(p.target));
+  if (!ok) throw shapeError("links.point", "`links.point` must be an array of {words, target}: the words of a [[link]] in the body, and the record they mean.", '[{"words": "Ada", "target": "People/Ada Lovelace"}]', index);
 }
 
 /** create-note's arguments, every item, before any write (T-476): what the tool would otherwise crash on. */
@@ -819,6 +828,11 @@ export interface GenerateMcpToolsOpts {
    */
   ambiguityVisible?: (noteId: string) => boolean;
   /**
+   * T-655 Phase 2 (D1): the name a narrow session's link rows carry (`links.scope`), so they later heal only onto
+   * records that key can see. Defaults to the write's `via` (`key:<name>`). Only used with `ambiguityVisible`.
+   */
+  linkScope?: string;
+  /**
    * Where the person's Parachute app is (T-476, app-links.ts). Given, each write's reply carries `link`, the
    * record's (or applet's) ready address there, and `open_in` when an applet of the vault opens its kind. Omitted
    * or null (a door with no web app) → no link at all.
@@ -966,7 +980,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
       return linksFor(app, seen, applets ?? []);
     };
   };
-  const linkOpt = linkVisible ? { linkVisible } : {};
+  const linkScope = linkVisible ? (opts?.linkScope ?? opts?.writeContext?.via ?? "narrow") : null;
+  /** D6: a link that lives in a field is refused, with the call that writes it there (core link-writes.ts). */
+  const refuseFieldLinks = (noteId: string | null, tags: string[], links: unknown[], field: string, index?: number): void => {
+    const problem = fieldLinkProblem(db, noteId, tags, links, field, tagSeen);
+    if (problem) throw structuredError(problem.message, { error_type: "link_is_field", field: problem.field, hint: problem.hint, ...(index !== undefined ? { index } : {}) });
+  };
+  const linkOpt = linkVisible ? { linkVisible, linkScope } : {};
   /** A markdown record that is a copy of the applet being written: a `parachute/applet`, or one with the same `slug`. */
   const isAppletCopy = (copy: Note, metadata: unknown): boolean => {
     if ((copy.tags ?? []).some((t) => stripTagHash(t) === APPLET_TAG)) return true;
@@ -2027,6 +2047,12 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           throw new BatchTooLargeError(given.length);
         }
         checkCreateShapes(batch, given);
+        given.forEach((item, n) => {
+          if (Array.isArray(item.links)) {
+            const tags = [...((item.tags as string[] | undefined) ?? []), ...((item.types as string[] | undefined) ?? [])].map(stripTagHash);
+            refuseFieldLinks(null, tags, item.links, "links", Array.isArray(batch) ? n : undefined);
+          }
+        });
         // An applet (type `parachute/applet`) at `Applets/x.tsx`, or with a body, and no `extension` is code (T-476, 12-04).
         const inferred = new Set<unknown>();
         const items = given.map((item) => {
@@ -2048,7 +2074,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // note id (known immediately — createNote assigns it synchronously,
         // and so does the `if_exists` existing-note branch below) alongside
         // each item's raw `links` array.
-        const pendingLinks: { sourceId: string; links: { target: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
+        const pendingLinks: { sourceId: string; links: { target?: string; href?: string; label?: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
         // Per-note `unresolved_link` warnings (vault#555 — "never silent").
         // Populated in the second pass; folded into each note's response
         // below, same pattern as `validation_status`.
@@ -2347,13 +2373,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // surfaces a distinct `ambiguous_link` warning instead. Never silent.
           for (const { sourceId, links } of pendingLinks) {
             for (const link of links) {
-              const outcome = resolveOrQueueLink(db, sourceId, link.target, link.relationship, linkVisible);
-              if (outcome.status === "resolved") {
-                await store.createLink(sourceId, outcome.note_id, link.relationship, link.metadata ?? undefined);
+              const outcome = await store.addLink(sourceId, link, { ...linkOpt, skillAuthority: callerSkillAuthority });
+              if (outcome.status === "resolved" || outcome.status === "external") {
+                // bound now, or a link out of the vault: nothing to warn about
               } else if (outcome.status === "ambiguous") {
-                pushLinkWarning(sourceId, ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
+                pushLinkWarning(sourceId, ambiguousLinkWarning(link.target!, link.relationship, outcome.candidates.length));
               } else {
-                pushLinkWarning(sourceId, unresolvedLinkWarning(link.target, link.relationship));
+                pushLinkWarning(sourceId, unresolvedLinkWarning(link.target!, link.relationship));
               }
             }
           }
@@ -2535,6 +2561,15 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           if (!isPlainObject(item?.links)) return;
           checkLinkEntries(item.links.add, "links.add", batch ? n : undefined);
           checkLinkEntries(item.links.remove, "links.remove", batch ? n : undefined, false);
+          checkPointEntries(item.links.point, batch ? n : undefined);
+          // D6: a link that lives in a field is written in the field.
+          const existing = typeof item.id === "string" ? resolveNote(db, item.id, resolveVisibility) : null;
+          if (existing && Array.isArray(item.links.add)) {
+            const tags = new Set<string>(existing.tags ?? []);
+            for (const t of (item.tags?.add as string[] | undefined) ?? []) tags.add(stripTagHash(t));
+            for (const t of (item.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
+            refuseFieldLinks(existing.id, [...tags], item.links.add, "links.add", batch ? n : undefined);
+          }
         });
 
         if (items.length > MAX_BATCH_SIZE) {
@@ -2576,7 +2611,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // resolving inline would silently drop a link from item 0 to a note
         // item 1 (later in the same batch) creates via `if_missing:
         // "create"`. Same fix as create-note's `pendingLinks`.
-        const pendingLinks: { sourceId: string; links: { target: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
+        const pendingLinks: { sourceId: string; links: { target?: string; href?: string; label?: string; relationship: string; metadata?: Record<string, unknown> }[] }[] = [];
         // Per-note `unresolved_link` warnings (vault#555 — "never silent").
         const linkWarningsByNote = new Map<string, QueryWarning[]>();
         const pushLinkWarning = (noteId: string, warning: QueryWarning): void => {
@@ -2863,33 +2898,21 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               }
             }
 
-            // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
-            // We compute the cleaned content so we can do the core UPDATE first
-            // (with if_updated_at atomically) before any link deletions. If the
-            // UPDATE fails on a conflict, nothing has been mutated.
-            const linksRemove = (item.links as any)?.remove as { target: string; relationship: string }[] | undefined;
-            const resolvedLinksToRemove: { targetId: string; relationship: string }[] = [];
-            if (linksRemove) {
-              for (const link of linksRemove) {
-                const target = resolveStructuredLinkNote(db, link.target);
-                if (!target) continue;
-                resolvedLinksToRemove.push({ targetId: target.id, relationship: link.relationship });
-                if (link.relationship === "wikilink" && target.path) {
-                  // Wikilink-removal bracket cleanup operates on the prospective
-                  // *full* content. Coexists with content_edit; would fight
-                  // append/prepend (which leave existing content untouched at
-                  // the JS layer), so we pre-materialize the would-be content
-                  // for those callers and switch to a `content`-style update.
-                  const currentContent = contentOverride
-                    ?? (hasAppendPrepend
-                      ? (item.prepend as string ?? "") + note.content + (item.append as string ?? "")
-                      : note.content);
-                  const cleaned = removeWikilinkBrackets(currentContent, target.path);
-                  if (cleaned !== currentContent) {
-                    contentOverride = cleaned;
-                  }
-                }
-              }
+            // --- Plan link removals and pointing (no DB writes yet) ---
+            // T-655 Phase 2: a removed link goes from wherever it lives (its body brackets, its field value, or its
+            // direct row), and `links.point` (D4) rewrites `[[words]]` as `[[path|words]]`. Planned against the body
+            // this write leaves, so the core UPDATE below (with if_updated_at) lands first; a conflict changes nothing.
+            const linksRemove = (item.links as any)?.remove as linkWrites.LinkRemoveItem[] | undefined;
+            const linksPoint = (item.links as any)?.point as linkWrites.LinkPointItem[] | undefined;
+            let linkPlan: linkWrites.LinkEditPlan | null = null;
+            if (linksRemove?.length || linksPoint?.length) {
+              const currentContent = contentOverride
+                ?? (hasAppendPrepend
+                  ? (item.prepend as string ?? "") + note.content + (item.append as string ?? "")
+                  : note.content);
+              linkPlan = planLinkEdits(db, note, { remove: linksRemove, point: linksPoint }, currentContent, linkVisible, linkScope);
+              if (linkPlan.content !== undefined) contentOverride = linkPlan.content;
+              for (const u of linkPlan.unpointed) pushLinkWarning(note.id, unpointedWarning(u));
             }
 
             // --- Core update (content, path, metadata, created_at + concurrency check) ---
@@ -2927,6 +2950,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 item.metadata as Record<string, unknown>,
                 { replaceFields, schemaFields },
               );
+            }
+            if (linkPlan) {
+              const edited = linkPlan.editMetadata((updates.metadata ?? note.metadata) as Record<string, unknown> | null | undefined);
+              if (edited) updates.metadata = edited;
             }
             if (item.created_at !== undefined) updates.created_at = item.created_at;
             if (item.if_updated_at !== undefined) updates.if_updated_at = item.if_updated_at as string;
@@ -3007,7 +3034,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             const hasTagMutation = ((item.tags as any)?.add?.length ?? 0) > 0
               || ((item.tags as any)?.remove?.length ?? 0) > 0;
             const hasLinkMutation = (item.links as any)?.add !== undefined
-              || (item.links as any)?.remove !== undefined;
+              || (item.links as any)?.remove !== undefined
+              || (item.links as any)?.point !== undefined;
 
             // Content-wikilink warnings (vault#570) gate on the SAME
             // condition `store.updateNote`/`syncWikilinks` use to decide
@@ -3050,9 +3078,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             }
 
             // --- Remove links (after core UPDATE so a conflict leaves them intact) ---
-            for (const { targetId, relationship } of resolvedLinksToRemove) {
-              await store.deleteLink(note.id, targetId, relationship);
-            }
+            if (linkPlan) await store.removeLinkRows(note.id, linkPlan.rows, { skillAuthority: callerSkillAuthority });
 
             // --- Tags ---
             const tagsOp = item.tags as { add?: string[]; remove?: string[] } | undefined;
@@ -3099,13 +3125,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // never silently dropped.
           for (const { sourceId, links } of pendingLinks) {
             for (const link of links) {
-              const outcome = resolveOrQueueLink(db, sourceId, link.target, link.relationship, linkVisible);
-              if (outcome.status === "resolved") {
-                await store.createLink(sourceId, outcome.note_id, link.relationship, link.metadata);
+              const outcome = await store.addLink(sourceId, link, { ...linkOpt, skillAuthority: callerSkillAuthority });
+              if (outcome.status === "resolved" || outcome.status === "external") {
+                // bound now, or a link out of the vault: nothing to warn about
               } else if (outcome.status === "ambiguous") {
-                pushLinkWarning(sourceId, ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
+                pushLinkWarning(sourceId, ambiguousLinkWarning(link.target!, link.relationship, outcome.candidates.length));
               } else {
-                pushLinkWarning(sourceId, unresolvedLinkWarning(link.target, link.relationship));
+                pushLinkWarning(sourceId, unresolvedLinkWarning(link.target!, link.relationship));
               }
             }
           }

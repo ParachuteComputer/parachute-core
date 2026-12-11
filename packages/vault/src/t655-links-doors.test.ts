@@ -1,0 +1,242 @@
+/**
+ * T-655 Phase 2: link writes through the server's MCP tools, as a connection with an admin key, a write key or a
+ * tag-scoped key calls them (`generateScopedMcpTools`, a real vault on disk). One table holds every link; these pin
+ * what the doors do with it: links out (`href`), D1 (a narrow key's links stay in its view, now and when they heal),
+ * D4 (`links.point`), D6 (a field's link is written in the field), D8 (merging relationships), and `links.remove`
+ * wherever the link lives.
+ */
+import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { mkdirSync, rmSync, existsSync } from "fs";
+import { join } from "path";
+import { tmpdir } from "os";
+import { writeVaultConfig } from "./config.ts";
+import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
+import { generateScopedMcpTools } from "./mcp-tools.ts";
+import type { AuthResult } from "./auth.ts";
+
+let tmpHome: string;
+let prevHome: string | undefined;
+
+beforeEach(() => {
+  tmpHome = join(tmpdir(), `vault-t655-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(join(tmpHome, "vault", "data"), { recursive: true });
+  prevHome = process.env.PARACHUTE_HOME;
+  process.env.PARACHUTE_HOME = tmpHome;
+  clearVaultStoreCache();
+});
+
+afterEach(() => {
+  clearVaultStoreCache();
+  if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+  else process.env.PARACHUTE_HOME = prevHome;
+  if (existsSync(tmpHome)) rmSync(tmpHome, { recursive: true, force: true });
+});
+
+function seedVault(name: string) {
+  writeVaultConfig({ name, api_keys: [], created_at: new Date().toISOString() } as any);
+  return getVaultStore(name);
+}
+
+function authFor(vaultName: string, verb: "write" | "admin", scoped: string[] | null = null): AuthResult {
+  const verbs = verb === "admin" ? ["read", "write", "admin"] : ["read", "write"];
+  return {
+    permission: "full",
+    scopes: verbs.map((v) => `vault:${vaultName}:${v}`),
+    legacyDerived: false,
+    scoped_tags: scoped,
+    vault_name: null,
+    caller_jti: null,
+    actor: scoped ? "narrow-1" : "owner-1",
+    via: scoped ? "key:narrow" : "mcp",
+  } as AuthResult;
+}
+
+async function tools(vault: string, verb: "write" | "admin", scoped: string[] | null = null) {
+  const list = await generateScopedMcpTools(vault, authFor(vault, verb, scoped));
+  const call = (name: string, args: Record<string, unknown>): Promise<any> => {
+    const t = list.find((x) => x.name === name);
+    if (!t) throw new Error(`not listed: ${name}`);
+    return Promise.resolve(t.execute(args));
+  };
+  return { list, call };
+}
+
+async function refusal(p: Promise<unknown>): Promise<any> {
+  try {
+    await p;
+  } catch (e) {
+    return e;
+  }
+  throw new Error("expected a refusal");
+}
+
+type Row = { source_id: string; via: string; relationship: string; written: string; state: string; target_id: string | null; scope: string | null; metadata: string };
+function rows(store: ReturnType<typeof seedVault>, sourceId: string): Row[] {
+  return store.db.prepare("SELECT source_id, via, relationship, written, state, target_id, scope, metadata FROM links WHERE source_id = ? ORDER BY via, relationship, written").all(sourceId) as Row[];
+}
+
+describe("T-655: links out of the vault", () => {
+  test("links.add {href, label} records a link out: no target, the URI as written, no scope; no warning", async () => {
+    const store = seedVault("href");
+    const a = await store.createNote("a", { path: "A", skillAuthority: "owner" });
+    const w = await tools("href", "write");
+    const r = await w.call("update-note", { force: true, id: a.id, links: { add: [{ href: "https://example.org/Paper", label: "The paper", relationship: "cites" }] } });
+    expect(JSON.stringify(r)).not.toContain("unresolved_link");
+    const [row] = rows(store, a.id);
+    expect(row).toMatchObject({ via: "direct", relationship: "cites", written: "https://example.org/Paper", state: "external", target_id: null, scope: null });
+    expect(JSON.parse(row!.metadata)).toEqual({ label: "The paper" });
+    // Removed by its href.
+    await w.call("update-note", { force: true, id: a.id, links: { remove: [{ href: "https://example.org/Paper", relationship: "cites" }] } });
+    expect(rows(store, a.id)).toEqual([]);
+  });
+
+  test("an href that isn't a URI is refused before anything is written", async () => {
+    const store = seedVault("href-bad");
+    const a = await store.createNote("a", { path: "A", skillAuthority: "owner" });
+    const w = await tools("href-bad", "write");
+    const r = await refusal(w.call("update-note", { force: true, id: a.id, links: { add: [{ href: "not a uri", relationship: "cites" }] } }));
+    expect(r.field).toBe("links.add.0.href");
+  });
+});
+
+describe("T-655 D1: a narrow key's links stay in its view", () => {
+  test("a waiting link heals only onto a record the writer's view can see, also after the vault is reopened", async () => {
+    const store = seedVault("heal");
+    const mine = await store.createNote("mine", { path: "Work/Mine", tags: ["work"], skillAuthority: "owner" });
+    const narrow = await tools("heal", "write", ["work"]);
+    const r = await narrow.call("update-note", { force: true, id: mine.id, links: { add: [{ target: "Plan", relationship: "follows" }] } });
+    expect(JSON.stringify(r)).toContain("unresolved_link");
+    expect(rows(store, mine.id)[0]).toMatchObject({ state: "missing" });
+    expect(rows(store, mine.id)[0]!.scope).toBeTruthy();
+
+    clearVaultStoreCache(); // the view is rebuilt from the row's own scope, not remembered by the process
+    const owner = await tools("heal", "admin");
+    await owner.call("create-note", { path: "Personal/Plan", content: "hidden", tags: ["personal"] });
+    const again = getVaultStore("heal");
+    expect(rows(again, mine.id)[0]).toMatchObject({ state: "missing", target_id: null });
+
+    const work = await owner.call("create-note", { path: "Work/Plan", content: "seen", tags: ["work"] });
+    expect(rows(again, mine.id)[0]).toMatchObject({ state: "bound", target_id: work.id });
+  });
+
+  test("the duplicate check says nothing about a hidden record: a narrow add of a link that exists to it changes nothing", async () => {
+    const store = seedVault("dup");
+    const mine = await store.createNote("mine", { path: "Work/Mine", tags: ["work"], skillAuthority: "owner" });
+    const secret = await store.createNote("s", { path: "Personal/Secret", tags: ["personal"], skillAuthority: "owner" });
+    const owner = await tools("dup", "admin");
+    await owner.call("update-note", { force: true, id: mine.id, links: { add: [{ target: "Personal/Secret", relationship: "mentions", metadata: { since: 2020 } }] } });
+    const narrow = await tools("dup", "write", ["work"]);
+    const r = await narrow.call("update-note", { force: true, id: mine.id, links: { add: [{ target: "Personal/Secret", relationship: "mentions", metadata: { since: 1999 } }] } });
+    // The same answer a record that doesn't exist gets.
+    expect(JSON.stringify(r)).toContain("unresolved_link");
+    const [row] = rows(store, mine.id);
+    expect(row).toMatchObject({ state: "bound", target_id: secret.id });
+    expect(JSON.parse(row!.metadata)).toEqual({ since: 2020 });
+  });
+
+  test("links.remove by a narrow key can't remove someone's link to a record it can't see; its own words it can", async () => {
+    const store = seedVault("rm");
+    const mine = await store.createNote("mine", { path: "Work/Mine", tags: ["work"], skillAuthority: "owner" });
+    await store.createNote("s", { path: "Personal/Secret", tags: ["personal"], skillAuthority: "owner" });
+    const owner = await tools("rm", "admin");
+    await owner.call("update-note", { force: true, id: mine.id, links: { add: [{ target: "Personal/Secret", relationship: "mentions" }] } });
+    const narrow = await tools("rm", "write", ["work"]);
+    await narrow.call("update-note", { force: true, id: mine.id, links: { remove: [{ target: "Personal/Secret", relationship: "mentions" }] } });
+    expect(rows(store, mine.id).map((r) => r.state)).toEqual(["bound"]);
+    // Its own waiting words go.
+    await narrow.call("update-note", { force: true, id: mine.id, links: { add: [{ target: "Nowhere", relationship: "follows" }] } });
+    await narrow.call("update-note", { force: true, id: mine.id, links: { remove: [{ target: "Nowhere", relationship: "follows" }] } });
+    expect(rows(store, mine.id).map((r) => r.relationship)).toEqual(["mentions"]);
+  });
+});
+
+describe("T-655 links.remove works wherever the link lives", () => {
+  test("a body link loses its brackets, a field link its value, a direct link its row", async () => {
+    const store = seedVault("where");
+    const admin = await tools("where", "admin");
+    await admin.call("manage-types", { name: "person", fields: { mentor: { type: "reference" } } });
+    const ada = await admin.call("create-note", { path: "People/Ada", content: "ada" });
+    const p = await admin.call("create-note", { path: "People/Bo", content: "Met [[People/Ada|Ada]] today.", tags: ["person"], metadata: { mentor: "People/Ada" } });
+    await admin.call("update-note", { force: true, id: p.id, links: { add: [{ target: "People/Ada", relationship: "knows" }] } });
+    expect(rows(store, p.id).map((r) => `${r.via}:${r.relationship}:${r.state}`)).toEqual(["body:wikilink:bound", "direct:knows:bound", "field:mentor:bound"]);
+
+    await admin.call("update-note", { force: true, id: p.id, links: { remove: [{ target: "People/Ada", relationship: "mentor" }] } });
+    expect((await store.getNote(p.id))!.metadata?.mentor).toBeUndefined();
+    await admin.call("update-note", { force: true, id: p.id, links: { remove: [{ target: "People/Ada", relationship: "wikilink" }] } });
+    expect((await store.getNote(p.id))!.content).toBe("Met Ada today.");
+    await admin.call("update-note", { force: true, id: p.id, links: { remove: [{ target: ada.id, relationship: "knows" }] } });
+    expect(rows(store, p.id)).toEqual([]);
+  });
+});
+
+describe("T-655 D4: links.point", () => {
+  test("[[words]] that name two records are pointed at one, as [[path|words]]: the text reads the same", async () => {
+    const store = seedVault("point");
+    const admin = await tools("point", "admin");
+    const ada = await admin.call("create-note", { path: "People/Ada", content: "person" });
+    await admin.call("create-note", { path: "Pets/Ada", content: "cat" });
+    const n = await admin.call("create-note", { path: "Diary", content: "Met [[Ada]] today." });
+    expect(rows(store, n.id)[0]).toMatchObject({ state: "ambiguous" });
+    const r = await admin.call("update-note", { force: true, id: n.id, links: { point: [{ words: "Ada", target: "People/Ada" }, { words: "Nobody", target: "People/Ada" }] } });
+    expect((await store.getNote(n.id))!.content).toBe("Met [[People/Ada|Ada]] today.");
+    expect(rows(store, n.id)).toEqual([expect.objectContaining({ via: "body", state: "bound", target_id: ada.id })]);
+    expect(JSON.stringify(r)).toContain("link_not_pointed");
+  });
+});
+
+describe("T-655 D6: a field's link is written in the field", () => {
+  test("links.add naming a reference field is refused with the exact call; a narrow key that can't see the type isn't told", async () => {
+    const store = seedVault("field");
+    const admin = await tools("field", "admin");
+    await admin.call("manage-types", { name: "person", fields: { mentor: { type: "reference" }, friends: { type: "reference", many: true } } });
+    const p = await admin.call("create-note", { path: "Work/Bo", content: "bo", tags: ["person", "work"] });
+    const one = await refusal(admin.call("update-note", { force: true, id: p.id, links: { add: [{ target: "People/Ada", relationship: "mentor" }] } }));
+    expect(one.error_type).toBe("link_is_field");
+    const at = (await store.getNote(p.id))!.updatedAt;
+    expect(one.hint).toBe(`update-note {id: "${p.id}", metadata: {"mentor": "People/Ada"}, if_updated_at: "${at}"}`);
+    const many = await refusal(admin.call("update-note", { force: true, id: p.id, links: { add: [{ target: "People/Ada", relationship: "friends" }] } }));
+    expect(many.hint).toBe(`update-note {id: "${p.id}", metadata: {"friends": {add: ["People/Ada"]}}, if_updated_at: "${at}"}`);
+    const create = await refusal(admin.call("create-note", { path: "C", content: "c", tags: ["person"], links: [{ target: "People/Ada", relationship: "mentor" }] }));
+    expect(create.error_type).toBe("link_is_field");
+    expect(rows(store, p.id)).toEqual([]);
+
+    const narrow = await tools("field", "write", ["work"]);
+    await narrow.call("update-note", { force: true, id: p.id, links: { add: [{ target: "Work/Bo", relationship: "mentor" }] } });
+    expect(rows(store, p.id).map((r) => r.via)).toEqual(["direct"]);
+  });
+});
+
+describe("T-655 D8: merging relationships", () => {
+  test("reverse merges mirrored pairs whose metadata agrees, flips the rest, and lists pairs that disagree", async () => {
+    const store = seedVault("merge-rel");
+    const admin = await tools("merge-rel", "admin");
+    const ids: Record<string, string> = {};
+    for (const n of ["A", "B", "C", "D", "E", "F"]) ids[n] = (await admin.call("create-note", { path: n, content: n })).id;
+    const link = (s: string, t: string, rel: string, metadata?: Record<string, unknown>) =>
+      admin.call("update-note", { force: true, id: ids[s], links: { add: [{ target: t, relationship: rel, ...(metadata ? { metadata } : {}) }] } });
+    await link("A", "B", "mentored-by", { since: 2020 });
+    await link("B", "A", "mentors", { since: 2020 });
+    await link("C", "D", "mentored-by");
+    await link("E", "F", "mentored-by", { since: 2020 });
+    await link("F", "E", "mentors", { since: 2021 });
+
+    const r = await admin.call("manage-types", { action: "merge", kind: "relationship", sources: ["mentored-by"], target: "mentors", reverse: true });
+    const m = r.merged[0];
+    expect({ moved: m.moved, merged: m.merged }).toEqual({ moved: 1, merged: 1 });
+    expect(m.skipped).toEqual([expect.objectContaining({ source_id: ids.E, target_id: ids.F, conflicts: ["since"] })]);
+    const all = store.db.prepare("SELECT source_id, relationship, target_id FROM links ORDER BY source_id, relationship").all() as { source_id: string; relationship: string; target_id: string }[];
+    const has = (s: string, rel: string, t: string) => all.some((x) => x.source_id === ids[s] && x.relationship === rel && x.target_id === ids[t]);
+    expect(has("B", "mentors", "A") && has("D", "mentors", "C") && has("F", "mentors", "E") && has("E", "mentored-by", "F")).toBe(true);
+    expect(has("A", "mentored-by", "B") || has("C", "mentored-by", "D")).toBe(false);
+  });
+
+  test("a write key or a tag-scoped admin may not merge relationships", async () => {
+    seedVault("merge-deny");
+    const w = await tools("merge-deny", "write");
+    const r = await refusal(w.call("manage-types", { action: "merge", kind: "relationship", sources: ["a"], target: "b" }));
+    expect(r.error_type).toBe("insufficient_scope");
+    const scoped = await tools("merge-deny", "admin", ["work"]);
+    const s = await refusal(scoped.call("manage-types", { action: "merge", kind: "relationship", sources: ["a"], target: "b" }));
+    expect(s.error_type).toBe("insufficient_scope");
+  });
+});

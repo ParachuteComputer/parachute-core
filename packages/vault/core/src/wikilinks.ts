@@ -875,6 +875,9 @@ export function addDirectLink(
     }
   }
   const have = readOne(db, { source_id: sourceId, via: "direct", relationship, text_key: key });
+  // D1: the same words already bound to a record this writer can't see. Nothing changes and the answer is the one a
+  // miss gets, so the duplicate check tells a narrow key nothing about the hidden record.
+  if (have && have.state === "bound" && visible && !visible(have.target_id!)) return { status: "queued" };
   if (have) {
     setMetadata(db, have, mergeMeta(parseMeta(have.metadata), metadata));
     if (have.state !== "bound" && !(have.state === "orphaned" && d.state === "missing")) {
@@ -1363,6 +1366,12 @@ export function resolveLinkTargetDetailed(db: Database, idOrPath: string): Wikil
     return { resolved: true, note_id: byId.id, path: byId.path ?? undefined, candidates: [] };
   }
   return resolveWikilinkDetailed(db, idOrPath);
+}
+
+/** A link target (id, path or title) as `visible` sees the vault: the one record it names, or null (none, or several). */
+export function resolveTargetForWriter(db: Database, target: string, visible?: (noteId: string) => boolean): string | null {
+  const d = decide(db, "direct", target, visible);
+  return d.state === "bound" ? d.target : null;
 }
 
 /** Resolve a structured-link `target` to its full {@link Note} (`links.remove` needs the target's path). */

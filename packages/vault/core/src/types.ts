@@ -723,6 +723,21 @@ export interface Store {
   // Links
   /** T-668: refused on a `parachute/notification` source unless `skillAuthority` is `"owner-below-door"` (import). */
   createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>, opts?: { skillAuthority?: SkillAuthority }): Promise<Link>;
+  /** T-655 Phase 2: add a direct link by target words or id, or out by `href`, in the writer's view. */
+  addLink(
+    sourceId: string,
+    link: { target?: string; href?: string; relationship: string; metadata?: Record<string, unknown> | null; label?: string },
+    opts?: { skillAuthority?: SkillAuthority; linkVisible?: (noteId: string) => boolean; linkScope?: string | null },
+  ): Promise<
+    | { status: "resolved"; note_id: string }
+    | { status: "ambiguous"; candidates: { note_id: string; path: string }[] }
+    | { status: "queued" }
+    | { status: "external"; href: string }
+  >;
+  /** Delete the link rows a write's `links.remove` planned (link-writes.ts). */
+  removeLinkRows(sourceId: string, rows: { source_id: string; via: "body" | "field" | "direct"; relationship: string; text_key: string }[], opts?: { skillAuthority?: SkillAuthority }): Promise<number>;
+  /** D8: merge relationship `from` into `into` (direct links), optionally read the other way. */
+  mergeRelationships(from: string, into: string, reverse?: boolean): Promise<import("./link-writes.js").MergeRelationshipsResult>;
   deleteLink(sourceId: string, targetId: string, relationship: string, opts?: { skillAuthority?: SkillAuthority }): Promise<void>;
   getLinks(noteId: string, opts?: { direction?: "outbound" | "inbound" | "both" }): Promise<Link[]>;
   listLinks(opts?: { noteId?: string; direction?: "outbound" | "inbound" | "both"; relationship?: string }): Promise<Link[]>;

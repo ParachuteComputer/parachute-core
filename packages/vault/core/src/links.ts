@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import type { Link, NoteSummary, HydratedLink } from "./types.js";
 import { getNoteTagsForNotes, getNoteTypesForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
+import { isExternalUri } from "./wikilinks.js";
 
 /**
  * The relationship name a body `[[wikilink]]` writes. Only the body sync (wikilinks.ts) creates it; a structured
@@ -19,7 +20,16 @@ export function isReservedRelationship(relationship: unknown): boolean {
  * MCP and REST so both doors refuse the same things in the same words. Checks only what the doors used to let
  * through: a reserved `wikilink` relationship, and a `metadata` that isn't an object.
  */
-export function linkEntryProblem(link: { relationship?: unknown; metadata?: unknown }): { field: "relationship" | "metadata"; message: string; hint: string } | null {
+export function linkEntryProblem(link: { relationship?: unknown; metadata?: unknown; href?: unknown; label?: unknown }): { field: "relationship" | "metadata" | "href" | "label"; message: string; hint: string } | null {
+  // T-655 Phase 2: a link out of the vault is `href` (a URI with a scheme), with an optional `label`.
+  if (link.href !== undefined && link.href !== null) {
+    if (typeof link.href !== "string" || !isExternalUri(link.href.trim())) {
+      return { field: "href", message: "`href` must be a URI with a scheme (https://…, mailto:…, doi:…).", hint: '"href": "https://example.org/paper"' };
+    }
+  }
+  if (link.label !== undefined && link.label !== null && typeof link.label !== "string") {
+    return { field: "label", message: "a link's `label` is text.", hint: '"label": "The paper"' };
+  }
   if (isReservedRelationship(link.relationship)) {
     return {
       field: "relationship",

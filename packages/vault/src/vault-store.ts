@@ -16,6 +16,7 @@ import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
 import { buildEmbeddingProvider } from "./embedding/select.ts";
 import { readGlobalConfig } from "./config.ts";
 import { openVaultDb } from "./db.ts";
+import { installLinkScopeResolver } from "./link-scope.ts";
 import { existsSync, statSync } from "node:fs";
 
 /**
@@ -196,6 +197,8 @@ export function getVaultStore(name: string): SqliteStore {
       },
     });
     stores.set(name, store);
+    // T-655 Phase 2 (D1): a narrow writer's waiting links heal only onto records its view can see.
+    installLinkScopeResolver(store);
     const ino = vaultIdentity(name);
     if (ino !== null) storeFile.set(name, ino);
     storeToVault.set(store, name);

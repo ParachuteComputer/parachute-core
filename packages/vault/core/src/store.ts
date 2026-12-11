@@ -9,6 +9,7 @@ import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
 import * as linkOps from "./links.js";
+import { applyLinkRemovals, mergeRelationships as mergeLinkRelationships, type LinkEditPlan, type MergeRelationshipsResult } from "./link-writes.js";
 import * as tagSchemaOps from "./tag-schemas.js";
 import { recordedTypeNames } from "./tag-kind.js";
 import * as indexedFieldOps from "./indexed-fields.js";
@@ -36,6 +37,7 @@ import {
   healOrphansOf,
   readRows,
   addDirectLink,
+  type ResolveOrQueueOutcome,
   isExternalUri,
   setLinkScopeResolver,
   type LinkWriter,
@@ -2084,6 +2086,33 @@ export class BunSqliteStore implements Store {
   async deleteLink(sourceId: string, targetId: string, relationship: string, opts?: { skillAuthority?: SkillAuthority }): Promise<void> {
     this.assertLinksMayChange(sourceId, opts?.skillAuthority);
     linkOps.deleteLink(this.db, sourceId, targetId, relationship);
+  }
+
+  /**
+   * Add a direct link (`links.add`, `links` on create; T-655 Phase 2): to a record by id or words, or out by `href`.
+   * The writer's view decides what it binds to (D1); its key's name rides the row (`linkScope`) so the link later heals
+   * only onto records that key can see.
+   */
+  async addLink(
+    sourceId: string,
+    link: { target?: string; href?: string; relationship: string; metadata?: Record<string, unknown> | null; label?: string },
+    opts?: { skillAuthority?: SkillAuthority; linkVisible?: (noteId: string) => boolean; linkScope?: string | null },
+  ): Promise<ResolveOrQueueOutcome> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
+    const writer: LinkWriter | undefined = opts?.linkVisible ? { visible: opts.linkVisible, scope: opts.linkScope ?? null } : undefined;
+    return addDirectLink(this.db, sourceId, link, writer);
+  }
+
+  /** Delete link rows a write's `links.remove` planned (link-writes.ts planLinkEdits). */
+  async removeLinkRows(sourceId: string, rows: LinkEditPlan["rows"], opts?: { skillAuthority?: SkillAuthority }): Promise<number> {
+    if (rows.length === 0) return 0;
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
+    return applyLinkRemovals(this.db, rows);
+  }
+
+  /** D8: merge relationship `from` into `into` (direct links), optionally read the other way (`reverse`). */
+  async mergeRelationships(from: string, into: string, reverse = false): Promise<MergeRelationshipsResult> {
+    return mergeLinkRelationships(this.db, from, into, reverse);
   }
 
   /** T-668: a notification's links are fixed at create (its `target`); only a write below the door (import) adds one. */

@@ -22,6 +22,7 @@ import { recordWords } from "../core/src/mcp-records.ts";
 import { shapeRecordSurface, vaultInfoDescriptionRefusal } from "../core/src/mcp-surface.ts";
 import { countName } from "./name-usage.ts";
 import { getNote, getNoteTags, getVaultMap, getVaultStats, groupsByTypeName } from "../core/src/notes.ts";
+import { linkScopeName } from "./link-scope.ts";
 import { narrowLinkWarningsForVisibility } from "../core/src/wikilinks.ts";
 import type { Note } from "../core/src/types.ts";
 import {
@@ -455,7 +456,7 @@ export function generateScopedMcpTools(
     declareTypeFields: !scoped,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
     ...(auth?.member ? { member: true } : {}),
-    ...(ambiguityVisible ? { ambiguityVisible } : {}),
+    ...(ambiguityVisible ? { ambiguityVisible, linkScope: linkScopeName(rawTags, skillsPin) ?? "view:{}" } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
     ...(onStrictBypass ? { onStrictBypass } : {}),
