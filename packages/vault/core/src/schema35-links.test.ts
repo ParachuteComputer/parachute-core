@@ -217,9 +217,10 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     const db = openFixture();
     const grace = idOf(db, "People/Grace");
     db.exec("PRAGMA foreign_keys = OFF");
-    db.prepare("UPDATE types SET fields = ? WHERE name = 'project'").run(JSON.stringify({ lead: { type: "reference" }, "transcript-of": { type: "reference" } }));
+    db.prepare("UPDATE types SET fields = ? WHERE name = 'project'").run(JSON.stringify({ lead: { type: "reference" }, "transcript-of": { type: "reference", cardinality: "many" } }));
     db.prepare("INSERT INTO record_types (note_id, type_name) VALUES (?, 'project')").run(grace);
-    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ "transcript-of": "Audio/Old" }), grace);
+    // The field names the gone record twice (by path and by id): the twins still become one.
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ "transcript-of": ["Audio/Old", "01OLDAUDIOOLDAUDIOOLDAUDIO"] }), grace);
     db.prepare("INSERT INTO note_versions (note_id, version_ix, path, superseded_at, op, content_len) VALUES ('01OLDAUDIOOLDAUDIOOLDAUDIO', 1, 'Audio/Old', '2026-11-01T00:00:00.000Z', 'delete', 0)").run();
     const link = db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, '01OLDAUDIOOLDAUDIOOLDAUDIO', ?, ?, ?)");
     link.run(grace, "transcript-of", JSON.stringify({ a: 1 }), "2026-10-01T00:00:00.000Z");

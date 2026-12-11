@@ -293,12 +293,12 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       written = words;
     } else if (isReference(row.source_id, rel)) {
       const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
-      // The first value no other link took, or the one its own twin (same gone record) took, so the pair merges below.
-      // With neither (a live link, or another gone record's orphan, holds what the field names), it stays a direct
+      // The value its own twin (same gone record) took, so the pair merges below; else the first value no other link
+      // took. With neither (a live link, or another gone record's orphan, holds what the field names), it stays a direct
       // orphan under the gone record's id: its metadata stays its own and it heals on restore (as a direct link, shown
       // and removable like any other), rather than lending its metadata to another record's link.
-      const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))))
-        ?? named.find((v) => goneHolder.get(pk(row.source_id, "field", rel, linkTextKey(v))) === row.target_id);
+      const free = named.find((v) => goneHolder.get(pk(row.source_id, "field", rel, linkTextKey(v))) === row.target_id)
+        ?? named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
       if (free !== undefined) {
         via = "field";
         written = free;
@@ -306,7 +306,8 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
     }
     const key = linkTextKey(written);
     used.add(pk(row.source_id, via, rel, key));
-    if (!goneHolder.has(pk(row.source_id, via, rel, key))) goneHolder.set(pk(row.source_id, via, rel, key), row.target_id);
+    // Only a `transcript-of`/`transcript_of` pair shares a source and target (the old key is source, target, name).
+    if (via === "field" && !goneHolder.has(pk(row.source_id, via, rel, key))) goneHolder.set(pk(row.source_id, via, rel, key), row.target_id);
     const res = orphanInsert.run(row.source_id, via, rel, written, key, row.target_id, meta, row.created_at);
     if (res.changes > 0) orphaned++;
     else {
