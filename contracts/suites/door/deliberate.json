@@ -91,7 +91,8 @@
     {
       "id": "vault-delete-undo-window",
       "keys": [
-        "account/vault.delete.status"
+        "account/vault.delete.status",
+        "account/vaults.reply.envelope"
       ],
       "between": [
         "box",
@@ -100,7 +101,7 @@
       ],
       "status": "deliberate",
       "owner": "T-700 F3 (undoable vault delete; the box's twin decides whether a box waits too)",
-      "why": "A cloud-style door doesn't erase a vault when asked: `DELETE /account/vaults/<name>` answers 202 Accepted with `undo_until`, the vault refuses every request with 410 `vault_deleted` for 24 hours, and the owner can undo it (`POST /account/vaults/<name>/undo-delete`) until then. A box erases it at once and answers 200. Treat any 2xx as \"the vault is gone for you now\", and read `undo_until` when it is there."
+      "why": "A cloud-style door doesn't erase a vault when asked: `DELETE /account/vaults/<name>` answers 202 Accepted with `undo_until`, the vault refuses every request with 410 `vault_deleted` for 24 hours, and the owner can undo it (`POST /account/vaults/<name>/undo-delete`) until then. A box erases it at once and answers 200. While a deleted vault waits, `GET /account/vaults` on a cloud-style door also carries `deleted_vaults`, the vaults still inside their 24-hour undo window; a box deletes at once and leaves `deleted_vaults` out. Treat any 2xx as \"the vault is gone for you now\", read `undo_until` when it is there, and treat a missing `deleted_vaults` as none."
     },
     {
       "id": "mcp-instructions",
