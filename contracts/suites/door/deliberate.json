@@ -89,6 +89,20 @@
       "why": "The account door's replies share `name`, `url`, `vault_token` and `services[\"vault:<name>\"]` on every door, and the contracts hold those. Beyond them each door adds its own: cloud lists `vault_id`, `created_at`, `mcp_url`, `usage` and a second `services.vault` key; a box lists `caps`, `version` and `token_guidance`; the delete reply reports each runtime's own clean-up. Build on the shared fields; derive the MCP address as `<url>/mcp`."
     },
     {
+      "id": "vault-delete-undo-window",
+      "keys": [
+        "account/vault.delete.status"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "status": "deliberate",
+      "owner": "T-700 F3 (undoable vault delete; the box's twin decides whether a box waits too)",
+      "why": "A cloud-style door doesn't erase a vault when asked: `DELETE /account/vaults/<name>` answers 202 Accepted with `undo_until`, the vault refuses every request with 410 `vault_deleted` for 24 hours, and the owner can undo it (`POST /account/vaults/<name>/undo-delete`) until then. A box erases it at once and answers 200. Treat any 2xx as \"the vault is gone for you now\", and read `undo_until` when it is there."
+    },
+    {
       "id": "mcp-instructions",
       "keys": [
         "mcp/read.instructions.sections",
