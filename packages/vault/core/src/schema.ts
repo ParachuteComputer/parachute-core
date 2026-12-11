@@ -4,7 +4,8 @@ import { rebuildIndexes, listIndexedFields } from "./indexed-fields.js";
 import { findMixedTypeIndexedFieldNotes } from "./doctor.js";
 import { transaction } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
-import { ensureRelationshipColumn } from "./wikilinks.js";
+import { ensureRelationshipColumn, parseWikilinks, parseExternalLinks, noteResolutionKeys } from "./wikilinks.js";
+import { linksTableSql, migrateToV35 } from "./link-schema.js";
 import { rebuildCompactState } from "./history-compact-state.js";
 import { ensureKeyNames } from "./key-names.js";
 import {
@@ -22,13 +23,14 @@ import {
   validateBuiltinRecord,
 } from "./builtin-types.js";
 
-export const SCHEMA_VERSION = 34;
+export const SCHEMA_VERSION = 35;
 /**
  * The newest schema this engine can open (T-460). Schema 33 stored compressed version bodies (blob-codec.ts);
  * schema 34 splits `types` and `record_types` from `tags`, registers Parachute's 15 built-in `parachute/*` types,
- * and reshapes platform records (T-643). Older engines refuse schema 34 via NewerSchemaError.
+ * and reshapes platform records (T-643). Schema 35 folds the three link tables into one `links` table with a state
+ * per row (T-655 Phase 2, link-schema.ts). Older engines refuse a newer schema via NewerSchemaError.
  */
-export const READABLE_SCHEMA_VERSION = 34;
+export const READABLE_SCHEMA_VERSION = 35;
 
 function migrateToV32(db: Database): void {
     const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_compact_state'").get();
@@ -265,15 +267,9 @@ CREATE TABLE IF NOT EXISTS attachments (
   created_at TEXT NOT NULL
 );
 
--- Links: directed relationships between notes
-CREATE TABLE IF NOT EXISTS links (
-  source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  target_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  relationship TEXT NOT NULL,
-  metadata TEXT DEFAULT '{}',
-  created_at TEXT NOT NULL,
-  UNIQUE(source_id, target_id, relationship)
-);
+-- Links (schema 35, T-655 Phase 2): one row per link a record writes, whatever became of it — see link-schema.ts.
+-- Its indexes and the orphaning trigger are made by migrateToV35, which every open of an older vault runs.
+${linksTableSql()};
 
 -- note_vectors (v27, semantic search MVP — EXPERIMENTAL): one row per
 -- embedded CHUNK of a note (see core/src/embedding/chunker.ts). chunk_ix=0
@@ -404,6 +400,8 @@ CREATE TABLE IF NOT EXISTS note_versions (
   content_len   INTEGER NOT NULL,
   encoding      TEXT,
   created_at    TEXT,
+  -- Schema 35 (D7): on a delete version only, the outgoing links the record wrote (JSON), for its restore.
+  links         TEXT,
   PRIMARY KEY (note_id, version_ix)
 );
 -- list/get (newest first) + the prune walk.
@@ -593,8 +591,6 @@ CREATE INDEX IF NOT EXISTS idx_record_types_note ON record_types(note_id, type_n
 CREATE INDEX IF NOT EXISTS idx_note_tags_note ON note_tags(note_id, tag_name);
 CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_name, note_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id);
-CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_id);
-CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_id);
 -- Session-pinned manage-token ledger lookup (v20): list/revoke scope on
 -- (parent_jti, vault_name). The mcp_mint_ledger table is created
 -- unconditionally above, so this index is safe in SCHEMA_SQL.
@@ -990,6 +986,12 @@ export function initSchema(db: Database): void {
   ensureAttachmentsPathIndex(db);
   // v34 (T-643): split types & record_types from tags, register 15 built-in parachute/* types, reshape platform records.
   migrateToV34(db, preExistingNotes || preExistingTags);
+  // v35 (T-655 Phase 2): one links table, a state per row; delete versions keep the record's outgoing links.
+  migrateToV35(db, {
+    parseWikilinks,
+    parseExternalLinks,
+    noteKeys: (n) => noteResolutionKeys({ path: n.path ?? undefined, extension: n.extension ?? undefined, content: n.content ?? "" } as Parameters<typeof noteResolutionKeys>[0]),
+  });
 
   // Rebuild any generated columns + indexes declared in indexed_fields.
   // No-op for a fresh vault; idempotent on existing vaults.
@@ -2317,8 +2319,8 @@ function migrateFromV2(db: Database): void {
 
   // Migrate edges → links
   db.exec(`
-    INSERT OR IGNORE INTO links (source_id, target_id, relationship, created_at)
-    SELECT source_id, target_id, relationship, created_at FROM edges
+    INSERT OR IGNORE INTO links (source_id, via, relationship, written, text_key, state, target_id, bound_at, created_at)
+    SELECT source_id, 'direct', relationship, target_id, lower(target_id), 'bound', target_id, created_at, created_at FROM edges
     WHERE source_id IN (SELECT id FROM notes) AND target_id IN (SELECT id FROM notes)
   `);
 

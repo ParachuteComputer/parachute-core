@@ -443,7 +443,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
 
     const ver = (db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v;
     expect(ver).toBe(SCHEMA_VERSION);
-    expect(ver).toBe(34);
+    expect(ver).toBe(35);
 
     // Slim tags table has no retired columns
     const tagCols = (db.prepare("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name);

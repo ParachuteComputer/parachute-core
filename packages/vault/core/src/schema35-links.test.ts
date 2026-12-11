@@ -1,0 +1,285 @@
+/**
+ * Schema 35 (T-655 Phase 2): one `links` table with a state per row.
+ *
+ * - The survival gate: a real schema-34 vault (`__fixtures__/v34-links/links.sql`, written by the schema-34 engine)
+ *   opens at 35 with every link it had, its metadata, its words and its state; nothing else changes.
+ * - The table's rules: the five states and the named CHECKs refuse rows that break them.
+ * - The lookups: each one the engine makes uses its index (EXPLAIN QUERY PLAN).
+ * - D7: a deleted record's outgoing links come back on restore; links elsewhere that pointed at it heal.
+ */
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
+import { initSchema, SCHEMA_VERSION } from "./schema.ts";
+import { SqliteStore } from "./store.ts";
+import { linksAtV35 } from "./link-schema.ts";
+import { resolveUnresolvedWikilinks } from "./wikilinks.ts";
+
+const FIXTURE = readFileSync(new URL("./__fixtures__/v34-links/links.sql", import.meta.url), "utf8");
+const own = { skillAuthority: "owner" as const };
+
+function openFixture(): Database {
+  const db = new Database(":memory:");
+  db.exec(FIXTURE);
+  return db;
+}
+
+const idOf = (db: Database, path: string): string =>
+  (db.prepare("SELECT id FROM notes WHERE path = ?").get(path) as { id: string }).id;
+
+interface Row {
+  source_id: string; via: string; relationship: string; written: string; text_key: string; state: string;
+  target_id: string | null; was_id: string | null; scope: string | null; bound_at: string | null; metadata: string; created_at: string;
+}
+const rows = (db: Database): Row[] =>
+  db.prepare("SELECT * FROM links ORDER BY source_id, via, relationship, text_key").all() as Row[];
+
+describe("schema 35 survival gate on a real schema-34 vault", () => {
+  test("every link survives: bound with its target, metadata and created_at; words, via and state are right", () => {
+    const db = openFixture();
+    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(34);
+    const before = {
+      links: db.prepare("SELECT source_id, target_id, relationship, metadata, created_at FROM links").all() as
+        { source_id: string; target_id: string; relationship: string; metadata: string; created_at: string }[],
+      pending: db.prepare("SELECT source_id, target_path, relationship FROM unresolved_wikilinks").all(),
+      ambiguous: db.prepare("SELECT source_id, target_path, relationship FROM ambiguous_wikilinks").all(),
+      notes: db.prepare("SELECT id, path, content, metadata, created_at, updated_at FROM notes ORDER BY id").all(),
+      attachments: db.prepare("SELECT * FROM attachments ORDER BY id").all(),
+      versions: db.prepare("SELECT note_id, version_ix, content_hash, path, metadata, op FROM note_versions ORDER BY note_id, version_ix").all(),
+    };
+    expect(before.links.length).toBe(8);
+
+    initSchema(db);
+
+    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(SCHEMA_VERSION);
+    expect(SCHEMA_VERSION).toBe(35);
+    expect(linksAtV35(db)).toBe(true);
+    // Records, attachments and history are untouched.
+    expect(db.prepare("SELECT id, path, content, metadata, created_at, updated_at FROM notes ORDER BY id").all()).toEqual(before.notes);
+    expect(db.prepare("SELECT * FROM attachments ORDER BY id").all()).toEqual(before.attachments);
+    expect(db.prepare("SELECT note_id, version_ix, content_hash, path, metadata, op FROM note_versions ORDER BY note_id, version_ix").all()).toEqual(before.versions);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM note_versions WHERE links IS NOT NULL").get() as { n: number }).n).toBe(0);
+
+    const after = rows(db);
+    const journal = idOf(db, "Journal/2026-12-01");
+    const engine = idOf(db, "Projects/Engine");
+    const ada = idOf(db, "People/Ada");
+    const grace = idOf(db, "People/Grace");
+    const t1 = idOf(db, "Transcripts/standup");
+    const t2 = idOf(db, "Transcripts/retro");
+    const a1 = idOf(db, "Audio/standup");
+    const a2 = idOf(db, "Audio/retro");
+
+    // Every old link is one bound row with its target, metadata and created_at (the transcript pair is one).
+    const bound = after.filter((r) => r.state === "bound");
+    expect(bound.length).toBe(7);
+    for (const old of before.links) {
+      const rel = old.relationship === "transcript_of" ? "transcript-of" : old.relationship;
+      const now = bound.find((r) => r.source_id === old.source_id && r.target_id === old.target_id && r.relationship === rel);
+      expect(now).toBeDefined();
+      expect(now!.bound_at).not.toBeNull();
+      const twinned = before.links.some((o) => o !== old && o.source_id === old.source_id && o.target_id === old.target_id &&
+        [o.relationship, old.relationship].sort().join() === "transcript-of,transcript_of");
+      if (old.relationship !== "transcript_of" && !twinned) {
+        expect(JSON.parse(now!.metadata)).toEqual(JSON.parse(old.metadata));
+        expect(now!.created_at).toBe(old.created_at);
+      }
+    }
+
+    const at = (source: string, via: string, rel: string, key: string) =>
+      after.find((r) => r.source_id === source && r.via === via && r.relationship === rel && r.text_key === key);
+    // Body links keep the words the text names them by: the first bracket that names the target.
+    expect(at(journal, "body", "wikilink", "people/ada")).toMatchObject({ written: "People/Ada", state: "bound", target_id: ada });
+    expect(at(journal, "body", "wikilink", "grace")).toMatchObject({ written: "Grace", state: "bound", target_id: grace });
+    expect(at(journal, "body", "wikilink", "nowhere")).toMatchObject({ written: "Nowhere", state: "missing", target_id: null });
+    expect(at(journal, "body", "wikilink", "dup")).toMatchObject({ written: "Dup", state: "ambiguous", target_id: null });
+    // Structured links: direct, written as the target's id; the forward reference is a missing direct row.
+    expect(at(journal, "direct", "mentors", grace.toLowerCase())).toMatchObject({ written: grace, state: "bound", metadata: '{"since":2024}' });
+    expect(at(journal, "direct", "cites", "people/future")).toMatchObject({ written: "People/Future", state: "missing" });
+    // Reference fields: their own rows, written as the field's values.
+    expect(at(engine, "field", "lead", "people/ada")).toMatchObject({ written: "People/Ada", state: "bound", target_id: ada });
+    expect(at(engine, "field", "team", "people/grace")).toMatchObject({ written: "People/Grace", state: "bound", target_id: grace });
+    expect(at(engine, "field", "team", "people/carol")).toMatchObject({ written: "People/Carol", state: "missing" });
+    // transcript_of became transcript-of; the pair merged, the transcript-of row's metadata winning a clash.
+    expect(after.filter((r) => r.relationship === "transcript_of")).toEqual([]);
+    expect(JSON.parse(at(t1, "direct", "transcript-of", a1.toLowerCase())!.metadata)).toEqual({ language: "en" });
+    expect(JSON.parse(at(t2, "direct", "transcript-of", a2.toLowerCase())!.metadata)).toEqual({ language: "en", speakers: 3 });
+    // External links already in the text.
+    expect(at(journal, "body", "wikilink", "https://example.com/spec")).toMatchObject({ state: "external", metadata: '{"label":"the spec"}' });
+    expect(at(journal, "body", "wikilink", "https://example.org/faq")).toMatchObject({ state: "external" });
+    // Nothing migrated carries a scope; the old tables are gone.
+    expect(after.every((r) => r.scope === null)).toBe(true);
+    for (const t of ["unresolved_wikilinks", "ambiguous_wikilinks", "links_v35"]) {
+      expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(t)).toBeNull();
+    }
+
+    // Idempotent: opening again changes nothing.
+    initSchema(db);
+    expect(rows(db)).toEqual(after);
+  });
+
+  test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {
+    const db = openFixture();
+    const store = new SqliteStore(db);
+    const journal = idOf(db, "Journal/2026-12-01");
+    const keep = rows(db).filter((r) => r.source_id === journal && r.via === "body" && r.text_key === "grace")[0]!;
+    const note = await store.getNote(journal);
+    await store.updateNote(journal, { content: `${note!.content}\nAnd more.`, ...own });
+    const again = rows(db).filter((r) => r.source_id === journal && r.via === "body" && r.text_key === "grace")[0]!;
+    expect(again).toEqual(keep);
+
+    const future = await store.createNote("Hello.", { path: "People/Future", ...own });
+    const cites = rows(db).find((r) => r.source_id === journal && r.relationship === "cites")!;
+    expect(cites).toMatchObject({ state: "bound", target_id: future.id });
+    db.close();
+  });
+});
+
+describe("the links table's rules", () => {
+  const db = new Database(":memory:");
+  initSchema(db);
+  db.exec("INSERT INTO notes (id, content, created_at, updated_at) VALUES ('a', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('b', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+  const insert = (over: Partial<Row>) => {
+    const r: Row = {
+      source_id: "a", via: "direct", relationship: "cites", written: "b", text_key: "b", state: "bound",
+      target_id: "b", was_id: null, scope: null, bound_at: "2026-01-01T00:00:00Z", metadata: "{}", created_at: "2026-01-01T00:00:00Z",
+      ...over,
+    };
+    db.prepare(
+      "INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(r.source_id, r.via, r.relationship, r.written, r.text_key, r.state, r.target_id, r.was_id, r.scope, r.bound_at, r.metadata, r.created_at);
+  };
+  const refused = (over: Partial<Row>, constraint: string) => {
+    expect(() => insert(over)).toThrow(new RegExp(constraint));
+  };
+
+  test("each named CHECK refuses what breaks it", () => {
+    refused({ via: "elsewhere" }, "links_via");
+    refused({ state: "pending" }, "links_state");
+    refused({ state: "bound", target_id: null }, "links_bound");
+    refused({ state: "bound", bound_at: null }, "links_bound");
+    refused({ state: "missing", target_id: "b", bound_at: null }, "links_bound");
+    refused({ state: "orphaned", target_id: null, bound_at: null, was_id: null }, "links_orphaned");
+    refused({ state: "missing", target_id: null, bound_at: null, was_id: "b" }, "links_orphaned");
+    refused({ state: "external", target_id: null, bound_at: null, scope: "key:x", text_key: "https://x" }, "links_external");
+  });
+
+  test("the five states each hold a good row", () => {
+    insert({});
+    insert({ text_key: "m", written: "m", state: "missing", target_id: null, bound_at: null });
+    insert({ text_key: "x", written: "x", state: "ambiguous", target_id: null, bound_at: null });
+    insert({ text_key: "o", written: "o", state: "orphaned", target_id: null, bound_at: null, was_id: "gone" });
+    insert({ text_key: "https://example.com", written: "https://example.com", state: "external", target_id: null, bound_at: null });
+    expect((db.prepare("SELECT COUNT(DISTINCT state) AS n FROM links").get() as { n: number }).n).toBe(5);
+  });
+
+  test("a record's delete orphans the links pointing at it (the trigger), and its own rows go with it", () => {
+    db.exec("INSERT INTO notes (id, content, created_at, updated_at) VALUES ('c', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+    insert({ source_id: "c", target_id: "a", written: "a", text_key: "a" });
+    db.exec("DELETE FROM notes WHERE id = 'b'");
+    expect(db.prepare("SELECT state, target_id, was_id, bound_at FROM links WHERE source_id = 'a' AND text_key = 'b'").get())
+      .toEqual({ state: "orphaned", target_id: null, was_id: "b", bound_at: null });
+    db.exec("DELETE FROM notes WHERE id = 'c'");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM links WHERE source_id = 'c'").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("every link lookup uses its index (EXPLAIN QUERY PLAN)", () => {
+  const db = new Database(":memory:");
+  initSchema(db);
+  const plan = (sql: string, ...params: unknown[]): string =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as [])) as { detail: string }[]).map((r) => r.detail).join(" | ");
+
+  test("outbound: the primary key", () => {
+    expect(plan("SELECT * FROM links WHERE source_id = ?", "a")).toMatch(/SEARCH links USING (INDEX sqlite_autoindex_links_1|PRIMARY KEY) \(source_id=\?/);
+    expect(plan("SELECT * FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?", "a", "body", "wikilink", "x"))
+      .toMatch(/USING INDEX sqlite_autoindex_links_1 \(source_id=\? AND via=\? AND relationship=\? AND text_key=\?\)/);
+  });
+  test("inbound: links_in", () => {
+    expect(plan("SELECT * FROM links WHERE target_id = ?", "a")).toMatch(/SEARCH links USING INDEX links_in \(target_id=\?\)/);
+    expect(plan("SELECT * FROM links WHERE target_id = ? AND relationship = ?", "a", "r")).toMatch(/links_in \(target_id=\? AND relationship=\?\)/);
+  });
+  test("by words, never an external row: links_by_words", () => {
+    expect(plan("SELECT * FROM links WHERE state <> 'external' AND text_key IN (?, ?) AND state IN ('missing', 'orphaned')", "a", "b"))
+      .toMatch(/USING INDEX links_by_words \(text_key=\?/);
+    expect(plan("SELECT * FROM links WHERE state <> 'external' AND text_key IN (?) AND state = 'ambiguous'", "a"))
+      .toMatch(/USING INDEX links_by_words \(text_key=\?/);
+  });
+  test("reverse lookup by an external URI: links_ext", () => {
+    expect(plan("SELECT source_id FROM links WHERE state = 'external' AND text_key = ?", "https://x"))
+      .toMatch(/USING (COVERING )?INDEX links_ext \(text_key=\?\)/);
+    expect(plan("SELECT source_id FROM links WHERE state = 'external' AND text_key = ? AND relationship = ?", "https://x", "r"))
+      .toMatch(/links_ext \(text_key=\? AND relationship=\?\)/);
+  });
+  test("orphans of a restored record: links_by_was", () => {
+    expect(plan("SELECT * FROM links WHERE was_id = ? AND state = 'orphaned'", "a")).toMatch(/USING INDEX links_by_was \(was_id=\?\)/);
+  });
+  test("the walks' frontier queries use the primary key and links_in", () => {
+    expect(plan("SELECT source_id AS f, target_id AS o, relationship FROM links WHERE source_id IN (?, ?) AND target_id IS NOT NULL", "a", "b"))
+      .toMatch(/USING INDEX sqlite_autoindex_links_1 \(source_id=\?\)/);
+    expect(plan("SELECT target_id AS f, source_id AS o, relationship FROM links WHERE target_id IN (?, ?) AND target_id IS NOT NULL", "a", "b"))
+      .toMatch(/USING INDEX links_in \(target_id=\?\)/);
+  });
+});
+
+describe("D7: a deleted record's links come back with it", () => {
+  test("its direct, body and field links return with metadata and scope; links pointing at it heal", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    await store.upsertTagSchema("project", { fields: { lead: { type: "reference" } } });
+    const ada = await store.createNote("Ada.", { path: "People/Ada", ...own });
+    const grace = await store.createNote("Grace.", { path: "People/Grace", ...own });
+    const doc = await store.createNote("About [[People/Grace]] and [site](https://example.com).", {
+      path: "Projects/Doc", tags: ["project"], metadata: { lead: "People/Ada" }, ...own,
+    });
+    const { addDirectLink } = await import("./wikilinks.ts");
+    addDirectLink(db, doc.id, { target: ada.id, relationship: "credits", metadata: { role: "author" } });
+    addDirectLink(db, doc.id, { target: "People/Later", relationship: "cites", metadata: { page: 4 } });
+    addDirectLink(db, doc.id, { href: "https://example.net/paper", relationship: "cites", label: "Paper" });
+    // Someone else points at the doc.
+    const other = await store.createNote("See [[Projects/Doc]].", { path: "Other", ...own });
+    addDirectLink(db, ada.id, { target: doc.id, relationship: "wrote" });
+    const before = rows(db).filter((r) => r.source_id === doc.id).map(({ created_at, bound_at, ...r }) => r);
+    expect(before.length).toBe(6);
+
+    await store.deleteNote(doc.id, own);
+    expect(rows(db).filter((r) => r.source_id === doc.id)).toEqual([]);
+    // Inbound links are orphaned, remembering the doc.
+    const inbound = rows(db).filter((r) => r.was_id === doc.id);
+    expect(inbound.map((r) => [r.source_id, r.state]).sort()).toEqual([[ada.id, "orphaned"], [other.id, "orphaned"]].sort());
+    // The delete version keeps the outgoing links; a version read never shows them.
+    const saved = db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND op = 'delete'").get(doc.id) as { links: string };
+    expect(JSON.parse(saved.links)).toHaveLength(6);
+    const versions = await store.listNoteVersions(doc.id, { limit: 10 });
+    expect(JSON.stringify(versions)).not.toContain("credits");
+
+    const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(doc.id) as { version_ix: number };
+    await store.restoreNoteVersion(doc.id, tomb.version_ix, own);
+    const after = rows(db).filter((r) => r.source_id === doc.id).map(({ created_at, bound_at, ...r }) => r);
+    expect(after).toEqual(before);
+    expect(rows(db).filter((r) => r.target_id === doc.id).map((r) => r.source_id).sort()).toEqual([ada.id, other.id].sort());
+    expect(rows(db).filter((r) => r.state === "orphaned")).toEqual([]);
+    expect(grace.id).toBeTruthy();
+    db.close();
+  });
+
+  test("a restore never binds a scoped row to a record its key can't see", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const hidden = await store.createNote("Secret.", { path: "Hidden", ...own });
+    const src = await store.createNote("Mine.", { path: "Mine", ...own });
+    const { addDirectLink, setLinkScopeResolver } = await import("./wikilinks.ts");
+    // A narrow key wrote a link it could see then; by the restore it can't see the target any more.
+    setLinkScopeResolver(db, (scope) => (scope === "key:narrow" ? (id: string) => id !== hidden.id : null));
+    addDirectLink(db, src.id, { target: "Hidden", relationship: "cites" }, { visible: () => true, scope: "key:narrow" });
+    expect(rows(db).find((r) => r.source_id === src.id)).toMatchObject({ state: "bound", scope: "key:narrow" });
+    await store.deleteNote(src.id, own);
+    const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(src.id) as { version_ix: number };
+    await store.restoreNoteVersion(src.id, tomb.version_ix, own);
+    expect(rows(db).find((r) => r.source_id === src.id)).toMatchObject({ state: "missing", target_id: null, scope: "key:narrow" });
+    // With no resolver the key can't be placed: the row stays frozen, unbound, by every sweep.
+    setLinkScopeResolver(db, null);
+    expect(resolveUnresolvedWikilinks(db, "Hidden", hidden.id)).toBe(0);
+    db.close();
+  });
+});

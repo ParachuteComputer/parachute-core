@@ -90,9 +90,11 @@ function snapshot(db: Database): Snapshot {
   };
   const after = hasTable(db, "record_types");
   const untouched: Record<string, string> = {
-    note_versions: rowsOf(db, "SELECT * FROM note_versions ORDER BY note_id, version_ix"),
+    // Schema 35 runs on the same open: it adds note_versions.links (NULL on every old row) and reshapes links, so
+    // the gate compares what must survive of each, not the raw rows.
+    note_versions: rowsOf(db, "SELECT note_id, version_ix, content_hash, path, metadata, extension, superseded_at, actor, via, via_kind, op, content_len, encoding, created_at FROM note_versions ORDER BY note_id, version_ix"),
     note_blobs: rowsOf(db, "SELECT * FROM note_blobs ORDER BY hash"),
-    links: rowsOf(db, "SELECT * FROM links ORDER BY source_id, target_id, relationship"),
+    links: rowsOf(db, "SELECT source_id, target_id, CASE relationship WHEN 'transcript_of' THEN 'transcript-of' ELSE relationship END AS relationship, COALESCE(metadata, '{}') AS metadata, created_at FROM links WHERE target_id IS NOT NULL ORDER BY source_id, target_id, relationship"),
     attachments: rowsOf(db, "SELECT * FROM attachments ORDER BY id"),
     grants: hasTable(db, "grants") ? rowsOf(db, "SELECT * FROM grants ORDER BY id") : "[]",
     tokens: rowsOf(db, "SELECT * FROM tokens ORDER BY token_hash"),

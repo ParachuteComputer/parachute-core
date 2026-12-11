@@ -97,6 +97,8 @@ export interface Link {
   sourceId: string;
   targetId: string;
   relationship: string;
+  /** Who keeps the link (schema 35): the record's text (`body`), a field's value (`field`) or `links.add` (`direct`). */
+  via?: "body" | "field" | "direct";
   metadata?: Record<string, unknown>;
   createdAt: string;
 }

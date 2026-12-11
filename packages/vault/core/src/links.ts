@@ -39,10 +39,13 @@ export function linkEntryProblem(link: { relationship?: unknown; metadata?: unkn
 }
 
 /**
- * Add a link, or update the one that's already there (T-655 B2). A link is one row per (source, target,
- * relationship). When that row exists, a non-empty `metadata` is merged into its metadata, one level deep, and a key
- * set to null is removed; an omitted or empty `metadata` leaves the row as it was. A new link stores its metadata
- * without the null keys.
+ * Add a link to a record already resolved to `targetId`, or update the one that's already there (T-655 B2). A link
+ * is one row per (source, relationship, target): when that row exists, a non-empty `metadata` is merged into its
+ * metadata one level deep and a key set to null is removed; an omitted or empty `metadata` leaves it as it was.
+ *
+ * Schema 35: the row is a direct link written as the target's id (a `wikilink` one is a body link written as the
+ * target's path, for callers that rebuild body links by id, like an import). Words that were waiting under that key
+ * (missing, ambiguous or orphaned) bind.
  */
 export function createLink(
   db: Database,
@@ -52,34 +55,41 @@ export function createLink(
   metadata?: Record<string, unknown>,
 ): Link {
   const now = new Date().toISOString();
-  const select = db.prepare(
-    `SELECT * FROM links WHERE source_id = ? AND target_id = ? AND relationship = ?`,
-  );
+  const via = relationship === WIKILINK_RELATIONSHIP ? "body" : "direct";
   const hasMetadata = metadata !== undefined && metadata !== null && Object.keys(metadata).length > 0;
-  const existing = hasMetadata ? (select.get(sourceId, targetId, relationship) as LinkRow | null) : null;
+  const existing = db.prepare(
+    `SELECT * FROM links WHERE source_id = ? AND relationship = ? AND target_id = ? ORDER BY via = ? DESC LIMIT 1`,
+  ).get(sourceId, relationship, targetId, via) as LinkRow | null;
 
   if (existing) {
-    let current: Record<string, unknown> = {};
-    if (existing.metadata) {
-      try {
-        const parsed = JSON.parse(existing.metadata);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) current = parsed;
-      } catch {}
+    if (hasMetadata) {
+      const merged = withoutNulls({ ...parseObject(existing.metadata), ...metadata });
+      db.prepare(
+        `UPDATE links SET metadata = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+      ).run(JSON.stringify(merged), existing.source_id, existing.via, existing.relationship, existing.text_key);
     }
-    const merged = withoutNulls({ ...current, ...metadata });
-    db.prepare(
-      `UPDATE links SET metadata = ? WHERE source_id = ? AND target_id = ? AND relationship = ?`,
-    ).run(JSON.stringify(merged), sourceId, targetId, relationship);
-  } else {
-    const metadataJson = hasMetadata ? JSON.stringify(withoutNulls(metadata!)) : "{}";
-    db.prepare(
-      `INSERT OR IGNORE INTO links (source_id, target_id, relationship, metadata, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(sourceId, targetId, relationship, metadataJson, now);
+    return rowToLink(db.prepare(
+      `SELECT * FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+    ).get(existing.source_id, existing.via, existing.relationship, existing.text_key) as LinkRow);
   }
 
-  const row = select.get(sourceId, targetId, relationship) as LinkRow;
-  return rowToLink(row);
+  let written = targetId;
+  if (via === "body") {
+    const t = db.prepare("SELECT path FROM notes WHERE id = ?").get(targetId) as { path: string | null } | null;
+    written = t?.path ?? targetId;
+  }
+  const key = written.trim().toLowerCase();
+  const metadataJson = hasMetadata ? JSON.stringify(withoutNulls(metadata!)) : "{}";
+  db.prepare(
+    `INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at)
+     VALUES (?, ?, ?, ?, ?, 'bound', ?, NULL, NULL, ?, ?, ?)
+     ON CONFLICT(source_id, via, relationship, text_key) DO UPDATE SET
+       state = 'bound', target_id = excluded.target_id, was_id = NULL, bound_at = excluded.bound_at,
+       metadata = CASE WHEN ? THEN excluded.metadata ELSE links.metadata END`,
+  ).run(sourceId, via, relationship, written, key, targetId, now, metadataJson, now, hasMetadata ? 1 : 0);
+  return rowToLink(db.prepare(
+    `SELECT * FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  ).get(sourceId, via, relationship, key) as LinkRow);
 }
 
 function withoutNulls(o: Record<string, unknown>): Record<string, unknown> {
@@ -88,6 +98,17 @@ function withoutNulls(o: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+function parseObject(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Remove the link from `sourceId` to `targetId` under `relationship`, wherever it lives (direct, field or body). */
 export function deleteLink(
   db: Database,
   sourceId: string,
@@ -97,28 +118,6 @@ export function deleteLink(
   db.prepare(
     "DELETE FROM links WHERE source_id = ? AND target_id = ? AND relationship = ?",
   ).run(sourceId, targetId, relationship);
-}
-
-/**
- * Delete every outbound link from `sourceId` carrying `relationship`,
- * regardless of target. Used by the `reference`-field auto-link sync
- * (core/src/store.ts's `syncReferenceFieldLinks`, vault#typed-reference-field)
- * to re-establish "this field's link" as a single source of truth: rather
- * than tracking the PRIOR resolved target to delete exactly one edge, the
- * sync clears every edge under the field's relationship name and recreates
- * at most one from the field's current value. This is safe because a
- * `reference` field's relationship name is field-owned — a hand-authored
- * `links` entry using the SAME relationship name on the SAME note is
- * expected to be superseded by the field, not preserved alongside it.
- */
-export function deleteLinksBySourceRelationship(
-  db: Database,
-  sourceId: string,
-  relationship: string,
-): void {
-  db.prepare(
-    "DELETE FROM links WHERE source_id = ? AND relationship = ?",
-  ).run(sourceId, relationship);
 }
 
 export function getLinks(
@@ -169,10 +168,31 @@ export function listLinks(
     params.push(opts.relationship);
   }
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  // Schema 35: a link between two records is a bound row; missing, ambiguous, orphaned and external rows are read
+  // through their own surfaces (broken/ambiguous links, external links).
+  conditions.push("target_id IS NOT NULL");
+  const where = `WHERE ${conditions.join(" AND ")}`;
   const sql = `SELECT * FROM links ${where} ORDER BY created_at DESC`;
   const rows = db.prepare(sql).all(...params) as LinkRow[];
-  return rows.map(rowToLink);
+  return oneEdgeEach(rows).map(rowToLink);
+}
+
+const VIA_RANK: Record<string, number> = { direct: 0, field: 1, body: 2 };
+
+/**
+ * One link per (source, target, relationship), as the graph has always read (schema 35 keeps a row per words, so two
+ * words for one record — a path and its title — are two rows). The direct row wins, then the field's, then the body's;
+ * input order is kept otherwise.
+ */
+function oneEdgeEach(rows: LinkRow[]): LinkRow[] {
+  const best = new Map<string, LinkRow>();
+  for (const r of rows) {
+    const k = `${r.source_id}\u0000${r.target_id}\u0000${r.relationship}`;
+    const have = best.get(k);
+    if (!have || (VIA_RANK[r.via] ?? 3) < (VIA_RANK[have.via] ?? 3)) best.set(k, r);
+  }
+  const keep = new Set(best.values());
+  return rows.filter((r) => keep.has(r));
 }
 
 // ---- Note Summaries (for hydrated results) ----
@@ -284,18 +304,18 @@ export function getLinksHydratedForNotes(
     const placeholders = chunk.map(() => "?").join(", ");
     for (const column of ["source_id", "target_id"] as const) {
       const rows = db.prepare(
-        `SELECT * FROM links WHERE ${column} IN (${placeholders})`,
+        `SELECT * FROM links WHERE ${column} IN (${placeholders}) AND target_id IS NOT NULL`,
       ).all(...chunk) as LinkRow[];
       for (const row of rows) {
-        rowsByKey.set(`${row.source_id}|${row.target_id}|${row.relationship}`, row);
+        rowsByKey.set(`${row.source_id}|${row.via}|${row.relationship}|${row.text_key}`, row);
       }
     }
   }
 
   // Stable sort newest-first to mirror the single-note SQL's
   // ORDER BY created_at DESC (ISO timestamps sort lexicographically).
-  const links = [...rowsByKey.values()]
-    .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+  const links = oneEdgeEach([...rowsByKey.values()]
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0)))
     .map(rowToLink);
 
   const hydrated = hydrateLinks(db, links);
@@ -365,7 +385,7 @@ export function getLinkCounts(
     if (visible) {
       if (wantOutbound) {
         const rows = db.prepare(
-          `SELECT source_id AS id, target_id AS other FROM links WHERE source_id IN (${placeholders})`,
+          `SELECT DISTINCT source_id AS id, target_id AS other, relationship FROM links WHERE source_id IN (${placeholders}) AND target_id IS NOT NULL`,
         ).all(...chunk) as { id: string; other: string }[];
         for (const row of rows) {
           if (visible(row.other)) counts.set(row.id, counts.get(row.id)! + 1);
@@ -373,7 +393,7 @@ export function getLinkCounts(
       }
       if (wantInbound) {
         const rows = db.prepare(
-          `SELECT target_id AS id, source_id AS other FROM links WHERE target_id IN (${placeholders})`,
+          `SELECT DISTINCT target_id AS id, source_id AS other, relationship FROM links WHERE target_id IN (${placeholders})`,
         ).all(...chunk) as { id: string; other: string }[];
         for (const row of rows) {
           if (visible(row.other)) counts.set(row.id, counts.get(row.id)! + 1);
@@ -384,8 +404,8 @@ export function getLinkCounts(
 
     if (wantOutbound) {
       const rows = db.prepare(
-        `SELECT source_id AS id, COUNT(*) AS c FROM links
-         WHERE source_id IN (${placeholders}) GROUP BY source_id`,
+        `SELECT source_id AS id, COUNT(DISTINCT target_id || char(0) || relationship) AS c FROM links
+         WHERE source_id IN (${placeholders}) AND target_id IS NOT NULL GROUP BY source_id`,
       ).all(...chunk) as { id: string; c: number }[];
       for (const row of rows) {
         counts.set(row.id, (counts.get(row.id) ?? 0) + row.c);
@@ -394,7 +414,7 @@ export function getLinkCounts(
 
     if (wantInbound) {
       const rows = db.prepare(
-        `SELECT target_id AS id, COUNT(*) AS c FROM links
+        `SELECT target_id AS id, COUNT(DISTINCT source_id || char(0) || relationship) AS c FROM links
          WHERE target_id IN (${placeholders}) GROUP BY target_id`,
       ).all(...chunk) as { id: string; c: number }[];
       for (const row of rows) {
@@ -451,7 +471,14 @@ export interface TraversalNode {
 export function traverseLinks(
   db: Database,
   noteId: string,
-  opts?: { max_depth?: number; relationship?: string; direction?: "outbound" | "inbound" | "both"; isTraversable?: (noteId: string) => boolean },
+  opts?: {
+    max_depth?: number;
+    relationship?: string;
+    direction?: "outbound" | "inbound" | "both";
+    isTraversable?: (noteId: string) => boolean;
+    /** D13: false skips the note summaries (a caller that wants only ids, like `near`). Default true. */
+    hydrate?: boolean;
+  },
 ): TraversalNode[] {
   const maxDepth = opts?.max_depth ?? 2;
   const relFilter = opts?.relationship;
@@ -464,81 +491,60 @@ export function traverseLinks(
 
   for (let depth = 1; depth <= maxDepth; depth++) {
     const nextFrontier: string[] = [];
-
+    // D13: one query per 90 frontier notes and direction, not one per note.
+    const out = direction === "inbound" ? new Map<string, Edge[]>() : frontierEdges(db, frontier, "outbound", relFilter);
+    const inn = direction === "outbound" ? new Map<string, Edge[]>() : frontierEdges(db, frontier, "inbound", relFilter);
     for (const currentId of frontier) {
-      // Outbound links
-      let outbound: LinkRow[];
-      if (direction === "inbound") {
-        outbound = [];
-      } else if (relFilter) {
-        outbound = db.prepare(
-          "SELECT * FROM links WHERE source_id = ? AND relationship = ?",
-        ).all(currentId, relFilter) as LinkRow[];
-      } else {
-        outbound = db.prepare(
-          "SELECT * FROM links WHERE source_id = ?",
-        ).all(currentId) as LinkRow[];
-      }
-
-      for (const row of outbound) {
-        if (!visited.has(row.target_id)) {
-          visited.add(row.target_id);
-          // Wall (vault#439): an out-of-scope neighbor is marked visited (so
-          // it isn't re-evaluated) but is NOT added to the frontier or the
-          // results — the BFS can't traverse THROUGH it to reach notes beyond.
-          if (isTraversable && !isTraversable(row.target_id)) continue;
-          nextFrontier.push(row.target_id);
-          results.push({
-            noteId: row.target_id,
-            depth,
-            relationship: row.relationship,
-            direction: "outbound",
-          });
-        }
-      }
-
-      // Inbound links
-      let inbound: LinkRow[];
-      if (direction === "outbound") {
-        inbound = [];
-      } else if (relFilter) {
-        inbound = db.prepare(
-          "SELECT * FROM links WHERE target_id = ? AND relationship = ?",
-        ).all(currentId, relFilter) as LinkRow[];
-      } else {
-        inbound = db.prepare(
-          "SELECT * FROM links WHERE target_id = ?",
-        ).all(currentId) as LinkRow[];
-      }
-
-      for (const row of inbound) {
-        if (!visited.has(row.source_id)) {
-          visited.add(row.source_id);
-          // Wall (vault#439): see the outbound branch above.
-          if (isTraversable && !isTraversable(row.source_id)) continue;
-          nextFrontier.push(row.source_id);
-          results.push({
-            noteId: row.source_id,
-            depth,
-            relationship: row.relationship,
-            direction: "inbound",
-          });
+      for (const [edges, dir] of [[out.get(currentId) ?? [], "outbound"], [inn.get(currentId) ?? [], "inbound"]] as const) {
+        for (const edge of edges) {
+          if (visited.has(edge.other)) continue;
+          visited.add(edge.other);
+          // Wall (vault#439): an out-of-scope neighbor is marked visited (so it isn't re-evaluated) but is NOT added
+          // to the frontier or the results — the BFS can't traverse THROUGH it to reach notes beyond.
+          if (isTraversable && !isTraversable(edge.other)) continue;
+          nextFrontier.push(edge.other);
+          results.push({ noteId: edge.other, depth, relationship: edge.relationship, direction: dir });
         }
       }
     }
-
     frontier = nextFrontier;
     if (frontier.length === 0) break;
   }
 
-  // Hydrate with note summaries
-  const noteIds = results.map((r) => r.noteId);
-  const summaries = getNoteSummaries(db, noteIds);
-  for (const result of results) {
-    result.note = summaries.get(result.noteId);
+  if (opts?.hydrate !== false) {
+    const summaries = getNoteSummaries(db, results.map((r) => r.noteId));
+    for (const result of results) result.note = summaries.get(result.noteId);
   }
-
   return results;
+}
+
+interface Edge { other: string; relationship: string }
+
+/**
+ * The bound edges touching a frontier, by frontier note: `outbound` reads the primary key (source_id first),
+ * `inbound` reads `links_in`. Chunked under the bound-param cap (D13).
+ */
+function frontierEdges(
+  db: Database,
+  frontier: string[],
+  dir: "outbound" | "inbound",
+  relationship?: string,
+): Map<string, Edge[]> {
+  const out = new Map<string, Edge[]>();
+  const [self, other] = dir === "outbound" ? ["source_id", "target_id"] : ["target_id", "source_id"];
+  for (const chunk of chunkForInClause([...new Set(frontier)])) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db.prepare(
+      `SELECT ${self} AS f, ${other} AS o, relationship FROM links
+        WHERE ${self} IN (${placeholders}) AND target_id IS NOT NULL${relationship !== undefined ? " AND relationship = ?" : ""}`,
+    ).all(...chunk, ...(relationship !== undefined ? [relationship] : [])) as { f: string; o: string; relationship: string }[];
+    for (const r of rows) {
+      let list = out.get(r.f);
+      if (!list) out.set(r.f, (list = []));
+      list.push({ other: r.o, relationship: r.relationship });
+    }
+  }
+  return out;
 }
 
 export interface NearSpec {
@@ -582,6 +588,7 @@ export function resolveNearScope(
       relationship: near.relationship,
       direction: near.direction,
       isTraversable,
+      hydrate: false,
     }).map((t) => t.noteId),
   ]);
   if (!near.then) return first;
@@ -592,6 +599,7 @@ export function resolveNearScope(
       relationship: near.then.relationship,
       direction: near.then.direction,
       isTraversable,
+      hydrate: false,
     })) second.add(t.noteId);
   }
   return second;
@@ -679,37 +687,26 @@ export function findPath(
     return hydratePathResult(db, [sourceId], []);
   }
 
-  // BFS from source
+  // BFS from source, one level at a time: each level's edges in one query per 90 notes and direction (D13). The wall
+  // is checked before a note joins the search, so the shortest path found is the shortest the caller can see.
   const visited = new Map<string, { parent: string; relationship: string }>();
   visited.set(sourceId, { parent: "", relationship: "" });
   let frontier = [sourceId];
 
   for (let depth = 0; depth < maxDepth; depth++) {
     const nextFrontier: string[] = [];
+    const out = frontierEdges(db, frontier, "outbound");
+    const inn = frontierEdges(db, frontier, "inbound");
 
     for (const currentId of frontier) {
-      // Check all neighbors (both directions)
-      const outbound = db.prepare(
-        "SELECT * FROM links WHERE source_id = ?",
-      ).all(currentId) as LinkRow[];
-
-      const inbound = db.prepare(
-        "SELECT * FROM links WHERE target_id = ?",
-      ).all(currentId) as LinkRow[];
-
-      const neighbors: { id: string; rel: string }[] = [
-        ...outbound.map((r) => ({ id: r.target_id, rel: r.relationship })),
-        ...inbound.map((r) => ({ id: r.source_id, rel: r.relationship })),
-      ];
-
+      const neighbors = [...(out.get(currentId) ?? []), ...(inn.get(currentId) ?? [])];
       for (const neighbor of neighbors) {
-        if (visited.has(neighbor.id)) continue;
-        if (isTraversable && neighbor.id !== targetId && !isTraversable(neighbor.id)) continue;
-        visited.set(neighbor.id, { parent: currentId, relationship: neighbor.rel });
-        nextFrontier.push(neighbor.id);
+        if (visited.has(neighbor.other)) continue;
+        if (isTraversable && neighbor.other !== targetId && !isTraversable(neighbor.other)) continue;
+        visited.set(neighbor.other, { parent: currentId, relationship: neighbor.relationship });
+        nextFrontier.push(neighbor.other);
 
-        if (neighbor.id === targetId) {
-          // Reconstruct path
+        if (neighbor.other === targetId) {
           const path: string[] = [];
           const relationships: string[] = [];
           let current = targetId;
@@ -736,8 +733,12 @@ export function findPath(
 
 interface LinkRow {
   source_id: string;
-  target_id: string;
+  via: "body" | "field" | "direct";
   relationship: string;
+  written: string;
+  text_key: string;
+  state: string;
+  target_id: string;
   metadata: string | null;
   created_at: string;
 }

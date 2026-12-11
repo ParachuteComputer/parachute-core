@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
+import { initSchema } from "./schema.ts";
 import { SqliteStore } from "./store.js";
 import {
   parseWikilinks,
@@ -8,6 +9,7 @@ import {
   resolveWikilinkDetailed,
   resolveUnresolvedWikilinks,
   queueUnresolvedLink,
+  ensureRelationshipColumn,
   listUnresolvedWikilinks,
   getContentWikilinkWarnings,
   resolveOrQueueLink,
@@ -263,7 +265,7 @@ describe("syncWikilinks", async () => {
 
     // Check unresolved table
     const unresolved = db.prepare(
-      "SELECT * FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT * FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(source.id) as { source_id: string; target_path: string }[];
     expect(unresolved).toHaveLength(1);
     expect(unresolved[0].target_path).toBe("Missing Note");
@@ -377,7 +379,7 @@ describe("syncWikilinks", async () => {
     expect(links.some((l) => l.targetId === a.id || l.targetId === b.id)).toBe(false);
 
     const pending = db.prepare(
-      "SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(source.id) as { target_path: string }[];
     // Only the genuinely-missing target is queued — "Dup" is absent.
     expect(pending.map((r) => r.target_path)).toEqual(["Truly Missing"]);
@@ -440,7 +442,7 @@ describe("resolveOrQueueLink", () => {
     const outcome = resolveOrQueueLink(db, source.id, "Not There", "knows");
     expect(outcome.status).toBe("queued");
     const pending = db.prepare(
-      "SELECT target_path, relationship FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT target_path, relationship FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(source.id) as { target_path: string; relationship: string }[];
     expect(pending).toEqual([{ target_path: "Not There", relationship: "knows" }]);
   });
@@ -457,7 +459,7 @@ describe("resolveOrQueueLink", () => {
     const tableExists = (db.prepare("PRAGMA table_info(unresolved_wikilinks)").all() as unknown[]).length > 0;
     if (tableExists) {
       const pending = db.prepare(
-        "SELECT * FROM unresolved_wikilinks WHERE source_id = ?",
+        "SELECT * FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
       ).all(source.id) as unknown[];
       expect(pending).toHaveLength(0);
     }
@@ -498,7 +500,7 @@ describe("delete → recreate re-resolves inbound wikilinks (LB6)", () => {
     // Foo doesn't exist yet — the link is queued, not yet live.
     expect(await store.getLinks(a.id, { direction: "outbound" })).toHaveLength(0);
     const pendingBefore = db.prepare(
-      "SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(a.id) as { target_path: string }[];
     expect(pendingBefore.map((r) => r.target_path)).toEqual(["Foo"]);
 
@@ -516,7 +518,7 @@ describe("delete → recreate re-resolves inbound wikilinks (LB6)", () => {
     await store.deleteNote(foo1.id);
     expect(await store.getLinks(a.id, { direction: "outbound" })).toHaveLength(0);
     const pendingAfterDelete = db.prepare(
-      "SELECT target_path, relationship FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT target_path, relationship FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(a.id) as { target_path: string; relationship: string }[];
     expect(pendingAfterDelete).toEqual([{ target_path: "Foo", relationship: "wikilink" }]);
 
@@ -536,7 +538,7 @@ describe("delete → recreate re-resolves inbound wikilinks (LB6)", () => {
 
     // The pending row is consumed on resolution.
     const pendingAfterRecreate = db.prepare(
-      "SELECT * FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT * FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(a.id);
     expect(pendingAfterRecreate).toHaveLength(0);
   });
@@ -564,7 +566,7 @@ describe("delete → recreate re-resolves inbound wikilinks (LB6)", () => {
     await store.deleteNote(target.id);
 
     const pending = db.prepare(
-      "SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?",
+      "SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?",
     ).all(source.id) as { target_path: string }[];
     // The re-queued key is the RAW bracket text ("Weekly Review"), not the
     // deleted note's full path — that's what the basename-fallback lazy
@@ -605,8 +607,8 @@ describe("delete → recreate re-resolves inbound wikilinks (LB6)", () => {
     await store.deleteNote(budget.id);
 
     // Both re-queued with their raw bracket text — NOT the deleted notes' paths.
-    const pendingA = db.prepare("SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?").all(a.id) as { target_path: string }[];
-    const pendingB = db.prepare("SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?").all(b.id) as { target_path: string }[];
+    const pendingA = db.prepare("SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?").all(a.id) as { target_path: string }[];
+    const pendingB = db.prepare("SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?").all(b.id) as { target_path: string }[];
     expect(pendingA.map((r) => r.target_path)).toEqual(["John Doe"]);
     expect(pendingB.map((r) => r.target_path)).toEqual(["budget.csv"]);
     expect(await store.getLinks(a.id, { direction: "outbound" })).toHaveLength(0);
@@ -731,9 +733,8 @@ describe("ensureRelationshipColumn — crash-safe rebuild", () => {
 
     let thrown: unknown;
     try {
-      // resolveUnresolvedWikilinks calls ensureRelationshipColumn first —
-      // the REAL heal path, not a hand-rolled copy.
-      resolveUnresolvedWikilinks(db, "Target A", "irrelevant-id");
+      // The heal migrateToV28 runs on a pre-35 vault (schema 35 then folds the table into `links`).
+      ensureRelationshipColumn(db);
     } catch (e) {
       thrown = e;
     } finally {
@@ -753,7 +754,7 @@ describe("ensureRelationshipColumn — crash-safe rebuild", () => {
 
     // And a clean retry (no crash) fully recovers: migration runs, column
     // added, rows preserved and backfilled as "wikilink".
-    resolveUnresolvedWikilinks(db, "nothing-matches-here", "irrelevant-id-2");
+    ensureRelationshipColumn(db);
     expect(hasRelationshipColumn()).toBe(true);
     expect(tableExists("unresolved_wikilinks_pre_v555")).toBe(false);
     const migratedRows = db.prepare("SELECT relationship FROM unresolved_wikilinks").all() as { relationship: string }[];
@@ -764,10 +765,13 @@ describe("ensureRelationshipColumn — crash-safe rebuild", () => {
   it("a successful (uninterrupted) rebuild migrates + backfills as wikilink, and a pending forward-ref then resolves", async () => {
     const srcId = await seedLegacyTable();
 
-    // Drive the heal through the real read path.
+    // Drive the heal through the real boot path: a full initSchema (no stamp, so every step runs) heals the legacy
+    // table (v28) and folds its rows into `links` as missing body links (v35).
+    db.exec("DELETE FROM schema_version");
+    initSchema(db);
+    expect(tableExists("unresolved_wikilinks")).toBe(false);
     const before = listUnresolvedWikilinks(db);
     expect(before.count).toBe(2);
-    expect(hasRelationshipColumn()).toBe(true); // listUnresolvedWikilinks healed it
     expect(before.unresolved.every((u) => u.relationship === "wikilink")).toBe(true);
 
     // "Target A" already exists (seedLegacyTable created it) — resolving now

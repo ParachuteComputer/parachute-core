@@ -5766,7 +5766,7 @@ describe("MCP tools", async () => {
       expect(healed[0]!.targetId).toBe(alice.id);
     });
 
-    it("NIT 3: dropping an array element reconciles against RESOLVED targets — a since-renamed target's stale edge is dropped, and an aliased-same-target edge survives", async () => {
+    it("NIT 3: dropping an array element keeps the others' links as they are (D2: a since-renamed target's link stays bound), and an aliased-same-target edge survives", async () => {
       const dave = await store.createNote("Dave", { path: "People/Dave" });
       const erin = await store.createNote("Erin", { path: "People/Erin" });
       await store.upsertTagSchema("task", {
@@ -5800,10 +5800,10 @@ describe("MCP tools", async () => {
 
       const afterA = (await store.getLinks(note.id, { direction: "outbound" }))
         .filter((l) => l.relationship === "collaborators");
-      // Erin dropped; Dave's stale edge (target renamed, value no longer
-      // resolves) reconciled away → zero edges, not a lingering stale one.
+      // Erin dropped. Schema 35 (D2): "People/Dave" is unchanged words, so its link keeps its binding to Dave
+      // after his rename rather than being dropped because the words no longer resolve.
       expect(afterA.some((l) => l.targetId === erin.id)).toBe(false);
-      expect(afterA.some((l) => l.targetId === dave.id)).toBe(false);
+      expect(afterA.some((l) => l.targetId === dave.id)).toBe(true);
 
       // --- Corner (c): two elements ALIAS the same target (path + H1 title).
       // Dropping one alias must keep the shared edge (still referenced by the

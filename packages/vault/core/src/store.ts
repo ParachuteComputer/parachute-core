@@ -26,14 +26,20 @@ import {
   wikilinkRenameCandidates,
   resolveUnresolvedWikilinks,
   resolveOrQueueLink,
-  clearQueuedLink,
-  clearQueuedLinkTarget,
-  clearAmbiguousLink,
-  clearAmbiguousLinkTarget,
   refreshAmbiguousLinks,
   noteResolutionKeys,
   pathResolutionKeys,
-  requeueInboundWikilinksForDelete,
+  syncFieldLinks,
+  snapshotLinks,
+  restoreSavedLinks,
+  type SavedLink,
+  healOrphansOf,
+  readRows,
+  addDirectLink,
+  isExternalUri,
+  setLinkScopeResolver,
+  type LinkWriter,
+  type LinkScopeResolver,
   resolveLinkTargetDetailed,
 } from "./wikilinks.js";
 import { normalizePath } from "./paths.js";
@@ -349,171 +355,28 @@ export class BunSqliteStore implements Store {
   private syncReferenceFieldLinks(
     note: Note,
     priorMetadata: Record<string, unknown> | undefined,
-    /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
-    linkVisible?: (noteId: string) => boolean,
+    /** The writer (scope gap 1, D1): a narrow key's view and name; a hidden target resolves as a miss. */
+    writer?: LinkWriter,
   ): void {
     const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: note.tags ?? [] });
-    if (resolution.mergedFields.size === 0) return;
-
-    const metadata = note.metadata ?? {};
-    const prior = priorMetadata ?? {};
-
+    const references = new Set<string>();
+    const declared = new Set<string>();
     for (const [fieldName, { spec }] of resolution.mergedFields) {
-      if (spec.type !== "reference") continue;
-
-      const nextValue = metadata[fieldName];
-      const priorValue = prior[fieldName];
-
-      if (Array.isArray(nextValue) || Array.isArray(priorValue)) {
-        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible);
-        continue;
-      }
-
-      if (nextValue === priorValue) continue; // unchanged — link (if any) already reflects it
-
-      // Re-establish this field's link from scratch: drop whatever it
-      // previously pointed at (a resolved link, and/or a queued forward-ref)
-      // before applying the new value. See this method's doc comment for why
-      // "clear then recreate" is safe and simpler than tracking the prior
-      // resolved target.
-      linkOps.deleteLinksBySourceRelationship(this.db, note.id, fieldName);
-      clearQueuedLink(this.db, note.id, fieldName);
-      // vault#581 twin: a recorded ambiguity for the OLD value must go too,
-      // or the field would keep reporting a collision it no longer has.
-      clearAmbiguousLink(this.db, note.id, fieldName);
-
-      if (typeof nextValue === "string" && nextValue.trim() !== "") {
-        // Resolves now, or queues a lazy forward-ref on a miss — same
-        // contract as a structured `links` entry (core/src/mcp.ts,
-        // src/routes.ts). A queued forward-ref backfills automatically via
-        // `resolveUnresolvedWikilinks` the moment a matching note is
-        // created, and surfaces to callers today via the existing
-        // `has_broken_links`/`broken_links` query-notes filters (both read
-        // the same `unresolved_wikilinks` table this queues into) — see the
-        // design doc for the follow-up to also surface an inline
-        // `unresolved_link`/`ambiguous_link` warning on the create/update
-        // response itself. An `"ambiguous"` outcome (vault#570 — the field's
-        // value matched ≥2 notes, e.g. two notes sharing an H1 title) is
-        // treated the same as a miss here: no link is created, and nothing
-        // is queued (mirrors `resolveOrQueueLink`'s own "don't guess"
-        // contract for structured links).
-        const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
-        if (outcome.status === "resolved") {
-          linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
-        }
-      }
+      declared.add(fieldName);
+      if (spec.type === "reference") references.add(fieldName);
     }
-  }
-
-  /**
-   * The `cardinality: "many"` counterpart of the scalar sync above (vault
-   * typed-reference-field gap #2, docs/design/typed-reference-field.md).
-   * ONE link per array element, all sharing `relationship = fieldName` — the
-   * `links` table's `UNIQUE(source_id, target_id, relationship)` naturally
-   * dedupes distinct elements resolving to the same target, and distinct
-   * elements resolving to distinct targets coexist as separate rows under
-   * the same relationship name.
-   *
-   * `nextValue`/`priorValue` are read as SETS of non-empty, trimmed string
-   * elements (via {@link referenceValueToSet}) — a non-array scalar
-   * contributes a one-element set (so a cardinality transition diffs
-   * correctly), non-string/empty elements are dropped (they can never
-   * resolve to a link target; `valueMatchesType` already flags them via the
-   * normal `type_mismatch` path if the schema disagrees), and DUPLICATE
-   * elements collapse to one (a `["carol","carol"]` array creates exactly
-   * one edge to carol, matching how `createLink`'s own UNIQUE constraint
-   * would collapse it anyway).
-   *
-   * Reconciles against the RESOLVED next-set, NOT a raw-value diff (round-4
-   * review NIT 3). Resolving every element of the new array yields the exact
-   * set of `target_id`s the field's edges under this relationship SHOULD
-   * point at; existing edges are then reconciled TO that set:
-   * - Delete every existing edge under `(noteId, relationship)` whose
-   *   `target_id` is NOT in the resolved next-set. Reconciling on resolved
-   *   TARGETS (not by re-resolving each removed raw string) is what makes
-   *   the three corners the raw-value diff got wrong come out right:
-   *   (a) a removed element whose target was renamed/deleted since — its
-   *   edge's `target_id` is simply absent from the next-set, so it's
-   *   dropped (the raw-value approach re-resolved the stale string, missed,
-   *   and left the edge forever); (b) a removed element now ambiguous —
-   *   same, dropped by target; (c) two elements ALIASING the same target
-   *   (a path and its H1 title both resolving to one note) — removing one
-   *   alias keeps the shared edge, because the surviving alias still
-   *   resolves that `target_id` INTO the next-set (the raw-value approach
-   *   deleted the shared edge when it processed the removed alias, then
-   *   never recreated it because the surviving alias looked "unchanged").
-   * - Create every resolved next-set edge via `createLink`'s `INSERT OR
-   *   IGNORE` — an already-present edge (an element unchanged across the
-   *   update) is untouched, so it KEEPS its original `created_at`.
-   * - A next-set element that doesn't resolve is queued exactly like a
-   *   scalar reference (self-links and ambiguous matches follow the same
-   *   contract: a self element creates a self-loop; an ambiguous one is
-   *   neither linked nor queued, vault#570). Queued forward-refs for
-   *   elements DROPPED from the array (in prior, absent from next) are
-   *   cleared per-element via {@link clearQueuedLinkTarget} — NOT the
-   *   blanket {@link clearQueuedLink}, which would also drop OTHER elements'
-   *   still-pending queue rows under the same relationship.
-   *
-   * Two sets that are IDENTICAL (regardless of original order/duplicates in
-   * either array) short-circuit to a no-op — mirrors the scalar path's
-   * unchanged-value fast path.
-   */
-  private syncReferenceFieldArrayLinks(
-    noteId: string,
-    fieldName: string,
-    nextValue: unknown,
-    priorValue: unknown,
-    linkVisible?: (noteId: string) => boolean,
-  ): void {
-    const nextSet = referenceValueToSet(nextValue);
-    const priorSet = referenceValueToSet(priorValue);
-
-    if (setsEqual(nextSet, priorSet)) return; // same membership — nothing to do
-
-    // Resolve the ENTIRE next-set (queuing misses) → the target ids the
-    // field's edges under this relationship should point at right now.
-    const existing = linkOps.getLinks(this.db, noteId, { direction: "outbound" });
-    const desiredTargetIds = new Set<string>();
-    for (const value of nextSet) {
-      // Scope gap 1 (round-1 review): an element still in the list whose link,
-      // made by someone who could see its note, already exists is kept as it
-      // is. A tag-scoped writer's edit must not delete a link it can't see.
-      if (linkVisible) {
-        const held = resolveLinkTargetDetailed(this.db, value);
-        if (held.resolved && !linkVisible(held.note_id!) && existing.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
-          desiredTargetIds.add(held.note_id!);
-          continue;
-        }
+    const metadata = note.metadata ?? {};
+    // On an update, only the fields whose value changed: an unchanged value's link stays as it is (D2), with no
+    // resolving on every unrelated write. A create looks at every field.
+    let only: Set<string> | undefined;
+    if (priorMetadata) {
+      only = new Set();
+      for (const k of new Set([...Object.keys(metadata), ...Object.keys(priorMetadata)])) {
+        if (JSON.stringify(metadata[k]) !== JSON.stringify(priorMetadata[k])) only.add(k);
       }
-      const outcome = resolveOrQueueLink(this.db, noteId, value, fieldName, linkVisible);
-      if (outcome.status === "resolved") desiredTargetIds.add(outcome.note_id);
+      if (only.size === 0) return;
     }
-
-    // Reconcile existing edges to the desired target set (see the doc comment
-    // for why deleting by resolved TARGET, not by re-resolved raw value, is
-    // what fixes the rename / ambiguous / aliasing corners).
-    for (const link of existing) {
-      if (link.relationship !== fieldName) continue;
-      if (!desiredTargetIds.has(link.targetId)) {
-        linkOps.deleteLink(this.db, noteId, link.targetId, fieldName);
-      }
-    }
-
-    // Create every desired edge — INSERT OR IGNORE keeps an unchanged
-    // element's row (and its `created_at`) intact.
-    for (const targetId of desiredTargetIds) {
-      linkOps.createLink(this.db, noteId, targetId, fieldName);
-    }
-
-    // Drop queued forward-refs for elements removed from the array. A
-    // still-present-but-unresolved element stays queued (re-queued
-    // idempotently above).
-    for (const value of priorSet) {
-      if (!nextSet.has(value)) {
-        clearQueuedLinkTarget(this.db, noteId, fieldName, value);
-        clearAmbiguousLinkTarget(this.db, noteId, fieldName, value); // vault#581 twin
-      }
-    }
+    syncFieldLinks(this.db, note.id, metadata, { references, declared }, writer, only);
   }
 
   /**
@@ -610,12 +473,9 @@ export class BunSqliteStore implements Store {
    * lose its already-built edge — round-4 review NIT 5).
    */
   private backfillOneReferenceField(noteId: string, fieldName: string, value: unknown): void {
-    for (const element of referenceValueToSet(value)) {
-      const outcome = resolveOrQueueLink(this.db, noteId, element, fieldName);
-      if (outcome.status === "resolved") {
-        linkOps.createLink(this.db, noteId, outcome.note_id, fieldName);
-      }
-    }
+    // Schema 35: the field's own rows, diffed by value (D2): a value's existing link is kept as it is.
+    const names = new Set([fieldName]);
+    syncFieldLinks(this.db, noteId, { [fieldName]: value }, { references: names, declared: names }, undefined, names);
   }
 
   /**
@@ -944,7 +804,7 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
     const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
     if (!allowsSkillWrite(opts?.skillAuthority)) {
       refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
@@ -1000,7 +860,7 @@ export class BunSqliteStore implements Store {
     for (const gone of evicted) this.afterDelete(gone.id, gone);
 
     if (content && !opts?.deferWikilinkSync) {
-      syncWikilinks(this.db, note.id, content, opts?.linkVisible);
+      syncWikilinks(this.db, note.id, content, opts?.linkVisible, opts?.linkScope);
     }
 
     if (note.path) {
@@ -1014,7 +874,7 @@ export class BunSqliteStore implements Store {
     // Reference-field auto-link (vault#typed-reference-field) — no prior
     // metadata on a fresh create. Cheap no-op when nothing on the note's
     // effective schema declares `type: "reference"`.
-    this.syncReferenceFieldLinks(note, undefined, opts?.linkVisible);
+    this.syncReferenceFieldLinks(note, undefined, { visible: opts?.linkVisible, scope: opts?.linkScope ?? null });
 
     this.invalidateConfigCachesForPath(note.path);
     // Inside a batch (transactionAsync) the note exists only once the batch commits: no hook may hear of it before,
@@ -1097,6 +957,8 @@ export class BunSqliteStore implements Store {
        * one that matched nothing (queued, no link). Never reaches SQL.
        */
       linkVisible?: (noteId: string) => boolean;
+      /** The narrow writer's key (its `via`), kept on the link rows its write introduces (D1). */
+      linkScope?: string | null;
     },
   ): Promise<Note> {
     const maySkills = allowsSkillWrite(updates?.skillAuthority);
@@ -1125,8 +987,9 @@ export class BunSqliteStore implements Store {
       markedRead = checkNotificationUpdate(existingForGuard, updates, updates.standing).readAt !== null && updates.historyOp !== "restore";
     }
     const linkVisible = updates.linkVisible;
-    if (linkVisible) {
-      const { linkVisible: _drop, ...rest } = updates;
+    const linkScope = updates.linkScope ?? null;
+    if (linkVisible || "linkScope" in updates) {
+      const { linkVisible: _drop, linkScope: _dropScope, ...rest } = updates;
       updates = rest;
     }
     let oldPath: string | undefined;
@@ -1183,7 +1046,7 @@ export class BunSqliteStore implements Store {
       // we don't have the new value pre-write — read it back off the returned
       // note so a `[[Foo]]` introduced via append still creates the link.
       if (updates.content !== undefined || updates.append !== undefined || updates.prepend !== undefined) {
-        syncWikilinks(this.db, id, note.content, linkVisible);
+        syncWikilinks(this.db, id, note.content, linkVisible, linkScope);
       }
 
       if (updates.path !== undefined && note.path) {
@@ -1207,7 +1070,7 @@ export class BunSqliteStore implements Store {
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible);
+        this.syncReferenceFieldLinks(note, priorMetadataForRefs, { visible: linkVisible, scope: linkScope });
       }
 
       refreshCompactState(this.db, id);
@@ -1434,7 +1297,7 @@ export class BunSqliteStore implements Store {
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean }): Promise<Note> {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
     if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
@@ -1458,7 +1321,7 @@ export class BunSqliteStore implements Store {
         skillAuthority: opts?.skillAuthority,
         standing: opts?.standing,
         // A restore resolves links with the restoring key's scope, as any write does (T-655 Phase 0 follow-up).
-        ...(opts.linkVisible ? { linkVisible: opts.linkVisible } : {}),
+        ...(opts.linkVisible ? { linkVisible: opts.linkVisible, linkScope: opts.linkScope ?? null } : {}),
       });
     }
     const tomb = latestTombstone(this.db, id);
@@ -1495,12 +1358,15 @@ export class BunSqliteStore implements Store {
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
-      if (note.content) syncWikilinks(this.db, id, note.content, opts.linkVisible);
-      // A deleted record's links went with it; its reference fields bring theirs back, as a create does (T-655 D7).
-      // Today a restored deleted record comes back without its types (versions don't record them), so it has no
-      // reference fields yet and this finds none; it takes effect once versions carry types.
-      this.syncReferenceFieldLinks(note, undefined, opts.linkVisible);
+      const writer: LinkWriter = { visible: opts.linkVisible, scope: opts.linkVisible ? opts.linkScope ?? null : null };
+      if (note.content) syncWikilinks(this.db, id, note.content, writer.visible, writer.scope);
+      // A deleted record's links went with it; its body and reference fields bring theirs back, as a create does, and
+      // its delete version gives back the rest (D7): direct links, each row's metadata and saved scope.
+      this.syncReferenceFieldLinks(note, undefined, writer);
+      this.replayDeletedLinks(id, tomb.version_ix, writer);
+      // Links elsewhere that pointed at it (orphaned by its delete) bind again; words waiting for its name too.
       if (note.path) resolveUnresolvedWikilinks(this.db, note.path, id);
+      else healOrphansOf(this.db, id);
       refreshCompactState(this.db, id);
       return { ...note, updatedAt: now };
     });
@@ -1673,7 +1539,8 @@ export class BunSqliteStore implements Store {
       ? []
       : (this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(id) as { path: string }[]).map((r) => r.path);
     if (attachmentPaths.length > 0) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles(attachmentPaths));
-    requeueInboundWikilinksForDelete(this.db, id);
+    // D7: the outgoing links this record wrote, read before they go (ON DELETE CASCADE), kept on its delete version.
+    const savedLinks = snapshotLinks(this.db, id);
     // vault#581 — the deleted note's resolution keys, captured BEFORE the row
     // goes away and swept AFTER, so a `[[Dup]]` that was ambiguous only
     // because of THIS note resolves (or, if it was the last candidate,
@@ -1682,11 +1549,31 @@ export class BunSqliteStore implements Store {
     if (opts?.captureHistory !== false) {
       const prior = readPriorNoteRow(this.db, id);
       if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
+      if (prior && savedLinks.length > 0) {
+        this.db.prepare(
+          `UPDATE note_versions SET links = ? WHERE note_id = ? AND op = 'delete'
+            AND version_ix = (SELECT MAX(version_ix) FROM note_versions WHERE note_id = ? AND op = 'delete')`,
+        ).run(JSON.stringify(savedLinks), id, id);
+      }
     }
     noteKeyName(this.db, opts?.via ?? null);
     noteOps.deleteNote(this.db, id);
     refreshAmbiguousLinks(this.db, ambiguityKeys);
     refreshCompactState(this.db, id);
+  }
+
+  /** D7: give a restored deleted record the outgoing links its delete version kept. */
+  private replayDeletedLinks(id: string, versionIx: number, writer: LinkWriter): void {
+    const row = this.db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND version_ix = ?").get(id, versionIx) as { links: string | null } | null;
+    if (!row?.links) return;
+    let saved: SavedLink[];
+    try {
+      saved = JSON.parse(row.links);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(saved)) return;
+    restoreSavedLinks(this.db, id, saved, writer);
   }
 
   /**

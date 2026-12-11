@@ -78,12 +78,12 @@ describe("wikilinks under the Durable Object LIKE cap (T-36)", () => {
     const src = await store.createNote("[[_-name]]");
     await store.createNote("x", { path: "a/x-name" });
     const pending = db
-      .prepare("SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?")
+      .prepare("SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?")
       .all(src.id) as { target_path: string }[];
     expect(pending.map((r) => r.target_path)).toEqual(["_-name"]);
     await store.createNote("real", { path: "c/_-name" });
     const after = db
-      .prepare("SELECT target_path FROM unresolved_wikilinks WHERE source_id = ?")
+      .prepare("SELECT target_path FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) WHERE source_id = ?")
       .all(src.id);
     expect(after).toEqual([]);
   });
