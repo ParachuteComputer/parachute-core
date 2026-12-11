@@ -190,6 +190,37 @@ describe("merge into a vault that has records", () => {
     for (const id of ["01JF5TW1N00000000000000000", "01JF5TW1N00000000000000001", ids.plain, ids.skill]) expect(await store.getNote(id)).not.toBeNull();
   });
 
+  it("into an empty vault or with includeShell, a shell record at a path the export took is listed too, never aborting", async () => {
+    writeLegacyExport();
+    write("Parachute/Settings/A-note.md", `---\nid: 01JF5TW1N00000000000000000\npath: Parachute/Settings/Tasks\n---\nmade up\n`);
+    for (const opts of [{}, { includeShell: true }]) {
+      const store = freshStore();
+      if ("includeShell" in opts) await store.createNote("A made-up note of the vault's own.", { path: "Own/note" });
+      const stats = await importPortableVault(store, { inDir: dir, ...opts });
+      expect(stats.skipped_builtins?.map((b) => [b.kind, b.path])).toEqual([["parachute/applet-settings", "Parachute/Settings/Tasks"]]);
+      expect(await store.getNote(ids.appletSettings)).toBeNull();
+      for (const id of ["01JF5TW1N00000000000000000", ids.settings, ids.held, ids.plain]) expect(await store.getNote(id)).not.toBeNull();
+    }
+  });
+
+  it("a held copy of a record the vault holds live under the same id leaves the live one alone (dry run lists it too)", async () => {
+    writeLegacyExport();
+    // The export's held record carries the id of the vault's working settings (held then, repaired since).
+    write("Held/old-settings.md", `---\nid: ${ids.settings}\npath: Held/old-settings\ntags:\n  - parachute/held\nmetadata:\n  was: parachute/settings\n  why: made up\n  theme: 42\n---\nkept whole\n`);
+    rmSync(join(dir, "Parachute/Settings.md"));
+    const store = freshStore();
+    const standing = { admin: true, scoped: false, member: false, shell: true, requireShellClaim: false, actor: null, via: "test" } as any;
+    await store.createNote("", { id: ids.settings, path: "Parachute/Settings", types: ["parachute/settings"], metadata: { theme: "noon" }, skillAuthority: "caller-may", standing } as any);
+    const dry = await importPortableVault(store, { inDir: dir, dryRun: true });
+    const real = await importPortableVault(store, { inDir: dir });
+    for (const stats of [dry, real]) {
+      expect(stats.skipped_builtins?.map((b) => [b.id, b.kind, b.reason.includes("live under the same id")])).toEqual([[ids.settings, "parachute/held", true]]);
+    }
+    const live = await store.getNote(ids.settings);
+    expect(live?.types).toEqual(["parachute/settings"]);
+    expect((live!.metadata as any).theme).toBe("noon");
+  });
+
   it("a held record at a path the vault's own record holds is kept beside it", async () => {
     writeLegacyExport();
     const store = freshStore();

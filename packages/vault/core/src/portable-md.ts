@@ -3502,11 +3502,13 @@ async function importVaultReplay(
       console.warn(`[import] skipped "${relPath}": duplicate id "${id}" (kept the first file's note; this file's content is NOT imported)`);
       continue;
     }
-    // T-700 F5: a merge into a vault with records keeps the vault's own shell records. One the vault has its own of
-    // is left out here, before `seenNotes` (so no later pass adds its links or files to anything) and before the
-    // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
-    // vault's own: it is written as before (a built-in clash held; a path clash caught below, in a real run only).
-    if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && ![...(types ?? []), ...(tags ?? [])].includes("parachute/held")) {
+    // T-700 F5: a shell record at a path another record of this export took is left out and reported, in every mode;
+    // and a merge into a vault with records keeps the vault's own shell records. Each is left out here, before
+    // `seenNotes` (so no later pass adds its links or files to anything) and before the dry-run count (so a dry run
+    // lists it too). A clash with a record this import wrote is not the vault's own: it is written as before (a
+    // built-in clash held; a path clash caught below, in a real run only).
+    const heldRec = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
+    if (shellDef && nonHeldBuiltins.length === 1 && !heldRec) {
       const twinKey = importPathKey(path, extension);
       const twin = twinKey ? importPaths.get(twinKey) : undefined;
       if (twin) {
@@ -3519,7 +3521,7 @@ async function importVaultReplay(
         });
         continue;
       }
-      const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
+      const own = keepOwnShell ? vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes) : null;
       if (own) {
         stats.skipped_builtins?.push({
           id,
@@ -3530,6 +3532,20 @@ async function importVaultReplay(
         });
         continue;
       }
+    }
+    // A held copy of a record the vault holds live under the same id: a merge keeps the live one (an update by id would
+    // turn it back into the held copy) and reports the held one.
+    if (keepOwnShell && heldRec && store.db.prepare(
+      "SELECT 1 FROM notes n WHERE n.id = ? AND NOT EXISTS (SELECT 1 FROM record_types rt WHERE rt.note_id = n.id AND rt.type_name = 'parachute/held')",
+    ).get(id)) {
+      stats.skipped_builtins?.push({
+        id,
+        path,
+        kind: "parachute/held",
+        types: importedTypes,
+        reason: "this vault holds this record live under the same id; a merge keeps it (import with include-shell, or blow-away, to replace it)",
+      });
+      continue;
     }
     seenNotes.set(id, portable);
     const pathKey = importPathKey(path, extension);
@@ -3600,7 +3616,7 @@ async function importVaultReplay(
         if (!isBuiltinType(t) && getPlainTag(store.db, t)) await store.upsertTagRecord(t, { kind: "type" });
       }
     }
-    // A held record is never left out (T-700 F5): when its path is taken, it lands at `<path> (held <its id>)` (with
+    // A held record is never left out for its path (T-700 F5): when it is taken, it lands at `<path> (held <its id>)` (with
     // its id in it, so no other record of the export is at it), or with no path if even that is taken, and its
     // held_records entry says where. A dry run writes nothing, so it can't show the move.
     const writeHeld = async (finalTypes: string[] | undefined, finalTags: string[] | undefined, finalMeta: Record<string, unknown> | undefined): Promise<void> => {
@@ -3634,15 +3650,14 @@ async function importVaultReplay(
         }
       }
     };
-    const heldNow = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
     try {
-      if (heldNow) await writeHeld(types, tags, metadata);
+      if (heldRec) await writeHeld(types, tags, metadata);
       else await writeNoteToStore(types, tags, metadata);
     } catch (err: any) {
-      // A shell record whose path is taken after all (one the checks above couldn't see): on a merge into a vault
-      // with records it is left out and reported, never aborting the import (T-700 F5). Before, a merge left out every
-      // shell record without a word. Other records abort on a taken path, as they always have.
-      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1) {
+      // A shell record whose path is taken after all (one the checks above couldn't see) is left out and reported,
+      // never aborting the import (T-700 F5). Before, a merge left out every shell record without a word. Other records
+      // abort on a taken path, as they always have.
+      if (err && err.code === "PATH_CONFLICT" && shellDef && nonHeldBuiltins.length === 1) {
         seenNotes.delete(id);
         if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
         stats.skipped_builtins?.push({
