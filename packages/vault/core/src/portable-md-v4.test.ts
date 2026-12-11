@@ -13,7 +13,7 @@ import { SqliteStore } from "./store.js";
 import { exportVaultToDir, importPortableVault, SIDECAR_DIR } from "./portable-md.js";
 import { addDirectLink, setLinkScopeResolver } from "./wikilinks.js";
 import { getNoteTags } from "./notes.js";
-import { vaultId } from "./vault-id.js";
+import { vaultId, storedVaultId } from "./vault-id.js";
 
 const own = { skillAuthority: "owner" as const };
 let dir: string;
@@ -177,6 +177,20 @@ describe("Format 4 import", () => {
     const mine = byPath(db, "Work/Mine");
     expect(rows(db, mine.id).filter((r) => r.target_id === mine.id)).toEqual([]);
     setLinkScopeResolver(db, null);
+  });
+
+  it("a restore into a fresh vault takes the export's id even after a dry run (which makes no id)", async () => {
+    const { store } = await source();
+    const exported = vaultId(store.db);
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const fresh = new SqliteStore(db);
+    await importPortableVault(fresh, { inDir: dir, blowAway: true, dryRun: true });
+    expect(storedVaultId(db)).toBeNull();
+    await importPortableVault(fresh, { inDir: dir, blowAway: true });
+    expect(vaultId(db)).toBe(exported);
+    const doc = byPath(db, "Projects/Doc");
+    expect(rows(db, doc.id).find((r) => r.written === "People/Later")!.scope).not.toBeNull();
   });
 
   it("a blow-away import over another vault in use keeps that vault's id, so the export's scopes don't come along", async () => {

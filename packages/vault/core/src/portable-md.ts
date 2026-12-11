@@ -99,7 +99,7 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
-import { vaultId } from "./vault-id.js";
+import { vaultId, storedVaultId } from "./vault-id.js";
 import { restoreLinkScope, scopeView } from "./wikilinks.js";
 
 // ---------------------------------------------------------------------------
@@ -3006,12 +3006,10 @@ async function importVaultReplay(
     actor: null,
     via: "import",
   };
-  // A restore into a fresh vault (no records, no id of its own yet) takes the export's id back (step 4b); a
-  // blow-away import over a vault in use keeps its own, so another vault's scopes don't come along.
-  const freshVault = !opts.dryRun
-    && !(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()
-      && store.db.prepare("SELECT 1 FROM vault_meta WHERE key = 'vault_id'").get())
-    && !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get();
+  // A restore into a fresh vault (no records yet, live or deleted) takes the export's id back (step 4b); a blow-away
+  // import over a vault in use keeps its own, so another vault's scopes don't come along. Judged by records, not by
+  // whether an id exists: an earlier import or a dry run may have made one.
+  const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get();
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
       const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
@@ -3604,11 +3602,13 @@ async function importVaultReplay(
   const exportedVaultId = exportVaultIdOf(source);
   // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
   // keep their scope and a re-export reads the same.
-  if (opts.blowAway && exportedVaultId && !opts.dryRun && freshVault) {
+  const adopt = !!(opts.blowAway && exportedVaultId && freshVault);
+  if (adopt && !opts.dryRun) {
     vaultId(store.db);
     store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
   }
-  const sameVault = exportedVaultId !== null && exportedVaultId === vaultId(store.db);
+  // A dry run reads the id without making one.
+  const sameVault = exportedVaultId !== null && (adopt || exportedVaultId === (opts.dryRun ? storedVaultId(store.db) : vaultId(store.db)));
   for (const [sourceId, portable] of seenNotes) {
     if (!portable.direct_links) continue;
     for (const link of portable.direct_links) {

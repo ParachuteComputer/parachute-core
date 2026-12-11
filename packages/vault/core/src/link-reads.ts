@@ -370,7 +370,7 @@ export function linkSlice(db: Database, noteId: string, spec: LinkSliceSpec, vie
  * slice spec for the object form, `true` for the grouped form, or a problem to refuse with.
  */
 export function parseIncludeLinks(raw: unknown): { form: "none" } | { form: "grouped" } | { form: "slice"; spec: LinkSliceSpec } | { form: "error"; message: string } {
-  if (raw === undefined || raw === null || raw === false || raw === "false" || raw === "") return { form: "none" };
+  if (raw === undefined || raw === null || raw === false || raw === "false" || raw === "0" || raw === 0 || raw === "") return { form: "none" };
   if (raw === true || raw === "true" || raw === "1") return { form: "grouped" };
   let v: unknown = raw;
   if (typeof raw === "string" && raw.trim().startsWith("{")) {

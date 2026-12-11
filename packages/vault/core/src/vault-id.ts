@@ -10,3 +10,9 @@ export function vaultId(db: Database): string {
   db.prepare("INSERT OR IGNORE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(crypto.randomUUID());
   return (db.prepare("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string }).value;
 }
+
+/** The vault's id if it has one yet, without making one (a dry run reads, it doesn't write). */
+export function storedVaultId(db: Database): string | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'").get()) return null;
+  return (db.prepare("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string } | null)?.value ?? null;
+}

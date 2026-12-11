@@ -916,7 +916,8 @@ export function addDirectLink(
     setMetadata(db, have, mergeMeta(parseMeta(have.metadata), metadata));
     // D2: the words keep their binding; the answer is the record the link holds, not what the words name now.
     if (have.state === "bound") return { status: "resolved", note_id: have.target_id! };
-    if (!(have.state === "orphaned" && d.state === "missing")) {
+    // An orphan stays one (it heals when its record comes back) unless the words now name one record.
+    if (!(have.state === "orphaned" && d.state !== "bound")) {
       if (d.state === "bound") setState(db, have, { state: "bound", target: d.target });
       else if (d.state !== have.state) setState(db, have, { state: d.state });
     }

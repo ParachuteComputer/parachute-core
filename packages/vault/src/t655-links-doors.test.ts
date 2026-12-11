@@ -225,7 +225,7 @@ describe("T-655 D6: a field's link is written in the field", () => {
     const store = seedVault("field-upsert");
     const admin = await tools("field-upsert", "admin");
     await admin.call("manage-types", { name: "person", fields: { mentor: { type: "reference" } } });
-    const mcp = await refusal(admin.call("update-note", { id: "People/New", if_missing: "create", content: "n", tags: ["person"], links: { add: [{ target: "People/Ada", relationship: "mentor" }] } }));
+    const mcp = await refusal(admin.call("update-note", { id: "People/New", if_missing: "create", content: "n", tags: { add: ["person"] }, links: { add: [{ target: "People/Ada", relationship: "mentor" }] } }));
     expect(mcp.error_type).toBe("link_is_field");
     expect(store.db.prepare("SELECT COUNT(*) AS n FROM notes").get()).toEqual({ n: 0 });
     const patch = (sub: string, body: unknown, q = "") =>
@@ -243,6 +243,14 @@ describe("T-655 D6: a field's link is written in the field", () => {
     expect(echoed.links.next_offset).toBe(1);
     const bad = await patch(`/${a.id}`, { force: true, content: "x" }, `?include_links=${encodeURIComponent("{\"limit\": -1}")}`);
     expect(bad.status).toBe(400);
+    // The if_missing create branch answers with the links asked for too.
+    const made = (await (await patch("/New%2FOne", { if_missing: "create", content: "[[B]] [[C]]" }, q)).json()) as any;
+    expect(made.created).toBe(true);
+    expect(made.links.items).toHaveLength(1);
+    // `0` means none, as it did when the echo read a boolean.
+    const zero = await patch(`/${a.id}`, { force: true, content: "y" }, "?include_links=0");
+    expect(zero.status).toBe(200);
+    expect(((await zero.json()) as any).links).toBeUndefined();
   });
 });
 

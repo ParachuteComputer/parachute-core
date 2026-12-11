@@ -142,11 +142,26 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     db.exec("PRAGMA foreign_keys = OFF");
     db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'cites', '{}', '2026-12-01T00:00:00.000Z')").run(ada, "01GONEGONEGONEGONEGONEGONE");
     db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'cites', '{}', '2026-12-01T00:00:00.000Z')").run("01NOSOURCENOSOURCENOSOURC", ada);
+    // A body link to a record that is gone: its words are in the body, so the row goes (the next save lists them).
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'wikilink', '{}', '2026-12-01T00:00:00.000Z')").run(ada, "01GONEBODYGONEBODYGONEBODY");
+    // Twins to a gone record: one orphan, both rows' metadata.
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'transcript-of', '{\"a\":1}', '2026-12-01T00:00:00.000Z')").run(ada, "01GONETWINGONETWINGONETWIN");
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'transcript_of', '{\"b\":2}', '2026-12-01T00:00:01.000Z')").run(ada, "01GONETWINGONETWINGONETWIN");
+    // A declared reference field naming a record that is gone stays the field's.
+    const engine = idOf(db, "Projects/Engine");
+    const meta = JSON.parse((db.prepare("SELECT metadata FROM notes WHERE id = ?").get(engine) as { metadata: string }).metadata || "{}");
+    db.prepare("UPDATE notes SET metadata = ? WHERE id = ?").run(JSON.stringify({ ...meta, lead: "01GONELEADGONELEADGONELEAD" }), engine);
+    db.prepare("INSERT INTO links (source_id, target_id, relationship, metadata, created_at) VALUES (?, ?, 'lead', '{}', '2026-12-01T00:00:00.000Z')").run(engine, "01GONELEADGONELEADGONELEAD");
     db.exec("PRAGMA foreign_keys = ON");
     initSchema(db);
     expect(rows(db).filter((r) => r.relationship === "cites" && r.source_id === ada)).toEqual([
       expect.objectContaining({ state: "orphaned", target_id: null, was_id: "01GONEGONEGONEGONEGONEGONE" }),
     ]);
+    expect(rows(db).filter((r) => r.was_id === "01GONEBODYGONEBODYGONEBODY")).toEqual([]);
+    const twin = rows(db).filter((r) => r.was_id === "01GONETWINGONETWINGONETWIN");
+    expect(twin).toEqual([expect.objectContaining({ via: "direct", relationship: "transcript-of", state: "orphaned" })]);
+    expect(JSON.parse((twin[0] as any).metadata)).toEqual({ a: 1, b: 2 });
+    expect(rows(db).filter((r) => r.was_id === "01GONELEADGONELEADGONELEAD")).toEqual([expect.objectContaining({ via: "field", relationship: "lead", state: "orphaned" })]);
     expect(rows(db).filter((r) => r.source_id === "01NOSOURCENOSOURCENOSOURC")).toEqual([]);
     expect((db.prepare("PRAGMA foreign_key_check").all() as unknown[]).length).toBe(0);
   });
@@ -339,6 +354,25 @@ describe("D7: a deleted record's links come back with it", () => {
     const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(x.id) as { version_ix: number };
     await store.restoreNoteVersion(x.id, tomb.version_ix, own);
     expect(rows(db).filter((r) => r.source_id === n.id)).toEqual([expect.objectContaining({ state: "bound", target_id: x.id })]);
+    db.close();
+  });
+
+  test("re-adding a direct link whose words turned ambiguous leaves the orphan healable", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const x = await store.createNote("# Ada\nx", { path: "Ada", ...own });
+    const a = await store.createNote("a", { path: "A", ...own });
+    addDirectLink(db, a.id, { target: "Ada", relationship: "knows" });
+    await store.deleteNote(x.id, own);
+    const y = await store.createNote("y", { path: "Y", ...own });
+    const z = await store.createNote("z", { path: "Z", ...own });
+    db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Y/Ada", y.id);
+    db.prepare("UPDATE notes SET path = ? WHERE id = ?").run("Z/Ada", z.id);
+    addDirectLink(db, a.id, { target: "Ada", relationship: "knows" });
+    expect(rows(db).filter((r) => r.source_id === a.id)).toEqual([expect.objectContaining({ state: "orphaned", was_id: x.id })]);
+    const tomb = db.prepare("SELECT version_ix FROM note_versions WHERE note_id = ? AND op = 'delete'").get(x.id) as { version_ix: number };
+    await store.restoreNoteVersion(x.id, tomb.version_ix, own);
+    expect(rows(db).filter((r) => r.source_id === a.id)).toEqual([expect.objectContaining({ state: "bound", target_id: x.id })]);
     db.close();
   });
 

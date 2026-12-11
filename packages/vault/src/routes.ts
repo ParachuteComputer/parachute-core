@@ -3915,9 +3915,11 @@ async function handleNotesInner(
       const note = await resolveNote(store, idOrPath, scopeVisible);
       if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
         // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
+        // The tags it will carry: its own, plus those added (a list or `add`), less those removed. `types` aren't
+        // counted: this door doesn't apply them (the record door turns them into tags before here).
         const tags = new Set<string>(note ? note.tags ?? [] : []);
         const named = (v: unknown): string[] => (Array.isArray(v) ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
-        for (const t of [...named(body.tags), ...named(body.types)]) tags.add(stripTagHash(t));
+        for (const t of named(body.tags)) tags.add(stripTagHash(t));
         for (const t of (body.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
         const refused = fieldLinkRefusal(db, note ? note.id : null, [...tags], body.links.add, "links.add", tagScope);
         if (refused) return refused;
@@ -4047,6 +4049,9 @@ async function handleNotesInner(
             if (vs === undefined) { const { validation_status: _d, ...rest } = validated; validated = rest; }
             else validated = { ...validated, validation_status: vs };
           }
+          // The links the caller asked for (D11/D12), read in its view, as the update branch answers.
+          if (echoLinksForm.form === "slice") validated.links = linksForRecord(db, created.id, echoLinksForm, linkViewFor(db, tagScope));
+          else if (echoLinksForm.form === "grouped") validated.links = groupedLinks(db, created.id, linkViewFor(db, tagScope));
           const includeUpsertRev = upsertRevAfter !== undefined && !patchHideSkills && (patchIfSkillsRev !== undefined || createWasSkill);
           const upsertHeaders = includeUpsertRev ? { "X-Parachute-Skills-Rev-After": upsertRevAfter } : undefined;
           const includeContentResp = body.include_content !== false;
@@ -4056,6 +4061,7 @@ async function handleNotesInner(
           if (vs !== undefined) lean.validation_status = vs;
           if (scopedCreateWarnings.length > 0) lean.warnings = scopedCreateWarnings;
           lean.created = true;
+          if (validated.links !== undefined) lean.links = validated.links;
           if (includeUpsertRev) lean.skills_rev_after = upsertRevAfter;
           return Response.json(lean, { status: 200, headers: upsertHeaders });
         }
