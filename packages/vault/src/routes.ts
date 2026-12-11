@@ -2907,11 +2907,9 @@ async function handleNotesInner(
           // scoped key can't test paths against an id it holds.
           const atPath = upsert && typeof item.path === "string" ? normalizePath(item.path) : null;
           const holder = getNote(db, id);
-          if (
-            holder && atPath && holder.path?.toLowerCase() === atPath.toLowerCase() &&
-            (holder.extension ?? "md").toLowerCase() === String(item.extension ?? "md").toLowerCase() &&
-            noteVisibleWithSkillsPin(db, holder, tagScope.allowed, tagScope.raw, tagScope.skillsPin)
-          ) continue;
+          const holdsPath = atPath !== null &&
+            db.prepare("SELECT 1 FROM notes WHERE id = ? AND path = ? COLLATE NOCASE AND LOWER(extension) = ?").get(id, atPath, String(item.extension ?? "md").toLowerCase()) !== null;
+          if (holder && holdsPath && noteVisibleWithSkillsPin(db, holder, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) continue;
           if (holder || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
         }
       }
@@ -3927,7 +3925,10 @@ async function handleNotesInner(
           }
           // T-679: a device-chosen (ULID) id of a deleted record stays with its history, as on POST. A legacy or slug id
           // here is a sync loop's key and recreates its note after a delete, as before.
-          if (createOpts.id !== undefined && ULID_REGEX.test(createOpts.id) && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
+          // A scoped or pinned key never recreates one: the deleted record may have been hidden from it, and its history
+          // would come with the new one.
+          const narrowed = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+          if (createOpts.id !== undefined && (narrowed || ULID_REGEX.test(createOpts.id)) && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
           gateStrictWrite(store, writeCtx, {

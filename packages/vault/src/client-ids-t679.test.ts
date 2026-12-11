@@ -307,6 +307,14 @@ describe("T-679: a tag-scoped key can't learn about a hidden record through its 
     expect(upsert.body.error_type).toBe("id_conflict");
     for (const word of ["Secret", "Plans", "secret-tag", "secret body"]) expect(upsert.text).not.toContain(word);
 
+    // A deleted slug note the key never saw: recreating it would hand the key its history.
+    expect((await api("PATCH", "/api/notes/daily-secret", owner, { if_missing: "create", content: "secret day", tags: ["secret-tag"] })).status).toBe(200);
+    expect((await api("DELETE", "/api/notes/daily-secret", owner)).status).toBe(200);
+    const recreate = await api("PATCH", "/api/notes/daily-secret", scoped, { if_missing: "create", content: "x", tags: ["mine"] });
+    expect(recreate.status).toBe(409);
+    expect(recreate.body.error_type).toBe("id_conflict");
+    expect(recreate.text).not.toContain("secret day");
+
     expect((await api("GET", `/api/notes/${hiddenId}`, owner)).body).toEqual(hiddenBefore);
     expect((await api("GET", `/api/notes/${hiddenId}`, scoped)).status).toBe(404);
   });
