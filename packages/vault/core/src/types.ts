@@ -202,23 +202,20 @@ export interface QueryOpts {
   hasTags?: boolean;
   hasLinks?: boolean;
   /**
-   * Presence filter on the `unresolved_wikilinks` table (vault#555):
-   * `true` → only notes with at least one dangling outbound link (a
-   * `[[wikilink]]` or structured `links` target that never resolved to a
-   * note); `false` → only notes with none. Safe on a vault where the
-   * `unresolved_wikilinks` table has never been created (no note has ever
-   * had a broken link) — `true` matches nothing, `false` is a no-op.
+   * Presence filter on `links` rows in state `missing` (vault#555; before
+   * schema 35 the `unresolved_wikilinks` table): `true` → only notes with at
+   * least one dangling outbound link (a `[[wikilink]]` or structured `links`
+   * target that never resolved to a note); `false` → only notes with none.
    */
   hasBrokenLinks?: boolean;
   /**
-   * Presence filter on the `ambiguous_wikilinks` table (vault#581):
+   * Presence filter on `links` rows in state `ambiguous` (vault#581; before
+   * schema 35 the `ambiguous_wikilinks` table):
    * `true` → only notes with at least one AMBIGUOUS outbound link (a
    * `[[wikilink]]` or structured `links` target that matched ≥2 notes, so
    * no link was created and none was guessed at); `false` → only notes with
    * none. Disjoint from `hasBrokenLinks`: a dangling target matched NOTHING,
-   * an ambiguous one matched too much. Safe on a vault where the
-   * `ambiguous_wikilinks` table has never been created (no link has ever
-   * been ambiguous) — `true` matches nothing, `false` is a no-op.
+   * an ambiguous one matched too much.
    */
   hasAmbiguousLinks?: boolean;
   /**

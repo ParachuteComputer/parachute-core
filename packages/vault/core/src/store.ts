@@ -1109,8 +1109,8 @@ export class BunSqliteStore implements Store {
    * (`relationship = 'wikilink'`) — an index-driven prefilter that already
    * excludes the two classes the old basename-matching cascade corrupted:
    *   - AMBIGUOUS brackets (`[[Rename]]` with `keep/Rename` AND `move/Rename`
-   *     present) never get a `links` row at all — they live in
-   *     `ambiguous_wikilinks` (vault#581/#707) and are healed by
+   *     present) never get a bound `links` row — their row is
+   *     `ambiguous` (vault#581/#707) and are healed by
    *     `refreshAmbiguousLinks` after the rename, not by a text rewrite.
    *   - brackets that resolved to a DIFFERENT same-basename note, whose
    *     `links` row points elsewhere.
@@ -1162,9 +1162,8 @@ export class BunSqliteStore implements Store {
    * only when the NEW basename would no longer resolve back to this note —
    * i.e. the move created a fresh collision.
    *
-   * Each rewritten source is re-parsed via `syncWikilinks`, so `links`,
-   * `unresolved_wikilinks` and `ambiguous_wikilinks` stay consistent with
-   * the new text.
+   * Each rewritten source is re-parsed via `syncWikilinks`, so its `links`
+   * rows and their states stay consistent with the new text.
    */
   private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (plan.size === 0 || !note.path) return;

@@ -1518,9 +1518,8 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // (vault#555) — see core/src/types.ts QueryOpts.hasBrokenLinks.
     // vault#239: for a TAG-SCOPED reader NEITHER polarity is safe to push
     // into SQL — a note can be broken in that reader's sub-vault while
-    // carrying no `unresolved_wikilinks` row at all (its target's only
-    // candidates are invisible, so the row sits in `ambiguous_wikilinks`
-    // instead). Both are lifted here and re-decided per note by
+    // carrying no `missing` link row at all (its target's only
+    // candidates are invisible, so the row is `ambiguous` instead). Both are lifted here and re-decided per note by
     // `narrowByVisibleBrokenness`. Identity for an unscoped reader.
     hasBrokenLinks: sqlHasBrokenLinks(
       parseBoolOrUndef(parseQuery(url, "has_broken_links")),
@@ -5760,7 +5759,7 @@ export function handleUnresolvedWikilinks(
   const filtered = result.unresolved.filter(inScope);
 
   // vault#239: a reference whose only candidates are OUT OF SCOPE is broken
-  // in this reader's sub-vault, but its row lives in `ambiguous_wikilinks`
+  // in this reader's sub-vault, but its row stays `ambiguous`
   // until the last of those candidates is deleted. Reporting it only after
   // that deletion makes this listing a timing oracle for a cross-scope naming
   // collision — the same one `getAmbiguousLinksForNotes` narrows away on the

@@ -1135,9 +1135,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // Same shape as the ambiguity split above, one polarity stricter:
         // NEITHER `true` nor `false` is safe to push into SQL for a scoped
         // reader, because a note can be broken in that reader's sub-vault
-        // while carrying no `unresolved_wikilinks` row at all (its target's
-        // only candidates are invisible, so the row sits in
-        // `ambiguous_wikilinks`). `sqlHasBrokenLinks` lifts both and
+        // while carrying no `missing` link row at all (its target's
+        // only candidates are invisible, so the row is `ambiguous`). `sqlHasBrokenLinks` lifts both and
         // `narrowByVisibleBrokenness` re-decides per note. Identical for an
         // unscoped reader, where the SQL filter alone is the whole answer.
         const requestedHasBroken = params.has_broken_links as boolean | undefined;

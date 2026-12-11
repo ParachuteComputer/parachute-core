@@ -125,12 +125,12 @@ describe("the fixture holds the four things format 1 cannot carry", () => {
 });
 
 describe("--format 2: what is written", () => {
-  test("the manifest says format 2, --format 1 still writes format 1, and the default is format 3", async () => {
+  test("the manifest says format 2, --format 1 still writes format 1, and the default is the newest format (3, or 4 from schema 35)", async () => {
     expect(readFileSync(join(v2Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 2$/m);
     expect(readFileSync(join(v1Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 1$/m);
     const v3Dir = join(SCRATCH, "default");
     await run(s.home, ["export", v3Dir, "--vault", s.vaultName]);
-    expect(readFileSync(join(v3Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: 3$/m);
+    expect(readFileSync(join(v3Dir, ".parachute", "vault.yaml"), "utf8")).toMatch(/^export_format_version: [34]$/m);
     expect(readFileSync(join(v1Dir, `${R}/reserved.md`), "utf8")).toContain("\nmetadata:\n");
   });
 
@@ -186,7 +186,7 @@ describe("--format 2: what the CLI refuses", () => {
     const again = await cli(s.home, ["export", v2Dir, "--vault", s.vaultName, "--format", "2"], { vault: true });
     expect(again.code).not.toBe(0);
     expect(again.stderr).toContain("already holds an export");
-    const bad = await cli(s.home, ["export", join(SCRATCH, "bad"), "--vault", s.vaultName, "--format", "4"], { vault: true });
+    const bad = await cli(s.home, ["export", join(SCRATCH, "bad"), "--vault", s.vaultName, "--format", "5"], { vault: true });
     expect(bad.code).not.toBe(0);
   });
 });
@@ -226,6 +226,6 @@ describe("--format 2: what comes back", () => {
     const t = await restoreTarget("v2-future");
     const r = await cli(t.home, ["import", dir, "--vault", t.vault, "--blow-away", "--yes"], { vault: true });
     expect(r.code).not.toBe(0);
-    expect(r.stderr + r.stdout).toMatch(/format 9.*reads 1, 2 and 3/);
+    expect(r.stderr + r.stdout).toMatch(/format 9.*reads 1, 2 and 3|format 9.*reads 1, 2, 3 and 4/);
   });
 });

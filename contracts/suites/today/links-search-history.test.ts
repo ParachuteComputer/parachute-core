@@ -1,13 +1,14 @@
 // Links between notes, full-text search, and the history every note keeps.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, paths, rest, runId, services } from "../lib.ts";
+import { linkEdges, type Edge } from "../_links.ts";
 
 const api = operator();
 
-async function linksOf(id: string): Promise<{ sourceId: string; targetId: string }[]> {
+async function linksOf(id: string): Promise<Edge[]> {
   const r = await api.get(`/notes/${id}?include_links=true`);
   expect(r.status).toBe(200);
-  return r.body.links ?? [];
+  return linkEdges(id, r.body.links);
 }
 
 describe("links", () => {
