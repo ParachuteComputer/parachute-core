@@ -1589,8 +1589,10 @@ a lost answer can never make a second record.
   before (any note-id shape), `created_at` is checked as here, and an id a
   record the caller can't see already has, or a deleted record's history
   holds, is the same `409 id_conflict` (a deleted record's history holds
-  a ULID id, or any id for a tag-scoped key; an unscoped key's slug id
-  recreates its note after a delete, as before).
+  a ULID id, or any id for a tag-scoped or skills-pinned key, which can't
+  read a deleted record's history either; MCP `update-note` with `if_missing:
+  "create"` does the same; an unrestricted key's slug id recreates its note
+  after a delete, as before).
   MCP `create-note` / `create-record` take no `id`.
 
 **Structured `links` resolution (vault#555, title-fallback + ambiguity

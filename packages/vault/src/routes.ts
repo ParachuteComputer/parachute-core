@@ -2907,8 +2907,8 @@ async function handleNotesInner(
           // scoped key can't test paths against an id it holds.
           const atPath = upsert && typeof item.path === "string" ? normalizePath(item.path) : null;
           const holder = getNote(db, id);
-          const holdsPath = atPath !== null &&
-            db.prepare("SELECT 1 FROM notes WHERE id = ? AND path = ? COLLATE NOCASE AND LOWER(extension) = ?").get(id, atPath, String(item.extension ?? "md").toLowerCase()) !== null;
+          // The same lookup the if_exists branch makes below (COLLATE NOCASE, the extension).
+          const holdsPath = holder !== null && atPath !== null && getNoteByPath(db, atPath, String(item.extension ?? "md"))?.id === id;
           if (holder && holdsPath && noteVisibleWithSkillsPin(db, holder, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) continue;
           if (holder || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
         }

@@ -18,6 +18,8 @@ import { clearVaultStoreCache, getVaultStore } from "./vault-store.ts";
 import { resetJwksCache, resetRevocationCache } from "./hub-jwt.ts";
 import { route } from "./routing.ts";
 import { generateUlid } from "../core/src/ulid.ts";
+import { generateScopedMcpTools } from "./mcp-tools.ts";
+import type { AuthResult } from "./auth.ts";
 
 const V = "t679vault";
 let privateKey: CryptoKey;
@@ -317,5 +319,36 @@ describe("T-679: a tag-scoped key can't learn about a hidden record through its 
 
     expect((await api("GET", `/api/notes/${hiddenId}`, owner)).body).toEqual(hiddenBefore);
     expect((await api("GET", `/api/notes/${hiddenId}`, scoped)).status).toBe(404);
+  });
+});
+
+describe("T-679: MCP update-note if_missing: create holds a deleted record's id as REST does", () => {
+  const authFor = (scoped: string[] | null): AuthResult => ({
+    permission: "full", scopes: [`vault:${V}:read`, `vault:${V}:write`], legacyDerived: false,
+    scoped_tags: scoped, vault_name: null, caller_jti: null, actor: "writer", via: "mcp",
+  } as AuthResult);
+  const call = async (scoped: string[] | null, args: Record<string, unknown>): Promise<any> => {
+    const tool = (await generateScopedMcpTools(V, authFor(scoped))).find((t) => t.name === "update-note")!;
+    try { return await tool.execute(args); } catch (e) { return { thrown: e }; }
+  };
+
+  test("a scoped session doesn't recreate a deleted slug note; an unscoped one can; a ULID is held for both", async () => {
+    const owner = await mintJwt(null);
+    expect((await api("PATCH", "/api/notes/mcp-secret", owner, { if_missing: "create", content: "secret day", tags: ["secret-tag"] })).status).toBe(200);
+    expect((await api("DELETE", "/api/notes/mcp-secret", owner)).status).toBe(200);
+    // A tag-scoped session's update-note never creates (its scope wrapper answers not_found first): nothing made.
+    const scoped = await call(["mine"], { id: "mcp-secret", if_missing: "create", content: "x", tags: ["mine"] });
+    expect(scoped.thrown?.error_type ?? scoped.error_type).toBe("not_found");
+    expect(JSON.stringify(scoped)).not.toContain("secret day");
+    expect((await api("GET", "/api/notes/mcp-secret", owner)).status).toBe(404);
+    const unscoped = await call(null, { id: "mcp-secret", if_missing: "create", content: "again" });
+    expect(unscoped.thrown).toBeUndefined();
+    expect(unscoped.id).toBe("mcp-secret");
+
+    const id = generateUlid();
+    expect((await api("POST", "/api/notes", owner, { id, content: "gone" })).status).toBe(201);
+    expect((await api("DELETE", `/api/notes/${id}`, owner)).status).toBe(200);
+    const ulid = await call(null, { id, if_missing: "create", content: "again" });
+    expect(ulid.thrown?.error_type ?? ulid.error_type).toBe("id_conflict");
   });
 });
