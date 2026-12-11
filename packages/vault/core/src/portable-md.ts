@@ -99,18 +99,21 @@ import type { BuiltinWriteStanding } from "./store.js";
 import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
+import { vaultId } from "./vault-id.js";
+import { linkTextKey } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
 // Format constants
 // ---------------------------------------------------------------------------
 
-/** Bumped when the export format makes a backward-incompatible change. Schema 34 ships Format 3 as default. */
-export const EXPORT_FORMAT_VERSION = 3;
+/** Bumped when the export format makes a backward-incompatible change. Schema 35 ships Format 4 as default: Format 3
+ *  with a record's own links as a `parachute.links` map (T-655 D10). */
+export const EXPORT_FORMAT_VERSION = 4;
 
 /** The export formats this program writes (`--format`): 3 is the default (flat fields + separate `types:` / `tags:`);
  *  1 and 2 remain writable on explicit request and readable forever. */
-export type ExportFormat = 1 | 2 | 3;
-export const READABLE_FORMATS: readonly number[] = [1, 2, 3];
+export type ExportFormat = 1 | 2 | 3 | 4;
+export const READABLE_FORMATS: readonly number[] = [1, 2, 3, 4];
 
 /** Sidecar directory name. Dot-prefixed so it matches Obsidian's `.obsidian/`
  *  convention — directory walkers that skip dot-dirs (including our own
@@ -188,6 +191,8 @@ export interface PortableNote {
   types?: string[];
   tags?: string[];
   links?: PortableLink[];
+  /** Format 4 (T-655 D10): the record's own links (added with `links`, not its body's or fields'), any state. */
+  direct_links?: PortableDirectLink[];
   attachments?: PortableAttachmentRef[];
   created_at: string;
   updated_at?: string;
@@ -200,6 +205,24 @@ export interface PortableLink {
   target: string;
   relationship: string;
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * A record's own link in a Format 4 export (T-655 D10). In the file it is one value of `parachute.links`, a map from
+ * relationship to a value or a list of them: `"[[file|Title]]"`, `{link: "[[file|Title]]", metadata?, scope?}`, or a
+ * link out `{href, label?, metadata?}`. `file` is the record's path (its id when it has none); a link still waiting
+ * for its record is `[[words]]`, the words it was written with. On import the file resolves as a link's target does.
+ */
+export interface PortableDirectLink {
+  relationship: string;
+  /** The record: its path or id, or the words a waiting link was written with. */
+  file?: string;
+  title?: string;
+  href?: string;
+  label?: string;
+  metadata?: Record<string, unknown>;
+  /** The narrow view the link was written in; kept on import into the same vault only (D3). */
+  scope?: string;
 }
 
 /** Attachment reference in frontmatter. Binary file lives at
@@ -229,6 +252,8 @@ export interface PortableAttachmentRef {
 export interface PortableVaultMeta {
   name?: string;
   description?: string;
+  /** Format 4 (T-655 D3): the exporting vault's id, so an import can tell it is going home. */
+  vault_id?: string;
   export_format_version: number;
   exported_at: string;
 }
@@ -650,7 +675,7 @@ function decodeFrontmatterV2(fm: Record<string, unknown>): Record<string, unknow
 }
 
 /** Format 3 frontmatter (Schema 34 §2.7): `types:`, `tags:` (plain labels only), flat fields, and `parachute:` block. */
-function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean): string {
+function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean, format: ExportFormat = 3): string {
   const entries: Array<[string, unknown]> = [];
   const types = (note.types ?? []).length > 0 ? [...new Set(note.types)].sort() : [];
   const typeSet = new Set(types);
@@ -665,11 +690,74 @@ function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean): string
   const own: Record<string, unknown> = { id: note.id, created_at: note.created_at };
   if (note.path) own.path = note.path;
   if (alwaysExtension || (note.extension && note.extension !== "md")) own.extension = note.extension ?? "md";
-  if (note.links && note.links.length > 0) own.links = note.links;
+  if (format >= 4) {
+    const map = directLinksMap(note.direct_links ?? []);
+    if (map) own.links = map;
+  } else if (note.links && note.links.length > 0) own.links = note.links;
   if (note.attachments && note.attachments.length > 0) own.attachments = note.attachments;
   if (note.updated_at) own.updated_at = note.updated_at;
   entries.push([V2_BLOCK_KEY, own]);
   return v2Lines(entries);
+}
+
+/** `[[file|Title]]` (just `[[file]]` when the title says nothing more). */
+function linkWords(file: string, title?: string): string {
+  return title && title !== file ? `[[${file}|${title}]]` : `[[${file}]]`;
+}
+
+/** Format 4's `parachute.links`: relationship → one value, or a list when there are several (T-655 D10). */
+export function directLinksMap(links: PortableDirectLink[]): Record<string, unknown> | null {
+  if (links.length === 0) return null;
+  const by = new Map<string, unknown[]>();
+  const sorted = [...links].sort((a, b) =>
+    a.relationship.localeCompare(b.relationship) || (a.href ?? a.file ?? "").localeCompare(b.href ?? b.file ?? ""));
+  for (const l of sorted) {
+    let value: unknown;
+    const meta = l.metadata && Object.keys(l.metadata).length > 0 ? l.metadata : undefined;
+    if (l.href) value = { href: l.href, ...(l.label ? { label: l.label } : {}), ...(meta ? { metadata: meta } : {}) };
+    else {
+      const words = linkWords(l.file ?? "", l.title);
+      value = meta || l.scope ? { link: words, ...(meta ? { metadata: meta } : {}), ...(l.scope ? { scope: l.scope } : {}) } : words;
+    }
+    const list = by.get(l.relationship);
+    if (list) list.push(value);
+    else by.set(l.relationship, [value]);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [rel, values] of by) out[rel] = values.length === 1 ? values[0] : values;
+  return out;
+}
+
+/** Read Format 4's `parachute.links` map back into links; anything it can't read is left out and named. */
+export function directLinksFromMap(map: unknown, onSkip?: (relationship: string, why: string) => void): PortableDirectLink[] {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return [];
+  const out: PortableDirectLink[] = [];
+  for (const [relationship, raw] of Object.entries(map as Record<string, unknown>)) {
+    for (const v of Array.isArray(raw) ? raw : [raw]) {
+      const words = (s: string) => /^\[\[([^\]|]+)(?:\|([^\]]*))?\]\]$/.exec(s.trim());
+      if (typeof v === "string") {
+        const m = words(v);
+        out.push({ relationship, file: m ? m[1]!.trim() : v.trim(), ...(m?.[2] ? { title: m[2] } : {}) });
+        continue;
+      }
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        onSkip?.(relationship, "a link is \"[[file|Title]]\", {link, metadata?} or {href, label?, metadata?}");
+        continue;
+      }
+      const o = v as Record<string, unknown>;
+      const metadata = o.metadata && typeof o.metadata === "object" && !Array.isArray(o.metadata) ? (o.metadata as Record<string, unknown>) : undefined;
+      if (typeof o.href === "string") {
+        out.push({ relationship, href: o.href, ...(typeof o.label === "string" ? { label: o.label } : {}), ...(metadata ? { metadata } : {}) });
+      } else if (typeof o.link === "string") {
+        const m = words(o.link);
+        out.push({
+          relationship, file: m ? m[1]!.trim() : o.link.trim(), ...(m?.[2] ? { title: m[2] } : {}),
+          ...(metadata ? { metadata } : {}), ...(typeof o.scope === "string" ? { scope: o.scope } : {}),
+        });
+      } else onSkip?.(relationship, "a link object names `link` or `href`");
+    }
+  }
+  return out;
 }
 
 /** Decode a Format 3 frontmatter/sidecar object back into canonical import fields (`types`, `tags`, `metadata`, `own`). */
@@ -767,8 +855,8 @@ export function toPortableMarkdown(note: PortableNote, format: ExportFormat = EX
     return note.content;
   }
   let out = "---\n";
-  out += format === 3
-    ? emitFrontmatterV3(note, false)
+  out += format >= 3
+    ? emitFrontmatterV3(note, false, format)
     : format === 2
       ? emitFrontmatterV2(note, false)
       : emitFrontmatterKeys(buildFrontmatter(note));
@@ -792,7 +880,7 @@ export function toPortableMarkdown(note: PortableNote, format: ExportFormat = EX
  * a new artifact, the omit-default optimization buys nothing.
  */
 export function toSidecarYaml(note: PortableNote, format: ExportFormat = EXPORT_FORMAT_VERSION): string {
-  if (format === 3) return emitFrontmatterV3(note, true);
+  if (format >= 3) return emitFrontmatterV3(note, true, format);
   if (format === 2) return emitFrontmatterV2(note, true);
   // Build a "full" frontmatter — same as buildFrontmatter, but always
   // emit the extension. The sidecar's purpose is exactly to record
@@ -1093,6 +1181,41 @@ export async function noteToPortable(
       a.relationship.localeCompare(b.relationship) || a.target.localeCompare(b.target),
     );
 
+  // Format 4 (T-655 D10): the record's own links, in every state, from its direct rows only. Its body's and fields'
+  // links come back from its text and fields on import, so they aren't written twice.
+  const rows = store.db.prepare(
+    "SELECT relationship, written, state, target_id, scope, metadata FROM links WHERE source_id = ? AND via = 'direct'",
+  ).all(note.id) as { relationship: string; written: string; state: string; target_id: string | null; scope: string | null; metadata: string | null }[];
+  const directLinks: PortableDirectLink[] = [];
+  for (const r of rows) {
+    let metadata: Record<string, unknown> | undefined;
+    try {
+      const m = JSON.parse(r.metadata ?? "{}");
+      if (m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length > 0) metadata = m;
+    } catch {}
+    if (r.state === "external") {
+      const label = typeof metadata?.label === "string" ? (metadata.label as string) : undefined;
+      if (metadata && label !== undefined) {
+        const { label: _l, ...rest } = metadata;
+        metadata = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      directLinks.push({ relationship: r.relationship, href: r.written, ...(label ? { label } : {}), ...(metadata ? { metadata } : {}) });
+      continue;
+    }
+    let file = r.written;
+    let title: string | undefined;
+    if (r.state === "bound" && r.target_id) {
+      const target = await store.getNote(r.target_id);
+      if (target && excludeNote?.(target)) continue;
+      if (target) {
+        file = target.path ?? target.id;
+        title = computeDisplayTitle(target.content) ?? undefined;
+        if (!title && target.path) title = target.path.split("/").pop();
+      }
+    }
+    directLinks.push({ relationship: r.relationship, file, ...(title ? { title } : {}), ...(metadata ? { metadata } : {}), ...(r.scope ? { scope: r.scope } : {}) });
+  }
+
   const atts = await store.getAttachments(note.id);
   const attachments: PortableAttachmentRef[] = atts
     .map((a) => ({
@@ -1117,6 +1240,7 @@ export async function noteToPortable(
     ...(note.types && note.types.length > 0 ? { types: [...note.types].sort() } : {}),
     ...(note.tags && note.tags.length > 0 ? { tags: [...note.tags].sort() } : {}),
     ...(typedLinks.length > 0 ? { links: typedLinks } : {}),
+    ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     created_at: note.createdAt,
     ...(note.updatedAt ? { updated_at: note.updatedAt } : {}),
@@ -1548,8 +1672,8 @@ export async function exportVault(
   opts: ExportEngineOptions = {},
 ): Promise<ExportStats> {
   const format: ExportFormat = opts.format ?? EXPORT_FORMAT_VERSION;
-  if (format !== 1 && format !== 2 && format !== 3) {
-    throw new Error(`export format ${String(format)} is not one this program writes (1, 2, or 3)`);
+  if (format !== 1 && format !== 2 && format !== 3 && format !== 4) {
+    throw new Error(`export format ${String(format)} is not one this program writes (1, 2, 3 or 4)`);
   }
   if (format === 2 && opts.since) {
     throw new Error("export format 2 is a whole vault export: a moved record's old file would stay behind, so --since is not offered");
@@ -1564,6 +1688,7 @@ export async function exportVault(
   const vaultMeta: PortableVaultMeta = {
     export_format_version: format,
     exported_at: opts.exportedAt ?? new Date().toISOString(),
+    ...(format >= 4 ? { vault_id: vaultId(store.db) } : {}),
     ...(opts.vaultName ? { name: opts.vaultName } : {}),
     ...(opts.vaultDescription ? { description: opts.vaultDescription } : {}),
   };
@@ -1623,25 +1748,25 @@ export async function exportVault(
   for (const tag of tagRecords) {
     if (isBuiltinType(tag.tag) || tag.origin === "builtin") {
       const added = builtinUserFields.get(tag.tag);
-      if (added) definitions.push({ name: tag.tag, dir: format === 3 ? "types" : "schemas", doc: { name: tag.tag, fields: added } });
+      if (added) definitions.push({ name: tag.tag, dir: format >= 3 ? "types" : "schemas", doc: { name: tag.tag, fields: added } });
       continue;
     }
-    if (format !== 3 && !writesSchemaSidecar(tag, recordedTypes)) continue;
+    if (format < 3 && !writesSchemaSidecar(tag, recordedTypes)) continue;
     const doc: Record<string, unknown> = { name: tag.tag };
     if (tag.description !== undefined) doc.description = tag.description;
     if (tag.fields !== undefined) doc.fields = tag.fields;
     if (tag.relationships !== undefined) doc.relationships = tag.relationships;
     if (tag.parent_names !== undefined && tag.parent_names.length > 0) doc.parent_names = tag.parent_names;
-    if (format === 3) {
+    if (format >= 3) {
       if (tag.hidden === true) doc.hidden = true;
     } else if (isBareType(tag, recordedTypes)) {
       doc.kind = "type";
     }
-    definitions.push({ name: tag.tag, dir: format === 3 ? "types" : "schemas", doc });
+    definitions.push({ name: tag.tag, dir: format >= 3 ? "types" : "schemas", doc });
   }
   for (const plain of listPlainTags(store.db)) {
     if (!plain.description) continue;
-    definitions.push({ name: plain.name, dir: format === 3 ? "tags" : "schemas", doc: { name: plain.name, description: plain.description } });
+    definitions.push({ name: plain.name, dir: format >= 3 ? "tags" : "schemas", doc: { name: plain.name, description: plain.description } });
   }
   // One name, one space, so names never collide; sorted so the write order (and any failure) is the same each run.
   definitions.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -3016,7 +3141,7 @@ async function importVaultReplay(
     // frontmatter parser.
     const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
     const parsedSidecar = parseFrontmatter(wrapped, noteReading, importKeyWarning(`${NOTES_META_DIR}/${name}`), { verbatimBody: format >= 2 });
-    const frontmatter = format === 3
+    const frontmatter = format >= 3
       ? decodeFrontmatterV3(parsedSidecar.frontmatter)
       : format === 2
         ? decodeFrontmatterV2(parsedSidecar.frontmatter)
@@ -3061,7 +3186,7 @@ async function importVaultReplay(
       const raw = source.readContentFile(relPath);
       // Formats 2 and 3 keep the body's bytes as written (CRLF included); format 1 has always read it line by line.
       const parsed = parseFrontmatter(raw, noteReading, importKeyWarning(`"${relPath}"`), { verbatimBody: format >= 2 });
-      frontmatter = format === 3
+      frontmatter = format >= 3
         ? decodeFrontmatterV3(parsed.frontmatter)
         : format === 2
           ? decodeFrontmatterV2(parsed.frontmatter)
@@ -3230,6 +3355,10 @@ async function importVaultReplay(
     const tags = importedTags.length > 0 ? importedTags : undefined;
     const metadata = importedMeta;
     const links = Array.isArray(frontmatter.links) ? frontmatter.links : undefined;
+    // Format 4 (T-655 D10): the record's own links are a map; Format 1–3 lists (by target id) are read as ever.
+    const directLinks = format >= 4 && !Array.isArray(frontmatter.links)
+      ? directLinksFromMap(frontmatter.links, (rel, why) => console.warn(`[import] "${relPath}": a link under "${rel}" was left out: ${why}`))
+      : [];
     let attachments = Array.isArray(frontmatter.attachments) ? frontmatter.attachments : undefined;
     // Undo the export's attachment-link rewrite, exactly where it recorded one.
     if (attachments) ({ content, attachments } = fromExportedAttachmentLinks(content, attachments, extension));
@@ -3245,6 +3374,7 @@ async function importVaultReplay(
       ...(tags && tags.length > 0 ? { tags } : {}),
       ...(metadata ? { metadata } : {}),
       ...(links ? { links: links as PortableLink[] } : {}),
+      ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
       ...(attachments ? { attachments: attachments as PortableAttachmentRef[] } : {}),
     };
 
@@ -3420,6 +3550,40 @@ async function importVaultReplay(
         continue;
       }
       await store.createLink(sourceId, link.target, link.relationship, link.metadata, { skillAuthority: "owner-below-door" });
+      stats.links_restored++;
+    }
+  }
+
+  // 4b. Format 4 (T-655 D10): a record's own links, by their words — a record's path resolves to it, a waiting link
+  // waits again — so none is skipped. Its `scope` (the narrow view it was written in) is kept only on an import into
+  // the vault the export came from (D3): another vault's keys aren't this one's.
+  const exportedVaultId = exportVaultIdOf(source);
+  // A blow-away import is a restore: the vault takes back the id it was exported with, so its links keep their scope
+  // and a re-export reads the same.
+  if (opts.blowAway && exportedVaultId && !opts.dryRun) {
+    vaultId(store.db);
+    store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
+  }
+  const sameVault = exportedVaultId !== null && exportedVaultId === vaultId(store.db);
+  for (const [sourceId, portable] of seenNotes) {
+    if (!portable.direct_links) continue;
+    for (const link of portable.direct_links) {
+      if (opts.checkpoint && ++linksSinceCheckpoint >= IMPORT_CHECKPOINT_LINKS) {
+        linksSinceCheckpoint = 0;
+        await opts.checkpoint();
+      }
+      if (opts.dryRun) {
+        stats.links_restored++;
+        continue;
+      }
+      const outcome = await store.addLink(sourceId, link.href
+        ? { href: link.href, relationship: link.relationship, metadata: link.metadata ?? null, ...(link.label ? { label: link.label } : {}) }
+        : { target: link.file ?? "", relationship: link.relationship, metadata: link.metadata ?? null }, { skillAuthority: "owner-below-door" });
+      if (link.scope && sameVault && !link.href) {
+        store.db.prepare(
+          "UPDATE links SET scope = ? WHERE source_id = ? AND via = 'direct' AND relationship = ? AND scope IS NULL AND (text_key = ? OR target_id = ?)",
+        ).run(link.scope, sourceId, link.relationship, linkTextKey(link.file ?? ""), outcome.status === "resolved" ? outcome.note_id : null);
+      }
       stats.links_restored++;
     }
   }
@@ -3633,6 +3797,17 @@ function exportScalarReading(source: ImportSource): ScalarReading {
  * exports didn't). A format this program doesn't read is refused up front, with the ones it does, rather than read
  * as if it were format 1.
  */
+/** The exporting vault's id, from a Format 4 export's `.parachute/vault.yaml` (null before Format 4). */
+function exportVaultIdOf(source: ImportSource): string | null {
+  try {
+    const text = source.readContentFile(`${SIDECAR_DIR}/vault.yaml`);
+    const id = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 function exportFormatOf(source: ImportSource): number {
   let text: string;
   try {

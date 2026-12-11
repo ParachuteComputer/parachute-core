@@ -31,7 +31,8 @@ parachute-vault export <dir> --vault <name>
 # Useful as the "since-cursor" half of a projection cadence.
 parachute-vault export <dir> --since 2026-05-12T00:00:00Z
 
-# Format 3 is the default since schema 34 (see "Format 3" below). Older layouts for older readers:
+# Format 4 is the default since schema 35 (see "Format 4" below). Older layouts for older readers:
+parachute-vault export <dir> --format 3
 parachute-vault export <dir> --format 1
 parachute-vault export <dir> --format 2   # whole-vault only
 ```
@@ -41,7 +42,7 @@ Output (per [`exportVaultToDir`](https://github.com/ParachuteComputer/parachute-
 ```
 <dir>/
   .parachute/
-    vault.yaml                # vault meta + export_format_version
+    vault.yaml                # vault meta + export_format_version (+ vault_id, format 4)
     types/<type>.yaml         # format 3: one file per user type (formats 1 and 2: schemas/<tag>.yaml)
     tags/<tag>.yaml           # format 3: one file per plain tag that has a description
     attachments/<id>/...      # binary files, keyed by export-time att.id
@@ -128,7 +129,33 @@ Exporting a vault, blowing it away, and re-importing the export reproduces byte-
 - **Attachment links in note bodies.** When the binaries are copied, a markdown note's link or embed whose target is exactly `/api/storage/<att.path>` for one of its own copied attachments (the `![name](/api/storage/...)` / `[name](/api/storage/...)` the app inserts) is written as the relative path to the copied file, for example `../../.parachute/attachments/<att-id>/<basename>` (percent-encoded), so the exported note's images and links open in a file browser or markdown previewer. That attachment's frontmatter entry records the target it wrote, as `attachments[].body_link`; import turns exactly that target back into the storage link (only a value of that shape: `../` steps, then the attachment's own sidecar path) and drops the key, so the imported body and attachment row equal the original. An attachment gets no `body_link`, and its links stay as stored, when its binary wasn't copied, when the body has no storage link to it, or when the body already holds its relative path (a link typed by hand). So a body without `body_link` entries, including every export made before this key, imports as written. Importers older than this key ignore it and keep the relative links in the body.
 - **Idempotency.** Re-export an unchanged vault → byte-identical bytes (modulo `exported_at` in `vault.yaml`, which callers wanting strict byte-equivalence can pin via the `exportedAt` API option). Clean git diffs.
 
-## Format 3 (default since schema 34)
+## Format 4 (default since schema 35)
+
+Format 3's layout, with a record's own links (the ones added with `links`, not its body's `[[...]]` or its fields')
+under `parachute.links` as a map from relationship to one value, or a list of them:
+
+```yaml
+parachute:
+  links:
+    credits:
+      link: '[[People/Ada|Ada Lovelace]]'   # the record's path (its id when it has none), then its title
+      metadata:
+        role: author
+    cites:
+      - '[[People/Later]]'                    # a link still waiting for its record: the words it was written with
+      - href: https://example.org/data        # a link out of the vault
+        label: Data
+```
+
+A value is `"[[file|Title]]"`, `{link: "[[file|Title]]", metadata?, scope?}` or `{href, label?, metadata?}`. Links in a
+body or a field are not written here: they come back from the text and the fields. On import `file` resolves as a
+link's target does; one that matches nothing waits for its record, so no link is skipped. `scope` (the narrow view a
+link was written in) is kept only when the export's `vault_id` (in `vault.yaml`) is the importing vault's; a blow-away
+import (a restore) takes the export's `vault_id`. Import reads formats 1, 2, 3 and 4 (format 3's `links` list by
+target id included). Git-history import reads format 4 as format 3 (it keeps bodies and fields). Pinned by
+`core/src/portable-md-v4.test.ts`.
+
+## Format 3 (the default at schema 34; `--format 3`)
 
 Types and tags are separate since schema 34, and the export says which is which. Each note's front matter carries
 `types:` (its types), `tags:` (plain labels only), its fields flat at the top level as in format 2, and the

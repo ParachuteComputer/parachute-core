@@ -170,7 +170,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
     ]);
   });
 
-  it("format 3 (the default) emits types, tags, the fields sorted, then the parachute: block with the record's own keys", () => {
+  it("format 3 emits types, tags, the fields sorted, then the parachute: block with the record's own keys", () => {
     const note: PortableNote = {
       id: "abc",
       path: "Inbox/x",
@@ -183,7 +183,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
       created_at: "2026-05-12T10:00:00.000Z",
       updated_at: "2026-05-12T11:00:00.000Z",
     };
-    const md = toPortableMarkdown(note);
+    const md = toPortableMarkdown(note, 3);
     const fm = md.slice(4, md.indexOf("\n---\n", 4));
     const topKeys = fm.split("\n").filter((l) => /^\w/.test(l)).map((l) => l.split(":")[0]);
     expect(topKeys).toEqual(["types", "tags", "_types", "alpha", "priority", "parachute"]);
@@ -448,7 +448,8 @@ describe("exportVaultToDir", async () => {
     expect(existsSync(join(outDir, "Inbox/world.md"))).toBe(true);
 
     const vault = readFileSync(join(outDir, SIDECAR_DIR, "vault.yaml"), "utf-8");
-    expect(vault).toContain("export_format_version: 3"); // the default since schema 34
+    expect(vault).toContain("export_format_version: 4"); // the default since schema 35
+    expect(vault).toMatch(/\nvault_id: [0-9a-f-]{36}\n/);
     expect(vault).toContain("exported_at: 2026-05-12T00:00:00.000Z");
     expect(vault).toContain("name: test");
   });
@@ -597,12 +598,17 @@ describe("exportVaultToDir", async () => {
     await store.createLink("src", "tgt", "derived-from");
 
     const outDir = join(tmpBase, "out");
-    await exportVaultToDir(store, { outDir, exportedAt: "2026-05-12T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, format: 3, exportedAt: "2026-05-12T00:00:00.000Z" });
 
     const md = readFileSync(join(outDir, "src.md"), "utf-8");
     expect(md).toContain("links:");
     expect(md).toContain("relationship: derived-from");
     expect(md).toContain("target: tgt");
+
+    // Format 4 (the default): a map from relationship to the record, as `[[file|Title]]`.
+    const out4 = join(tmpBase, "out4");
+    await exportVaultToDir(store, { outDir: out4, exportedAt: "2026-05-12T00:00:00.000Z" });
+    expect(readFileSync(join(out4, "src.md"), "utf-8")).toContain("\n  links:\n    derived-from: '[[tgt|target]]'\n");
   });
 
   it("respects --since: filters notes whose updated_at < since", async () => {

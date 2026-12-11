@@ -109,11 +109,11 @@ function yamlFrontmatter(file: string): Record<string, any> {
   return Bun.YAML.parse(raw.slice(4, end)) as Record<string, any>;
 }
 
-describe("format 3 is the default; format 1 is still written on request", () => {
-  it("writes export_format_version 3, flat fields and the parachute: block by default", async () => {
+describe("format 4 is the default; formats 1 and 3 are still written on request", () => {
+  it("writes export_format_version 4, flat fields and the parachute: block by default", async () => {
     const { store } = await fixture();
     await exportVaultToDir(store, { outDir: root, exportedAt: "2026-11-12T00:00:00.000Z" });
-    expect(readFileSync(join(root, ".parachute", "vault.yaml"), "utf8")).toContain("export_format_version: 3");
+    expect(readFileSync(join(root, ".parachute", "vault.yaml"), "utf8")).toContain("export_format_version: 4");
     const reserved = readFileSync(join(root, "Fake", "reserved.md"), "utf8");
     // Flat: the record's own keys sit under `parachute:`; a top-level `metadata:` here is the person's own field.
     expect(reserved.startsWith("---\ntags:\n  - plain\n")).toBe(true);
@@ -269,9 +269,9 @@ describe("importer and exporter guards", () => {
   it("refuses a format it does not know, naming the versions it reads", async () => {
     const { store } = await fixture();
     await exportVaultToDir(store, { outDir: root, format: 2, exportedAt: "2026-11-12T00:00:00.000Z" });
-    writeFileSync(join(root, ".parachute", "vault.yaml"), "export_format_version: 4\nexported_at: 2026-11-12T00:00:00.000Z\n");
+    writeFileSync(join(root, ".parachute", "vault.yaml"), "export_format_version: 5\nexported_at: 2026-11-12T00:00:00.000Z\n");
     const copy = new SqliteStore(new Database(":memory:"));
-    await expect(importPortableVault(copy, { inDir: root })).rejects.toThrow(/format 4.*reads 1, 2 and 3/);
+    await expect(importPortableVault(copy, { inDir: root })).rejects.toThrow(/format 5.*reads 1, 2, 3 and 4/);
   });
 
   it("an incremental export is not offered in format 2", async () => {

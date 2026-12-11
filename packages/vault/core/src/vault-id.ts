@@ -1,0 +1,12 @@
+/**
+ * The vault's own id (T-655 Phase 2, D3): a random id made the first time anything asks, kept in `vault_meta`. A
+ * Format 4 export carries it, so an import can tell whether it is going back into the vault it came from: only then
+ * do its links keep `scope` (the narrow view they were written in), which names that vault's own keys' types.
+ */
+import type { Database } from "bun:sqlite";
+
+export function vaultId(db: Database): string {
+  db.exec("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  db.prepare("INSERT OR IGNORE INTO vault_meta (key, value) VALUES ('vault_id', ?)").run(crypto.randomUUID());
+  return (db.prepare("SELECT value FROM vault_meta WHERE key = 'vault_id'").get() as { value: string }).value;
+}
