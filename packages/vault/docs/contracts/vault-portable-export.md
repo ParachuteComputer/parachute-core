@@ -65,7 +65,7 @@ parachute-vault import <dir> --blow-away --yes   # same; skip the confirm prompt
 every record: settings, applet settings, pointers, receipts and held records (`parachute/held`, a record set aside
 until repaired) included. Into a vault that has records, a merge brings held records and every shell record
 (settings, applet settings, pointers, receipts) the vault has none of; where the vault has its own (the same record,
-a second settings singleton, a path it holds) it keeps its own, unless `--include-shell`. Carried Allows
+a second settings singleton, a path it holds in any case) it keeps its own, unless `--include-shell`. Carried Allows
 (`parachute/allowed`) are never imported. Each record left out is in the stats' `skipped_builtins` (`path`, `kind`,
 `reason`; a `--dry-run` lists them too), and the CLI summary lists it; each record set aside as held is in
 `held_records` and listed too. Only records the vault had before the import count as its own. A format

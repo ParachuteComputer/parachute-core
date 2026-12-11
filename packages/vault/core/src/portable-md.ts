@@ -3498,6 +3498,22 @@ async function importVaultReplay(
     // dry-run count (so a dry run lists it too), and reported. A clash with a record this import wrote is not the
     // vault's own: it is written as before (a built-in clash held; a path clash caught below).
     if (keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
+      // Another record of this export at the same path would make the write fail (a path the import itself took),
+      // in a real run only; found here, a dry run lists it too.
+      const samePath = normalizePath(path);
+      const twin = samePath
+        ? [...seenNotes.values()].find((n) => n.extension === extension && normalizePath(n.path) === samePath)
+        : undefined;
+      if (twin) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `another record of this export (${twin.id}) is at the same path; left out`,
+        });
+        continue;
+      }
       const own = vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes);
       if (own) {
         stats.skipped_builtins?.push({
@@ -3581,14 +3597,14 @@ async function importVaultReplay(
     } catch (err: any) {
       // A shell record whose path is taken after all (by a record this import wrote, or one the check above couldn't
       // see): on a merge into a vault with records it is left out and reported, never aborting the import (T-700 F5).
-      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1) {
+      if (err && err.code === "PATH_CONFLICT" && keepOwnShell && shellDef && nonHeldBuiltins.length === 1 && !(types ?? []).includes("parachute/held")) {
         seenNotes.delete(id);
         stats.skipped_builtins?.push({
           id,
           path,
           kind: shellDef.type,
           types: importedTypes,
-          reason: `${err.message || String(err)}; left out (import with include-shell, or blow-away, to replace it)`,
+          reason: `${err.message || String(err)}; left out`,
         });
         continue;
       }
@@ -3933,10 +3949,11 @@ function vaultOwnShellClash(
 ): string | null {
   const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id));
   if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
-  // As the store stores and checks it: the normalized path, case and all, with the extension (idx_notes_path_ext_unique).
+  // The normalized path, as the store stores it, in any case: every path lookup (getNoteByPath, wikilinks, if_exists)
+  // folds case, so a second record at a case-twin of the vault's path would make those lookups ambiguous.
   const path = normalizePath(rec.path);
   if (path) {
-    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? AND extension = ?").all(path, rec.extension) as { id: string; path: string | null }[]);
+    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? COLLATE NOCASE AND extension = ?").all(path, rec.extension) as { id: string; path: string | null }[]);
     if (holder) return `the vault's record ${holder.id} already holds the path "${holder.path}"`;
   }
   const ofType = (extra = "", ...args: SQLQueryBindings[]) =>
