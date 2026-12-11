@@ -503,7 +503,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     }
 
     const url = new URL(req.url);
-    // Same query rejects as the SSE route (byte-identical 400 body).
+    // Same query rejects as the SSE route (byte-identical 400 body), plus a bad `snapshot`, which only this route takes.
     const validated = validateWsSubscribeQuery(url);
     if ("error" in validated) return { kind: "response", response: validated.error };
 

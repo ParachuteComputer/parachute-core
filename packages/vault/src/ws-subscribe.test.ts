@@ -831,7 +831,7 @@ describe("WS live-query — snapshot=none skips the snapshot (T-700 F11)", () =>
   it("refuses any other snapshot value at upgrade with 400 invalid_query naming snapshot", async () => {
     const { server } = makeServer();
     for (const v of ["true", "None", ""]) {
-      const res = await fetch(`http://localhost:${server.port}/vault/${VAULT}/api/subscribe?snapshot=${v}`, {
+      const res = await fetch(`http://localhost:${server.port}/vault/${VAULT}/api/subscribe?snapshot=${encodeURIComponent(v)}`, {
         headers: { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "13" },
       });
       expect(res.status).toBe(400);
