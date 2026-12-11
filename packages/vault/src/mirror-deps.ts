@@ -55,7 +55,7 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
       // walk per dimension; cheap on typical vaults.
       const allNotes = await store.queryNotes({ limit: 1_000_000, sort: "asc" });
       const validNoteIds = new Set(allNotes.map((n) => n.id));
-      // The mirror exports in the default format (3): every type the vault defines gets `.parachute/types/<name>.yaml`
+      // The mirror exports in the default format (4; definitions as in 3): every type the vault defines gets `.parachute/types/<name>.yaml`
       // (a built-in only when a person added fields to it), and a plain tag with a description gets
       // `.parachute/tags/<name>.yaml`. The keep-lists name exactly those, or every mirror run would write a sidecar and
       // then prune it. A type whose definition was deleted has no row left, so its stale sidecar still goes.

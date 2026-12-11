@@ -7,7 +7,7 @@
 //   - it serves the home: 0.8's key still reads, the tag with fields is a type (the vault's own types since schema
 //     34, T-643), `keys list` names 0.8's key;
 //   - `upgrade --rollback` refuses while anything holds the data (exit 7). Stopped, it is not code-only any more:
-//     0.9's step moves the vault's schema number (32 → 34), and an older engine refuses a migrated vault (T-643 spec
+//     0.9's step moves the vault's schema number (32 → 35), and an older engine refuses a migrated vault (T-643 spec
 //     §8.4: "This ends 'going back to 0.9.0 is code-only' … Backup first; restore is the way back"). So it refuses
 //     (exit 1), names --restore and changes nothing; 0.8, started on the migrated home anyway, refuses it (exit 6)
 //     and changes nothing;
@@ -384,9 +384,9 @@ describe("lifecycle/upgrade", () => {
   test("0.9 serves the 0.8 home: 0.8's key reads, a tag with fields is a type, 0.9 writes; rollback waits for it to stop", async () => {
     const box = await serve(info.bin, "0.9 serve");
     try {
-      // 0.9 moved the vault 0.8 made to schema 34 (T-643): the tag with fields is in the vault's own types now, and
+      // 0.9 moved the vault 0.8 made to schema 35 (T-643, T-655): the tag with fields is in the vault's own types now, and
       // every note 0.8 wrote is there.
-      expect(schemaOf(vaultDb())).toBe(34);
+      expect(schemaOf(vaultDb())).toBe(35);
       const db = new Database(vaultDb(), { readonly: true });
       expect(db.query("SELECT name FROM types WHERE name = 'project'").get()).toEqual({ name: "project" });
       db.close();
@@ -405,7 +405,7 @@ describe("lifecycle/upgrade", () => {
   }, 180_000);
 
   test("rollback is not code-only once 0.9 moved a schema number: refused with --restore named, nothing changes; 0.8 refuses the migrated home itself", async () => {
-    // T-643 spec §8.4: schema 32 → 34, and an older engine refuses a migrated vault. Before schema 34 this rollback
+    // T-643 spec §8.4: schema 32 → 35 (T-655), and an older engine refuses a migrated vault. Before schema 34 this rollback
     // was code-only (0.8 → 0.9 moved no schema number); now the backup is the way back.
     const before = footprint(m.home);
     const r = await core(["upgrade", "--rollback", "--json"]);
@@ -422,7 +422,7 @@ describe("lifecycle/upgrade", () => {
     const box = m.spawn([prevBin, "serve"], { env: serveEnv });
     const stopped = await until(() => box.proc.exitCode !== null, 30_000, 100);
     if (!stopped) await box.stop("SIGKILL", 2000);
-    must(stopped, `0.8's serve kept running on a schema 34 home:\n${box.log().slice(-1200)}`);
+    must(stopped, `0.8's serve kept running on a schema 35 home:\n${box.log().slice(-1200)}`);
     expect(box.proc.exitCode).toBe(6);
     expect(footprint(m.home)).toEqual(before);
   }, 120_000);
@@ -440,7 +440,7 @@ describe("lifecycle/upgrade", () => {
     expect(exportedRows(out.exported_to).find((n) => n.id === ids.nine)?.content).toBe("Written under 0.9 with a key made by keys new.");
     // The vault is the backup's again, at the schema 0.8 opens.
     expect(schemaOf(vaultDb())).toBe(schemaOf(join(backup, "home", "vault", "data", vault, "vault.db")));
-    expect(schemaOf(vaultDb())).toBeLessThan(34);
+    expect(schemaOf(vaultDb())).toBeLessThan(35);
 
     const box = await serve(prevBin, "0.8 serve on the restored home");
     try {
@@ -481,7 +481,7 @@ describe("lifecycle/upgrade", () => {
     } finally {
       await back.stop();
     }
-    expect(schemaOf(vaultDb())).toBe(34); // and opening it took the vault to schema 34 again
+    expect(schemaOf(vaultDb())).toBe(35); // and opening it took the vault to schema 35 again
   }, 300_000);
 
   test("rollback --restore from the second step: notes changed since the backup are exported, the backup's databases go back, and 0.8 serves them", async () => {

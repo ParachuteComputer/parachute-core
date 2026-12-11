@@ -8,7 +8,7 @@
 //   - the unit's next start runs 0.9, which backs up first and records the exact version it came from;
 //   - `upgrade --rollback` marks the home and points the links back at 0.8's copy: after a restart the unit runs
 //     0.8. Code-only is refused (exit 1, nothing changed, the links stay): 0.9's step moved the vault's schema
-//     number (32 → 34, T-643 spec §8.4: "restore is the way back"), so it is `--rollback --restore`, which exports
+//     number (32 → 35, T-643 spec §8.4: "restore is the way back"), so it is `--rollback --restore`, which exports
 //     every record 0.9 wrote or changed and puts the backup back; 0.8 serves the backup's records;
 //   - 0.9 then leaves the home alone (exit 7, nothing opened or changed): a command, and the server a unit still
 //     pointing at 0.9 would start. Before this, such a unit moved the home forward again at its next restart;
@@ -170,7 +170,7 @@ describe("lifecycle/upgrade through the service unit", () => {
   }, 240_000);
 
   test("upgrade --rollback --restore points the unit's links back: after a restart the unit runs 0.8 and serves the backup, and what 0.9 wrote is in the export", async () => {
-    // Code-only is refused: 0.8 can't open the vault 0.9 moved to schema 34. Nothing changes, the links stay on 0.9.
+    // Code-only is refused: 0.8 can't open the vault 0.9 moved to schema 35. Nothing changes, the links stay on 0.9.
     const before = { files: Object.fromEntries(fileHashes(m.home)), backups: backups() };
     const codeOnly = await linked(["upgrade", "--rollback", "--json"]);
     expect(codeOnly.code).toBe(1);

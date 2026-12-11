@@ -2059,8 +2059,10 @@ function notesWithTagsAndLinks(path: string): any[] {
     if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'record_types'").get()) {
       for (const t of db.query("SELECT note_id, type_name FROM record_types ORDER BY note_id, type_name").all() as any[]) types.set(t.note_id, [...(types.get(t.note_id) ?? []), t.type_name]);
     }
+    // Links that reach a record. Since schema 35 `links` also keeps the ones that don't (target_id NULL), and a link
+    // written both in the text and by `links.add` is two rows: one entry each, as before.
     const links = new Map<string, { target_id: string; relationship: string }[]>();
-    for (const l of db.query("SELECT source_id, target_id, relationship FROM links ORDER BY source_id, target_id, relationship").all() as any[]) {
+    for (const l of db.query("SELECT DISTINCT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL ORDER BY source_id, target_id, relationship").all() as any[]) {
       links.set(l.source_id, [...(links.get(l.source_id) ?? []), { target_id: l.target_id, relationship: l.relationship }]);
     }
     return notes.map((r) => ({ ...r, tags: tags.get(r.id) ?? [], ...(types.has(r.id) ? { types: types.get(r.id) } : {}), links: links.get(r.id) ?? [] }));

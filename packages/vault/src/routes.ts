@@ -97,8 +97,6 @@ import {
   buildNoteVisibility,
   doctorNoteTagsPredicate,
   doctorScopeWithSkillsPin,
-  filterHydratedLinksByTagScope,
-  filterHydratedLinksByVisibility,
   filterNotesByTagScope,
   filterNotesByVisibility,
   noteVisibleWithSkillsPin,
@@ -184,6 +182,50 @@ function linkEntriesRefusal(links: unknown, field: string, index?: number): Resp
     }
   }
   return null;
+}
+
+/**
+ * D6 (T-655 Phase 2): a 422 for the first added link that names a field of the record (the link lives in the field;
+ * the refusal gives the call that writes it), or null. Same check and words as MCP (core link-writes.ts).
+ */
+function fieldLinkRefusal(db: Database, noteId: string | null, tags: string[], links: unknown, field: string, tagScope: TagScopeCtx, index?: number): Response | null {
+  if (!Array.isArray(links)) return null;
+  const seen = tagScope.raw === null ? undefined : (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw);
+  const problem = fieldLinkProblem(db, noteId, tags.map(stripTagHash), links, field, seen);
+  if (!problem) return null;
+  return json({ error: problem.message, error_type: "link_is_field", field: problem.field, hint: problem.hint, ...(index === undefined ? {} : { index }) }, 422);
+}
+
+/** T-655 D5/D11: the view a reply's links are read in: far ends the caller can see, and only types it can see. */
+function linkViewFor(db: Database, tagScope: TagScopeCtx): LinkReadView {
+  const visible = ambiguityVisibilityFor(db, tagScope);
+  return {
+    ...(visible ? { visible } : {}),
+    ...(tagScope.raw !== null ? { typeSeen: (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw) } : {}),
+  };
+}
+
+/** `?include_links=` as given: `true`, or an object as JSON (D12). A bad one is a 400 naming the forms. */
+function includeLinksQuery(url: URL): ReturnType<typeof parseIncludeLinks> {
+  return parseIncludeLinks(parseQuery(url, "include_links"));
+}
+
+function includeLinksRefusal(form: ReturnType<typeof parseIncludeLinks>): Response | null {
+  if (form.form !== "error") return null;
+  return json({ error: form.message, error_type: "invalid_query", field: "include_links", hint: 'include_links=true, or include_links={"direction":"in","limit":20}' }, 400);
+}
+
+/** D4: `links.point` is `[{words, target}]`. */
+function linkPointRefusal(point: unknown): Response | null {
+  if (point === undefined || point === null) return null;
+  const ok = Array.isArray(point) && point.every((p) => p && typeof p === "object" && typeof p.words === "string" && p.words.trim() !== "" && typeof p.target === "string" && p.target.trim() !== "");
+  if (ok) return null;
+  return json({
+    error: "`links.point` must be an array of {words, target}: the words of a [[link]] in the body, and the record they mean.",
+    error_type: "invalid_link",
+    field: "links.point",
+    hint: '[{"words": "Ada", "target": "People/Ada Lovelace"}]',
+  }, 422);
 }
 
 /**
@@ -314,6 +356,9 @@ import {
   type TypeChange,
   type TypeRefusal,
 } from "../core/src/type-write.ts";
+import { linkScopeName } from "./link-scope.ts";
+import { groupedLinks, linksForRecord, listPageLinks, parseIncludeLinks, type LinkReadView } from "../core/src/link-reads.ts";
+import { planLinkEdits, fieldLinkProblem, unpointedWarning, type LinkRemoveItem, type LinkPointItem, type LinkEditPlan } from "../core/src/link-writes.ts";
 
 // Re-export `assetsDir` (now defined in config.ts) so the existing callers
 // that import it from this module — mirror-deps, mirror-routes, server,
@@ -1332,9 +1377,10 @@ function parseSearchModeParam(url: URL): { mode?: SearchMode; error?: Response }
  * Unscoped: no option, unchanged. The same predicate goes to
  * `resolveOrQueueLink`/`getContentWikilinkWarnings` on every write path.
  */
-function linkOptFor(db: Database, tagScope: TagScopeCtx): { linkVisible?: (noteId: string) => boolean } {
+function linkOptFor(db: Database, tagScope: TagScopeCtx): { linkVisible?: (noteId: string) => boolean; linkScope?: string | null } {
   const linkVisible = ambiguityVisibilityFor(db, tagScope);
-  return linkVisible ? { linkVisible } : {};
+  // T-655 Phase 2 (D1): the rows this writer makes carry its view by name, so they heal only onto what it can see.
+  return linkVisible ? { linkVisible, linkScope: linkScopeName(tagScope.raw, tagScope.skillsPin) } : {};
 }
 
 function typeWriteRefusal(problem: TypeRefusal): Response {
@@ -1470,9 +1516,8 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // (vault#555) — see core/src/types.ts QueryOpts.hasBrokenLinks.
     // vault#239: for a TAG-SCOPED reader NEITHER polarity is safe to push
     // into SQL — a note can be broken in that reader's sub-vault while
-    // carrying no `unresolved_wikilinks` row at all (its target's only
-    // candidates are invisible, so the row sits in `ambiguous_wikilinks`
-    // instead). Both are lifted here and re-decided per note by
+    // carrying no `missing` link row at all (its target's only
+    // candidates are invisible, so the row is `ambiguous` instead). Both are lifted here and re-decided per note by
     // `narrowByVisibleBrokenness`. Identity for an unscoped reader.
     hasBrokenLinks: sqlHasBrokenLinks(
       parseBoolOrUndef(parseQuery(url, "has_broken_links")),
@@ -1488,6 +1533,8 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
       parseBoolOrUndef(parseQuery(url, "has_ambiguous_links")),
       hasVisibilityFilter,
     ),
+    // T-655 Phase 2: notes linking out to this URI (exact, as written).
+    ...(parseQuery(url, "href") !== null ? { linksOutTo: parseQuery(url, "href")! } : {}),
     path: parseQuery(url, "path") ?? undefined,
     pathPrefix: parseQuery(url, "path_prefix") ?? undefined,
     excludePathPrefix: parseQueryList(url, "exclude_path_prefix"),
@@ -1881,17 +1928,12 @@ async function handleNotesInner(
         // document it would have received unpaged.
         if (contentRange.range && includeContent) applyContentRange(result, contentRange.range);
         result = filterMetadata(result, parseIncludeMetadata(url));
-        if (parseBool(parseQuery(url, "include_links"), false)) {
-          // Tag-scope: drop links whose neighbor is out of scope so the
-          // hydrated sourceNote/targetNote summaries can't leak out-of-scope
-          // ids/paths/tags. No-op for unscoped tokens.
-          result.links = filterHydratedLinksByVisibility(
-            db,
-            linkOps.getLinksHydrated(db, note.id),
-            tagScope.allowed,
-            tagScope.raw,
-            tagScope.skillsPin,
-          );
+        {
+          // T-655 D11/D12: grouped, or one slice, read in the caller's view (a far end it can't see isn't there).
+          const form = includeLinksQuery(url);
+          const refused = includeLinksRefusal(form);
+          if (refused) return refused;
+          if (form.form !== "none") result.links = linksForRecord(db, note.id, form, linkViewFor(db, tagScope));
         }
         if (parseBool(parseQuery(url, "include_broken_links"), false)) {
           // No tag-scope filtering needed (unlike include_links above): a
@@ -2646,7 +2688,10 @@ async function handleNotesInner(
       const includeContent = parseBool(parseQuery(url, "include_content"), false);
       const contentRange = parseContentRangeQuery(url, includeContent);
       if (contentRange.error) return contentRange.error;
-      const includeLinks = parseBool(parseQuery(url, "include_links"), false);
+      const includeLinksForm = includeLinksQuery(url);
+      const includeLinksRefused = includeLinksRefusal(includeLinksForm);
+      if (includeLinksRefused) return includeLinksRefused;
+      const includeLinks = includeLinksForm.form !== "none";
       const includeBrokenLinks = parseBool(parseQuery(url, "include_broken_links"), false);
       const includeAmbiguousLinks = parseBool(parseQuery(url, "include_ambiguous_links"), false);
       const includeAttachments = parseBool(parseQuery(url, "include_attachments"), false);
@@ -2761,9 +2806,14 @@ async function handleNotesInner(
         // Whole-page link hydration in a constant number of queries — the
         // per-note variant cost (1 link query + 1 summary query + N tag
         // queries) × page size. 2026-06-10 perf measurements.
-        const linksByNote = includeLinks
-          ? linkOps.getLinksHydratedForNotes(db, output.map((n: any) => n.id))
-          : null;
+        // T-655 D12: on a list page, `true` gives each record up to 5 links each way, without counts.
+        const pageIds = output.map((n: any) => n.id as string);
+        const pageView = linkViewFor(db, tagScope);
+        const linksByNote: Map<string, unknown> | null = !includeLinks
+          ? null
+          : includeLinksForm.form === "grouped"
+            ? listPageLinks(db, pageIds, pageView)
+            : new Map(pageIds.map((id: string) => [id, linksForRecord(db, id, includeLinksForm, pageView)]));
         // Same batched-per-page shape as links (vault#555). No tag-scope
         // filtering needed — a broken-link `target` never resolved to a
         // note, so there's no neighbor identity to leak.
@@ -2777,16 +2827,7 @@ async function handleNotesInner(
         const enrichedOut: any[] = [];
         for (const n of output) {
           const enriched: any = { ...n };
-          if (linksByNote) {
-            // Tag-scope: strip out-of-scope-neighbor links (no-op unscoped).
-            enriched.links = filterHydratedLinksByVisibility(
-              db,
-              linksByNote.get(n.id) ?? [],
-              tagScope.allowed,
-              tagScope.raw,
-              tagScope.skillsPin,
-            );
-          }
+          if (linksByNote) enriched.links = linksByNote.get(n.id) ?? { out: [], in: [] };
           if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
           if (ambiguousLinksByNote) enriched.ambiguous_links = ambiguousLinksByNote.get(n.id) ?? [];
           if (includeAttachments) enriched.attachments = await store.getAttachments(n.id);
@@ -2856,7 +2897,8 @@ async function handleNotesInner(
 
       // T-655 B1, B5: refuse a link the vault won't add before anything is written.
       for (let i = 0; i < items.length; i++) {
-        const refused = linkEntriesRefusal(items[i].links, "links", body.notes === undefined ? undefined : i);
+        const refused = linkEntriesRefusal(items[i].links, "links", body.notes === undefined ? undefined : i)
+          ?? fieldLinkRefusal(db, null, [...(items[i].tags ?? []), ...(items[i].types ?? [])].filter((t: unknown): t is string => typeof t === "string"), items[i].links, "links", tagScope, body.notes === undefined ? undefined : i);
         if (refused) return refused;
       }
 
@@ -3153,13 +3195,11 @@ async function handleNotesInner(
         // surfaces a distinct `ambiguous_link` warning instead. Never silent.
         for (const { sourceId, links } of pendingLinks) {
           for (const link of links) {
-            const outcome = resolveOrQueueLink(db, sourceId, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
-            if (outcome.status === "resolved") {
-              await store.createLink(sourceId, outcome.note_id, link.relationship, link.metadata ?? undefined);
-            } else if (outcome.status === "ambiguous") {
-              pushLinkWarning(sourceId, ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
-            } else {
-              pushLinkWarning(sourceId, unresolvedLinkWarning(link.target, link.relationship));
+            const outcome = await store.addLink(sourceId, link, linkOptFor(db, tagScope));
+            if (outcome.status === "ambiguous") {
+              pushLinkWarning(sourceId, ambiguousLinkWarning(link.target!, link.relationship, outcome.candidates.length));
+            } else if (outcome.status === "queued") {
+              pushLinkWarning(sourceId, unresolvedLinkWarning(link.target!, link.relationship));
             }
           }
         }
@@ -3825,15 +3865,12 @@ async function handleNotesInner(
       }
     }
     result = filterMetadata(result, parseIncludeMetadata(url));
-    if (parseBool(parseQuery(url, "include_links"), false)) {
-      // Tag-scope: drop out-of-scope-neighbor links (no-op unscoped).
-      result.links = filterHydratedLinksByVisibility(
-        db,
-        linkOps.getLinksHydrated(db, note.id),
-        tagScope.allowed,
-        tagScope.raw,
-        tagScope.skillsPin,
-      );
+    {
+      // T-655 D11/D12: grouped, or one slice, read in the caller's view.
+      const form = includeLinksQuery(url);
+      const refused = includeLinksRefusal(form);
+      if (refused) return refused;
+      if (form.form !== "none") result.links = linksForRecord(db, note.id, form, linkViewFor(db, tagScope));
     }
     if (parseBool(parseQuery(url, "include_attachments"), false)) {
       result.attachments = await store.getAttachments(note.id);
@@ -3869,9 +3906,25 @@ async function handleNotesInner(
       if (patchIfSkillsRev !== undefined && patchHideSkills) return conflictResponse(new SkillsConflictError(patchIfSkillsRev))!;
       if (body.if_body_rev !== undefined && !isValidIfBodyRev(body.if_body_rev)) return invalidIfBodyRevResponse();
       // T-655 B1, B5: refuse a link the vault won't add before anything is written (update and if_missing create).
-      const linksRefused = linkEntriesRefusal(body.links?.add, "links.add");
+      const linksRefused = linkEntriesRefusal(body.links?.add, "links.add") ?? linkPointRefusal(body.links?.point);
       if (linksRefused) return linksRefused;
+      // D11/D12: the echo's `include_links` takes the forms a read does.
+      const echoLinksForm = includeLinksQuery(url);
+      const echoLinksRefused = includeLinksRefusal(echoLinksForm);
+      if (echoLinksRefused) return echoLinksRefused;
       const note = await resolveNote(store, idOrPath, scopeVisible);
+      if (Array.isArray(body.links?.add) && (note || body.if_missing === "create")) {
+        // D6 on the update and on the if_missing create branch alike (POST checks its creates the same way).
+        // The tags it will carry: its own plus `tags.add` less `tags.remove` on an update; on the create branch, the
+        // tags it is made with (a list or `add`). `types` aren't counted: this door doesn't apply them (the record door
+        // turns them into tags before here).
+        const tags = new Set<string>(note ? note.tags ?? [] : []);
+        const named = (v: unknown): string[] => (Array.isArray(v) && !note ? v : Array.isArray((v as any)?.add) ? (v as any).add : []).filter((t: unknown): t is string => typeof t === "string");
+        for (const t of named(body.tags)) tags.add(stripTagHash(t));
+        for (const t of (body.tags?.remove as string[] | undefined) ?? []) tags.delete(stripTagHash(t));
+        const refused = fieldLinkRefusal(db, note ? note.id : null, [...tags], body.links.add, "links.add", tagScope);
+        if (refused) return refused;
+      }
       if (!note) {
         // vault#309 — `if_missing: "create"` turns this PATCH into a
         // create using the same payload. POST /notes is the canonical
@@ -3965,13 +4018,11 @@ async function handleNotesInner(
           const createWarnings: QueryWarning[] = [];
           if (linksAdd) {
             for (const link of linksAdd) {
-              const outcome = resolveOrQueueLink(db, created.id, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
-              if (outcome.status === "resolved") {
-                await store.createLink(created.id, outcome.note_id, link.relationship, link.metadata);
-              } else if (outcome.status === "ambiguous") {
-                createWarnings.push(ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
-              } else {
-                createWarnings.push(unresolvedLinkWarning(link.target, link.relationship));
+              const outcome = await store.addLink(created.id, link, linkOptFor(db, tagScope));
+              if (outcome.status === "ambiguous") {
+                createWarnings.push(ambiguousLinkWarning(link.target!, link.relationship, outcome.candidates.length));
+              } else if (outcome.status === "queued") {
+                createWarnings.push(unresolvedLinkWarning(link.target!, link.relationship));
               }
             }
           }
@@ -3999,6 +4050,9 @@ async function handleNotesInner(
             if (vs === undefined) { const { validation_status: _d, ...rest } = validated; validated = rest; }
             else validated = { ...validated, validation_status: vs };
           }
+          // The links the caller asked for (D11/D12), read in its view, as the update branch answers.
+          if (echoLinksForm.form === "slice") validated.links = linksForRecord(db, created.id, echoLinksForm, linkViewFor(db, tagScope));
+          else if (echoLinksForm.form === "grouped" || Array.isArray(body.links?.add)) validated.links = groupedLinks(db, created.id, linkViewFor(db, tagScope));
           const includeUpsertRev = upsertRevAfter !== undefined && !patchHideSkills && (patchIfSkillsRev !== undefined || createWasSkill);
           const upsertHeaders = includeUpsertRev ? { "X-Parachute-Skills-Rev-After": upsertRevAfter } : undefined;
           const includeContentResp = body.include_content !== false;
@@ -4008,6 +4062,7 @@ async function handleNotesInner(
           if (vs !== undefined) lean.validation_status = vs;
           if (scopedCreateWarnings.length > 0) lean.warnings = scopedCreateWarnings;
           lean.created = true;
+          if (validated.links !== undefined) lean.links = validated.links;
           if (includeUpsertRev) lean.skills_rev_after = upsertRevAfter;
           return Response.json(lean, { status: 200, headers: upsertHeaders });
         }
@@ -4195,27 +4250,21 @@ async function handleNotesInner(
         }
       }
 
-      // --- Plan bracket cleanup for wikilink removals (no DB writes yet) ---
-      // The actual link deletions happen only after the core UPDATE succeeds,
-      // so a conflict leaves the note untouched.
-      const linksRemove = body.links?.remove as { target: string; relationship: string }[] | undefined;
-      const resolvedLinksToRemove: { targetId: string; relationship: string }[] = [];
-      if (linksRemove) {
-        for (const link of linksRemove) {
-          const target = resolveStructuredLinkNote(db, link.target);
-          if (!target) continue;
-          resolvedLinksToRemove.push({ targetId: target.id, relationship: link.relationship });
-          if (link.relationship === "wikilink" && target.path) {
-            // Materialize the prospective content for append/prepend callers
-            // so we don't fight the SQL-atomic path with a JS-level rewrite.
-            const current = contentOverride
-              ?? (hasAppendPrepend
-                ? (body.prepend as string ?? "") + note.content + (body.append as string ?? "")
-                : note.content);
-            const cleaned = removeWikilinkBrackets(current, target.path);
-            if (cleaned !== current) contentOverride = cleaned;
-          }
-        }
+      // --- Plan link removals and pointing (no DB writes yet) ---
+      // T-655 Phase 2: a removed link goes from wherever it lives (body brackets, field value, direct row), and
+      // `links.point` (D4) rewrites `[[words]]` as `[[path|words]]`. The rows go only after the core UPDATE succeeds,
+      // so a conflict leaves the note untouched. Same plan as MCP (core link-writes.ts).
+      const linksRemove = body.links?.remove as LinkRemoveItem[] | undefined;
+      const linksPoint = body.links?.point as LinkPointItem[] | undefined;
+      let linkPlan: LinkEditPlan | null = null;
+      if (linksRemove?.length || linksPoint?.length) {
+        const current = contentOverride
+          ?? (hasAppendPrepend
+            ? (body.prepend as string ?? "") + note.content + (body.append as string ?? "")
+            : note.content);
+        const lo = linkOptFor(db, tagScope);
+        linkPlan = planLinkEdits(db, note, { remove: linksRemove, point: linksPoint }, current, lo.linkVisible, lo.linkScope);
+        if (linkPlan.content !== undefined) contentOverride = linkPlan.content;
       }
 
       // --- Core update (runs the if_updated_at check atomically) ---
@@ -4254,6 +4303,10 @@ async function handleNotesInner(
           body.metadata as Record<string, unknown>,
           { replaceFields, schemaFields },
         );
+      }
+      if (linkPlan) {
+        const edited = linkPlan.editMetadata((updates.metadata ?? note.metadata) as Record<string, unknown> | null | undefined);
+        if (edited) updates.metadata = edited;
       }
       if (body.created_at !== undefined || body.createdAt !== undefined) {
         updates.created_at = body.created_at ?? body.createdAt;
@@ -4305,7 +4358,7 @@ async function handleNotesInner(
       // `store.updateNote` was never even called and `updated_at` never
       // moved despite a real tags/note_tags or links change.
       const hasTagMutation = (body.tags?.add?.length ?? 0) > 0 || (body.tags?.remove?.length ?? 0) > 0;
-      const hasLinkMutation = body.links?.add !== undefined || body.links?.remove !== undefined;
+      const hasLinkMutation = body.links?.add !== undefined || body.links?.remove !== undefined || body.links?.point !== undefined;
       // Content-wikilink warnings (vault#570) gate on the SAME condition
       // `store.updateNote`/`syncWikilinks` use to decide whether to re-sync
       // content wikilinks at all — a tags/links-only PATCH must not
@@ -4335,9 +4388,7 @@ async function handleNotesInner(
         }
 
         // --- Remove links (after core UPDATE; conflict would have thrown already) ---
-        for (const { targetId, relationship } of resolvedLinksToRemove) {
-          await store.deleteLink(note.id, targetId, relationship);
-        }
+        if (linkPlan) await store.removeLinkRows(note.id, linkPlan.rows, { skillAuthority: callerSkillAuthority });
 
         // Tags
         if (body.tags?.add?.length) {
@@ -4353,16 +4404,14 @@ async function handleNotesInner(
         // resolution (backfills automatically when a matching note is created
         // later); a target matching ≥2 notes is neither linked nor queued.
         // Never silently dropped.
-        const warnings: QueryWarning[] = [];
+        const warnings: QueryWarning[] = (linkPlan?.unpointed ?? []).map(unpointedWarning);
         if (body.links?.add) {
-          for (const link of body.links.add as { target: string; relationship: string; metadata?: Record<string, unknown> }[]) {
-            const outcome = resolveOrQueueLink(db, note.id, link.target, link.relationship, linkOptFor(db, tagScope).linkVisible);
-            if (outcome.status === "resolved") {
-              await store.createLink(note.id, outcome.note_id, link.relationship, link.metadata);
-            } else if (outcome.status === "ambiguous") {
-              warnings.push(ambiguousLinkWarning(link.target, link.relationship, outcome.candidates.length));
-            } else {
-              warnings.push(unresolvedLinkWarning(link.target, link.relationship));
+          for (const link of body.links.add as { target?: string; href?: string; label?: string; relationship: string; metadata?: Record<string, unknown> }[]) {
+            const outcome = await store.addLink(note.id, link, linkOptFor(db, tagScope));
+            if (outcome.status === "ambiguous") {
+              warnings.push(ambiguousLinkWarning(link.target!, link.relationship, outcome.candidates.length));
+            } else if (outcome.status === "queued") {
+              warnings.push(unresolvedLinkWarning(link.target!, link.relationship));
             }
           }
         }
@@ -4406,19 +4455,13 @@ async function handleNotesInner(
       // had just added/removed. Additive field, scoped to UPDATE: present
       // only when mutated or requested. Mirrors the GET / query-notes
       // hydration call form exactly (`linkOps.getLinksHydrated`).
-      const linkMutated = body.links?.add !== undefined || body.links?.remove !== undefined;
-      const includeLinksResp = linkMutated || parseBool(parseQuery(url, "include_links"), false);
-      if (includeLinksResp) {
-        // Tag-scope: strip out-of-scope-neighbor links from the echoed set
-        // (no-op unscoped). A write token tag-scoped to #work mustn't learn
-        // about a #personal note it happened to link to.
-        validated.links = filterHydratedLinksByVisibility(
-          db,
-          linkOps.getLinksHydrated(db, updatedNote.id),
-          tagScope.allowed,
-          tagScope.raw,
-          tagScope.skillsPin,
-        );
+      const linkMutated = body.links?.add !== undefined || body.links?.remove !== undefined || body.links?.point !== undefined;
+      if (echoLinksForm.form === "slice") {
+        validated.links = linksForRecord(db, updatedNote.id, echoLinksForm, linkViewFor(db, tagScope));
+      } else if (linkMutated || echoLinksForm.form === "grouped") {
+        // T-655 D11: the record's links, grouped, read in the writer's view: a write token tag-scoped to #work
+        // mustn't learn about a #personal note it happened to link to.
+        validated.links = groupedLinks(db, updatedNote.id, linkViewFor(db, tagScope));
       }
       const scopedLinkWarnings = narrowWriteWarnings(db, linkWarnings, tagScope);
       if (scopedLinkWarnings.length > 0) validated.warnings = scopedLinkWarnings;
@@ -4662,11 +4705,30 @@ export async function handleTags(
   if (subpath === "/merge") {
     if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     const body = (await req.json().catch(() => null)) as
-      | { sources?: unknown; target?: unknown }
+      | { sources?: unknown; target?: unknown; kind?: unknown; reverse?: unknown }
       | null;
     if (!body) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
     const sources = body.sources;
     const target = body.target;
+    // T-655 D8: `kind: "relationship"` merges link relationships (direct links), vault-wide: an admin key that isn't
+    // narrow only, as MCP's manage-types {action: "merge", kind: "relationship"}.
+    if (body.kind === "relationship") {
+      if (!Array.isArray(sources) || sources.length === 0 || !sources.every((s) => typeof s === "string" && s.length > 0)) {
+        return json({ error: "sources must be a non-empty array of relationship names", error_type: "invalid_request", field: "sources" }, 400);
+      }
+      if (typeof target !== "string" || target.length === 0) {
+        return json({ error: "target must be a non-empty string", error_type: "invalid_request", field: "target" }, 400);
+      }
+      if (writeCtx.typeWriteOnly || tagScope.raw !== null || tagScope.skillsPin) {
+        return json({ error: "Merging relationships changes links across the vault: it needs an admin key that isn't tag-scoped.", error_type: "insufficient_scope" }, 403);
+      }
+      if ([...(sources as string[]), target].some((r) => linkOps.isReservedRelationship(r))) {
+        return json({ error: "`wikilink` is reserved for [[...]] links written in a record's body; it can't be merged from or into.", error_type: "invalid_request", field: linkOps.isReservedRelationship(target) ? "target" : "sources" }, 400);
+      }
+      const merged = [];
+      for (const from of sources as string[]) merged.push(await store.mergeRelationships(from, target, body.reverse === true));
+      return json({ kind: "relationship", target, merged });
+    }
     if (!Array.isArray(sources) || !sources.every((s) => typeof s === "string" && s.length > 0)) {
       return json({ error: "sources must be a non-empty array of strings", error_type: "invalid_request", field: "sources" }, 400);
     }
@@ -5692,10 +5754,11 @@ export function handleUnresolvedWikilinks(
   const limitStr = url.searchParams.get("limit");
   const limit = limitStr ? parseInt(limitStr, 10) : 50;
   const db = store.db;
-  const result = listUnresolvedWikilinks(db, limit);
+  const narrow = tagScope.raw !== null || Boolean(tagScope.skillsPin);
+  const result = listUnresolvedWikilinks(db, limit, { narrow });
 
   // Unscoped and unpinned token → return as-is (unchanged behavior).
-  if (tagScope.raw === null && !tagScope.skillsPin) return Response.json(result);
+  if (!narrow) return Response.json(result);
 
   // Tag-scope confidentiality (security review): each unresolved row carries
   // a `source_id` (+ `source_path`) plus the raw `target_path` wikilink
@@ -5712,7 +5775,7 @@ export function handleUnresolvedWikilinks(
   const filtered = result.unresolved.filter(inScope);
 
   // vault#239: a reference whose only candidates are OUT OF SCOPE is broken
-  // in this reader's sub-vault, but its row lives in `ambiguous_wikilinks`
+  // in this reader's sub-vault, but its row stays `ambiguous`
   // until the last of those candidates is deleted. Reporting it only after
   // that deletion makes this listing a timing oracle for a cross-scope naming
   // collision — the same one `getAmbiguousLinksForNotes` narrows away on the

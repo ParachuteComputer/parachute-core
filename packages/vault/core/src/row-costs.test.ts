@@ -279,19 +279,21 @@ describe("v5 and v18 against each state of the path indexes", () => {
 });
 
 /** sha256 of SCHEMA_SQL as of SCHEMA_VERSION 32 with T-412 (idx_notes_path left out of it) and 0.9's `kind` on tags, 0.9.1's `via_kind` on revisions, 0.9.3's field values in search (notes_fts_source, notes_field_text, three-column notes_fts; its insert trigger clears a leftover field-text row). */
-const SCHEMA_SQL_HASH_AT_34 = "f294e588778d2fe7578c411a680191c189a8e289aa1f129fc69e11cf3c11335f";
+/** Schema 35 (T-655 Phase 2): one `links` table with a state per row (link-schema.ts), `note_versions.links`. */
+const SCHEMA_SQL_HASH_AT_35 = "a13a913858b5205a5b29b8a40e84eab4c34d73632bd7a648e95eb47ee46987e3";
 
 /** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
-const INIT_SCHEMA_HASH_AT_34 = "dcf06357d8be440adb632c7763f3f51f0bee1a7f5539e44557c7df9fa61f97b0";
+/** Schema 35 (T-655 Phase 2): migrateToV35 after migrateToV34. */
+const INIT_SCHEMA_HASH_AT_35 = "bc7ebc0ac2f88f3ce060e9d3a69d6711fa1cbd1aa7435ca19d7c3f5c2b0fddd8";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a
   // change to SCHEMA_SQL that doesn't bump SCHEMA_VERSION would reach only new vaults, silently. If this fails: bump
   // SCHEMA_VERSION (and give the change a migration), or, for something an older engine must still open with no
   // bump, add its own check to initSchema's fast path as ensurePathNocaseIndex did. Then update the hash.
-  test("SCHEMA_SQL is the one SCHEMA_VERSION 34 was stamped with", () => {
+  test("SCHEMA_SQL is the one SCHEMA_VERSION 35 was stamped with", () => {
     const hash = new Bun.CryptoHasher("sha256").update(SCHEMA_SQL).digest("hex");
-    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 34, hash: SCHEMA_SQL_HASH_AT_34 });
+    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 35, hash: SCHEMA_SQL_HASH_AT_35 });
   });
 
   // The same promise for the steps initSchema runs: a migration or every-open step added without a bump (as
@@ -299,10 +301,10 @@ describe("the fast path's promise", () => {
   // out of the hash; any change to the calls or to the fast path's condition (unnumberedStepsDone) shows here. If
   // this fails for a new un-numbered step: give it its check in unnumberedStepsDone and a test like "a vault 0.8
   // opened last" above, then update the hash.
-  test("initSchema's steps are the ones SCHEMA_VERSION 34 was stamped with", () => {
+  test("initSchema's steps are the ones SCHEMA_VERSION 35 was stamped with", () => {
     const code = (initSchema.toString() + unnumberedStepsDone.toString()).replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ");
     const hash = new Bun.CryptoHasher("sha256").update(code).digest("hex");
-    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 34, hash: INIT_SCHEMA_HASH_AT_34 });
+    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 35, hash: INIT_SCHEMA_HASH_AT_35 });
   });
 });
 

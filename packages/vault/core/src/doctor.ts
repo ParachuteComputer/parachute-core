@@ -83,6 +83,7 @@ import { tagKinds, typeKindReport } from "./tag-kind.js";
 import { pathTitle } from "./paths.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
+import { isScopeFrozen } from "./wikilinks.js";
 
 /**
  * Stream rows via `stmt.iterate()` when the SQLite driver supports it (bun:sqlite),
@@ -151,7 +152,8 @@ export type DoctorFindingType =
   | "declared_reference_gap"
   | "near_names"
   | "indexed_field_limit"
-  | "record_fails_type";
+  | "record_fails_type"
+  | "frozen_links";
 
 export type DoctorSeverity = "error" | "warning" | "info";
 
@@ -414,7 +416,8 @@ export function runDoctorScan(db: Database, opts?: DoctorScanOpts): DoctorReport
     ...(allowedTags === null ? scanTagsUsedLikeTypes(db) : []),
     ...buildMixedTypeFieldFindings(noteScan.fieldStats, indexedFields, tags.declared, allowedTags),
     ...buildReferenceGapFindings(noteScan, tags.declared, scope.noteTypes, allowedTags),
-    ...buildNearNameFindings(noteScan.fieldStats, tags.declared, tags.allowedTypeNames, scope.tagCounts),
+    ...buildNearNameFindings(noteScan.fieldStats, tags.declared, tags.allowedTypeNames, scope.tagCounts, allowedTags === null ? relationshipUse(db) : []),
+    ...(allowedTags === null ? scanFrozenLinks(db) : []),
     ...(indexedCount !== null ? scanIndexedFieldLimit(db, indexedCount) : []),
     ...scanRecordFailsType(db, allowedTags),
   ];
@@ -1264,6 +1267,31 @@ const MAX_NEAR_NAMES = 25;
  * in O(M * L) time via 1-edit-distance bucketing (exact match + single-char deletion
  * + same-length single-position wildcard) instead of O(M^2 * L^2) pairwise Levenshtein.
  */
+/** The relationships of links added to records directly (a field's links are its field's name), with their use. */
+function relationshipUse(db: Database): { name: string; c: number }[] {
+  return (db.prepare("SELECT relationship AS name, COUNT(*) AS c FROM links WHERE via = 'direct' GROUP BY relationship").all() as { name: string; c: number }[]);
+}
+
+/**
+ * T-655 D1: links a narrow key wrote that wait for a record (missing, orphaned) but can't heal any more, because the
+ * door can no longer place the view they were written in (its key's types are gone, or another door wrote them).
+ * Never a link out (`external`): it isn't waiting for anything. Unscoped passes only: a row's view is the vault's.
+ */
+function scanFrozenLinks(db: Database): DoctorFinding[] {
+  const rows = db.prepare(
+    "SELECT scope, COUNT(*) AS n FROM links WHERE scope IS NOT NULL AND state IN ('missing', 'orphaned', 'ambiguous') GROUP BY scope",
+  ).all() as { scope: string; n: number }[];
+  const frozen = rows.filter((r) => isScopeFrozen(db, r.scope)).reduce((n, r) => n + r.n, 0);
+  if (frozen === 0) return [];
+  return [{
+    type: "frozen_links",
+    severity: "info",
+    subject: `${plural(frozen, "link")} that can't heal`,
+    detail: `${plural(frozen, "link")} written by a narrow key wait for a record, but the vault can no longer tell what that key could see (its types are gone), so they won't bind on their own.`,
+    remedy: "Read them with query-notes {has_broken_links: true, include_broken_links: true}; add each again from a key that can see its record (links.add), or remove it (links.remove).",
+  }];
+}
+
 function findNearNamePairs(
   list: { name: string; c: number }[],
 ): { a: { name: string; c: number }; b: { name: string; c: number } }[] {
@@ -1343,6 +1371,8 @@ function buildNearNameFindings(
   declared: Map<string, DeclaredFieldInfo[]>,
   allowedTypeNames: Set<string>,
   tagCounts: Map<string, number>,
+  /** T-655 (T-678 catch): the vault's link relationships with their use; only on an unscoped pass. */
+  relationships: { name: string; c: number }[] = [],
 ): DoctorFinding[] {
   const types = [...allowedTypeNames].map((name) => ({ name, c: tagCounts.get(name) ?? 0 }));
   const fieldUse = new Map<string, number>();
@@ -1350,8 +1380,8 @@ function buildNearNameFindings(
   for (const k of declared.keys()) if (!fieldUse.has(k)) fieldUse.set(k, 0);
   const fields = [...fieldUse.entries()].map(([name, c]) => ({ name, c }));
 
-  const pairs: { kind: "type" | "field"; a: { name: string; c: number }; b: { name: string; c: number } }[] = [];
-  for (const [kind, list] of [["type", types], ["field", fields]] as const) {
+  const pairs: { kind: "type" | "field" | "relationship"; a: { name: string; c: number }; b: { name: string; c: number } }[] = [];
+  for (const [kind, list] of [["type", types], ["field", fields], ["relationship", relationships]] as const) {
     for (const pair of findNearNamePairs(list)) {
       pairs.push({ kind, ...pair });
     }
@@ -1361,9 +1391,11 @@ function buildNearNameFindings(
     type: "near_names" as const,
     severity: "info" as const,
     subject: `${a.name}, ${b.name}`,
-    detail: `two ${kind} names ${a.name.toLowerCase() === b.name.toLowerCase() ? "that differ only in case" : "one letter apart"}: "${a.name}" (${plural(a.c, "record")}) and "${b.name}" (${plural(b.c, "record")}).`,
+    detail: `two ${kind} names ${a.name.toLowerCase() === b.name.toLowerCase() ? "that differ only in case" : "one letter apart"}: "${a.name}" (${plural(a.c, kind === "relationship" ? "link" : "record")}) and "${b.name}" (${plural(b.c, kind === "relationship" ? "link" : "record")}).`,
     remedy: kind === "type"
       ? `If they mean the same thing, merge them: manage-types {action: "merge", sources: ["${b.c > a.c ? a.name : b.name}"], target: "${b.c > a.c ? b.name : a.name}"}. If both are meant, nothing to do.`
+      : kind === "relationship"
+      ? `If they mean the same thing, merge them: manage-types {action: "merge", kind: "relationship", sources: ["${b.c > a.c ? a.name : b.name}"], target: "${b.c > a.c ? b.name : a.name}"}. If both are meant, nothing to do.`
       : `If they mean the same thing, move the records holding "${b.c > a.c ? a.name : b.name}" to "${b.c > a.c ? b.name : a.name}" (update each record's fields). If both are meant, nothing to do.`,
   }));
   if (pairs.length > MAX_NEAR_NAMES) {

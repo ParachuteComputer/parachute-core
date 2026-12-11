@@ -6,6 +6,7 @@ import { chunkForInClause } from "./sql-in.js";
 import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
+import { linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
 // Parser — extract [[wikilinks]] from markdown content
@@ -94,6 +95,57 @@ export function parseWikilinks(content: string): ParsedWikilink[] {
   }
 
   return results;
+}
+
+/** A link out of the vault written in a record's text (T-655 Phase 2, external links). */
+export interface ParsedExternalLink {
+  /** The URI exactly as written. */
+  uri: string;
+  /** The `[label]` of a Markdown link, when it has one. */
+  label?: string;
+  /** `![alt](uri)`: an image or other embed. */
+  embed: boolean;
+}
+
+/** A URI with a scheme. `javascript:`, `data:` and `vbscript:` are never links. */
+const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):\S+$/;
+const NEVER_LINK_SCHEMES = new Set(["javascript", "data", "vbscript"]);
+
+/** True when `s` is a URI an external link can point at (`scheme:rest`, no spaces, not a script or data URI). */
+export function isExternalUri(s: string): boolean {
+  const m = s.match(URI_SCHEME);
+  return !!m && !NEVER_LINK_SCHEMES.has(m[1]!.toLowerCase());
+}
+
+/** True when a field value is a bare `scheme://…` URI (the form an undeclared field's value links out by). */
+export function isFieldUri(v: unknown): v is string {
+  return typeof v === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/.test(v.trim()) && isExternalUri(v.trim());
+}
+
+/**
+ * Parse the external links in Markdown text: `[label](uri)`, `![alt](uri)` and `<uri>`, where the uri has a scheme.
+ * `[[...]]` is never external: brackets always mean a vault record. A relative `[label](Some/Note.md)` is not a link.
+ * Code spans and fences are skipped, as for wikilinks. Repeats of one URI are one link (the first one's label).
+ */
+export function parseExternalLinks(content: string): ParsedExternalLink[] {
+  // Wikilinks first, blanked, so `[[a]](b)`-like text never reads as a Markdown link.
+  const stripped = stripCode(content).replace(/\[\[[^\[\]\n]+?\]\]/g, (m) => " ".repeat(m.length));
+  const out = new Map<string, ParsedExternalLink>();
+  const md = /(!)?\[([^\[\]\n]*)\]\(\s*<?([^()\s<>]+)>?(?:\s+"[^"\n]*")?\s*\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = md.exec(stripped)) !== null) {
+    const uri = m[3]!;
+    if (!isExternalUri(uri) || out.has(uri)) continue;
+    const label = m[2]!.trim();
+    out.set(uri, { uri, ...(label ? { label } : {}), embed: m[1] === "!" });
+  }
+  const auto = /<([a-zA-Z][a-zA-Z0-9+.-]*:[^\s<>]+)>/g;
+  while ((m = auto.exec(stripped)) !== null) {
+    const uri = m[1]!;
+    if (!isExternalUri(uri) || out.has(uri)) continue;
+    out.set(uri, { uri, embed: false });
+  }
+  return [...out.values()];
 }
 
 /**
@@ -377,332 +429,223 @@ export function resolveWikilinkDetailed(db: Database, target: string): WikilinkR
   return { resolved: false, ambiguous: false, candidates: [] };
 }
 
-/** Entry from the unresolved_wikilinks table. */
-export interface UnresolvedWikilink {
-  source_id: string;
-  source_path?: string;
-  target_path: string;
-  /**
-   * Link relationship this pending entry will materialize as once
-   * resolved. `"wikilink"` for content-parsed `[[targets]]`; the
-   * caller's own relationship string for structured `links` forward-refs
-   * (vault#555). Always present post-migration; defaults to `"wikilink"`
-   * for rows written before the column existed.
-   */
-  relationship: string;
-}
-
-/**
- * List unresolved wikilinks across the vault.
- */
-export function listUnresolvedWikilinks(db: Database, limit = 50): { unresolved: UnresolvedWikilink[]; count: number } {
-  ensureRelationshipColumn(db);
-  let total: number;
-  let rows: { source_id: string; target_path: string; relationship: string }[];
-  try {
-    total = (db.prepare("SELECT COUNT(*) as c FROM unresolved_wikilinks").get() as { c: number }).c;
-    rows = db.prepare(
-      "SELECT source_id, target_path, relationship FROM unresolved_wikilinks ORDER BY source_id LIMIT ?",
-    ).all(limit) as { source_id: string; target_path: string; relationship: string }[];
-  } catch {
-    // Table doesn't exist yet
-    return { unresolved: [], count: 0 };
-  }
-
-  // Hydrate source paths
-  if (rows.length === 0) return { unresolved: [], count: total };
-
-  const sourceIds = [...new Set(rows.map((r) => r.source_id))];
-  // Chunk under the DO 100-bound-param cap (see sql-in.ts) — with a large
-  // `limit` this hydrates >100 source ids in one IN-list otherwise.
-  const pathRows: { id: string; path: string | null }[] = [];
-  for (const chunk of chunkForInClause(sourceIds)) {
-    const placeholders = chunk.map(() => "?").join(", ");
-    pathRows.push(...db.prepare(
-      `SELECT id, path FROM notes WHERE id IN (${placeholders})`,
-    ).all(...chunk) as { id: string; path: string | null }[]);
-  }
-  const pathMap = new Map(pathRows.map((r) => [r.id, r.path]));
-
-  const unresolved: UnresolvedWikilink[] = rows.map((r) => ({
-    source_id: r.source_id,
-    source_path: pathMap.get(r.source_id) ?? undefined,
-    target_path: r.target_path,
-    relationship: r.relationship || WIKILINK_REL,
-  }));
-
-  return { unresolved, count: total };
-}
-
-/**
- * The `ambiguous_wikilinks` rows that are BROKEN in a tag-scoped reader's own
- * sub-vault — every candidate invisible to it — shaped as
- * {@link UnresolvedWikilink} so `/unresolved-wikilinks` can report them
- * alongside the genuinely-unresolved ones (vault#239).
- *
- * Without this the admin listing is the third face of the same delete-time
- * oracle `getUnresolvedLinksForNotes` closes on the note surfaces: the row
- * only appears there once the last invisible candidate is deleted and
- * `refreshAmbiguousLinks` demotes it. Callers are expected to apply their own
- * source-note tag-scope filter afterwards, exactly as they do for the base
- * listing. Scanned under the same `limit` slice as
- * {@link listUnresolvedWikilinks}; `[]` when the table has never been created
- * (and never called at all for an unscoped reader, whose answer is the
- * persisted tables as-is).
- */
-export function listZeroVisibleAmbiguousAsUnresolved(
-  db: Database,
-  visible: (noteId: string) => boolean,
-  limit = 50,
-): UnresolvedWikilink[] {
-  let rows: { source_id: string; target_path: string; relationship: string }[];
-  try {
-    rows = db.prepare(
-      "SELECT source_id, target_path, relationship FROM ambiguous_wikilinks ORDER BY source_id LIMIT ?",
-    ).all(limit) as typeof rows;
-  } catch {
-    return []; // Table doesn't exist — nothing has ever been ambiguous here.
-  }
-  const out: UnresolvedWikilink[] = [];
-  for (const r of rows) {
-    const relationship = r.relationship || WIKILINK_REL;
-    if (visibleResolutionCount(db, r.target_path, relationship, visible) > 0) continue;
-    const note = db.prepare("SELECT path FROM notes WHERE id = ?").get(r.source_id) as { path: string | null } | null;
-    out.push({
-      source_id: r.source_id,
-      source_path: note?.path ?? undefined,
-      target_path: r.target_path,
-      relationship,
-    });
-  }
-  return out;
-}
-
-/**
- * Resolved-to-invisible content wikilinks, shaped for the scoped unresolved
- * listing (vault#714). Bounded and non-exhaustive: scan at most 2000 edges,
- * fetch content only for sources with a hidden target, and stop at limit.
- * Structured links cannot recover their original caller string from links;
- * never disclose the hidden target's stored path as a replacement.
- */
-export function listResolvedToInvisibleAsUnresolved(
-  db: Database,
-  visible: (noteId: string) => boolean,
-  limit = 50,
-): UnresolvedWikilink[] {
-  if (limit <= 0) return [];
-  const rows = db.prepare(
-    "SELECT source_id, target_id, relationship FROM links ORDER BY source_id, target_id LIMIT ?",
-  ).all(Math.min(2000, Math.max(200, limit * 20))) as { source_id: string; target_id: string; relationship: string }[];
-  const sources = new Set<string>();
-  const out: UnresolvedWikilink[] = [];
-  for (const row of rows) {
-    if (visible(row.target_id) || sources.has(row.source_id)) continue;
-    sources.add(row.source_id);
-    const note = db.prepare("SELECT path, content FROM notes WHERE id = ?").get(row.source_id) as { path: string | null; content: string } | null;
-    if (!note) continue;
-    const seen = new Set<string>();
-    for (const { target } of parseWikilinks(note.content)) {
-      if (visibleResolutionCount(db, target, WIKILINK_REL, visible) > 0) continue;
-      const key = target.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ source_id: row.source_id, source_path: note.path ?? undefined, target_path: target, relationship: WIKILINK_REL });
-      if (out.length >= limit) return out;
-    }
-  }
-  return out;
-}
-
-/** One note's dangling outbound link, as surfaced on a note read (vault#555). */
-export interface BrokenLink {
-  target: string;
-  relationship: string;
-}
-
-/**
- * Batch-fetch each note's pending `unresolved_wikilinks` rows — the
- * `include_broken_links` surfacing on `query-notes` / `GET /notes`. ONE
- * query for the whole page (mirrors `getLinksHydratedForNotes`'s batching),
- * not one per note. Returns a map with an entry (possibly `[]`) for every
- * requested id.
- *
- * `visible` (vault#239) is an OPTIONAL per-candidate-note predicate, injected
- * by the server layer for a TAG-SCOPED reader — the SAME closure the
- * ambiguity surface uses, because "which of this target's candidates can the
- * reader see" is one question with two answers. Core stays scope-unaware; it
- * only invokes the closure.
- *
- * When it is supplied, the persisted `ambiguous_wikilinks` rows are folded in
- * too, as broken, whenever NONE of their candidates is visible: such a target
- * matches nothing in the reader's sub-vault, which is what "broken" means.
- * Without that, `refreshAmbiguousLinks`' delete-time demotion into
- * `unresolved_wikilinks` is the only thing that ever makes the note broken —
- * so the answer moves when notes the reader cannot see are deleted, which is
- * an oracle for exactly the cross-scope naming collision
- * {@link getAmbiguousLinksForNotes} narrows away.
- *
- * Cost: one extra query plus one re-resolution per ambiguous row, and only
- * for scoped readers — the same profile the ambiguity surface accepts, on a
- * table that is rare by nature. Scoped reads also scan outbound edges for
- * the requested page, fetching content only for sources with hidden targets
- * and re-resolving their own bracket text (vault#714). An unscoped reader
- * does no extra work.
- */
-export function getUnresolvedLinksForNotes(
-  db: Database,
-  noteIds: string[],
-  visible?: (noteId: string) => boolean,
-): Map<string, BrokenLink[]> {
-  const result = new Map<string, BrokenLink[]>(noteIds.map((id) => [id, []]));
-  if (noteIds.length === 0) return result;
-
-  const rows: { source_id: string; target_path: string; relationship: string }[] = [];
-  try {
-    ensureRelationshipColumn(db);
-    for (const chunk of chunkForInClause(noteIds)) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      rows.push(...db.prepare(
-        `SELECT source_id, target_path, relationship FROM unresolved_wikilinks WHERE source_id IN (${placeholders})`,
-      ).all(...chunk) as typeof rows);
-    }
-  } catch {
-    // Table doesn't exist — no note in this vault has ever had a link go
-    // unresolved. NOT an early return: a tag-scoped reader can still have
-    // broken references whose rows live in `ambiguous_wikilinks` (vault#239),
-    // and this is the common case for them — a vault where every collision
-    // was ambiguous vault-wide never creates `unresolved_wikilinks` at all.
-    rows.length = 0;
-  }
-
-  const seen = new Set<string>();
-  for (const row of rows) {
-    const relationship = row.relationship || WIKILINK_REL;
-    seen.add(`${row.source_id}\u0000${relationship}\u0000${row.target_path.toLowerCase()}`);
-    result.get(row.source_id)?.push({ target: row.target_path, relationship });
-  }
-
-  // vault#239 — a target whose candidates are ALL invisible to this reader
-  // is broken in the reader's sub-vault, whichever table its row happens to
-  // live in right now. Without this the note only becomes "broken" once the
-  // last invisible candidate is DELETED and `refreshAmbiguousLinks` demotes
-  // the row into `unresolved_wikilinks` — a timing oracle for exactly the
-  // cross-scope naming collision `getAmbiguousLinksForNotes` narrows away.
-  // No-op (and no extra query) for an unscoped reader.
-  if (visible) {
-    for (const row of readAmbiguousRows(db, noteIds)) {
-      const relationship = row.relationship || WIKILINK_REL;
-      if (visibleResolutionCount(db, row.target_path, relationship, visible) > 0) continue;
-      const key = `${row.source_id}\u0000${relationship}\u0000${row.target_path.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      result.get(row.source_id)?.push({ target: row.target_path, relationship });
-    }
-
-    // vault#714: the persisted edge may resolve only to a hidden note.
-    // Reparse the source's own brackets, never the hidden target's path.
-    const hiddenTargetSources = new Set<string>();
-    for (const chunk of chunkForInClause(noteIds)) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      const links = db.prepare(
-        `SELECT source_id, target_id FROM links WHERE source_id IN (${placeholders})`,
-      ).all(...chunk) as { source_id: string; target_id: string }[];
-      for (const link of links) {
-        if (!visible(link.target_id)) hiddenTargetSources.add(link.source_id);
-      }
-    }
-    for (const chunk of chunkForInClause([...hiddenTargetSources])) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      const notes = db.prepare(
-        `SELECT id, content FROM notes WHERE id IN (${placeholders})`,
-      ).all(...chunk) as { id: string; content: string }[];
-      for (const note of notes) {
-        for (const { target } of parseWikilinks(note.content)) {
-          if (visibleResolutionCount(db, target, WIKILINK_REL, visible) > 0) continue;
-          const key = `${note.id}\u0000${WIKILINK_REL}\u0000${target.toLowerCase()}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          result.get(note.id)?.push({ target, relationship: WIKILINK_REL });
-        }
-      }
-    }
-  }
-  return result;
-}
-
-/** Single-note convenience wrapper around {@link getUnresolvedLinksForNotes}. */
-export function getUnresolvedLinksForNote(
-  db: Database,
-  noteId: string,
-  visible?: (noteId: string) => boolean,
-): BrokenLink[] {
-  return getUnresolvedLinksForNotes(db, [noteId], visible).get(noteId) ?? [];
-}
-
-/**
- * Narrow a page of notes by the `has_broken_links` filter as a TAG-SCOPED
- * reader should see it — the vault#239 twin of
- * {@link narrowByVisibleAmbiguity}, and the reason
- * {@link sqlHasBrokenLinks} lifts the SQL filter entirely under scope: the
- * `unresolved_wikilinks` EXISTS test is neither a superset NOR a subset of
- * the right answer (it MISSES a note whose only candidates are invisible,
- * and it INCLUDES nothing it shouldn't), so neither polarity can be pushed
- * down and both are re-decided here on the reader's own sub-vault.
- *
- * Page-shortening is the same effect `filterNotesByTagScope` already has on
- * every scoped read. No-op when `wanted` is undefined or no predicate is
- * injected (unscoped).
- */
-export function narrowByVisibleBrokenness<T extends { id: string }>(
-  db: Database,
-  notes: T[],
-  wanted: boolean | undefined,
-  visible: ((noteId: string) => boolean) | undefined,
-): T[] {
-  if (wanted === undefined || !visible || notes.length === 0) return notes;
-  const byNote = getUnresolvedLinksForNotes(db, notes.map((n) => n.id), visible);
-  return notes.filter((n) => ((byNote.get(n.id)?.length ?? 0) > 0) === wanted);
-}
-
-/**
- * The `hasBrokenLinks` value to push into SQL for a reader that will be
- * narrowed by {@link narrowByVisibleBrokenness} afterwards. Unlike
- * {@link sqlHasAmbiguousLinks} — where `true` survives because every
- * truly-ambiguous note also has a persisted row — BOTH polarities are lifted
- * under scope, because a note can be broken in the reader's sub-vault while
- * having no `unresolved_wikilinks` row at all (vault#239). Identity for
- * unscoped readers. Shared by both doors so REST and MCP cannot drift.
- */
-export function sqlHasBrokenLinks(
-  wanted: boolean | undefined,
-  scoped: boolean,
-): boolean | undefined {
-  return scoped ? undefined : wanted;
-}
-
 // ---------------------------------------------------------------------------
-// Sync — maintain wikilink-based links for a note
+// The link rows (schema 35, T-655 Phase 2) — one `links` table, a state per row. See link-schema.ts.
 // ---------------------------------------------------------------------------
 
 const WIKILINK_REL = linkOps.WIKILINK_RELATIONSHIP;
 
+/** One row of the `links` table. Internal: `state`, `scope`, `was_id` and `bound_at` never reach a narrow key (D5). */
+export interface LinkRow {
+  source_id: string;
+  via: LinkVia;
+  relationship: string;
+  written: string;
+  text_key: string;
+  state: LinkState;
+  target_id: string | null;
+  was_id: string | null;
+  scope: string | null;
+  bound_at: string | null;
+  metadata: string;
+  created_at: string;
+}
+
 /**
- * Deduplicate parsed wikilinks by target (case-insensitively) — the same
- * target mentioned multiple times in a note's content resolves to ONE
- * link/warning, not one per mention. Shared by {@link syncWikilinks} (which
- * mutates links/the pending-resolution table) and
- * {@link getContentWikilinkWarnings} (which only reads) so the two can't
- * drift on which targets they consider.
+ * Who is writing, for the link rows a write makes. `visible` is a narrow writer's view (a tag-scoped or skills-pinned
+ * key): a record outside it resolves as no record (scope gap 1). `scope` names that key (its `via`); the rows its
+ * write introduces carry it, so they later heal only onto records it can see (D1).
  */
-function dedupeWikilinkTargets(parsed: ParsedWikilink[]): Map<string, ParsedWikilink> {
-  const targetMap = new Map<string, ParsedWikilink>();
-  for (const wl of parsed) {
-    const key = wl.target.toLowerCase();
-    if (!targetMap.has(key)) {
-      targetMap.set(key, wl);
-    }
+export interface LinkWriter {
+  visible?: (noteId: string) => boolean;
+  scope?: string | null;
+}
+
+/**
+ * The door's answer to "what can the key named `scope` see?": its view, or null when the door can't place the key any
+ * more (removed or revoked). A row whose scope can't be placed never heals (doctor `frozen_links`). One per vault
+ * database, set by the door that opens it (the box server; the cloud door sets its own).
+ */
+export type LinkScopeResolver = (scope: string) => ((noteId: string) => boolean) | null;
+const SCOPE_RESOLVERS = new WeakMap<Database, LinkScopeResolver>();
+
+export function setLinkScopeResolver(db: Database, resolver: LinkScopeResolver | null): void {
+  if (resolver) SCOPE_RESOLVERS.set(db, resolver);
+  else SCOPE_RESOLVERS.delete(db);
+}
+
+/** The view a row heals under: undefined = everything, null = frozen (its key can't be placed). */
+function rowView(db: Database, row: Pick<LinkRow, "scope">, writer?: LinkWriter): ((noteId: string) => boolean) | undefined | null {
+  if (!row.scope) return undefined;
+  if (writer?.scope && writer.scope === row.scope) return writer.visible ?? undefined;
+  const resolver = SCOPE_RESOLVERS.get(db);
+  return resolver ? resolver(row.scope) : null;
+}
+
+/**
+ * The view of the key named `scope`, for writing its rows again (a restore import): what the door's resolver says,
+ * or nothing visible when the key can't be placed, so its links wait rather than bind outside its view.
+ */
+export function scopeView(db: Database, scope: string): (noteId: string) => boolean {
+  return SCOPE_RESOLVERS.get(db)?.(scope) ?? (() => false);
+}
+
+/**
+ * Put a body or field link back in the view of the key that wrote it (a restore import: the text was re-read as the
+ * importer). The row takes `scope` and is resolved again in that view: a link bound to a record the key can't see
+ * waits again, and one that view can bind is bound.
+ */
+export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "field", relationship: string, words: string, scope: string): void {
+  const row = db.prepare(
+    `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  ).get(sourceId, via, relationship, linkTextKey(words)) as LinkRow | null;
+  if (!row || row.state === "external") return;
+  db.prepare("UPDATE links SET scope = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?")
+    .run(scope, row.source_id, row.via, row.relationship, row.text_key);
+  const view = scopeView(db, scope);
+  if (row.state === "bound" && row.target_id && view(row.target_id)) return;
+  if (row.state === "orphaned") return;
+  const d = decide(db, row.via, row.written, view);
+  if (d.state === row.state && (d.state !== "bound" || d.target === row.target_id)) return;
+  // A body link never points at its own record (the syncs drop such a row too).
+  if (d.state === "bound" && row.via === "body" && d.target === row.source_id) {
+    deleteRow(db, row);
+    return;
   }
-  return targetMap;
+  setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
+}
+
+/** Whether a row with `scope` can't heal because its key is gone (doctor `frozen_links`). */
+export function isScopeFrozen(db: Database, scope: string | null): boolean {
+  if (!scope) return false;
+  const resolver = SCOPE_RESOLVERS.get(db);
+  return resolver ? resolver(scope) === null : false;
+}
+
+const ROW_COLS = "source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at";
+
+function parseMeta(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function withoutNulls(o: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(o)) if (v !== null && v !== undefined) out[k] = v;
+  return out;
+}
+
+/** The resolver a row's words go through: body text never names a record by id; fields and direct links may. */
+function resolveFor(db: Database, via: LinkVia, written: string): WikilinkResolution {
+  return via === "body" ? resolveWikilinkDetailed(db, written) : resolveLinkTargetDetailed(db, written);
+}
+
+/** A row's state for `written`, as `visible` sees the vault. */
+function decide(
+  db: Database,
+  via: LinkVia,
+  written: string,
+  visible?: ((noteId: string) => boolean) | undefined,
+): { state: "bound"; target: string } | { state: "ambiguous"; candidates: { note_id: string; path: string }[] } | { state: "missing" } {
+  const detail = narrowForWriter(resolveFor(db, via, written), visible);
+  if (detail.resolved) {
+    if (visible && !visible(detail.note_id!)) return { state: "missing" };
+    return { state: "bound", target: detail.note_id! };
+  }
+  if (detail.ambiguous) return { state: "ambiguous", candidates: detail.candidates };
+  return { state: "missing" };
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function insertRow(db: Database, row: Omit<LinkRow, "was_id"> & { was_id?: string | null }): void {
+  db.prepare(
+    `INSERT INTO links (${ROW_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.source_id, row.via, row.relationship, row.written, row.text_key, row.state, row.target_id,
+    row.was_id ?? null, row.scope, row.bound_at, row.metadata, row.created_at,
+  );
+}
+
+function setState(db: Database, row: LinkRow, next: { state: LinkState; target?: string | null }): void {
+  const bound = next.state === "bound";
+  db.prepare(
+    `UPDATE links SET state = ?, target_id = ?, was_id = ?, bound_at = ?
+      WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  ).run(
+    next.state, bound ? next.target! : null, next.state === "orphaned" ? row.was_id : null, bound ? nowIso() : null,
+    row.source_id, row.via, row.relationship, row.text_key,
+  );
+}
+
+function setMetadata(db: Database, row: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">, metadata: Record<string, unknown>): void {
+  db.prepare(
+    "UPDATE links SET metadata = ? WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?",
+  ).run(JSON.stringify(metadata), row.source_id, row.via, row.relationship, row.text_key);
+}
+
+function deleteRow(db: Database, row: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">): void {
+  db.prepare(
+    "DELETE FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?",
+  ).run(row.source_id, row.via, row.relationship, row.text_key);
+}
+
+/** A record's rows under `via` (and `relationship`, when given). Uses the primary key. */
+export function readRows(db: Database, sourceId: string, via?: LinkVia, relationship?: string): LinkRow[] {
+  const where = ["source_id = ?"];
+  const params: string[] = [sourceId];
+  if (via) { where.push("via = ?"); params.push(via); }
+  if (relationship !== undefined) { where.push("relationship = ?"); params.push(relationship); }
+  return db.prepare(`SELECT ${ROW_COLS} FROM links WHERE ${where.join(" AND ")}`).all(...params) as LinkRow[];
+}
+
+/** Every row a set of records wrote, under the bound-param cap. */
+export function readRowsForSources(db: Database, sourceIds: string[], states?: LinkState[]): LinkRow[] {
+  const rows: LinkRow[] = [];
+  const stateClause = states && states.length > 0 ? ` AND state IN (${states.map(() => "?").join(", ")})` : "";
+  for (const chunk of chunkForInClause([...new Set(sourceIds)])) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    rows.push(...db.prepare(
+      `SELECT ${ROW_COLS} FROM links WHERE source_id IN (${placeholders})${stateClause}`,
+    ).all(...chunk, ...(states ?? [])) as LinkRow[]);
+  }
+  return rows;
+}
+
+/**
+ * Re-decide an unbound row whose words are unchanged (a re-save of its source, or a sweep). It heals in its own
+ * writer's view (`rowView`): a scoped row onto a record its key can see, never while its key can't be placed.
+ * Returns the new state, or null when nothing changed. A body row that would bind to its own source is dropped
+ * (body links never point at their own record).
+ */
+function redecide(db: Database, row: LinkRow, writer?: LinkWriter): LinkState | "dropped" | null {
+  if (row.state === "bound" || row.state === "external") return null;
+  const view = rowView(db, row, writer);
+  if (view === null) return null; // frozen
+  const d = decide(db, row.via, row.written, view);
+  if (d.state === "bound") {
+    if (row.via === "body" && d.target === row.source_id) {
+      deleteRow(db, row);
+      return "dropped";
+    }
+    setState(db, row, { state: "bound", target: d.target });
+    return "bound";
+  }
+  // An orphan stays an orphan until its words find another record: it still remembers what it pointed at, so a
+  // restore of that record heals it (healOrphansOf looks it up by was_id).
+  if (row.state === "orphaned") return null;
+  if (d.state !== row.state) {
+    setState(db, row, { state: d.state });
+    return d.state;
+  }
+  return null;
 }
 
 /** One target's ambiguity — surfaced target string + how many notes it matched. */
@@ -712,769 +655,426 @@ export interface AmbiguousWikilinkTarget {
 }
 
 /**
- * Sync wikilink-based links for a note.
- * Parses content for [[wikilinks]], resolves targets, creates/removes links.
+ * The link a desired row will be: its words (or URI), its derived metadata and whether it points out of the vault.
+ */
+interface DesiredLink {
+  written: string;
+  external: boolean;
+  /** Metadata the text or value itself says (display, anchor, label, embed): refreshed on every sync. */
+  derived?: Record<string, unknown>;
+}
+
+const DERIVED_BODY_KEYS = ["display", "anchor", "block_ref", "embed", "label"];
+
+/**
+ * D2: bring one record's rows under (`via`, `relationship`) to `desired`, by row key. A row whose words are still
+ * there keeps its binding, `bound_at`, `created_at`, metadata and scope; an unbound one is re-decided in its own
+ * writer's view. Rows whose words are gone are deleted. Only new words take the writer's scope.
  *
- * Returns counts of changes made. `unresolved` is content wikilinks whose
- * target matched NO note (queued into `unresolved_wikilinks` for lazy
- * backfill — see {@link resolveUnresolvedWikilinks}). `ambiguous` (vault#570)
- * is content wikilinks whose target matched ≥2 notes — these are NEITHER
- * linked NOR queued: a future note being created can't retroactively
- * resolve an ambiguity between two notes that ALREADY exist, and queuing it
- * would risk the pending-resolution sweep later linking to an arbitrary
- * THIRD same-named note rather than reporting the collision. The caller
- * (MCP `create-note`/`update-note`, REST `POST`/`PATCH /notes`) surfaces
- * `ambiguous` as an `ambiguous_link` warning naming the target + match
- * count, distinct from `unresolved`'s `unresolved_link`. Each ambiguous
- * target is ALSO persisted to `ambiguous_wikilinks` (vault#581) so the
- * collision stays queryable after the write, symmetric with how
- * `unresolved_wikilinks` backs `has_broken_links`/`include_broken_links`.
+ * `keepRelationships`, when set, limits deletion to rows under those relationships (a field sync owns only the
+ * fields it looked at).
+ */
+function syncRows(
+  db: Database,
+  sourceId: string,
+  via: LinkVia,
+  desired: Map<string, DesiredLink & { relationship: string }>,
+  writer: LinkWriter | undefined,
+  owns: (row: LinkRow) => boolean,
+): { added: number; removed: number; rows: Map<string, LinkRow | null> } {
+  const existing = readRows(db, sourceId, via);
+  const byKey = new Map(existing.map((r) => [`${r.relationship}\u0000${r.text_key}`, r]));
+  let added = 0;
+  let removed = 0;
+  for (const row of existing) {
+    if (!owns(row)) continue;
+    if (!desired.has(`${row.relationship}\u0000${row.text_key}`)) {
+      deleteRow(db, row);
+      if (row.state === "bound") removed++;
+    }
+  }
+  const out = new Map<string, LinkRow | null>();
+  const created = nowIso();
+  for (const [key, want] of desired) {
+    const have = byKey.get(key);
+    if (have) {
+      if (want.derived) {
+        const meta = parseMeta(have.metadata);
+        const next = { ...meta };
+        for (const k of DERIVED_BODY_KEYS) delete next[k];
+        Object.assign(next, want.derived);
+        if (JSON.stringify(next) !== JSON.stringify(meta)) setMetadata(db, have, next);
+      }
+      const changed = redecide(db, have, writer);
+      if (changed === "dropped") { out.set(key, null); continue; }
+      if (changed === "bound") added++;
+      out.set(key, readOne(db, have));
+      continue;
+    }
+    const textKey = linkTextKey(want.written, want.external);
+    if (want.external) {
+      insertRow(db, {
+        source_id: sourceId, via, relationship: want.relationship, written: want.written, text_key: textKey,
+        state: "external", target_id: null, scope: null, bound_at: null,
+        metadata: JSON.stringify(want.derived ?? {}), created_at: created,
+      });
+      out.set(key, readOne(db, { source_id: sourceId, via, relationship: want.relationship, text_key: textKey }));
+      continue;
+    }
+    const d = decide(db, via, want.written, writer?.visible);
+    if (d.state === "bound" && via === "body" && d.target === sourceId) { out.set(key, null); continue; }
+    insertRow(db, {
+      source_id: sourceId, via, relationship: want.relationship, written: want.written, text_key: textKey,
+      state: d.state, target_id: d.state === "bound" ? d.target : null, scope: writer?.scope ?? null,
+      bound_at: d.state === "bound" ? created : null, metadata: JSON.stringify(want.derived ?? {}), created_at: created,
+    });
+    if (d.state === "bound") added++;
+    out.set(key, readOne(db, { source_id: sourceId, via, relationship: want.relationship, text_key: textKey }));
+  }
+  return { added, removed, rows: out };
+}
+
+function readOne(db: Database, k: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">): LinkRow | null {
+  return (db.prepare(
+    `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?`,
+  ).get(k.source_id, k.via, k.relationship, k.text_key) as LinkRow | null) ?? null;
+}
+
+/** The words a resolution reports when ambiguous, counted for the caller (D1: in its own view). */
+function candidateCount(db: Database, row: Pick<LinkRow, "via" | "written">, visible?: (noteId: string) => boolean): number {
+  const detail = resolveFor(db, row.via, row.written);
+  if (detail.resolved) return detail.note_id && (!visible || visible(detail.note_id)) ? 1 : 0;
+  return visible ? detail.candidates.filter((c) => visible(c.note_id)).length : detail.candidates.length;
+}
+
+/**
+ * Sync a record's body links (D2): its `[[wikilinks]]` (rows keyed by their words, without case) and its external
+ * links (`[label](uri)`, `<uri>`, keyed by the URI as written). Every body row has relationship `wikilink`.
+ *
+ * Returns counts of bound links added and removed, the words that match no record (`unresolved`) and those that
+ * match several (`ambiguous`, with how many) as the writer sees the vault.
  */
 export function syncWikilinks(
   db: Database,
   noteId: string,
   content: string,
   /**
-   * Scope gap 1: which notes the WRITER may see (a tag-scoped writer only).
-   * A target it can't see is handled as a target that matched nothing:
-   * queued, never linked, so the write neither makes a link into a hidden
-   * note nor tells the writer it exists. A link to it that is already there
-   * (made by someone who could see it) is kept.
+   * Scope gap 1: which notes the WRITER may see (a tag-scoped writer only). A target it can't see is handled as a
+   * target that matched nothing: missing, never bound, so the write neither makes a link into a hidden note nor tells
+   * the writer it exists. A link to it that is already there (made by someone who could see it) is kept (D2).
    */
   visible?: (noteId: string) => boolean,
+  scope?: string | null,
 ): { added: number; removed: number; unresolved: string[]; ambiguous: AmbiguousWikilinkTarget[] } {
-  const targetMap = dedupeWikilinkTargets(parseWikilinks(content));
-
-  // Get existing wikilink links from this note
-  const existing = linkOps.getLinks(db, noteId, { direction: "outbound" })
-    .filter((l) => l.relationship === WIKILINK_REL);
-  const existingTargets = new Set(existing.map((l) => l.targetId));
-
-  // Resolve each unique target
-  const resolvedLinks = new Map<string, { targetId: string; wl: ParsedWikilink }>();
+  const desired = new Map<string, DesiredLink & { relationship: string }>();
+  for (const [key, wl] of dedupeWikilinkTargets(parseWikilinks(content))) {
+    const derived: Record<string, unknown> = {};
+    if (wl.display) derived.display = wl.display;
+    if (wl.anchor) derived.anchor = wl.anchor;
+    if (wl.blockRef) derived.block_ref = wl.blockRef;
+    if (wl.embed) derived.embed = true;
+    desired.set(`${WIKILINK_REL}\u0000${key}`, { relationship: WIKILINK_REL, written: wl.target, external: false, derived });
+  }
+  for (const ext of parseExternalLinks(content)) {
+    const derived: Record<string, unknown> = {};
+    if (ext.label) derived.label = ext.label;
+    if (ext.embed) derived.embed = true;
+    desired.set(`${WIKILINK_REL}\u0000${linkTextKey(ext.uri, true)}`, { relationship: WIKILINK_REL, written: ext.uri, external: true, derived });
+  }
+  const writer = { visible, scope: visible ? scope ?? null : null };
+  const { added, removed, rows } = syncRows(db, noteId, "body", desired, writer, () => true);
   const unresolved: string[] = [];
   const ambiguous: AmbiguousWikilinkTarget[] = [];
-
-  for (const [key, wl] of targetMap) {
-    const detail = narrowForWriter(resolveWikilinkDetailed(db, wl.target), visible);
-    if (detail.resolved) {
-      // Don't create self-links — silently skipped, same as before.
-      if (detail.note_id === noteId) continue;
-      if (visible && !visible(detail.note_id!) && !existingTargets.has(detail.note_id!)) {
-        unresolved.push(wl.target);
-        continue;
-      }
-      resolvedLinks.set(detail.note_id!, { targetId: detail.note_id!, wl });
-    } else if (detail.ambiguous) {
-      ambiguous.push({ target: wl.target, count: detail.candidates.length });
-    } else {
-      unresolved.push(wl.target);
-    }
+  for (const row of rows.values()) {
+    if (!row || row.state === "bound" || row.state === "external") continue;
+    if (row.state === "ambiguous") ambiguous.push({ target: row.written, count: candidateCount(db, row, visible) });
+    else unresolved.push(row.written);
   }
-
-  const desiredTargets = new Set(resolvedLinks.keys());
-
-  // Add new links
-  let added = 0;
-  for (const [targetId, { wl }] of resolvedLinks) {
-    if (!existingTargets.has(targetId)) {
-      const metadata: Record<string, unknown> = {};
-      if (wl.display) metadata.display = wl.display;
-      if (wl.anchor) metadata.anchor = wl.anchor;
-      if (wl.blockRef) metadata.block_ref = wl.blockRef;
-      if (wl.embed) metadata.embed = true;
-
-      linkOps.createLink(
-        db,
-        noteId,
-        targetId,
-        WIKILINK_REL,
-        Object.keys(metadata).length > 0 ? metadata : undefined,
-      );
-      added++;
-    }
-  }
-
-  // Remove stale links (wikilinks that were removed from content)
-  let removed = 0;
-  for (const link of existing) {
-    if (!desiredTargets.has(link.targetId)) {
-      linkOps.deleteLink(db, noteId, link.targetId, WIKILINK_REL);
-      removed++;
-    }
-  }
-
-  // Store unresolved wikilinks for later resolution. Ambiguous targets are
-  // deliberately NOT queued into `unresolved_wikilinks` — see the doc comment
-  // above — but they ARE recorded in their own `ambiguous_wikilinks` table
-  // (vault#581) so a later audit can find them via
-  // `has_ambiguous_links`/`include_ambiguous_links` instead of only seeing
-  // the transient write-time warning.
-  syncUnresolvedWikilinks(db, noteId, unresolved);
-  syncAmbiguousWikilinks(db, noteId, ambiguous);
-
   return { added, removed, unresolved, ambiguous };
 }
 
-// ---------------------------------------------------------------------------
-// Unresolved wikilinks — pending resolution when target notes are created
-// ---------------------------------------------------------------------------
-
 /**
- * Self-heal the `relationship` column onto a pre-vault#555
- * `unresolved_wikilinks` table. An `ALTER TABLE ADD COLUMN` alone can't
- * widen the PRIMARY KEY, which would let a structured link (non-"wikilink"
- * relationship) queued against the same (source, target_path) as an
- * existing pending wikilink silently collide and get dropped by `INSERT OR
- * IGNORE`. So on a table that predates the column, this rebuilds it with
- * the 3-column PK (source_id, target_path, relationship) and backfills
- * every existing row as `relationship = 'wikilink'` (the only kind that
- * could have been queued before this fix). No-op on a fresh table (created
- * directly with the new schema by {@link ensureUnresolvedTable}) or one
- * already migrated. `PRAGMA table_info` on a nonexistent table returns zero
- * rows rather than throwing, so this is safe to call unconditionally,
- * including from read paths that don't want to create the table lazily.
+ * Sync the field links of one record: each declared `reference` field's values link to records (`via = 'field'`,
+ * relationship = the field's name, one row per value), and each undeclared field whose value is a bare `scheme://`
+ * URI links out of the vault (state `external`). Rows are diffed by key (D2): an unchanged value keeps its link as it
+ * is, a removed value loses its row, a new one is resolved in the writer's view.
  *
- * Also the body of `migrateToV28` (vault#567 item 2): boot runs this once
- * via `initSchema` so a pre-#555 2-column table is healed before the first
- * wikilink touch. Gated the existing way — no table → return; column
- * present → return; only the 2-column shape rebuilds. Does NOT create the
- * table on vaults that never queued an unresolved link (lazy creation
- * stays). The per-touch calls below become a no-op after v28.
+ * `references` names the fields declared `reference` on the record's types; `declared` every declared field. A field
+ * neither in `references` nor undeclared is left alone (a field whose declaration went keeps its rows until it is
+ * written again as an undeclared value).
  */
-export function ensureRelationshipColumn(db: Database): void {
-  const cols = db.prepare("PRAGMA table_info(unresolved_wikilinks)").all() as { name: string }[];
-  if (cols.length === 0) return; // table doesn't exist — nothing to heal
-  if (cols.some((c) => c.name === "relationship")) return; // already migrated
-
-  // The rebuild is a 4-statement DDL sequence (RENAME → CREATE → INSERT…
-  // SELECT → DROP) that MUST be atomic (wire + generalist review, vault#555
-  // — same class as W7's migrateToV25 must-fix). A crash between RENAME and
-  // CREATE would leave NO `unresolved_wikilinks` table at all (breaking every
-  // subsequent wikilink/structured-link write); a crash between CREATE and
-  // INSERT would strand every pending forward-ref row in the orphaned
-  // `_pre_v555` table permanently — silent data loss — because the guard
-  // above (`relationship` column present) flips true the moment CREATE
-  // commits, so a retry would skip the backfill.
-  const migrate = (): void => {
-    db.exec("ALTER TABLE unresolved_wikilinks RENAME TO unresolved_wikilinks_pre_v555");
-    db.exec(`
-      CREATE TABLE unresolved_wikilinks (
-        source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-        target_path TEXT NOT NULL COLLATE NOCASE,
-        relationship TEXT NOT NULL DEFAULT '${WIKILINK_REL}',
-        PRIMARY KEY (source_id, target_path, relationship)
-      )
-    `);
-    db.exec(`
-      INSERT INTO unresolved_wikilinks (source_id, target_path, relationship)
-      SELECT source_id, target_path, '${WIKILINK_REL}' FROM unresolved_wikilinks_pre_v555
-    `);
-    db.exec("DROP TABLE unresolved_wikilinks_pre_v555");
-  };
-
-  // Nesting guard: this heal runs from `ensureUnresolvedTable` /
-  // `resolveUnresolvedWikilinks`, which are themselves reached from
-  // `store.createNote`/`updateNote` — and a BATCH create/update wraps those
-  // in `transactionAsync` (an already-open transaction). The txn seam is
-  // single-level by design (see core/src/txn.ts — a nested `BEGIN IMMEDIATE`
-  // throws "cannot start a transaction within a transaction"), so when a
-  // transaction is already active the DDL is ALREADY covered by that
-  // transaction's atomicity and we run it directly; only when idle do we open
-  // our own. `db.inTransaction` is bun:sqlite's active-transaction flag; a
-  // backend that doesn't expose it (a DO-SQLite Store) reads `undefined`
-  // (falsy) and takes the `transaction()` path — which for that backend
-  // delegates to its native `transactionSync`. (Immaterial in practice: a
-  // fresh DO deployment is created with the v555 schema directly, so this
-  // legacy heal never fires there.)
-  if (db.inTransaction) {
-    migrate();
-  } else {
-    transaction(db, migrate);
-  }
-}
-
-/**
- * Ensure the unresolved_wikilinks table exists.
- * Called lazily — only when we actually have unresolved links.
- */
-export function ensureUnresolvedTable(db: Database): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS unresolved_wikilinks (
-      source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-      target_path TEXT NOT NULL COLLATE NOCASE,
-      relationship TEXT NOT NULL DEFAULT '${WIKILINK_REL}',
-      PRIMARY KEY (source_id, target_path, relationship)
-    )
-  `);
-  ensureRelationshipColumn(db);
-}
-
-/**
- * Update unresolved wikilinks for a note. Scoped to `relationship =
- * "wikilink"` rows only (vault#555) — a content re-parse must not clobber
- * pending STRUCTURED-link forward-refs queued for this note via
- * {@link queueUnresolvedLink} (a different relationship, same table).
- */
-function syncUnresolvedWikilinks(
+export function syncFieldLinks(
   db: Database,
   noteId: string,
-  unresolvedPaths: string[],
+  metadata: Record<string, unknown>,
+  fields: { references: Set<string>; declared: Set<string> },
+  writer?: LinkWriter,
+  /** Only these fields are looked at (the ones a write touched); all of them when omitted. */
+  only?: Set<string>,
 ): void {
-  if (unresolvedPaths.length === 0) {
-    // Clean up any old wikilink-kind unresolved entries for this note
-    try {
-      db.prepare("DELETE FROM unresolved_wikilinks WHERE source_id = ? AND relationship = ?").run(noteId, WIKILINK_REL);
-    } catch {
-      // Table may not exist yet — that's fine
-    }
-    return;
-  }
-
-  ensureUnresolvedTable(db);
-
-  // Replace wikilink-kind unresolved entries for this note only
-  db.prepare("DELETE FROM unresolved_wikilinks WHERE source_id = ? AND relationship = ?").run(noteId, WIKILINK_REL);
-  const insert = db.prepare(
-    "INSERT OR IGNORE INTO unresolved_wikilinks (source_id, target_path, relationship) VALUES (?, ?, ?)",
-  );
-  for (const path of unresolvedPaths) {
-    insert.run(noteId, path, WIKILINK_REL);
-  }
-}
-
-/**
- * Try to resolve pending wikilinks AND pending structured-link forward-refs
- * (vault#555) that point to a given note. Called when a note is created or
- * its path changes. Each pending row materializes with ITS OWN relationship
- * (a structured link queued via {@link queueUnresolvedLink} backfills with
- * the caller's original relationship, not "wikilink").
- *
- * Deferred resolution covers all four legs of
- * {@link resolveWikilinkDetailed} (exact path, basename, H1 title, explicit
- * `path.ext`) plus, for structured-link pending rows, the ID leg of
- * {@link resolveLinkTargetDetailed} (vault#591). Verify picks the resolver
- * by `row.relationship` so a wikilink row cannot heal via ID. (Caveat: the
- * candidate pre-filter below matches the title/ext legs via SQL
- * `COLLATE NOCASE`, which case-folds ASCII only — a non-ASCII title
- * differing from the target only in letter case is missed at the candidate
- * stage and re-heals on the source's next save instead. Rare; tracked as a
- * follow-up.) Before this, the sweep matched a pending row to the new note
- * by PATH TEXT ONLY (`target_path = path OR path LIKE '%/'||target_path`)
- * — so a `[[John Doe]]` that resolved at write time via the H1-title
- * fallback (its note's displayed title differs from its path, e.g.
- * `people/jdoe`), or a `[[Foo.csv]]` that resolved via the extension leg,
- * silently never re-healed on a delete→recreate (the exact LB6 gap) and
- * more broadly never backfilled when the target note was created AFTER the
- * referencing note. An AMBIGUOUS target (≥2 notes now share the
- * path/title) resolves to neither and stays queued, identical to
- * write-time's "don't guess" contract — this also closes the pre-existing
- * asymmetry where the path-only sweep would link an ambiguous `[[Foo]]` to
- * whichever colliding note happened to be created.
- *
- * Returns the number of links resolved.
- */
-export function resolveUnresolvedWikilinks(
-  db: Database,
-  notePath: string,
-  noteId: string,
-): number {
-  ensureRelationshipColumn(db);
-
-  // The newly-created / newly-repathed note supplies the two resolution keys
-  // the pending row's `target_path` (a bare path/basename string) can't carry
-  // on its own: the note's H1 title (title-fallback leg) and its extension
-  // (explicit `path.ext` leg). `getNote` is one indexed PK lookup; the title
-  // is parsed from content in JS (no separate query).
-  const note = getNote(db, noteId);
-  const h1Title = note?.content ? extractH1Title(note.content) : null;
-  const pathDotExt = note?.extension ? `${notePath}.${note.extension}` : null;
-
-  let rows: { source_id: string; target_path: string; relationship: string }[];
-  try {
-    // Candidate pre-filter: every pending row whose `target_path` COULD
-    // resolve to this note under any resolveLinkTargetDetailed leg — exact
-    // path, basename (target is the last path segment), H1 title, the
-    // `path.ext` form, or a raw note ID (vault#591: typed `reference` fields
-    // and ID-form structured links). A `null` bind (no H1 heading / no
-    // extension) makes its clause never match (`target_path = NULL` is NULL,
-    // i.e. falsy in SQL). The verify step below is what enforces correctness;
-    // this clause only BOUNDS how many rows reach the resolver.
-    rows = db.prepare(`
-      SELECT source_id, target_path, relationship FROM unresolved_wikilinks
-      WHERE target_path = ? COLLATE NOCASE
-         OR lower(substr(?, -(length(target_path) + 1))) = lower('/' || target_path)
-         OR target_path = ? COLLATE NOCASE
-         OR target_path = ? COLLATE NOCASE
-         OR target_path = ?
-    `).all(notePath, notePath, h1Title, pathDotExt, noteId) as typeof rows;
-
-    // vault#589: SQLite COLLATE NOCASE is ASCII-only. `[[CAFÉ]]` vs H1
-    // `café` is excluded by the SQL pre-filter even though
-    // findNotesByTitle folds with JS toLowerCase. Union remaining pending
-    // rows whose target Unicode-folds equal to the H1; verify still
-    // decides. The path.ext fold is omitted: write-time's extension leg
-    // also uses COLLATE NOCASE on path, so a unicode-only path.ext miss
-    // would fail verify too. (`[[FOO.CSV]]` vs `foo.csv` is ASCII and
-    // already caught by the SQL clause.)
-    if (h1Title) {
-      const all = db.prepare(
-        "SELECT source_id, target_path, relationship FROM unresolved_wikilinks",
-      ).all() as typeof rows;
-      const seen = new Set(rows.map((r) => `${r.source_id}\0${r.target_path}\0${r.relationship}`));
-      const h1 = h1Title.toLowerCase();
-      for (const row of all) {
-        const key = `${row.source_id}\0${row.target_path}\0${row.relationship}`;
-        if (seen.has(key)) continue;
-        if (row.target_path.toLowerCase() === h1) {
-          rows.push(row);
-          seen.add(key);
-        }
+  const valuesOf = (v: unknown): string[] =>
+    (Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim());
+  const desired = new Map<string, DesiredLink & { relationship: string }>();
+  const looked = new Set<string>();
+  const consider = new Set<string>([...Object.keys(metadata), ...fields.references]);
+  for (const row of readRows(db, noteId, "field")) consider.add(row.relationship);
+  for (const name of consider) {
+    if (only && !only.has(name)) continue;
+    if (fields.references.has(name)) {
+      looked.add(name);
+      for (const v of valuesOf(metadata[name])) {
+        desired.set(`${name}\u0000${linkTextKey(v)}`, { relationship: name, written: v, external: false });
+      }
+    } else if (!fields.declared.has(name)) {
+      looked.add(name);
+      for (const v of valuesOf(metadata[name])) {
+        if (!isFieldUri(v)) continue;
+        desired.set(`${name}\u0000${linkTextKey(v, true)}`, { relationship: name, written: v, external: true });
       }
     }
-  } catch {
-    return 0; // Table doesn't exist
   }
-
-  if (rows.length === 0) return 0;
-
-  let resolved = 0;
-  for (const row of rows) {
-    if (row.source_id === noteId) continue; // Skip self-links
-
-    // Verify against the SAME resolver write-time uses, so deferred
-    // resolution can't diverge from it: heal a pending row ONLY when its
-    // target string actually resolves to THIS note now. A miss or an
-    // ambiguous result leaves the row queued (surfaced as a visible broken
-    // link, and re-tried on the next matching note create).
-    // Resolver is picked by relationship (vault#591): wikilink rows go
-    // through resolveWikilinkDetailed (write-time has no ID leg).
-    // Structured-link rows go through resolveLinkTargetDetailed
-    // (ID-then-path). A shared ID-first resolver over-heals `[[foo591]]`
-    // against a later note with that id, and lets a decoy whose id equals
-    // the bracket text steal a pending wikilink from a later titled note.
-    const relationship = row.relationship || WIKILINK_REL;
-    const detail = relationship === WIKILINK_REL
-      ? resolveWikilinkDetailed(db, row.target_path)
-      : resolveLinkTargetDetailed(db, row.target_path);
-    if (!detail.resolved || detail.note_id !== noteId) continue;
-    linkOps.createLink(db, row.source_id, noteId, relationship);
-    resolved++;
-
-    // Remove exactly this pending row — a source may have BOTH a wikilink and
-    // a structured-link forward-ref pending against the same target_path
-    // (distinct relationships), so scope the delete to all three PK columns.
-    db.prepare(
-      "DELETE FROM unresolved_wikilinks WHERE source_id = ? AND target_path = ? AND relationship = ?",
-    ).run(row.source_id, row.target_path, relationship);
-  }
-
-  return resolved;
+  const scoped: LinkWriter | undefined = writer?.visible ? writer : undefined;
+  syncRows(db, noteId, "field", desired, scoped, (row) =>
+    looked.has(row.relationship) && (fields.references.has(row.relationship) || row.state === "external"));
 }
-
 
 // ---------------------------------------------------------------------------
-// Ambiguous links (vault#581) — the queryable twin of `unresolved_wikilinks`
-//
-// An ambiguous target (≥2 notes match) is deliberately never linked and never
-// queued for backfill (see {@link syncWikilinks}). Before #581 that meant it
-// existed ONLY in the create/update response's transient `ambiguous_link`
-// warning: `has_broken_links` didn't match the note (`unresolved_wikilinks`
-// held no row for it), so a later audit couldn't surface the collision at all
-// — asymmetric with the unresolved-link story. These helpers persist it in its
-// own lazily-created table, which backs the `has_ambiguous_links` /
-// `include_ambiguous_links` filters on `query-notes` / `GET /notes`.
-//
-// Kept in a SEPARATE table rather than folded into `unresolved_wikilinks` on
-// purpose: the two states mean different things to a caller ("nothing there
-// yet, will heal itself when the note arrives" vs. "too many things there,
-// disambiguate the reference"), the backfill sweep must never treat an
-// ambiguous row as pending-resolution, and folding them would have silently
-// widened what `has_broken_links: true` returns for every existing caller.
-//
-// Like `unresolved_wikilinks`, the table lives outside `SCHEMA_SQL` and is
-// created lazily on first write — a vault where no link has ever been
-// ambiguous never grows it, and no schema-version bump is needed.
+// Direct links (`links.add` / `links.remove`, T-655 Phase 2)
 // ---------------------------------------------------------------------------
 
-/** One note's ambiguous outbound link, as surfaced on a note read (vault#581). */
-export interface AmbiguousLink {
-  target: string;
-  relationship: string;
-  /** How many notes the target matched at the time it was last evaluated. */
-  candidate_count: number;
+/** Outcome of {@link resolveOrQueueLink} — a discriminated union so callers can't confuse "queued" with "ambiguous" (vault#570). */
+export type ResolveOrQueueOutcome =
+  | { status: "resolved"; note_id: string }
+  | { status: "ambiguous"; candidates: { note_id: string; path: string }[] }
+  | { status: "queued" }
+  | { status: "external"; href: string };
+
+/** Merge `metadata` into a row's metadata one level deep; a null key removes it (T-655 B2). */
+function mergeMeta(current: Record<string, unknown>, metadata: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!metadata || Object.keys(metadata).length === 0) return current;
+  return withoutNulls({ ...current, ...metadata });
 }
 
 /**
- * Ensure the ambiguous_wikilinks table exists. Called lazily — only when we
- * actually have an ambiguous link. Same shape as `unresolved_wikilinks`
- * (3-column PK, `ON DELETE CASCADE` so deleting the SOURCE note drops its
- * rows) plus the match count the write-time warning already carries.
+ * Add a direct link (`links.add`, `links` on create) — to a record named by id or words, or out of the vault by
+ * `href`. One row per (source, relationship, words); a link to a record an existing direct link under the same
+ * relationship already points at is that link (its metadata merges, B2). Metadata is kept whatever becomes of the
+ * link, including a forward reference that binds later.
+ *
+ * Returns how it went: `resolved` (bound now), `ambiguous` (two or more records match: recorded, not bound — the caller
+ * warns), `queued` (no record matches yet, or none the writer may see: recorded as missing, binds when one appears) or
+ * `external`.
  */
-export function ensureAmbiguousTable(db: Database): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS ambiguous_wikilinks (
-      source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-      target_path TEXT NOT NULL COLLATE NOCASE,
-      relationship TEXT NOT NULL DEFAULT '${WIKILINK_REL}',
-      candidate_count INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (source_id, target_path, relationship)
-    )
-  `);
-}
-
-/**
- * Replace this note's `relationship = "wikilink"` ambiguous rows with the
- * targets a fresh content parse just found ambiguous. Scoped to wikilink-kind
- * rows only, exactly like {@link syncUnresolvedWikilinks} — a content
- * re-parse must not clobber ambiguous STRUCTURED-link rows recorded for this
- * note by {@link queueAmbiguousLink} (a different relationship, same table).
- */
-function syncAmbiguousWikilinks(
-  db: Database,
-  noteId: string,
-  ambiguous: AmbiguousWikilinkTarget[],
-): void {
-  if (ambiguous.length === 0) {
-    // Clean up any old wikilink-kind ambiguous entries for this note (the
-    // `[[Dup]]` was edited out, or one of the colliding notes went away and
-    // the target now resolves).
-    try {
-      db.prepare("DELETE FROM ambiguous_wikilinks WHERE source_id = ? AND relationship = ?").run(noteId, WIKILINK_REL);
-    } catch {
-      // Table may not exist yet — that's fine.
-    }
-    return;
-  }
-
-  ensureAmbiguousTable(db);
-  db.prepare("DELETE FROM ambiguous_wikilinks WHERE source_id = ? AND relationship = ?").run(noteId, WIKILINK_REL);
-  const insert = db.prepare(
-    "INSERT OR REPLACE INTO ambiguous_wikilinks (source_id, target_path, relationship, candidate_count) VALUES (?, ?, ?, ?)",
-  );
-  for (const entry of ambiguous) {
-    insert.run(noteId, entry.target, WIKILINK_REL, entry.count);
-  }
-}
-
-/**
- * Record a structured link (or typed `reference` field value) whose target
- * matched ≥2 notes. `INSERT OR REPLACE` so a re-write with a different match
- * count refreshes rather than keeping a stale one. Called from
- * {@link resolveOrQueueLink}, the single funnel every structured-link write
- * path goes through.
- */
-export function queueAmbiguousLink(
+export function addDirectLink(
   db: Database,
   sourceId: string,
-  targetPath: string,
-  relationship: string,
-  candidateCount: number,
-): void {
-  ensureAmbiguousTable(db);
-  db.prepare(
-    "INSERT OR REPLACE INTO ambiguous_wikilinks (source_id, target_path, relationship, candidate_count) VALUES (?, ?, ?, ?)",
-  ).run(sourceId, targetPath, relationship, candidateCount);
-}
-
-/**
- * Ambiguous-table twin of {@link clearQueuedLink} — drop every ambiguous row
- * for `sourceId` under `relationship`, whatever (stale) target it names. Used
- * by the scalar `reference`-field sync before re-resolving a changed value.
- * Safe no-op when the table doesn't exist yet.
- */
-export function clearAmbiguousLink(db: Database, sourceId: string, relationship: string): void {
-  try {
-    db.prepare(
-      "DELETE FROM ambiguous_wikilinks WHERE source_id = ? AND relationship = ?",
-    ).run(sourceId, relationship);
-  } catch {
-    // Table may not exist yet — nothing to clear.
-  }
-}
-
-/**
- * Ambiguous-table twin of {@link clearQueuedLinkTarget} — drop exactly ONE
- * row, scoped by `targetPath` as well, so a `cardinality: "many"` reference
- * field losing one element doesn't blanket-clear the others' rows.
- * Safe no-op when the table doesn't exist yet.
- */
-export function clearAmbiguousLinkTarget(
-  db: Database,
-  sourceId: string,
-  relationship: string,
-  targetPath: string,
-): void {
-  try {
-    db.prepare(
-      "DELETE FROM ambiguous_wikilinks WHERE source_id = ? AND relationship = ? AND target_path = ? COLLATE NOCASE",
-    ).run(sourceId, relationship, targetPath);
-  } catch {
-    // Table may not exist yet — nothing to clear.
-  }
-}
-
-/**
- * Batch-fetch each note's ambiguous outbound links — the
- * `include_ambiguous_links` surfacing on `query-notes` / `GET /notes`. ONE
- * query for the whole page (mirrors {@link getUnresolvedLinksForNotes}), not
- * one per note. Every requested id gets an entry (possibly `[]`); when the
- * table has never been created every id maps to `[]` without a query attempt.
- *
- * `visible` (vault#581 auth review) is an OPTIONAL per-candidate-note
- * predicate, injected by the server layer for a TAG-SCOPED reader. Core
- * stays scope-unaware — it only invokes the closure — exactly like
- * `nearTraversable` / `expandVisibility` / `aggregateVisibility` on the MCP
- * tool layer.
- *
- * Why it's needed: `candidate_count` is derived VAULT-WIDE by
- * {@link resolveWikilinkDetailed}, so the stored `2` on a `[[Dup]]` whose
- * candidates are one `#work` and one `#personal` note tells a `work`-scoped
- * reader that a second `Dup` exists somewhere it cannot see. Unlike
- * `broken_links` — which is safe by construction, since "unresolved" can
- * only mean *matched nothing* and therefore can't fingerprint anything —
- * an ambiguous row exists ONLY because ≥2 notes matched, and the count
- * quantifies exactly that.
- *
- * So when `visible` is supplied, the persisted count is NOT trusted: each
- * row's target is re-resolved and its candidates narrowed to the ones the
- * reader can see. A row is reported only when ≥2 VISIBLE candidates remain,
- * and `candidate_count` is the visible count. That is precisely the answer
- * an unscoped reader would get on a vault containing only the visible notes
- * — the same "answer on the visible sub-vault" rule vault#674 (`.tags`
- * scrubbing) and vault#675 (out-of-scope query tags match nothing) chose,
- * rather than refusing the request. It also incidentally hides a row that
- * has gone stale (its target resolves cleanly again but no sweep has
- * touched it yet), since that too collapses to <2 candidates.
- *
- * Cost: one re-resolution per persisted row, and only for scoped readers.
- * Ambiguous rows are rare by nature (each is a genuine naming collision),
- * and a page with none does no extra work at all.
- */
-interface AmbiguousRow {
-  source_id: string;
-  target_path: string;
-  relationship: string;
-  candidate_count: number;
-}
-
-/**
- * Read the persisted `ambiguous_wikilinks` rows for a set of source notes,
- * batched under the bound-param cap. `[]` when the table has never been
- * created. Shared by the ambiguity surface and the vault#239 brokenness
- * surface so the two read the same rows the same way.
- */
-function readAmbiguousRows(db: Database, noteIds: string[]): AmbiguousRow[] {
-  const rows: AmbiguousRow[] = [];
-  try {
-    for (const chunk of chunkForInClause(noteIds)) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      rows.push(...db.prepare(
-        `SELECT source_id, target_path, relationship, candidate_count FROM ambiguous_wikilinks WHERE source_id IN (${placeholders})`,
-      ).all(...chunk) as AmbiguousRow[]);
+  link: { target?: string; href?: string; relationship: string; metadata?: Record<string, unknown> | null; label?: string },
+  writer?: LinkWriter,
+): ResolveOrQueueOutcome {
+  const relationship = link.relationship;
+  const metadata = link.metadata ?? undefined;
+  const created = nowIso();
+  if (typeof link.href === "string" && link.href.trim() !== "") {
+    const href = link.href.trim();
+    const key = linkTextKey(href, true);
+    const have = readOne(db, { source_id: sourceId, via: "direct", relationship, text_key: key });
+    const extra = link.label ? { label: link.label } : undefined;
+    if (have) {
+      const next = mergeMeta(mergeMeta(parseMeta(have.metadata), metadata), extra);
+      setMetadata(db, have, next);
+    } else {
+      insertRow(db, {
+        source_id: sourceId, via: "direct", relationship, written: href, text_key: key, state: "external",
+        target_id: null, scope: null, bound_at: null,
+        metadata: JSON.stringify(withoutNulls({ ...(metadata ?? {}), ...(extra ?? {}) })), created_at: created,
+      });
     }
-  } catch {
-    return []; // Table doesn't exist — nothing has ever been ambiguous here.
+    return { status: "external", href };
   }
-  return rows;
-}
-
-/**
- * How many notes this target resolves to IN THE READER'S OWN SUB-VAULT — the
- * single place both scoped link surfaces decide what a reference means for a
- * tag-scoped reader, so they cannot drift:
- *
- *   - `>= 2` → ambiguous for this reader ({@link getAmbiguousLinksForNotes})
- *   - `0`    → broken for this reader ({@link getUnresolvedLinksForNotes})
- *   - `1`    → resolves cleanly; neither surface reports it
- *
- * A row that has gone stale (its target resolves to exactly one note again,
- * but no sweep has touched it yet) resolves through the SAME resolver its
- * write path used, so `resolved` has to be honoured explicitly — a resolved
- * `WikilinkResolution` carries an EMPTY `candidates` array, which would
- * otherwise read as "0 visible", i.e. broken.
- */
-function visibleResolutionCount(
-  db: Database,
-  targetPath: string,
-  relationship: string,
-  visible: (noteId: string) => boolean,
-): number {
-  const detail = relationship === WIKILINK_REL
-    ? resolveWikilinkDetailed(db, targetPath)
-    : resolveLinkTargetDetailed(db, targetPath);
-  if (detail.resolved) return detail.note_id && visible(detail.note_id) ? 1 : 0;
-  return detail.candidates.filter((c) => visible(c.note_id)).length;
-}
-
-/**
- * Build the `ambiguous_link` write-time warning. ONE template per relationship
- * shape (content `[[wikilink]]` vs a structured `links` entry), shared by every
- * producer AND by {@link narrowLinkWarningsForVisibility}'s re-decision, so a
- * scoped caller's warning text can never drift from the unscoped one.
- */
-export function ambiguousLinkWarning(
-  target: string,
-  relationship: string,
-  candidateCount: number,
-): QueryWarning {
-  return {
-    code: "ambiguous_link",
-    message: relationship === WIKILINK_REL
-      ? `wikilink target "${target}" matched ${candidateCount} notes — ambiguous, no link created. Use a more specific path, [[Target.ext]], or the note's ID to disambiguate.`
-      : `link target "${target}" (relationship "${relationship}") matched ${candidateCount} notes — ambiguous, no link created. Use a more specific path or the note's ID to disambiguate.`,
-    target,
-    relationship,
-    candidate_count: candidateCount,
-  };
-}
-
-/** Twin of {@link ambiguousLinkWarning} for the "matched nothing" outcome. */
-export function unresolvedLinkWarning(target: string, relationship: string): QueryWarning {
-  return {
-    code: "unresolved_link",
-    message: relationship === WIKILINK_REL
-      ? `wikilink target "${target}" did not resolve to any note — queued and will backfill automatically if a matching note is created later.`
-      : `link target "${target}" (relationship "${relationship}") did not resolve to any note — queued and will backfill automatically if a matching note is created later.`,
-    target,
-    relationship,
-  };
-}
-
-/**
- * WRITE-side twin of {@link getAmbiguousLinksForNotes}'s narrowing (vault#707).
- *
- * `create-note` / `update-note` echo a per-note `warnings` array, and an
- * `ambiguous_link` entry there carries a `candidate_count` derived VAULT-WIDE.
- * Without this, a `work`-scoped WRITER who saves a note containing `[[Dup]]`
- * learns from `candidate_count: 2` that a second `Dup` exists in a scope it
- * cannot see — the exact oracle vault#707 closed on the read side, reachable
- * through the write door instead.
- *
- * Same contract, same single decision function ({@link visibleResolutionCount}),
- * so the two doors cannot drift: a scoped writer gets exactly what an unscoped
- * writer would get on a vault containing only the notes it can see.
- *
- *   - `>= 2` visible → keep, with `candidate_count` = the VISIBLE count
- *   - `1`    visible → not ambiguous in this sub-vault; drop the warning
- *   - `0`    visible → demote to `unresolved_link` (a plain broken link)
- *
- * Non-`ambiguous_link` warnings pass through untouched: `unresolved_link`
- * means "matched nothing", which by construction fingerprints nothing (the
- * same reasoning vault#707 applied to `include_broken_links`). Callers pass
- * `visible` ONLY for a tag-scoped session, so the unscoped response is
- * byte-identical — this function is never called there.
- */
-export function narrowLinkWarningsForVisibility(
-  db: Database,
-  warnings: QueryWarning[],
-  visible: (noteId: string) => boolean,
-): QueryWarning[] {
-  const out: QueryWarning[] = [];
-  for (const w of warnings) {
-    if (w.code !== "ambiguous_link" || typeof w.target !== "string") {
-      out.push(w);
-      continue;
+  const written = (link.target ?? "").trim();
+  const key = linkTextKey(written);
+  const visible = writer?.visible;
+  const d = decide(db, "direct", written, visible);
+  if (d.state === "bound") {
+    // One link per (source, relationship, target): the row already pointing there takes the metadata.
+    const same = db.prepare(
+      `SELECT ${ROW_COLS} FROM links WHERE source_id = ? AND via = 'direct' AND relationship = ? AND target_id = ? LIMIT 1`,
+    ).get(sourceId, relationship, d.target) as LinkRow | null;
+    if (same) {
+      setMetadata(db, same, mergeMeta(parseMeta(same.metadata), metadata));
+      // Words that were waiting under another key are this same link now.
+      const waiting = readOne(db, { source_id: sourceId, via: "direct", relationship, text_key: key });
+      if (waiting && waiting.state !== "bound") deleteRow(db, waiting);
+      return { status: "resolved", note_id: d.target };
     }
-    const relationship = typeof w.relationship === "string" ? w.relationship : WIKILINK_REL;
-    const count = visibleResolutionCount(db, w.target, relationship, visible);
-    if (count >= 2) out.push(ambiguousLinkWarning(w.target, relationship, count));
-    else if (count === 0) out.push(unresolvedLinkWarning(w.target, relationship));
-    // count === 1 → resolves cleanly in this sub-vault; report nothing.
   }
-  return out;
-}
-
-export function getAmbiguousLinksForNotes(
-  db: Database,
-  noteIds: string[],
-  visible?: (noteId: string) => boolean,
-): Map<string, AmbiguousLink[]> {
-  const result = new Map<string, AmbiguousLink[]>(noteIds.map((id) => [id, []]));
-  if (noteIds.length === 0) return result;
-
-  const rows = readAmbiguousRows(db, noteIds);
-
-  for (const row of rows) {
-    const relationship = row.relationship || WIKILINK_REL;
-    let candidateCount = row.candidate_count;
-    if (visible) {
-      candidateCount = visibleResolutionCount(db, row.target_path, relationship, visible);
-      if (candidateCount < 2) continue; // not ambiguous in the reader's sub-vault
-    }
-    result.get(row.source_id)?.push({
-      target: row.target_path,
-      relationship,
-      candidate_count: candidateCount,
+  const have = readOne(db, { source_id: sourceId, via: "direct", relationship, text_key: key });
+  // D1: the same words already bound to a record this writer can't see. Nothing changes and the answer is the one a
+  // miss gets, so the duplicate check tells a narrow key nothing about the hidden record.
+  if (have && have.state === "bound" && visible && !visible(have.target_id!)) return { status: "queued" };
+  if (have) {
+    setMetadata(db, have, mergeMeta(parseMeta(have.metadata), metadata));
+    // D2: the words keep their binding; the answer is the record the link holds, not what the words name now.
+    if (have.state === "bound") return { status: "resolved", note_id: have.target_id! };
+    // An orphan stays one (it heals when its record comes back) unless the words now name one record; it waits.
+    if (have.state === "orphaned" && d.state !== "bound") return { status: "queued" };
+    if (d.state === "bound") setState(db, have, { state: "bound", target: d.target });
+    else if (d.state !== have.state) setState(db, have, { state: d.state });
+  } else {
+    insertRow(db, {
+      source_id: sourceId, via: "direct", relationship, written, text_key: key, state: d.state,
+      target_id: d.state === "bound" ? d.target : null, scope: visible ? writer?.scope ?? null : null,
+      bound_at: d.state === "bound" ? created : null,
+      metadata: JSON.stringify(withoutNulls(metadata ?? {})), created_at: created,
     });
   }
-  return result;
+  if (d.state === "bound") return { status: "resolved", note_id: d.target };
+  if (d.state === "ambiguous") return { status: "ambiguous", candidates: d.candidates };
+  return { status: "queued" };
 }
 
-/** Single-note convenience wrapper around {@link getAmbiguousLinksForNotes}. */
-export function getAmbiguousLinksForNote(
+/**
+ * Resolve a structured link NOW, or record it for later when no record matches yet — the pre-35 name for
+ * {@link addDirectLink}, kept for its callers. `metadata` rides the row from the start.
+ */
+export function resolveOrQueueLink(
   db: Database,
-  noteId: string,
+  sourceId: string,
+  target: string,
+  relationship: string,
   visible?: (noteId: string) => boolean,
-): AmbiguousLink[] {
-  return getAmbiguousLinksForNotes(db, [noteId], visible).get(noteId) ?? [];
+  opts?: { metadata?: Record<string, unknown> | null; scope?: string | null },
+): ResolveOrQueueOutcome {
+  return addDirectLink(db, sourceId, { target, relationship, metadata: opts?.metadata ?? undefined }, { visible, scope: opts?.scope ?? null });
+}
+
+/** Queue a structured-link forward-ref for lazy resolution (a `missing` direct row). */
+export function queueUnresolvedLink(db: Database, sourceId: string, targetPath: string, relationship: string): void {
+  const key = linkTextKey(targetPath);
+  if (readOne(db, { source_id: sourceId, via: "direct", relationship, text_key: key })) return;
+  insertRow(db, {
+    source_id: sourceId, via: "direct", relationship, written: targetPath, text_key: key, state: "missing",
+    target_id: null, scope: null, bound_at: null, metadata: "{}", created_at: nowIso(),
+  });
 }
 
 /**
- * Narrow a page of notes by the vault#581 `has_ambiguous_links` filter as a
- * TAG-SCOPED reader should see it. Core's SQL filter counts a persisted row
- * regardless of whether the reader can see the notes that collided, so on
- * its own it is an oracle: a scoped caller could sweep its whole in-scope
- * corpus and enumerate cross-scope naming collisions.
- *
- * The server layer therefore asks core for a SUPERSET and applies the real
- * predicate here:
- *   - `wanted === true` — the SQL filter is kept (every truly-ambiguous note
- *     also has a row, so `EXISTS` is a superset) and this drops the notes
- *     whose rows collapse to <2 visible candidates.
- *   - `wanted === false` — the SQL filter is LIFTED (it would have excluded
- *     notes that are not ambiguous in the reader's sub-vault, and a
- *     post-filter cannot add rows back), and this keeps only notes with no
- *     surviving row.
- *
- * Page-shortening is the same effect `filterNotesByTagScope` already has on
- * every scoped read — the page is narrowed after core drew it, so a scoped
- * page can come back shorter than `limit` while more results remain.
- * No-op when `wanted` is undefined or no predicate is injected (unscoped).
+ * Remove links a record wrote (`links.remove`): wherever they live (direct, field or body rows), every row under
+ * `relationship` that points at `targetId`, or is waiting on the words `written`, or points out at `href`. Returns
+ * how many rows went. The doors decide first whether the caller may see the link (D1).
  */
-export function narrowByVisibleAmbiguity<T extends { id: string }>(
+export function removeLinks(
   db: Database,
-  notes: T[],
-  wanted: boolean | undefined,
-  visible: ((noteId: string) => boolean) | undefined,
-): T[] {
-  if (wanted === undefined || !visible || notes.length === 0) return notes;
-  const byNote = getAmbiguousLinksForNotes(db, notes.map((n) => n.id), visible);
-  return notes.filter((n) => ((byNote.get(n.id)?.length ?? 0) > 0) === wanted);
+  sourceId: string,
+  relationship: string,
+  what: { targetId?: string; written?: string; href?: string },
+): number {
+  let n = 0;
+  if (what.targetId) {
+    n += db.prepare("DELETE FROM links WHERE source_id = ? AND relationship = ? AND target_id = ?")
+      .run(sourceId, relationship, what.targetId).changes;
+  }
+  if (what.written) {
+    n += db.prepare(
+      "DELETE FROM links WHERE source_id = ? AND relationship = ? AND text_key = ? AND state IN ('missing', 'ambiguous', 'orphaned')",
+    ).run(sourceId, relationship, linkTextKey(what.written)).changes;
+  }
+  if (what.href) {
+    n += db.prepare("DELETE FROM links WHERE source_id = ? AND relationship = ? AND text_key = ? AND state = 'external'")
+      .run(sourceId, relationship, linkTextKey(what.href, true)).changes;
+  }
+  return n;
 }
 
+// ---------------------------------------------------------------------------
+// Healing — rows that bind when a matching record appears, is renamed or comes back
+// ---------------------------------------------------------------------------
+
 /**
- * The `hasAmbiguousLinks` value to push into SQL for a reader that will be
- * narrowed by {@link narrowByVisibleAmbiguity} afterwards. `true` stays (it
- * is a superset); `false` is lifted to `undefined` (it is not). Identity for
- * unscoped readers. Shared by both doors so REST and MCP cannot drift on
- * which polarity is safe to push down.
+ * A record appeared or moved: bind every missing or orphaned row whose words now resolve to it, in each row's own
+ * writer's view, and every orphan that pointed at its id (a restore, or an explicit-id recreate). Candidates come
+ * from `links_by_words` (the record's names, lower-cased in JS so a non-ASCII title matches) and `links_by_was`.
+ * Returns how many rows bound.
  */
-export function sqlHasAmbiguousLinks(
-  wanted: boolean | undefined,
-  scoped: boolean,
-): boolean | undefined {
-  return scoped && wanted === false ? undefined : wanted;
+export function resolveUnresolvedWikilinks(db: Database, notePath: string | null | undefined, noteId: string): number {
+  const note = getNote(db, noteId);
+  if (!note) return 0;
+  const keys = new Set(noteResolutionKeys(note));
+  if (notePath) for (const k of pathResolutionKeys(notePath, note.extension)) keys.add(k);
+  keys.add(noteId.toLowerCase());
+  const keyList = [...keys];
+  const rows: LinkRow[] = [];
+  for (const chunk of chunkForInClause(keyList)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    rows.push(...db.prepare(
+      `SELECT ${ROW_COLS} FROM links WHERE state <> 'external' AND text_key IN (${placeholders}) AND state IN ('missing', 'orphaned')`,
+    ).all(...chunk) as LinkRow[]);
+  }
+  let bound = 0;
+  for (const row of rows) {
+    if (row.via === "body" && row.source_id === noteId) continue;
+    const view = rowView(db, row);
+    if (view === null) continue; // frozen
+    const detail = narrowForWriter(resolveFor(db, row.via, row.written), view);
+    if (!detail.resolved || detail.note_id !== noteId) continue;
+    if (view && !view(noteId)) continue;
+    setState(db, row, { state: "bound", target: noteId });
+    bound++;
+  }
+  bound += healOrphansOf(db, noteId);
+  return bound;
+}
+
+/** Bind every orphan that pointed at `noteId` (D7: its record is back). Scoped orphans only for a key that sees it. */
+export function healOrphansOf(db: Database, noteId: string): number {
+  const rows = db.prepare(
+    `SELECT ${ROW_COLS} FROM links WHERE was_id = ? AND state = 'orphaned'`,
+  ).all(noteId) as LinkRow[];
+  let n = 0;
+  for (const row of rows) {
+    const view = rowView(db, row);
+    if (view === null || (view && !view(noteId))) continue;
+    // A body orphan whose words now name another record stays for its words to decide (a re-save or a sweep).
+    if (row.via === "body") {
+      const detail = resolveFor(db, "body", row.written);
+      if (detail.resolved && detail.note_id !== noteId) continue;
+    }
+    setState(db, row, { state: "bound", target: noteId });
+    n++;
+  }
+  return n;
 }
 
 /**
- * Every string a `[[wikilink]]` / structured-link target could have used to
- * match `note` — its path, its basename, its `path.ext` form, and its H1
- * title: the four legs {@link resolveWikilinkDetailed} matches on, so this is
- * a complete necessary-condition superset. Lower-cased and trimmed. Shared by
- * {@link requeueInboundWikilinksForDelete}'s pre-filter and
- * {@link refreshAmbiguousLinks}'s scope so the two can't drift on what
- * "targets this note" means.
+ * Re-evaluate every ambiguous row whose words are one of `keys` — called after a record is created, deleted or
+ * renamed with that record's names (plus a rename's old names). Each row is re-resolved in its own writer's view:
+ * one match binds it, none makes it missing, several leave it ambiguous. Returns how many rows changed.
+ */
+export function refreshAmbiguousLinks(db: Database, keys: (string | null | undefined)[]): number {
+  const normalized = [...new Set(keys.map((k) => k?.trim().toLowerCase()).filter((k): k is string => Boolean(k)))];
+  if (normalized.length === 0) return 0;
+  const rows: LinkRow[] = [];
+  for (const chunk of chunkForInClause(normalized)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    rows.push(...db.prepare(
+      `SELECT ${ROW_COLS} FROM links WHERE state <> 'external' AND text_key IN (${placeholders}) AND state = 'ambiguous'`,
+    ).all(...chunk) as LinkRow[]);
+  }
+  let changed = 0;
+  for (const row of rows) if (redecide(db, row) !== null) changed++;
+  return changed;
+}
+
+/**
+ * Before 35 a delete re-queued the deleted record's inbound body links by re-reading each source's text. The
+ * `links_orphan_target` trigger keeps every inbound row now (orphaned, with its words), so this has nothing to do.
+ */
+export function requeueInboundWikilinksForDelete(_db: Database, _noteId: string): void {}
+
+/**
+ * Every string a `[[wikilink]]` / structured-link target could have used to match `note` — its path, its basename,
+ * its `path.ext` form, and its H1 title: the four legs {@link resolveWikilinkDetailed} matches on. Lower-cased and
+ * trimmed: the form `text_key` is in.
  */
 export function noteResolutionKeys(note: Pick<Note, "path" | "extension" | "content"> | null | undefined): string[] {
   const keys = new Set<string>();
@@ -1502,116 +1102,307 @@ export function pathResolutionKeys(path: string | null | undefined, extension?: 
   return keys.map((k) => k.trim().toLowerCase()).filter(Boolean);
 }
 
-/**
- * Re-evaluate every persisted ambiguous row whose target is one of `keys` —
- * the self-healing counterpart of {@link resolveUnresolvedWikilinks}, and the
- * reason `has_ambiguous_links` can't go stale when the collision is cleaned
- * up. Called AFTER a note is created, deleted, or repathed, with that note's
- * {@link noteResolutionKeys} (plus the OLD path's keys on a rename), so the
- * scan is bounded to rows that note could possibly have been a candidate for.
- *
- * Each surviving row is re-run through the SAME resolver its write path used
- * (picked by `relationship`, exactly as the unresolved sweep does), and lands
- * in one of three places:
- *
- *   - resolves to exactly one note now (a candidate was deleted or renamed
- *     away) → the link is created and the row is dropped. The reference is
- *     no longer ambiguous, so it must stop being reported as such.
- *   - still ambiguous → the row stays; `candidate_count` is refreshed if the
- *     number of colliding notes changed.
- *   - matches nothing now (every candidate is gone) → the row moves to
- *     `unresolved_wikilinks`, i.e. it becomes an ordinary BROKEN link that
- *     `has_broken_links` reports and the normal backfill can later heal.
- *
- * Returns the number of rows changed. No-op (one bounded SELECT, or none at
- * all when the table has never been created) on a vault with no ambiguity.
- */
-export function refreshAmbiguousLinks(db: Database, keys: (string | null | undefined)[]): number {
-  const normalized = [...new Set(
-    keys.map((k) => k?.trim().toLowerCase()).filter((k): k is string => Boolean(k)),
-  )];
-  if (normalized.length === 0) return 0;
+// ---------------------------------------------------------------------------
+// Reading unbound links — broken (missing, orphaned) and ambiguous, as each reader sees the vault
+// ---------------------------------------------------------------------------
 
-  let rows: { source_id: string; target_path: string; relationship: string; candidate_count: number }[];
-  try {
-    // `keys` is at most a handful of strings (one note's resolution keys,
-    // optionally plus an old path's), so this stays well under the bound-param
-    // cap that `chunkForInClause` guards elsewhere.
-    const clauses = normalized.map(() => "target_path = ? COLLATE NOCASE").join(" OR ");
-    rows = db.prepare(
-      `SELECT source_id, target_path, relationship, candidate_count FROM ambiguous_wikilinks WHERE ${clauses}`,
-    ).all(...normalized) as typeof rows;
-  } catch {
-    return 0; // Table doesn't exist — nothing has ever been ambiguous here.
-  }
-  if (rows.length === 0) return 0;
+/** An unbound link across the vault (`GET /unresolved-wikilinks`). */
+export interface UnresolvedWikilink {
+  source_id: string;
+  source_path?: string;
+  target_path: string;
+  /** `"wikilink"` for body links; the relationship otherwise. */
+  relationship: string;
+}
 
-  const drop = db.prepare(
-    "DELETE FROM ambiguous_wikilinks WHERE source_id = ? AND target_path = ? AND relationship = ?",
-  );
-  const bumpCount = db.prepare(
-    "UPDATE ambiguous_wikilinks SET candidate_count = ? WHERE source_id = ? AND target_path = ? AND relationship = ?",
-  );
-
-  let changed = 0;
-  for (const row of rows) {
-    const relationship = row.relationship || WIKILINK_REL;
-    const detail = relationship === WIKILINK_REL
-      ? resolveWikilinkDetailed(db, row.target_path)
-      : resolveLinkTargetDetailed(db, row.target_path);
-
-    if (detail.resolved) {
-      // Wikilinks never self-link (write-time skips them), so guard here too.
-      if (detail.note_id !== row.source_id) {
-        linkOps.createLink(db, row.source_id, detail.note_id!, relationship);
-      }
-      drop.run(row.source_id, row.target_path, relationship);
-      changed++;
-    } else if (detail.ambiguous) {
-      if (detail.candidates.length !== row.candidate_count) {
-        bumpCount.run(detail.candidates.length, row.source_id, row.target_path, relationship);
-        changed++;
-      }
-    } else {
-      drop.run(row.source_id, row.target_path, relationship);
-      queueUnresolvedLink(db, row.source_id, row.target_path, relationship);
-      changed++;
+function sourcePaths(db: Database, ids: string[]): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  for (const chunk of chunkForInClause([...new Set(ids)])) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    for (const r of db.prepare(`SELECT id, path FROM notes WHERE id IN (${placeholders})`).all(...chunk) as { id: string; path: string | null }[]) {
+      out.set(r.id, r.path);
     }
   }
-  return changed;
+  return out;
+}
+
+/**
+ * The words each source's own text writes in `[[...]]`, for the sources given. A bound body row to a record a scoped
+ * reader can't see is reported by its words only when the source's text says them: a row made some other way (by id,
+ * through an import, or kept from before 35 with the target's path as its words) could otherwise name the hidden
+ * record (vault#714).
+ */
+function bracketWordsOf(db: Database, sourceIds: string[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const chunk of chunkForInClause([...new Set(sourceIds)])) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    for (const n of db.prepare(`SELECT id, content FROM notes WHERE id IN (${placeholders})`).all(...chunk) as { id: string; content: string | null }[]) {
+      out.set(n.id, new Set(parseWikilinks(n.content ?? "").map((w) => linkTextKey(w.target))));
+    }
+  }
+  return out;
+}
+
+/**
+ * List broken links (missing or orphaned) across the vault. `narrow` (a tag-scoped or skills-pinned reader) leaves
+ * out orphaned direct links: their words may name the deleted record, which that reader may never have been able to
+ * see, and before schema 35 such a link went with its record. A body or field link's words are in its source's text
+ * or value, which the reader sees anyway.
+ */
+export function listUnresolvedWikilinks(db: Database, limit = 50, opts: { narrow?: boolean } = {}): { unresolved: UnresolvedWikilink[]; count: number } {
+  const where = `state IN ('missing', 'orphaned')${opts.narrow ? " AND NOT (state = 'orphaned' AND via = 'direct')" : ""}`;
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM links WHERE ${where}`).get() as { c: number }).c;
+  const rows = db.prepare(
+    `SELECT source_id, written, relationship FROM links WHERE ${where} ORDER BY source_id, relationship, text_key LIMIT ?`,
+  ).all(limit) as { source_id: string; written: string; relationship: string }[];
+  if (rows.length === 0) return { unresolved: [], count: total };
+  const paths = sourcePaths(db, rows.map((r) => r.source_id));
+  return {
+    unresolved: rows.map((r) => ({
+      source_id: r.source_id,
+      source_path: paths.get(r.source_id) ?? undefined,
+      target_path: r.written,
+      relationship: r.relationship,
+    })),
+    count: total,
+  };
+}
+
+/**
+ * The ambiguous rows that are BROKEN in a tag-scoped reader's own sub-vault — every candidate invisible to it —
+ * shaped for `/unresolved-wikilinks` (vault#239). Callers apply their own source-note scope filter afterwards.
+ */
+export function listZeroVisibleAmbiguousAsUnresolved(
+  db: Database,
+  visible: (noteId: string) => boolean,
+  limit = 50,
+): UnresolvedWikilink[] {
+  const rows = db.prepare(
+    `SELECT ${ROW_COLS} FROM links WHERE state = 'ambiguous' ORDER BY source_id LIMIT ?`,
+  ).all(limit) as LinkRow[];
+  const out = rows.filter((r) => candidateCount(db, r, visible) === 0);
+  const paths = sourcePaths(db, out.map((r) => r.source_id));
+  return out.map((r) => ({ source_id: r.source_id, source_path: paths.get(r.source_id) ?? undefined, target_path: r.written, relationship: r.relationship }));
+}
+
+/**
+ * Bound body and field links whose target a scoped reader can't see, shaped for its unresolved listing (vault#714):
+ * in its sub-vault they match nothing. Reported by their own words (the source's text or value, which the reader
+ * can see), never the hidden target's path; direct links are left out (their words may name the hidden record).
+ * Bounded: at most 2,000 rows scanned.
+ */
+export function listResolvedToInvisibleAsUnresolved(
+  db: Database,
+  visible: (noteId: string) => boolean,
+  limit = 50,
+): UnresolvedWikilink[] {
+  if (limit <= 0) return [];
+  const rows = db.prepare(
+    `SELECT source_id, via, written, relationship, target_id FROM links
+      WHERE target_id IS NOT NULL AND via IN ('body', 'field') ORDER BY source_id, relationship, text_key LIMIT ?`,
+  ).all(Math.min(2000, Math.max(200, limit * 20))) as { source_id: string; written: string; relationship: string; target_id: string }[];
+  const hidden = rows.filter((r) => !visible(r.target_id));
+  const words = bracketWordsOf(db, hidden.filter((r) => r.relationship === WIKILINK_REL).map((r) => r.source_id));
+  const out: UnresolvedWikilink[] = [];
+  for (const row of hidden) {
+    if (row.relationship === WIKILINK_REL && !words.get(row.source_id)?.has(linkTextKey(row.written))) continue;
+    out.push({ source_id: row.source_id, target_path: row.written, relationship: row.relationship });
+    if (out.length >= limit) break;
+  }
+  const paths = sourcePaths(db, out.map((r) => r.source_id));
+  for (const r of out) r.source_path = paths.get(r.source_id) ?? undefined;
+  return out;
+}
+
+/** One note's dangling outbound link, as surfaced on a note read (vault#555). */
+export interface BrokenLink {
+  target: string;
+  relationship: string;
+}
+
+/**
+ * Each note's broken outbound links — `include_broken_links` on `query-notes` / `GET /notes`: its missing and
+ * orphaned rows, by their words. One query per 100 notes.
+ *
+ * `visible` (vault#239, #714), for a TAG-SCOPED reader, adds what is broken in its own sub-vault: ambiguous rows none
+ * of whose candidates it can see, and bound body/field links whose target it can't see (by the words the source's
+ * own text or value used); it leaves out orphaned direct links (see listUnresolvedWikilinks). An unscoped reader
+ * does no extra work.
+ */
+export function getUnresolvedLinksForNotes(
+  db: Database,
+  noteIds: string[],
+  visible?: (noteId: string) => boolean,
+): Map<string, BrokenLink[]> {
+  const result = new Map<string, BrokenLink[]>(noteIds.map((id) => [id, []]));
+  if (noteIds.length === 0) return result;
+  const states: LinkState[] = visible ? ["missing", "orphaned", "ambiguous", "bound"] : ["missing", "orphaned"];
+  const rows = readRowsForSources(db, noteIds, states)
+    .sort((a, b) => (a.relationship + "\u0000" + a.text_key < b.relationship + "\u0000" + b.text_key ? -1 : 1));
+  const hiddenBody = visible
+    ? rows.filter((r) => r.state === "bound" && r.via === "body" && !visible(r.target_id!)).map((r) => r.source_id)
+    : [];
+  const words = hiddenBody.length > 0 ? bracketWordsOf(db, hiddenBody) : new Map<string, Set<string>>();
+  for (const row of rows) {
+    // A narrow reader isn't told of someone's direct link to a deleted record (see listUnresolvedWikilinks).
+    if (visible && row.state === "orphaned" && row.via === "direct") continue;
+    let broken = row.state === "missing" || row.state === "orphaned";
+    if (!broken && visible) {
+      if (row.state === "ambiguous") broken = candidateCount(db, row, visible) === 0;
+      else if (row.state === "bound" && row.via !== "direct" && !visible(row.target_id!)) {
+        broken = row.via === "field" || !!words.get(row.source_id)?.has(row.text_key);
+      }
+    }
+    if (broken) result.get(row.source_id)?.push({ target: row.written, relationship: row.relationship });
+  }
+  return result;
+}
+
+/** Single-note convenience wrapper around {@link getUnresolvedLinksForNotes}. */
+export function getUnresolvedLinksForNote(db: Database, noteId: string, visible?: (noteId: string) => boolean): BrokenLink[] {
+  return getUnresolvedLinksForNotes(db, [noteId], visible).get(noteId) ?? [];
+}
+
+/** Narrow a page by `has_broken_links` as a TAG-SCOPED reader sees it (vault#239); no-op unscoped. */
+export function narrowByVisibleBrokenness<T extends { id: string }>(
+  db: Database,
+  notes: T[],
+  wanted: boolean | undefined,
+  visible: ((noteId: string) => boolean) | undefined,
+): T[] {
+  if (wanted === undefined || !visible || notes.length === 0) return notes;
+  const byNote = getUnresolvedLinksForNotes(db, notes.map((n) => n.id), visible);
+  return notes.filter((n) => ((byNote.get(n.id)?.length ?? 0) > 0) === wanted);
+}
+
+/** `hasBrokenLinks` to push into SQL: both polarities are lifted under scope (vault#239). */
+export function sqlHasBrokenLinks(wanted: boolean | undefined, scoped: boolean): boolean | undefined {
+  return scoped ? undefined : wanted;
+}
+
+/** One note's ambiguous outbound link, as surfaced on a note read (vault#581). */
+export interface AmbiguousLink {
+  target: string;
+  relationship: string;
+  /** How many records the words match, in the reader's view. */
+  candidate_count: number;
+}
+
+/**
+ * Each note's ambiguous outbound links — `include_ambiguous_links`. The count is the reader's: re-resolved now,
+ * and for a TAG-SCOPED reader (`visible`) only the candidates it can see, a row reported only while two or more
+ * remain (vault#581, #707), so it can't learn that a record it can't see shares the name.
+ */
+export function getAmbiguousLinksForNotes(
+  db: Database,
+  noteIds: string[],
+  visible?: (noteId: string) => boolean,
+): Map<string, AmbiguousLink[]> {
+  const result = new Map<string, AmbiguousLink[]>(noteIds.map((id) => [id, []]));
+  if (noteIds.length === 0) return result;
+  for (const row of readRowsForSources(db, noteIds, ["ambiguous"])) {
+    let count = candidateCount(db, row, visible);
+    if (visible && count < 2) continue;
+    if (count < 2) count = 2; // a row a sweep hasn't reached yet still says what it was written as
+    result.get(row.source_id)?.push({ target: row.written, relationship: row.relationship, candidate_count: count });
+  }
+  return result;
+}
+
+/** Single-note convenience wrapper around {@link getAmbiguousLinksForNotes}. */
+export function getAmbiguousLinksForNote(db: Database, noteId: string, visible?: (noteId: string) => boolean): AmbiguousLink[] {
+  return getAmbiguousLinksForNotes(db, [noteId], visible).get(noteId) ?? [];
+}
+
+/** Narrow a page by `has_ambiguous_links` as a TAG-SCOPED reader sees it (vault#581); no-op unscoped. */
+export function narrowByVisibleAmbiguity<T extends { id: string }>(
+  db: Database,
+  notes: T[],
+  wanted: boolean | undefined,
+  visible: ((noteId: string) => boolean) | undefined,
+): T[] {
+  if (wanted === undefined || !visible || notes.length === 0) return notes;
+  const byNote = getAmbiguousLinksForNotes(db, notes.map((n) => n.id), visible);
+  return notes.filter((n) => ((byNote.get(n.id)?.length ?? 0) > 0) === wanted);
+}
+
+/** `hasAmbiguousLinks` to push into SQL: `true` stays (a superset), `false` is lifted under scope. */
+export function sqlHasAmbiguousLinks(wanted: boolean | undefined, scoped: boolean): boolean | undefined {
+  return scoped && wanted === false ? undefined : wanted;
+}
+
+/**
+ * How many notes this target resolves to IN THE READER'S OWN SUB-VAULT: `>= 2` ambiguous, `0` broken, `1` clean.
+ * Shared by the warning narrowing so the scoped surfaces cannot drift.
+ */
+function visibleResolutionCount(
+  db: Database,
+  targetPath: string,
+  relationship: string,
+  visible: (noteId: string) => boolean,
+): number {
+  return candidateCount(db, { via: relationship === WIKILINK_REL ? "body" : "direct", written: targetPath }, visible);
+}
+
+/** Build the `ambiguous_link` write-time warning (one template per relationship shape). */
+export function ambiguousLinkWarning(target: string, relationship: string, candidateCount: number): QueryWarning {
+  return {
+    code: "ambiguous_link",
+    message: relationship === WIKILINK_REL
+      ? `wikilink target "${target}" matched ${candidateCount} notes — ambiguous, no link created. Use a more specific path, [[Target.ext]], or the note's ID to disambiguate.`
+      : `link target "${target}" (relationship "${relationship}") matched ${candidateCount} notes — ambiguous, no link created. Use a more specific path or the note's ID to disambiguate.`,
+    target,
+    relationship,
+    candidate_count: candidateCount,
+  };
+}
+
+/** Twin of {@link ambiguousLinkWarning} for the "matched nothing" outcome. */
+export function unresolvedLinkWarning(target: string, relationship: string): QueryWarning {
+  return {
+    code: "unresolved_link",
+    message: relationship === WIKILINK_REL
+      ? `wikilink target "${target}" did not resolve to any note — queued and will backfill automatically if a matching note is created later.`
+      : `link target "${target}" (relationship "${relationship}") did not resolve to any note — queued and will backfill automatically if a matching note is created later.`,
+    target,
+    relationship,
+  };
+}
+
+/**
+ * Re-decide a write response's `ambiguous_link` warnings in a scoped writer's sub-vault (vault#707): `>= 2` visible
+ * keeps it with the visible count, `1` drops it, `0` demotes it to `unresolved_link`. Others pass through.
+ */
+export function narrowLinkWarningsForVisibility(
+  db: Database,
+  warnings: QueryWarning[],
+  visible: (noteId: string) => boolean,
+): QueryWarning[] {
+  const out: QueryWarning[] = [];
+  for (const w of warnings) {
+    if (w.code !== "ambiguous_link" || typeof w.target !== "string") {
+      out.push(w);
+      continue;
+    }
+    const relationship = typeof w.relationship === "string" ? w.relationship : WIKILINK_REL;
+    const count = visibleResolutionCount(db, w.target, relationship, visible);
+    if (count >= 2) out.push(ambiguousLinkWarning(w.target, relationship, count));
+    else if (count === 0) out.push(unresolvedLinkWarning(w.target, relationship));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
-// Structured links — same resolution + lazy forward-ref semantics as
-// [[wikilinks]] (vault#555). A structured `links: [{target, relationship}]`
-// entry (create-note/update-note) used to resolve by exact path only, with
-// no basename fallback and no forward-ref queueing — silently dropping the
-// edge whenever the equivalent `[[wikilink]]` would have resolved. These
-// helpers give both the MCP tool layer (core/src/mcp.ts) and the REST
-// handler layer (src/routes.ts) one shared implementation so they can't
-// drift.
+// Structured-link target resolution (vault#555) — shared by MCP and REST
 // ---------------------------------------------------------------------------
 
-/**
- * Resolve a structured-link `target` — an ID or a path/title — to a note
- * ID. ID lookup first (structured links accept "note ID or path" per the
- * tool docs; wikilinks never carry a raw ID), then the SAME path/basename/
- * title resolution `[[wikilinks]]` use ({@link resolveWikilink}: explicit
- * extension, exact path, basename, then H1-title fallback on a clean miss).
- */
+/** Resolve a structured-link `target` — an ID or a path/title — to a note ID (ID first, then as `[[wikilinks]]` do). */
 export function resolveLinkTarget(db: Database, idOrPath: string): string | null {
   const detail = resolveLinkTargetDetailed(db, idOrPath);
   return detail.resolved ? detail.note_id! : null;
 }
 
-/**
- * Detailed counterpart to {@link resolveLinkTarget} — same ID-then-path/
- * basename resolution order, but surfaces AMBIGUOUS (≥2 path/basename
- * matches, vault#570) as a distinct outcome instead of collapsing it into
- * the same `null` a genuine miss returns. An ID lookup is never ambiguous
- * (the `id` column is the primary key), so ambiguity can only arise from
- * the path/basename fallback — {@link resolveWikilinkDetailed}.
- */
+/** Detailed {@link resolveLinkTarget}: ambiguous (≥2 path/basename/title matches) is its own outcome (vault#570). */
 export function resolveLinkTargetDetailed(db: Database, idOrPath: string): WikilinkResolution {
   const byId = db.prepare("SELECT id, path FROM notes WHERE id = ?").get(idOrPath) as { id: string; path: string | null } | null;
   if (byId) {
@@ -1620,98 +1411,21 @@ export function resolveLinkTargetDetailed(db: Database, idOrPath: string): Wikil
   return resolveWikilinkDetailed(db, idOrPath);
 }
 
-/**
- * Resolve a structured-link `target` (create-note/update-note `links`) to
- * its full {@link Note} — same ID-or-path/title semantics as `[[wikilinks]]`
- * via {@link resolveLinkTarget}. Used for `links.remove`, where the
- * bracket-cleanup step needs the target's `path`, not just its ID.
- * `links.add` resolution goes through {@link resolveOrQueueLink} instead
- * (it also queues a forward-ref on a miss). Single home for both the MCP
- * tool layer (core/src/mcp.ts) and the REST handler layer (src/routes.ts) —
- * vault#555 generalist review, was duplicated verbatim in both.
- */
+/** A link target (id, path or title) as `visible` sees the vault: the one record it names, or null (none, or several). */
+export function resolveTargetForWriter(db: Database, target: string, visible?: (noteId: string) => boolean): string | null {
+  const d = decide(db, "direct", target, visible);
+  return d.state === "bound" ? d.target : null;
+}
+
+/** Resolve a structured-link `target` to its full {@link Note} (`links.remove` needs the target's path). */
 export function resolveStructuredLinkNote(db: Database, target: string): Note | null {
   const id = resolveLinkTarget(db, target);
   return id ? getNote(db, id) : null;
 }
 
-/** Queue a structured-link forward-ref for lazy resolution. */
-export function queueUnresolvedLink(
-  db: Database,
-  sourceId: string,
-  targetPath: string,
-  relationship: string,
-): void {
-  ensureUnresolvedTable(db);
-  db.prepare(
-    "INSERT OR IGNORE INTO unresolved_wikilinks (source_id, target_path, relationship) VALUES (?, ?, ?)",
-  ).run(sourceId, targetPath, relationship);
-}
-
-/** Outcome of {@link resolveOrQueueLink} — a discriminated union so callers can't confuse "queued" with "ambiguous" (vault#570; both used to collapse to the same `null`). */
-export type ResolveOrQueueOutcome =
-  | { status: "resolved"; note_id: string }
-  | { status: "ambiguous"; candidates: { note_id: string; path: string }[] }
-  | { status: "queued" };
-
 /**
- * Drop any pending forward-ref queued for `sourceId` under `relationship`,
- * regardless of the (stale) `target_path` it names. Used by the
- * `reference`-field auto-link sync (core/src/store.ts's
- * `syncReferenceFieldLinks`, vault#typed-reference-field) before re-resolving
- * a changed field value — without this, a field that used to point at an
- * unresolved target and is then changed to a different (or removed) value
- * would leave the OLD forward-ref queued forever, since
- * {@link queueUnresolvedLink}'s primary key includes `target_path` and a
- * changed value queues under a NEW key rather than replacing the old row.
- * Safe no-op when the table doesn't exist yet.
- */
-export function clearQueuedLink(db: Database, sourceId: string, relationship: string): void {
-  try {
-    db.prepare(
-      "DELETE FROM unresolved_wikilinks WHERE source_id = ? AND relationship = ?",
-    ).run(sourceId, relationship);
-  } catch {
-    // Table may not exist yet — nothing to clear.
-  }
-}
-
-/**
- * Drop exactly ONE pending forward-ref — scoped by `targetPath` in addition
- * to `sourceId`/`relationship` (the full `unresolved_wikilinks` primary
- * key). Used by the `cardinality:"many"` reference-field array sync
- * (core/src/store.ts's `syncReferenceFieldLinks`) when a SPECIFIC array
- * element is removed from a field's value: unlike the scalar path (which
- * owns the ENTIRE relationship namespace and can safely clear every queued
- * row via {@link clearQueuedLink}), an array field can have MULTIPLE
- * pending forward-refs under the same relationship at once (one per
- * unresolved element) — blanket-clearing all of them on a single element's
- * removal would silently drop the other still-pending elements' queue rows.
- * Safe no-op when the table doesn't exist yet or nothing is queued for this
- * exact (source, target, relationship) triple.
- */
-export function clearQueuedLinkTarget(
-  db: Database,
-  sourceId: string,
-  relationship: string,
-  targetPath: string,
-): void {
-  try {
-    db.prepare(
-      "DELETE FROM unresolved_wikilinks WHERE source_id = ? AND relationship = ? AND target_path = ? COLLATE NOCASE",
-    ).run(sourceId, relationship, targetPath);
-  } catch {
-    // Table may not exist yet — nothing to clear.
-  }
-}
-
-/**
- * Scope gap 1 (round-1 review): an ambiguous name, as the WRITER sees it. Of
- * the notes sharing the name, only those it may see count: one left resolves
- * to it (the writer means the note it can see), none left is a miss, two or
- * more stay ambiguous among those. Otherwise one visible plus one hidden
- * candidate made no link and, narrowed, no warning: telling the writer a
- * hidden note shares the name. Unscoped (`visible` absent): unchanged.
+ * Scope gap 1: an ambiguous name, as the WRITER sees it. Of the notes sharing the name, only those it may see count:
+ * one left resolves to it, none left is a miss, two or more stay ambiguous among those. Unscoped: unchanged.
  */
 function narrowForWriter(detail: WikilinkResolution, visible?: (noteId: string) => boolean): WikilinkResolution {
   if (!visible || !detail.ambiguous) return detail;
@@ -1722,180 +1436,165 @@ function narrowForWriter(detail: WikilinkResolution, visible?: (noteId: string) 
 }
 
 /**
- * Resolve a structured link NOW, or queue it for lazy resolution when the
- * target doesn't exist yet — mirroring the wikilink forward-ref contract
- * (a target created later, in this same batch or a future call, backfills
- * the edge automatically via {@link resolveUnresolvedWikilinks}).
- *
- * Returns a {@link ResolveOrQueueOutcome}:
- *   - `"resolved"` — the edge should be created against `note_id` now.
- *   - `"ambiguous"` (vault#570) — the target matched ≥2 notes (e.g. two
- *     notes sharing an H1 title). NEITHER linked nor queued for backfill —
- *     see {@link syncWikilinks}'s doc comment for why queuing an ambiguous
- *     target into `unresolved_wikilinks` would be wrong — but recorded in
- *     `ambiguous_wikilinks` (vault#581) so it stays queryable after the
- *     write. Callers MUST surface a distinct `ambiguous_link` warning
- *     naming the target + `candidates.length`.
- *   - `"queued"` — the target matched NO note; queued for lazy backfill.
- *     Callers MUST surface an `unresolved_link` warning naming the target.
- *
- * The write itself never fails on either non-`"resolved"` outcome — silence
- * is never the fallback (vault#555 — "the API should never silently do the
- * wrong thing").
- */
-export function resolveOrQueueLink(
-  db: Database,
-  sourceId: string,
-  target: string,
-  relationship: string,
-  /**
-   * Scope gap 1: which notes the writer may see (tag-scoped writers only). A
-   * target it can't see resolves as one that matched nothing: queued, and the
-   * caller gives the same `unresolved_link` warning, so no link is made into
-   * a hidden note and the answer doesn't say one exists.
-   */
-  visible?: (noteId: string) => boolean,
-): ResolveOrQueueOutcome {
-  const detail = narrowForWriter(resolveLinkTargetDetailed(db, target), visible);
-  if (detail.ambiguous) {
-    // vault#581 — record the collision so it survives the response. Every
-    // structured-link write path (MCP create/update-note, REST POST/PATCH,
-    // typed `reference` fields) funnels through here, so persisting once
-    // here covers all of them and can't drift from the warning.
-    queueAmbiguousLink(db, sourceId, target, relationship, detail.candidates.length);
-    return { status: "ambiguous", candidates: detail.candidates };
-  }
-  // Not ambiguous (any more): drop a stale row this exact (source, target,
-  // relationship) may have left behind on an earlier write.
-  clearAmbiguousLinkTarget(db, sourceId, relationship, target);
-  if (detail.resolved && (!visible || visible(detail.note_id!))) return { status: "resolved", note_id: detail.note_id! };
-  queueUnresolvedLink(db, sourceId, target, relationship);
-  return { status: "queued" };
-}
-
-/**
- * Content-wikilink counterpart of the `unresolved_link`/`ambiguous_link`
- * warnings structured `links` already produce via {@link resolveOrQueueLink}
- * (vault#570 — content-parsed `[[wikilinks]]` to a missing target used to
- * fire NO write-time warning at all, even though the equivalent structured
- * `links` entry did). READ-ONLY: does not mutate `unresolved_wikilinks` or
- * create/remove any link — that mutation already happened inside
- * {@link syncWikilinks} (called from `Store.createNote`/`updateNote`).
- * Callers invoke this AFTER the note's content is committed, passing the
- * SAME `noteId`/`content` pair, to recompute the identical per-target
- * classification for the response's `warnings` array — single source of
- * truth is {@link resolveWikilinkDetailed}, so this can't drift from what
- * `syncWikilinks` actually did. Mirrors `syncWikilinks`'s target selection
- * exactly: same lowercase-target dedupe key (via
- * {@link dedupeWikilinkTargets}), same self-link skip (a wikilink resolving
- * to the note's own id is neither linked nor warned about).
+ * The `unresolved_link`/`ambiguous_link` warnings for a record's body links (vault#570), READ-ONLY: recomputed from
+ * the text as the writer sees the vault, after the write committed. Same dedupe and self-link skip as the sync.
  */
 export function getContentWikilinkWarnings(
   db: Database,
   noteId: string,
   content: string,
-  /** Scope gap 1: a target the writer can't see warns as one that matched nothing (see {@link syncWikilinks}). */
+  /** Scope gap 1: a target the writer can't see warns as one that matched nothing. */
   visible?: (noteId: string) => boolean,
 ): QueryWarning[] {
   const targetMap = dedupeWikilinkTargets(parseWikilinks(content));
   const warnings: QueryWarning[] = [];
-
-  for (const [, wl] of targetMap) {
+  // A word whose row is already bound (D2 kept it) gives no warning, whatever the words would match today.
+  const boundKeys = new Set(
+    (db.prepare("SELECT text_key FROM links WHERE source_id = ? AND via = 'body' AND state = 'bound'").all(noteId) as { text_key: string }[])
+      .map((r) => r.text_key),
+  );
+  for (const [key, wl] of targetMap) {
+    if (boundKeys.has(key)) continue;
     const detail = narrowForWriter(resolveWikilinkDetailed(db, wl.target), visible);
     if (detail.resolved && visible && detail.note_id !== noteId && !visible(detail.note_id!)) {
       warnings.push(unresolvedLinkWarning(wl.target, WIKILINK_REL));
       continue;
     }
-    if (detail.resolved) continue; // resolved (incl. self-link) — nothing to warn about
-    if (detail.ambiguous) {
-      warnings.push(ambiguousLinkWarning(wl.target, WIKILINK_REL, detail.candidates.length));
-    } else {
-      warnings.push(unresolvedLinkWarning(wl.target, WIKILINK_REL));
-    }
+    if (detail.resolved) continue;
+    if (detail.ambiguous) warnings.push(ambiguousLinkWarning(wl.target, WIKILINK_REL, detail.candidates.length));
+    else warnings.push(unresolvedLinkWarning(wl.target, WIKILINK_REL));
   }
-
   return warnings;
 }
 
+/**
+ * Deduplicate parsed wikilinks by target (case-insensitively) — the same target mentioned several times is ONE row.
+ * The key is the row's `text_key`.
+ */
+function dedupeWikilinkTargets(parsed: ParsedWikilink[]): Map<string, ParsedWikilink> {
+  const targetMap = new Map<string, ParsedWikilink>();
+  for (const wl of parsed) {
+    const key = linkTextKey(wl.target);
+    if (!targetMap.has(key)) targetMap.set(key, wl);
+  }
+  return targetMap;
+}
+
 // ---------------------------------------------------------------------------
-// Delete-time re-queue (LB6) — a deleted note's INBOUND wikilink edges must
-// come back to life if a note is later recreated at the same path/title.
+// Pre-35 tables — only the v28 heal still reads them, on a vault older than 35
 // ---------------------------------------------------------------------------
 
 /**
- * Before a note is deleted, re-queue every INBOUND `wikilink`-relationship
- * edge pointing at it into `unresolved_wikilinks`, so that recreating a note
- * matching the original `[[target]]` text (same path, basename, H1 title, or
- * `path.ext` form — anything {@link resolveWikilinkDetailed} would have
- * matched) auto-heals the edge via {@link resolveUnresolvedWikilinks} — which
- * now verifies each pending row through that same resolver — exactly as if
- * the link had never resolved in the first place.
- *
- * Without this, `deleteNote`'s `DELETE FROM notes` cascades the `links` row
- * away (FK `ON DELETE CASCADE`) but leaves `unresolved_wikilinks` untouched —
- * a note recreated at the deleted note's path never gets linked back to,
- * because nothing is pending resolution for it. Only a re-save of the
- * SOURCE note (which reparses its own content from scratch) would recover
- * it; a fresh `[[Foo]]` reference elsewhere would work, but the ORIGINAL
- * source note's edge stayed dead despite its unchanged `[[Foo]]` text.
- *
- * MUST be called BEFORE the note row is deleted — it needs both the `links`
- * row (about to cascade away) and, per source, the CURRENT content (to
- * recover the raw `[[target]]` text the resolver actually matched on: a
- * resolved link's row retains the target NOTE id, not the original bracket
- * text, and title-fallback / basename resolution mean that text can differ
- * from the deleted note's own path).
- *
- * Scope: only `relationship = "wikilink"` inbound edges are re-queued.
- * Explicit typed `links` (structured `links: [{target, relationship}]`
- * entries, vault#555) are left alone — those are hand-authored associations
- * the caller owns, not content-derived, so silently resurrecting them as a
- * forward-ref on an unrelated future note would be surprising. A source
- * that links to itself is never queued (wikilinks never create self-links,
- * so no such inbound row can exist) and is skipped defensively anyway.
+ * Self-heal the `relationship` column onto a pre-vault#555 `unresolved_wikilinks` table (the body of `migrateToV28`).
+ * Schema 35 then folds the table into `links` and drops it; on a 35 vault there is no such table and this returns.
  */
-export function requeueInboundWikilinksForDelete(db: Database, noteId: string): void {
-  let inbound: { source_id: string }[];
-  try {
-    inbound = db.prepare(
-      "SELECT DISTINCT source_id FROM links WHERE target_id = ? AND relationship = ?",
-    ).all(noteId, WIKILINK_REL) as { source_id: string }[];
-  } catch {
-    return; // links table missing (shouldn't happen post-schema-init, but never block a delete on this)
-  }
-  if (inbound.length === 0) return;
+export function ensureRelationshipColumn(db: Database): void {
+  const cols = db.prepare("PRAGMA table_info(unresolved_wikilinks)").all() as { name: string }[];
+  if (cols.length === 0) return;
+  if (cols.some((c) => c.name === "relationship")) return;
+  const migrate = (): void => {
+    db.exec("ALTER TABLE unresolved_wikilinks RENAME TO unresolved_wikilinks_pre_v555");
+    db.exec(`
+      CREATE TABLE unresolved_wikilinks (
+        source_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        target_path TEXT NOT NULL COLLATE NOCASE,
+        relationship TEXT NOT NULL DEFAULT '${WIKILINK_REL}',
+        PRIMARY KEY (source_id, target_path, relationship)
+      )
+    `);
+    db.exec(`
+      INSERT INTO unresolved_wikilinks (source_id, target_path, relationship)
+      SELECT source_id, target_path, '${WIKILINK_REL}' FROM unresolved_wikilinks_pre_v555
+    `);
+    db.exec("DROP TABLE unresolved_wikilinks_pre_v555");
+  };
+  if (db.inTransaction) migrate();
+  else transaction(db, migrate);
+}
 
-  // Cheap string pre-filter (perf): a wikilink can only have resolved to the
-  // note being deleted if its raw target text equals one of THIS note's own
-  // resolution keys — its path, basename, H1 title, or `path.ext` form (the
-  // four legs {@link resolveWikilinkDetailed} matches on; every leg produces a
-  // target string equal to one of these, so the key set is a complete
-  // necessary-condition superset — {@link noteResolutionKeys} owns that key
-  // set, shared with the vault#581 ambiguity sweep). Computed ONCE, then each
-  // source wikilink's target is gated on set membership BEFORE the resolver call
-  // (whose title-fallback leg scans every note's content). Without this, a hub
-  // note with hundreds of inbound sources would fire hundreds of full-vault
-  // scans in one delete. The resolver still CONFIRMS each survivor — the
-  // pre-filter narrows, it doesn't decide.
-  const deleted = getNote(db, noteId);
-  const keys = new Set(noteResolutionKeys(deleted));
-  if (keys.size === 0) return; // no key any wikilink could have matched on
+// ---------------------------------------------------------------------------
+// D7 — a deleted record's outgoing links, kept on its delete version and given back on restore
+// ---------------------------------------------------------------------------
 
-  for (const { source_id } of inbound) {
-    if (source_id === noteId) continue; // defensive — wikilinks never self-link
+/** One saved outgoing link (`note_versions.links`). Internal: never returned by a version read, never exported. */
+export interface SavedLink {
+  via: LinkVia;
+  relationship: string;
+  written: string;
+  /** The record it pointed at when the record was deleted, if any. */
+  target: string | null;
+  metadata: Record<string, unknown>;
+  scope: string | null;
+  external?: true;
+}
 
-    const source = getNote(db, source_id);
-    if (!source || !source.content) continue;
+/** The outgoing links `sourceId` wrote, as {@link SavedLink}s (read just before its delete). */
+export function snapshotLinks(db: Database, sourceId: string): SavedLink[] {
+  return readRows(db, sourceId).map((r) => ({
+    via: r.via,
+    relationship: r.relationship,
+    written: r.written,
+    target: r.target_id ?? r.was_id ?? null,
+    metadata: parseMeta(r.metadata),
+    scope: r.scope,
+    ...(r.state === "external" ? { external: true as const } : {}),
+  }));
+}
 
-    const targetMap = dedupeWikilinkTargets(parseWikilinks(source.content));
-    for (const [, wl] of targetMap) {
-      // Skip the resolver unless this target text could match the deleted
-      // note by one of its resolution keys (necessary-condition pre-filter).
-      if (!keys.has(wl.target.trim().toLowerCase())) continue;
-      const detail = resolveWikilinkDetailed(db, wl.target);
-      if (detail.resolved && detail.note_id === noteId) {
-        queueUnresolvedLink(db, source_id, wl.target, WIKILINK_REL);
+/**
+ * Give a restored record its saved links back (D7). Body and field rows the syncs already rebuilt from its text and
+ * values get their saved metadata and scope; the rest (direct links, and field links whose type the restored record
+ * no longer carries) are written again. A link binds to the record it pointed at if that is back and both the
+ * restoring key and the row's own key can see it; otherwise its words decide, in the same view.
+ */
+export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLink[], writer?: LinkWriter): void {
+  const created = nowIso();
+  for (const s of saved) {
+    if (!s || typeof s.written !== "string" || !LINK_VIA_SET.has(s.via) || typeof s.relationship !== "string") continue;
+    const external = s.external === true;
+    const key = linkTextKey(s.written, external);
+    const have = readOne(db, { source_id: sourceId, via: s.via, relationship: s.relationship, text_key: key });
+    if (have) {
+      const merged = { ...(s.metadata ?? {}), ...parseMeta(have.metadata) };
+      setMetadata(db, have, merged);
+      // Rebuilt from the text or a field in the restorer's view: back in the view of the key that wrote it.
+      if (s.scope && !have.scope && have.state !== "external" && s.via !== "direct") {
+        restoreLinkScope(db, sourceId, s.via as "body" | "field", s.relationship, s.written, s.scope);
+      }
+      continue;
+    }
+    if (external) {
+      insertRow(db, {
+        source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state: "external",
+        target_id: null, scope: null, bound_at: null, metadata: JSON.stringify(s.metadata ?? {}), created_at: created,
+      });
+      continue;
+    }
+    const own = s.scope ? rowView(db, { scope: s.scope }) : undefined;
+    const view = own === null
+      ? null
+      : (own || writer?.visible)
+        ? (id: string) => (!own || own(id)) && (!writer?.visible || writer.visible(id))
+        : undefined;
+    let state: LinkState = "missing";
+    let target: string | null = null;
+    if (view !== null) {
+      const back = s.target ? (db.prepare("SELECT id FROM notes WHERE id = ?").get(s.target) as { id: string } | null) : null;
+      if (back && (!view || view(back.id)) && !(s.via === "body" && back.id === sourceId)) {
+        state = "bound";
+        target = back.id;
+      } else {
+        const d = decide(db, s.via, s.written, view);
+        if (d.state === "bound" && !(s.via === "body" && d.target === sourceId)) { state = "bound"; target = d.target; }
+        else if (d.state === "ambiguous") state = "ambiguous";
       }
     }
+    insertRow(db, {
+      source_id: sourceId, via: s.via, relationship: s.relationship, written: s.written, text_key: key, state,
+      target_id: target, scope: s.scope ?? (writer?.visible ? writer.scope ?? null : null),
+      bound_at: state === "bound" ? created : null, metadata: JSON.stringify(s.metadata ?? {}), created_at: created,
+    });
   }
 }
+
+const LINK_VIA_SET = new Set<string>(["body", "field", "direct"]);

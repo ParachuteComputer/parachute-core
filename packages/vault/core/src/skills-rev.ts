@@ -233,7 +233,7 @@ function loadCanonicalSkills(db: Database): Array<{ row: SkillNoteRow; body: str
   for (const chunk of chunkForInClause(liveIds)) {
     const ph = chunk.map(() => "?").join(", ");
     const rows = db
-      .prepare(`SELECT source_id, target_id, relationship, metadata FROM links WHERE source_id IN (${ph})`)
+      .prepare(`SELECT source_id, target_id, relationship, metadata FROM links WHERE source_id IN (${ph}) AND target_id IS NOT NULL`)
       .all(...chunk) as { source_id: string; target_id: string; relationship: string; metadata: string | null }[];
     for (const r of rows) {
       let list = linksByNote.get(r.source_id);
@@ -344,7 +344,7 @@ export function buildSkillsSnapshot(db: Database): SkillsSnapshot {
         `SELECT l.source_id AS source_id, l.target_id AS target_id, l.relationship AS relationship, t.path AS target_path
          FROM links l
          LEFT JOIN notes t ON t.id = l.target_id
-         WHERE l.source_id IN (${ph})`,
+         WHERE l.source_id IN (${ph}) AND l.target_id IS NOT NULL`,
       )
       .all(...chunk) as { source_id: string; target_id: string; relationship: string; target_path: string | null }[];
     for (const r of rows) {

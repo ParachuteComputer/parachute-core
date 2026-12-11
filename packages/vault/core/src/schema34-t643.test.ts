@@ -443,7 +443,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
 
     const ver = (db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v;
     expect(ver).toBe(SCHEMA_VERSION);
-    expect(ver).toBe(34);
+    expect(ver).toBe(35);
 
     // Slim tags table has no retired columns
     const tagCols = (db.prepare("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name);
@@ -860,7 +860,8 @@ describe("T-643 Phase 2 (Schema 34)", () => {
   });
 
   test("Gate 3 & 8 (§2.7): Format 3 export/import round-trip (nested objects + Nostr event), merge vs replace table, and held records", async () => {
-    expect(EXPORT_FORMAT_VERSION).toBe(3);
+    // Schema 35 (T-655) made Format 4 the default; this gate keeps proving Format 3, still written on request.
+    expect(EXPORT_FORMAT_VERSION).toBe(4);
     const dir = mkdtempSync(join(tmpdir(), "p-fmt3-"));
     try {
       const db1 = new Database(":memory:");
@@ -924,7 +925,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
         standing: OWNER_ADMIN,
       });
 
-      const exp = await exportVaultToDir(src, { outDir: dir, vaultName: "src", exportedAt: "2026-12-01T00:00:00.000Z" });
+      const exp = await exportVaultToDir(src, { outDir: dir, vaultName: "src", format: 3, exportedAt: "2026-12-01T00:00:00.000Z" });
       expect(exp.notes).toBe(4);
       // Format 3 writes `.parachute/types/scene.yaml` and user-added fields for `parachute/applet`, NOT unmodified built-ins
       expect(existsSync(join(dir, SIDECAR_DIR, "types", "scene.yaml"))).toBe(true);

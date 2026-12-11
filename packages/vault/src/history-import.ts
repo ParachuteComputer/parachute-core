@@ -415,9 +415,10 @@ export function stageArchive(repo: string, tip: string, stage: Database, inputSe
       // Format 2 (flat fields, `parachute:` block, files placed by type) is read by the vault import, not by history
       // import: its files can sit away from their notes' paths. Format 3 (the default since schema 34, and what the
       // mirror writes) keeps each file at its note's path, so its commits are read here.
-      if (stated === 2) throw new Error("Unsupported portable export format: this is a format 2 export, and git history import reads formats 1 and 3 only. Export with the default format to keep history.");
-      if (stated !== 1 && stated !== 3) throw new Error("Unsupported portable export format");
-      version = stated;
+      if (stated === 2) throw new Error("Unsupported portable export format: this is a format 2 export, and git history import reads formats 1, 3 and 4 only. Export with the default format to keep history.");
+      // Format 4 (T-655) is format 3's layout with a record's own links as a map; history keeps bodies and fields.
+      if (stated !== 1 && stated !== 3 && stated !== 4) throw new Error("Unsupported portable export format");
+      version = stated === 4 ? 3 : stated;
     }
     for (const entry of entries.filter(e => /^\.parachute\/notes-meta\/[^/]+\.yaml$/.test(e.path))) {
       let meta: Record<string, unknown> | undefined;

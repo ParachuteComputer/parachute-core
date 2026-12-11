@@ -97,6 +97,8 @@ export interface Link {
   sourceId: string;
   targetId: string;
   relationship: string;
+  /** Who keeps the link (schema 35): the record's text (`body`), a field's value (`field`) or `links.add` (`direct`). */
+  via?: "body" | "field" | "direct";
   metadata?: Record<string, unknown>;
   createdAt: string;
 }
@@ -200,25 +202,28 @@ export interface QueryOpts {
   hasTags?: boolean;
   hasLinks?: boolean;
   /**
-   * Presence filter on the `unresolved_wikilinks` table (vault#555):
-   * `true` → only notes with at least one dangling outbound link (a
-   * `[[wikilink]]` or structured `links` target that never resolved to a
-   * note); `false` → only notes with none. Safe on a vault where the
-   * `unresolved_wikilinks` table has never been created (no note has ever
-   * had a broken link) — `true` matches nothing, `false` is a no-op.
+   * Presence filter on `links` rows in state `missing` (vault#555; before
+   * schema 35 the `unresolved_wikilinks` table): `true` → only notes with at
+   * least one dangling outbound link (a `[[wikilink]]` or structured `links`
+   * target that never resolved to a note); `false` → only notes with none.
    */
   hasBrokenLinks?: boolean;
   /**
-   * Presence filter on the `ambiguous_wikilinks` table (vault#581):
+   * Presence filter on `links` rows in state `ambiguous` (vault#581; before
+   * schema 35 the `ambiguous_wikilinks` table):
    * `true` → only notes with at least one AMBIGUOUS outbound link (a
    * `[[wikilink]]` or structured `links` target that matched ≥2 notes, so
    * no link was created and none was guessed at); `false` → only notes with
    * none. Disjoint from `hasBrokenLinks`: a dangling target matched NOTHING,
-   * an ambiguous one matched too much. Safe on a vault where the
-   * `ambiguous_wikilinks` table has never been created (no link has ever
-   * been ambiguous) — `true` matches nothing, `false` is a no-op.
+   * an ambiguous one matched too much.
    */
   hasAmbiguousLinks?: boolean;
+  /**
+   * T-655 Phase 2: only notes with a link out of the vault to exactly this URI (as written), in a body, a field or
+   * their own links. Read through the `links_ext` index. Scoped like every other filter: a narrow key gets only the
+   * notes it can see.
+   */
+  linksOutTo?: string;
   path?: string;        // exact path match (case-insensitive)
   pathPrefix?: string;  // e.g., "Projects/Parachute" matches "Projects/Parachute/README"
   /**
@@ -721,6 +726,21 @@ export interface Store {
   // Links
   /** T-668: refused on a `parachute/notification` source unless `skillAuthority` is `"owner-below-door"` (import). */
   createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>, opts?: { skillAuthority?: SkillAuthority }): Promise<Link>;
+  /** T-655 Phase 2: add a direct link by target words or id, or out by `href`, in the writer's view. */
+  addLink(
+    sourceId: string,
+    link: { target?: string; href?: string; relationship: string; metadata?: Record<string, unknown> | null; label?: string },
+    opts?: { skillAuthority?: SkillAuthority; linkVisible?: (noteId: string) => boolean; linkScope?: string | null },
+  ): Promise<
+    | { status: "resolved"; note_id: string }
+    | { status: "ambiguous"; candidates: { note_id: string; path: string }[] }
+    | { status: "queued" }
+    | { status: "external"; href: string }
+  >;
+  /** Delete the link rows a write's `links.remove` planned (link-writes.ts). */
+  removeLinkRows(sourceId: string, rows: { source_id: string; via: "body" | "field" | "direct"; relationship: string; text_key: string }[], opts?: { skillAuthority?: SkillAuthority }): Promise<number>;
+  /** D8: merge relationship `from` into `into` (direct links), optionally read the other way. */
+  mergeRelationships(from: string, into: string, reverse?: boolean): Promise<import("./link-writes.js").MergeRelationshipsResult>;
   deleteLink(sourceId: string, targetId: string, relationship: string, opts?: { skillAuthority?: SkillAuthority }): Promise<void>;
   getLinks(noteId: string, opts?: { direction?: "outbound" | "inbound" | "both" }): Promise<Link[]>;
   listLinks(opts?: { noteId?: string; direction?: "outbound" | "inbound" | "both"; relationship?: string }): Promise<Link[]>;

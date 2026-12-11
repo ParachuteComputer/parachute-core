@@ -16,6 +16,8 @@
  * Build it after every scope guard and wrapper is on the engine's tools, so a
  * new name can never do more than the old one did.
  */
+import { mergeRelationships } from "./link-writes.js";
+import { isReservedRelationship } from "./links.js";
 import type { Database } from "bun:sqlite";
 import type { McpToolDef } from "./mcp.js";
 import { MCP_TOOL_REFERENCE, acceptedParams } from "./mcp-manifest.js";
@@ -77,6 +79,8 @@ export interface RecordSurfaceOpts {
   /** A tag-scoped caller's view: does it see this tag name? Omitted: every name, so a door with tag-scoped keys MUST
    *  pass it, or the type-in-tags refusal tells a scoped caller the kind of a tag it can't see. */
   tagVisible?: () => Promise<(name: string) => boolean>;
+  /** The caller sees part of the vault (a tag-scoped or skills-pinned key): vault-wide link changes are refused. */
+  narrow?: boolean;
   /** References for tools the door adds itself (`manage-token`, `manage-keys`). */
   doorTool?: (name: string) => DoorToolReference | undefined;
   /** The caller's write stamp (`by`, `via`), as its record writes carry it. A type it defines records it, and write
@@ -257,6 +261,34 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
         const rest = name === "manage-types" && NAME_ALIAS_ACTIONS.has(action!)
           ? normalizeTagAlias(rawRest, name)
           : rawRest;
+
+        // T-655 D8: manage-types {action: "merge", kind: "relationship"} merges link relationships, vault-wide: admin
+        // and unscoped only (a narrow key would move links it can't see).
+        if (name === "manage-types" && action === "merge" && rest.kind === "relationship") {
+          if ((opts.hasVerb && !opts.hasVerb("admin")) || opts.tagVisible !== undefined || opts.narrow) {
+            throw Object.assign(
+              new Error(`Forbidden: ${name} {action: "merge", kind: "relationship"} changes links across the vault: ${needsKey(opts.vaultName, "admin")}, not tag-scoped or skills-pinned.`),
+              { error_type: "insufficient_scope" },
+            );
+          }
+          const sources = Array.isArray(rest.sources) ? (rest.sources as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "") : [];
+          const into = typeof rest.target === "string" ? rest.target.trim() : "";
+          if (sources.length === 0 || !into) {
+            throw Object.assign(new Error(`${name}: merging relationships needs \`sources\` (the names that go) and \`target\` (the one that stays).`), {
+              error_type: "invalid_query",
+              field: sources.length === 0 ? "sources" : "target",
+            });
+          }
+          const reserved = [...sources, into].find((r) => isReservedRelationship(r));
+          if (reserved !== undefined) {
+            throw Object.assign(new Error(`${name}: \`wikilink\` is reserved for [[...]] links written in a record's body; it can't be merged from or into.`), {
+              error_type: "invalid_query",
+              field: isReservedRelationship(into) ? "target" : "sources",
+            });
+          }
+          const merged = sources.map((from) => mergeRelationships(opts.db, from, into, rest.reverse === true));
+          return { kind: "relationship", target: into, merged };
+        }
 
         // T-581: batch form `types: [...]` on manage-types {action: "update"} (or omitted action).
         if (name === "manage-types" && action === "update" && rest.types !== undefined) {
@@ -613,6 +645,13 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
       if (tool.name === "manage-types" && (params?.kind === "type" || params?.kind === "tag") && KIND_IGNORED.has(String(params.action)) && !acceptedFor(params).includes("kind")) {
         const { kind: _said, ...rest } = params;
         params = rest;
+      }
+      // T-655 D8: merge's `kind` is tag, type (both ignored above) or relationship; any other value is refused.
+      if (tool.name === "manage-types" && actionOf(params ?? {}) === "merge" && params?.kind !== undefined && !["tag", "type", "relationship"].includes(String(params.kind))) {
+        throw Object.assign(
+          new Error(`${tool.name} {action: "merge"}: \`kind\` is "tag", "type" or "relationship", not ${JSON.stringify(params.kind)}. Accepted parameters for action "merge": ${acceptedFor(params).join(", ")}.`),
+          { error_type: "unknown_parameter", field: "kind", hint: 'kind: "relationship" merges link relationships; leave it out for types and tags' },
+        );
       }
       const nested = nestedParamProblem(tool.name, params ?? {});
       if (nested) throw Object.assign(new Error(nested.message), nested);

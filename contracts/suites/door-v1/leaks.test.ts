@@ -16,6 +16,7 @@ import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { LANE, NO_GRANTS, declareType, enc, file, granted, ids, linkEvent, newKey, records, red, runId, tokenAs } from "./_grants.ts";
 import { lacks } from "../door/_door.ts";
+import { noLinks } from "../_links.ts";
 
 const owner = records("write");
 
@@ -166,7 +167,7 @@ describe("a grant that reads A learns nothing of B", () => {
       expect(JSON.stringify(r.body)).not.toContain(w.b1);
       expect(JSON.stringify(r.body)).not.toContain(w.b1Path);
       // a1's and a2's only links run to or from b1.
-      expect(r.body.links ?? []).toEqual([]);
+      expect(noLinks(r.body.links)).toBe(true);
       expect(r.body.linkCount).toBe(0);
     }
     // The owner's answer when there is no path, and the grantee's answer across B, are the same answer.
@@ -284,7 +285,7 @@ describe("a grant that reads A learns nothing of B", () => {
     const back = async (id: string) => (await bo.call("GET", `/notes/${id}?include_links=true&include_link_count=true`)).body;
     const [hidden, missing] = [await back(toHidden.body.id), await back(toMissing.body.id)];
     expect(JSON.stringify(hidden)).not.toContain(w.b1);
-    expect(hidden.links ?? []).toEqual([]);
+    expect(noLinks(hidden.links)).toBe(true);
     expect(same(hidden.links, w.b1Path)).toBe(same(missing.links, missingPath));
     expect(hidden.linkCount).toBe(missing.linkCount);
   });

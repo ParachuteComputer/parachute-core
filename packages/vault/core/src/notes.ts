@@ -1426,62 +1426,30 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
     );
   }
 
-  // Presence: has_links (either direction counts).
+  // Presence: has_links (either direction counts). A link between records is a bound row (schema 35).
   if (opts.hasLinks !== undefined) {
-    conditions.push(
-      opts.hasLinks
-        ? `EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id OR hl.target_id = n.id)`
-        : `NOT EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id OR hl.target_id = n.id)`,
-    );
+    const has = `(EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id AND hl.target_id IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM links hl WHERE hl.target_id = n.id))`;
+    conditions.push(opts.hasLinks ? has : `NOT ${has}`);
   }
 
-  // Presence: has_broken_links (vault#555) — a dangling outbound wikilink or
-  // structured `links` target that never resolved. The `unresolved_wikilinks`
-  // table is created lazily (see wikilinks.ts:ensureUnresolvedTable) only when
-  // a link actually goes unresolved — migrateToV28 heals a pre-#555 2-column
-  // table at boot but does NOT create the table on a vault that never queued
-  // one. Check existence first rather than reference it
-  // unconditionally: a read-only query filter shouldn't have the side effect
-  // of creating a table, and a bare `EXISTS`/`NOT EXISTS` against a missing
-  // table would throw "no such table" instead of the correct empty answer.
+  // Presence: has_broken_links (vault#555) — an outbound link whose words match no record (missing) or whose record
+  // was deleted (orphaned). Schema 35 keeps both as rows of `links`.
   if (opts.hasBrokenLinks !== undefined) {
-    const unresolvedTableExists = db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unresolved_wikilinks'",
-    ).get() !== null;
-    if (!unresolvedTableExists) {
-      // No table yet means no note has ever had a broken link:
-      // hasBrokenLinks:true matches nothing; hasBrokenLinks:false is a
-      // no-op (every note already qualifies) — add no condition at all.
-      if (opts.hasBrokenLinks) conditions.push("0 = 1");
-    } else {
-      conditions.push(
-        opts.hasBrokenLinks
-          ? `EXISTS (SELECT 1 FROM unresolved_wikilinks ubl WHERE ubl.source_id = n.id)`
-          : `NOT EXISTS (SELECT 1 FROM unresolved_wikilinks ubl WHERE ubl.source_id = n.id)`,
-      );
-    }
+    const has = `EXISTS (SELECT 1 FROM links ubl WHERE ubl.source_id = n.id AND ubl.state IN ('missing', 'orphaned'))`;
+    conditions.push(opts.hasBrokenLinks ? has : `NOT ${has}`);
   }
 
-  // Presence: has_ambiguous_links (vault#581) — an outbound `[[wikilink]]` or
-  // structured `links`/`reference` target that matched ≥2 notes, so no link
-  // was created. Same lazily-created-table dance as `has_broken_links` above
-  // (`ambiguous_wikilinks` is only created once a link actually goes
-  // ambiguous), and for the same reasons: a read-only filter must not create
-  // the table, and a bare EXISTS against a missing one throws instead of
-  // answering "none".
+  // T-655 Phase 2: reverse lookup of a link out, by its URI as written (the `links_ext` index).
+  if (opts.linksOutTo !== undefined) {
+    conditions.push(`n.id IN (SELECT lx.source_id FROM links lx WHERE lx.state = 'external' AND lx.text_key = ?)`);
+    params.push(opts.linksOutTo.trim());
+  }
+
+  // Presence: has_ambiguous_links (vault#581) — an outbound link whose words match two or more records.
   if (opts.hasAmbiguousLinks !== undefined) {
-    const ambiguousTableExists = db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ambiguous_wikilinks'",
-    ).get() !== null;
-    if (!ambiguousTableExists) {
-      if (opts.hasAmbiguousLinks) conditions.push("0 = 1");
-    } else {
-      conditions.push(
-        opts.hasAmbiguousLinks
-          ? `EXISTS (SELECT 1 FROM ambiguous_wikilinks ual WHERE ual.source_id = n.id)`
-          : `NOT EXISTS (SELECT 1 FROM ambiguous_wikilinks ual WHERE ual.source_id = n.id)`,
-      );
-    }
+    const has = `EXISTS (SELECT 1 FROM links ual WHERE ual.source_id = n.id AND ual.state = 'ambiguous')`;
+    conditions.push(opts.hasAmbiguousLinks ? has : `NOT ${has}`);
   }
 
   // ID set filter — used by `near` to push neighborhood scoping into SQL so
@@ -1874,8 +1842,8 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
     // `createLink` and decremented in `deleteLink`, then ordered directly.
     // NOT built now — flagged so a future contributor sees the lever.
     orderBy =
-      `((SELECT COUNT(*) FROM links WHERE source_id = n.id) ` +
-      `+ (SELECT COUNT(*) FROM links WHERE target_id = n.id)) ${direction}, ` +
+      `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
+      `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
       `n.created_at ${direction}`;
   } else if (opts.orderBy) {
     // An indexed `orderBy` came from indexed_fields (validated on
@@ -2187,6 +2155,7 @@ function toQueryHashInputs(opts: QueryOpts): QueryHashInputs {
     hasLinks: opts.hasLinks,
     hasBrokenLinks: opts.hasBrokenLinks,
     hasAmbiguousLinks: opts.hasAmbiguousLinks,
+    ...(opts.linksOutTo !== undefined ? { linksOutTo: opts.linksOutTo } : {}),
     path: opts.path,
     pathPrefix: opts.pathPrefix,
     excludePathPrefix: opts.excludePathPrefix,
@@ -4177,7 +4146,7 @@ export function getVaultStats(
   const attachmentCountRow = db.prepare("SELECT COUNT(*) as c FROM attachments").get() as { c: number };
   const attachmentCount = attachmentCountRow.c;
 
-  const linkCountRow = db.prepare("SELECT COUNT(*) as c FROM links").get() as { c: number };
+  const linkCountRow = db.prepare("SELECT COUNT(*) as c FROM (SELECT DISTINCT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL)").get() as { c: number };
   const linkCount = linkCountRow.c;
 
   // Total content bytes. CAST(content AS BLOB) forces SQLite's LENGTH() to
@@ -4252,7 +4221,7 @@ function getScopedVaultStats(
   ).c;
   const attachmentCount = one<{ c: number }>("SELECT COUNT(*) as c FROM attachments at JOIN visible v ON v.id = at.note_id").c;
   const linkCount = one<{ c: number }>(
-    "SELECT COUNT(*) as c FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible)",
+    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible))",
   ).c;
   const contentBytes = one<{ b: number }>("SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) as b FROM vn").b;
   return {

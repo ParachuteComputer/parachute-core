@@ -71,15 +71,20 @@ describe("migrateToV28 — heals a pre-#555 2-column table at boot", () => {
     db.prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)").run(27, "2020-01-01T00:00:00.000Z");
   });
 
-  it("initSchema rebuilds the 3-column PK and backfills relationship='wikilink'", () => {
+  // Schema 35 then folds the healed table into `links` (missing body rows) and drops it, so what v28 promised is read
+  // there: both pending rows kept, as wikilink rows of their source.
+  const pending = () =>
+    db.prepare(
+      "SELECT source_id, written AS target_path, relationship FROM links WHERE state = 'missing' ORDER BY written",
+    ).all() as { source_id: string; target_path: string; relationship: string }[];
+
+  it("initSchema heals the pre-#555 rows as relationship='wikilink' and keeps them (folded into links at 35)", () => {
     expect(columnNames(db, "unresolved_wikilinks")).not.toContain("relationship");
     initSchema(db);
-    expect(columnNames(db, "unresolved_wikilinks")).toContain("relationship");
+    expect(hasTable(db, "unresolved_wikilinks")).toBe(false);
     expect(hasTable(db, "unresolved_wikilinks_pre_v555")).toBe(false);
-    const rows = db
-      .prepare("SELECT source_id, target_path, relationship FROM unresolved_wikilinks ORDER BY target_path")
-      .all() as { source_id: string; target_path: string; relationship: string }[];
-    expect(rows).toHaveLength(2);
+    const rows = pending();
+    expect(rows.map((r) => r.target_path)).toEqual(["Target A", "Target B"]);
     expect(rows.every((r) => r.relationship === "wikilink")).toBe(true);
     expect(rows.every((r) => r.source_id === sourceId)).toBe(true);
     expect(
@@ -90,17 +95,16 @@ describe("migrateToV28 — heals a pre-#555 2-column table at boot", () => {
   it("is idempotent — a second initSchema neither throws nor duplicates rows", () => {
     initSchema(db);
     initSchema(db);
-    const count = (db.prepare("SELECT COUNT(*) AS c FROM unresolved_wikilinks").get() as { c: number }).c;
-    expect(count).toBe(2);
-    expect(columnNames(db, "unresolved_wikilinks")).toContain("relationship");
+    expect(pending()).toHaveLength(2);
   });
 
-  it("a 3-column table is a no-op (no rewrite)", () => {
-    initSchema(db); // first pass heals
-    const before = db.prepare("SELECT * FROM unresolved_wikilinks ORDER BY target_path").all();
+  it("the heal is a no-op on a table that already has the column", () => {
+    db.exec("DROP TABLE unresolved_wikilinks");
+    db.exec(`CREATE TABLE unresolved_wikilinks (source_id TEXT NOT NULL, target_path TEXT NOT NULL COLLATE NOCASE,
+      relationship TEXT NOT NULL DEFAULT 'wikilink', PRIMARY KEY (source_id, target_path, relationship))`);
+    db.prepare("INSERT INTO unresolved_wikilinks VALUES (?, ?, ?)").run(sourceId, "Target C", "cites");
+    const before = db.prepare("SELECT * FROM unresolved_wikilinks").all();
     ensureRelationshipColumn(db);
-    initSchema(db);
-    const after = db.prepare("SELECT * FROM unresolved_wikilinks ORDER BY target_path").all();
-    expect(after).toEqual(before);
+    expect(db.prepare("SELECT * FROM unresolved_wikilinks").all()).toEqual(before);
   });
 });

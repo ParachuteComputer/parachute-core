@@ -121,7 +121,8 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
       offset: num(),
       include_content: bool(),
       include_metadata: bool(),
-      include_links: bool("Heavy on a list; near and path_between walk the graph"),
+      // T-655 D11/D12: `true` or an object; no `type`, so a client checking arguments takes both.
+      include_links: { description: 'true: grouped; {direction: "in", relationship?, limit?, offset?, context?}: one page' },
       include_attachments: bool(),
       lines: { type: "object" },
       find: str(),
@@ -164,7 +165,7 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
         replace_fields: { type: "array", items: { type: "string" } },
         tags: obj({ add: { type: "array", items: { type: "string" } }, remove: { type: "array", items: { type: "string" } } }),
         types: { type: "object" }, // {add, remove}: the description says so for types, tags and links
-        links: { type: "object", description: "{add: [{target, relationship, metadata?}], remove: [...]}" },
+        links: { type: "object", description: "{add: [{target or href, relationship, metadata?}], remove, point: [{words, target}]}" },
         path: str("Rename to"),
         extension: str(),
         if_updated_at: str(),
@@ -269,7 +270,9 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
   "request-attachment-upload": {
     description: "A one-use URL to upload a file to a note. PUT the file's bytes to `url` (the reply has a curl_example). `size_bytes` is optional: a cap when given, else 100 MiB.",
     inputSchema: obj(
-      { note: str("Note id or path"), filename: str(), size_bytes: num(), mime_type: str("Default: from the filename"), transcribe: bool("Audio: transcribe it") },
+      // T-655: `mime_type`'s default (from the filename) is in the reference only: this name is deprecated, and the
+      // writer's 4,000-token list needed the room for `links.point` and `href`.
+      { note: str("Note id or path"), filename: str(), size_bytes: num(), mime_type: str(), transcribe: bool("Audio: transcribe it") },
       ["note", "filename"],
     ),
   },
@@ -450,7 +453,7 @@ export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, strin
         name: str("Type or tag name"),
         // `tag` (name's old word) is still taken, not listed: the 400-token budget (T-678).
         types: { type: "array", items: { type: "object" }, description: "Batch update items" },
-        kind: { type: "string", enum: ["type", "tag"], description: "update: type (fields) or tag (label)" },
+        kind: { type: "string", enum: ["type", "tag", "relationship"], description: "type (fields), tag (label), relationship (merge)" },
         hidden: bool(),
         description: str(),
         fields: { type: "object", description: FIELD_SPEC },

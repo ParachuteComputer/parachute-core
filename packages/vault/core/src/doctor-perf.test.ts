@@ -175,7 +175,8 @@ describe("doctor query complexity (no N+1 regressions)", () => {
       // The statement count must not grow with notes, indexed fields or the compact-state sample
       // (the old scan ran one notes scan per indexed field and one hint query per sampled row).
       expect(largeStmts.length).toBeLessThanOrEqual(smallStmts.length);
-      expect(largeStmts.length).toBeLessThanOrEqual(25);
+      // 27: T-655 added two constant queries (relationship names for near_names, and frozen_links).
+      expect(largeStmts.length).toBeLessThanOrEqual(27);
 
       // One pass over `notes` feeds every per-note check (the history checks' joins and the batched
       // compact-state query don't count: they read notes by id).

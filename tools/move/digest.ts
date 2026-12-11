@@ -11,7 +11,9 @@
 // Sections (each a sha256 over sorted lines, one line per item):
 //   notes            id, path, extension, sha256(body without trailing newlines), fields (keys sorted), tags
 //                    (sorted; on 0.9 the note door's `tags` holds types too), created_at, updated_at
-//   links            source id, target id, relationship
+//   links            source id, target id, relationship: links that reach a record. Schema 35 also keeps links that
+//                    don't (state missing, ambiguous, orphaned or external, target NULL) and can hold one link twice
+//                    (written in the text and added by `links.add`); neither counts, so a 0.8 box and a 0.9 door agree
 //   attachments      note id, path, mime type, sha256 of the file's bytes
 //   tags_in_use      names on at least one note
 //   tag_schemas      each name with a description, fields, relationships or parents: those four
@@ -198,9 +200,9 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
     const noteLines = notes.map((n) =>
       noteLine({ id: n.id, path: n.path, ext: n.extension, content: n.content, meta: safeParse(n.metadata || "{}"), tags: tagsOf.get(n.id) ?? [], c: n.created_at, u: n.updated_at }),
     );
-    const linkRows = d.query("SELECT source_id, target_id, relationship, metadata FROM links").all() as any[];
-    const links = linkRows.map((l) => `${l.source_id}\t${l.target_id}\t${l.relationship}`);
-    const linkMeta = linkRows.filter((l) => linkMetaOf(l.relationship, l.metadata) !== null).map((l) => JSON.stringify([l.source_id, l.target_id, l.relationship, linkMetaOf(l.relationship, l.metadata)]));
+    const linkRows = d.query("SELECT source_id, target_id, relationship, metadata FROM links WHERE target_id IS NOT NULL").all() as any[];
+    const links = [...new Set(linkRows.map((l) => `${l.source_id}\t${l.target_id}\t${l.relationship}`))];
+    const linkMeta = [...new Set(linkRows.filter((l) => linkMetaOf(l.relationship, l.metadata) !== null).map((l) => JSON.stringify([l.source_id, l.target_id, l.relationship, linkMetaOf(l.relationship, l.metadata)])))];
     const attRows = d.query("SELECT note_id, path, mime_type, metadata FROM attachments").all() as any[];
     const files: FileFact[] = [];
     const atts = attRows.map((a) => {
@@ -246,6 +248,9 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
   }
 }
 
+/** How many links each way a schema 35 list page shows (`LIST_ITEMS` in core's link-reads.ts). */
+const LIST_LINKS = 5;
+
 /** Any door's vault, through its REST. `get` answers a path under the vault (`/api/...`) with a read credential. */
 export async function digestOverRest(get: (path: string) => Promise<Response>, vault: string): Promise<Digest> {
   const notes: any[] = [];
@@ -265,11 +270,33 @@ export async function digestOverRest(get: (path: string) => Promise<Response>, v
   );
   const links = new Set<string>();
   const linkMeta = new Set<string>();
+  const addLink = (source: string, target: string, relationship: string, metadata: unknown) => {
+    links.add(`${source}\t${target}\t${relationship}`);
+    if (linkMetaOf(relationship, metadata) !== null) linkMeta.add(JSON.stringify([source, target, relationship, linkMetaOf(relationship, metadata)]));
+  };
   for (const n of notes) {
-    for (const l of n.links ?? []) {
-      links.add(`${l.sourceId}\t${l.targetId}\t${l.relationship}`);
-      if (linkMetaOf(l.relationship, l.metadata) !== null) linkMeta.add(JSON.stringify([l.sourceId, l.targetId, l.relationship, linkMetaOf(l.relationship, l.metadata)]));
+    if (Array.isArray(n.links)) {
+      // Before schema 35: every link of the note, both directions, as rows.
+      for (const l of n.links) addLink(l.sourceId, l.targetId, l.relationship, l.metadata);
+      continue;
     }
+    // Schema 35: a list page shows the first few links each way. Each link is someone's link out, so the links out
+    // are the whole set; read them in pages when the list page may have cut them short. Links out of the vault
+    // (`href`) are left out, as above.
+    const shown = (n.links?.out ?? []) as any[];
+    let out = shown;
+    if (shown.length >= LIST_LINKS) {
+      out = [];
+      for (let offset: number | undefined = 0; offset !== undefined; ) {
+        const spec = encodeURIComponent(JSON.stringify({ direction: "out", limit: 100, offset }));
+        const r = await get(`/api/notes/${encodeURIComponent(n.id)}?include_links=${spec}`);
+        if (!r.ok) throw new Error(`digest: reading the links of ${n.id} gave ${r.status}`);
+        const slice = ((await r.json()) as { links?: { items?: any[]; next_offset?: number } }).links ?? {};
+        out.push(...(slice.items ?? []));
+        offset = slice.next_offset;
+      }
+    }
+    for (const l of out) if (l.id) addLink(n.id, l.id, l.relationship, l.metadata);
   }
   const atts: string[] = [];
   const attMeta: string[] = [];

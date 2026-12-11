@@ -497,7 +497,7 @@ test("a format 3 mirror commit (flat fields, a parachute: block) stages the note
     const note = await store.createNote("Plant the garlic.\n", { path: "Notes/plan", metadata });
     const repo = repoAt(join(dir, "repo"));
     await exportVaultToDir(store, { outDir: repo, exportedAt: "2026-10-30T00:00:00.000Z" });
-    expect(readFileSync(join(repo, ".parachute/vault.yaml"), "utf8")).toContain("export_format_version: 3");
+    expect(readFileSync(join(repo, ".parachute/vault.yaml"), "utf8")).toContain("export_format_version: 4");
     git(repo, "add", "."); git(repo, "commit", "-m", "mirror");
     stageArchive(repo, git(repo, "rev-parse", "HEAD"), db);
     expect(db.query("SELECT * FROM issues").all()).toEqual([]);

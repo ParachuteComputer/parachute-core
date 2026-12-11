@@ -8,6 +8,7 @@
 // precondition and conflict words, "needs the 'vault:…:admin' scope").
 import { describe, expect, test } from "bun:test";
 import { door, mcp, runId } from "./_door.ts";
+import { linkEdges } from "../_links.ts";
 
 const is09 = door().release.startsWith("0.9");
 const lower = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]/g, "-");
@@ -24,8 +25,8 @@ describe.skipIf(!is09)("seams (T-678)", () => {
       await w.call("create-record", { path: `${r}/Jonas`, body: "J" });
       await w.call("create-record", { path: `${r}/Maya`, body: "M", links: [{ target: `${r}/Jonas`, relationship: "mentors", fields: { since: "2024" } }] });
       const read = await w.call("query-records", { id: `${r}/Maya`, include_links: true });
-      const link = read.links.find((l: any) => l.relationship === "mentors");
-      expect(link.fields).toEqual({ since: "2024" });
+      const link = linkEdges(read.id, read.links).find((l) => l.relationship === "mentors");
+      expect(link?.facts).toEqual({ since: "2024" });
     } finally {
       await w.close();
     }

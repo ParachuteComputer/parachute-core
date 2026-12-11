@@ -32,6 +32,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { enc, mcp, must, operator, pass, putType, rest, runId, safeFetch, services, type Reply } from "../lib.ts";
 import { claims, mintOverHttp, note, scopedAdmin, subscribe } from "./_lib.ts";
+import { linkEdges } from "../_links.ts";
 
 const s = services();
 const op = operator();
@@ -117,7 +118,7 @@ const DOORS = [
 async function linked(from: string, to: string): Promise<boolean> {
   const r = await op.get(`/notes/${enc(from)}?include_links=true`);
   // By the link's ends, not its text: a hydrated link carries its notes' metadata, which may name `to` as a value.
-  return ((r.body?.links ?? []) as { sourceId?: string; targetId?: string }[]).some(
+  return linkEdges(from, r.body?.links).some(
     (l) => (l.sourceId === from && l.targetId === to) || (l.sourceId === to && l.targetId === from),
   );
 }

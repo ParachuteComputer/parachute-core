@@ -502,8 +502,8 @@ Warning codes today:
   caller's own string for a structured link). **Write path, not the query
   path above** — see "Structured `links` resolution" below for where this
   attaches on the response. Before vault#570, a content `[[wikilink]]` to a
-  missing target queued into `unresolved_wikilinks` (same as a structured
-  link) but fired NO write-time warning — the asymmetry is closed.
+  missing target was queued (same as a structured link; since schema 35 a
+  `links` row in state `missing`) but fired NO write-time warning — the asymmetry is closed.
 - `ambiguous_link` (vault#570) — a link target (structured `links` OR a
   content `[[wikilink]]`) matched **≥2 notes** (e.g. two notes share an H1
   title/basename) rather than zero. Distinct from `unresolved_link` because
@@ -1043,9 +1043,11 @@ Query params:
     has no content to slice). See "Content range — bounded reads for large
     notes" above for units, alignment, and the response fields
     (`content_total_length`, `content_next_offset`).
-  - `include_links=true` — fold each note's links (BOTH directions — inbound
-    and outbound; vault#555 fix, this previously said "outbound" only) into
-    the result rows.
+  - `include_links=true` — fold each note's first links each way into the
+    result rows as `links: {out: [item], in: [item]}`: at most 5 each way,
+    each item with its `relationship` and `via` (schema 35, T-655 D12; see
+    [Links (schema 35)](#links-schema-35)). The object form reads one page
+    of each record's links instead.
   - `include_broken_links=true` — fold each note's DANGLING outbound links
     (a `[[wikilink]]` or structured `links` target that never resolved to a
     note) into a `broken_links: [{target, relationship}]` field, `[]` when
@@ -1096,12 +1098,10 @@ Query params:
   - `has_broken_links=true|false` — presence filter on dangling outbound
     links (vault#555): `true` returns only notes with at least one
     unresolved `[[wikilink]]` or structured `links` target; `false` returns
-    only notes with none. Backed by the same `unresolved_wikilinks` table
+    only notes with none. Backed by the same `missing` link rows
     `GET /vault/{name}/api/unresolved-wikilinks` enumerates; a target
     created later backfills the edge automatically and the note drops out
-    of `has_broken_links=true` on the next call. Safe on a vault where no
-    link has ever gone unresolved — `true` matches nothing, `false` is a
-    no-op — rather than erroring on a table that was never created.
+    of `has_broken_links=true` on the next call.
     **Tag-scoped tokens** get the answer computed on the notes they can see
     (vault#239): a target whose candidates are ALL outside the token's scope
     matches nothing in that token's sub-vault, so it counts as broken for it
@@ -1123,7 +1123,7 @@ Query params:
     only notes with none. **Disjoint from `has_broken_links`**: a dangling
     target matched NOTHING, an ambiguous one matched too much, and a note is
     never reported under both for the same target. Backed by the
-    `ambiguous_wikilinks` table — the same record the `ambiguous_link`
+    `ambiguous` link rows — the same record the `ambiguous_link`
     warning on `POST`/`PATCH /notes` draws from, so the collision stays
     findable after the write instead of living only in that response. It
     self-heals: delete or rename one of the colliding notes and the
@@ -1620,8 +1620,8 @@ equivalent `[[wikilink]]` in `content` behave the same:
 - **Same batch.** A link pointing at a note created LATER in the same
   `notes` array (POST) resolves once every note in the batch exists — order
   doesn't matter. This applies to a content `[[wikilink]]` too (vault#570).
-- **Later call.** A target that doesn't exist yet anywhere is queued (same
-  `unresolved_wikilinks` machinery for both kinds) and backfills
+- **Later call.** A target that doesn't exist yet anywhere is queued (the same
+  `missing` link row for both kinds) and backfills
   automatically the moment a matching note is created, in this vault, by
   any client. The response carries an `unresolved_link` warning (see the
   [warnings channel](#honest-queries--warnings-channel--structured-invalids-vault550)
@@ -1732,8 +1732,9 @@ attachment rule as the structured-query list below.
 
 Folding options:
 
-- `include_links=true` — append links (both directions — inbound and
-  outbound; vault#555 fix) as a `links` field.
+- `include_links=true` — append the record's links, grouped by direction and
+  relationship, as a `links` field; or an object for one page of them (see
+  [Links (schema 35)](#links-schema-35)).
 - `include_broken_links=true` — append dangling outbound links as
   `broken_links: [{target, relationship}]` (vault#555). See `has_broken_links`
   above — including the tag-scoped rule, where a target whose candidates are
@@ -1951,9 +1952,11 @@ supports three mutually-exclusive content modes:
   "tags": { "add": ["a"], "remove": ["b"] },         // set semantics
   "links": {
     "add":    [{ "target": "<id-or-path>", "relationship": "cites", "metadata": {} }],
-    "remove": [{ "target": "<id-or-path>", "relationship": "cites" }]
+    "remove": [{ "target": "<id-or-path>", "relationship": "cites" }],
+    "point":  [{ "words": "Ada", "target": "People/Ada Lovelace" }]
   },                                                 // add: a link that exists gets its metadata merged (null removes a key);
-                                                     // `wikilink` is refused (422), as on POST
+                                                     // `wikilink` is refused (422), as on POST; add takes `href` for a
+                                                     // link out; see "Links (schema 35)"
 
   "if_updated_at": "2026-05-20T...",                 // optimistic concurrency (updatedAt)
   "if_body_rev": "9f86d081884c7d65",                 // body revision (required for line-number edits)
@@ -2222,10 +2225,56 @@ are derived projections of the notes endpoint:
   Filter parameters (`tag=`, `path_prefix=`, `near[...]`, etc.) all apply
   before the graph is shaped.
 - **`?include_links=true` on `GET /api/notes` or `GET /api/notes/{id}`**
-  folds `Link[]` (hydrated, BOTH directions — inbound and outbound;
-  vault#555 fix) into each result row.
+  folds the links (both directions) into each result row, grouped (see
+  [Links (schema 35)](#links-schema-35)).
 - **Link mutations** go through `PATCH /api/notes/{id}` with `links.add` /
-  `links.remove`.
+  `links.remove` / `links.point`.
+
+### Links (schema 35)
+
+Since schema 35 (T-655) a vault keeps every link a record writes in one table, one row per link, whatever became of
+it: `bound` (reaches a record), `missing` (its words match nothing yet), `ambiguous` (they match two or more),
+`orphaned` (its record was deleted; it heals if the record is restored or another one matches its words) and
+`external` (a URI outside the vault). Each row says where it was written: `via` is `body` (the text), `field` (a
+reference field) or `direct` (`links.add`). Only bound and external links appear in `include_links`; the others are
+the broken and ambiguous links the existing filters and listings report.
+
+**Reading.** `include_links` takes three forms:
+
+- `true` on one record: `{out: [group], in: [group], also?, more?}`. A group is
+  `{relationship, via, count, more?, items}`: `count` counts up to 100 (`more: true` past that), `items` shows 5.
+  At most 12 groups each way; `also` says how many groups and links the rest hold. The read stops at 2,000 index rows
+  (`more: true`). An item is `{id, path, types?, metadata?}` for a record or `{href, label?, metadata?}` for a link
+  out of the vault.
+- `true` on a list page: `{out: [item], in: [item]}`, at most 5 each way, each item with `relationship` and `via`.
+- An object (or its JSON in a query string): `{direction: "out" | "in", relationship?, via?, limit?, offset?,
+  context?}` reads one page of a record's links (of each record's, on a list): `{direction, items, next_offset?}` (`limit` 20 by default, at most 100).
+  `context: true` adds the line of the source's text a body link sits in. A page that stopped at its read budget
+  before it filled (a key that can see few of a record's links) says `more: true`. `limit: 0` gives counts instead:
+  `{out: [{relationship, via, count}], in: [...]}`.
+
+`false`, `0` or nothing means no links. `PATCH /api/notes/{id}` takes the same forms for its reply, on the
+`if_missing: "create"` branch too; a write that changes links (`links.add`, `links.remove`, `links.point`) answers with
+them grouped. A reader sees links in its own view: a far end it can't see is left out, `types` holds only the types
+it may see, and a row's bookkeeping (state, scope, the deleted record's id) is never in a reply. Anything else is
+refused with `400 invalid_query`, `field: "include_links"`.
+
+**Records linking out to a URI.** `GET /api/notes?href=<uri>` returns the records with a link out to exactly that
+URI (as written), scoped like every filter.
+
+**Writing.** On create (`links: [...]`) and update (`links: {add, remove, point}`):
+
+- `links.add` items take `target` (an id, path or title) or `href` (a URI: a link out, with an optional `label`),
+  with `relationship` and optional `metadata`. A link a tag-scoped key adds remembers that key's view, and heals
+  only onto a record that view can see.
+- `links.remove` removes a link wherever it lives: a `[[link]]` in the body, a reference field's value, or the
+  direct link.
+- `links.point: [{words, target}]` says which record a `[[words]]` link in the body means; the body is rewritten as
+  `[[path|words]]`. Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
+- A `links.add` whose relationship is a reference field of the record's type is refused with
+  `422 link_is_field`: the link belongs in the field, and the hint is the update that writes it there.
+
+**Merging relationship names.** `POST /api/tags/merge` with `kind: "relationship"` (below).
 
 #### `GET /vault/{name}/api/find-path?source=...&target=...` — `vault:read`
 BFS shortest path through the link graph between two notes (by id or
@@ -2667,7 +2716,19 @@ Tag-scoped callers: both `old_name` and `new_name` must be in the caller's
 allowlist.
 
 #### `POST /vault/{name}/api/tags/merge` — `vault:admin`
-Body: `{ "sources": string[], "target": string }`. Retags every note
+**Relationships (schema 35, T-655 D8).** With `"kind": "relationship"`, the body
+`{ "kind": "relationship", "sources": string[], "target": string, "reverse"?: boolean }` renames link relationships
+across the vault instead of tags: every direct link under a source name moves to `target` (with `reverse: true`, it
+is also turned around). A link that meets its twin under `target` becomes one when their metadata agrees; a pair
+whose metadata disagrees stays as it was and is listed under `skipped` with its `conflicts`. Links written in a body
+or a field stay (their text names them) and are counted as `left_in_text`. A notification's links are fixed once
+made: one that would move stays and is listed in `skipped` with `reason: "notification_sealed"`. `wikilink` is
+reserved for body links, so naming it as a source or the target is refused (`400 invalid_request`). Returns
+`{ "kind": "relationship", "target", "merged": [{from, into, reverse, moved, merged, skipped, left_in_text}] }`.
+Needs an admin key that isn't tag-scoped or skills-pinned (`403 insufficient_scope`). MCP: `manage-types
+{action: "merge", kind: "relationship", ...}`.
+
+**Tags.** Body: `{ "sources": string[], "target": string }`. Retags every note
 carrying any of the `sources` tags with `target`, then drops the source
 tags (and their identity rows — description/fields/relationships/parent_names)
 in a single transaction. `target`'s own schema is preserved (sources'

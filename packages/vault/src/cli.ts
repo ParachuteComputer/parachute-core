@@ -3153,7 +3153,7 @@ async function cmdExport(args: string[]) {
   let gitMessageTemplate = DEFAULT_COMMIT_TEMPLATE;
   let gitPush = false;
   let strictCaseCollision = false;
-  let format: 1 | 2 | 3 = 3;
+  let format: 1 | 2 | 3 | 4 = 4;
 
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -3209,11 +3209,11 @@ async function cmdExport(args: string[]) {
       strictCaseCollision = true;
     } else if (arg === "--format") {
       const v = args[++i];
-      if (v !== "1" && v !== "2" && v !== "3") {
-        console.error("--format must be 1, 2, or 3 (the default).");
+      if (v !== "1" && v !== "2" && v !== "3" && v !== "4") {
+        console.error("--format must be 1, 2, 3 or 4 (the default).");
         process.exit(1);
       }
-      format = v === "1" ? 1 : v === "2" ? 2 : 3;
+      format = v === "1" ? 1 : v === "2" ? 2 : v === "3" ? 3 : 4;
     } else {
       positional.push(arg);
     }
@@ -3222,7 +3222,7 @@ async function cmdExport(args: string[]) {
 
   if (!outputPath) {
     console.error(
-      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3]\n" +
+      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3|4]\n" +
         "                                  [--watch [--interval <seconds>]]\n" +
         "                                  [--git-commit [--git-message-template <tpl>] [--git-push]]",
     );
@@ -3232,9 +3232,10 @@ async function cmdExport(args: string[]) {
     console.error("  --vault <name>              Source vault (default: 'default')");
     console.error("  --since <iso>               Only export notes whose updated_at >= ISO timestamp");
     console.error("                              (incremental — useful for git-projection cadences)");
-    console.error("  --format <1|2|3>            Export format (default 3). 3 writes `types:` beside `tags:` and");
-    console.error("                              record fields flat in frontmatter. 1 and 2 remain writable for");
-    console.error("                              older readers. Import reads 1, 2, and 3.");
+    console.error("  --format <1|2|3|4>          Export format (default 4). 4 writes `types:` beside `tags:`,");
+    console.error("                              record fields flat in frontmatter, and a record's own links as a");
+    console.error("                              `parachute.links` map. 1, 2 and 3 remain writable for older");
+    console.error("                              readers. Import reads 1, 2, 3 and 4.");
     console.error("  --watch                     Stay alive; re-export incrementally on every");
     console.error("                              vault write. Polls every --interval seconds.");
     console.error("  --interval <seconds>        Watch poll interval (default: 5)");
@@ -3342,7 +3343,7 @@ async function cmdExport(args: string[]) {
       ...(vaultDescription ? { vaultDescription } : {}),
       ...(opts.sinceCursor ? { since: opts.sinceCursor } : {}),
       ...(strictCaseCollision ? { failOnCaseCollision: true } : {}),
-      format, // 1, 2 or 3: every one is passed (a missing one is the default, 3; `--format 1` was dropped, T-643)
+      format, // 1 to 4: every one is passed (a missing one is the default, 4)
     });
 
     if (opts.isInitial) {

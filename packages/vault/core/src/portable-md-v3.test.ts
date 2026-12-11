@@ -64,7 +64,7 @@ describe("format 3 round trip", () => {
     });
     expect(md.types).toEqual(["event"]);
 
-    await exportVaultToDir(source, { outDir: dir, exportedAt: "2026-12-09T00:00:00.000Z" });
+    await exportVaultToDir(source, { outDir: dir, format: 3, exportedAt: "2026-12-09T00:00:00.000Z" });
     expect(readFileSync(join(dir, SIDECAR_DIR, "vault.yaml"), "utf8")).toContain("export_format_version: 3\n");
     const file = readFileSync(join(dir, "Scenes/storm.md"), "utf8");
     // `types:` and `tags:` apart; the person's `tags`, `types` and `parachute` fields escaped with `_`.

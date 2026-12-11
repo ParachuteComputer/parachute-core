@@ -94,16 +94,16 @@ describe("(a) registry entry", () => {
     expect(validateBuiltinRecord(def, { title: "x", colour: "red" }).violations.map((v) => v.path)).toEqual(["colour"]);
   });
 
-  test("a vault opened at schema 34 gets the type's row with no migration, and lists it with builtin: true", async () => {
+  test("a vault opened at schema 35 gets the type's row with no migration, and lists it with builtin: true", async () => {
     const db = new Database(":memory:");
     const store = new SqliteStore(db);
     const version = (db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v;
-    expect(version).toBe(34);
-    // An existing schema-34 vault that predates the type: drop the row, reopen, and it is back.
+    expect(version).toBe(35);
+    // An existing vault that predates the type: drop the row, reopen, and it is back.
     db.prepare("DELETE FROM types WHERE name = ?").run(NT);
     new SqliteStore(db);
     expect(db.prepare("SELECT origin, hidden FROM types WHERE name = ?").get(NT)).toEqual({ origin: "builtin", hidden: 1 });
-    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(34);
+    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(35);
     const listed = await store.listTypes({ builtin: true });
     expect(listed.map((t: any) => t.name ?? t.tag)).toContain(NT);
   });

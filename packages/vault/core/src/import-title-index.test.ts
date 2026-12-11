@@ -85,9 +85,9 @@ describe("portable-md import: wikilink title fallback (T-318)", () => {
     await importPortableVault(store, { inDir: writeExport(n), blowAway: true });
 
     const links = () =>
-      (db.query("SELECT source_id, target_id, relationship FROM links ORDER BY 1, 2, 3").all() as unknown[]).map((r) => JSON.stringify(r));
+      (db.query("SELECT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL ORDER BY 1, 2, 3").all() as unknown[]).map((r) => JSON.stringify(r));
     const unresolved = () =>
-      (db.query("SELECT source_id, target_path, relationship FROM unresolved_wikilinks ORDER BY 1, 2, 3").all() as unknown[]).map((r) =>
+      (db.query("SELECT source_id, target_path, relationship FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) ORDER BY 1, 2, 3").all() as unknown[]).map((r) =>
         JSON.stringify(r),
       );
     const before = { links: links(), unresolved: unresolved() };
@@ -121,8 +121,8 @@ describe("portable-md import: wikilink title fallback (T-318)", () => {
     const snapshot = (db: Database) =>
       JSON.stringify([
         db.query("SELECT id, path, content, metadata, created_at, updated_at FROM notes ORDER BY id").all(),
-        db.query("SELECT source_id, target_id, relationship FROM links ORDER BY 1, 2, 3").all(),
-        db.query("SELECT source_id, target_path, relationship FROM unresolved_wikilinks ORDER BY 1, 2, 3").all(),
+        db.query("SELECT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL ORDER BY 1, 2, 3").all(),
+        db.query("SELECT source_id, target_path, relationship FROM (SELECT source_id, written AS target_path, relationship FROM links WHERE state IN ('missing', 'orphaned')) ORDER BY 1, 2, 3").all(),
       ]);
     const plainDb = new Database(":memory:");
     await importPortableVault(new SqliteStore(plainDb), { inDir: dir, blowAway: true });

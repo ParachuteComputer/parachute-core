@@ -9,6 +9,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import { enc, mcp, operator, pass, rest, runId, services } from "../lib.ts";
+import { linkEdges } from "../_links.ts";
 
 const s = services();
 const op = operator();
@@ -81,7 +82,7 @@ async function observe(token: string, made: Made[], word: string, prefix: string
     expect([200, 404]).toContain(g.status);
     if (g.status === 200) {
       got.push(m.id);
-      for (const l of g.body.links ?? []) linked.push(l.sourceId, l.targetId);
+      for (const l of linkEdges(m.id, g.body.links)) if (l.targetId) linked.push(l.sourceId, l.targetId);
       tagLeak.push(...(g.body.tags ?? []));
     }
     const v = await api.get(`/notes/${m.id}/versions`);

@@ -21,6 +21,15 @@ import { setTranscriptionWorker } from "./transcription-registry.ts";
 import { clearScribeUrlCache } from "./scribe-discovery.ts";
 import type { Store } from "../core/src/types.ts";
 
+
+/** T-655 D11: flatten a record's grouped `links` ({out, in} of groups) to edges. */
+function linkEdges(links: any, recordId: string): { sourceId: string; targetId: string; relationship: string }[] {
+  const edges: { sourceId: string; targetId: string; relationship: string }[] = [];
+  for (const g of links?.out ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: recordId, targetId: i.id, relationship: g.relationship });
+  for (const g of links?.in ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: i.id, targetId: recordId, relationship: g.relationship });
+  return edges;
+}
+
 let db: Database;
 let store: BunStore;
 let tmpDir: string;
@@ -147,7 +156,7 @@ const edgeScopedPins: { name: string; shape?: string; run: (f: EdgeFixture) => P
     f.store.db.prepare("DELETE FROM links WHERE source_id = ?").run("work-src");
     await f.store.createLink("work-src", f.hidden.id, "wikilink");
     const stale = await f.query({ id: "work-src", include_broken_links: true, include_link_count: true, include_links: true });
-    f.leak(stale); expect(stale.broken_links).toEqual([]); expect(stale.linkCount).toBe(0); expect(stale.links).toEqual([]);
+    f.leak(stale); expect(stale.broken_links).toEqual([]); expect(stale.linkCount).toBe(0); expect(stale.links).toEqual({ out: [], in: [] });
   } },
   { name: "has_broken_links true includes hidden target", run: async (f) => {
     const r = await f.query({ has_broken_links: true }); f.leak(r); expect(r.map((n: any) => n.id)).toContain("work-src");
@@ -157,12 +166,12 @@ const edgeScopedPins: { name: string; shape?: string; run: (f: EdgeFixture) => P
   } },
   { name: "structured hidden edge suppressed without naming it broken", shape: "structured", run: async (f) => {
     const r = await f.query({ id: "work-src", include_link_count: true, include_broken_links: true, include_links: true }); f.leak(r);
-    expect(r.broken_links).toEqual([]); expect(r.links).toEqual([]); expect(r.linkCount).toBe(0);
+    expect(r.broken_links).toEqual([]); expect(r.links).toEqual({ out: [], in: [] }); expect(r.linkCount).toBe(0);
     expect(await f.query({ has_links: true })).toEqual([]);
     expect((await f.query({ has_links: false })).map((n: any) => n.id)).toContain("work-src");
   } },
   { name: "confirming include_links and near stay walled", run: async (f) => {
-    const r = await f.query({ id: "work-src", include_links: true }); f.leak(r); expect(r.links).toEqual([]);
+    const r = await f.query({ id: "work-src", include_links: true }); f.leak(r); expect(r.links).toEqual({ out: [], in: [] });
     const near = await f.query({ near: { note_id: "work-src", depth: 1 } }); f.leak(near);
     if (f.door === "MCP") { const path = await f.find("p1/Dup"); f.leak(path); expect(path).toBeNull(); }
   } },
@@ -2181,9 +2190,9 @@ describe("scoped MCP wrapper", async () => {
     const query = tools.find((t) => t.name === "query-notes")!;
     const result = await query.execute({ id: work.id, include_links: true }) as any;
 
-    const links = (result.links ?? []) as any[];
+    const links = linkEdges(result.links, work.id);
     expect(links.length).toBe(1);
-    expect(JSON.stringify(links)).toContain(secret.id);
+    expect(JSON.stringify(result.links)).toContain(secret.id);
 
     closeAllStores();
   });
@@ -5243,7 +5252,7 @@ describe("HTTP tag-scope confidentiality (security review)", async () => {
       NO_SCOPE,
     );
     const body = await res.json() as any;
-    expect((body.links ?? []).length).toBe(1);
+    expect(linkEdges(body.links, work.id).length).toBe(1);
     expect(JSON.stringify(body.links)).toContain(secret.id);
   });
 
@@ -5991,16 +6000,10 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
     );
     expect(res.status).toBe(200);
     const body = await res.json() as any;
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    const link = body.links[0];
-    expect(link.sourceId).toBe("a");
-    expect(link.targetId).toBe("b");
-    expect(link.relationship).toBe("mentions");
-    // Hydrated shape matches GET / query-notes: targetNote summary present.
-    expect(link.targetNote.id).toBe("b");
-    expect(link.targetNote.path).toBe("People/Bob");
-    expect(link.targetNote.tags).toEqual(["person"]);
+    // T-655 D11: grouped, as GET / query-notes give it; the far end's id and path ride each item.
+    expect(body.links.out).toHaveLength(1);
+    expect(body.links.out[0]).toMatchObject({ relationship: "mentions", via: "direct", count: 1 });
+    expect(body.links.out[0].items[0]).toMatchObject({ id: "b", path: "People/Bob" });
   });
 
   test("PATCH links.remove echoes the post-removal link set", async () => {
@@ -6015,9 +6018,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
       "/a",
     );
     const body = await res.json() as any;
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    expect(body.links[0].targetId).toBe("c");
+    expect(linkEdges(body.links, "a").map((e) => e.targetId)).toEqual(["c"]);
   });
 
   // vault#555 — REST PATCH links.add gets the same basename/title
@@ -6196,9 +6197,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
     );
     const body = await res.json() as any;
     expect(body.content).toBe("updated");
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    expect(body.links[0].targetId).toBe("b");
+    expect(linkEdges(body.links, "a").map((e) => e.targetId)).toEqual(["b"]);
   });
 
   test("PATCH resolves note by path", async () => {
@@ -6994,7 +6993,7 @@ describe("HTTP GET /notes — has_ambiguous_links / include_ambiguous_links (vau
     body = await (await handleNotes(mkReq("GET", "/notes?has_ambiguous_links=true"), store, "")).json() as any[];
     expect(body).toEqual([]);
     const linked = await (await handleNotes(mkReq("GET", "/notes?id=rest-amb-heal&include_links=true"), store, "")).json() as any;
-    expect(linked.links.map((l: any) => l.targetId)).toEqual([keep.id]);
+    expect(linkEdges(linked.links, linked.id).map((l) => l.targetId)).toEqual([keep.id]);
   });
 });
 

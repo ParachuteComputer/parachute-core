@@ -19,7 +19,7 @@
  * `rootOf` walk is needed at the boundary.
  */
 
-import type { Store, Note, HydratedLink, NoteSummary } from "../core/src/types.ts";
+import type { Store, Note } from "../core/src/types.ts";
 import type { NoteVisible } from "../core/src/notes.ts";
 import type { TagFieldViolation } from "../core/src/tag-schemas.ts";
 import { ParentCycleError } from "../core/src/tag-schemas.ts";
@@ -719,70 +719,6 @@ export function scopeQueryTagParam<V>(value: V, allowed: Set<string> | null, raw
 }
 
 /**
- * Treat a hydrated link's endpoint summary as a scope-checkable note. The
- * summary carries `id` + `tags`, which is all `noteWithinTagScope` needs.
- * A summary with no tags is out of scope under a tag-scoped token (same as
- * a real note with no tags).
- */
-function summaryWithinTagScope(
-  summary: NoteSummary | undefined,
-  allowed: Set<string> | null,
-  rawRoots: string[] | null,
-): boolean {
-  if (!summary) return true; // no summary → no out-of-scope info to leak (dangling/deleted)
-  return noteWithinTagScope({ id: summary.id, tags: summary.tags ?? [] } as Note, allowed, rawRoots);
-}
-
-/**
- * Filter hydrated links for a tag-scoped token so no out-of-scope NEIGHBOR
- * metadata leaks (security review — MINOR). A `query-notes`/REST response
- * with `include_links=true` returns `sourceNote`/`targetNote` summaries
- * ({id, path, tags, metadata, …}) for every link touching the returned
- * note — INCLUDING links to notes the token can't otherwise see. Those
- * summaries leak the out-of-scope neighbor's id, path, and tags.
- *
- * Policy: drop any link whose source OR target endpoint summary is outside
- * the token's tag scope. The queried note itself is always in-scope (it had
- * to be visible to be returned), so dropping out-of-scope-neighbor links
- * removes exactly the leak while keeping every link between in-scope notes
- * fully hydrated. Dropping the whole row (vs. just nulling the summary) is
- * required because the raw row still carries the neighbor's note id.
- *
- * **Also scrubs the SURVIVING summaries' `.tags` (vault#568).** Dropping
- * wholly-out-of-scope neighbors is not sufficient: an IN-scope neighbor is
- * itself a co-tagged note, so its `NoteSummary.tags` carries the same
- * out-of-scope tag NAMES the top-level note's `.tags` does. This is the
- * second door on the same field, so it gets the same `scrubNoteTagsByScope`
- * treatment (non-mutating — the hydrated rows may be shared across a page).
- *
- * No-op when the token is unscoped (`rawRoots === null`) — identical to the
- * pre-fix behavior.
- */
-export function filterHydratedLinksByTagScope(
-  links: HydratedLink[],
-  allowed: Set<string> | null,
-  rawRoots: string[] | null,
-): HydratedLink[] {
-  if (rawRoots === null) return links;
-  return links
-    .filter(
-      (link) =>
-        summaryWithinTagScope(link.sourceNote, allowed, rawRoots) &&
-        summaryWithinTagScope(link.targetNote, allowed, rawRoots),
-    )
-    .map((link) => {
-      const sourceNote = link.sourceNote
-        ? scrubNoteTagsByScope(link.sourceNote, allowed, rawRoots)
-        : link.sourceNote;
-      const targetNote = link.targetNote
-        ? scrubNoteTagsByScope(link.targetNote, allowed, rawRoots)
-        : link.targetNote;
-      if (sourceNote === link.sourceNote && targetNote === link.targetNote) return link;
-      return { ...link, sourceNote, targetNote };
-    });
-}
-
-/**
  * Scrub `tag_field_conflict` violations for a tag-scoped caller
  * (vault#554 auth-and-scope review fold). Core's cross-tag field
  * validation (`collectCrossTagFieldViolations` / `collectTagFieldViolations`
@@ -979,28 +915,6 @@ export function buildNoteVisibility(
     });
   }
   return visible;
-}
-
-/** Filter hydrated links by both tag scope and live `skills_pin`, and scrub surviving summaries' tags if scoped. */
-export function filterHydratedLinksByVisibility(
-  db: Database,
-  links: HydratedLink[],
-  allowed: Set<string> | null,
-  rawRoots: string[] | null,
-  skillsPin?: string | null,
-): HydratedLink[] {
-  if (rawRoots === null && !skillsPin) return links;
-  const sumOk = (s: NoteSummary | undefined) =>
-    !s || noteVisibleWithSkillsPin(db, { id: s.id, tags: s.tags ?? [] } as Note, allowed, rawRoots, skillsPin);
-  return links
-    .filter((link) => sumOk(link.sourceNote) && sumOk(link.targetNote))
-    .map((link) => {
-      if (rawRoots === null) return link;
-      const sourceNote = link.sourceNote ? scrubNoteTagsByScope(link.sourceNote, allowed, rawRoots) : link.sourceNote;
-      const targetNote = link.targetNote ? scrubNoteTagsByScope(link.targetNote, allowed, rawRoots) : link.targetNote;
-      if (sourceNote === link.sourceNote && targetNote === link.targetNote) return link;
-      return { ...link, sourceNote, targetNote };
-    });
 }
 
 /** Count/stats filter combining tag scope and withheld skills (`excludeTags`). `undefined` when unrestricted. */
