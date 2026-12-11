@@ -388,7 +388,6 @@ describe("parachute backup: retention and the file sweep", () => {
     const kept = keepSet(busy, { daily: 7, weekly: 0, monthly: 0, yearly: 0 });
     expect([...kept].sort()).toEqual(busy.filter((_, i) => i % 3 === 2).slice(-7));
     expect(keepSet(["not-a-snapshot", "2026-12-31T12-00-00.000Z"])).toEqual(new Set(["2026-12-31T12-00-00.000Z"]));
-
   });
 
   test("a pruned snapshot's file goes only when no snapshot left and no live database names it; an unreadable manifest stops the sweep", () => {

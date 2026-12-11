@@ -14,7 +14,7 @@ the wire-level detail.
   backups go beside the home, in a folder named for it (`~/.parachute` → `~/.parachute-backups`; folders 0700, files
   0600). A `backup.dir` you set must exist (an unmounted disk is refused, not filled in). Each night's snapshot holds the
   databases (`VACUUM INTO`, consistent under live writes) and a manifest; each attachment file is copied once into a
-  shared `files/` folder. Kept: 7 daily, 4 weekly, 12 monthly, 1 yearly. If the disk is short of room the backup
+  shared `files/` folder. Kept: 7 daily, 4 weekly, 12 monthly, 1 yearly, plus the newest complete snapshot. If the disk is short of room the backup
   fails and removes nothing. See `docs/BACKUPS.md`.
 - **`parachute backup now | status | list | schedule [off|on|HH:MM]`.** Settings `backup.schedule`, `backup.dir` and
   `backup.post_hook` go in parachute.yaml or the env (`PARACHUTE_BACKUP_*`). A post_hook (restic, rclone, rsync) runs

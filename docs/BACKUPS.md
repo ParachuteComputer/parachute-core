@@ -63,8 +63,8 @@ the home's own disk.
   succeeds in both cases, and when a file is deleted while the backup runs.
 - **Unreadable.** A file or folder in the home the backup can't read (its permissions) doesn't stop the backup: the
   snapshot is made without it, its manifest lists it under `unreadable`, and the run is recorded as failed, naming it,
-  until the permissions are fixed. Retention keeps the newest complete snapshot whatever its age, so weeks of
-  permission trouble never leave only incomplete ones.
+  until the permissions are fixed. A day's kept snapshot may be an incomplete one, but retention also keeps the newest
+  complete snapshot whatever its age, so weeks of permission trouble never leave only incomplete ones.
 - **Room first.** Before anything is written the backup checks free space. If there isn't enough it fails, says how much
   it needs, and removes nothing.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an

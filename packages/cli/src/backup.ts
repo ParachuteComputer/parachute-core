@@ -20,7 +20,7 @@
 //
 // Databases first, then files: the attachment list is read from each copied vault.db, so every file a snapshot names
 // was on disk when its database was copied (or is recorded as missing). Retention keeps 7 daily, 4 weekly, 12 monthly
-// and 1 yearly snapshot; a file in files/ goes only when no snapshot left and no live database names it, and not at all
+// and 1 yearly snapshot, plus the newest complete one; a file in files/ goes only when no snapshot left and no live database names it, and not at all
 // while any snapshot's manifest can't be read.
 //
 // The schedule: `parachute serve` arms one timer for the next due time (armBackupSchedule). At start, a home whose last
@@ -484,7 +484,7 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
       names = readdirSync(join(dir, rel)).sort();
     } catch (err) {
       // A folder removed (or replaced) since it was listed is nothing; one that can't be read is reported (when asked).
-      if (rel && unreadable && !gone(err)) unreadable({ path: `${rel}/`, code: codeOf(err) });
+      if (unreadable && !gone(err)) unreadable({ path: rel ? `${rel}/` : "./", code: codeOf(err) }); // the root too
       return;
     }
     for (const n of names) {
