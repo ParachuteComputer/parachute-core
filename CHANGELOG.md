@@ -10,7 +10,9 @@ the wire-level detail.
 
 - A create over REST (`POST /api/notes`, single or batch, and `POST /api/records`) may carry the record's `id` (a
   ULID) and `created_at`, so an app can save offline and later name the record at once. Both were passed through
-  before without checks; now a malformed one is refused `400 invalid_id` / `invalid_created_at`.
+  before without checks. Now an `id` that isn't a ULID is refused `400 invalid_id` (a client that sent its own
+  slug-style ids must leave `id` out), an unreadable time `400 invalid_created_at`, and a time is kept in UTC as the
+  vault stamps its own (`+05:30` or a space sorted wrong among them). `null` still means none.
 - An id a record already has (or a deleted one's history, or a sibling in the batch) is refused `409 id_conflict`
   instead of a `500`, so a create resent after a lost answer can never make a second record. The answer names only the
   id, the same for a record a tag-scoped key can't see as for one it can. `PATCH … if_missing: "create"` gives the

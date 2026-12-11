@@ -1560,25 +1560,35 @@ a lost answer can never make a second record.
 
 - `id`: a ULID — 26 upper-case Crockford base32 characters (`0-9`, `A-Z`
   without `I L O U`), the first `0`–`7`. Anything else (a path, a legacy or
-  lower-case id, an empty string, a number) is `400 invalid_id`. Omitted: the
-  vault makes one, as before.
+  lower-case id, an empty string, a number) is `400 invalid_id`; until
+  T-679 any string was taken. Omitted or `null`: the vault makes one, as
+  before.
 - `created_at` (or `createdAt`): an ISO-8601 date or date-time (`T` or a
-  space between; optional zone `Z` or `±HH:MM`) with a real calendar date and
-  time; kept as sent. Anything else is `400 invalid_created_at`. Omitted:
-  now, as before.
+  space between; optional zone `Z` or `±HH:MM`, none reads as UTC) with a real
+  calendar date and time. Kept as the vault stamps its own times, UTC with
+  milliseconds (`2026-12-10T09:30:00+05:30` is kept as
+  `2026-12-10T04:00:00.000Z`), since records are ordered by `created_at` as
+  text. Anything else is `400 invalid_created_at`. Omitted or `null`: now, as
+  before.
 - An `id` a record already has — or a deleted record's history still holds,
   or a sibling in the same batch — is `409 id_conflict`, before anything is
   written (a batch is all or nothing), and the record is untouched. It is
   checked before the path, so a resend that repeats both is `id_conflict`.
   **A resent create:** on `409 id_conflict` for an id you chose, `GET` that id;
-  if it answers, your first send landed.
+  if it answers, your first send landed. A `404` there means the id is used up
+  (deleted since, or a record you can't see): create again with a new id.
+- With `if_exists` (`ignore`/`update`/`replace`) and a `path`, a resend whose
+  `id` and `path` are its own record's is answered by that record, as
+  `if_exists` says. A `path` another record holds is `409 path_conflict`: that
+  record is never handed back under the id you chose.
 - The 409 names only the `id` you sent. A tag-scoped key gets the same bytes
   for a record it can't see as for one it can (scope gap 11 in
   `docs/contracts/tag-scoped-tokens.md`).
 - The same rules hold on the record door (`POST /api/records`). On `PATCH
   /api/notes/{id}` with `if_missing: "create"` the URL's id is taken as
   before (any note-id shape), `created_at` is checked as here, and an id a
-  record the caller can't see already has is the same `409 id_conflict`.
+  record the caller can't see already has, or a deleted record's history
+  holds, is the same `409 id_conflict`.
   MCP `create-note` / `create-record` take no `id`.
 
 **Structured `links` resolution (vault#555, title-fallback + ambiguity

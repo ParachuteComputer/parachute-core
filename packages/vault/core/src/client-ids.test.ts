@@ -21,7 +21,7 @@ describe("validateClientId", () => {
     expect(validateClientId(undefined)).toBeUndefined();
   });
   it("refuses anything else as invalid_id", () => {
-    for (const id of ["", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "01jf3q8z9x4k7m2n5p6r8t0v1w", "01JF3Q8Z9X4K7M2N5P6R8T0V1O", "01JF3Q8Z9X4K7M2N5P6R8T0V1", "01JF3Q8Z9X4K7M2N5P6R8T0V1W\n", "../01JF3Q8Z9X4K7M2N5P6R8T0V", "note-1", null, 7, [], {}]) {
+    for (const id of ["", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "01jf3q8z9x4k7m2n5p6r8t0v1w", "01JF3Q8Z9X4K7M2N5P6R8T0V1O", "01JF3Q8Z9X4K7M2N5P6R8T0V1", "01JF3Q8Z9X4K7M2N5P6R8T0V1W\n", "../01JF3Q8Z9X4K7M2N5P6R8T0V", "note-1", 7, [], {}]) {
       let err: unknown;
       try { validateClientId(id); } catch (e) { err = e; }
       expect(err, JSON.stringify(id)).toBeInstanceOf(CreateFieldError);
@@ -31,14 +31,25 @@ describe("validateClientId", () => {
 });
 
 describe("validateCreatedAt", () => {
-  it("keeps ISO-8601 dates and date-times as sent", () => {
-    for (const v of ["2026-12-10", "2026-12-10T09:30:00.000Z", "2026-12-10T09:30Z", "2026-12-10 09:30:00", "2024-02-29T23:59:59-07:00", "2026-12-10T09:30:00.123456789+0530"]) {
-      expect(validateCreatedAt(v)).toBe(v);
+  it("takes ISO-8601 dates and date-times, and gives them back as the vault stamps its own (UTC, ms)", () => {
+    for (const [v, iso] of [
+      ["2026-12-10", "2026-12-10T00:00:00.000Z"],
+      ["2026-12-10T09:30:00.000Z", "2026-12-10T09:30:00.000Z"],
+      ["2026-12-10T09:30Z", "2026-12-10T09:30:00.000Z"],
+      ["2026-12-10 09:30:00", "2026-12-10T09:30:00.000Z"],
+      ["2024-02-29T23:59:59-07:00", "2024-03-01T06:59:59.000Z"],
+      ["2026-12-10T09:30:00.123456789+0530", "2026-12-10T04:00:00.123Z"],
+      ["2026-12-10T09:30:00.5z", "2026-12-10T09:30:00.500Z"],
+      ["0050-01-01", "0050-01-01T00:00:00.000Z"],
+    ]) {
+      expect(validateCreatedAt(v)).toBe(iso);
     }
     expect(validateCreatedAt(undefined)).toBeUndefined();
+    expect(validateCreatedAt(null)).toBeUndefined();
+    expect(validateClientId(null)).toBeUndefined();
   });
   it("refuses an unreal date or time, or no ISO shape, as invalid_created_at", () => {
-    for (const v of ["", "now", "2025-02-29", "2026-04-31T00:00:00Z", "2026-12-10T24:00:00Z", "2026-12-10T09:60:00Z", "2026-12-10T09:30:00+24:00", "2026-12-10T09:30:00+05:60", "12/10/2026", "2026-12-10T09:30:00Z x", 0, null]) {
+    for (const v of ["", "now", "2025-02-29", "2026-04-31T00:00:00Z", "2026-12-10T24:00:00Z", "2026-12-10T09:60:00Z", "2026-12-10T09:30:00+24:00", "2026-12-10T09:30:00+05:60", "12/10/2026", "2026-12-10T09:30:00Z x", "2026-12-10T09:30.5Z", "0000-01-01T00:00:00+01:00", 0]) {
       let err: unknown;
       try { validateCreatedAt(v); } catch (e) { err = e; }
       expect(err, JSON.stringify(v)).toBeInstanceOf(CreateFieldError);

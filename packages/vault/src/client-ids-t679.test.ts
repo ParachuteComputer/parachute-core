@@ -115,7 +115,7 @@ describe("T-679: a device-chosen id and created_at are kept", () => {
     expect(rec.status).toBe(201);
     expect(rec.body.id).toBe(c);
     expect(rec.body.body).toBe("from the record door");
-    for (const [id, when] of [[a, WHEN], [b, "2026-11-29T10:00:00+02:00"], [c, WHEN]] as const) {
+    for (const [id, when] of [[a, WHEN], [b, "2026-11-29T08:00:00.000Z"], [c, WHEN]] as const) {
       const r = await api("GET", `/api/records/${id}`, tok);
       expect(r.status).toBe(200);
       expect(r.body.id).toBe(id);
@@ -137,7 +137,7 @@ describe("T-679: a malformed id or created_at is a 400, before anything is writt
   const badIds: unknown[] = [
     "", "01JF3Q8Z9X", "01JF3Q8Z9X4K7M2N5P6R8T0V1WX", "01jf3q8z9x4k7m2n5p6r8t0v1w", "01JF3Q8Z9X4K7M2N5P6R8T0V1I",
     "01JF3Q8Z9X4K7M2N5P6R8T0V1U", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "../../../../etc/passwdAAAAA", "01JF3Q8Z9X4K7M2N5P6R8T0V/W",
-    "1' OR '1'='1--AAAAAAAAAAAA", "note-1", "2020-01-02-03-04-05", 12345, null, { id: "x" },
+    "1' OR '1'='1--AAAAAAAAAAAA", "note-1", "2020-01-02-03-04-05", 12345, { id: "x" },
   ];
   test.each(badIds.map((v) => [JSON.stringify(v), v]))("id %s", async (_label, id) => {
     const tok = await mintJwt(null);
@@ -174,13 +174,30 @@ describe("T-679: a malformed id or created_at is a 400, before anything is writt
     expect((await api("GET", "/api/notes", tok)).body).toEqual([]);
   });
 
-  test("ISO-8601 shapes the vault already reads are kept as sent", async () => {
+  test("ISO-8601 shapes are kept as the vault stamps its own times (UTC), so they sort as text", async () => {
     const tok = await mintJwt(null);
-    for (const when of ["2026-11-30", "2026-11-30T08:15:00Z", "2026-11-30T08:15Z", "2026-11-30 08:15:00", "2026-11-30T08:15:00.123456+0530"]) {
+    for (const [when, kept] of [
+      ["2026-11-30", "2026-11-30T00:00:00.000Z"],
+      ["2026-11-30T08:15:00Z", "2026-11-30T08:15:00.000Z"],
+      ["2026-11-30T08:15Z", "2026-11-30T08:15:00.000Z"],
+      ["2026-11-30 08:15:00", "2026-11-30T08:15:00.000Z"],
+      ["2026-11-30T08:15:00.123456+0530", "2026-11-30T02:45:00.123Z"],
+    ]) {
       const r = await api("POST", "/api/notes", tok, { id: generateUlid(), created_at: when, content: when });
       expect(r.status, when).toBe(201);
-      expect(r.body.createdAt).toBe(when);
+      expect(r.body.createdAt).toBe(kept);
     }
+    const upsert = await api("PATCH", "/api/notes/Offline%2Fupsert", tok, { if_missing: "create", content: "x", createdAt: "2026-11-30T10:15:00+02:00" });
+    expect(upsert.status).toBe(200);
+    expect(upsert.body.createdAt).toBe("2026-11-30T08:15:00.000Z");
+  });
+
+  test("null id and created_at mean none, as before", async () => {
+    const tok = await mintJwt(null);
+    const r = await api("POST", "/api/notes", tok, { id: null, created_at: null, createdAt: null, content: "x" });
+    expect(r.status).toBe(201);
+    expect(r.body.id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(r.body.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 });
 
@@ -224,6 +241,30 @@ describe("T-679: an id a record already has is a 409, and the record is untouche
     const r = await api("POST", "/api/notes", tok, { id, content: "again" });
     expect(r.status).toBe(409);
     expect(r.body.error_type).toBe("id_conflict");
+    // PATCH if_missing: create takes the URL's id; a deleted record's id is used up there too.
+    const upsert = await api("PATCH", `/api/notes/${id}`, tok, { if_missing: "create", content: "again" });
+    expect(upsert.status).toBe(409);
+    expect(upsert.body.error_type).toBe("id_conflict");
+  });
+
+  test("if_exists: a resend with its own id and path is answered by its record; another record's path is a path conflict", async () => {
+    const tok = await mintJwt(null);
+    const id = generateUlid();
+    const body = { id, content: "first", path: "Offline/upsert", if_exists: "ignore" };
+    const first = await api("POST", "/api/notes", tok, body);
+    expect(first.status).toBe(201);
+    const again = await api("POST", "/api/notes", tok, body);
+    expect(again.status).toBe(201);
+    expect(again.body.id).toBe(id);
+    expect(again.body.existed).toBe(true);
+    const updated = await api("POST", "/api/notes", tok, { ...body, content: "second", if_exists: "update" });
+    expect(updated.body.id).toBe(id);
+    expect(updated.body.content).toBe("second");
+    // A new id at a path another record holds: never that record handed back under the new id.
+    const other = await api("POST", "/api/notes", tok, { ...body, id: generateUlid() });
+    expect(other.status).toBe(409);
+    expect(other.body.error_type).toBe("path_conflict");
+    expect((await api("GET", "/api/notes", tok)).body.length).toBe(1);
   });
 });
 

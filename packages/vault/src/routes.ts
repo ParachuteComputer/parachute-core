@@ -490,7 +490,7 @@ function createFieldResponse(e: any, index?: number): Response | null {
         error_type: "id_conflict",
         id: e.id,
         message: e.message,
-        hint: "a record already has this id. If this is a resend of your own create, read it (GET the id) and treat the create as done; otherwise omit `id` or choose a new one",
+        hint: "a record already has this id. If this is a resend of your own create, GET the id: if it answers, the create is done; if it is 404 (deleted, or not yours to see), the id is used up, so create again with a new id or none",
       },
       409,
     );
@@ -498,12 +498,19 @@ function createFieldResponse(e: any, index?: number): Response | null {
   return null;
 }
 
-/** T-679: refuse a create's malformed `id` / `created_at` / `createdAt` before anything is written. */
+/**
+ * T-679: refuse a create's malformed `id` / `created_at` (or `createdAt`) before anything is written, and put the
+ * item in the store's words: a null id or time is none (as before); `created_at` as the vault stamps its own (UTC).
+ */
 function createFieldsRefusal(item: Record<string, unknown>, index?: number): Response | null {
   try {
     validateClientId(item.id);
-    validateCreatedAt(item.created_at);
-    validateCreatedAt(item.createdAt);
+    const when = validateCreatedAt(item.createdAt ?? item.created_at);
+    if (item.createdAt !== undefined && item.createdAt !== null) validateCreatedAt(item.created_at);
+    if (item.id === null) delete item.id;
+    delete item.createdAt;
+    if (when === undefined) delete item.created_at;
+    else item.created_at = when;
     return null;
   } catch (e) {
     return createFieldResponse(e, index);
@@ -2889,10 +2896,16 @@ async function handleNotesInner(
         for (let i = 0; i < items.length; i++) {
           const refused = createFieldsRefusal(items[i], body.notes === undefined ? undefined : i);
           if (refused) return refused;
-          const id = items[i].id as string | undefined;
+          const item = items[i];
+          const id = item.id as string | undefined;
           if (id === undefined) continue;
-          if (seenIds.has(id) || db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id) || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
+          if (seenIds.has(id)) return createFieldResponse(new IdConflictError(id))!;
           seenIds.add(id);
+          // An upsert resent with its own id and path finds its record by path (`if_exists` answers it, below).
+          const upsert = item.if_exists === "ignore" || item.if_exists === "update" || item.if_exists === "replace";
+          const atPath = upsert && typeof item.path === "string" ? normalizePath(item.path) : null;
+          if (atPath && db.prepare("SELECT 1 FROM notes WHERE id = ? AND path = ? COLLATE NOCASE AND LOWER(extension) = ?").get(id, atPath, String(item.extension ?? "md").toLowerCase())) continue;
+          if (db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id) || countNoteVersions(db, id) > 0) return createFieldResponse(new IdConflictError(id))!;
         }
       }
 
@@ -2948,6 +2961,9 @@ async function handleNotesInner(
         if (!noteVisibleWithSkillsPin(db, existingNote, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
           throw new PathConflictError(existingNote.path ?? "");
         }
+        // T-679: a create that chose its id answers only for that record. The path held by another record is a path
+        // conflict, never that record handed back under an id the caller will go on to name.
+        if (item.id !== undefined && existingNote.id !== item.id) throw new PathConflictError(existingNote.path ?? "");
         if (mode === "ignore") {
           return { note: existingNote, noMutate: true };
         }
@@ -3081,7 +3097,7 @@ async function handleNotesInner(
               path: item.path,
               tags: item.tags,
               metadata: item.metadata,
-              created_at: item.createdAt ?? item.created_at,
+              created_at: item.created_at,
               ...(extension !== undefined ? { extension } : {}),
               // Write-attribution (vault#298) — REST batch create.
               actor: writeCtx.actor,
@@ -3882,14 +3898,12 @@ async function handleNotesInner(
           validatePath(explicitPath ?? (idLooksLikePath ? idOrPathStr : undefined));
           // T-679: `created_at` is checked as POST checks it. The id here is the URL's (any note-id shape, as
           // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
-          validateCreatedAt(body.created_at);
-          validateCreatedAt(body.createdAt);
+          const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);
           const createOpts: Parameters<Store["createNote"]>[1] = {
             ...(idLooksLikePath ? { path: explicitPath ?? idOrPathStr } : { id: idOrPathStr, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
             ...(tagsArr.length > 0 ? { tags: tagsArr } : {}),
             ...(body.metadata !== undefined ? { metadata: body.metadata as Record<string, unknown> } : {}),
-            ...(body.created_at !== undefined ? { created_at: body.created_at as string } : {}),
-            ...(body.createdAt !== undefined ? { created_at: body.createdAt as string } : {}),
+            ...(upsertCreatedAt !== undefined ? { created_at: upsertCreatedAt } : {}),
             ...(createExt !== undefined ? { extension: createExt } : {}),
             // Write-attribution (vault#298) — REST upsert-create branch.
             actor: writeCtx.actor,
@@ -3903,6 +3917,8 @@ async function handleNotesInner(
             delete createOpts.id;
             createOpts.path = notice.path;
           }
+          // T-679: the id of a deleted record stays with its history; a new record under it would inherit that.
+          if (createOpts.id !== undefined && countNoteVersions(db, createOpts.id) > 0) throw new IdConflictError(createOpts.id);
           const content = (body.content as string | undefined) ?? "";
           // Strict-schema gate (vault#299) — if_missing:"create" is a create.
           gateStrictWrite(store, writeCtx, {

@@ -574,7 +574,7 @@ export class TransitionConflictError extends Error {
  * Thrown by `createNote` when the caller chose an `id` that a record already has (T-679: a device picks the id of
  * a record it saved offline, so a resent create must never make a second one). 409 at the HTTP layer. It carries
  * only the id the caller sent: never the existing record's path, title or tags, which a tag-scoped caller may not
- * see. The REST door also raises it for an id that only the history still holds (a deleted record).
+ * see. The REST doors also raise it for an id that only the history still holds (a deleted record).
  */
 export class IdConflictError extends Error {
   code = "ID_CONFLICT" as const;
@@ -608,10 +608,10 @@ export class CreateFieldError extends Error {
 /**
  * A create's caller-chosen `id` (T-679): a ULID as `generateId` makes them, 26 upper-case Crockford base32
  * characters whose first is 0–7 (a ULID's 48-bit time fits). Anything else is refused, so a device can't choose
- * a path-like, legacy or look-alike id. `undefined` (no id) passes: the vault makes one.
+ * a path-like, legacy or look-alike id. `undefined` or `null` (no id) passes: the vault makes one, as before.
  */
 export function validateClientId(id: unknown): string | undefined {
-  if (id === undefined) return undefined;
+  if (id === undefined || id === null) return undefined;
   const hint = "omit `id` to let the vault make one, or send a ULID: 26 upper-case Crockford base32 characters (0-9, A-Z without I, L, O, U), e.g. 01JF3Q8Z9X4K7M2N5P6R8T0V1W";
   if (typeof id !== "string") throw new CreateFieldError("id", "invalid_id: `id` must be a string", hint);
   if (!ULID_REGEX.test(id) || id.charCodeAt(0) > 0x37) {
@@ -620,26 +620,39 @@ export function validateClientId(id: unknown): string | undefined {
   return id;
 }
 
-const CREATED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,9})?(Z|z|[+-]\d{2}:?\d{2})?)?$/;
+const CREATED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|z|[+-]\d{2}:?\d{2})?)?$/;
 
 /**
  * A create's caller-chosen `created_at` (T-679): an ISO-8601 date or date-time (`T` or a space between, an optional
- * zone `Z` or `±HH:MM`), with a real calendar date and time. Kept as sent, as before. `undefined` passes: the
- * vault stamps now.
+ * zone `Z` or `±HH:MM`; no zone reads as UTC, as `timestampToMs` reads it), with a real calendar date and time.
+ * Returned as the vault stamps its own times (`toISOString`, UTC with milliseconds), because records are ordered by
+ * `created_at` as text and a `+05:30` or a space would sort wrong among them. `undefined` or `null` passes: the vault
+ * stamps now, as before.
  */
 export function validateCreatedAt(value: unknown): string | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === null) return undefined;
   const hint = "omit `created_at` to stamp now, or send an ISO-8601 time, e.g. 2026-12-10T09:30:00.000Z";
   const bad = () => new CreateFieldError("created_at", `invalid_created_at: ${typeof value === "string" ? JSON.stringify(value.slice(0, 64)) : "a non-string"} is not an ISO-8601 time`, hint);
   if (typeof value !== "string") throw bad();
   const m = CREATED_AT_RE.exec(value);
   if (!m) throw bad();
   const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4] ?? "0", m[5] ?? "0", m[6] ?? "0"].map(Number) as number[];
-  const date = new Date(Date.UTC(y!, mo! - 1, d!));
-  const zone = m[7];
+  const ms = m[7] !== undefined ? Number((m[7] + "00").slice(0, 3)) : 0;
+  const date = new Date(0);
+  date.setUTCFullYear(y!, mo! - 1, d!); // not Date.UTC, which reads years 0–99 as 1900–1999
+  const zone = m[8];
   const zoneOk = !zone || zone.length === 1 || (Number(zone.slice(1, 3)) <= 23 && Number(zone.replace(":", "").slice(3, 5)) <= 59);
   if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo! - 1 || date.getUTCDate() !== d || h! > 23 || mi! > 59 || s! > 59 || !zoneOk) throw bad();
-  return value;
+  date.setUTCHours(h!, mi!, s!, ms);
+  if (zone && zone.length > 1) {
+    const sign = zone[0] === "-" ? -1 : 1;
+    const digits = zone.slice(1).replace(":", "");
+    date.setTime(date.getTime() - sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))) * 60_000);
+  }
+  const iso = date.toISOString();
+  // A time before year 0 or after 9999 has no four-digit year to sort by.
+  if (!/^\d{4}-/.test(iso)) throw bad();
+  return iso;
 }
 
 /**
