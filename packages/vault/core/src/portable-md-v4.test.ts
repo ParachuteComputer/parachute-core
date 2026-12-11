@@ -160,6 +160,25 @@ describe("Format 4 import", () => {
     setLinkScopeResolver(db, null);
   });
 
+  it("restoring a link's view never binds a body link to its own record", async () => {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    const scope = 'view:{"tags":["work"],"pin":null}';
+    const work = (id: string) => getNoteTags(db, id).includes("work");
+    setLinkScopeResolver(db, (s) => (s === scope ? work : null));
+    await store.createNote("h", { path: "Personal/Mine", tags: ["personal"], ...own });
+    // In the key's view [[Mine]] names only the record itself; unscoped it names two.
+    await store.createNote("see [[Mine]]", { path: "Work/Mine", tags: ["work"], ...own });
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const file = join(dir, "Work/Mine.md");
+    const md = readFileSync(file, "utf8");
+    writeFileSync(file, md.replace("\nparachute:\n", `\nparachute:\n  link_scopes:\n    - via: body\n      relationship: wikilink\n      words: Mine\n      scope: '${scope}'\n`));
+    await importPortableVault(store, { inDir: dir, blowAway: true });
+    const mine = byPath(db, "Work/Mine");
+    expect(rows(db, mine.id).filter((r) => r.target_id === mine.id)).toEqual([]);
+    setLinkScopeResolver(db, null);
+  });
+
   it("reads a hand-written map: a bare [[file]], a list, and an unreadable value left out", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

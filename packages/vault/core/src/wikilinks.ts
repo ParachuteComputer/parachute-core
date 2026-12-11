@@ -507,6 +507,11 @@ export function restoreLinkScope(db: Database, sourceId: string, via: "body" | "
   if (row.state === "orphaned") return;
   const d = decide(db, row.via, row.written, view);
   if (d.state === row.state && (d.state !== "bound" || d.target === row.target_id)) return;
+  // A body link never points at its own record (the syncs drop such a row too).
+  if (d.state === "bound" && row.via === "body" && d.target === row.source_id) {
+    deleteRow(db, row);
+    return;
+  }
   setState(db, row, d.state === "bound" ? { state: "bound", target: d.target } : { state: d.state });
 }
 
