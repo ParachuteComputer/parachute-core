@@ -204,7 +204,7 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     const lead = rows(db).filter((r) => r.source_id === grace && r.relationship === "lead");
     expect(lead).toEqual(expect.arrayContaining([
       expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine }),
-      expect.objectContaining({ via: "field", written: "01OLDENGINEOLDENGINEOLDENG", state: "orphaned" }),
+      expect.objectContaining({ via: "direct", written: "01OLDENGINEOLDENGINEOLDENG", state: "orphaned" }),
     ]));
     expect(lead).toHaveLength(2);
   });

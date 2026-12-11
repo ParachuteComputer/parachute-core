@@ -1721,10 +1721,14 @@ export async function exportVault(
   // export-time timestamp is the one place where re-exports legitimately
   // produce different bytes; callers wanting byte-equiv re-export pass
   // `exportedAt` explicitly (tests do).
+  // The vault's id goes out with an export that holds records (made then, if it has none yet). An empty vault's export
+  // makes none, so a restore into that vault later still takes its backup's id.
+  const exportId = format < 4 ? null
+    : store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() ? vaultId(store.db) : storedVaultId(store.db);
   const vaultMeta: PortableVaultMeta = {
     export_format_version: format,
     exported_at: opts.exportedAt ?? new Date().toISOString(),
-    ...(format >= 4 ? { vault_id: vaultId(store.db) } : {}),
+    ...(exportId ? { vault_id: exportId } : {}),
     ...(opts.vaultName ? { name: opts.vaultName } : {}),
     ...(opts.vaultDescription ? { description: opts.vaultDescription } : {}),
   };
@@ -3008,7 +3012,7 @@ async function importVaultReplay(
   };
   // A restore into a fresh vault takes the export's id back (step 4b); a blow-away import over a vault in use keeps
   // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
-  // of its own (only an export makes one, so a vault whose id has gone out in an export never takes another).
+  // of its own (only an export that holds records makes one, so a vault whose id has gone out never takes another).
   const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get()
     && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get()
     && storedVaultId(store.db) === null;

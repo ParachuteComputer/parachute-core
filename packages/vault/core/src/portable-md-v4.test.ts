@@ -193,6 +193,20 @@ describe("Format 4 import", () => {
     expect(rows(db, doc.id).find((r) => r.written === "People/Later")!.scope).not.toBeNull();
   });
 
+  it("an export of an empty vault makes no id, so a restore into it still takes the backup's", async () => {
+    const { store } = await source();
+    const exported = vaultId(store.db);
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const empty = new SqliteStore(db);
+    const emptyOut = mkdtempSync(join(tmpdir(), "pmd-v4-empty-"));
+    await exportVaultToDir(empty, { outDir: emptyOut, exportedAt: "2026-12-10T00:00:00.000Z" });
+    rmSync(emptyOut, { recursive: true, force: true });
+    expect(storedVaultId(db)).toBeNull();
+    await importPortableVault(empty, { inDir: dir, blowAway: true });
+    expect(vaultId(db)).toBe(exported);
+  });
+
   it("a vault whose records were all deleted isn't fresh: its history keeps its id", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
