@@ -459,7 +459,7 @@ In every mode the attachment row (and any stored transcript) is preserved; only 
 ### Backing up your vault
 
 `parachute serve` backs up the whole home every night at 03:00: every vault's database and attachment files, the hub's
-accounts and keys, and the settings, into `.parachute-backups` beside the home. Nothing to install or schedule.
+accounts and keys, and the settings, into a folder beside the home (`~/.parachute` → `~/.parachute-backups`). Nothing to install or schedule.
 
 ```bash
 parachute backup now          # back up now

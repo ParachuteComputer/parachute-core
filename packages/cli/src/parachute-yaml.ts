@@ -55,7 +55,7 @@ const FIXED: Record<string, KeyInfo> = {
   "server.app_origin": { pattern: "server.app_origin", kind: "app-origin", env: "PARACHUTE_APP_ORIGIN", default: "(not set: the hub's own origin when it serves the Parachute app at its front page, else no app links)" },
   "server.accepted_issuers": { pattern: "server.accepted_issuers", kind: "origins", env: "PARACHUTE_HUB_ORIGINS", default: "(not set)" },
   "backup.schedule": { pattern: "backup.schedule", kind: "schedule", env: "PARACHUTE_BACKUP_SCHEDULE", default: "03:00", live: true },
-  "backup.dir": { pattern: "backup.dir", kind: "path", env: "PARACHUTE_BACKUP_DIR", default: "(.parachute-backups beside the home)", live: true },
+  "backup.dir": { pattern: "backup.dir", kind: "path", env: "PARACHUTE_BACKUP_DIR", default: "(<home>-backups beside the home; a set folder must exist)", live: true },
   "backup.post_hook": { pattern: "backup.post_hook", kind: "text", env: "PARACHUTE_BACKUP_POST_HOOK", default: "(not set)", live: true },
 };
 const VAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;

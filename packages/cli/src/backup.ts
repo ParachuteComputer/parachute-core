@@ -5,15 +5,17 @@
 //   parachute backup list [--json]         the snapshots kept
 //   parachute backup schedule [off|on|HH:MM]   the daily time the running server backs up (default 03:00)
 //
-// The folder (`backup.dir`, default `.parachute-backups` beside the home, never inside it; folders 0700, files 0600,
-// as it holds password hashes and signing keys):
+// The folder (`backup.dir`, which must exist; by default `<home>-backups` beside the home, so `~/.parachute` backs up
+// to `~/.parachute-backups`; never inside the home; one home per folder; folders 0700, files 0600, as it holds
+// password hashes and signing keys):
 //
 //   files/<vault>/<attachment path>      each attachment copied once (a reflink where the disk can, never a hard link)
-//   files/index.json                     "<vault>/<path>" -> { size, sha256 }, hashed once when first copied
+//   files/index.json                     "<vault>/<path>" -> { size, mtime_ms, sha256, file }: its current copy
 //   snapshots/<ISO time>/manifest.json   version 2: release, schema numbers, a sha256 per file, each vault's
 //                                        attachments (path -> sha256) and its released and missing files
-//   snapshots/<ISO time>/home/…          hub.db and every vault.db (VACUUM INTO), vault.yaml and the vault's other
-//                                        small files, vault/config.yaml, vault/.env, parachute.yaml
+//   snapshots/<ISO time>/home/…          hub.db and every vault.db (VACUUM INTO), and the rest of the home but what
+//                                        an install brings back, run state, logs and attachments (homeFiles)
+//   home.json                            the home this folder belongs to
 //   last-backup.json                     the last run: when, how it ended, how big, files missing, same disk
 //
 // Databases first, then files: the attachment list is read from each copied vault.db, so every file a snapshot names
@@ -208,7 +210,10 @@ const readJson = (path: string): any => {
 
 /** The newer of `<dir>/last-backup.json` and the home's fallback copy. */
 export function readLastBackup(home: string, dir: string): LastBackup | undefined {
-  const all = [readJson(join(dir, LAST_FILE)), readJson(join(home, LAST_FALLBACK))].filter(
+  // A folder that is another home's holds that home's record, not this one's.
+  const owner = (readJson(join(dir, OWNER_FILE)) as { home?: unknown } | undefined)?.home;
+  const theirs = typeof owner === "string" && owner !== real(resolve(home));
+  const all = [theirs ? undefined : readJson(join(dir, LAST_FILE)), readJson(join(home, LAST_FALLBACK))].filter(
     (r): r is LastBackup => !!r && typeof r.at === "string" && (r.result === "ok" || r.result === "failed"),
   );
   return all.sort((a, b) => b.at.localeCompare(a.at))[0];
@@ -344,16 +349,19 @@ function copyOnce(src: string, dest: string): void {
   chmodSync(dest, FILE_MODE);
 }
 
-/** copyOnce, or false when the file went away (or can't be read) since it was listed; a half copy is removed. */
+/**
+ * copyOnce, or false when the source went away since it was listed (a file deleted while the backup runs). Any other
+ * error (a source that can't be read, a folder that can't be written) fails the run: a backup that silently lacks a
+ * file it could see is worse than one that says it failed.
+ */
 function copyIfThere(src: string, dest: string): boolean {
   try {
     copyOnce(src, dest);
     return true;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "EACCES" && code !== "EPERM") throw err;
     rmSync(dest, { force: true });
-    return false;
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(src)) return false;
+    throw err;
   }
 }
 
@@ -362,12 +370,21 @@ function copyIfThere(src: string, dest: string): boolean {
  * never changes the home (a read-write connection closing last would checkpoint the WAL into it).
  */
 function vacuumInto(src: string, dest: string): void {
-  const db = new Database(src, { readonly: true });
+  const copy = (opts: { readonly: true } | { readwrite: true; create: false }) => {
+    const db = new Database(src, opts);
+    try {
+      db.exec("PRAGMA busy_timeout = 30000");
+      db.run("VACUUM INTO ?", [dest]);
+    } finally {
+      db.close();
+    }
+  };
   try {
-    db.exec("PRAGMA busy_timeout = 30000");
-    db.run("VACUUM INTO ?", [dest]);
-  } finally {
-    db.close();
+    copy({ readonly: true });
+  } catch {
+    // A database left mid-write by a crash (a hot journal) can only be opened by a connection that may recover it.
+    rmSync(dest, { force: true });
+    copy({ readwrite: true, create: false });
   }
   chmodSync(dest, FILE_MODE);
 }
@@ -441,6 +458,7 @@ function filesUnder(dir: string, skip: (rel: string, isDir: boolean) => boolean 
 
 /** The home's files the snapshot copies as they are (see HOME_SKIP_TOP), and the databases it leaves out. */
 function homeFiles(home: string, env: NodeJS.ProcessEnv): { copy: string[]; leftOut: string[] } {
+  const vaults = new Set(homeVaults(home));
   const realHome = real(resolve(home));
   const shared = env.ASSETS_DIR || envFile(home).ASSETS_DIR;
   const sharedAssets = shared ? real(resolve(shared)) : undefined;
@@ -456,7 +474,7 @@ function homeFiles(home: string, env: NodeJS.ProcessEnv): { copy: string[]; left
     }
     if (isSidecar(name)) return true;
     if (isDbFile(name)) {
-      const vaultDb = parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && name === "vault.db";
+      const vaultDb = parts.length === 4 && parts[0] === "vault" && parts[1] === "data" && vaults.has(parts[2]!) && name === "vault.db";
       if (rel !== "hub.db" && !vaultDb) leftOut.push(rel);
       return true;
     }
@@ -547,7 +565,11 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     // A run cut short (a crash, a full disk, serve stopping) leaves a .partial-* folder, a files/.incoming-* copy and
     // *.tmp files: the lock says none is running now.
     for (const n of readdirSync(join(s.dir, "snapshots"))) if (n.startsWith(".partial-")) rmSync(join(s.dir, "snapshots", n), { recursive: true, force: true });
-    for (const d of [s.dir, join(s.dir, "files")]) for (const n of readdirSync(d)) if (n.startsWith(".incoming-") || n.endsWith(".tmp")) rmSync(join(d, n), { force: true });
+    const own = [
+      [s.dir, /^(last-backup|home)\.json\.\d+\.tmp$/],
+      [join(s.dir, "files"), /^(\.incoming-\d+|index\.json\.\d+\.tmp)$/],
+    ] as const;
+    for (const [d, re] of own) for (const n of readdirSync(d)) if (re.test(n) && lstatSync(join(d, n)).isFile()) rmSync(join(d, n));
 
     // 1. Room for the databases and the home's other files.
     const vaults = homeVaults(home);
@@ -679,7 +701,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
   } finally {
     result.same_disk = sameDisk(home, s.dir);
     result.finished_at = new Date().toISOString();
-    if (!busy) writeLast(home, s.dir, result);
+    if (!busy) writeLast(home, s.dirProblem ? undefined : s.dir, result);
     lock?.close();
   }
   return result;
@@ -717,8 +739,8 @@ function mb(n: number): string {
 }
 
 /** Record a run that failed before runBackup could record it (the scheduled child died or was refused). */
-export function recordFailure(home: string, dir: string, at: string, error: string, prev = readLastBackup(home, dir)): void {
-  writeLast(home, dir, {
+export function recordFailure(home: string, dir: string, at: string, error: string, prev = readLastBackup(home, dir), refused = false): void {
+  writeLast(home, refused ? undefined : dir, {
     at,
     finished_at: new Date().toISOString(),
     result: "failed",
@@ -736,10 +758,13 @@ export function recordFailure(home: string, dir: string, at: string, error: stri
   });
 }
 
-/** last-backup.json in the backup folder; where that can't be written (the disk is gone), in the home's run/. */
-function writeLast(home: string, dir: string, r: LastBackup): void {
+/**
+ * last-backup.json in the backup folder; where that can't be written (the disk is gone), or the folder was refused (it
+ * may be another home's, whose record this must not overwrite; `dir` undefined), in the home's run/.
+ */
+function writeLast(home: string, dir: string | undefined, r: LastBackup): void {
   try {
-    if (!existsSync(dir)) throw new Error("no folder");
+    if (!dir || !existsSync(dir)) throw new Error("no folder");
     writeJsonAtomic(join(dir, LAST_FILE), r);
     rmSync(join(home, LAST_FALLBACK), { force: true });
   } catch {
@@ -937,11 +962,11 @@ export function armBackupSchedule(home: string, opts: { say?: (s: string) => voi
         // A child that stopped before recording anything (refused by a check, killed) is recorded here, so health says
         // failed rather than never or stale.
         if (code === 0 || code === EXIT_BUSY || stopped) return; // busy: the backup that holds the lock records itself
-        const dir = backupSettings(home, env).dir;
-        const last = readLastBackup(home, dir);
+        const settings = backupSettings(home, env);
+        const last = readLastBackup(home, settings.dir);
         if (last && last.at >= startedAt) return;
         say(`the backup exited ${code} without recording a result`);
-        recordFailure(home, dir, startedAt, `the scheduled backup exited ${code} before it finished; run \`parachute backup now\` to see why`, last);
+        recordFailure(home, settings.dir, startedAt, `the scheduled backup exited ${code} before it finished; run \`parachute backup now\` to see why`, last, !!settings.dirProblem);
       },
       () => {
         if (running === child) running = null;

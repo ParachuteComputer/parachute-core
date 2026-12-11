@@ -436,9 +436,12 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
     const { processModel, serveInProcess } = await import("./serve.ts");
     if (processModel() === "in-process") await serveInProcess(r.argv.slice(1));
     // The child model (the hub's own serve, in this process) arms the same one timer; its vault child's /health
-    // doesn't carry the backup status (status and doctor do).
-    const { armBackupSchedule } = await import("./backup.ts");
-    armBackupSchedule(home);
+    // doesn't carry the backup status (status and doctor do). When this process exits, a backup under way stops too.
+    if (!r.argv.slice(1).some((a) => a === "--help" || a === "-h" || a === "help")) {
+      const { armBackupSchedule } = await import("./backup.ts");
+      const backups = armBackupSchedule(home);
+      process.on("exit", () => void backups.stop());
+    }
   }
   // `status` and `doctor` report the home's backup (backup.ts): the hub's code asks through this probe.
   if (r.cli === "hub") {

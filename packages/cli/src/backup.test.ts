@@ -239,18 +239,33 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(m.left_out).toEqual(["scribe.db"]);
   });
 
-  test("an attachment that can't be read when it is copied is recorded missing; the backup goes on", () => {
+  test("an attachment deleted while the backup runs is recorded missing, and the backup goes on", () => {
     const h = makeHome();
     const live = join(h.vault, "assets", "2026-12-01", "photo.png");
-    chmodSync(live, 0o000); // listed (stat works), then the copy fails, as for a file deleted mid-run
+    // Deleted between the listing and the copy: the free-space check runs between them, so it deletes the file.
+    let calls = 0;
+    const freeBytes = () => {
+      if (++calls === 2) rmSync(live);
+      return 1e12;
+    };
+    const r = runBackup(h.home, { now: day(0), env: h.env, freeBytes });
+    expect(calls).toBe(2);
+    expect(r.result, r.error).toBe("ok");
+    const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
+    expect(m.vaults.notes.missing).toContain("2026-12-01/photo.png");
+    expect(readdirSync(join(h.dir, "files")).filter((n) => n.startsWith("."))).toEqual([]);
+  });
+
+  test.skipIf(process.getuid?.() === 0)("a file the backup can't read fails the run; it is not left out quietly", () => {
+    const h = makeHome();
+    const env = join(h.home, "vault", ".env");
+    chmodSync(env, 0o000);
     try {
       const r = runBackup(h.home, { now: day(0), env: h.env });
-      expect(r.result, r.error).toBe("ok");
-      const m = JSON.parse(readFileSync(join(h.dir, "snapshots", r.snapshot!, "manifest.json"), "utf8"));
-      expect(m.vaults.notes.missing).toContain("2026-12-01/photo.png");
-      expect(readdirSync(join(h.dir, "files")).filter((n) => n.startsWith("."))).toEqual([]);
+      expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("EACCES") });
+      expect(listSnapshots(h.dir)).toEqual([]);
     } finally {
-      chmodSync(live, 0o600);
+      chmodSync(env, 0o600);
     }
   });
 
@@ -260,8 +275,11 @@ describe("parachute backup: the home, databases first, files once", () => {
     const left = [join(h.dir, "files", ".incoming-99999"), join(h.dir, "files", "index.json.99999.tmp"), join(h.dir, "last-backup.json.99999.tmp")];
     for (const f of left) writeFileSync(f, "x".repeat(1000));
     mkdirSync(join(h.dir, "snapshots", ".partial-x"));
-    runBackup(h.home, { now: day(1), env: h.env });
+    writeFileSync(join(h.dir, "notes.tmp"), "someone else's"); // not the backup's: stays
+    mkdirSync(join(h.dir, "x.tmp"));
+    expect(runBackup(h.home, { now: day(1), env: h.env }).result).toBe("ok");
     for (const f of [...left, join(h.dir, "snapshots", ".partial-x")]) expect(existsSync(f), f).toBe(false);
+    expect(existsSync(join(h.dir, "notes.tmp"))).toBe(true);
   });
 
   test("two homes side by side get a folder each; a folder that holds another home's backups is refused", () => {
@@ -277,6 +295,8 @@ describe("parachute backup: the home, databases first, files once", () => {
     expect(r).toMatchObject({ result: "failed", error: expect.stringContaining("another home") });
     expect(listSnapshots(a.dir)).toEqual([snapshotName(day(0))]);
     expect(backupHealth(b, shared, day(1)).status).toBe("failed");
+    expect(readLastBackup(a.home, a.dir)).toMatchObject({ result: "ok" }); // the owner's record stands
+    expect(backupHealth(a.home, {}, day(0)).status).toBe("same-disk");
   });
 
   test("a chosen folder that doesn't exist (a disk not mounted) is never made", () => {
