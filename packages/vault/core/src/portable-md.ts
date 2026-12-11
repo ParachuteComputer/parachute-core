@@ -84,6 +84,7 @@ import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
 import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
 import { normalizePath } from "./paths.js";
+import { asciiLower } from "./notes.js";
 import { IndexedFieldLimitError, pruneOrphanedIndexedFields } from "./indexed-fields.js";
 import {
   BUILTIN_TYPES,
@@ -3239,12 +3240,13 @@ async function importVaultReplay(
   // Track per-import (id → portable) so we can replay typed links after all
   // notes exist.
   const seenNotes = new Map<string, PortableNote>();
-  // T-700 F5: the normalized path and extension of each record this import has taken in, so a shell record at a path
-  // another record of the export took is found before the write (a dry run lists it too).
+  // T-700 F5: the normalized path (in any ASCII case, as path lookups fold it) and extension of each record this import
+  // has taken in, so a shell record at a path another record of the export took is found before the write (a dry run
+  // lists it too).
   const importPaths = new Map<string, string>();
   const importPathKey = (p: string | undefined, ext: string): string | null => {
     const norm = normalizePath(p);
-    return norm ? `${norm}\u0000${ext}` : null;
+    return norm ? `${asciiLower(norm)}\u0000${ext}` : null;
   };
   const fileOfId = new Map<string, string>();
   let sinceCheckpoint = 0;
@@ -3598,33 +3600,28 @@ async function importVaultReplay(
         if (!isBuiltinType(t) && getPlainTag(store.db, t)) await store.upsertTagRecord(t, { kind: "type" });
       }
     }
-    // A held record is never left out (T-700 F5): when its path is taken, it lands at the first free
-    // `<path> (held)`, `<path> (held 2)`, …, and its held_records entry says where.
+    // A held record is never left out of a merge (T-700 F5): when its path is taken, it lands at
+    // `<path> (held <its id>)`, a path no other record can hold (ids are unique), and its held_records entry says
+    // where. A dry run writes nothing, so it can't show the move. Blow-away keeps its rule: a taken path stops it.
     const writeHeld = async (finalTypes: string[] | undefined, finalTags: string[] | undefined, finalMeta: Record<string, unknown> | undefined): Promise<void> => {
       try {
         await writeNoteToStore(finalTypes, finalTags, finalMeta);
         return;
       } catch (err: any) {
-        if (!(err && err.code === "PATH_CONFLICT" && path)) throw err;
-        for (let n = 1; n <= 50; n++) {
-          const at = n === 1 ? `${path} (held)` : `${path} (held ${n})`;
-          try {
-            await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
-          } catch (again: any) {
-            if (again && again.code === "PATH_CONFLICT") continue;
-            throw again;
-          }
-          const why = `its path "${path}" was taken, so it was imported at "${at}"`;
-          const entry = stats.held_records?.find((h) => h.id === id);
-          if (entry) {
-            entry.path = at;
-            entry.why = `${entry.why}; ${why}`;
-          } else {
-            stats.held_records?.push({ id, path: at, was: ["parachute/held"], why });
-          }
-          return;
+        const base = normalizePath(path);
+        if (!(err && err.code === "PATH_CONFLICT" && base && !opts.blowAway)) throw err;
+        const at = `${base} (held ${id})`;
+        await writeNoteToStore(finalTypes, finalTags, finalMeta, at);
+        const atKey = importPathKey(at, extension);
+        if (atKey && !importPaths.has(atKey)) importPaths.set(atKey, id);
+        const why = `its path "${base}" was taken, so it was imported at "${at}"`;
+        const entry = stats.held_records?.find((h) => h.id === id);
+        if (entry) {
+          entry.path = at;
+          entry.why = `${entry.why}; ${why}`;
+        } else {
+          stats.held_records?.push({ id, path: at, was: ["parachute/held"], why });
         }
-        throw err;
       }
     };
     const heldNow = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");

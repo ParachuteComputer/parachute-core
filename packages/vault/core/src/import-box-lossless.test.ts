@@ -185,8 +185,8 @@ describe("merge into a vault that has records", () => {
       ]);
     }
     // The held record is kept, at a free path beside the one it had, and the summary says where.
-    expect((await store.getNote(ids.held))?.path).toBe("Held/old-settings (held)");
-    expect(real.held_records).toEqual([expect.objectContaining({ id: ids.held, path: "Held/old-settings (held)" })]);
+    expect((await store.getNote(ids.held))?.path).toBe(`Held/old-settings (held ${ids.held})`);
+    expect(real.held_records).toEqual([expect.objectContaining({ id: ids.held, path: `Held/old-settings (held ${ids.held})` })]);
     for (const id of ["01JF5TW1N00000000000000000", "01JF5TW1N00000000000000001", ids.plain, ids.skill]) expect(await store.getNote(id)).not.toBeNull();
   });
 
@@ -195,7 +195,7 @@ describe("merge into a vault that has records", () => {
     const store = freshStore();
     await store.createNote("The vault's own made-up note.", { path: "Held/old-settings" });
     const stats = await importPortableVault(store, { inDir: dir });
-    expect((await store.getNote(ids.held))?.path).toBe("Held/old-settings (held)");
+    expect((await store.getNote(ids.held))?.path).toBe(`Held/old-settings (held ${ids.held})`);
     expect(stats.held_records?.map((h) => h.id)).toEqual([ids.held]);
   });
 
