@@ -202,11 +202,8 @@ describe("schema 35 survival gate on a real schema-34 vault", () => {
     expect(body).toEqual([expect.objectContaining({ state: "bound", target_id: engine })]);
     expect(rows(db).filter((r) => r.source_id === ada && r.was_id === "01OLDENGINEOLDENGINEOLDENG")).toEqual([]);
     const lead = rows(db).filter((r) => r.source_id === grace && r.relationship === "lead");
-    expect(lead).toEqual(expect.arrayContaining([
-      expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine }),
-      expect.objectContaining({ via: "direct", written: "01OLDENGINEOLDENGINEOLDENG", state: "orphaned" }),
-    ]));
-    expect(lead).toHaveLength(2);
+    // The field names the live record, which holds the words: the gone record's link is superseded.
+    expect(lead).toEqual([expect.objectContaining({ via: "field", written: "Projects/Engine", state: "bound", target_id: engine })]);
   });
 
   test("after the migration the vault keeps working: a re-save keeps rows (D2), a forward reference binds", async () => {

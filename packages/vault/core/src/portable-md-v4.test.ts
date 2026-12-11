@@ -207,6 +207,19 @@ describe("Format 4 import", () => {
     expect(vaultId(db)).toBe(exported);
   });
 
+  it("a vault whose records were all deleted exports with its id: it has been used", async () => {
+    const db = new Database(":memory:");
+    const once = new SqliteStore(db);
+    const gone = await once.createNote("brief", { path: "Brief", ...own });
+    await once.deleteNote(gone.id, own);
+    const out = mkdtempSync(join(tmpdir(), "pmd-v4-used-"));
+    await exportVaultToDir(once, { outDir: out, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const yaml = readFileSync(join(out, ".parachute", "vault.yaml"), "utf8");
+    rmSync(out, { recursive: true, force: true });
+    expect(storedVaultId(db)).not.toBeNull();
+    expect(yaml).toContain(`vault_id: ${storedVaultId(db)}`);
+  });
+
   it("a vault whose records were all deleted isn't fresh: its history keeps its id", async () => {
     const { store } = await source();
     await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });

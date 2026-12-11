@@ -42,7 +42,7 @@ Output (per [`exportVaultToDir`](https://github.com/ParachuteComputer/parachute-
 ```
 <dir>/
   .parachute/
-    vault.yaml                # vault meta + export_format_version (+ vault_id, format 4)
+    vault.yaml                # vault meta + export_format_version (+ vault_id, format 4, once the vault has had records)
     types/<type>.yaml         # format 3: one file per user type (formats 1 and 2: schemas/<tag>.yaml)
     tags/<tag>.yaml           # format 3: one file per plain tag that has a description
     attachments/<id>/...      # binary files, keyed by export-time att.id
@@ -152,7 +152,7 @@ body or a field are not written here: they come back from the text and the field
 link's target does; one that matches nothing waits for its record, so no link is skipped. `scope` (the narrow view a
 link was written in) is kept only when the export's `vault_id` (in `vault.yaml`) is the importing vault's; a blow-away
 import into a fresh vault (no records, no history and no id of its own yet: a restore) takes the export's `vault_id`
-(only an export that holds records makes and carries an id); a blow-away over a
+(only an export of a vault that has had records, live or deleted, makes and carries an id); a blow-away over a
 vault already in use keeps its own, so it doesn't claim another vault's identity. A body or field link a narrow key wrote is listed under
 `parachute.link_scopes` as `{via, relationship, words, scope}` (the link itself comes back from the text or field); an
 import into the same vault resolves it in that key's view again, so a link that waited for a record the key can't see

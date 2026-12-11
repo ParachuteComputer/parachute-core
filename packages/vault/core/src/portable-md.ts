@@ -266,7 +266,8 @@ export interface PortableAttachmentRef {
 export interface PortableVaultMeta {
   name?: string;
   description?: string;
-  /** Format 4 (T-655 D3): the exporting vault's id, so an import can tell it is going home. */
+  /** Format 4 (T-655 D3): the exporting vault's id, so an import can tell it is going home. Absent from a never-used
+   * vault's export (no records, live or deleted). */
   vault_id?: string;
   export_format_version: number;
   exported_at: string;
@@ -1721,10 +1722,11 @@ export async function exportVault(
   // export-time timestamp is the one place where re-exports legitimately
   // produce different bytes; callers wanting byte-equiv re-export pass
   // `exportedAt` explicitly (tests do).
-  // The vault's id goes out with an export that holds records (made then, if it has none yet). An empty vault's export
-  // makes none, so a restore into that vault later still takes its backup's id.
-  const exportId = format < 4 ? null
-    : store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() ? vaultId(store.db) : storedVaultId(store.db);
+  // The vault's id goes out with an export of a vault that has had records, live or deleted (made then, if it has none
+  // yet), the same test an import's "fresh" uses. A never-used vault's export makes none, so a restore into that vault
+  // later still takes its backup's id.
+  const used = store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() || store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get();
+  const exportId = format < 4 ? null : used ? vaultId(store.db) : storedVaultId(store.db);
   const vaultMeta: PortableVaultMeta = {
     export_format_version: format,
     exported_at: opts.exportedAt ?? new Date().toISOString(),
@@ -3012,7 +3014,7 @@ async function importVaultReplay(
   };
   // A restore into a fresh vault takes the export's id back (step 4b); a blow-away import over a vault in use keeps
   // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
-  // of its own (only an export that holds records makes one, so a vault whose id has gone out never takes another).
+  // of its own (only an export of a vault that has had records makes one, so a vault whose id has gone out never takes another).
   const freshVault = !store.db.prepare("SELECT 1 FROM notes LIMIT 1").get()
     && !store.db.prepare("SELECT 1 FROM note_versions LIMIT 1").get()
     && storedVaultId(store.db) === null;

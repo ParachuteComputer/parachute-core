@@ -288,10 +288,14 @@ function foldLinkTables(db: Database, helpers: Parameters<typeof migrateToV35>[1
       written = words;
     } else if (isReference(row.source_id, rel)) {
       const named = fieldValues(note(row.source_id), rel).filter((v) => v === row.target_id || k.has(v.trim().toLowerCase()));
-      // The first value no live link took; with none free it stays a direct link under the gone record's id (a field
-      // row must name a value in the field, or the field's next save drops it).
-      const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
-      if (free !== undefined) {
+      if (named.length > 0) {
+        // The first value no live link took. With none free, a live link holds what the field names now: the gone
+        // record's link is superseded and goes (a direct row would be a second edge the field can't show).
+        const free = named.find((v) => !used.has(pk(row.source_id, "field", rel, linkTextKey(v))));
+        if (free === undefined) {
+          dropped++;
+          continue;
+        }
         via = "field";
         written = free;
       }
