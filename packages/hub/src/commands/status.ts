@@ -626,12 +626,11 @@ async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<Statu
         // the actual unblocking step. We still can't read run-state, but the hub
         // is up — degrade gracefully (§6.4), do NOT 401-crash status (#700).
         moduleReadNote =
-          "couldn't read live module state — run `parachute auth set-password` to create the first admin (then `parachute auth rotate-operator`)";
+          "couldn't read live module state — run `parachute user password` to create the first admin";
       } else if (err instanceof OperatorTokenExpiredError) {
-        // Token exists but is stale: an admin already exists, so re-minting works.
-        // Keep the rotate-operator guidance.
+        // Token exists but is stale: an admin already exists, so refreshing works.
         moduleReadNote =
-          "couldn't read live module state — run `parachute auth rotate-operator` to mint an operator token";
+          "couldn't read live module state — run `parachute user password` to refresh the operator credential";
       } else {
         // HTTP error / parse / anything else — degrade with the message.
         moduleReadNote = `couldn't read live module state (${

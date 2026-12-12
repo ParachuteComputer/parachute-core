@@ -420,8 +420,8 @@ describe("status — Phase 3c supervisor arm: module rows", () => {
       // #700: a fresh box has no admin, so rotate-operator would itself error.
       // The note must point at set-password and must NOT be the bare
       // rotate-operator guidance.
-      expect(out).toMatch(/parachute auth set-password/);
-      expect(out).not.toMatch(/run `parachute auth rotate-operator` to mint an operator token/);
+      expect(out).toMatch(/parachute user password/);
+      expect(out).not.toMatch(/run `parachute auth rotate-operator`/);
       const vaultLine = lines.find((l) => l.includes("parachute-vault"));
       expect(vaultLine).toMatch(/\binactive\b/);
     } finally {
@@ -463,7 +463,7 @@ describe("status — Phase 3c supervisor arm: module rows", () => {
       // The row is labelled as probe-derived so the operator knows it's thin.
       expect(out).toMatch(/live via unauthenticated health probe/);
       // The degraded-read hint still appears (why PID/uptime are absent).
-      expect(out).toMatch(/parachute auth set-password/);
+      expect(out).toMatch(/parachute user password/);
     } finally {
       cleanup();
     }
@@ -548,7 +548,7 @@ describe("status — Phase 3c supervisor arm: module rows", () => {
         print: (l) => lines.push(l),
       });
       expect(code).toBe(0);
-      expect(lines.some((l) => l.includes("rotate-operator"))).toBe(true);
+      expect(lines.some((l) => l.includes("parachute user password"))).toBe(true);
     } finally {
       cleanup();
     }
@@ -583,8 +583,8 @@ describe("status — Phase 3c supervisor arm: module rows", () => {
       expect(vaultLine).toMatch(/\bactive\b/);
       const out = lines.join("\n");
       expect(out).toMatch(/live via unauthenticated health probe/);
-      // The expired-token degraded-read hint still points at rotate-operator.
-      expect(out).toMatch(/rotate-operator/);
+      // The expired-token degraded-read hint still points at user password.
+      expect(out).toMatch(/parachute user password/);
     } finally {
       cleanup();
     }

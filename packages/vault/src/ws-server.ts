@@ -50,6 +50,7 @@ import type { VaultConfig } from "./config.ts";
 import { readVaultConfig } from "./config.ts";
 import { getVaultStore } from "./vault-store.ts";
 import { authenticateVaultRequest, type AuthResult } from "./auth.ts";
+import { resetRevocationCache } from "./hub-jwt.ts";
 import { hasScopeForVault } from "./scopes.ts";
 import {
   expandTokenTagScope,
@@ -99,6 +100,9 @@ export interface SubscribeWsData {
   /** The token the socket is live under (the last one that authed), checked again every {@link WS_REVALIDATE_MS}.
    *  Null while pending. */
   token: string | null;
+  /** The hub JWT's `jti` claim (`AuthResult.caller_jti`), kept so a same-box revocation hook (`revokeTokens`) can
+   *  close every live socket under a revoked key immediately (<1 s) without waiting for the periodic B2 sweep. */
+  jti?: string | null;
   /** The token's expiry (ms since the epoch); null when it has none (operator bearer, YAML key). No frame after it. */
   expiresAt: number | null;
   /** Counts client re-auths, so an earlier one that answers late doesn't overwrite a later one's token. */
@@ -140,6 +144,8 @@ export interface SubscribeWsDeps {
   authDeadlineMs?: number;
   /** How often a ready socket's token is checked again. Defaults to {@link WS_REVALIDATE_MS}; tests set it low. */
   revalidateMs?: number;
+  /** Test seam for invalidating the revocation cache when `revokeTokens` is called. Defaults to `resetRevocationCache`. */
+  resetRevocationCache?: () => void;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -164,6 +170,11 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
   handlers: WebSocketHandler<SubscribeWsData>;
   /** Close every live socket of one vault (it was deleted), as a server restart did: 1001. */
   closeVault: (vaultName: string) => void;
+  /**
+   * Immediately close every live socket authenticated by any of `jtis` (4401 "token revoked"), unregister their
+   * subscriptions synchronously so zero subsequent writes fan out, and drop the vault's revocation cache (P1-7).
+   */
+  revokeTokens: (jtis: readonly string[]) => number;
 } {
   const getStore = deps.getStore ?? getVaultStore;
   const getVaultConfig = deps.getVaultConfig ?? readVaultConfig;
@@ -172,6 +183,23 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
   const maxSubscriptions = deps.maxSubscriptions ?? MAX_WS_SUBSCRIPTIONS;
   const authDeadlineMs = deps.authDeadlineMs ?? WS_AUTH_DEADLINE_MS;
   const revalidateMs = deps.revalidateMs ?? WS_REVALIDATE_MS;
+  const dropRevocationCache = deps.resetRevocationCache ?? resetRevocationCache;
+
+  // Short-lived in-memory set of recently pushed revocations (120 s > the 60 s revocation-list TTL), so an
+  // in-flight `authenticatePendingSocket` or `reauthReadySocket` that was awaiting auth/snapshot when `revokeTokens`
+  // ran closes immediately instead of registering a revoked socket.
+  const RECENT_REVOKE_TTL_MS = 120_000;
+  const recentlyRevokedJtis = new Map<string, number>();
+  const isRecentlyRevoked = (jti: string | null | undefined): boolean => {
+    if (!jti) return false;
+    const until = recentlyRevokedJtis.get(jti);
+    if (until === undefined) return false;
+    if (Date.now() > until) {
+      recentlyRevokedJtis.delete(jti);
+      return false;
+    }
+    return true;
+  };
 
   // Per-vault live sockets (pending + ready) — the WS cap counts over these,
   // mirroring the cloud door's `getWebSockets()` live count. A pending socket
@@ -278,8 +306,13 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       closeWs(ws, WS_CLOSE.FORBIDDEN, reauth ? "re-auth changes skills pin" : "skills pin changed");
       return;
     }
+    if (isRecentlyRevoked(auth.caller_jti)) {
+      closeWs(ws, WS_CLOSE.UNAUTHORIZED, "token revoked");
+      return;
+    }
     ws.data.grantedScopes = auth.scopes;
     ws.data.token = token;
+    ws.data.jti = auth.caller_jti ?? null;
     ws.data.expiresAt = auth.expires_at ?? null;
   }
 
@@ -365,6 +398,10 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       closeWs(ws, closeCodeForAuthError(auth.error), "auth failed");
       return;
     }
+    if (isRecentlyRevoked(auth.caller_jti)) {
+      closeWs(ws, WS_CLOSE.UNAUTHORIZED, "token revoked");
+      return;
+    }
     // Subscribe is a READ operation (admin ⊇ write ⊇ read).
     if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
       closeWs(ws, WS_CLOSE.FORBIDDEN, "insufficient scope");
@@ -432,12 +469,17 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
 
     // --- SYNCHRONOUS from here (no await) so no write interleaves between
     //     register and the snapshot flush.
+    if (isRecentlyRevoked(auth.caller_jti)) {
+      closeWs(ws, WS_CLOSE.UNAUTHORIZED, "token revoked");
+      return;
+    }
     clearAuthTimer(ws);
     ws.data.state = "ready";
     ws.data.grantedScopes = auth.scopes;
     ws.data.grantedTagScope = auth.scoped_tags;
     ws.data.grantedSkillsPin = auth.skills_pin ?? null;
     ws.data.token = token;
+    ws.data.jti = auth.caller_jti ?? null;
     ws.data.expiresAt = auth.expires_at ?? null;
     // Every live event passes the expiry check first: past `exp`, the socket closes 4401 and the event isn't sent.
     const wsSink = new WsSink(ws);
@@ -520,6 +562,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       grantedScopes: [],
       grantedTagScope: null,
       token: null,
+      jti: null,
       expiresAt: null,
       handle: null,
       authTimer: null,
@@ -586,5 +629,30 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     for (const ws of [...(liveSockets.get(vaultName) ?? [])]) closeWs(ws, 1001, "Server closed");
   };
 
-  return { tryUpgrade, handlers, closeVault };
+  const revokeTokens = (jtis: readonly string[]): number => {
+    const clean = new Set<string>();
+    for (const jti of jtis) {
+      if (typeof jti === "string" && jti.length > 0) clean.add(jti);
+    }
+    if (clean.size === 0) return 0;
+    dropRevocationCache();
+    const now = Date.now();
+    for (const [k, until] of recentlyRevokedJtis) {
+      if (now > until) recentlyRevokedJtis.delete(k);
+    }
+    const expiresAt = now + RECENT_REVOKE_TTL_MS;
+    for (const jti of clean) recentlyRevokedJtis.set(jti, expiresAt);
+    let closed = 0;
+    for (const set of liveSockets.values()) {
+      for (const ws of [...set]) {
+        if (ws.data.jti !== null && ws.data.jti !== undefined && clean.has(ws.data.jti)) {
+          closeWs(ws, WS_CLOSE.UNAUTHORIZED, "token revoked");
+          closed++;
+        }
+      }
+    }
+    return closed;
+  };
+
+  return { tryUpgrade, handlers, closeVault, revokeTokens };
 }

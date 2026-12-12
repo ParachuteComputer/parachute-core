@@ -335,7 +335,7 @@ describe("doctor — failure modes (each detected in isolation; others stay gree
       expect(op?.status).toBe("fail");
       expect(op?.detail).toContain("REVOKED");
       expect(op?.detail).toContain("revoked-jti-931");
-      expect(op?.fix).toContain("rotate-operator");
+      expect(op?.fix).toContain("parachute user password");
       expect(code).toBe(1);
       expectNoUnexpectedNonPass(checks, ["operator-token"]);
     } finally {

@@ -565,7 +565,7 @@ async function defaultGuaranteeOperatorToken(ctx: {
     ctx.log(
       `⚠ Couldn't mint an operator token (${
         err instanceof Error ? err.message : String(err)
-      }); run \`parachute auth rotate-operator\` later if a CLI command reports a missing token.`,
+      }); run \`parachute user password\` later if a CLI command reports a missing operator credential.`,
     );
     return "mint-failed";
   } finally {

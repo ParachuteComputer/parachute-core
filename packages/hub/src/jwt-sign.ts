@@ -18,6 +18,7 @@
  * PR just sets up the storage shape. 30-day expiry is the *initial* TTL.
  */
 import type { Database } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   type JWTPayload,
@@ -554,6 +555,109 @@ export interface RevokeActor {
   via: RevokedVia;
 }
 
+type TokensRevokedListener = (jtis: readonly string[]) => void | Promise<void>;
+
+const revocationListeners = new WeakMap<Database, Set<TokensRevokedListener>>();
+
+/**
+ * The async pushes a revocation started, scoped to the request that started it (P1-7). `hubFetch` runs each
+ * request inside {@link withRevocationScope}, so only a request that itself revoked something waits for its own
+ * pushes. A process-wide set would make every request (JWKS and the revocation list included) wait on pushes that a
+ * separate-process vault can only answer by calling back into the hub for exactly those routes.
+ */
+const revocationScope = new AsyncLocalStorage<Promise<void>[]>();
+
+/**
+ * Subscribe to token revocations written through `db` (P1-7). Returns an
+ * unsubscribe function. Scoped per `Database` handle via WeakMap so isolated
+ * test databases never cross-talk and closed DBs are GC'd cleanly.
+ */
+export function onTokensRevoked(db: Database, listener: TokensRevokedListener): () => void {
+  let set = revocationListeners.get(db);
+  if (!set) {
+    set = new Set();
+    revocationListeners.set(db, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+  };
+}
+
+/**
+ * Notify all registered listeners on `db` that `jtis` were just revoked.
+ * An async listener's promise joins the current {@link withRevocationScope}
+ * (when there is one), so the revoking request's response waits until
+ * same-box live WebSockets are closed.
+ *
+ * Called inside a transaction (a vault rename, a role change), it waits until the transaction is over (bun:sqlite
+ * transactions are synchronous, so a microtask runs after the commit or rollback) and then notifies only the jtis
+ * the database really holds as revoked: a rolled-back revoke closes no socket.
+ */
+export function emitTokensRevoked(db: Database, jtis: readonly string[]): void {
+  const clean = jtis.filter((j) => typeof j === "string" && j.length > 0);
+  if (clean.length === 0) return;
+  const listeners = revocationListeners.get(db);
+  if (!listeners || listeners.size === 0) return;
+  const scope = revocationScope.getStore();
+  if (!db.inTransaction) {
+    notifyListeners(listeners, clean, scope);
+    return;
+  }
+  queueMicrotask(() => {
+    let committed: string[];
+    try {
+      const isRevoked = db.query<{ one: number }, [string]>(
+        "SELECT 1 AS one FROM tokens WHERE jti = ? AND revoked_at IS NOT NULL",
+      );
+      committed = clean.filter((jti) => isRevoked.get(jti) !== null);
+    } catch {
+      return; // the handle closed meanwhile: the periodic sweep covers it
+    }
+    if (committed.length > 0) notifyListeners(listeners, committed, scope);
+  });
+}
+
+function notifyListeners(
+  listeners: Set<TokensRevokedListener>,
+  jtis: string[],
+  scope: Promise<void>[] | undefined,
+): void {
+  for (const fn of [...listeners]) {
+    try {
+      const result = fn(jtis);
+      if (result && typeof (result as Promise<void>).then === "function") {
+        // Always handle a rejection, even with no request scope to wait on it.
+        const settled = (result as Promise<void>).catch(() => {});
+        scope?.push(settled);
+      }
+    } catch {
+      // Best-effort hook: never fail a revocation because a listener threw.
+    }
+  }
+}
+
+/**
+ * Run `fn` (one request), then wait for the revocation pushes it started, if any. A request that revoked nothing
+ * never waits.
+ */
+export async function withRevocationScope<T>(fn: () => Promise<T>): Promise<T> {
+  const pending: Promise<void>[] = [];
+  const result = await revocationScope.run(pending, fn);
+  if (pending.length > 0) await Promise.all(pending);
+  return result;
+}
+
+/** Mark one row revoked without notifying listeners; the caller emits (bulk sweeps emit once). */
+function markTokenRevoked(db: Database, jti: string, now: Date, actor?: RevokeActor): boolean {
+  const res = db
+    .prepare(
+      "UPDATE tokens SET revoked_at = ?, revoked_by = ?, revoked_via = ? WHERE jti = ? AND revoked_at IS NULL",
+    )
+    .run(now.toISOString(), actor?.by ?? null, actor?.via ?? null, jti);
+  return Number(res.changes) > 0;
+}
+
 /**
  * Mark a `tokens` row revoked by jti. Idempotent: a row already revoked
  * keeps its existing `revoked_at`. Returns true when a row was updated
@@ -570,12 +674,9 @@ export function revokeTokenByJti(
   now: Date,
   actor?: RevokeActor,
 ): boolean {
-  const res = db
-    .prepare(
-      "UPDATE tokens SET revoked_at = ?, revoked_by = ?, revoked_via = ? WHERE jti = ? AND revoked_at IS NULL",
-    )
-    .run(now.toISOString(), actor?.by ?? null, actor?.via ?? null, jti);
-  return Number(res.changes) > 0;
+  const changed = markTokenRevoked(db, jti, now, actor);
+  if (changed) emitTokensRevoked(db, [jti]);
+  return changed;
 }
 
 /** JWTs are immutable. Preserve refresh hashes/families; only future refreshes
@@ -600,8 +701,9 @@ export function renameTokensForVault(
     if (row.refresh_token_hash !== null) {
       db.prepare("UPDATE tokens SET scopes = ? WHERE jti = ?").run(scopes, row.jti);
       result.rescoped++;
-    } else if (revokeTokenByJti(db, row.jti, now)) result.revoked.push(row.jti);
+    } else if (markTokenRevoked(db, row.jti, now)) result.revoked.push(row.jti);
   }
+  emitTokensRevoked(db, result.revoked);
   return result;
 }
 
@@ -629,9 +731,12 @@ export function revokeTokensNamingVault(db: Database, vaultName: string, now: Da
   for (const row of rows) {
     const scopes = row.scopes.split(" ").filter((s) => s.length > 0);
     if (scopes.some((s) => vaultScopeName(s) === vaultName)) {
-      if (revokeTokenByJti(db, row.jti, now)) revoked++;
+      if (markTokenRevoked(db, row.jti, now)) revoked++;
     }
   }
+  // No same-box push here (P1-7): the vault being deleted closes its own live sockets 1001, as a restart did
+  // (contracts lifecycle/hot-vault), and a 4401 push would beat it. Sockets these passes hold on other vaults close
+  // at the periodic revocation sweep, as before.
   return revoked;
 }
 
@@ -976,10 +1081,13 @@ export function refreshRowGeneration(db: Database, jti: string): number {
 }
 
 export function revokeFamily(db: Database, familyId: string, now: Date): number {
-  const res = db
-    .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
-    .run(now.toISOString(), familyId);
-  return Number(res.changes);
+  const rows = db
+    .query<{ jti: string }, [string, string]>(
+      "UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL RETURNING jti",
+    )
+    .all(now.toISOString(), familyId);
+  if (rows.length > 0) emitTokensRevoked(db, rows.map((r) => r.jti));
+  return rows.length;
 }
 
 /**

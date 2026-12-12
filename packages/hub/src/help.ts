@@ -895,7 +895,7 @@ token revoke <jti>         revoke a deploy token by jti (find it via \`token lis
                            Effective immediately — the git endpoint rejects it on
                            the next push (per-request revocation check). Idempotent.
                            Refuses non-deploy-token jtis — use
-                           \`parachute auth revoke-token\` for those.
+                           \`parachute keys revoke <name|jti>\` for those.
 
 The remote-client setup (git-native, no \`gh\`, no parachute install needed):
 
@@ -913,7 +913,7 @@ The remote-client setup (git-native, no \`gh\`, no parachute install needed):
 Auth:
   mint / list / revoke require the on-disk operator token to carry
   \`parachute:host:auth\` (the \`auth\` or \`admin\` scope-set) — the same gate as
-  \`parachute auth mint-token\`. Run \`parachute auth set-password\` (first run) or
-  \`parachute auth rotate-operator\` if you don't have one.
+  \`parachute keys new\`. Run \`parachute user password\` if you don't have an
+  operator credential.
 `;
 }

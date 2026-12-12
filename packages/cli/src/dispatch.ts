@@ -79,7 +79,7 @@ function coreHelp(): string {
 export function route(
   role: Role,
   argv: string[],
-): { print: string } | { frontHelp: true } | { changes: string[] } | { config: string[] } | { backup: string[]; old?: true } | { restore: string[] } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
+): { print: string } | { frontHelp: true } | { user: string[] } | { changes: string[] } | { config: string[] } | { backup: string[]; old?: true } | { restore: string[] } | { install: string[] } | { probe: string[] } | { jobs: string[] } | { embedded: string[] } | { bootstrap: string[] } | { takeover: string[] } | { cli: "hub" | "vault"; argv: string[] } {
   if (role === "core" && argv[0] === "install") return { install: argv.slice(1) };
   if (role === "core" && argv[0] === "probe") return { probe: argv.slice(1) };
   // `parachute jobs run` too: the name a box owner types (the hub's CLI has no `jobs`)
@@ -93,6 +93,8 @@ export function route(
   }
   // `parachute help` (no --all): the front door's help (front.ts), after the home's checks.
   if (role === "hub" && (args.length === 0 || (["help", "--help", "-h"].includes(cmd!) && !rest.includes("--all")))) return { frontHelp: true };
+  // `parachute user` (any subcommand not already rewritten to `auth ...` by frontDoor, e.g. `user --help`, `user`, `user bogus`).
+  if (role !== "vault" && cli === "hub" && cmd === "user") return { user: rest };
   // `changes` (front.ts) reads only the map it ships and the home's usage log, so it answers before any check.
   if (cli === "hub" && cmd === "changes") return { changes: rest };
   // `config` (settings.ts) is the home's parachute.yaml; `parachute-vault config` stays the vault's own.
@@ -167,6 +169,22 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
   if ("changes" in r) {
     const { changes } = await import("./front.ts");
     process.exit(changes(r.changes, homeDir()));
+  }
+  if ("user" in r) {
+    const { userHelp } = await import("./front.ts");
+    const [sub, sub2] = r.user;
+    if (
+      sub === undefined ||
+      sub === "--help" ||
+      sub === "-h" ||
+      sub === "help" ||
+      (sub === "pubkey" && (sub2 === undefined || sub2 === "--help" || sub2 === "-h" || sub2 === "help"))
+    ) {
+      console.log(userHelp());
+      process.exit(0);
+    }
+    console.error(`parachute user: unknown command '${r.user.join(" ")}'\n${userHelp()}`);
+    process.exit(2);
   }
   if ("install" in r) {
     const { install } = await import("./install.ts");

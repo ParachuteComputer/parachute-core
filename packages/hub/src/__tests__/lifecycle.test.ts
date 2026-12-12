@@ -197,7 +197,7 @@ describe("start — supervisor path", () => {
       });
       expect(code).toBe(1);
       expect(log.join("\n")).toMatch(/no operator token/);
-      expect(log.join("\n")).toMatch(/parachute auth rotate-operator/);
+      expect(log.join("\n")).toMatch(/parachute user password/);
     } finally {
       h.cleanup();
     }

@@ -94,11 +94,15 @@ function startEchoUpstream(): { port: number; stop: () => void } {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch: (r) =>
-      new Response(JSON.stringify({ reached: true, path: new URL(r.url).pathname }), {
+    // Accepts WebSocket upgrades too: the hub dials the upstream before upgrading a client (P1-6).
+    fetch: (r, srv) => {
+      if (r.headers.get("upgrade")?.toLowerCase() === "websocket" && srv.upgrade(r)) return undefined;
+      return new Response(JSON.stringify({ reached: true, path: new URL(r.url).pathname }), {
         status: 200,
         headers: { "content-type": "application/json" },
-      }),
+      });
+    },
+    websocket: { message() {} },
   });
   return { port: server.port as number, stop: () => server.stop(true) };
 }

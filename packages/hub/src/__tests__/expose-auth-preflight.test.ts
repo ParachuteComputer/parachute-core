@@ -48,7 +48,7 @@ describe("runAuthPreflight — wide open (no owner password)", () => {
     expect(joined).toContain("No owner password");
     expect(joined).toContain("public internet");
     // Programmatic-client guidance points at the hub mint path, not pvt_*.
-    expect(joined).toContain("parachute auth mint-token --scope vault:default:read");
+    expect(joined).toContain("parachute keys new <name> --vault default --can read");
     expect(joined).toContain("Bearer <hub-jwt>");
     // Real 2FA (hub#473) — both commands offered + run.
     expect(h.commands.map((c) => c.join(" "))).toEqual([
@@ -62,7 +62,7 @@ describe("runAuthPreflight — wide open (no owner password)", () => {
   test("token guidance uses the first discovered vault name", async () => {
     const h = makeHarness(["n", "n"]);
     await runAuthPreflight({ status: status({ vaultNames: ["work"] }), ...wire(h) });
-    expect(h.logs.join("\n")).toContain("--scope vault:work:read");
+    expect(h.logs.join("\n")).toContain("parachute keys new <name> --vault work --can read");
   });
 
   test("user declines both prompts → no subprocesses run", async () => {

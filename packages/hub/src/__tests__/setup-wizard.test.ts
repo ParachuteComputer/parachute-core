@@ -2745,7 +2745,7 @@ describe("done screen MCP command — OAuth-default, no auto-mint", () => {
       expect(html).toContain("browser OAuth");
       expect(html).toContain("Bearer &lt;token&gt;");
       expect(html).not.toContain("pvt_");
-      expect(html).toContain("parachute auth mint-token");
+      expect(html).toContain("parachute keys new");
       expect(html).toContain("/admin/tokens");
       // None of the masked-token / Copy-widget DOM survives — the
       // token-present branch was removed.

@@ -598,7 +598,7 @@ function printAuthGuidance(log: (line: string) => void, vaultUrl: string): void 
   log(`    ${vaultUrl}`);
   log("");
   log("  Scripts / machines (hub-issued JWT — set the owner password first):");
-  log("    parachute auth mint-token --scope vault:<name>:read   # or :write");
+  log("    parachute keys new <name> --vault <vault> --can read   # or --can write");
   log("    Authorization: Bearer <hub-jwt>     # attach the printed token to every request");
   log("    (or: Admin → Vaults → Connect mints one and shows the header for you)");
   log("");

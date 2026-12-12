@@ -129,15 +129,40 @@ function keysNew(args: string[]): KeysResult {
   return { argv: ["auth", "mint-token", "--scope", levels.map((l) => `vault:${vault}:${l}`).join(" "), "--label", name, ...pass] };
 }
 
+const REVOKE_FLAGS = new Set(["--json", "--break-glass"]);
+
 function keysRevoke(args: string[]): KeysResult {
-  const target = args.find((a) => !a.startsWith("-"));
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(usage().split("\n")[2]);
+    return { exit: 0 };
+  }
+  const unknownFlag = args.find((a) => a.startsWith("-") && !REVOKE_FLAGS.has(a));
+  if (unknownFlag) {
+    console.error(`parachute keys revoke: unknown flag '${unknownFlag}'\nusage: ${usage().split("\n")[2]}`);
+    return { exit: 2 };
+  }
+  const positionals = args.filter((a) => !a.startsWith("-"));
   const flags = args.filter((a) => a.startsWith("-"));
-  if (!target) {
+  if (positionals.length === 0) {
     console.error("parachute keys revoke: name the key (parachute keys list) or give its jti");
     return { exit: 2 };
   }
-  const row = withHubDb((db) => db.prepare("SELECT jti FROM keys WHERE name = ?").get(target) as { jti: string } | null);
-  return { argv: ["auth", "revoke-token", row?.jti ?? target, ...flags] };
+  if (positionals.length > 1) {
+    console.error(`parachute keys revoke: unexpected argument '${positionals[1]}'\nusage: ${usage().split("\n")[2]}`);
+    return { exit: 2 };
+  }
+  const target = positionals[0]!;
+  const found = withHubDb((db) => {
+    const byName = db.prepare("SELECT jti FROM keys WHERE name = ?").get(target) as { jti: string } | null;
+    if (byName) return byName.jti;
+    const byJti = db.prepare("SELECT jti FROM tokens WHERE jti = ?").get(target) as { jti: string } | null;
+    return byJti ? byJti.jti : null;
+  });
+  if (!found) {
+    console.error(`parachute keys revoke: no key or token '${target}' found (run \`parachute keys list --all\` to see keys)`);
+    return { exit: 1 };
+  }
+  return { argv: ["auth", "revoke-token", found, ...flags] };
 }
 
 function show(keys: KeyView[], users: Map<string, string>): string[] {

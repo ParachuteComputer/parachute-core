@@ -560,6 +560,8 @@ describe("parachute backup: the schedule and the command", () => {
     expect(oldBackupArgs(["status"])).toEqual(["status"]);
     expect(oldBackupArgs(["--schedule", "manual"])).toEqual(["schedule", "off"]);
     expect(oldBackupArgs(["--schedule", "daily"])).toEqual(["schedule", "on"]);
+    expect(oldBackupArgs(["--vault", "default", "--json"])).toEqual(["now", "--json"]); // old cron lines keep working
+    expect(oldBackupArgs(["status", "--vault", "default", "--json"])).toEqual(["status", "--json"]);
     expect(oldBackupArgs(["--schedule", "weekly"])).toEqual(["schedule", "on"]);
   });
 });

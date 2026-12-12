@@ -245,6 +245,10 @@ export interface ServeOpts {
    * services.json vault row), runs no Buzz poller or self-probe, and logs no setup token: the host bootstraps it.
    */
   embedded?: EmbeddedHubDeps & { issuer: string };
+  /** In-process same-box revocation hook (P1-7), wired by `packages/cli/src/serve.ts`. */
+  onTokensRevoked?: (jtis: readonly string[]) => void | Promise<void>;
+  /** Port of the in-process vault handled by `onTokensRevoked`. */
+  inProcessVaultPort?: () => number | undefined;
 }
 
 export interface ServeResult {
@@ -805,6 +809,8 @@ export async function serve(opts: ServeOpts = {}): Promise<{
       loopbackPort: port,
       instanceNonce,
       supervisor,
+      ...(opts.onTokensRevoked ? { onTokensRevoked: opts.onTokensRevoked } : {}),
+      ...(opts.inProcessVaultPort ? { inProcessVaultPort: opts.inProcessVaultPort } : {}),
     }),
   });
   let server: ReturnType<typeof Bun.serve>;

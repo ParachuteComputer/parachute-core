@@ -28,7 +28,7 @@ export const PROBE_USAGE = `usage: parachute probe --url <hub url> --vault <name
   --timeout      milliseconds per request (default 10000)
 
 Steps: health, vault-health, read, mcp-initialize, mcp-tools-list. One line out; exit 0 ok, 1 a step failed, 2 a
-setup error. Mint the pass with \`parachute auth mint-token --scope vault:<name>:read --label probe\`.`;
+setup error. Mint the key with \`parachute keys new probe --vault <name> --can read\`.`;
 
 interface Config {
   url: string;

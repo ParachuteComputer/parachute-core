@@ -443,7 +443,7 @@ export async function vaultChannels(
 
   if (res.status === 401 || res.status === 403) {
     logError(`parachute vault ${sub}: the hub rejected the operator token (${description}).`);
-    logError("Run `parachute auth rotate-operator` to mint a fresh one, then retry.");
+    logError("Run `parachute user password` to refresh the operator credential, then retry.");
     return 1;
   }
   if (error === "vault_not_found") {

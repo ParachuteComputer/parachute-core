@@ -14,7 +14,9 @@
  *     for backpressure + close-code sanitization.
  */
 import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -22,6 +24,7 @@ import { hubFetch } from "../hub-server.ts";
 import type { ModuleManifest } from "../module-manifest.ts";
 import { type ServiceEntry, writeManifest } from "../services-manifest.ts";
 import { type WsBridgeData, createWsBridgeHandlers } from "../ws-bridge.ts";
+import { WsConnectionTracker } from "../ws-connection-caps.ts";
 
 interface Harness {
   dir: string;
@@ -240,7 +243,7 @@ describe("WS bridge integration — declaring module, real sockets (H1)", () => 
     }
   });
 
-  test("unreachable upstream → client closed 1011 (no hang)", async () => {
+  test("unreachable upstream → handshake refused 502, never opened (no hang)", async () => {
     const h = makeHarness();
     // Bind a port + release it so the upstream connect gets ECONNREFUSED.
     const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
@@ -250,13 +253,171 @@ describe("WS bridge integration — declaring module, real sockets (H1)", () => 
     try {
       writeManifest({ services: [wsEntry(deadPort, { websocket: true })] }, h.manifestPath);
       hub = startHub(h);
-      const closed = once<{ code: number }>();
+      const result = once<{ opened: boolean; errorMsg: string }>();
+      let opened = false;
       const client = wsClient(`ws://127.0.0.1:${hub.port}/wsmod/ws`);
-      client.addEventListener("close", (ev) => closed.resolve({ code: ev.code }));
-      const ev = await closed.promise;
-      expect(ev.code).toBe(1011);
+      client.addEventListener("open", () => {
+        opened = true;
+      });
+      client.addEventListener("error", (ev) => {
+        const msg = (ev as { message?: unknown }).message;
+        result.resolve({ opened, errorMsg: typeof msg === "string" ? msg : "" });
+      });
+      client.addEventListener("close", () => result.resolve({ opened, errorMsg: "" }));
+      const ev = await result.promise;
+      expect(ev.opened).toBe(false);
+      expect(ev.errorMsg).toContain("502");
     } finally {
       hub?.stop();
+      h.cleanup();
+    }
+  });
+
+  test("P1-6: upstream 400 invalid_query on /vault/<vault>/api/subscribe?snapshot=bogus passes through HTTP 400 + JSON body before upgrade", async () => {
+    const h = makeHarness();
+    // Vault-shaped upstream that rejects snapshot=bogus with the vault's exact 400 JSON body
+    // and rejects 401/403/404 paths before server.upgrade().
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        if (u.searchParams.get("snapshot") === "bogus") {
+          return Response.json(
+            {
+              error: '`snapshot` must be "full" or "none", got "bogus"',
+              error_type: "invalid_query",
+              code: "INVALID_QUERY",
+              field: "snapshot",
+              got: "bogus",
+            },
+            { status: 400, headers: { "access-control-allow-origin": "*" } },
+          );
+        }
+        if (u.pathname.endsWith("/need-auth")) {
+          return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "www-authenticate": "Bearer" } });
+        }
+        if (u.pathname.endsWith("/forbidden")) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+        if (u.pathname.endsWith("/missing")) {
+          return Response.json({ error: "Vault not found" }, { status: 404 });
+        }
+        if (srv.upgrade(req)) return undefined as unknown as Response;
+        return new Response("expected websocket", { status: 426 });
+      },
+      websocket: { message() {} },
+    });
+    const tracker = new WsConnectionTracker();
+    let hub: { port: number; stop: () => void } | undefined;
+    try {
+      writeManifest(
+        {
+          services: [
+            {
+              name: "parachute-vault",
+              port: upstream.port as number,
+              paths: ["/vault/demo"],
+              health: "/health",
+              version: "0.9.1",
+              websocket: true,
+            },
+          ],
+        },
+        h.manifestPath,
+      );
+      const fetcher = hubFetch(h.dir, { manifestPath: h.manifestPath, wsConnectionTracker: tracker });
+      const srv = Bun.serve<WsBridgeData>({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req, s) => fetcher(req, s),
+        websocket: createWsBridgeHandlers(),
+      });
+      hub = { port: srv.port as number, stop: () => srv.stop(true) };
+
+      const rawUpgrade = (path: string) =>
+        new Promise<{ upgraded: boolean; status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+          const req = http.request({
+            hostname: "127.0.0.1",
+            port: hub!.port,
+            path,
+            method: "GET",
+            headers: {
+              connection: "Upgrade",
+              upgrade: "websocket",
+              "sec-websocket-version": "13",
+              "sec-websocket-key": randomBytes(16).toString("base64"),
+            },
+          });
+          req.on("upgrade", (_res, socket) => {
+            socket.destroy();
+            resolve({ upgraded: true, status: 101, headers: {}, body: "" });
+          });
+          req.on("response", (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                upgraded: false,
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          });
+          req.on("error", reject);
+          req.end();
+        });
+
+      // 1. Raw WS handshake to /vault/demo/api/subscribe?snapshot=bogus gets HTTP 400 + JSON body, NOT 101.
+      const r400 = await rawUpgrade("/vault/demo/api/subscribe?snapshot=bogus");
+      expect(r400.upgraded).toBe(false);
+      expect(r400.status).toBe(400);
+      expect(r400.headers["access-control-allow-origin"]).toBe("*");
+      const body400 = JSON.parse(r400.body) as Record<string, unknown>;
+      expect(body400.error_type).toBe("invalid_query");
+      expect(body400.field).toBe("snapshot");
+
+      // 2. Real WebSocket client NEVER sees open or 1011; handshake rejects with HTTP 400.
+      const wsResult = await new Promise<{ opened: boolean; errorMsg: string }>((resolve) => {
+        let opened = false;
+        const ws = new WebSocket(`ws://127.0.0.1:${hub!.port}/vault/demo/api/subscribe?snapshot=bogus`);
+        ws.addEventListener("open", () => {
+          opened = true;
+          ws.close();
+          resolve({ opened, errorMsg: "" });
+        });
+        ws.addEventListener("error", (ev) => {
+          const msg = typeof (ev as { message?: unknown }).message === "string" ? (ev as { message: string }).message : "";
+          resolve({ opened, errorMsg: msg });
+        });
+      });
+      expect(wsResult.opened).toBe(false);
+      expect(wsResult.errorMsg).toContain("400");
+
+      // 3. Other 4xx statuses (401, 403, 404) pass through verbatim with headers & body.
+      const r401 = await rawUpgrade("/vault/demo/api/need-auth");
+      expect(r401.upgraded).toBe(false);
+      expect(r401.status).toBe(401);
+      expect(r401.headers["www-authenticate"]).toBe("Bearer");
+      expect(JSON.parse(r401.body)).toEqual({ error: "Unauthorized" });
+
+      const r403 = await rawUpgrade("/vault/demo/api/forbidden");
+      expect(r403.upgraded).toBe(false);
+      expect(r403.status).toBe(403);
+      expect(JSON.parse(r403.body)).toEqual({ error: "Forbidden" });
+
+      const r404 = await rawUpgrade("/vault/demo/api/missing");
+      expect(r404.upgraded).toBe(false);
+      expect(r404.status).toBe(404);
+      expect(JSON.parse(r404.body)).toEqual({ error: "Vault not found" });
+
+      // 4. Connection cap slots were released on every refused upgrade (zero leak).
+      expect(tracker.totalCount).toBe(0);
+      expect(tracker.keyCount).toBe(0);
+    } finally {
+      hub?.stop();
+      upstream.stop(true);
       h.cleanup();
     }
   });
@@ -271,6 +432,24 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
     requestIP: () => { address: string };
     upgrade: (req: Request, options: { data: WsBridgeData }) => boolean;
     calls: { data: WsBridgeData }[];
+  }
+
+  /** A real upstream that accepts every WebSocket upgrade: the hub dials it before upgrading the client (P1-6). */
+  function acceptingUpstream(): { port: number; stop: () => void } {
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        return server.upgrade(req) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+    return { port: srv.port as number, stop: () => srv.stop(true) };
+  }
+
+  /** The spy never runs the bridge, so close the upstream socket the hub pre-dialed. */
+  function closePredialed(spy: UpgradeSpy): void {
+    for (const c of spy.calls) c.data.preconnectedUpstream?.socket.close();
   }
 
   function upgradeSpy(address: string, accept = true): UpgradeSpy {
@@ -303,8 +482,9 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
 
   test("declared via services.json row → upgraded (fetch returns undefined, data carries upstream URL + stamped headers)", async () => {
     const h = makeHarness();
+    const up = acceptingUpstream();
     try {
-      writeManifest({ services: [wsEntry(12345, { websocket: true })] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port, { websocket: true })] }, h.manifestPath);
       const spy = upgradeSpy("127.0.0.1");
       const fetcher = hubFetch(h.dir, { manifestPath: h.manifestPath });
       const res = await fetcher(
@@ -321,7 +501,8 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
       expect(res).toBeUndefined(); // Bun contract: upgraded → undefined
       expect(spy.calls.length).toBe(1);
       const data = spy.calls[0]!.data;
-      expect(data.upstreamUrl).toBe("ws://127.0.0.1:12345/wsmod/collab?doc=a");
+      expect(data.upstreamUrl).toBe(`ws://127.0.0.1:${up.port}/wsmod/collab?doc=a`);
+      expect(data.preconnectedUpstream).toBeDefined(); // dialed before the upgrade, handed to the bridge
       // H2 stamps (truthful loopback peer)…
       expect(data.upstreamHeaders["x-parachute-layer"]).toBe("loopback");
       expect(data.upstreamHeaders["x-parachute-client-ip"]).toBe("127.0.0.1");
@@ -334,22 +515,25 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
       expect(data.upstreamHeaders.upgrade).toBeUndefined();
       expect(data.upstreamHeaders.connection).toBeUndefined();
       expect(data.upstreamHeaders.host).toBeUndefined();
+      closePredialed(spy);
     } finally {
+      up.stop();
       h.cleanup();
     }
   });
 
   test("declared via module.json fallback (row carries no flag) → upgraded", async () => {
     const h = makeHarness();
+    const up = acceptingUpstream();
     try {
       writeManifest(
-        { services: [wsEntry(12346, { installDir: "/fake/install/dir" })] },
+        { services: [wsEntry(up.port, { installDir: "/fake/install/dir" })] },
         h.manifestPath,
       );
       const manifest: ModuleManifest = {
         name: "wsmod",
         manifestName: "wsmod",
-        port: 12346,
+        port: up.port,
         paths: ["/wsmod"],
         health: "/wsmod/health",
         websocket: true,
@@ -362,7 +546,9 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
       const res = await fetcher(upgradeReq("/wsmod/ws"), spy);
       expect(res).toBeUndefined();
       expect(spy.calls.length).toBe(1);
+      closePredialed(spy);
     } finally {
+      up.stop();
       h.cleanup();
     }
   });
@@ -388,17 +574,20 @@ describe("WS upgrade routing + gating (H1, deny-by-default)", () => {
 
   test("stripPrefix honored on the upstream URL", async () => {
     const h = makeHarness();
+    const up = acceptingUpstream();
     try {
       writeManifest(
-        { services: [wsEntry(12348, { websocket: true, stripPrefix: true })] },
+        { services: [wsEntry(up.port, { websocket: true, stripPrefix: true })] },
         h.manifestPath,
       );
       const spy = upgradeSpy("127.0.0.1");
       const fetcher = hubFetch(h.dir, { manifestPath: h.manifestPath });
       const res = await fetcher(upgradeReq("/wsmod/ws"), spy);
       expect(res).toBeUndefined();
-      expect(spy.calls[0]!.data.upstreamUrl).toBe("ws://127.0.0.1:12348/ws");
+      expect(spy.calls[0]!.data.upstreamUrl).toBe(`ws://127.0.0.1:${up.port}/ws`);
+      closePredialed(spy);
     } finally {
+      up.stop();
       h.cleanup();
     }
   });
@@ -523,6 +712,26 @@ describe("createWsBridgeHandlers internals", () => {
     upstream.readyState = WebSocket.OPEN;
     upstream.fire("open", {});
     expect(upstream.sent).toEqual(["early"]);
+  });
+
+  test("a client socket that closes before open() closes its pre-dialed upstream too (no idle vault socket)", () => {
+    const upstream = fakeUpstream(WebSocket.OPEN);
+    let detached = 0;
+    const handlers = createWsBridgeHandlers({ logger: { warn: () => {} } });
+    const ws = fakeServerWs();
+    ws.data.preconnectedUpstream = {
+      socket: upstream as unknown as WebSocket,
+      earlyMessages: [],
+      earlyClose: null,
+      earlyError: false,
+      detach: () => {
+        detached++;
+      },
+    };
+    handlers.close!(ws as unknown as ServerWebSocket<WsBridgeData>, 1001, "gone");
+    expect(upstream.closes.length).toBe(1);
+    expect(detached).toBe(1);
+    expect(ws.data.preconnectedUpstream).toBeUndefined();
   });
 
   test("pending-buffer overflow while CONNECTING → closes both sides 1011", () => {

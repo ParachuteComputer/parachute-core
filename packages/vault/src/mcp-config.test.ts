@@ -192,7 +192,8 @@ describe("mcp-config CLI", () => {
     // can recover without re-reading the docs. (vault#282 Stage 2: tokens are
     // hub-issued JWTs now, so the hint names mcp-install, not the removed
     // `tokens create`.)
-    expect(res.stderr).toMatch(/parachute-vault mcp-install/);
+    expect(res.stderr).toMatch(/parachute setup mcp/);
+    expect(res.stderr).toMatch(/parachute keys new/);
     expect(res.stderr).toMatch(/--env-vars/);
   });
 

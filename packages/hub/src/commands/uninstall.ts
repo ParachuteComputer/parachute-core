@@ -155,7 +155,7 @@ stdin is not a terminal — pass --yes to confirm non-interactively.`,
     if (err instanceof NoOperatorTokenError) {
       console.error(
         "parachute uninstall: no operator token on this box.\n" +
-          "Run `parachute auth rotate-operator` (or `parachute auth set-password` first, on a fresh box).",
+          "Run `parachute user password` to create an admin and refresh the operator credential.",
       );
       return 1;
     }

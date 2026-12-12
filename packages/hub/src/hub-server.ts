@@ -399,7 +399,17 @@ import { routeAccountKeys } from "./account-keys.ts";
 import { routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultWords } from "./vault-words.ts";
 import { KEY_TOUCH_INTERVAL_MS, touchKey } from "./keys.ts";
-import { validateAccessToken } from "./jwt-sign.ts";
+import {
+  onTokensRevoked,
+  validateAccessToken,
+  withRevocationScope,
+} from "./jwt-sign.ts";
+import {
+  collectSameBoxVaultPorts,
+  notifyLocalVaultsOfRevocation,
+  signRevocationPushToken,
+} from "./vault-revocation-push.ts";
+import { resolveHubIssuer } from "./hub-issuer.ts";
 import { handleNostrLogin } from "./nostr-login.ts";
 import { isLegacyNotesPath, logNotesRedirect, maybeRedirectNotes } from "./notes-redirect.ts";
 import {
@@ -457,7 +467,11 @@ import { changesJson } from "../../cli/src/changes-json.ts";
 // The change map is fixed for the life of the process: serialise it once.
 const CHANGES_BODY = `${changesJson()}\n`;
 const CHANGES_LENGTH = String(new TextEncoder().encode(CHANGES_BODY).length);
-import { type WsBridgeData, createWsBridgeHandlers } from "./ws-bridge.ts";
+import {
+  type WsBridgeData,
+  createWsBridgeHandlers,
+  dialUpstreamForUpgrade,
+} from "./ws-bridge.ts";
 import { type WsConnectionTracker, defaultWsConnectionTracker } from "./ws-connection-caps.ts";
 
 export type { RequestLayer };
@@ -1611,6 +1625,18 @@ export interface HubFetchDeps {
    * fallback without a real global install.
    */
   resolveAppDist?: () => string | null;
+  /**
+   * In-process same-box revocation hook (P1-7): called synchronously when the
+   * hub revokes any token/session/grant so an in-process vault immediately
+   * closes matching live WebSockets without waiting for the periodic B2 sweep.
+   */
+  onTokensRevoked?: (jtis: readonly string[]) => void | Promise<void>;
+  /**
+   * Port of the in-process vault handled by `onTokensRevoked`, when running in
+   * the same process (`packages/cli/src/serve.ts`), so we don't also send a
+   * redundant loopback HTTP POST to the same vault.
+   */
+  inProcessVaultPort?: () => number | undefined;
 }
 
 /**
@@ -2298,9 +2324,10 @@ async function maybeUpgradeWebSocket(
     upstreamHeaders[key] = value;
   });
 
-  // Connection caps (hub#649) — the LAST gate, synchronous with the upgrade
-  // itself (everything between here and `server.upgrade` must stay
-  // await-free so the check can't race the commit). Last on purpose: the
+  // Connection caps (hub#649) — the LAST gate before the upstream dial and
+  // the upgrade. The slot is taken here, before the one await (the upstream
+  // dial), and released on every path that doesn't upgrade, so concurrent
+  // upgrades can't overshoot the cap while they dial. Last on purpose: the
   // earlier refusals keep their precise statuses (the 404 cloak stays
   // indistinguishable from not-installed even under cap pressure), and the
   // counters only ever hold slots for connections that would actually
@@ -2330,13 +2357,59 @@ async function maybeUpgradeWebSocket(
     };
   }
 
-  const upgraded = server.upgrade(req, {
-    data: { upstreamUrl, upstreamHeaders, releaseCap: acquired.release },
-  });
+  // Pre-dial the upstream BEFORE upgrading the client socket (P1-6). If the
+  // upstream refuses the upgrade with an HTTP 4xx/5xx (e.g. the vault's `400
+  // invalid_query` on `snapshot=bogus`, `401`, `403`, `404`), release the cap
+  // slot and return that exact HTTP status, headers, and body to the client
+  // instead of falsely replying `101` and closing `1011`.
+  let attempt: Awaited<ReturnType<typeof dialUpstreamForUpgrade>>;
+  try {
+    attempt = await dialUpstreamForUpgrade(upstreamUrl, upstreamHeaders);
+  } catch (err) {
+    acquired.release();
+    throw err;
+  }
+  if (attempt.kind === "refused") {
+    acquired.release();
+    return { kind: "response", response: attempt.response };
+  }
+  if (attempt.kind === "connect_error") {
+    // Upstream unreachable, hung past the dial timeout, or closed before open: say so before upgrading, rather than
+    // replying 101 and dialing it a second time from the bridge.
+    acquired.release();
+    return {
+      kind: "response",
+      response: new Response(
+        JSON.stringify({ error: "bad_gateway", error_description: "upstream websocket unavailable" }),
+        { status: 502, headers: { "content-type": "application/json" } },
+      ),
+    };
+  }
+
+  const preconnectedUpstream = attempt.preconnected;
+  let upgraded = false;
+  try {
+    upgraded = server.upgrade(req, {
+      data: {
+        upstreamUrl,
+        upstreamHeaders,
+        releaseCap: acquired.release,
+        preconnectedUpstream,
+      },
+    });
+  } catch {
+    // Treated as a refused upgrade below: the pre-dialed socket is closed and the slot released.
+  }
   if (upgraded) return { kind: "upgraded" };
   // No socket was created, so the bridge's close handler will never fire —
   // release the slot inline (the closure latches, so this can't double-count
-  // against a later close).
+  // against a later close) and close the pre-opened upstream socket.
+  preconnectedUpstream.detach();
+  try {
+    preconnectedUpstream.socket.close(1000, "");
+  } catch {
+    // best-effort teardown
+  }
   acquired.release();
   return {
     kind: "response",
@@ -2411,7 +2484,7 @@ export function hubFetch(
   deps?: HubFetchDeps,
 ): (req: Request, server?: PeerIpResolver) => Response | Promise<Response> {
   const hubHtmlPath = join(wellKnownDir, "hub.html");
-  const getDb = deps?.getDb;
+  const rawGetDb = deps?.getDb;
   const configuredIssuer = deps?.issuer;
   const manifestPath = deps?.manifestPath ?? SERVICES_MANIFEST_PATH;
   const gitRoot = deps?.gitRoot ?? join(CONFIG_DIR, "hub", "git");
@@ -2444,6 +2517,43 @@ export function hubFetch(
 
   const embedded = deps?.embedded;
   if (embedded) setEmbeddedVaultPort(embedded.vaultPort);
+
+  // P1-7: wire immediate same-box revocation push lazily onto each `db` handle
+  // the first time a route calls `getDb()` (so non-DB routes like OPTIONS or
+  // /health never touch `getDb`, and a reopened DB after `onDbError` wires
+  // automatically). Every token revocation written through `db` invokes any
+  // in-process vault hook and pushes `POST /internal/revocations` to every
+  // local upstream vault on loopback.
+  const wiredRevocationDbs = new WeakSet<Database>();
+  const ensureRevocationPushWired = (db: Database | undefined) => {
+    if (!db || wiredRevocationDbs.has(db)) return;
+    wiredRevocationDbs.add(db);
+    onTokensRevoked(db, async (jtis) => {
+      if (deps?.onTokensRevoked) {
+        await deps.onTokensRevoked(jtis);
+      }
+      const ports = collectSameBoxVaultPorts({
+        manifestPath,
+        embeddedVaultPort: embedded?.vaultPort,
+        excludePort: deps?.onTokensRevoked ? deps.inProcessVaultPort?.() : undefined,
+      });
+      if (ports.length === 0) return;
+      // The issuer the CLI's own mints carry (operator tokens), which the vaults on this box accept.
+      const pushIssuer = configuredIssuer ?? resolveHubIssuer(undefined, CONFIG_DIR);
+      await notifyLocalVaultsOfRevocation({
+        jtis,
+        ports,
+        getBearer: () => signRevocationPushToken(db, pushIssuer),
+      });
+    });
+  };
+  const getDb = rawGetDb
+    ? () => {
+        const db = rawGetDb();
+        ensureRevocationPushWired(db);
+        return db;
+      }
+    : undefined;
   const oauthDeps = (req: Request) => {
     // Embedded: the issuer serve decided, exactly (v0.8 PLAN §3 "Issuer").
     const issuer =
@@ -2545,7 +2655,8 @@ export function hubFetch(
         if (verdict.kind === "response") return verdict.response;
         // kind === "pass" — fall through to normal dispatch.
       }
-      return await dispatch();
+      // A request that revoked a token answers once its same-box pushes are done (P1-7); others never wait.
+      return await withRevocationScope(dispatch);
     } catch (err) {
       const klass = classifyDbError(err);
       if (klass === "other") throw err; // not a DB-handle failure — let it propagate
