@@ -714,8 +714,6 @@ export class WhisperCppProvider implements TranscriptionProvider {
             partialError: message,
             partialErrorCode: err instanceof TranscriptionError && err.code ? err.code : "whisper_cli_error",
             partialSeconds: win.startSec,
-            windowsCompleted: i,
-            windowsTotal: windows.length,
           };
         } finally {
           await unlink(winWavPath).catch(() => {});

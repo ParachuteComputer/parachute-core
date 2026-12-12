@@ -133,10 +133,6 @@ export interface TranscribeResult {
   partialErrorCode?: string;
   /** Seconds of audio the words cover when `partial` is true (where the failed window starts). */
   partialSeconds?: number;
-  /** Number of windows completed when `partial` is true. */
-  windowsCompleted?: number;
-  /** Total windows planned when `partial` is true. */
-  windowsTotal?: number;
 }
 
 /** Provider readiness probe result. */

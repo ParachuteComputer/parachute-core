@@ -807,7 +807,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
               ? ((await savedTranscriptBody(store, attachment)) ?? (meta.transcript as string))
               : noteBodyText,
             error: `${errCode}: ${errMsg}`,
-            durationMs,
+            durationMs: keepSaved ? meta.transcribe_duration_ms : durationMs,
           });
         } catch (err) {
           logger.error(

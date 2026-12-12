@@ -2467,8 +2467,6 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
             partial: true,
             partialError: "parakeet-cli window 3/3 failed after 3 attempts (exit 124)",
             partialErrorCode: "whisper_cli_error",
-            windowsCompleted: 2,
-            windowsTotal: 3,
             partialSeconds: 1200,
           };
         },
@@ -2542,7 +2540,8 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     expect(afterRetry!.content).toBe("First hour words. Second window words.");
     expect((afterRetry!.metadata as any)?.transcript_error).toContain("transcode_failed");
 
-    // A retry that gets less far than the first run (window 1 of 3 this time) keeps the longer words.
+    // A retry that covers less audio than the first run (600 s against 1200 s) keeps the saved words, even when it
+    // reports a different window plan.
     const [failedAgain] = await store.getAttachments("c5-partial-auto");
     const { transcribe_error: _e2, transcribe_error_code: _c2, transcribe_attempts: _a2, ...retryMeta2 } =
       failedAgain!.metadata as Record<string, unknown>;
@@ -2560,8 +2559,6 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
           partial: true,
           partialError: "window 2/3: parakeet-cli exited 124 after 3 attempts",
           partialErrorCode: "whisper_cli_error",
-          windowsCompleted: 1,
-          windowsTotal: 3,
           partialSeconds: 600,
         }),
       },
@@ -2597,8 +2594,6 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
           partial: true,
           partialError: "window 3/3: parakeet-cli exited 124 after 3 attempts",
           partialErrorCode: "whisper_cli_error",
-          windowsCompleted: 2,
-          windowsTotal: 3,
           partialSeconds: 1200,
         }),
       },
