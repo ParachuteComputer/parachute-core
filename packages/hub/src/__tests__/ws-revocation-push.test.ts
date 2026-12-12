@@ -280,6 +280,43 @@ describe("P1-7: hub immediate same-box revocation push", () => {
     }
   });
 
+  test("a push that fails outside any request (no scope to wait on it) is still handled: no unhandled rejection", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pcli-revoke-reject-"));
+    const db = openHubDb(join(dir, "hub.db"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const owner = await createUser(db, "erin", "SecretPass123!", { passwordChanged: true });
+      const t = await signAccessToken(db, {
+        sub: owner.id,
+        clientId: "cli",
+        scopes: ["vault:demo:read"],
+        issuer: "http://127.0.0.1:1939",
+        audience: "vault.demo",
+      });
+      recordTokenMint(db, {
+        jti: t.jti,
+        subject: owner.username,
+        userId: owner.id,
+        clientId: "cli",
+        scopes: ["vault:demo:read"],
+        expiresAt: t.expiresAt,
+        createdVia: "cli_mint",
+      });
+      onTokensRevoked(db, async () => {
+        throw new Error("vault push failed");
+      });
+      expect(revokeTokenByJti(db, t.jti, new Date())).toBe(true);
+      await Bun.sleep(20);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("resetUserPassword and deleteUser emit every revoked jti through onTokensRevoked", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pcli-revoke-users-"));
     const db = openHubDb(join(dir, "hub.db"));

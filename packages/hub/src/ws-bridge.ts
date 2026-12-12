@@ -46,6 +46,7 @@
 
 import { randomBytes } from "node:crypto";
 import http from "node:http";
+import https from "node:https";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 
 /**
@@ -97,7 +98,7 @@ function probeUpstreamUpgradeRefusal(
 ): Promise<Response> {
   return new Promise<Response>((resolve) => {
     const parsed = new URL(upstreamUrl);
-    const req = http.request({
+    const req = (parsed.protocol === "wss:" ? https : http).request({
       hostname: parsed.hostname,
       port: parsed.port || (parsed.protocol === "wss:" ? 443 : 80),
       path: `${parsed.pathname}${parsed.search}`,

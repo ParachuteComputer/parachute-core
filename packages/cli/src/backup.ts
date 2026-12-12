@@ -1279,7 +1279,7 @@ const USAGE = [
 
 /** Old `parachute-vault backup` arguments, in today's words. */
 export function oldBackupArgs(args: string[]): string[] {
-  if (args[0] === "status") return ["status", ...args.slice(1)];
+  if (args[0] === "status") return ["status", ...args.slice(1).filter((a) => a === "--json")];
   const i = args.indexOf("--schedule");
   if (i >= 0) {
     const v = args[i + 1];

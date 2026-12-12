@@ -627,7 +627,9 @@ function notifyListeners(
     try {
       const result = fn(jtis);
       if (result && typeof (result as Promise<void>).then === "function") {
-        scope?.push((result as Promise<void>).catch(() => {}));
+        // Always handle a rejection, even with no request scope to wait on it.
+        const settled = (result as Promise<void>).catch(() => {});
+        scope?.push(settled);
       }
     } catch {
       // Best-effort hook: never fail a revocation because a listener threw.
