@@ -23,7 +23,7 @@ import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig,
 import { existsSync, rmSync } from "fs";
 import { migrateVaultKeys } from "./token-store.ts";
 import { resolveFirstBootVaultName, reservedNameSquatWarnings } from "./vault-name.ts";
-import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
+import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, VaultDataUnreadableError, vaultUnreadable, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
 import { startAttachmentTicketSweep, stopAttachmentTicketSweep } from "./attachment-tickets.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -707,12 +707,21 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       const e = new VaultDataMissingError(vaultName);
       console.error(`[vault] ERROR: ${e.message} (${e.path})`);
     }
-    const openVaults = () => listVaults().filter((n) => !dataMissing.has(n));
+    // A vault.db that is there but damaged (R3-P1-15) is the other exception: one bad file must not take every
+    // healthy vault, the hub and MCP down with it. It is left as it is and served as 503 vault_data_unreadable,
+    // naming the restore; `parachute status` and `doctor` flag it too.
+    const unreadableAtBoot = new Set<string>();
+    const openVaults = () => listVaults().filter((n) => !dataMissing.has(n) && !unreadableAtBoot.has(n));
     for (const vaultName of openVaults()) {
       try {
         getVaultStore(vaultName);
       } catch (err) {
         if (err instanceof VaultImportPausedError) continue;
+        if (err instanceof VaultDataUnreadableError) {
+          unreadableAtBoot.add(vaultName);
+          console.error(`[vault] ERROR: ${err.message}`);
+          continue;
+        }
         throw new Error(`vault "${vaultName}" could not open its database: ${(err as Error).message ?? err}`);
       }
     }
@@ -861,10 +870,16 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           if (known.get(name) === null && id !== null) known.set(name, id);
           // Its vault.db missing at boot and put back since: set it up as boot would have (triggers, mirror).
           if (id !== null && dataMissing.delete(name)) void bootNewVault(name, startMirrorFor, () => known.has(name));
+          // Its vault.db damaged at boot and repaired in place since (the file changed): set it up as boot would have.
+          if (unreadableAtBoot.has(name) && vaultUnreadable(name) === null) {
+            unreadableAtBoot.delete(name);
+            void bootNewVault(name, startMirrorFor, () => known.has(name));
+          }
           continue;
         }
         known.delete(name);
         dataMissing.delete(name); // gone: whatever comes under this name later is a new vault
+        unreadableAtBoot.delete(name);
         forgetVault(name, (n) => subscribeWs.closeVault(n));
       }
       for (const name of present) {
@@ -881,6 +896,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     setVaultReplacedHandler((name) => {
       known.delete(name);
       dataMissing.delete(name);
+      unreadableAtBoot.delete(name);
       forgetVault(name, (n) => subscribeWs.closeVault(n));
       known.set(name, null);
       void Promise.resolve().then(() => {
@@ -1014,6 +1030,9 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           }
           // Its database gone (T-700 P0-1): every door answers 503 naming it, before any route could make it again empty.
           if (vaultDataMissing(vaultSegment)) return said(vaultUnavailableResponse(new VaultDataMissingError(vaultSegment), corsHeaders)!);
+          // Its database damaged (R3-P1-15): 503 naming the restore, until the file changes.
+          const damaged = vaultUnreadable(vaultSegment);
+          if (damaged) return said(vaultUnavailableResponse(damaged, corsHeaders)!);
         }
 
         // Live-query WebSocket upgrade — detected BEFORE the fetch pipeline because

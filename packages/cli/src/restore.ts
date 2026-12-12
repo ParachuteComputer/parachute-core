@@ -437,6 +437,8 @@ export interface HomeRestored {
   moved_aside: string | null;
   rescue_dir: string | null;
   rescued_notes: number;
+  /** Live vaults whose database couldn't be read (R3-P1-16): "unreadable, not rescued", the reason; the restore went on. */
+  not_rescued?: { vault: string; status: "unreadable, not rescued"; reason: string }[];
   revocations_kept: number | null;
   revocations_kept_by_kind?: KeptRevocations;
   not_carried?: NotCarried;
@@ -537,7 +539,11 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     if (live) {
       out.rescue_dir = join(parent, `${base}-restore-rescue-${t}`);
       // A vault carried whole (step 4) comes back as it is: none of its notes need rescuing.
-      out.rescued_notes = exportChanged(home, staged, out.rescue_dir, notHeld.map((dir) => join(dir, "vault.db")));
+      // A live vault.db that can't be read (R3-P1-16) is recorded "unreadable, not rescued" and the restore goes on:
+      // putting a damaged vault back is what this is for. The damaged file goes aside with the live home (step 4).
+      const unreadable: { vault: string; reason: string }[] = [];
+      out.rescued_notes = exportChanged(home, staged, out.rescue_dir, notHeld.map((dir) => join(dir, "vault.db")), unreadable);
+      if (unreadable.length) out.not_rescued = unreadable.map((u) => ({ vault: u.vault, status: "unreadable, not rescued" as const, reason: u.reason }));
     }
 
     // 4. The swap: the installed program goes along, the live home moves aside (never deleted), the staged one in.
@@ -616,6 +622,7 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void): void
   say(`Restored ${r.home} from ${r.snapshot}.`);
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
+  for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.attachments.kept_live.length) say(`  ${r.attachments.kept_live.length} file${r.attachments.kept_live.length === 1 ? "" : "s"} in the shared assets folder differ from the snapshot; the live one was kept: ${r.attachments.kept_live.slice(0, 5).join(", ")}${r.attachments.kept_live.length > 5 ? ", …" : ""}`);

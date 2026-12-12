@@ -1,5 +1,6 @@
 import { backupHealth } from "../backup-health.ts";
 import { vaultsMissingData } from "../vault-data-missing.ts";
+import { checkDatabases } from "./doctor-data.ts";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
@@ -379,11 +380,18 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
   for (const v of lost) {
     print(`vault ${v}: DATA MISSING: ${join(configDir, "vault", "data", v, "vault.db")} is gone; the vault answers 503 until it is back. \`parachute backup verify\`, then \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` (\`parachute restore\` lists the snapshots).`);
   }
+  // A database that is there but damaged (R3-P2-14): doctor's own read-only check (PRAGMA quick_check). The server
+  // keeps serving the other vaults and answers 503 for this one (R3-P1-15); status names it, and fails.
+  const damaged = checkDatabases(configDir, false).filter((c) => c.status === "fail" && !lost.some((v) => c.name === `database:vault:${v}`));
+  for (const c of damaged) {
+    const v = c.name.startsWith("database:vault:") ? c.name.slice("database:vault:".length) : null;
+    print(`${v ? `vault ${v}` : "hub.db"}: DAMAGED: ${c.detail}${c.fix ? ` Fix: \`${c.fix}\`.` : ""}`);
+  }
   // A row is `healthy: false` + `!skipped` only when the supervisor (or the
   // hub-row manager/health composition) says so (crashed / failing). A
   // stopped/inactive row is expected (skipped, exit 0); a `failing` one exits 1.
   const anyUnhealthy = rows.some((r) => !r.skipped && !r.healthy);
-  return anyUnhealthy || lost.length ? 1 : 0;
+  return anyUnhealthy || lost.length || damaged.length ? 1 : 0;
 }
 
 /**

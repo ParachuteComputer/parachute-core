@@ -2074,7 +2074,14 @@ function notesWithTagsAndLinks(path: string): any[] {
  * `dir` as JSON before a restore puts the backup's notes back: content, metadata, tags and links. Compared with the
  * backup itself, not by timestamps, which an import can set to anything.
  */
-export function exportChanged(home: string, backupHome: string, dir: string, skip: string[] = []): number {
+export function exportChanged(
+  home: string,
+  backupHome: string,
+  dir: string,
+  skip: string[] = [],
+  /** Filled with each live vault whose database can't be read (R3-P1-16): it is recorded, not rescued, and the caller goes on. */
+  unreadable: { vault: string; reason: string }[] = [],
+): number {
   let n = 0;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // `skip`: databases (relative paths) a restore leaves in place, so there is nothing of theirs to export.
@@ -2092,7 +2099,19 @@ export function exportChanged(home: string, backupHome: string, dir: string, ski
     const was = before.get(name);
     if (was) for (const r of notesWithTagsAndLinks(was)) old.set(r.id, key(r));
     // A vault deleted since the takeover has no rows now: every note of it is reported deleted.
-    const rows = path ? notesWithTagsAndLinks(path) : [];
+    let rows: ReturnType<typeof notesWithTagsAndLinks> = [];
+    if (path) {
+      try {
+        rows = notesWithTagsAndLinks(path);
+      } catch (err) {
+        // A live database that can't be read (R3-P1-16: overwritten, corrupted) is what a restore is often for. Its
+        // notes can't be rescued; say so in the rescue folder and go on. The file itself goes aside with the live home.
+        const reason = err instanceof Error ? err.message : String(err);
+        unreadable.push({ vault: name, reason });
+        writeFileSync(join(dir, `${name}.json`), `${JSON.stringify({ status: "unreadable, not rescued", reason }, null, 2)}\n`, { mode: 0o600 });
+        continue;
+      }
+    }
     const changed = rows.filter((r) => old.get(r.id) !== key(r));
     const ids = new Set(rows.map((r) => r.id));
     const deleted = [...old.keys()].filter((id) => !ids.has(id));
