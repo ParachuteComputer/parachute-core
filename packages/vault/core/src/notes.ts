@@ -1727,6 +1727,144 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   return { conditions, params };
 }
 
+function resolveQueryOrderBy(db: Database, opts: QueryOpts, cursorMode: boolean): string {
+  const direction = opts.sort === "desc" ? "DESC" : "ASC";
+  if (cursorMode) {
+    // Cursor mode forces a deterministic keyset order on the integer
+    // `updated_at_ms` column (vault#586), matching the boundary predicate
+    // above and the `idx_notes_updated_ms` index. `id` is the tiebreaker —
+    // without it, two notes sharing an `updated_at_ms` would be at the mercy
+    // of SQLite's row order and the next page could miss or duplicate one.
+    return "n.updated_at_ms ASC, n.id ASC";
+  }
+  if (opts.orderBy === "updated_at") {
+    // `updated_at` is a pseudo-field like `link_count` below — it's a native
+    // notes column, not a declared-indexed metadata field, so it bypasses
+    // `requireIndexedField` (vault#585). Prior to this, `order_by:
+    // "updated_at"` always 400'd FIELD_NOT_INDEXED (a documented, intentional
+    // reject — see the 2026-06 MCP-tool-description-audit CHANGELOG entry);
+    // it never silently sorted on the TEXT column. Ordering on the integer
+    // `updated_at_ms` mirror (vault#586) from the start means this new
+    // capability is UTC-correct on day one — no TEXT-lexicographic pass ever
+    // shipped for it. `id` is the explicit tiebreak for stable ordering when
+    // two notes share a millisecond, matching the cursor keyset's tiebreak.
+    return `n.updated_at_ms ${direction}, n.id ${direction}`;
+  }
+  if (opts.orderBy === "created_at") {
+    // 0.9.2: `created_at` names the notes column (it used to be refused as a
+    // field that isn't indexed; a metadata key of that name would shadow
+    // nothing useful), so it is the default order made explicit.
+    return `n.created_at ${direction}, n.id ${direction}`;
+  }
+  if (opts.orderBy === "link_count") {
+    // `link_count` is a pseudo-field — like `created_at`/`updated_at` in the
+    // dateFilter block above, it bypasses `requireIndexedField` (it's not a
+    // metadata column). Sort by link DEGREE using the SAME directional-sum
+    // definition as the `linkCount` response field (see `getLinkCounts` in
+    // links.ts): two correlated COUNT subqueries summed. This MUST stay a
+    // sum of two directional counts — a single
+    // `COUNT(*) ... WHERE source_id=n.id OR target_id=n.id` would count a
+    // self-loop ONCE (degree 1) and DIVERGE from the field's degree-2. Both
+    // subqueries ride the existing `idx_links_source` / `idx_links_target`
+    // B-trees. `created_at` stays the stable tiebreaker.
+    //
+    // Always the both-directions degree — inbound-only ordering is a future
+    // extension and is not built here.
+    //
+    // Perf caveat: these are correlated subqueries, evaluated once per
+    // candidate row. At small-to-moderate vault sizes (tens of thousands of
+    // notes) that's fine — each subquery is an O(log n) index probe. At very
+    // large vault sizes the per-row scan cost grows; the upgrade path is a
+    // maintained `link_count` counter column on `notes`, incremented in
+    // `createLink` and decremented in `deleteLink`, then ordered directly.
+    // NOT built now — flagged so a future contributor sees the lever.
+    return (
+      `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
+      `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
+      `n.created_at ${direction}`
+    );
+  }
+  if (opts.orderBy) {
+    // An indexed `orderBy` came from indexed_fields (validated on
+    // declaration), so the column name is safe to interpolate. Any other
+    // field sorts on a scan key with the indexed column's conversions
+    // (`scanOrderSql`; the caller gets a `scan` warning). Append created_at
+    // as a stable tiebreaker so two rows with the same value have a
+    // deterministic order.
+    const key = getIndexedField(db, opts.orderBy)
+      ? `"meta_${opts.orderBy}"`
+      : scanOrderSql(opts.orderBy, scanAffinityFor(db, opts.orderBy));
+    return `${key} ${direction}, n.created_at ${direction}, n.id ${direction}`;
+  }
+  // id tiebreaker: same-millisecond inserts get deterministic relative
+  // order — load-bearing now that the two-phase page fetch makes
+  // pagination ordering the contract (#485 review nit).
+  return `n.created_at ${direction}, n.id ${direction}`;
+}
+
+/**
+ * Optional SQL visibility filter for {@link listMatchingNoteIds}:
+ * - `tagFilter`: when defined, only notes carrying at least one name in this
+ *   list (in `record_names`) match; an empty array matches nothing.
+ * - `excludeTags`: notes carrying any name in this list (in `record_names`)
+ *   are excluded (private tags, withheld skills).
+ */
+export interface NoteIdVisibility {
+  tagFilter?: string[];
+  excludeTags?: string[];
+}
+
+/**
+ * Lightweight ids-only query (T-700 Pass 2 PR K-4): returns matching note IDs
+ * using the exact same filter + ordering semantics as {@link queryNotes}, but
+ * NEVER selects `n.content` or hydrates `Note` rows.
+ *
+ * Used by `core/src/live/` to:
+ *   1. seed `heldIds` for narrowed (tag-scoped / skills-pinned) `snapshot=none`
+ *      subscriptions without reading note bodies;
+ *   2. re-seed held IDs on Parachute Cloud Durable Object hibernation wake;
+ *   3. cap narrowed `snapshot=full` reads at `MAX_FULL_SNAPSHOT_RECORDS + 1`
+ *      before fetching full rows.
+ *
+ * Unlike `queryNotes`, when `opts.limit` is omitted every matching ID is
+ * returned (no implicit 100-row cap).
+ */
+export function listMatchingNoteIds(
+  db: Database,
+  opts: QueryOpts,
+  visibility?: NoteIdVisibility,
+): string[] {
+  validateLimitOffset(opts);
+  if (visibility?.tagFilter !== undefined && visibility.tagFilter.length === 0) {
+    return [];
+  }
+  const { conditions, params } = buildFilterConditions(db, opts);
+
+  if (visibility?.tagFilter !== undefined) {
+    conditions.push(`EXISTS (SELECT 1 FROM record_names vt WHERE vt.note_id = n.id AND vt.name IN ${IN_VIA_JSON_EACH})`);
+    params.push(jsonEachParam(visibility.tagFilter));
+  }
+  if (visibility?.excludeTags && visibility.excludeTags.length > 0) {
+    conditions.push(`NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN ${IN_VIA_JSON_EACH})`);
+    params.push(jsonEachParam(visibility.excludeTags));
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const orderBy = resolveQueryOrderBy(db, opts, false);
+
+  let sql = `SELECT n.id FROM notes n ${whereClause} ORDER BY ${orderBy}`;
+  if (typeof opts.limit === "number") {
+    sql += ` LIMIT ? OFFSET ?`;
+    params.push(opts.limit, typeof opts.offset === "number" ? opts.offset : 0);
+  } else if (typeof opts.offset === "number" && opts.offset > 0) {
+    sql += ` LIMIT -1 OFFSET ?`;
+    params.push(opts.offset);
+  }
+
+  const rows = db.prepare(sql).all(...params) as { id: string }[];
+  return rows.map((r) => r.id);
+}
+
 /**
  * `_outUpdatedAtMs` (internal, vault#586) — when supplied, the phase-1 page
  * query writes each returned id's integer `updated_at_ms` keyset key into it.
@@ -1824,75 +1962,7 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
     // it.
   }
 
-  const direction = opts.sort === "desc" ? "DESC" : "ASC";
-  let orderBy: string;
-  if (cursorMode) {
-    // Cursor mode forces a deterministic keyset order on the integer
-    // `updated_at_ms` column (vault#586), matching the boundary predicate
-    // above and the `idx_notes_updated_ms` index. `id` is the tiebreaker —
-    // without it, two notes sharing an `updated_at_ms` would be at the mercy
-    // of SQLite's row order and the next page could miss or duplicate one.
-    orderBy = "n.updated_at_ms ASC, n.id ASC";
-  } else if (opts.orderBy === "updated_at") {
-    // `updated_at` is a pseudo-field like `link_count` below — it's a native
-    // notes column, not a declared-indexed metadata field, so it bypasses
-    // `requireIndexedField` (vault#585). Prior to this, `order_by:
-    // "updated_at"` always 400'd FIELD_NOT_INDEXED (a documented, intentional
-    // reject — see the 2026-06 MCP-tool-description-audit CHANGELOG entry);
-    // it never silently sorted on the TEXT column. Ordering on the integer
-    // `updated_at_ms` mirror (vault#586) from the start means this new
-    // capability is UTC-correct on day one — no TEXT-lexicographic pass ever
-    // shipped for it. `id` is the explicit tiebreak for stable ordering when
-    // two notes share a millisecond, matching the cursor keyset's tiebreak.
-    orderBy = `n.updated_at_ms ${direction}, n.id ${direction}`;
-  } else if (opts.orderBy === "created_at") {
-    // 0.9.2: `created_at` names the notes column (it used to be refused as a
-    // field that isn't indexed; a metadata key of that name would shadow
-    // nothing useful), so it is the default order made explicit.
-    orderBy = `n.created_at ${direction}, n.id ${direction}`;
-  } else if (opts.orderBy === "link_count") {
-    // `link_count` is a pseudo-field — like `created_at`/`updated_at` in the
-    // dateFilter block above, it bypasses `requireIndexedField` (it's not a
-    // metadata column). Sort by link DEGREE using the SAME directional-sum
-    // definition as the `linkCount` response field (see `getLinkCounts` in
-    // links.ts): two correlated COUNT subqueries summed. This MUST stay a
-    // sum of two directional counts — a single
-    // `COUNT(*) ... WHERE source_id=n.id OR target_id=n.id` would count a
-    // self-loop ONCE (degree 1) and DIVERGE from the field's degree-2. Both
-    // subqueries ride the existing `idx_links_source` / `idx_links_target`
-    // B-trees. `created_at` stays the stable tiebreaker.
-    //
-    // Always the both-directions degree — inbound-only ordering is a future
-    // extension and is not built here.
-    //
-    // Perf caveat: these are correlated subqueries, evaluated once per
-    // candidate row. At small-to-moderate vault sizes (tens of thousands of
-    // notes) that's fine — each subquery is an O(log n) index probe. At very
-    // large vault sizes the per-row scan cost grows; the upgrade path is a
-    // maintained `link_count` counter column on `notes`, incremented in
-    // `createLink` and decremented in `deleteLink`, then ordered directly.
-    // NOT built now — flagged so a future contributor sees the lever.
-    orderBy =
-      `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
-      `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
-      `n.created_at ${direction}`;
-  } else if (opts.orderBy) {
-    // An indexed `orderBy` came from indexed_fields (validated on
-    // declaration), so the column name is safe to interpolate. Any other
-    // field sorts on a scan key with the indexed column's conversions
-    // (`scanOrderSql`; the caller gets a `scan` warning). Append created_at
-    // as a stable tiebreaker so two rows with the same value have a
-    // deterministic order.
-    const key = getIndexedField(db, opts.orderBy)
-      ? `"meta_${opts.orderBy}"`
-      : scanOrderSql(opts.orderBy, scanAffinityFor(db, opts.orderBy));
-    orderBy = `${key} ${direction}, n.created_at ${direction}, n.id ${direction}`;
-  } else {
-    // id tiebreaker: same-millisecond inserts get deterministic relative
-    // order — load-bearing now that the two-phase page fetch makes
-    // pagination ordering the contract (#485 review nit).
-    orderBy = `n.created_at ${direction}, n.id ${direction}`;
-  }
+  const orderBy = resolveQueryOrderBy(db, opts, cursorMode);
   const limit = typeof opts.limit === "number" ? opts.limit : 100;
   const offset = typeof opts.offset === "number" ? opts.offset : 0;
 

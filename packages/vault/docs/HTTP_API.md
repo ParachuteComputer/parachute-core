@@ -1778,8 +1778,10 @@ The query takes the list filters (`tag`, `meta[...]`, `path_prefix` and the rest
 The first message is `{"type":"auth","token":"..."}`. Then:
 
 - By default (or `snapshot=full`), the snapshot: one or more `{"type":"snapshot","notes":[...],"done":false|true}`
-  frames holding every matching note (concatenate until `done: true`, then replace your set), on every connect and
-  reconnect.
+  frames holding up to 5,000 matching notes (concatenate until `done: true`, then replace your set), on every connect
+  and reconnect. When more than 5,000 records match, the snapshot stops at 5,000 records and the final frame ends with
+  `{"type":"snapshot","notes":[...],"done":true,"truncated":true}` (pass `snapshot=none` and page via `GET /notes`
+  when holding a larger set).
 - `snapshot=none` (T-700 F11): no snapshot. One `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame
   says the subscription is live; every change after it arrives. `mode: "none"` means "no snapshot", not "the set is
   empty": keep the set you already hold (from a REST list or a cache). Changes made between your list and that frame
@@ -1790,7 +1792,7 @@ The first message is `{"type":"auth","token":"..."}`. Then:
   `{"type":"attachment.transcribed","vault":"...","note_id":"...","note_path":null|"...","attachment_id":"...","path":"...","mime_type":"...","status":"done"|"failed","transcribe_diarize":null|"...","audio_seconds":null|number,"source":"worker"|"attach"|"writeback"}`
   (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
 
-`include_content=false` makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
+`include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
 unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
 
 ### Imported git history references

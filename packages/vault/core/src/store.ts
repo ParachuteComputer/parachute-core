@@ -1668,6 +1668,13 @@ export class BunSqliteStore implements Store {
     return noteOps.queryNotes(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)));
   }
 
+  async listMatchingNoteIds(
+    opts: QueryOpts,
+    visibility?: { tagFilter?: string[]; excludeTags?: string[] },
+  ): Promise<string[]> {
+    return noteOps.listMatchingNoteIds(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)), visibility);
+  }
+
   async queryNotesPaged(opts: QueryOpts, visible?: (note: Note) => boolean): Promise<QueryNotesPage> {
     // Hierarchy expansion happens internally — but importantly the cursor's
     // query_hash is computed from the CALLER'S opts (pre-expansion), so a
