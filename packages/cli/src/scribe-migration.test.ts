@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unwireScribeAuth } from "@openparachute/hub/src/auto-wire.ts";
 import { parseEnvFile } from "@openparachute/hub/src/env-file.ts";
+import { resolveTranscriptionEngine } from "@openparachute/vault/src/transcription/select.ts";
 import { migrateScribeRowToHttpEngine } from "./scribe-migration.ts";
 
 let home = "";
@@ -138,9 +139,12 @@ describe("migrateScribeRowToHttpEngine", () => {
     expect(res.url).toBe("https://asr.example.test");
     expect(vaultEnv().TRANSCRIPTION_URL).toBeUndefined();
 
-    // Uninstalling the scribe later keeps that http engine: its URL lives in the yaml.
-    unwireScribeAuth({ configDir: home, env });
-    expect(vaultEnv()).toEqual({ X: "1", TRANSCRIPTION_ENGINE: "http" });
+    // Uninstalling the scribe drops the .env engine line, and the vault still resolves http from the yaml URL.
+    unwireScribeAuth({ configDir: home });
+    expect(vaultEnv()).toEqual({ X: "1" });
+    const quiet = { warn: () => {} };
+    expect(resolveTranscriptionEngine({ ...vaultEnv(), ...env }, quiet)).toBe("http");
+    expect(resolveTranscriptionEngine({ ...vaultEnv() }, quiet, { scribeConfiguredImpl: () => false })).toBe("local");
   });
 
   test("uninstall matches the scribe URL however it was spelled, and never leaves http pointing nowhere", () => {
@@ -148,12 +152,12 @@ describe("migrateScribeRowToHttpEngine", () => {
     writeVaultEnv(["SCRIBE_URL=http://LOCALHOST:1943/"]);
     migrateScribeRowToHttpEngine(home);
     expect(vaultEnv().TRANSCRIPTION_URL).toBe("http://localhost:1943");
-    unwireScribeAuth({ configDir: home, env: {} });
+    unwireScribeAuth({ configDir: home });
     expect(vaultEnv()).toEqual({});
 
     // http pinned with only SCRIBE_URL supplying the URL (e.g. `transcription install --provider http`).
     writeVaultEnv(["TRANSCRIPTION_ENGINE=http", "SCRIBE_URL=http://127.0.0.1:1943", "KEEP=1"]);
-    unwireScribeAuth({ configDir: home, env: {} });
+    unwireScribeAuth({ configDir: home });
     expect(vaultEnv()).toEqual({ KEEP: "1" });
   });
 });

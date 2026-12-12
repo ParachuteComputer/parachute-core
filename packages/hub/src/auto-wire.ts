@@ -46,8 +46,6 @@ const sameUrl = (a: string, b: string) => normUrl(a) === normUrl(b);
 export function unwireScribeAuth(opts: {
   configDir: string;
   scribeUrls?: readonly string[];
-  /** The serving process env (parachute.yaml applied); a URL set there keeps an http engine. */
-  env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
 }): UnwireResult {
   const log = opts.log ?? (() => {});
@@ -66,9 +64,10 @@ export function unwireScribeAuth(opts: {
   const url = v.TRANSCRIPTION_URL;
   const urlIsScribe = url !== undefined && scribeUrls.some((u) => sameUrl(u, url));
   if (urlIsScribe) keys.push("TRANSCRIPTION_URL");
-  // http with no URL left (it was the scribe's, or only SCRIBE_URL supplied one) would point nowhere.
-  const urlElsewhere = Boolean((opts.env ?? process.env).TRANSCRIPTION_URL?.trim());
-  if ((urlIsScribe || (url === undefined && !urlElsewhere)) && v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") {
+  // http with no URL left in this file (it was the scribe's, or only SCRIBE_URL supplied one) would point nowhere.
+  // Dropping it is safe even when parachute.yaml sets transcription.url: with a URL configured, the vault's
+  // default engine is http anyway.
+  if ((urlIsScribe || url === undefined) && v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") {
     keys.push("TRANSCRIPTION_ENGINE");
   }
   // A legacy `scribe-http` pin names the scribe itself; left behind it resolves to http with no URL.
@@ -90,9 +89,8 @@ export function unwireScribeAuth(opts: {
 
   writeEnvFile(vaultEnvPath, lines);
   log(
-    `removed ${removed.join(" + ")} from vault .env — vault falls back to its ` +
-      `default transcription engine (run \`parachute-vault transcription install\` ` +
-      `to set up local transcription).`,
+    `removed ${removed.join(" + ")} from vault .env — vault uses an http engine only where a transcription ` +
+      `URL is still configured, else its default (run \`parachute-vault transcription install\` for local).`,
   );
   return { removed, changed: true };
 }

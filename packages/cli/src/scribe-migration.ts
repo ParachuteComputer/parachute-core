@@ -135,7 +135,7 @@ export function migrateScribeRowToHttpEngine(
       if (key !== "TRANSCRIPTION_TOKEN" && written.includes(key) && !opts.env[key]?.trim()) opts.env[key] = value;
     }
   }
-  const inEffect = written.includes("TRANSCRIPTION_URL") ? url : (opts.env?.TRANSCRIPTION_URL?.trim() ?? vaultEnv.TRANSCRIPTION_URL ?? url);
+  const inEffect = written.includes("TRANSCRIPTION_URL") ? url : (opts.env?.TRANSCRIPTION_URL?.trim() || vaultEnv.TRANSCRIPTION_URL || url);
   log(`migrated the parachute-scribe row to the http transcription engine (${written.join(", ")} in vault/.env, url ${inEffect})`);
   return { migrated: true, url: inEffect, written };
 }
