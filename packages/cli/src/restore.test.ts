@@ -431,6 +431,35 @@ describe("parachute restore", () => {
     expect(taken.err).toContain("already exists");
   }, 120_000);
 
+  test("an export this program can't read, or a file that isn't a tar, leaves no vault and says why in words (T-700 P1-5)", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const vaults = () => readdirSync(join(h.home, "vault", "data")).filter((n) => !n.startsWith(".")).sort();
+    const before = vaults();
+    // A newer format: refused before any vault is made, with the formats this program reads; no source, no stack.
+    const folder = join(h.base, "newer-export");
+    mkdirSync(join(folder, ".parachute"), { recursive: true });
+    writeFileSync(join(folder, ".parachute", "vault.yaml"), "export_format_version: 99\n");
+    writeFileSync(join(folder, "a.md"), "---\nid: made-up\n---\nmade up\n");
+    const tar = join(h.base, "newer.tar");
+    expect(Bun.spawnSync(["tar", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+    for (const src of [tar, folder]) {
+      const r = run((o, e) => restoreCommand([src, "--as", "newer"], h.home, env, o, e));
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("this export is format 99; this program reads 1, 2, 3 and 4");
+      expect(r.err).not.toMatch(/\d+ \| |\bat \w+ \(|portable-md\.ts/); // no source lines, no stack frames
+      expect(vaults()).toEqual(before);
+    }
+    // Not a tar at all: refused as that, its bytes never echoed.
+    const junk = join(h.base, "junk.tar");
+    writeFileSync(junk, Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 7919 + 13) % 256)));
+    const j = run((o, e) => restoreCommand([junk, "--as", "junk"], h.home, env, o, e));
+    expect(j.code).toBe(1);
+    expect(j.err).toContain("is not a tar archive (or it is damaged); nothing was changed");
+    expect(j.err).not.toMatch(/[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]/);
+    expect(vaults()).toEqual(before);
+  }, 120_000);
+
   test("an archive entry that would leave its folder, or a link, is refused", () => {
     const dir = mkdtempSync(join(root, "tar-"));
     const evil = join(dir, "evil.tar");

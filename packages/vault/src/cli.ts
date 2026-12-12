@@ -2789,18 +2789,33 @@ async function cmdImport(args: string[]) {
       }
     }
 
+    // The export's format first, before the vault is opened or anything is read (T-700 P1-5).
+    const { readExportFormat } = await import("../core/src/portable-md.ts");
+    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) {
+      console.error(`error: ${fmt.problem} Nothing was imported.`);
+      process.exit(1);
+    }
+
     const store = getVaultStore(vaultName);
     console.log(
       `Importing portable-md export from ${fullPath} into vault "${vaultName}"` +
       `${blowAway ? " (BLOW-AWAY)" : ""}${dryRun ? " (dry-run)" : ""}`,
     );
-    const stats = await importPortableVault(store, {
-      inDir: fullPath,
-      blowAway,
-      includeShell,
-      assetsDir: assetsDir(vaultName),
-      dryRun,
-    });
+    let stats: Awaited<ReturnType<typeof importPortableVault>>;
+    try {
+      stats = await importPortableVault(store, {
+        inDir: fullPath,
+        blowAway,
+        includeShell,
+        assetsDir: assetsDir(vaultName),
+        dryRun,
+      });
+    } catch (err) {
+      // What went wrong, in words: never the program's source and stack (T-700 P1-5).
+      console.error(`error: the import stopped: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
 
     console.log(
       `\n${dryRun ? "Would " : ""}created ${stats.notes_created} note(s), ` +

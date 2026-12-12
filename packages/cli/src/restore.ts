@@ -50,7 +50,8 @@ import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
-import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
+import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
 import { exportChanged, holders } from "./takeover.ts";
@@ -850,6 +851,12 @@ export function untar(file: string, dest: string): number {
       if (readSync(fd, block, 0, 512, pos) < 512) break;
       pos += 512;
       if (block.every((x) => x === 0)) break;
+      // The header's own checksum (the sum of its bytes, the checksum field read as spaces): a file that isn't a tar
+      // archive, or a damaged one, is refused as that, never read as entries (T-700 P1-5).
+      const stated = Number.parseInt(str(block, 148, 8).trim(), 8);
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 0x20 : block[i]!;
+      if (!Number.isFinite(stated) || stated !== sum) throw new RestoreError(EXIT.failed, `${file} is not a tar archive (or it is damaged); nothing was changed`);
       const size = Number.parseInt(str(block, 124, 12).trim() || "0", 8);
       const type = String.fromCharCode(block[156] || 0x30);
       const body = () => {
@@ -873,12 +880,12 @@ export function untar(file: string, dest: string): number {
       const name = longName ?? (prefix ? `${prefix}/${str(block, 0, 100)}` : str(block, 0, 100));
       longName = undefined;
       const at = confineAssetPath(dest, name);
-      if (!at && name.replace(/\/+$/, "") !== "" && name !== "./") throw new RestoreError(EXIT.failed, `${file}: the entry ${name} would leave the folder it unpacks into; refused`);
+      if (!at && name.replace(/\/+$/, "") !== "" && name !== "./") throw new RestoreError(EXIT.failed, `${file}: the entry ${JSON.stringify(name)} would leave the folder it unpacks into; refused`);
       if (type === "5") {
         if (at) mkdir(at);
         continue;
       }
-      if (type !== "0" && type !== "\0" && type !== "7") throw new RestoreError(EXIT.failed, `${file}: the entry ${name} is not a file or folder (type ${type}); refused`);
+      if (type !== "0" && type !== "\0" && type !== "7") throw new RestoreError(EXIT.failed, `${file}: the entry ${JSON.stringify(name)} is not a file or folder (type ${JSON.stringify(type)}); refused`);
       mkdir(dirname(at!));
       writeFileSync(at!, body(), { mode: FILE_MODE });
       files++;
@@ -920,6 +927,9 @@ export function restorePortable(home: string, src: string, asName: string | unde
       dir = exportRoot(scratch);
     }
     if (!dir) throw new RestoreError(EXIT.failed, `${from} is not a Parachute export: it has no .parachute/vault.yaml. Nothing was changed.`);
+    // Its format, before the vault is made (T-700 P1-5): one this program can't read leaves nothing behind.
+    const fmt = readExportFormat(readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
     const made = vaultCommand(home, ["create", name, "--json"], env);
     if (made.code !== 0) throw new RestoreError(EXIT.failed, `creating the vault ${name} failed: ${made.stderr.trim().slice(-500)}`);
     say(`Created the vault ${name}; importing ${from} into it:`);
@@ -927,7 +937,14 @@ export function restorePortable(home: string, src: string, asName: string | unde
     const imported = vaultCommand(home, ["import", dir, "--vault", name], env);
     for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) if (line.trim()) say(`  ${line}`);
     const code = imported.code;
-    if (code !== 0) throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
+    if (code !== 0) {
+      // A vault this restore made that the import left empty goes again: no empty vault stays behind.
+      const records = recordsIn(join(home, "vault", "data", name, "vault.db"));
+      if (records === 0 && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
+        throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
+      }
+      throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
+    }
     say(`Restored ${from} as the vault ${name}.`);
     return { restored: true, from, as: name, import_exit: code };
   } finally {
