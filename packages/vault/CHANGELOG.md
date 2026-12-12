@@ -19,7 +19,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - **A long recording that fails part-way keeps its words.** If a window still fails (or anything else breaks after
   some windows finished), the job ends `failed` with `transcribe_partial: true`, the words so far in `transcript`
   and, for an upload, in the transcript note's body. An in-body memo gets the usual failure marker, so a retry can't
-  duplicate the words. A retry keeps the partial words until it succeeds. A first window that fails is a retriable
+  duplicate the words. Until a retry succeeds, a failure leaves the transcript note's body as it is (cleaned or
+  edited), and a partial that finished fewer windows (`transcribe_partial_windows`) keeps the earlier run's words. A first window that fails is a retriable
   error, so the worker's backoff still applies.
 - **`long_audio` says the box takes a long recording whole:** `GET /api/vault` `transcription.long_audio` is `true`
   with a ready `local` or `http` engine (absent when transcription is disabled, so the disabled shape is unchanged),

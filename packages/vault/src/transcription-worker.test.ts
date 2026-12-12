@@ -2559,6 +2559,8 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
           partial: true,
           partialError: "window 2/3: parakeet-cli exited 124 after 3 attempts",
           partialErrorCode: "whisper_cli_error",
+          windowsCompleted: 1,
+          windowsTotal: 3,
         }),
       },
       pollIntervalMs: 10_000_000,
@@ -2574,5 +2576,68 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     const [shorterAtt] = await store.getAttachments("c5-partial-auto");
     expect(shorterAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
     expect(shorterAtt!.metadata?.transcribe_error).toContain("window 2/3");
+    expect(shorterAtt!.metadata?.transcribe_partial_windows).toBe(2);
+
+    // A retry that gets further wins even with fewer characters (a terser engine), and records its windows.
+    const { transcribe_error: _e3, transcribe_error_code: _c3, transcribe_attempts: _a3, ...retryMeta3 } =
+      shorterAtt!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(shorterAtt!.id, { ...retryMeta3, transcribe_status: "pending" });
+    const furtherWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({
+          text: "Terse A. Terse B.",
+          partial: true,
+          partialError: "window 3/3: parakeet-cli exited 124 after 3 attempts",
+          partialErrorCode: "whisper_cli_error",
+          windowsCompleted: 2,
+          windowsTotal: 3,
+        }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await furtherWorker.tick()).toBe(1);
+    } finally {
+      await furtherWorker.stop();
+    }
+    // Equal windows (2 vs 2) is not "less far": the newer run's words replace the saved ones.
+    const [furtherAtt] = await store.getAttachments("c5-partial-auto");
+    expect(furtherAtt!.metadata?.transcript).toBe("Terse A. Terse B.");
+    expect((await store.getNoteByPath("memos/c5-partial-auto.webm.transcript"))!.content).toBe("Terse A. Terse B.");
+
+    // The user corrects the transcript note; then the audio goes missing and a retry fails. The body is kept as is.
+    const tnote = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    await store.updateNote(tnote!.id, { content: "Terse A, corrected. Terse B." });
+    const { transcribe_error: _e4, transcribe_error_code: _c4, transcribe_attempts: _a4, ...retryMeta4 } =
+      furtherAtt!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(furtherAtt!.id, { ...retryMeta4, transcribe_status: "pending" });
+    rmSync(join(assetsRoot, "memos/c5-partial-auto.webm"));
+    const missingWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({ text: "never called" }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await missingWorker.tick()).toBe(1);
+    } finally {
+      await missingWorker.stop();
+    }
+    const afterMissing = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(afterMissing!.content).toBe("Terse A, corrected. Terse B.");
+    expect((afterMissing!.metadata as any)?.transcript_error).toContain("audio file not found");
   });
 });

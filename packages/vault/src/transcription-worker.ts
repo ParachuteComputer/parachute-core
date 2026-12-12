@@ -59,7 +59,7 @@ import type { SkillAuthority } from "../core/src/skills.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
-import { upsertTranscriptNote } from "./transcript-note.ts";
+import { transcriptPathFor, upsertTranscriptNote } from "./transcript-note.ts";
 import { confineAssetPath, releaseAssetIfUnheld, removeAssetFile } from "./asset-paths.ts";
 import type { Database } from "bun:sqlite";
 import {
@@ -222,6 +222,8 @@ interface PendingMeta {
   transcribe_error_code?: string;
   transcribe_progress?: { done: number; of: number };
   transcribe_partial?: boolean;
+  /** Windows a partial run finished (T-701 C5); a retry's partial replaces the saved words only if it got further. */
+  transcribe_partial_windows?: number;
   transcript?: string;
   transcribe_cleaned?: boolean;
   transcribe_audio_seconds?: number | null;
@@ -491,22 +493,29 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
    * materializing the transcript note is logged, never propagated — the
    * attachment metadata write is the durable record of failure.
    */
+  /** The body of the attachment's transcript note, when there is one. */
+  async function savedTranscriptBody(store: Store, attachment: Attachment): Promise<string | undefined> {
+    const note = await store.getNoteByPath(transcriptPathFor(attachment.path));
+    return note?.content;
+  }
+
   async function writeFailureTranscriptNote(
     store: Store,
     attachment: Attachment,
     errMsg: string,
     errorCode: string | undefined,
     durationMs: number | undefined,
-    partialText?: string,
+    keepBody = false,
   ): Promise<void> {
     try {
+      // After a partial run the note already holds the words so far (cleaned, perhaps edited): keep its body.
+      const kept = keepBody ? await savedTranscriptBody(store, attachment) : undefined;
       await upsertTranscriptNote(store, {
         attachmentPath: attachment.path,
         attachmentId: attachment.id,
         attachmentNoteId: attachment.noteId,
         status: "failed",
-        // A retry of a partial run that fails keeps the words the earlier run saved.
-        ...(partialText ? { text: partialText } : {}),
+        ...(kept !== undefined ? { text: kept } : {}),
         error: errorCode ? `${errorCode}: ${errMsg}` : errMsg,
         durationMs,
       });
@@ -528,10 +537,9 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     if (meta.transcribe_status !== "pending") return;
 
     const attempts = (meta.transcribe_attempts as number | undefined) ?? 0;
-    // T-701 C5: the words an earlier partial run saved. Until a run succeeds, no failure (and no shorter partial)
-    // replaces them.
-    const savedPartial =
-      meta.transcribe_partial === true && typeof meta.transcript === "string" ? meta.transcript : undefined;
+    // T-701 C5: an earlier run saved partial words. Until a run succeeds, no failure (and no partial that got less
+    // far) replaces them.
+    const hasSavedPartial = meta.transcribe_partial === true && typeof meta.transcript === "string";
     // Whether to materialize a transcript note (vault#353 auto-transcribe path)
     // vs. the legacy stub-patching path (Lens flow). Auto-write notes also
     // surface failures so the user can retry from the transcript note.
@@ -555,7 +563,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           transcribe_error_code: "skill_needs_admin",
         }, { skillAuthority: "owner-below-door" });
         // As every auto failure: a failed transcript note, which is where a retry starts from (and keeps it auto).
-        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined, savedPartial);
+        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined, hasSavedPartial);
         return;
       }
     }
@@ -584,7 +592,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         transcribe_error_code: "audio_missing",
       }, { skillAuthority: attSkillAuthority });
       if (isAutoOrigin) {
-        await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined, savedPartial);
+        await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined, hasSavedPartial);
       } else {
         await applyFailureMarker(store, attachment.noteId, segmentIndex);
       }
@@ -608,6 +616,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       partial?: boolean;
       partialError?: string;
       partialErrorCode?: string;
+      windowsCompleted?: number;
     };
     try {
       // Pass the stored audio file path directly to the provider (T-701 C5) so
@@ -666,6 +675,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
               partial: true,
               partialError: result.partialError,
               partialErrorCode: result.partialErrorCode,
+              windowsCompleted: result.windowsCompleted,
             }
           : {}),
       };
@@ -708,7 +718,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
             errMsg,
             apiErr?.code,
             undefined,
-            savedPartial,
+            hasSavedPartial,
           );
         } else {
           await applyFailureMarker(store, attachment.noteId, segmentIndex);
@@ -747,6 +757,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       partial,
       partialError,
       partialErrorCode,
+      windowsCompleted,
     } = scribeResult;
 
     // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
@@ -775,8 +786,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       const errMsg = partialError ?? "transcription ended partially after window failure";
       const errCode = partialErrorCode ?? "partial_transcription";
       logger.error(`[transcribe] attachment ${attachment.id} ended partially (${errCode}):`, errMsg);
-      // A retry that gets less far than the run before it keeps the longer words.
-      const keepSaved = savedPartial !== undefined && savedPartial.length > rawTranscript.length;
+      // A retry that gets less far than the run before it keeps the earlier run's words and fields (by windows done,
+      // or by length when either run didn't report windows); only the status and the error are this attempt's.
+      const savedWindows = meta.transcribe_partial_windows;
+      const keepSaved =
+        hasSavedPartial &&
+        (typeof savedWindows === "number" && typeof windowsCompleted === "number"
+          ? savedWindows > windowsCompleted
+          : (meta.transcript as string).length > rawTranscript.length);
 
       if (isAutoOrigin) {
         try {
@@ -785,7 +802,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
             attachmentId: attachment.id,
             attachmentNoteId: attachment.noteId,
             status: "failed",
-            text: keepSaved ? savedPartial : noteBodyText,
+            text: (keepSaved ? await savedTranscriptBody(store, attachment) : undefined) ?? noteBodyText,
             error: `${errCode}: ${errMsg}`,
             durationMs,
           });
@@ -804,18 +821,24 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
 
       const partialMeta: PendingMeta = {
         ...meta,
+        ...(keepSaved
+          ? {}
+          : {
+              transcribe_duration_ms: durationMs,
+              transcribe_audio_seconds: audioSeconds,
+              transcribe_engine: transcribeEngine,
+              transcribe_model: modelId,
+              transcribe_cleaned: transcribeCleaned,
+              transcript: rawTranscript,
+              ...(windowsCompleted !== undefined ? { transcribe_partial_windows: windowsCompleted } : {}),
+            }),
         transcribe_status: "failed",
         transcribe_partial: true,
         transcribe_attempts: attempts + 1,
-        transcribe_duration_ms: durationMs,
-        transcribe_audio_seconds: audioSeconds,
-        transcribe_engine: transcribeEngine,
-        transcribe_model: modelId,
-        transcribe_cleaned: keepSaved ? false : transcribeCleaned,
-        transcript: keepSaved ? savedPartial : rawTranscript,
         transcribe_error: errMsg,
         transcribe_error_code: errCode,
       };
+      if (!keepSaved && windowsCompleted === undefined) delete partialMeta.transcribe_partial_windows;
       delete partialMeta.transcribe_backoff_until;
       delete partialMeta.transcribe_progress;
       await store.setAttachmentMetadata(attachment.id, partialMeta, { skillAuthority: attSkillAuthority });
@@ -921,6 +944,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     delete doneMeta.transcribe_error_code;
     delete doneMeta.transcribe_progress;
     delete doneMeta.transcribe_partial;
+    delete doneMeta.transcribe_partial_windows;
     await store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
 
     // Retention: drop the file but keep the row so the transcript stays
