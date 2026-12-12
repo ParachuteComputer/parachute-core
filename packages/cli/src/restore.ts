@@ -602,56 +602,33 @@ function newVaultName(home: string, as: string | undefined): string {
   return v.name;
 }
 
-/** vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). */
+/**
+ * vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials), read and
+ * written by the vault's own config code (readVaultConfig, writeVaultConfig), so every other setting comes out as the
+ * vault itself would write it. Done in a scratch home: the vault's config finds its files through PARACHUTE_HOME.
+ */
 export function renamedVaultYaml(text: string, name: string): string {
-  // Lines dropped as they are, so comments and layout stay; then checked with a YAML parser against what it must say
-  // (the original's settings, its name changed, no api_keys). Where it doesn't, the settings are written out afresh.
-  const trimmed = trimVaultYaml(text, name);
-  let was: unknown;
+  const scratch = mkdtempSync(join(tmpdir(), "parachute-vault-yaml-"));
+  const was = process.env.PARACHUTE_HOME;
+  process.env.PARACHUTE_HOME = scratch;
   try {
-    was = Bun.YAML.parse(text);
-  } catch {
-    was = undefined;
-  }
-  // A file no YAML parser reads can't be checked: refused rather than guessed at (a guess could keep a key, or drop
-  // private_tags and show what was private).
-  if (!was || typeof was !== "object" || Array.isArray(was)) throw new RestoreError(EXIT.failed, "the snapshot's vault.yaml can't be read as YAML, so its keys can't be safely left out; nothing was changed");
-  const { api_keys: _dropped, name: _old, ...rest } = was as Record<string, unknown>;
-  const want = { name, ...rest };
-  try {
-    if (Bun.deepEquals(Bun.YAML.parse(trimmed), want)) return trimmed;
-  } catch {}
-  return `${Bun.YAML.stringify(want, null, 2).replace(/\n+$/, "")}\n`;
-}
-
-function trimVaultYaml(text: string, name: string): string {
-  const out: string[] = [];
-  let inKeys = false;
-  let depth = 0; // open [ and { of a flow-style api_keys
-  let named = false;
-  for (const line of text.split(/\r?\n/)) {
-    // The api_keys block runs to the next line at column 0 that is neither a comment nor a `- ` list item: indented
-    // lines, list items, blanks and comments are its.
-    const brackets = (l: string) => [...l.replace(/#.*$/, "")].reduce((n, c) => n + (c === "[" || c === "{" ? 1 : c === "]" || c === "}" ? -1 : 0), 0);
-    if (inKeys && depth > 0) {
-      depth += brackets(line); // inside a flow list or map: everything up to its closing bracket is the block's
-      continue;
+    // Loaded here, not at the top: the vault's config refuses to load in a test run with no PARACHUTE_HOME set.
+    const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
+    mkdir(vc.vaultDir("source"));
+    writeFileSync(vc.vaultConfigPath("source"), text, { mode: FILE_MODE });
+    const config = text.trim() ? vc.readVaultConfig("source") : null;
+    if (text.trim() && !config) throw new RestoreError(EXIT.failed, "the snapshot's vault.yaml can't be read; nothing was changed");
+    try {
+      vc.writeVaultConfig({ ...(config ?? { created_at: new Date().toISOString() }), name, api_keys: [] });
+    } catch (err) {
+      throw new RestoreError(EXIT.failed, `the snapshot's vault.yaml can't be written under the new name (${err instanceof Error ? err.message : String(err)}); nothing was changed`);
     }
-    const ends = /^[^\s#-]/.test(line) || /^-[^\s]/.test(line);
-    if (inKeys && !ends) continue;
-    inKeys = false;
-    if (/^api_keys:/.test(line)) {
-      inKeys = true;
-      depth = Math.max(0, brackets(line));
-      continue;
-    }
-    if (/^name:/.test(line)) {
-      out.push(`name: ${name}`);
-      named = true;
-    } else out.push(line);
+    return readFileSync(vc.vaultConfigPath(name), "utf8");
+  } finally {
+    if (was === undefined) delete process.env.PARACHUTE_HOME;
+    else process.env.PARACHUTE_HOME = was;
+    rmSync(scratch, { recursive: true, force: true });
   }
-  if (!named) out.unshift(`name: ${name}`);
-  return `${out.join("\n").replace(/\n+$/, "")}\n`;
 }
 
 export function restoreVault(home: string, snap: Snapshot, vault: string, asName: string | undefined, env: NodeJS.ProcessEnv, say: (s: string) => void = () => {}): VaultRestored {

@@ -180,6 +180,11 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
     expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "utf8")).toContain("name: notes");
     expect(existsSync(join(h.home, "vault", "config.yaml"))).toBe(true);
+    // One vault from it too: its database under a new name, and it says the files weren't in the snapshot.
+    const one = run((o, e) => restoreCommand([old, "--vault", "notes", "--as", "notes-old"], h.home, {}, o, e));
+    expect(one.code, one.err).toBe(0);
+    expect(one.out).toContain("were not backed up in it");
+    expect(readFileSync(join(h.home, "vault", "data", "notes-old", "vault.yaml"), "utf8")).toMatch(/^name: notes-old$/m);
   }, 60_000);
 
   test("an older snapshot that skipped a database (unreadable then): the live one is kept, not lost", () => {
@@ -289,30 +294,32 @@ describe("parachute restore", () => {
     expect(existsSync(join(h.home, "vault", "data", "notes-x"))).toBe(false);
   }, 60_000);
 
-  test("vault.yaml under a new name drops the copy's api_keys block, keeps the rest", () => {
-    const yaml = 'name: notes\ncreated_at: "2026-12-01"\napi_keys:\n  - id: k1\n    key_hash: sha256:made-up\n  - id: k2\n    key_hash: sha256:also\ndescription: |\n  kept\n';
-    expect(renamedVaultYaml(yaml, "notes-back")).toBe('name: notes-back\ncreated_at: "2026-12-01"\ndescription: |\n  kept\n');
-    expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
-    // A comment or a blank line inside the block doesn't end it; a file that isn't YAML is refused.
-    expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
-    expect(() => renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
-    // A flow list's closing bracket is the block's too.
-    expect(renamedVaultYaml("name: a\napi_keys: [\n  {id: k1, key_hash: h},\n]\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
-    expect(() => renamedVaultYaml("name: a\napi_keys: [\n{id: k1, key_hash: h},\n] # keys\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
-    // Quoted text with # or [ inside, a flow list opened a line later, a flow map continued at column 0: the
-    // settings after it survive and no key does, whatever the layout.
-    const parse = (y: string) => Bun.YAML.parse(y) as Record<string, unknown>;
-    for (const y of [
-      'name: a\napi_keys: [{id: k1, label: "laptop #2"}]\ndescription: x\nprivate_tags: [y]\n',
-      'name: a\napi_keys: [{id: k1, label: "a [b"}]\nprivate_tags: [y]\n',
-    ]) {
-      const { api_keys: _k, ...rest } = parse(y);
-      expect(parse(renamedVaultYaml(y, "b"))).toEqual({ ...rest, name: "b" });
-    }
-    // Not YAML at all (a flow list broken across column 0): refused, never guessed at.
-    expect(() => renamedVaultYaml("name: a\napi_keys:\n  [\n{id: k1, key_hash: h},\n]\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
-    // Any other top-level line ends it: a quoted key keeps its place.
-    expect(renamedVaultYaml('name: a\napi_keys:\n  - id: k1\n"private_tags": [x]\n', "b")).toBe('name: b\n"private_tags": [x]\n');
+  test("vault.yaml under a new name: the vault's own reader and writer, every setting kept, no api_keys", () => {
+    // As the vault writes it: a key whose label has a colon, a multi-line description, private tags.
+    const yaml = [
+      "name: notes",
+      "description: |",
+      "  Use tags.",
+      "  Second line.",
+      'created_at: "2026-12-01T00:00:00.000Z"',
+      "private_tags:",
+      "  - secret",
+      "api_keys:",
+      "  - id: k1",
+      "    label: Work: laptop",
+      "    scope: read",
+      "    key_hash: sha256:made-up",
+      '    created_at: "2026-12-01T00:00:00.000Z"',
+      "",
+    ].join("\n");
+    const out = renamedVaultYaml(yaml, "notes-back");
+    expect(out).toMatch(/^name: notes-back$/m);
+    expect(out).toContain("description: |\n  Use tags.\n  Second line.");
+    expect(out).toContain("private_tags:\n  - secret");
+    expect(out).not.toContain("k1");
+    expect(out).not.toContain("made-up");
+    // No vault.yaml at all (an older snapshot): a fresh one with the new name.
+    expect(renamedVaultYaml("", "x")).toMatch(/^name: x$/m);
   });
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
