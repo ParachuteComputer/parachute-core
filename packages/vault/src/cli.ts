@@ -2778,6 +2778,14 @@ async function cmdImport(args: string[]) {
     const { getVaultStore } = await import("./vault-store.ts");
     const { assetsDir } = await import("./routes.ts");
 
+    // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
+    const { readExportFormat } = await import("../core/src/portable-md.ts");
+    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) {
+      console.error(`error: ${fmt.problem} Nothing was imported.`);
+      process.exit(1);
+    }
+
     if (blowAway && !assumeYes && !dryRun) {
       // Confirm-prompt the destructive action. Default NO — every other
       // destructive confirm in this CLI (uninstall's wipe, 2FA
@@ -2793,18 +2801,31 @@ async function cmdImport(args: string[]) {
       }
     }
 
-    const store = getVaultStore(vaultName);
+    let store: ReturnType<typeof getVaultStore>;
+    try {
+      store = getVaultStore(vaultName);
+    } catch (err) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`); // a vault whose data is missing, in words
+      process.exit(1);
+    }
     console.log(
       `Importing portable-md export from ${fullPath} into vault "${vaultName}"` +
       `${blowAway ? " (BLOW-AWAY)" : ""}${dryRun ? " (dry-run)" : ""}`,
     );
-    const stats = await importPortableVault(store, {
-      inDir: fullPath,
-      blowAway,
-      includeShell,
-      assetsDir: assetsDir(vaultName),
-      dryRun,
-    });
+    let stats: Awaited<ReturnType<typeof importPortableVault>>;
+    try {
+      stats = await importPortableVault(store, {
+        inDir: fullPath,
+        blowAway,
+        includeShell,
+        assetsDir: assetsDir(vaultName),
+        dryRun,
+      });
+    } catch (err) {
+      // What went wrong, in words: never the program's source and stack (T-700 P1-5).
+      console.error(`error: the import stopped: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
 
     console.log(
       `\n${dryRun ? "Would " : ""}created ${stats.notes_created} note(s), ` +

@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { isEmbeddedHome } from "./embedded-home.ts";
+import { readHubInstanceFile } from "./hub-instance.ts";
 import { type AliveFn, clearPid, defaultAlive, readPid, runDir } from "./process-state.ts";
 
 /**
@@ -35,14 +36,38 @@ export function hubPortPath(configDir: string = CONFIG_DIR): string {
   return join(runDir(HUB_SVC, configDir), `${HUB_SVC}.port`);
 }
 
+const validPort = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n > 0 && n <= 65535;
+
 export function readHubPort(configDir: string = CONFIG_DIR): number | undefined {
   // An embedded home never reads hub/run/hub.port (v0.8 PLAN §3 "Issuer"); its ports are in run/ready.json.
   if (isEmbeddedHome(configDir)) return undefined;
   const p = hubPortPath(configDir);
   if (!existsSync(p)) return undefined;
-  const raw = readFileSync(p, "utf8").trim();
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : undefined;
+  const n = Number.parseInt(readFileSync(p, "utf8").trim(), 10);
+  return validPort(n) ? n : undefined;
+}
+
+/**
+ * The port the hub is running on right now: hub/run/hub.port, else the running hub's own hub-instance.json while its
+ * pid lives (core's `parachute serve` runs the hub in its own process and never writes hub.port: T-700 P1-2, `status`
+ * read a hub on another port as down). Undefined when nothing runs. Only for finding the hub to probe: an issuer is
+ * readHubPort's, as the operator token was minted.
+ */
+export function runningHubPort(configDir: string = CONFIG_DIR, alive: AliveFn = defaultAlive): number | undefined {
+  const written = readHubPort(configDir);
+  if (written !== undefined || isEmbeddedHome(configDir)) return written;
+  const rec = readHubInstanceFile(configDir);
+  return rec && rec.pid > 0 && validPort(rec.port) && alive(rec.pid) ? rec.port : undefined;
+}
+
+/**
+ * The hub port `status` and `doctor` probe: the running hub's ({@link runningHubPort}); then PORT, which `serve`
+ * takes its port from (parachute.yaml's server.port is copied there before any hub command runs); then the default.
+ */
+export function hubPort(configDir: string = CONFIG_DIR, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PORT ?? "";
+  const envPort = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return runningHubPort(configDir) ?? (validPort(envPort) ? envPort : HUB_DEFAULT_PORT);
 }
 
 export function writeHubPort(port: number, configDir: string = CONFIG_DIR): void {

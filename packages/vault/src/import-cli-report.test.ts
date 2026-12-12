@@ -9,6 +9,7 @@
  * RED without the fix: drop the skipped_builtins lines from the import summary in src/cli.ts and the second run's
  * output has no "Skipped 4 built-in record(s)".
  */
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { dirname, join, resolve } from "path";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
@@ -29,6 +30,7 @@ beforeEach(() => {
   src = mkdtempSync(join(tmpdir(), "t700-f5-cli-src-"));
   mkdirSync(join(home, "vault", "data", "default"), { recursive: true });
   writeFileSync(join(home, "vault", "data", "default", "vault.yaml"), "name: default\n");
+  new Database(join(home, "vault", "data", "default", "vault.db")).close(); // made as `vault new` makes it (T-700 P0-1)
   // Port 1: nothing listens there, so the daemon-busy guard lets the import run.
   writeFileSync(join(home, "vault", "config.yaml"), "port: 1\n");
   write(".parachute/vault.yaml", "export_format_version: 1\n");

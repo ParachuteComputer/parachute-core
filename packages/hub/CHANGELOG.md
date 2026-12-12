@@ -8,6 +8,13 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Fixed (T-700 P1-2, P1-4)
+- `doctor` checks hub.db and each vault.db read-only (`PRAGMA quick_check`): new `database:hub` and
+  `database:vault:<name>` checks in the Data group, each naming its path and the restore that brings it back.
+- `status` and `doctor` probe the port the hub runs on (`hubPort`: hub.port, else the live `hub-instance.json`, else
+  `PORT`, else 1939). `readHubPort`, which issuers are built from, is unchanged. `status` prints a `DATA MISSING` line,
+  and exits 1, for a vault whose vault.db is gone (`vault-data-missing.ts`).
+
 ### Security
 - No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws `MemberAdminError` when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or a bare `vault:admin` on a token that names or pins that vault); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`); a refresh of an older admin grant for someone since made a member answers `invalid_grant` (authorize again), not a 500.
 

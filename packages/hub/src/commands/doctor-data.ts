@@ -13,6 +13,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type ReapableClient, findReapableClients, reapClient } from "../clients.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
+import { vaultsMissingData } from "../vault-data-missing.ts";
 
 export interface DataDeps {
   /** Vault names under `<home>/vault/data` (a folder with a vault.yaml). */
@@ -237,4 +238,88 @@ export function applyDataFixes(configDir: string, f: DataFindings, d: DataDeps |
     print(`Removed ${plural(gone.size, "unused OAuth client", "unused OAuth clients")}.`);
   }
   return failed;
+}
+
+// ── the databases themselves (T-700 P1-4) ────────────────────────────────────────────────────────────────────
+
+/** One database's verdict: there and whole, missing, or damaged (can't open, or PRAGMA quick_check says so). */
+export interface DbCheck {
+  name: string;
+  title: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+  fix?: string;
+}
+
+/** PRAGMA quick_check, read-only: null when ok, else what went wrong. Never writes beside the file. */
+export function quickCheck(path: string): string | null {
+  let db: Database | undefined;
+  try {
+    db = new Database(path, { readonly: true });
+    const said = (db.query("PRAGMA quick_check").all() as { quick_check: string }[]).map((r) => r.quick_check);
+    return said.length === 1 && said[0] === "ok" ? null : `PRAGMA quick_check: ${said.slice(0, 3).join("; ")}`;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** Vault folders under `<home>/vault/data` that are a vault: a vault.yaml or a vault.db. */
+function registeredVaults(configDir: string): string[] {
+  const dir = join(configDir, "vault", "data");
+  try {
+    return readdirSync(dir)
+      .filter((n) => !n.startsWith(".") && (existsSync(join(dir, n, "vault.yaml")) || existsSync(join(dir, n, "vault.db"))))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+const RESTORE_HINT = "`parachute backup verify` checks the newest snapshot; `parachute restore` lists them all";
+
+/**
+ * hub.db and every vault's vault.db, each opened read-only and checked (PRAGMA quick_check). A missing or damaged one
+ * is named by its path with the restore that brings it back, so it is never taken for "the hub is not running" or "an
+ * older hub database". A home with no hub.db and nothing backed up yet is a home not set up yet: that passes.
+ */
+export function checkDatabases(configDir: string, everBackedUp: boolean): DbCheck[] {
+  const out: DbCheck[] = [];
+  const hub = hubDbPath(configDir);
+  if (!existsSync(hub)) {
+    out.push(
+      everBackedUp
+        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is missing (a backup of this home holds one). ${RESTORE_HINT}.`, fix: "parachute stop && parachute restore <snapshot> --yes" }
+        : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `no hub.db yet (${hub}): nothing set up, and no backup holds one` },
+    );
+  } else {
+    const bad = quickCheck(hub);
+    out.push(
+      bad
+        ? { name: "database:hub", title: "hub.db is there and whole", status: "fail", detail: `${hub} is damaged (${bad}). ${RESTORE_HINT}.`, fix: "parachute stop && parachute restore <snapshot> --yes" }
+        : { name: "database:hub", title: "hub.db is there and whole", status: "pass", detail: `${hub} passes PRAGMA quick_check` },
+    );
+  }
+  const missing = vaultsMissingData(configDir);
+  for (const v of registeredVaults(configDir)) {
+    const path = join(configDir, "vault", "data", v, "vault.db");
+    const title = `vault "${v}": vault.db is there and whole`;
+    const fix = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
+    if (missing.includes(v)) {
+      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}.`, fix });
+      continue;
+    }
+    const bad = quickCheck(path);
+    out.push(
+      bad
+        ? { name: `database:vault:${v}`, title, status: "fail", detail: `${path} is damaged (${bad}). ${RESTORE_HINT}.`, fix }
+        : { name: `database:vault:${v}`, title, status: "pass", detail: `${path} passes PRAGMA quick_check` },
+    );
+  }
+  return out;
 }

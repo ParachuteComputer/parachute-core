@@ -1,8 +1,10 @@
 import { backupHealth } from "../backup-health.ts";
+import { vaultsMissingData } from "../vault-data-missing.ts";
+import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { servingCoreVaultDir } from "../core-host.ts";
-import { readHubPort } from "../hub-control.ts";
+import { hubPort, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { type SelfProbeState, readHubInstanceFile } from "../hub-instance.ts";
 import {
@@ -373,11 +375,16 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
   // The home's backup (T-700 F6): one line, from core's probe (backup-health.ts); nothing when the hub runs alone.
   const backup = backupHealth();
   if (backup) print(`backup: ${backup.status}: ${backup.detail}`);
+  // A vault whose vault.db is gone (T-700 P0-1): served as 503, never made again empty. Named here, and a failure.
+  const lost = vaultsMissingData(configDir);
+  for (const v of lost) {
+    print(`vault ${v}: DATA MISSING: ${join(configDir, "vault", "data", v, "vault.db")} is gone; the vault answers 503 until it is back. \`parachute backup verify\`, then \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` (\`parachute restore\` lists the snapshots).`);
+  }
   // A row is `healthy: false` + `!skipped` only when the supervisor (or the
   // hub-row manager/health composition) says so (crashed / failing). A
   // stopped/inactive row is expected (skipped, exit 0); a `failing` one exits 1.
   const anyUnhealthy = rows.some((r) => !r.skipped && !r.healthy);
-  return anyUnhealthy ? 1 : 0;
+  return anyUnhealthy || lost.length ? 1 : 0;
 }
 
 /**
@@ -583,7 +590,7 @@ interface BuildSupervisorRowsArgs {
  */
 async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<StatusRow[]> {
   const { manifest, configDir, installSourceDeps, servedResolutionDeps, hubSrcDir, sup } = args;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = hubPort(configDir);
 
   // Probe the hub once: it's both the hub row's liveness signal AND the gate for
   // whether the supervisor (module states) is reachable. Bounded; never throws.
@@ -608,7 +615,8 @@ async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<Statu
         db,
         issuer: statusOperatorTokenIssuer(configDir),
         configDir,
-        ...(sup.baseUrl !== undefined ? { baseUrl: sup.baseUrl } : {}),
+        // The hub where it was found (T-700 P1-2), not 1939 by default.
+        baseUrl: sup.baseUrl ?? `http://127.0.0.1:${port}`,
       });
     } catch (err) {
       if (err instanceof NoOperatorTokenError) {

@@ -281,17 +281,49 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
     expect(r.code).toBe(1);
     expect(existsSync(join(h.base, "planted"))).toBe(false);
-    // One vault: a path inside the snapshot's home/ (so verify passes it) that leaves the vault's folder is refused
-    // when it would be written.
+    // One vault: a path inside the snapshot's home/ that leaves the vault's folder. verify refuses it as restore does
+    // (T-700 P1-3: before, verify passed it and only the restore refused it).
     delete manifest.files["../planted"];
     writeFileSync(join(h.dir, "snapshots", h.snapshot, "home", "x"), "payload");
     manifest.files["vault/data/notes/../../../x"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
     writeFileSync(m, JSON.stringify(manifest));
+    const v2 = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(v2.code).toBe(1);
+    expect(JSON.parse(v2.out).problems).toContainEqual({ path: "vault/data/notes/../../../x", problem: expect.stringContaining("leaves") });
     const one = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-x"], h.home, {}, o, e));
     expect(one.code).toBe(1);
     expect(one.err).toContain("leaves");
     expect(existsSync(join(h.home, "x"))).toBe(false);
     expect(existsSync(join(h.home, "vault", "data", "notes-x"))).toBe(false);
+  }, 60_000);
+
+  test("an attachment whose place would leave the vault's assets folder: verify refuses it, as restore does (T-700 P1-3)", () => {
+    const h = makeHome();
+    const m = join(h.dir, "snapshots", h.snapshot, "manifest.json");
+    const manifest = JSON.parse(readFileSync(m, "utf8"));
+    const good = manifest.vaults.notes.attachments["2026-12-01/photo.png"];
+    manifest.vaults.notes.attachments["../../../../escaped.png"] = good; // its copy in files/ is real and checks out
+    writeFileSync(m, JSON.stringify(manifest));
+    const v = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(v.code).toBe(1);
+    expect(JSON.parse(v.out).problems).toContainEqual({ path: "notes/../../../../escaped.png", problem: expect.stringContaining("leaves the vault's assets folder") });
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-y"], h.home, {}, o, e));
+    expect(r.code).toBe(1);
+    expect(existsSync(join(h.home, "vault", "data", "notes-y"))).toBe(false);
+    // A backslash is an ordinary character in a file name: a place holding one is no fault.
+    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
+    manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"] = good;
+    writeFileSync(m, JSON.stringify(manifest));
+    const bs = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(bs.code, bs.out).toBe(0);
+    delete manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"];
+    // A vault named by a path, in the vaults block: refused too.
+    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
+    manifest.vaults[".."] = { attachments: {}, released: 0, missing: [] };
+    writeFileSync(m, JSON.stringify(manifest));
+    const n = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(n.code).toBe(1);
+    expect(JSON.parse(n.out).problems).toContainEqual({ path: "vaults...", problem: expect.stringContaining("is a path, not a name") });
   }, 60_000);
 
   test("vault.yaml under a new name: the text kept but the name and api_keys; checked by the vault's own reader", () => {
@@ -404,6 +436,35 @@ describe("parachute restore", () => {
     const taken = run((o, e) => restoreCommand([tar, "--as", "from-export"], h.home, {}, o, e));
     expect(taken.code).toBe(1);
     expect(taken.err).toContain("already exists");
+  }, 120_000);
+
+  test("an export this program can't read, or a file that isn't a tar, leaves no vault and says why in words (T-700 P1-5)", () => {
+    const h = makeHome();
+    const env = { ...process.env, HOME: join(h.base, "user") };
+    const vaults = () => readdirSync(join(h.home, "vault", "data")).filter((n) => !n.startsWith(".")).sort();
+    const before = vaults();
+    // A newer format: refused before any vault is made, with the formats this program reads; no source, no stack.
+    const folder = join(h.base, "newer-export");
+    mkdirSync(join(folder, ".parachute"), { recursive: true });
+    writeFileSync(join(folder, ".parachute", "vault.yaml"), "export_format_version: 99\n");
+    writeFileSync(join(folder, "a.md"), "---\nid: made-up\n---\nmade up\n");
+    const tar = join(h.base, "newer.tar");
+    expect(Bun.spawnSync(["tar", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+    for (const src of [tar, folder]) {
+      const r = run((o, e) => restoreCommand([src, "--as", "newer"], h.home, env, o, e));
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("this export is format 99; this program reads 1, 2, 3 and 4");
+      expect(r.err).not.toMatch(/\d+ \| |\bat \w+ \(|portable-md\.ts/); // no source lines, no stack frames
+      expect(vaults()).toEqual(before);
+    }
+    // Not a tar at all: refused as that, its bytes never echoed.
+    const junk = join(h.base, "junk.tar");
+    writeFileSync(junk, Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 7919 + 13) % 256)));
+    const j = run((o, e) => restoreCommand([junk, "--as", "junk"], h.home, env, o, e));
+    expect(j.code).toBe(1);
+    expect(j.err).toContain("is not a tar archive (or it is damaged); nothing was changed");
+    expect(j.err).not.toMatch(/[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]/);
+    expect(vaults()).toEqual(before);
   }, 120_000);
 
   test("an archive entry that would leave its folder, or a link, is refused", () => {

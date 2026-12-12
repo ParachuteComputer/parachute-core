@@ -71,6 +71,20 @@ the home's own disk.
 - **Kept.** The newest snapshot of each of the last 7 days, 4 weeks, 12 months and 1 year (local calendar), so an
   extra run in a day doesn't push older days out, plus the newest complete snapshot (see Unreadable). A file in `files/` is removed only
   when no remaining snapshot and no live vault names it. If any snapshot's manifest can't be read, no file is removed.
+- **A vault lost or emptied is never pruned away.** Each manifest records every vault's record count, and the vaults
+  whose `vault.db` was missing (`vaults_missing`). When the newest snapshot has lost a vault an earlier one holds,
+  retention keeps two earlier snapshots for it, even ones the rules above would remove (the same day's included): the
+  newest holding more of its records than the newest snapshot does (the latest work) and the one holding most of them
+  (a vault lost over several backups). It goes by record counts: a copy with no more records than the newest, even
+  different ones, isn't held; a newer copy whose count can't be read is held too. Lost means: its `vault.db` is
+  missing, or its copy in the newest snapshot had no count it could read; it holds sharply fewer records
+  (none, or half or fewer having lost at least 5); or it is gone from the home entirely (its folder deleted, or `vault/data` unreadable). The last looks the same as a
+  vault removed or renamed on purpose, so it is kept for 30 days from the first backup that found it gone (that
+  snapshot, and the last one listing the vault, are kept too, so the 30 days don't slide), then lets go. A
+  vault that held no records keeps nothing. The run says which snapshots it kept and why (`held` in last-backup.json,
+  and a `WARNING` line), and warns about each registered vault whose `vault.db` is missing. Kept snapshots age out
+  normally once a backup holds the vault whole again. If the loss was on purpose (a vault you emptied or removed),
+  delete the kept snapshot's folder under `snapshots/` by hand to let it go sooner.
 - **One at a time.** A lock in the folder stops two backups from running into it at once. A second one does nothing,
   says so, records nothing and exits 75. What a run cut short leaves (a half snapshot, a half-copied file) is removed
   by the next one.
@@ -85,7 +99,9 @@ the home's own disk.
 - `PRAGMA integrity_check` on hub.db and every vault.db (read-only: nothing is written beside them);
 - every attachment file the manifest names, hashed again in `files/`.
 
-It names each file that is missing or damaged and exits 1 if there is any. Run it on a copy you made with a post_hook
+It names each file that is missing or damaged and exits 1 if there is any. It refuses any snapshot whose manifest
+names a path `parachute restore` would refuse to follow (a part that is empty, `.` or `..`, or a vault named by a
+path): verify and restore read paths by one rule. Run it on a copy you made with a post_hook
 too: `PARACHUTE_BACKUP_DIR=<the copy> parachute backup verify`.
 
 ## Restoring

@@ -23,6 +23,7 @@ import {
   snapshotName,
   sweepFiles,
 } from "./backup.ts";
+import { verifySnapshot, findSnapshot } from "./restore.ts";
 import { takeFileLock } from "./file-lock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-backup-"));
@@ -560,5 +561,219 @@ describe("parachute backup: the schedule and the command", () => {
     expect(oldBackupArgs(["--schedule", "manual"])).toEqual(["schedule", "off"]);
     expect(oldBackupArgs(["--schedule", "daily"])).toEqual(["schedule", "on"]);
     expect(oldBackupArgs(["--schedule", "weekly"])).toEqual(["schedule", "on"]);
+  });
+});
+
+describe("retention never prunes the last good copy of a vault the newest snapshot lost (T-700 P0-2)", () => {
+  const at = (d: number, h: number) => new Date(Date.UTC(2026, 11, 1 + d, h, 0, 0));
+  const addNotes = (vault: string, n: number) => {
+    const db = new Database(join(vault, "vault.db"));
+    for (let i = 0; i < n; i++) db.run("INSERT INTO notes VALUES (?, 'made up')", [`m${i}`]);
+    db.close();
+  };
+
+  test("vault.db deleted, then a backup the same day: the earlier snapshot is kept, verifies, and says why", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    expect(good.result).toBe("ok");
+    const m = JSON.parse(readFileSync(join(h.dir, "snapshots", good.snapshot!, "manifest.json"), "utf8"));
+    expect(m.vaults.notes.records).toBe(1);
+    rmSync(join(h.vault, "vault.db"));
+    const after = runBackup(h.home, { now: at(0, 9), env: h.env }); // same day: retention keeps only this one
+    expect(after.result).toBe("ok");
+    expect(after.vaults_missing).toEqual(["notes"]);
+    expect(listSnapshots(h.dir)).toEqual([good.snapshot!, after.snapshot!]);
+    expect(after.held?.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(after.held![0]!.why).toContain("the vault notes is in it");
+    expect(verifySnapshot(findSnapshot(h.home, h.env, good.snapshot!)).ok).toBe(true);
+    // And the command says so.
+    const errs: string[] = [];
+    backupCommand(["now"], h.home, { ...h.env }, () => {}, (l) => errs.push(l));
+    expect(errs.join("\n")).toContain("vault/data/notes/vault.db is missing");
+  });
+
+  test("a sharp shrink (half or more, at least 5 lost) keeps the earlier snapshot; a small one doesn't", () => {
+    const h = makeHome();
+    addNotes(h.vault, 9); // 10 records
+    const ten = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes WHERE id IN ('m0', 'm1')"); // 8: a small loss
+    db.close();
+    const eight = runBackup(h.home, { now: at(0, 9), env: h.env });
+    expect(eight.held).toBeUndefined();
+    expect(listSnapshots(h.dir)).toEqual([eight.snapshot!]); // the earlier one of the day went, as retention says
+    const db2 = new Database(join(h.vault, "vault.db"));
+    db2.run("DELETE FROM notes WHERE id IN ('m2', 'm3', 'm4', 'm5')"); // 4 of 8: lost half, but only 4
+    db2.close();
+    const four = runBackup(h.home, { now: at(0, 10), env: h.env });
+    expect(four.held).toBeUndefined();
+    const db3 = new Database(join(h.vault, "vault.db"));
+    db3.run("DELETE FROM notes"); // 0: every record gone
+    db3.close();
+    const none = runBackup(h.home, { now: at(0, 11), env: h.env });
+    expect(none.held?.map((x) => x.snapshot)).toEqual([four.snapshot!]);
+    expect(none.held![0]!.why).toContain("is in it (4 records), and has 0");
+    expect(ten.snapshot).toBeDefined();
+  });
+
+  test("a vault lost over several backups keeps its newest copy and its fullest one", () => {
+    const h = makeHome();
+    addNotes(h.vault, 99); // 100 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY id LIMIT 40)"); // 40: a sharp loss
+    db.close();
+    const partial = runBackup(h.home, { now: at(0, 9), env: h.env });
+    const db2 = new Database(join(h.vault, "vault.db"));
+    db2.run("DELETE FROM notes"); // 0
+    db2.close();
+    const last = runBackup(h.home, { now: at(0, 10), env: h.env });
+    expect(last.held?.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, partial.snapshot!]);
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, partial.snapshot!, last.snapshot!]);
+  });
+
+  test("a copy as empty as the newest is not held as the latest work", () => {
+    const h = makeHome();
+    addNotes(h.vault, 9); // 10 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes"); // 0
+    db.close();
+    runBackup(h.home, { now: at(1, 8), env: h.env });
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot)).toEqual([full.snapshot!]);
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, snapshotName(at(2, 8))]);
+  });
+
+  test("work added between the fullest copy and the loss is kept too", () => {
+    const h = makeHome();
+    addNotes(h.vault, 99); // 100 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY id LIMIT 40)"); // 40
+    for (let i = 0; i < 20; i++) db.run("INSERT INTO notes VALUES (?, 'made up, new')", [`new${i}`]); // 60: 20 new ones
+    db.close();
+    const newer = runBackup(h.home, { now: at(1, 8), env: h.env });
+    const db2 = new Database(join(h.vault, "vault.db"));
+    db2.run("DELETE FROM notes WHERE id LIKE 'new%'"); // 40: the 20 new ones are only in the day-1 snapshot
+    db2.close();
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    runBackup(h.home, { now: at(3, 8), env: h.env }); // one more backup after the loss: day 2 is as small as the newest
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(3, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, newer.snapshot!]);
+    expect(held.find((x) => x.snapshot === newer.snapshot)!.why).toContain("(60 records)");
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, newer.snapshot!, snapshotName(at(3, 8))]);
+  });
+
+  test("a newest copy that can't be read keeps the last readable one", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const bad = runBackup(h.home, { now: at(1, 8), env: h.env }).snapshot!;
+    // Damage the newest snapshot's copy: no count in its manifest, and a vault.db that isn't a database.
+    const mPath = join(h.dir, "snapshots", bad, "manifest.json");
+    const m = JSON.parse(readFileSync(mPath, "utf8"));
+    delete m.vaults.notes.records;
+    writeFileSync(mPath, JSON.stringify(m));
+    const db = join(h.dir, "snapshots", bad, "home", "vault", "data", "notes", "vault.db");
+    rmSync(db);
+    writeFileSync(db, "not a database, made up");
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(1, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(held[0]!.why).toContain("can't be read");
+  });
+
+  test("a copy that can't be read, newer than the last readable one, is held too", () => {
+    const h = makeHome();
+    addNotes(h.vault, 9); // 10 records
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const mid = runBackup(h.home, { now: at(1, 8), env: h.env }).snapshot!;
+    const mPath = join(h.dir, "snapshots", mid, "manifest.json");
+    const m = JSON.parse(readFileSync(mPath, "utf8"));
+    delete m.vaults.notes.records;
+    writeFileSync(mPath, JSON.stringify(m));
+    const db = join(h.dir, "snapshots", mid, "home", "vault", "data", "notes", "vault.db");
+    rmSync(db);
+    writeFileSync(db, "not a database, made up");
+    rmSync(join(h.vault, "vault.db"));
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot).sort()).toEqual([good.snapshot!, mid]);
+  });
+
+  test("on the first backup after the loss, the copy just before it is the latest work", () => {
+    const h = makeHome();
+    addNotes(h.vault, 99); // 100 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY id LIMIT 60)"); // 60
+    db.close();
+    const newer = runBackup(h.home, { now: at(1, 8), env: h.env });
+    const db2 = new Database(join(h.vault, "vault.db"));
+    db2.run("DELETE FROM notes"); // 0
+    db2.close();
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, newer.snapshot!]);
+  });
+
+  test("a vault gone from the home entirely (its folder too) is kept 30 days, then lets go", () => {
+    const h = makeHome();
+    const last = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(h.vault, { recursive: true }); // `vault remove`, or a folder deleted by mistake: the same on disk
+    const after = runBackup(h.home, { now: at(0, 9), env: h.env });
+    expect(after.vaults_missing).toBeUndefined(); // no vault.yaml: not registered any more
+    expect(after.held?.map((x) => x.snapshot)).toEqual([last.snapshot!]);
+    expect(after.held![0]!.why).toContain("gone from the home");
+    const held: { snapshot: string; why: string }[] = [];
+    runBackup(h.home, { now: at(31, 9), env: h.env });
+    prune(h.dir, at(31, 9), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held).toEqual([]);
+    expect(listSnapshots(h.dir)).toEqual([snapshotName(at(31, 9))]);
+  });
+
+  test("a vault missing its data for weeks, then removed: its good copy is still kept, counted from the removal", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(join(h.vault, "vault.db"));
+    for (let d = 1; d <= 40; d++) runBackup(h.home, { now: at(d, 8), env: h.env }); // DATA MISSING all along: held
+    rmSync(h.vault, { recursive: true }); // then the folder goes too
+    const after = runBackup(h.home, { now: at(41, 8), env: h.env });
+    expect(after.held?.map((x) => x.snapshot)).toContain(good.snapshot!);
+    expect(listSnapshots(h.dir)).toContain(good.snapshot!);
+    // Daily backups go on. Retention prunes the snapshots in between, but the 30 days still count from day 41.
+    for (let d = 42; d <= 70; d++) runBackup(h.home, { now: at(d, 8), env: h.env });
+    expect(listSnapshots(h.dir)).toContain(good.snapshot!);
+    const done = runBackup(h.home, { now: at(72, 8), env: h.env });
+    expect(done.held).toBeUndefined();
+    expect(listSnapshots(h.dir)).not.toContain(good.snapshot!);
+  });
+
+  test("a vault removed while backups were off is still held 30 days from the first backup that found it gone", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(h.vault, { recursive: true });
+    runBackup(h.home, { now: at(35, 8), env: h.env }); // the box was off for five weeks
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(35, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held); // a policy that keeps only today
+    expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(held[0]!.why).toContain("30 days after it was found gone");
+    expect(listSnapshots(h.dir)).toEqual([good.snapshot!, snapshotName(at(35, 8))]);
+  });
+
+  test("days of backups without the vault keep one good copy, not every snapshot", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(join(h.vault, "vault.db"));
+    for (let d = 1; d <= 6; d++) runBackup(h.home, { now: at(d, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(6, 8), { daily: 2, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(listSnapshots(h.dir)).toEqual([good.snapshot!, snapshotName(at(5, 8)), snapshotName(at(6, 8))]);
+    expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
   });
 });

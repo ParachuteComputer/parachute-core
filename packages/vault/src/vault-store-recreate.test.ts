@@ -6,9 +6,10 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, beingMadeResponse } from "./vault-store.ts";
+import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, vaultUnavailableResponse } from "./vault-store.ts";
+import { existsSync } from "fs";
 import { writeVaultConfig } from "./config.ts";
-import { vaultDir } from "./config.ts";
+import { vaultDir, vaultDbPath } from "./config.ts";
 import { openVaultDb } from "./db.ts";
 
 let home: string;
@@ -62,11 +63,38 @@ describe("a vault being made over an old one", () => {
     let caught: unknown;
     try { getVaultStore("making"); } catch (err) { caught = err; }
     expect(caught).toBeInstanceOf(VaultBeingMadeError);
-    const res = beingMadeResponse(caught, { "X-Test": "1" })!;
+    const res = vaultUnavailableResponse(caught, { "X-Test": "1" })!;
     expect(res.status).toBe(503);
     expect(res.headers.get("Retry-After")).toBe("1");
     expect(res.headers.get("X-Test")).toBe("1");
     expect(((await res.json()) as { error_type: string }).error_type).toBe("vault_being_made");
-    expect(beingMadeResponse(new Error("boom"))).toBeNull();
+    expect(vaultUnavailableResponse(new Error("boom"))).toBeNull();
+  });
+});
+
+describe("a registered vault whose vault.db is gone (T-700 P0-1)", () => {
+  test("is never made again empty: getVaultStore throws vault_data_missing, served as 503 naming the file", async () => {
+    writeVaultConfig({ name: "lost", api_keys: [], created_at: new Date().toISOString() } as never);
+    getVaultStore("lost"); // made the way `vault new` makes it: its vault.yaml, then its database
+    clearVaultStoreCache(); // a restart: nothing cached
+    rmSync(vaultDbPath("lost"));
+    let caught: unknown;
+    try { getVaultStore("lost"); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(VaultDataMissingError);
+    expect(existsSync(vaultDbPath("lost"))).toBe(false); // no empty database in its place
+    const res = vaultUnavailableResponse(caught)!;
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error_type: string; message: string; missing: string };
+    expect(body.error_type).toBe("vault_data_missing");
+    expect(body.missing).toBe("vault/data/lost/vault.db"); // never the home's absolute path
+    expect(JSON.stringify(body)).not.toContain(vaultDbPath("lost"));
+    expect(body.message).toContain("parachute backup verify");
+    expect(body.message).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+  });
+
+  test("the process making a vault (it wrote the first vault.yaml) still creates its vault.db", () => {
+    writeVaultConfig({ name: "fresh", api_keys: [], created_at: new Date().toISOString() } as never);
+    getVaultStore("fresh");
+    expect(existsSync(vaultDbPath("fresh"))).toBe(true);
   });
 });

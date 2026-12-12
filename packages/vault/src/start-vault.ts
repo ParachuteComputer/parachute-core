@@ -23,7 +23,7 @@ import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig,
 import { existsSync, rmSync } from "fs";
 import { migrateVaultKeys } from "./token-store.ts";
 import { resolveFirstBootVaultName, reservedNameSquatWarnings } from "./vault-name.ts";
-import { beingMadeResponse, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
+import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
 import { startAttachmentTicketSweep, stopAttachmentTicketSweep } from "./attachment-tickets.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -524,7 +524,15 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // Every vault's database opens now, or the vault doesn't start (PLAN §2.2: a part that fails to start stops the
     // program, non-zero). Before this, a database that wouldn't open was logged below and served as 500s. A vault
     // paused for a history import stays closed, as the routes keep it.
-    for (const vaultName of listVaults()) {
+    // A registered vault whose vault.db is gone (T-700 P0-1) is the exception: it is never made again empty. The
+    // others start; it is served as 503 vault_data_missing, and `parachute status` and `doctor` name it.
+    const dataMissing = new Set(listVaults().filter(vaultDataMissing));
+    for (const vaultName of dataMissing) {
+      const e = new VaultDataMissingError(vaultName);
+      console.error(`[vault] ERROR: ${e.message} (${e.path})`);
+    }
+    const openVaults = () => listVaults().filter((n) => !dataMissing.has(n));
+    for (const vaultName of openVaults()) {
       try {
         getVaultStore(vaultName);
       } catch (err) {
@@ -535,12 +543,12 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
 
     // Migrate tag schemas from vault.yaml → DB for each vault.
     // Only inserts schemas that don't already exist in the DB (safe across restarts).
-    for (const vaultName of listVaults()) await migrateTagSchemasFor(vaultName);
+    for (const vaultName of openVaults()) await migrateTagSchemasFor(vaultName);
 
     // Migrate existing API keys from config.yaml → per-vault token tables (idempotent)
     {
       const globalCfg = readGlobalConfig();
-      for (const vaultName of listVaults()) migrateKeysFor(vaultName, globalCfg);
+      for (const vaultName of openVaults()) migrateKeysFor(vaultName, globalCfg);
     }
 
     // Load persisted runtime triggers for each vault and register them
@@ -551,7 +559,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // is isolated so one bad vault can't block the others.
     {
       let totalTriggers = 0;
-      for (const vaultName of listVaults()) totalTriggers += loadTriggersFor(vaultName);
+      for (const vaultName of openVaults()) totalTriggers += loadTriggersFor(vaultName);
       if (totalTriggers === 0) {
         console.log("[triggers] no persisted runtime triggers");
       }
@@ -627,8 +635,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
 
       // Stand up every vault whose per-vault config is enabled. Don't block
       // server startup on slow initial exports — kick each off in the background.
-      const vaults = listVaults();
-      if (vaults.length === 0) {
+      const vaults = openVaults();
+      if (listVaults().length === 0) {
         console.log("[mirror] no vaults yet — managers stand up when a vault is made");
       }
       startMirrorFor = (name) => {
@@ -675,13 +683,19 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
         const id = present.has(name) ? vaultIdentity(name) : null;
         if (present.has(name) && (id === null || known.get(name) === null || id === known.get(name))) {
           if (known.get(name) === null && id !== null) known.set(name, id);
+          // Its vault.db missing at boot and put back since: set it up as boot would have (triggers, mirror).
+          if (id !== null && dataMissing.delete(name)) void bootNewVault(name, startMirrorFor, () => known.has(name));
           continue;
         }
         known.delete(name);
+        dataMissing.delete(name); // gone: whatever comes under this name later is a new vault
         forgetVault(name, (n) => subscribeWs.closeVault(n));
       }
       for (const name of present) {
         if (known.has(name)) continue;
+        // Its vault.yaml written, its vault.db not yet (a `vault new` mid-way): set up at a later look, once it is.
+        if (vaultIdentity(name) === null) continue;
+        dataMissing.delete(name);
         known.set(name, vaultIdentity(name));
         void bootNewVault(name, startMirrorFor, () => known.has(name));
       }
@@ -690,6 +704,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // triggers, mirror and sockets before the new store is handed out, then set the new vault up.
     setVaultReplacedHandler((name) => {
       known.delete(name);
+      dataMissing.delete(name);
       forgetVault(name, (n) => subscribeWs.closeVault(n));
       known.set(name, null);
       void Promise.resolve().then(() => {
@@ -771,6 +786,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             if (!(err instanceof VaultImportPausedError)) throw err;
             return said(Response.json({ error_type: err.error_type, message: err.message }, { status: 503, headers: corsHeaders }));
           }
+          // Its database gone (T-700 P0-1): every door answers 503 naming it, before any route could make it again empty.
+          if (vaultDataMissing(vaultSegment)) return said(vaultUnavailableResponse(new VaultDataMissingError(vaultSegment), corsHeaders)!);
         }
 
         // Live-query WebSocket upgrade — detected BEFORE the fetch pipeline because
@@ -802,8 +819,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           if (err instanceof VaultImportPausedError || err instanceof MirrorRetiredError) {
             return said(Response.json({ error_type: err.error_type, message: err.message }, { status: err.status, headers: corsHeaders }));
           }
-          const beingMade = beingMadeResponse(err, corsHeaders);
-          if (beingMade) return said(beingMade);
+          const unavailable = vaultUnavailableResponse(err, corsHeaders);
+          if (unavailable) return said(unavailable);
           console.error(`[${req.method} ${path}]`, err);
           return said(Response.json(
             { error: "Internal server error" },

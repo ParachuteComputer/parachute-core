@@ -6,6 +6,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-700 P0-1, P1-5: data safety)
+- **A registered vault whose `vault.db` is gone is never made again empty.** `getVaultStore` throws
+  `VaultDataMissingError` unless this process is making the vault (it wrote the first `vault.yaml`); every door answers
+  503 `{ error_type: "vault_data_missing", message, vault, missing }`. The server starts without it (logged), and leaves
+  it out of the migrations, triggers and mirror. `beingMadeResponse` is now `vaultUnavailableResponse` (both 503s).
+- **`import` checks the export's format first** (`readExportFormat`, shared with core's restore) and prints an error in
+  words, never a stack.
+
 ### Changed (T-701 C3: the `http` engine and one transcription vocabulary)
 - **Engines are `local`, `http` and `off`.** `scribe-http` is now `http`: any OpenAI-compatible
   `/v1/audio/transcriptions` server. It asks for `verbose_json` and keeps `duration`, `language`, `segments` (with

@@ -4078,6 +4078,24 @@ function legacySkillSubtypes(schemas: Record<string, unknown>[]): Set<string> {
   return out;
 }
 
+/**
+ * The export format an export's `.parachute/vault.yaml` text states (1 when it names none), or why this program
+ * can't read it. Pure, so a caller checks an export before it makes anything for it (T-700 P1-5: a restore made the
+ * new vault first, then the import refused the format, and the empty vault stayed).
+ */
+export function readExportFormat(vaultYaml: string): { format: number } | { problem: string } {
+  const version = parseFrontmatter(`---\n${vaultYaml}${vaultYaml.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.export_format_version;
+  if (version === undefined) return { format: 1 };
+  if (typeof version !== "number" || !READABLE_FORMATS.includes(version)) {
+    return {
+      problem:
+        `this export is format ${String(version)}; this program reads ${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}. ` +
+        `Update Parachute, or export it again with an older program.`,
+    };
+  }
+  return { format: version };
+}
+
 function exportFormatOf(source: ImportSource): number {
   let text: string;
   try {
@@ -4085,15 +4103,9 @@ function exportFormatOf(source: ImportSource): number {
   } catch {
     return 1;
   }
-  const version = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.export_format_version;
-  if (version === undefined) return 1;
-  if (typeof version !== "number" || !READABLE_FORMATS.includes(version)) {
-    throw new Error(
-      `this export is format ${String(version)}; this program reads ${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}. ` +
-      `Update Parachute, or export it again with an older program.`,
-    );
-  }
-  return version;
+  const r = readExportFormat(text);
+  if ("problem" in r) throw new Error(r.problem);
+  return r.format;
 }
 
 interface ParseResult {

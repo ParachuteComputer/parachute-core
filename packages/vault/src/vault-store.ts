@@ -6,7 +6,7 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath } from "./config.ts";
+import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
 import { releaseAssetIfUnheld } from "./asset-paths.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
@@ -146,16 +146,61 @@ export class VaultBeingMadeError extends Error {
   }
 }
 
-/** The answer for a `VaultBeingMadeError` (503, `Retry-After: 1`), or null for any other error. */
-export function beingMadeResponse(err: unknown, headers: Record<string, string> = {}): Response | null {
-  if (!(err instanceof VaultBeingMadeError)) return null;
-  return Response.json(
-    { error_type: err.error_type, message: err.message },
-    { status: err.status, headers: { ...headers, "Retry-After": String(err.retryAfterSeconds) } },
-  );
+/**
+ * A registered vault (its vault.yaml is there) whose vault.db is not on disk (T-700 P0-1). Opening it would make an
+ * empty database in its place, and everything that follows (the mirror, a backup, an app syncing) would take the
+ * empty one for the truth. So it is never opened: served as 503 until its database is put back.
+ */
+export class VaultDataMissingError extends Error {
+  readonly error_type = "vault_data_missing";
+  readonly status = 503;
+  /** The file, absolute: for the server's log, never an HTTP answer. */
+  readonly path: string;
+  /** The file relative to the home (`vault/data/<name>/vault.db`): what an answer names. */
+  readonly missing: string;
+  constructor(readonly vault: string) {
+    const missing = `vault/data/${vault}/vault.db`;
+    super(
+      `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
+        `Check the backups (\`parachute backup verify\`), then restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` ` +
+        `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute.`,
+    );
+    this.name = "VaultDataMissingError";
+    this.path = vaultDbPath(vault);
+    this.missing = missing;
+  }
 }
 
-/** Get or create a store for a vault. */
+/**
+ * Whether a registered vault (vault.yaml there) has lost its database (vault.db not there). A vault this process is
+ * making (it wrote the first vault.yaml: `vault new`, first boot) hasn't: its database is made next.
+ */
+export function vaultDataMissing(name: string): boolean {
+  return existsSync(vaultConfigPath(name)) && !existsSync(vaultDbPath(name)) && !vaultMadeHere(name);
+}
+
+/**
+ * The answer for a vault that can't be served right now, or null for any other error: a vault being made (503,
+ * `Retry-After: 1`) or one whose database is missing (503, naming the file and the way back).
+ */
+export function vaultUnavailableResponse(err: unknown, headers: Record<string, string> = {}): Response | null {
+  if (err instanceof VaultBeingMadeError) {
+    return Response.json(
+      { error_type: err.error_type, message: err.message },
+      { status: err.status, headers: { ...headers, "Retry-After": String(err.retryAfterSeconds) } },
+    );
+  }
+  if (err instanceof VaultDataMissingError) {
+    // The home's own layout only, never its absolute path: the check runs before a caller is authenticated.
+    return Response.json({ error_type: err.error_type, message: err.message, vault: err.vault, missing: err.missing }, { status: err.status, headers });
+  }
+  return null;
+}
+
+/**
+ * Get the store for a vault, opening its database. Only the process making a vault creates its vault.db; a registered
+ * vault whose vault.db is gone throws {@link VaultDataMissingError}.
+ */
 export function getVaultStore(name: string): SqliteStore {
   assertVaultNotPaused(name);
   let store = stores.get(name);
@@ -174,7 +219,9 @@ export function getVaultStore(name: string): SqliteStore {
     }
   }
   if (!store) {
+    if (vaultDataMissing(name)) throw new VaultDataMissingError(name);
     const db = openVaultDb(name);
+    vaultDbMade(name);
     // Share the process-wide hook registry so features can register
     // handlers once at startup and have them fire for every vault. Same
     // for the embedding provider (see `getSharedEmbeddingProvider`'s doc

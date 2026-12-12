@@ -50,7 +50,8 @@ import { fileURLToPath } from "node:url";
 import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
-import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
+import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
+import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
 import { exportChanged, holders } from "./takeover.ts";
@@ -197,18 +198,54 @@ function integrity(path: string): string | null {
   }
 }
 
+/** A vault's folder name as a manifest may give it: one plain name, never a path. */
+const plainName = (v: string) => v !== "" && v !== "." && v !== ".." && !/[/\\\0]/.test(v);
+
+/**
+ * A path as the backup writes one: relative, `/` between parts, no empty, `.` or `..` part, no NUL. Any other spelling
+ * could lead out of the folder it is read against (the home, a vault's folder, its assets, files/), so it is refused.
+ * A backslash is an ordinary character in a file name, as the backup keeps it (Windows is not a platform Parachute runs on).
+ */
+const canonical = (rel: unknown): boolean =>
+  typeof rel === "string" && rel !== "" && !rel.includes("\0") && rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
+
+/**
+ * Every path in a manifest a restore would refuse to follow (T-700 P1-3), read once over the whole manifest, so
+ * `backup verify` refuses what `restore` does (and restore runs it first, through verifySnapshot): a file whose path
+ * could leave the home or its vault's folder, a vault named by a path, an attachment's copy that could leave files/
+ * or its place that could leave the vault's assets folder. The restore checks each path again where it writes it.
+ */
+export function manifestPathProblems(manifest: Manifest | OldManifest): Problem[] {
+  const out: Problem[] = [];
+  const leaves = (rel: unknown) => !canonical(rel);
+  for (const rel of Object.keys(manifest.files)) {
+    if (leaves(rel)) out.push({ path: rel, problem: "its path leaves the snapshot's home/: refused" });
+    const v = /^(?:vault\/data|vaults|vault\/vaults)\/([^/]+)\//.exec(rel)?.[1];
+    if (v !== undefined && !plainName(v)) out.push({ path: rel, problem: `the vault name ${JSON.stringify(v)} is a path, not a name: refused` });
+  }
+  if ((manifest as Manifest).version === 2) {
+    for (const [vault, entry] of Object.entries((manifest as Manifest).vaults ?? {})) {
+      if (!plainName(vault)) out.push({ path: `vaults.${vault}`, problem: `the vault name ${JSON.stringify(vault)} is a path, not a name: refused` });
+      for (const [path, a] of Object.entries(entry?.attachments ?? {})) {
+        if (leaves(path)) out.push({ path: `${vault}/${path}`, problem: "the attachment's place leaves the vault's assets folder: refused" });
+        if (leaves(a?.file)) out.push({ path: `files/${a?.file}`, problem: `its place leaves files/ (${vault}/${path}): refused` });
+      }
+    }
+  }
+  return out;
+}
+
 /** Check one snapshot: `only` limits it to the files under one prefix and one vault's attachments. */
 export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: string }): Verified {
   const out: Verified = { snapshot: snap.name, ok: true, files: 0, databases: 0, attachments: 0, attachments_backed_up: snap.v2, problems: [] };
   const problem = (path: string, why: string) => out.problems.push({ path, problem: why });
+  // Every path first, over the whole manifest: one that leads out of its folder makes the whole snapshot untrusted.
+  out.problems.push(...manifestPathProblems(snap.manifest));
   for (const [rel, hash] of Object.entries(snap.manifest.files)) {
     if (only && !rel.startsWith(only.prefix)) continue;
     out.files++;
     const at = confineAssetPath(join(snap.path, "home"), rel);
-    if (!at) {
-      problem(rel, "its path leaves the snapshot's home/: refused");
-      continue;
-    }
+    if (!at) continue; // named above
     if (!existsSync(at)) {
       problem(rel, "missing");
       continue;
@@ -227,11 +264,12 @@ export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: s
       for (const [path, a] of Object.entries(entry.attachments ?? {})) {
         out.attachments++;
         const shown = `files/${a.file}`;
-        const at = snap.dir ? confineAssetPath(join(snap.dir, "files"), a.file) : null;
-        if (!at) {
-          problem(shown, snap.dir ? "its place leaves files/" : `the snapshot is not in a backup folder's snapshots/, so its files/ can't be found (${vault}/${path})`);
+        if (!snap.dir) {
+          problem(shown, `the snapshot is not in a backup folder's snapshots/, so its files/ can't be found (${vault}/${path})`);
           continue;
         }
+        const at = confineAssetPath(join(snap.dir, "files"), a.file);
+        if (!at) continue; // named above
         if (!existsSync(at)) problem(shown, `missing (${vault}/${path})`);
         else if (sha256File(at) !== a.sha256) problem(shown, `its sha256 doesn't match the manifest (${vault}/${path}: changed or corrupted)`);
       }
@@ -814,6 +852,18 @@ export function untar(file: string, dest: string): number {
       if (readSync(fd, block, 0, 512, pos) < 512) break;
       pos += 512;
       if (block.every((x) => x === 0)) break;
+      // The header's own checksum (the sum of its bytes, the checksum field read as spaces): a file that isn't a tar
+      // archive, or a damaged one, is refused as that, never read as entries (T-700 P1-5).
+      const stated = Number.parseInt(str(block, 148, 8).trim(), 8);
+      // POSIX: the unsigned sum, or the signed one some older writers made (they differ on bytes >= 0x80).
+      let sum = 0;
+      let signed = 0;
+      for (let i = 0; i < 512; i++) {
+        const b = i >= 148 && i < 156 ? 0x20 : block[i]!;
+        sum += b;
+        signed += b >= 0x80 ? b - 0x100 : b;
+      }
+      if (!Number.isFinite(stated) || (stated !== sum && stated !== signed)) throw new RestoreError(EXIT.failed, `${file} is not a tar archive (or it is damaged); nothing was changed`);
       const size = Number.parseInt(str(block, 124, 12).trim() || "0", 8);
       const type = String.fromCharCode(block[156] || 0x30);
       const body = () => {
@@ -837,12 +887,12 @@ export function untar(file: string, dest: string): number {
       const name = longName ?? (prefix ? `${prefix}/${str(block, 0, 100)}` : str(block, 0, 100));
       longName = undefined;
       const at = confineAssetPath(dest, name);
-      if (!at && name.replace(/\/+$/, "") !== "" && name !== "./") throw new RestoreError(EXIT.failed, `${file}: the entry ${name} would leave the folder it unpacks into; refused`);
+      if (!at && name.replace(/\/+$/, "") !== "" && name !== "./") throw new RestoreError(EXIT.failed, `${file}: the entry ${JSON.stringify(name)} would leave the folder it unpacks into; refused`);
       if (type === "5") {
         if (at) mkdir(at);
         continue;
       }
-      if (type !== "0" && type !== "\0" && type !== "7") throw new RestoreError(EXIT.failed, `${file}: the entry ${name} is not a file or folder (type ${type}); refused`);
+      if (type !== "0" && type !== "\0" && type !== "7") throw new RestoreError(EXIT.failed, `${file}: the entry ${JSON.stringify(name)} is not a file or folder (type ${JSON.stringify(type)}); refused`);
       mkdir(dirname(at!));
       writeFileSync(at!, body(), { mode: FILE_MODE });
       files++;
@@ -884,6 +934,9 @@ export function restorePortable(home: string, src: string, asName: string | unde
       dir = exportRoot(scratch);
     }
     if (!dir) throw new RestoreError(EXIT.failed, `${from} is not a Parachute export: it has no .parachute/vault.yaml. Nothing was changed.`);
+    // Its format, before the vault is made (T-700 P1-5): one this program can't read leaves nothing behind.
+    const fmt = readExportFormat(readFileSync(join(dir, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) throw new RestoreError(EXIT.failed, `${from}: ${fmt.problem} Nothing was changed.`);
     const made = vaultCommand(home, ["create", name, "--json"], env);
     if (made.code !== 0) throw new RestoreError(EXIT.failed, `creating the vault ${name} failed: ${made.stderr.trim().slice(-500)}`);
     say(`Created the vault ${name}; importing ${from} into it:`);
@@ -891,7 +944,14 @@ export function restorePortable(home: string, src: string, asName: string | unde
     const imported = vaultCommand(home, ["import", dir, "--vault", name], env);
     for (const line of `${imported.stdout}${imported.stderr}`.split("\n")) if (line.trim()) say(`  ${line}`);
     const code = imported.code;
-    if (code !== 0) throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
+    if (code !== 0) {
+      // A vault this restore made that the import left empty goes again: no empty vault stays behind.
+      const records = recordsIn(join(home, "vault", "data", name, "vault.db"));
+      if (records === 0 && vaultCommand(home, ["remove", name, "--yes"], env).code === 0) {
+        throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}) before it imported anything; the new vault ${name} was removed again. Nothing was changed.`);
+      }
+      throw new RestoreError(EXIT.failed, `the import into ${name} stopped (exit ${code}); the vault ${name} holds what it imported so far. Remove it before trying again.`);
+    }
     say(`Restored ${from} as the vault ${name}.`);
     return { restored: true, from, as: name, import_exit: code };
   } finally {

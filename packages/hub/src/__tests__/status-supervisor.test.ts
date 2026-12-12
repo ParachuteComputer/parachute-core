@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { status } from "../commands/status.ts";
@@ -758,6 +758,31 @@ describe("status — loopback-hijack override (hub#737)", () => {
       });
       expect(code).toBe(0);
       expect(lines.join("\n")).not.toContain("LOOPBACK HIJACK");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
+  test("one DATA MISSING line with the file and the restore; exit 1 though the hub is up", async () => {
+    const { path, configDir, cleanup } = makeTempPath();
+    try {
+      mkdirSync(join(configDir, "vault", "data", "lost"), { recursive: true });
+      writeFileSync(join(configDir, "vault", "data", "lost", "vault.yaml"), "name: lost\n");
+      const lines: string[] = [];
+      const code = await status({
+        ...supervisorOpts(configDir, path, {
+          managerState: { state: "active" },
+          hubHealthy: true,
+          moduleStates: { supervisorAvailable: true, modules: [] },
+        }),
+        print: (l) => lines.push(l),
+      });
+      const out = lines.join("\n");
+      expect(out).toContain(`vault lost: DATA MISSING: ${join(configDir, "vault", "data", "lost", "vault.db")} is gone`);
+      expect(out).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+      expect(code).toBe(1);
     } finally {
       cleanup();
     }

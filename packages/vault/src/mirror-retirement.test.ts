@@ -38,6 +38,10 @@ test("real four-vault boot isolates paused vault HTTP/MCP/subscribe before DB op
     const reserve = Bun.serve({ port: 0, fetch: () => new Response() }); const port = reserve.port!; reserve.stop(true);
     writeGlobalConfig({ port, default_mirror: "off" });
     for (const name of ["paused", "normal1", "normal2", "normal3"]) writeVaultConfig({ name, api_keys: [], created_at: new Date().toISOString() });
+    // The normal vaults made as `vault new` makes them, database too: the server never makes a registered vault's
+    // missing database (T-700 P0-1).
+    for (const name of ["normal1", "normal2", "normal3"]) getVaultStore(name);
+    clearVaultStoreCache();
     writeFileSync(historyMirrorStatePath("paused"), JSON.stringify({ phase: "paused" }));
     child = Bun.spawn({ cmd: [process.execPath, resolve(import.meta.dir, "server.ts")], env: { ...process.env, PARACHUTE_HOME: home, PORT: String(port), PARACHUTE_VAULT_NAME: "", SCRIBE_URL: "" }, stdout: "ignore", stderr: "ignore" });
     expect((await waitForHealthy(port, { totalMs: 15_000 })).status).toBe("healthy");

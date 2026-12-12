@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearHubPort, hubPortPath, readHubPort, stopHub, writeHubPort } from "../hub-control.ts";
+import { clearHubPort, hubPort, hubPortPath, readHubPort, runningHubPort, stopHub, writeHubPort } from "../hub-control.ts";
+import { writeHubInstanceFile } from "../hub-instance.ts";
 import { pidPath, readPid, writePid } from "../process-state.ts";
 
 interface Harness {
@@ -27,6 +28,25 @@ describe("port persistence helpers", () => {
       expect(existsSync(hubPortPath(h.configDir))).toBe(true);
       clearHubPort(h.configDir);
       expect(readHubPort(h.configDir)).toBeUndefined();
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("the running hub's port when hub.port isn't written (core serve, T-700 P1-2)", () => {
+  test("hub-instance.json names it while its pid lives; a dead pid's record says nothing; PORT, then 1939, after", () => {
+    const h = makeHarness();
+    try {
+      expect(hubPort(h.configDir, {})).toBe(1939);
+      expect(hubPort(h.configDir, { PORT: "19391" })).toBe(19391); // parachute.yaml's server.port lands in PORT
+      writeHubInstanceFile({ instance: "made-up", pid: process.pid, port: 19392, startedAt: new Date().toISOString() }, { configDir: h.configDir });
+      expect(runningHubPort(h.configDir)).toBe(19392);
+      expect(hubPort(h.configDir, { PORT: "19391" })).toBe(19392); // the running hub's own record wins
+      expect(runningHubPort(h.configDir, () => false)).toBeUndefined(); // its pid gone: a stale record
+      expect(readHubPort(h.configDir)).toBeUndefined(); // the issuer's reading is unchanged: hub.port only
+      writeHubPort(1942, h.configDir);
+      expect(runningHubPort(h.configDir)).toBe(1942); // hub.port, where written, first
     } finally {
       h.cleanup();
     }
