@@ -1695,14 +1695,14 @@ function checkBackup(): CheckResult[] {
   const b = backupHealth();
   if (!b) return [];
   const status: CheckStatus = b.status === "ok" ? "pass" : b.status === "failed" ? "fail" : "warn";
-  const fix =
-    b.status === "same-disk"
+  // A vault with no vault.db needs a restore whatever else the backup says.
+  const fix = b.vaults_missing?.length
+    ? b.vaults_missing.map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
+    : b.status === "same-disk"
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
       : b.status === "off"
         ? "parachute backup schedule on"
-        : b.vaults_missing?.length
-          ? b.vaults_missing.map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
-          : b.status === "ok"
+        : b.status === "ok"
           ? undefined
           : "parachute backup now";
   return [{ name: "backup", title: `Home backup: ${b.status}`, status, detail: `${b.detail} (folder ${b.dir})`, ...(fix ? { fix } : {}) }];
