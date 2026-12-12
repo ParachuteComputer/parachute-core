@@ -263,7 +263,11 @@ export function warnNoTranscriptionProvider(now: () => number = Date.now, reason
   const last = key === "" ? lastNoProviderWarnAt : lastWarnByReason.get(key) ?? 0;
   if (t - last < NO_PROVIDER_WARN_INTERVAL_MS) return;
   if (key === "") lastNoProviderWarnAt = t;
-  else lastWarnByReason.set(key, t);
+  else {
+    // Reasons can carry per-failure detail; keep the map small.
+    if (lastWarnByReason.size >= 16) lastWarnByReason.clear();
+    lastWarnByReason.set(key, t);
+  }
   console.warn(reason
     ? `[transcribe] attachment accepted, transcription refused: ${reason}`
     : `[transcribe] audio attachment accepted but ${NO_PROVIDER_ERROR}`);

@@ -150,7 +150,7 @@ export async function ensureBinaries(
       // good extract is moved into place, file by file (binaries and their
       // shared libraries alike), each rename replacing the old file at once.
       // A failed or wrong reinstall leaves binDir exactly as it was.
-      const staging = join(plan.binDir, `.staging-${process.pid}`);
+      const staging = join(plan.binDir, ".staging");
       rmSync(staging, { recursive: true, force: true });
       mkdirSync(staging, { recursive: true });
       try {
@@ -177,8 +177,14 @@ export async function ensureBinaries(
             message: `extracted ${binaryNameFor(plan.model.engine)} failed architecture check: ${postArch.reason}`,
           };
         }
-        for (const name of readdirSync(staging)) {
-          renameSync(join(staging, name), join(plan.binDir, name));
+        // Libraries first, the engine binaries last, so a running vault never
+        // starts a new binary against old libraries mid-move.
+        const engines = new Set(["whisper-cli", "parakeet-cli"]);
+        const names = readdirSync(staging).sort((a, b) => Number(engines.has(a)) - Number(engines.has(b)));
+        try {
+          for (const name of names) renameSync(join(staging, name), join(plan.binDir, name));
+        } catch (err) {
+          return { ok: false, message: `moving the new binaries into ${plan.binDir} failed: ${err instanceof Error ? err.message : String(err)}` };
         }
       } finally {
         rmSync(tmp, { force: true });
@@ -334,7 +340,7 @@ export async function verifyOrReplaceBinary(
   // means an earlier entry on the search path still wins.
   const reinstalledHere =
     binPath.startsWith(`${reinstallPlan.binDir}/`) ||
-    (reinstallPlan.binary.kind === "homebrew" && isUnderBrewPrefix(binPath));
+    (reinstallPlan.binary.kind === "homebrew" && isUnderBrewPrefix(binPath, reinstallPlan.arch));
   if (freshBin === binPath && !reinstalledHere) {
     return {
       ok: false,
@@ -382,10 +388,9 @@ export async function verifyTranscription(
         message:
           `${binaryNameFor(plan.model.engine)} could not run the model (exit ${res.exitCode}). ` +
           `This usually means a truncated download or a model/binary mismatch: ${tail(res.stderr)}`,
-        // SIGILL (132) is the binary built for CPU features this box lacks.
         // SIGABRT/SIGSEGV on the silent WAV are as likely a bad model, which
-        // must not get a working binary replaced.
-        binaryBroken: isPermanentEngineFailure(res.exitCode, res.stderr) || res.exitCode === 132,
+        // must not get a working binary replaced; SIGILL counts (see resolve-binary.ts).
+        binaryBroken: isPermanentEngineFailure(res.exitCode, res.stderr),
       };
     }
     return { ok: true, message: "Verified — the model loads and transcribes." };

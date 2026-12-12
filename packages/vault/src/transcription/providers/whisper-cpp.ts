@@ -306,7 +306,11 @@ export class WhisperCppProvider implements TranscriptionProvider {
         // shutdown (143) or the OOM killer (137). Neither says the engine is
         // broken; go back to idle. A crash (SIGILL, SIGABRT, SIGSEGV, SIGBUS)
         // falls through and latches below.
-        if (res.exitCode > 128 && !ENGINE_CRASH_EXIT_CODES.has(res.exitCode)) {
+        if (
+          res.exitCode > 128 &&
+          !ENGINE_CRASH_EXIT_CODES.has(res.exitCode) &&
+          !isPermanentEngineFailure(res.exitCode, res.stderr)
+        ) {
           this.probeState = { status: "idle" };
           return { ok: true, unproven: `probe killed by a signal (exit ${res.exitCode})` };
         }
