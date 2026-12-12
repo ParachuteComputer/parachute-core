@@ -938,7 +938,9 @@ export class BunSqliteStore implements Store {
       return;
     }
     this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? fallback, this);
-    this.updatedWaiting.delete(id); // after: if that read or dispatch throws, the waiting release still fires
+    // After: if that read or dispatch throws, the waiting release still fires. dispatch can't re-arm it meanwhile: it
+    // runs only the synchronous `when` checks (handlers are queued), and a release only comes after an await.
+    this.updatedWaiting.delete(id);
   }
 
   /**
