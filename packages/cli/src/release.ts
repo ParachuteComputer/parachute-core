@@ -475,15 +475,25 @@ function readable(path: string, outside: string): boolean {
   }
 }
 
-/** Whether 0.9 already opened every database here (it adds `keys` to hub.db and `kind` to each vault's tags). */
+/** The newest vault schema the 0.8 line knows: a vault database past it was made (or moved on) by this line. */
+const LAST_08_VAULT_SCHEMA = 32;
+
+/**
+ * Whether 0.9 already opened every database here: it adds `keys` to hub.db; a vault's database is past schema 32
+ * (0.8's last), or has the `kind` column early 0.9 added to its tags (schema 34 moved kinds out of tags, so a vault
+ * made by 0.9.1 has no such column: T-700 P1-1, a fresh home read as 0.8 and backed up as an upgrade).
+ */
 function madeByThisLine(home: string, dbs: { rel: string }[]): boolean {
   return dbs.every((d) =>
     readDatabase(
       join(home, d.rel),
-      (db) =>
-        d.rel === "hub.db"
-          ? !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keys'").get()
-          : (db.query("PRAGMA table_info(tags)").all() as { name: string }[]).some((c) => c.name === "kind"),
+      (db) => {
+        if (d.rel === "hub.db") return !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keys'").get();
+        if ((db.query("PRAGMA table_info(tags)").all() as { name: string }[]).some((c) => c.name === "kind")) return true;
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return false;
+        const v = (db.query("SELECT MAX(version) AS v FROM schema_version").get() as { v: number | null } | null)?.v;
+        return typeof v === "number" && v > LAST_08_VAULT_SCHEMA;
+      },
       dirname(home),
     ),
   );
