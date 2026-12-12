@@ -175,10 +175,15 @@ export class VaultDataMissingError extends Error {
 /**
  * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
  * made for the old vault don't carry over (`vault rm` revokes them; a restored copy holds none). The backup first, so
- * removing the old folder loses nothing it still holds (files added since the snapshot, its settings).
+ * removing the old folder loses nothing it still holds (files added since the snapshot, its settings); a damaged
+ * vault.db stops a backup, so then the folder is copied aside instead.
  */
-export function reclaimHint(vault: string): string {
-  return `To give the restored copy back the name ${vault}: \`parachute backup now\` (it keeps what ${vault}'s folder still holds), ` +
+export function reclaimHint(vault: string, damaged = false): string {
+  // A damaged vault.db stops a backup (it can't be read), so then its folder is copied aside by hand.
+  const keep = damaged
+    ? `copy its folder (vault/data/${vault} in the Parachute home) somewhere safe`
+    : `\`parachute backup now\` (it keeps what ${vault}'s folder still holds)`;
+  return `To give the restored copy back the name ${vault}: ${keep}, ` +
     `\`parachute vault rm ${vault} --yes\`, then \`parachute vault rename ${vault}-recovered ${vault} --yes\`; ` +
     `keys and app connections made for ${vault} must then be issued again.`;
 }
@@ -200,7 +205,7 @@ export class VaultDataUnreadableError extends Error {
         `The other vaults are unaffected. Restore it from a snapshot (\`parachute restore\` lists them): ` +
         `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
         `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. \`parachute doctor\` checks every vault. ` +
-        reclaimHint(vault),
+        reclaimHint(vault, true),
     );
     this.name = "VaultDataUnreadableError";
     this.file = file;

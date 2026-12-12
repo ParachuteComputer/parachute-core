@@ -10,7 +10,7 @@
  */
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type ReapableClient, findReapableClients, reapClient } from "../clients.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { vaultsMissingData } from "../vault-data-missing.ts";
@@ -311,15 +311,17 @@ export function checkDatabases(configDir: string, everBackedUp: boolean): DbChec
     const title = `vault "${v}": vault.db is there and whole`;
     const fix = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
     // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
-    const reclaim = `After \`${fix}\`: \`parachute backup now\` (it keeps what the old folder still holds), \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
+    // A damaged vault.db stops a backup (it can't be read), so then the folder is copied aside by hand.
+    const reclaim = (damaged: boolean) =>
+      `After \`${fix}\`: ${damaged ? `copy ${dirname(path)} somewhere safe` : "`parachute backup now` (it keeps what the old folder still holds)"}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
     if (missing.includes(v)) {
-      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${reclaim}.`, fix });
+      out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${reclaim(false)}.`, fix });
       continue;
     }
     const bad = quickCheck(path);
     out.push(
       bad
-        ? { name: `database:vault:${v}`, title, status: "fail", detail: `${path} is damaged (${bad}). ${RESTORE_HINT}. ${reclaim}.`, fix }
+        ? { name: `database:vault:${v}`, title, status: "fail", detail: `${path} is damaged (${bad}). ${RESTORE_HINT}. ${reclaim(true)}.`, fix }
         : { name: `database:vault:${v}`, title, status: "pass", detail: `${path} passes PRAGMA quick_check` },
     );
   }

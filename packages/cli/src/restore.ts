@@ -816,16 +816,54 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
-  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). A backup
-  // first, so removing the old folder loses nothing it still holds (files added since the snapshot, its settings);
-  // with no vault of that name left, the rename alone.
-  const live = existsSync(join(data, vault));
-  const rename = `parachute vault rename ${name} ${vault} --yes`;
-  const reclaim = live ? ["parachute backup now", `parachute vault rm ${vault} --yes`, rename] : [rename];
+  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
+  // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
+  // backup, or, when its vault.db is damaged (a backup can't read it and stops), by a copy beside the home. With no
+  // vault of that name left, the rename alone.
+  const reclaim = reclaimSteps(home, vault, name);
+  const live = reclaim.length > 1;
   say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
+
+/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01). */
+function reclaimSteps(home: string, vault: string, name: string): string[] {
+  const rename = `parachute vault rename ${name} ${vault} --yes`;
+  const dir = join(home, "vault", "data", vault);
+  if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
+  const keep = existsSync(join(dir, "vault.db")) && !readableDb(join(dir, "vault.db"))
+    ? `cp -a ${shellWord(dir)} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`
+    : "parachute backup now";
+  return [keep, `parachute vault rm ${vault} --yes`, rename];
+}
+
+/** Whether SQLite can read a database's schema (a damaged file can't be opened as one). */
+function readableDb(path: string): boolean {
+  try {
+    const db = new Database(path, { readonly: true });
+    try {
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      return true;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Whether services.json still routes /vault/<vault> (the hub refuses a rename onto a name it lists). */
+function listedInServices(home: string, vault: string): boolean {
+  try {
+    const m = JSON.parse(readFileSync(join(home, "services.json"), "utf8")) as { services?: { paths?: unknown }[] };
+    return (m.services ?? []).some((svc) => Array.isArray(svc.paths) && svc.paths.includes(`/vault/${vault}`));
+  } catch {
+    return false;
+  }
+}
+
+const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not. */
 function register(home: string): string | null {

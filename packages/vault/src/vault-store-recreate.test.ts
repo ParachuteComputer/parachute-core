@@ -130,6 +130,9 @@ describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
     expect(JSON.stringify(body)).not.toContain(vaultDbPath("hurt"));
     expect(body.hint).toBe("parachute restore <snapshot> --vault hurt --as hurt-recovered");
     expect(body.message).toContain("`parachute vault rename hurt-recovered hurt --yes`");
+    // A damaged vault.db stops a backup, so the folder is copied aside instead of `parachute backup now`.
+    expect(body.message).toContain("copy its folder (vault/data/hurt in the Parachute home) somewhere safe");
+    expect(body.message).not.toContain("backup now");
 
     // Put back (the file changes): opened again, the note there.
     copyFileSync(good, vaultDbPath("hurt"));

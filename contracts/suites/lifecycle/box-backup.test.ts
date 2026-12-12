@@ -415,6 +415,20 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
       const beside = await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered`, "--json"]);
       expect(beside.code, tail(beside.stderr)).toBe(0);
       expect(await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000)).toBe(true);
+
+      // R4-P2-01, damaged: a backup can't read the damaged vault.db (it stops), so the first step copies the folder
+      // aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
+      // are run live in the missing-vault test above; here the damaged vault stays for the whole-home restore below.)
+      expect(bad.body.message).toContain("somewhere safe");
+      expect(bad.body.message).not.toContain("backup now");
+      const reclaim: string[] = JSON.parse(beside.stdout).reclaim;
+      expect(reclaim).toHaveLength(3);
+      expect(reclaim[0]).toStartWith(`cp -a ${join(h, "vault", "data", name)} `);
+      expect(reclaim.slice(1)).toEqual([`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`]);
+      const copy = reclaim[0]!.split(" ")[3]!;
+      const cp = Bun.spawnSync(["cp", "-a", join(h, "vault", "data", name), copy]);
+      expect(cp.exitCode, cp.stderr.toString()).toBe(0);
+      expect(sha(join(copy, "vault.db"))).toBe(damagedSha);
     } finally {
       await s.stop();
     }
