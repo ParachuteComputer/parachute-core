@@ -53,10 +53,28 @@ export interface TranscriptSegment {
   speaker?: string;
 }
 
+/** Window-level progress reported during long-audio server windowing (T-701 C5). */
+export interface TranscribeProgress {
+  /** Number of windows completed so far. */
+  done: number;
+  /** Total number of windows planned for this recording. */
+  of: number;
+}
+
 /** The audio + descriptors handed to a provider for one transcription. */
 export interface TranscribeInput {
-  /** Raw audio bytes. Both runtimes expose `Uint8Array`; a `Buffer` is one. */
-  audio: Uint8Array;
+  /**
+   * Raw audio bytes. Both runtimes expose `Uint8Array`; a `Buffer` is one.
+   * Optional when `audioPath` is supplied (the box worker passes the stored
+   * file path so multi-hour recordings are never buffered twice in RAM).
+   */
+  audio?: Uint8Array;
+  /**
+   * On-disk path to the stored audio file (box/Bun runtime). When provided,
+   * providers stream directly from disk (ffmpeg reads the path; HTTP streams
+   * via `Bun.file`) without loading the whole file into JS memory.
+   */
+  audioPath?: string;
   /** Original filename (used for the multipart `file` part / provider hints). */
   filename: string;
   /** MIME type of the audio (e.g. `audio/webm`). */
@@ -76,6 +94,11 @@ export interface TranscribeInput {
   diarize?: boolean;
   /** Known audio duration in seconds (used to scale HTTP request timeouts). */
   audioDurationSec?: number;
+  /**
+   * Optional progress callback for multi-window transcription (T-701 C5).
+   * Called after each window finishes with `{ done, of }`.
+   */
+  onProgress?: (progress: TranscribeProgress) => void | Promise<void>;
 }
 
 /** What a provider returns on a successful transcription. */
@@ -99,6 +122,17 @@ export interface TranscribeResult {
   speakers?: string[];
   /** Model id reported or used by the engine, when known. */
   model?: string;
+  /**
+   * True when a multi-window job ended early after a window failed all retry
+   * attempts, preserving the words transcribed from earlier windows in `text`.
+   */
+  partial?: boolean;
+  /** Error message describing the window failure when `partial` is true. */
+  partialError?: string;
+  /** Stable machine error code for the window failure when `partial` is true. */
+  partialErrorCode?: string;
+  /** Seconds of audio the words cover when `partial` is true (where the failed window starts). */
+  partialSeconds?: number;
 }
 
 /** Provider readiness probe result. */

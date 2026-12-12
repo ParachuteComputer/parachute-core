@@ -23,6 +23,7 @@ import { findModel } from "./models.ts";
 import { managedModelDir, resolveCliBinary, resolveFfmpeg } from "./resolve-binary.ts";
 import { join } from "path";
 import {
+  engineSupportsLongAudio,
   resolveExplicitTranscriptionModel,
   resolveTranscriptionEngine,
   resolveTranscriptionHttpExtensions,
@@ -34,6 +35,13 @@ export interface TranscriptionCapability {
   enabled: boolean;
   /** The active engine's name (e.g. "local", "http"). Omitted when disabled. */
   provider?: string;
+  /**
+   * True when the active engine supports long recordings without client
+   * slicing (local server-side windowing or HTTP with scaled timeouts).
+   * Omitted when disabled (matching `provider` and keeping the disabled
+   * `{ enabled: false }` shape pinned by `contracts/suites/door/golden/box-0.9.1.jsonl`).
+   */
+  long_audio?: boolean;
 }
 
 const OFF_PROVIDER: TranscriptionProvider = {
@@ -105,5 +113,5 @@ export async function resolveTranscriptionCapability(
   const active = provider ?? defaultTranscriptionProvider();
   const avail = await active.available();
   if (!avail.ok) return { enabled: false };
-  return { enabled: true, provider: active.name };
+  return { enabled: true, provider: active.name, long_audio: engineSupportsLongAudio(active.name) };
 }

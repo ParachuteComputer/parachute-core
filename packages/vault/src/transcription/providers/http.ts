@@ -258,9 +258,22 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     try {
-      const file = new File([input.audio], input.filename, { type: input.mimeType });
       const form = new FormData();
-      form.append("file", file);
+      if (input.audioPath) {
+        const diskFile = Bun.file(input.audioPath, { type: input.mimeType });
+        if (!(await diskFile.exists())) {
+          throw new Error(`audio file not found: ${input.audioPath}`);
+        }
+        form.append("file", diskFile, input.filename);
+      } else if (input.audio) {
+        const file = new File([input.audio], input.filename, { type: input.mimeType });
+        form.append("file", file);
+      } else {
+        throw new TranscriptionError("transcription input missing audio and audioPath", {
+          code: "invalid_input",
+          retriable: false,
+        });
+      }
       form.append("response_format", "verbose_json");
 
       const model = input.model?.trim() || this.model;

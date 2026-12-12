@@ -1,4 +1,7 @@
 import { describe, test, expect } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import {
   HttpTranscriptionProvider,
   MIN_HTTP_TIMEOUT_MS,
@@ -378,5 +381,47 @@ describe("HttpTranscriptionProvider — base URL", () => {
       "https://api.example.test/v1/audio/transcriptions",
       "https://api.example.test/health",
     ]);
+  });
+});
+
+describe("HttpTranscriptionProvider — path-based input (T-701 C5)", () => {
+  test("audioPath streams from disk via Bun.file without leaking the local path in multipart filename", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "http-stt-path-"));
+    try {
+      const audioPath = join(dir, "secret-local-disk-name.webm");
+      writeFileSync(audioPath, new Uint8Array([0x41, 0x42, 0x43, 0x44]));
+      const { fetchImpl, calls } = recordingFetch(jsonResponse({ text: "streamed ok", duration: 1200 }));
+      const p = new HttpTranscriptionProvider({ url: "http://asr.test", fetchImpl });
+
+      const res = await p.transcribe({
+        audioPath,
+        filename: "memo.webm",
+        mimeType: "audio/webm",
+        audioDurationSec: 1200,
+      });
+
+      expect(res.text).toBe("streamed ok");
+      expect(res.audioSeconds).toBe(1200);
+      const form = calls[0]!.init?.body as FormData;
+      const wire = await new Response(form).text();
+      expect(wire).toContain('filename="memo.webm"');
+      expect(wire).not.toContain("secret-local-disk-name.webm");
+      expect(wire).toContain("ABCD");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("missing audioPath throws before fetching", async () => {
+    const { fetchImpl, calls } = recordingFetch(jsonResponse({ text: "should not run" }));
+    const p = new HttpTranscriptionProvider({ url: "http://asr.test", fetchImpl });
+    await expect(
+      p.transcribe({
+        audioPath: "/definitely/missing/recording.webm",
+        filename: "recording.webm",
+        mimeType: "audio/webm",
+      }),
+    ).rejects.toThrow(/audio file not found/);
+    expect(calls).toHaveLength(0);
   });
 });

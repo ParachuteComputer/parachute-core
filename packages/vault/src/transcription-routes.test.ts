@@ -384,3 +384,47 @@ describe("PUT /.parachute/transcription — removed providers fail cleanly, lega
     }
   });
 });
+
+describe("snapshot — long_audio capability flag (T-701 C5)", () => {
+  test("true when local or http is ready, false when off, unavailable, or engine_broken", () => {
+    // local unavailable (nothing installed) → long_audio: false
+    process.env.TRANSCRIPTION_ENGINE = "local";
+    const localMissing = buildTranscriptionSnapshot(deps(false));
+    expect(localMissing.ready).toBe(false);
+    expect(localMissing.long_audio).toBe(false);
+
+    // local ready → long_audio: true
+    installBinary("parakeet-cli");
+    installModel("ggml-parakeet-tdt-0.6b-v3-q4_k.bin");
+    installFfmpeg();
+    const localReady = buildTranscriptionSnapshot(deps(true));
+    expect(localReady.ready).toBe(true);
+    expect(localReady.long_audio).toBe(true);
+
+    // local engine_broken → long_audio: false
+    const localBroken = buildTranscriptionSnapshot({
+      ...deps(false),
+      readiness: {
+        status: "engine_broken",
+        provider: "local",
+        reason: "crashed",
+        fixCommand: "parachute setup transcription",
+      },
+    });
+    expect(localBroken.status).toBe("engine_broken");
+    expect(localBroken.long_audio).toBe(false);
+
+    // http ready → long_audio: true
+    process.env.TRANSCRIPTION_ENGINE = "http";
+    process.env.TRANSCRIPTION_URL = "http://asr.test";
+    const httpReady = buildTranscriptionSnapshot(deps(true));
+    expect(httpReady.ready).toBe(true);
+    expect(httpReady.long_audio).toBe(true);
+
+    // off → long_audio: false
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    const offSnap = buildTranscriptionSnapshot(deps(false));
+    expect(offSnap.ready).toBe(false);
+    expect(offSnap.long_audio).toBe(false);
+  });
+});

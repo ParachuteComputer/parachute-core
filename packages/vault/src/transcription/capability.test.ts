@@ -24,15 +24,18 @@ function fakeProvider(available: boolean, name = "fake"): TranscriptionProvider 
 }
 
 describe("resolveTranscriptionCapability", () => {
-  test("enabled:true + provider name when the provider is available", async () => {
+  test("enabled:true + provider name + long_audio when the provider is available", async () => {
     const cap = await resolveTranscriptionCapability(fakeProvider(true, "http"));
-    expect(cap).toEqual({ enabled: true, provider: "http" });
+    expect(cap).toEqual({ enabled: true, provider: "http", long_audio: true });
+    const shortOnly = await resolveTranscriptionCapability(fakeProvider(true, "custom"));
+    expect(shortOnly).toEqual({ enabled: true, provider: "custom", long_audio: false });
   });
 
   test("enabled:false + no provider name when the provider is unavailable", async () => {
     const cap = await resolveTranscriptionCapability(fakeProvider(false));
     expect(cap).toEqual({ enabled: false });
     expect(cap.provider).toBeUndefined();
+    expect(cap.long_audio).toBeUndefined();
   });
 
   test("no provider configured (http with no URL) resolves to disabled, no throw", async () => {
@@ -41,9 +44,9 @@ describe("resolveTranscriptionCapability", () => {
     expect(cap.provider).toBeUndefined();
   });
 
-  test("a configured http provider resolves to enabled: http", async () => {
+  test("a configured http provider resolves to enabled: http with long_audio: true", async () => {
     const cap = await resolveTranscriptionCapability(new HttpTranscriptionProvider({ url: "http://asr.test" }));
-    expect(cap).toEqual({ enabled: true, provider: "http" });
+    expect(cap).toEqual({ enabled: true, provider: "http", long_audio: true });
   });
 
   test("never omits minutes_remaining as an unmetered self-host concern", async () => {
@@ -51,7 +54,7 @@ describe("resolveTranscriptionCapability", () => {
     expect("minutes_remaining" in cap).toBe(false);
   });
 
-  test("a local whisper-cpp provider (installed) resolves to enabled: local", async () => {
+  test("a local whisper-cpp provider (installed) resolves to enabled: local with long_audio: true", async () => {
     const p = new WhisperCppProvider({
       binPath: "/bin/parakeet-cli",
       engine: "parakeet",
@@ -60,7 +63,7 @@ describe("resolveTranscriptionCapability", () => {
       whichImpl: () => "/usr/bin/ffmpeg",
     });
     const cap = await resolveTranscriptionCapability(p);
-    expect(cap).toEqual({ enabled: true, provider: "local" });
+    expect(cap).toEqual({ enabled: true, provider: "local", long_audio: true });
   });
 
   test("a whisper-cpp provider (not installed) resolves to disabled", async () => {

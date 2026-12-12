@@ -121,6 +121,7 @@ export interface StrictBypassEvent {
 export interface TranscriptionCapability {
   enabled: boolean;
   provider?: string;
+  long_audio?: boolean;
 }
 
 /** Embeddings availability reported on `GET /api/vault`. */

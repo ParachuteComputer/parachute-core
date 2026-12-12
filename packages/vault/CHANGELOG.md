@@ -6,6 +6,28 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-701 C5: server windowing for `local`, path-based provider input, `transcribe_progress` and `long_audio`)
+- **The worker hands the provider the stored file's path, not its bytes** (`TranscribeInput.audioPath`; `audio` is
+  now optional). `local` gives the path straight to `ffmpeg`; `http` streams it with `Bun.file`. A multi-hour
+  recording is no longer read into memory. A hosted provider built on core's `TranscribeInput` must now handle
+  `audio` being absent (type change only; the hosted door never gets `audioPath`).
+- **`local` transcribes a long recording in windows.** It transcodes once to 16 kHz mono WAV, reads the length from
+  the WAV header, and past 10 minutes cuts windows at the longest silence in each window's last 30 s (`ffmpeg
+  silencedetect`; the exact 10-minute mark when there is none). Windows run one at a time. Each gets the configured
+  timeout (600 s) or twice its length, whichever is longer. A failing window is retried alone, up to 3 times. After
+  each window the attachment carries `transcribe_progress: { done, of }`, removed when the job ends.
+- **A long recording that fails part-way keeps its words.** If a window still fails (or anything else breaks after
+  some windows finished), the job ends `failed` with `transcribe_partial: true`, the words so far in `transcript`
+  and, for an upload, in the transcript note's body. An in-body memo gets the usual failure marker, so a retry can't
+  duplicate the words. Until a retry succeeds, a failure leaves the transcript note's body as it is (cleaned or
+  edited), and a partial that covers less audio than the saved one (`transcribe_partial_seconds`) keeps the earlier run's
+  words. A first window that fails is a retriable
+  error, so the worker's backoff still applies.
+- **`long_audio` says the box takes a long recording whole:** `GET /api/vault` `transcription.long_audio` is `true`
+  with a ready `local` or `http` engine (absent when transcription is disabled, so the disabled shape is unchanged),
+  and the transcription snapshot's `long_audio` is `false` when `off`, unavailable or `engine_broken`. One function
+  (`engineSupportsLongAudio`) decides both. Pinned by `contracts/suites/embedded/transcription-status.test.ts`.
+
 ### Changed (T-701 C4: one attachment metadata shape, optional cleanup, honest status and retry)
 - **Every finished transcription writes the same attachment metadata:** `transcript` (always the raw words),
   `transcribe_cleaned`, `transcribe_audio_seconds` (`null` unless the engine reports a length),
