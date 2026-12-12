@@ -174,7 +174,7 @@ bun run moves                                    # a made-up vault through all t
   against `box-0.9.1.jsonl`, with a made-up owner key linked to its account at `/account/pubkeys`.
   Neither repo builds the other's door.
 - **A deployed door** is run from a door file written by hand (`kind`, `label`, `release`, `issuer`, `vaultOrigin`,
-  `signIn: {how: "nostr", secretKeyFile}`), with `DOOR_REMOTE_HOSTS` naming its hosts. The run makes two vaults of
+  `accountMcp` (left out: `<issuer>/account/mcp` on a box, `<issuer>/mcp` otherwise), `signIn: {how: "nostr", secretKeyFile}`), with `DOOR_REMOTE_HOSTS` naming its hosts. The run makes two vaults of
   its own there and removes them. A `parachute.computer` host is always refused: these contracts create and delete
   vaults.
 
@@ -192,6 +192,7 @@ deleted, a note the export format can't carry).
 | `door/types.test.ts` | Types: declare and read back, strict and loose fields, find by typed field with every operator, rename and delete. |
 | `door/links.test.ts` | Wikilinks both ways, typed links and find-path, search that forgets, versions and restore, what an admin can list and forget. |
 | `door/mcp.test.ts` | The cold 401 and both discovery addresses; per level, every tool with its schema and words; a write, a read and the refusals through the official SDK; the root `/mcp`. |
+| `door/account-door.test.ts` | 0.9.1, the account door (`door().accountMcp`): tool names, schemas, words, hints and connect brief across read, write and admin via `accountSession`; refusals (unknown tool, write without vault, uncovered vault, read calling write); plain account credential fact; and the end-to-end AI client OAuth connect path (cold 401 → PRM → AS metadata → DCR → consent → token → MCP initialize, `tools/list`, and write). |
 | `door/connect.test.ts` | Discovery, registration, PKCE, the token and its claims, refresh rotation and replay, read-only and admin approvals, revoke, the published keys; the account door (credential, list, mint, make and remove a vault). |
 | `door/files.test.ts` | Upload, attach, byte-equal download, a ranged read, refused active content, tickets over MCP, `read-attachment` (an image block; a text window, which also goes out as `structuredContent`), `add-attachment` (a file in the call: a wrong digest or size, too large or no record refused, then the same bytes back). |
 | `door/exit.test.ts` | The export: every note, type and file; the bytes of a fixed made-up note are compared across doors (a box's come from its own command). |

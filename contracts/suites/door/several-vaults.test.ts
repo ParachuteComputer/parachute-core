@@ -1,14 +1,14 @@
-// Several vaults (T-476; Aaron's five calls, 11-30): what an AI is told on the door's one address (`/account/mcp`).
+// Several vaults (T-476; Aaron's five calls, 11-30): what an AI is told on the door's one address (`door().accountMcp`).
 // The connect brief says which vault is the person's main one, which other people read, what each is for in the
 // person's own words, and where a thing goes when nobody said; `list-vaults` carries the same per vault. The person
 // says the words through `PUT /account/vaults/<v>/brief` with their own sign-in for that vault; the connection an
 // AI holds on the one address can't change what it is told. HTTP and MCP only, the same file for every door.
 import { describe, expect, test } from "bun:test";
-import { accountToken, door, enc, fp, lacks, mcp, safeFetch, sha, shape, token } from "./_door.ts";
+import { accountSession, accountToken, door, enc, fp, lacks, mcp, safeFetch, sha, shape, token } from "./_door.ts";
 
 const d = door();
 const is091 = d.release === "0.9.1";
-const accountMcp = () => `${d.issuer}/account/mcp`;
+const accountMcp = () => d.accountMcp;
 const tokens = (x: string) => Math.ceil(x.length / 4);
 const instructionsOf = (c: Awaited<ReturnType<typeof mcp>>): string => (c.client as any).getInstructions?.() ?? "";
 /** The brief with this run's vault names taken out, so two doors' words can be compared. */
@@ -67,7 +67,9 @@ describe.skipIf(!is091 || lacks("account-door-key"))("several vaults: what an AI
         fp("several/list.row", shape({ level: row(main).level, main: row(main).main, shared: row(main).shared, for: row(main).for }));
 
         // create-vault says the rule before anything else (a connection that may create sees it; this key may not)
-        const owner = await mcp("admin", { url: accountMcp(), bearer: await accountToken() }).catch(() => null);
+        const owner = !lacks("oauth-approval") || !lacks("account-door-account-credential")
+          ? await accountSession({ levels: { [main]: "admin" } }).catch(() => null)
+          : null;
         if (owner) {
           try {
             const create = (await owner.tools()).find((t) => t.name === "create-vault");

@@ -1,4 +1,4 @@
-// One multi-vault door (ROADMAP 0.9.1, T-446): the account door (`/account/mcp`) with a key that covers several
+// One multi-vault door (ROADMAP 0.9.1, T-446): the account door (`door().accountMcp`) with a key that covers several
 // vaults, each at its own level. The owner mints the key by name at `/account/keys` with `vaults: {<vault>: level}`;
 // the key opens the account door and no vault directly. Through the door it reads where it may read, writes only
 // where it may write (the hop to each vault carries that vault's level, never the owner's), must name the vault on a
@@ -9,7 +9,7 @@ import { accountToken, door, fp, lacks, mcp, rest, runId, safeFetch, vaultUrl } 
 
 const d = door();
 const is091 = d.release === "0.9.1";
-const accountMcp = () => `${d.issuer}/account/mcp`;
+const accountMcp = () => d.accountMcp;
 const bearer = async () => ({ authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" });
 const tokens = (x: unknown) => Math.ceil((typeof x === "string" ? x : JSON.stringify(x)).length / 4);
 // What the model reads of a tool list: not the tools' MCP annotations or display title, which are for the client (mcp/budget).

@@ -147,6 +147,10 @@ describe("deliberate.json schema validation and review_by expiry", () => {
     expect(ids.has("multi-vault-door")).toBe(false);
     expect(entries.find((e) => e.id === "account-door-key")?.status).toBe("drift");
     expect(entries.find((e) => e.id === "account-door-account-credential")?.status).toBe("deliberate");
+    expect(entries.find((e) => e.id === "account-door-account-credential")?.keys).toEqual([
+      "has/account-door-account-credential",
+      "account-door/account-credential",
+    ]);
     expect(entries.find((e) => e.id === "share-a-vault")?.status).toBe("deliberate");
 
     const probes = new Set<string>(PROBE_IDS);

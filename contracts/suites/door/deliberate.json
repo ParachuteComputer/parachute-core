@@ -136,6 +136,8 @@
         "mcp/admin.tool.manage-token.*",
         "mcp/admin.tool.manage-keys.*",
         "mcp/admin.tool-count",
+        "account-door/admin.tool.manage-token.*",
+        "account-door/admin.tool.manage-keys.*",
         "annotations/destructive.tools"
       ],
       "between": [
@@ -227,7 +229,15 @@
         "connect/admin-scope",
         "connect/admin-scope.as-drawn",
         "connect/revoke.*",
-        "writers/*"
+        "writers/*",
+        "annotations/account.*",
+        "refusals/account.*",
+        "account-door/tools.*",
+        "account-door/read.*",
+        "account-door/write.*",
+        "account-door/admin.*",
+        "account-door/refusal.*",
+        "account-door/connect.*"
       ],
       "between": [
         "box",
@@ -240,7 +250,7 @@
       "review_by": "2027-03-01",
       "owner": "T-430 (the personal door): a browser sign-in for an owner who holds only a key",
       "why": "On a personal door the owner signs in with a Nostr key at `POST /account/token` and nowhere else, so there is no browser session to approve an app on the consent screen. A consumer AI app that connects by OAuth (Claude's connectors, any app that follows the MCP sign-in) can't be approved there; apps use a named key from `/account/keys` instead. Discovery and registration answer as on a box.",
-      "note": "Covers every fact the approval contracts record, because none of them can run on a personal door today. When the personal door gains a browser sign-in, delete this entry rather than narrowing it: each of those facts must then be equal or named on its own."
+      "note": "Covers every fact the approval contracts record, because none of them can run on a personal door today. The account-door facts (`account-door/*`, `annotations/account.*`, `refusals/account.*`) are here because their session (`accountSession`) needs OAuth approval or a multi-vault key, and a personal door has neither (account-door-key); if it gains the key first, move those facts out of this entry. When the personal door gains a browser sign-in, delete this entry rather than narrowing it: each of those facts must then be equal or named on its own."
     },
     {
       "id": "sign-in-keys-on-the-account-door",
@@ -347,8 +357,7 @@
       "id": "account-door-account-credential",
       "keys": [
         "has/account-door-account-credential",
-        "annotations/account.*",
-        "refusals/account.*"
+        "account-door/account-credential"
       ],
       "between": [
         "box",
@@ -365,12 +374,13 @@
       "status": "deliberate",
       "decided": "Aaron, 2026-12-11",
       "owner": "cloud's account door auth (OAuth connection with account:<id>:vaults, not the plain account credential)",
-      "why": "A box's account door (`/account/mcp`) accepts the plain account credential (`POST /account/token`), which annotations.test.ts and refusals.test.ts use to check the account door's tool hints and refusals. A cloud-style account door refuses the plain account credential and takes an OAuth connection with `account:<id>:vaults` instead; parachute-cloud holds its own account door's hints and refusals in workers/identity/test/account-door-hints.test.ts and account-mcp.test.ts."
+      "why": "A box's account door (`<issuer>/account/mcp`) accepts the plain account credential (`POST /account/token`), whereas a cloud-style account door (`<issuer>/mcp`) refuses the plain account credential and takes an OAuth connection (`account:<id>:vaults`) instead. Account-door contracts (`annotations.test.ts`, `refusals.test.ts`, `account-door.test.ts`) use `accountSession(...)` (OAuth approval, or a multi-vault key) so they run on every door that has either; only this dedicated fact tracks plain account credential acceptance."
     },
     {
       "id": "share-a-vault",
       "keys": [
-        "has/share-a-vault"
+        "has/share-a-vault",
+        "account-door/sharing.*"
       ],
       "between": [
         "box",

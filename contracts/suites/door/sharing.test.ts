@@ -8,7 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { accountToken, door, enc, lacks, nostrAuth, safeFetch } from "./_door.ts";
 
 const d = door();
-const accountMcp = () => `${d.issuer}/account/mcp`;
+const accountMcp = () => d.accountMcp;
 const newKey = () => randomBytes(32).toString("hex");
 
 /** One account-door tool, signed by `secret` (NIP-98): `{ok, body}` where body is the tool's answer or its words. */

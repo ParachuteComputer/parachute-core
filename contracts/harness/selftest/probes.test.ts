@@ -41,6 +41,7 @@ const revokedKeys = new Set<string>();
 let lastExportQuery = "";
 let failPath = "";
 let forbidPath = "";
+let accountMcpPaths: string[] = [];
 
 function jsonRpc(id: unknown, result: unknown) {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -105,7 +106,8 @@ const server = Bun.serve({
         return jsonRpc(rpc.id, { tools });
       }
     }
-    if (p === "/account/mcp" && req.method === "POST") {
+    if ((p === "/account/mcp" || p === "/mcp") && req.method === "POST") {
+      accountMcpPaths.push(p);
       const isAcct = auth === "Bearer acct-bearer";
       const isMv = [...mintedKeys.values()].some((k) => k.kind === "mv" && auth === `Bearer ${k.token}`);
       const isNostr = auth.startsWith("Nostr ");
@@ -163,6 +165,7 @@ const baseDoor = (overrides: Partial<Door> = {}): Door => ({
   release: "0.9.1",
   issuer: origin,
   vaultOrigin: origin,
+  accountMcp: `${origin}/account/mcp`,
   app: "https://app.example",
   vault: "v1",
   otherVault: "v2",
@@ -208,6 +211,17 @@ describe("live door probes (_probes.ts)", () => {
     features = { ...ALL_ON, oauthConsent: false };
     const got = await probeDoor(baseDoor());
     expect(got["oauth-approval"]).toBe(false);
+  });
+
+  test("probes use door.accountMcp rather than hardcoding /account/mcp", async () => {
+    features = { ...ALL_ON };
+    accountMcpPaths = [];
+    const got = await probeDoor(baseDoor({ kind: "cloud", label: "cloud-0.9.1", accountMcp: `${origin}/mcp` }));
+    expect(got["account-door-key"]).toBe(true);
+    expect(got["account-door-account-credential"]).toBe(true);
+    expect(got["share-a-vault"]).toBe(true);
+    expect(accountMcpPaths.length).toBeGreaterThan(0);
+    expect(accountMcpPaths.every((p) => p === "/mcp")).toBe(true);
   });
 });
 

@@ -1,3 +1,278 @@
+{"key":"account-door/account-credential","value":"accepted"}
+{"key":"account-door/admin.capabilities","value":["tools"]}
+{"key":"account-door/admin.instructions.sections","value":["intro","vault-list","write-rule","new-vault-rule","data-rule","skills-and-docs","shape"]}
+{"key":"account-door/admin.server.name","value":"parachute-account"}
+{"key":"account-door/admin.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
+{"key":"account-door/admin.tool.attachment-url.present","value":true}
+{"key":"account-door/admin.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
+{"key":"account-door/admin.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/admin.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
+{"key":"account-door/admin.tool.create-note.present","value":true}
+{"key":"account-door/admin.tool.create-note.schema","value":"8517a2512ced63e3"}
+{"key":"account-door/admin.tool.create-note.words","value":"41afe0fc9277e180"}
+{"key":"account-door/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
+{"key":"account-door/admin.tool.create-record.present","value":true}
+{"key":"account-door/admin.tool.create-record.schema","value":"96887e6fe5660f54"}
+{"key":"account-door/admin.tool.create-record.words","value":"38d742c4f4926650"}
+{"key":"account-door/admin.tool.create-vault.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create vault"}}
+{"key":"account-door/admin.tool.create-vault.present","value":true}
+{"key":"account-door/admin.tool.create-vault.schema","value":"ea039b329655502d"}
+{"key":"account-door/admin.tool.create-vault.words","value":"e8e53bb3ff8a81fe"}
+{"key":"account-door/admin.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
+{"key":"account-door/admin.tool.delete-note.present","value":true}
+{"key":"account-door/admin.tool.delete-note.schema","value":"486d201ac2d97af5"}
+{"key":"account-door/admin.tool.delete-note.words","value":"2413c995a101e2aa"}
+{"key":"account-door/admin.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete record"}}
+{"key":"account-door/admin.tool.delete-record.present","value":true}
+{"key":"account-door/admin.tool.delete-record.schema","value":"486d201ac2d97af5"}
+{"key":"account-door/admin.tool.delete-record.words","value":"0c9ad5a1f72c5345"}
+{"key":"account-door/admin.tool.delete-tag.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete tag (deprecated)"}}
+{"key":"account-door/admin.tool.delete-tag.present","value":true}
+{"key":"account-door/admin.tool.delete-tag.schema","value":"67e43c5908505f89"}
+{"key":"account-door/admin.tool.delete-tag.words","value":"e41c936afc6cc259"}
+{"key":"account-door/admin.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
+{"key":"account-door/admin.tool.docs.present","value":true}
+{"key":"account-door/admin.tool.docs.schema","value":"7e3411fe7a464e23"}
+{"key":"account-door/admin.tool.docs.words","value":"022b104bab7ee852"}
+{"key":"account-door/admin.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
+{"key":"account-door/admin.tool.doctor.present","value":true}
+{"key":"account-door/admin.tool.doctor.schema","value":"d7d2e2576304677b"}
+{"key":"account-door/admin.tool.doctor.words","value":"89fd6195eba3e677"}
+{"key":"account-door/admin.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Find link path (deprecated)"}}
+{"key":"account-door/admin.tool.find-path.present","value":true}
+{"key":"account-door/admin.tool.find-path.schema","value":"2a82feba1a58a9b0"}
+{"key":"account-door/admin.tool.find-path.words","value":"955bc40e10e0dd8d"}
+{"key":"account-door/admin.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
+{"key":"account-door/admin.tool.list-tags.present","value":true}
+{"key":"account-door/admin.tool.list-tags.schema","value":"d5a2c0dc2489f599"}
+{"key":"account-door/admin.tool.list-tags.words","value":"1cbc254a61400d75"}
+{"key":"account-door/admin.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
+{"key":"account-door/admin.tool.list-types.present","value":true}
+{"key":"account-door/admin.tool.list-types.schema","value":"30c7c7d1262fa6dc"}
+{"key":"account-door/admin.tool.list-types.words","value":"2f0478b6e1dc8afc"}
+{"key":"account-door/admin.tool.list-vaults.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List vaults"}}
+{"key":"account-door/admin.tool.list-vaults.present","value":true}
+{"key":"account-door/admin.tool.list-vaults.schema","value":"32062bdb9024160d"}
+{"key":"account-door/admin.tool.list-vaults.words","value":"07fdd6c3f1151f7f"}
+{"key":"account-door/admin.tool.manage-keys.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage keys"}}
+{"key":"account-door/admin.tool.manage-keys.present","value":true}
+{"key":"account-door/admin.tool.manage-keys.schema","value":"8f6acc3189ab587b"}
+{"key":"account-door/admin.tool.manage-keys.words","value":"7c5d6f11455938a8"}
+{"key":"account-door/admin.tool.manage-token.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage tokens (deprecated)"}}
+{"key":"account-door/admin.tool.manage-token.present","value":true}
+{"key":"account-door/admin.tool.manage-token.schema","value":"8f6acc3189ab587b"}
+{"key":"account-door/admin.tool.manage-token.words","value":"fd0e248ccb987768"}
+{"key":"account-door/admin.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage types"}}
+{"key":"account-door/admin.tool.manage-types.present","value":true}
+{"key":"account-door/admin.tool.manage-types.schema","value":"8c312970e66c9cef"}
+{"key":"account-door/admin.tool.manage-types.words","value":"d37151b3414aa56f"}
+{"key":"account-door/admin.tool.merge-tags.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Merge tags (deprecated)"}}
+{"key":"account-door/admin.tool.merge-tags.present","value":true}
+{"key":"account-door/admin.tool.merge-tags.schema","value":"9e42db062841b40a"}
+{"key":"account-door/admin.tool.merge-tags.words","value":"429334bfb520211c"}
+{"key":"account-door/admin.tool.prune-schema.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Prune schema (deprecated)"}}
+{"key":"account-door/admin.tool.prune-schema.present","value":true}
+{"key":"account-door/admin.tool.prune-schema.schema","value":"64bbce04c78e83e5"}
+{"key":"account-door/admin.tool.prune-schema.words","value":"0cec33d777cda665"}
+{"key":"account-door/admin.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
+{"key":"account-door/admin.tool.query-notes.present","value":true}
+{"key":"account-door/admin.tool.query-notes.schema","value":"456db22f6b732690"}
+{"key":"account-door/admin.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"account-door/admin.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
+{"key":"account-door/admin.tool.query-records.present","value":true}
+{"key":"account-door/admin.tool.query-records.schema","value":"855e5bfb5dfc849a"}
+{"key":"account-door/admin.tool.query-records.words","value":"fc489d3fbe72459a"}
+{"key":"account-door/admin.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
+{"key":"account-door/admin.tool.read-attachment.present","value":true}
+{"key":"account-door/admin.tool.read-attachment.schema","value":"69cda45f9f95a31f"}
+{"key":"account-door/admin.tool.read-attachment.words","value":"aa81e6619cab6e33"}
+{"key":"account-door/admin.tool.rename-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Rename tag (deprecated)"}}
+{"key":"account-door/admin.tool.rename-tag.present","value":true}
+{"key":"account-door/admin.tool.rename-tag.schema","value":"555e9408c729c419"}
+{"key":"account-door/admin.tool.rename-tag.words","value":"af56666801381b61"}
+{"key":"account-door/admin.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
+{"key":"account-door/admin.tool.request-attachment-download.present","value":true}
+{"key":"account-door/admin.tool.request-attachment-download.schema","value":"c252fd4479bb2705"}
+{"key":"account-door/admin.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
+{"key":"account-door/admin.tool.request-attachment-upload.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Request attachment upload URL (deprecated)"}}
+{"key":"account-door/admin.tool.request-attachment-upload.present","value":true}
+{"key":"account-door/admin.tool.request-attachment-upload.schema","value":"efecf7d7fbb717e4"}
+{"key":"account-door/admin.tool.request-attachment-upload.words","value":"25fd34ae86ee8b1a"}
+{"key":"account-door/admin.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
+{"key":"account-door/admin.tool.update-note.present","value":true}
+{"key":"account-door/admin.tool.update-note.schema","value":"fa7b3b46c233fb2f"}
+{"key":"account-door/admin.tool.update-note.words","value":"bc8746fbb9ec0ee7"}
+{"key":"account-door/admin.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update record"}}
+{"key":"account-door/admin.tool.update-record.present","value":true}
+{"key":"account-door/admin.tool.update-record.schema","value":"866bae436e388fd0"}
+{"key":"account-door/admin.tool.update-record.words","value":"31bb55d526eddd8a"}
+{"key":"account-door/admin.tool.update-tag.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update tag (deprecated)"}}
+{"key":"account-door/admin.tool.update-tag.present","value":true}
+{"key":"account-door/admin.tool.update-tag.schema","value":"137b084ea8d36a0e"}
+{"key":"account-door/admin.tool.update-tag.words","value":"a8f98f0ec27ac93c"}
+{"key":"account-door/admin.tool.update-vault.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Update vault"}}
+{"key":"account-door/admin.tool.update-vault.present","value":true}
+{"key":"account-door/admin.tool.update-vault.schema","value":"88f4cf095fce6f89"}
+{"key":"account-door/admin.tool.update-vault.words","value":"8f3952f785241898"}
+{"key":"account-door/admin.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
+{"key":"account-door/admin.tool.vault-info.present","value":true}
+{"key":"account-door/admin.tool.vault-info.schema","value":"ca7c2c5d2d814fa5"}
+{"key":"account-door/admin.tool.vault-info.words","value":"c54c645e22aebb49"}
+{"key":"account-door/connect.server.name","value":"parachute-account"}
+{"key":"account-door/connect.write.landed","value":true}
+{"key":"account-door/discovery.ok","value":true}
+{"key":"account-door/protected-resource.authorization_servers","value":["string"]}
+{"key":"account-door/protected-resource.bearer_methods_supported","value":["string"]}
+{"key":"account-door/protected-resource.keys","value":["authorization_servers","bearer_methods_supported","resource","resource_documentation","scopes_supported"]}
+{"key":"account-door/protected-resource.resource","value":"string"}
+{"key":"account-door/protected-resource.resource_documentation","value":"string"}
+{"key":"account-door/protected-resource.scopes","value":["account:vaults"]}
+{"key":"account-door/protected-resource.scopes_supported","value":["string"]}
+{"key":"account-door/read.capabilities","value":["tools"]}
+{"key":"account-door/read.instructions.hash","value":"c231f893283c22d0"}
+{"key":"account-door/read.instructions.sections","value":["intro","read-only","data-rule","skills-and-docs"]}
+{"key":"account-door/read.server.name","value":"parachute-account"}
+{"key":"account-door/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Attachment upload/download URL"}}
+{"key":"account-door/read.tool.attachment-url.present","value":true}
+{"key":"account-door/read.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
+{"key":"account-door/read.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
+{"key":"account-door/read.tool.docs.present","value":true}
+{"key":"account-door/read.tool.docs.schema","value":"7e3411fe7a464e23"}
+{"key":"account-door/read.tool.docs.words","value":"022b104bab7ee852"}
+{"key":"account-door/read.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
+{"key":"account-door/read.tool.doctor.present","value":true}
+{"key":"account-door/read.tool.doctor.schema","value":"d7d2e2576304677b"}
+{"key":"account-door/read.tool.doctor.words","value":"89fd6195eba3e677"}
+{"key":"account-door/read.tool.find-path.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Find link path (deprecated)"}}
+{"key":"account-door/read.tool.find-path.present","value":true}
+{"key":"account-door/read.tool.find-path.schema","value":"2a82feba1a58a9b0"}
+{"key":"account-door/read.tool.find-path.words","value":"955bc40e10e0dd8d"}
+{"key":"account-door/read.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
+{"key":"account-door/read.tool.list-tags.present","value":true}
+{"key":"account-door/read.tool.list-tags.schema","value":"d5a2c0dc2489f599"}
+{"key":"account-door/read.tool.list-tags.words","value":"1cbc254a61400d75"}
+{"key":"account-door/read.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
+{"key":"account-door/read.tool.list-types.present","value":true}
+{"key":"account-door/read.tool.list-types.schema","value":"30c7c7d1262fa6dc"}
+{"key":"account-door/read.tool.list-types.words","value":"2f0478b6e1dc8afc"}
+{"key":"account-door/read.tool.list-vaults.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List vaults"}}
+{"key":"account-door/read.tool.list-vaults.present","value":true}
+{"key":"account-door/read.tool.list-vaults.schema","value":"32062bdb9024160d"}
+{"key":"account-door/read.tool.list-vaults.words","value":"07fdd6c3f1151f7f"}
+{"key":"account-door/read.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
+{"key":"account-door/read.tool.query-notes.present","value":true}
+{"key":"account-door/read.tool.query-notes.schema","value":"456db22f6b732690"}
+{"key":"account-door/read.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"account-door/read.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
+{"key":"account-door/read.tool.query-records.present","value":true}
+{"key":"account-door/read.tool.query-records.schema","value":"855e5bfb5dfc849a"}
+{"key":"account-door/read.tool.query-records.words","value":"fc489d3fbe72459a"}
+{"key":"account-door/read.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
+{"key":"account-door/read.tool.read-attachment.present","value":true}
+{"key":"account-door/read.tool.read-attachment.schema","value":"69cda45f9f95a31f"}
+{"key":"account-door/read.tool.read-attachment.words","value":"aa81e6619cab6e33"}
+{"key":"account-door/read.tool.request-attachment-download.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Request attachment download URL (deprecated)"}}
+{"key":"account-door/read.tool.request-attachment-download.present","value":true}
+{"key":"account-door/read.tool.request-attachment-download.schema","value":"c252fd4479bb2705"}
+{"key":"account-door/read.tool.request-attachment-download.words","value":"989eea776bc0fac1"}
+{"key":"account-door/read.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
+{"key":"account-door/read.tool.vault-info.present","value":true}
+{"key":"account-door/read.tool.vault-info.schema","value":"ca7c2c5d2d814fa5"}
+{"key":"account-door/read.tool.vault-info.words","value":"c54c645e22aebb49"}
+{"key":"account-door/refusal.missing-vault","value":{"isError":true,"keys":["docs","error_type","message","vaults"],"type":"invalid_vault"}}
+{"key":"account-door/refusal.read-calls-write","value":{"isError":true,"keys":["docs","error_type","message","tool"],"type":"unknown_tool"}}
+{"key":"account-door/refusal.uncovered-vault.read","value":{"isError":true,"keys":["docs","error_type","message","vaults"],"type":"vault_not_covered"}}
+{"key":"account-door/refusal.uncovered-vault.write","value":{"isError":true,"keys":["docs","error_type","message","vaults"],"type":"vault_not_covered"}}
+{"key":"account-door/refusal.unknown-tool","value":{"isError":true,"keys":["docs","error_type","message","tool"],"type":"unknown_tool"}}
+{"key":"account-door/sharing.tool.grant-access.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Grant vault access"}}
+{"key":"account-door/sharing.tool.grant-access.present","value":true}
+{"key":"account-door/sharing.tool.grant-access.schema","value":"e696fbb8131c9103"}
+{"key":"account-door/sharing.tool.grant-access.words","value":"27065d8445d6dc93"}
+{"key":"account-door/sharing.tool.list-access.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List vault access"}}
+{"key":"account-door/sharing.tool.list-access.present","value":true}
+{"key":"account-door/sharing.tool.list-access.schema","value":"b94d54a5315d4f8b"}
+{"key":"account-door/sharing.tool.list-access.words","value":"24c13da4875a08e6"}
+{"key":"account-door/sharing.tool.revoke-access.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Revoke vault access"}}
+{"key":"account-door/sharing.tool.revoke-access.present","value":true}
+{"key":"account-door/sharing.tool.revoke-access.schema","value":"91d0760d7801e1bd"}
+{"key":"account-door/sharing.tool.revoke-access.words","value":"c6470fbbfc794431"}
+{"key":"account-door/sharing.tools","value":["grant-access","list-access","revoke-access"]}
+{"key":"account-door/tools.admin","value":["attachment-url","create-note","create-record","create-vault","delete-note","delete-record","delete-tag","docs","doctor","find-path","list-tags","list-types","list-vaults","manage-types","merge-tags","prune-schema","query-notes","query-records","read-attachment","rename-tag","request-attachment-download","request-attachment-upload","update-note","update-record","update-tag","update-vault","vault-info"]}
+{"key":"account-door/tools.read","value":["attachment-url","docs","doctor","find-path","list-tags","list-types","list-vaults","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
+{"key":"account-door/tools.write","value":["attachment-url","create-note","create-record","delete-note","delete-record","docs","doctor","list-tags","list-types","list-vaults","manage-types","query-notes","query-records","read-attachment","update-note","update-record","vault-info"]}
+{"key":"account-door/write.capabilities","value":["tools"]}
+{"key":"account-door/write.instructions.hash","value":"6b4939da08ba2e5a"}
+{"key":"account-door/write.instructions.sections","value":["intro","write-rule","data-rule","skills-and-docs","shape"]}
+{"key":"account-door/write.server.name","value":"parachute-account"}
+{"key":"account-door/write.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
+{"key":"account-door/write.tool.attachment-url.present","value":true}
+{"key":"account-door/write.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
+{"key":"account-door/write.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/write.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
+{"key":"account-door/write.tool.create-note.present","value":true}
+{"key":"account-door/write.tool.create-note.schema","value":"8517a2512ced63e3"}
+{"key":"account-door/write.tool.create-note.words","value":"41afe0fc9277e180"}
+{"key":"account-door/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
+{"key":"account-door/write.tool.create-record.present","value":true}
+{"key":"account-door/write.tool.create-record.schema","value":"96887e6fe5660f54"}
+{"key":"account-door/write.tool.create-record.words","value":"38d742c4f4926650"}
+{"key":"account-door/write.tool.delete-note.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete note (deprecated)"}}
+{"key":"account-door/write.tool.delete-note.present","value":true}
+{"key":"account-door/write.tool.delete-note.schema","value":"486d201ac2d97af5"}
+{"key":"account-door/write.tool.delete-note.words","value":"2413c995a101e2aa"}
+{"key":"account-door/write.tool.delete-record.hints","value":{"destructiveHint":true,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":false,"title":"Delete record"}}
+{"key":"account-door/write.tool.delete-record.present","value":true}
+{"key":"account-door/write.tool.delete-record.schema","value":"486d201ac2d97af5"}
+{"key":"account-door/write.tool.delete-record.words","value":"0c9ad5a1f72c5345"}
+{"key":"account-door/write.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
+{"key":"account-door/write.tool.docs.present","value":true}
+{"key":"account-door/write.tool.docs.schema","value":"7e3411fe7a464e23"}
+{"key":"account-door/write.tool.docs.words","value":"022b104bab7ee852"}
+{"key":"account-door/write.tool.doctor.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check vault health"}}
+{"key":"account-door/write.tool.doctor.present","value":true}
+{"key":"account-door/write.tool.doctor.schema","value":"d7d2e2576304677b"}
+{"key":"account-door/write.tool.doctor.words","value":"89fd6195eba3e677"}
+{"key":"account-door/write.tool.list-tags.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List tags (deprecated)"}}
+{"key":"account-door/write.tool.list-tags.present","value":true}
+{"key":"account-door/write.tool.list-tags.schema","value":"d5a2c0dc2489f599"}
+{"key":"account-door/write.tool.list-tags.words","value":"1cbc254a61400d75"}
+{"key":"account-door/write.tool.list-types.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List types"}}
+{"key":"account-door/write.tool.list-types.present","value":true}
+{"key":"account-door/write.tool.list-types.schema","value":"30c7c7d1262fa6dc"}
+{"key":"account-door/write.tool.list-types.words","value":"2f0478b6e1dc8afc"}
+{"key":"account-door/write.tool.list-vaults.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"List vaults"}}
+{"key":"account-door/write.tool.list-vaults.present","value":true}
+{"key":"account-door/write.tool.list-vaults.schema","value":"32062bdb9024160d"}
+{"key":"account-door/write.tool.list-vaults.words","value":"07fdd6c3f1151f7f"}
+{"key":"account-door/write.tool.manage-types.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Manage types"}}
+{"key":"account-door/write.tool.manage-types.present","value":true}
+{"key":"account-door/write.tool.manage-types.schema","value":"8c312970e66c9cef"}
+{"key":"account-door/write.tool.manage-types.words","value":"d37151b3414aa56f"}
+{"key":"account-door/write.tool.query-notes.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query notes (deprecated)"}}
+{"key":"account-door/write.tool.query-notes.present","value":true}
+{"key":"account-door/write.tool.query-notes.schema","value":"456db22f6b732690"}
+{"key":"account-door/write.tool.query-notes.words","value":"687b3e5be048ab1b"}
+{"key":"account-door/write.tool.query-records.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Query records"}}
+{"key":"account-door/write.tool.query-records.present","value":true}
+{"key":"account-door/write.tool.query-records.schema","value":"855e5bfb5dfc849a"}
+{"key":"account-door/write.tool.query-records.words","value":"fc489d3fbe72459a"}
+{"key":"account-door/write.tool.read-attachment.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read attachment"}}
+{"key":"account-door/write.tool.read-attachment.present","value":true}
+{"key":"account-door/write.tool.read-attachment.schema","value":"69cda45f9f95a31f"}
+{"key":"account-door/write.tool.read-attachment.words","value":"aa81e6619cab6e33"}
+{"key":"account-door/write.tool.update-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update note (deprecated)"}}
+{"key":"account-door/write.tool.update-note.present","value":true}
+{"key":"account-door/write.tool.update-note.schema","value":"fa7b3b46c233fb2f"}
+{"key":"account-door/write.tool.update-note.words","value":"bc8746fbb9ec0ee7"}
+{"key":"account-door/write.tool.update-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Update record"}}
+{"key":"account-door/write.tool.update-record.present","value":true}
+{"key":"account-door/write.tool.update-record.schema","value":"866bae436e388fd0"}
+{"key":"account-door/write.tool.update-record.words","value":"31bb55d526eddd8a"}
+{"key":"account-door/write.tool.vault-info.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Vault info"}}
+{"key":"account-door/write.tool.vault-info.present","value":true}
+{"key":"account-door/write.tool.vault-info.schema","value":"ca7c2c5d2d814fa5"}
+{"key":"account-door/write.tool.vault-info.words","value":"c54c645e22aebb49"}
 {"key":"account/refusal.foreign-scope","value":{"error":"invalid_scope","status":400}}
 {"key":"account/refusal.no-credential","value":{"error":"invalid_token","status":401}}
 {"key":"account/refusal.unknown-vault","value":{"error":"vault_not_found","status":404}}
@@ -26,7 +301,7 @@
 {"key":"account/vaults.item.url","value":"string"}
 {"key":"account/vaults.item.version","value":"string"}
 {"key":"account/vaults.reply.envelope","value":["vaults"]}
-{"key":"annotations/account.read-only.tools","value":["docs","doctor","find-path","list-access","list-tags","list-types","list-vaults","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
+{"key":"annotations/account.read-only.tools","value":["docs","doctor","list-tags","list-types","list-vaults","query-notes","query-records","read-attachment","vault-info"]}
 {"key":"annotations/destructive.tools","value":["add-attachment","create-note","create-record","delete-note","delete-record","delete-tag","manage-keys","manage-token","manage-types","merge-tags","prune-schema","rename-tag","update-note","update-record","update-tag","update-vault"]}
 {"key":"annotations/read-only.tools","value":["attachment-url","docs","doctor","find-path","list-tags","list-types","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
 {"key":"app-links/open-in.shape","value":[{"applet":"string","link":"string"}]}
