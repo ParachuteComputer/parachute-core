@@ -30,7 +30,7 @@
  * default `scribe-http` provider does EXACTLY what today's `callScribe` did,
  * so existing scribe installs keep working unchanged. Phase 2 moves local-ASR
  * backends behind the same interface. See
- * `design/2026-07-03-transcription-provider-seam.md`.
+ * `docs/history/2026-07-03-transcription-provider-seam.md`.
  */
 
 /**

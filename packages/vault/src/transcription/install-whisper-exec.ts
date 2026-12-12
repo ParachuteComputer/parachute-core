@@ -39,7 +39,7 @@ import {
   type BinaryArchCheckResult,
   type CheckBinaryArchOpts,
 } from "./resolve-binary.ts";
-import { defaultSpawnRunner, type SpawnRunner } from "./providers/transcribe-cpp.ts";
+import { defaultSpawnRunner, type SpawnRunner } from "./spawn.ts";
 
 export interface ExecDeps {
   spawn?: SpawnRunner;

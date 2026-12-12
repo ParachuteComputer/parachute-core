@@ -12,7 +12,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildTranscriptionSnapshot, handleTranscriptionGet } from "./transcription-routes.ts";
+import {
+  buildTranscriptionSnapshot,
+  handleTranscriptionGet,
+  handleTranscriptionPut,
+} from "./transcription-routes.ts";
 
 const ORIG = { ...process.env };
 let home: string;
@@ -326,4 +330,25 @@ describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
     expect(stillWrong.restart_required).toBe(false);
     expect(stillWrong.fix_command).toBe("parachute setup transcription");
   });
+});
+
+describe("PUT /.parachute/transcription — removed providers fail cleanly", () => {
+  for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
+    test(`rejects removed provider "${removed}" with 400 naming supported providers`, async () => {
+      const res = await handleTranscriptionPut(
+        new Request("http://localhost/vault/default/.parachute/transcription", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: removed }),
+        }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; field: string; message: string };
+      expect(body.error).toBe("provider removed");
+      expect(body.field).toBe("provider");
+      expect(body.message).toContain(removed);
+      expect(body.message).toContain("whisper-cpp");
+      expect(body.message).toContain("scribe-http");
+    });
+  }
 });

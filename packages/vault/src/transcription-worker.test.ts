@@ -152,12 +152,12 @@ describe("transcription worker", () => {
       transcribe_status: "pending",
     });
 
-    // A fake local provider (stands in for transcribe-cpp). If the worker used
+    // A fake local provider (stands in for whisper-cpp). If the worker used
     // it, the note gets this text; a `fetchImpl` that throws proves scribe-http
     // was NOT called.
     let called = 0;
     const provider = {
-      name: "transcribe-cpp",
+      name: "whisper-cpp",
       available: async () => ({ ok: true }),
       transcribe: async () => {
         called++;
@@ -1819,7 +1819,7 @@ describe("transcription worker: stop with a transcription in flight", () => {
     let started!: () => void;
     const inProvider = new Promise<void>((r) => (started = r));
     const provider = {
-      name: "transcribe-cpp",
+      name: "whisper-cpp",
       available: async () => ({ ok: true }),
       transcribe: async () => {
         started();

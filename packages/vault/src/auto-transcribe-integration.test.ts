@@ -21,26 +21,38 @@ import {
 for (const door of ["rest", "ticket"] as const) {
   for (const mode of ["local", "remote", "missing", "mismatch", "unready", "disabled", "explicit", "non-audio"] as const) {
     test(`${door}: ${mode} automatic worker eligibility`, async () => {
-      const previous = { provider: process.env.TRANSCRIPTION_PROVIDER, url: process.env.SCRIBE_URL, model: process.env.TRANSCRIPTION_MODEL, assets: process.env.ASSETS_DIR };
+      const keys = ["PARACHUTE_HOME", "WHISPER_CPP_BIN_DIR", "TRANSCRIPTION_PROVIDER", "SCRIBE_URL", "TRANSCRIPTION_MODEL", "ASSETS_DIR"] as const;
+      const previous = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
       const oldWorker = getTranscriptionWorker();
       const oldProvider = getTranscriptionWorkerProvider();
+      const tmpHome = mkdtempSync(join(tmpdir(), "auto-worker-home-"));
       const vault = `auto-worker-${crypto.randomUUID()}`;
       const kicks: string[] = [];
       const worker = { stop: async () => {}, tick: async () => 0,
         kick: async (_vault: string, attachment: { id: string }) => { kicks.push(attachment.id); } };
-      writeVaultConfig({ name: vault, api_keys: [], created_at: new Date().toISOString(),
-        auto_transcribe: { enabled: mode !== "disabled" && mode !== "explicit" } });
-      const store = getVaultStore(vault);
-      const unregister = registerTranscriptionHook(defaultHookRegistry, worker, (s) => s === store ? vault : undefined);
+      let unregister: (() => void) | undefined;
       try {
         // Sibling files may set a process-global storage root. These uploads
         // belong only to this unique vault, not that shared test directory.
         delete process.env.ASSETS_DIR;
-        process.env.TRANSCRIPTION_PROVIDER = mode === "remote" ? "scribe-http" : mode === "unready" ? "whisper-cpp" : "transcribe-cpp";
+        process.env.PARACHUTE_HOME = tmpHome;
+        process.env.WHISPER_CPP_BIN_DIR = join(tmpHome, "bin");
+        process.env.TRANSCRIPTION_PROVIDER = mode === "remote" ? "scribe-http" : "whisper-cpp";
+        process.env.TRANSCRIPTION_MODEL = mode === "unready" ? "not-a-real-model" : "whisper-base.en";
+        if (mode !== "unready") {
+          mkdirSync(join(tmpHome, "bin"), { recursive: true });
+          mkdirSync(join(tmpHome, "transcription", "models"), { recursive: true });
+          writeFileSync(join(tmpHome, "bin", "whisper-cli"), "#!/bin/sh\nexit 0\n");
+          writeFileSync(join(tmpHome, "bin", "ffmpeg"), "#!/bin/sh\nexit 0\n");
+          writeFileSync(join(tmpHome, "transcription", "models", findModel("whisper-base.en")!.filename), "model");
+        }
         // A stale URL must never make an absent/mismatched local worker ready.
         if (mode === "local") delete process.env.SCRIBE_URL;
         else process.env.SCRIBE_URL = "http://unused.invalid";
-        if (mode === "unready") process.env.TRANSCRIPTION_MODEL = "not-a-real-model";
+        writeVaultConfig({ name: vault, api_keys: [], created_at: new Date().toISOString(),
+          auto_transcribe: { enabled: mode !== "disabled" && mode !== "explicit" } });
+        const store = getVaultStore(vault);
+        unregister = registerTranscriptionHook(defaultHookRegistry, worker, (s) => s === store ? vault : undefined);
         setTranscriptionWorker(mode === "missing" ? null : worker,
           mode === "mismatch" ? "scribe-http" : process.env.TRANSCRIPTION_PROVIDER);
         const note = await store.createNote("original body", { path: "memo" });
@@ -82,9 +94,10 @@ for (const door of ["rest", "ticket"] as const) {
         await defaultHookRegistry.drain();
         unregister?.();
         setTranscriptionWorker(oldWorker, oldProvider);
-        for (const [key, value] of [["TRANSCRIPTION_PROVIDER", previous.provider], ["SCRIBE_URL", previous.url], ["TRANSCRIPTION_MODEL", previous.model], ["ASSETS_DIR", previous.assets]] as const) {
-          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        for (const key of keys) {
+          if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
         }
+        rmSync(tmpHome, { recursive: true, force: true });
       }
     });
   }

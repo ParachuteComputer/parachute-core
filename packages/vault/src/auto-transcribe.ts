@@ -56,7 +56,7 @@ export function classifyTranscriptionReadiness(): TranscriptionReadiness {
       return { kind: "ready" };
     }
     // The snapshot's binary field describes whisper.cpp tools, not every
-    // provider. Do not use it to claim a Python/transcribe-cpp install exists.
+    // provider. Do not use it to claim another provider is installed.
     const localProvider = snapshot.provider === "whisper-cpp" && snapshot.binary.path
       ? snapshot.provider : null;
     return {
@@ -113,9 +113,6 @@ export function classifyAutoTranscribe(
   return state.ready
     ? { kind: "transcribe" }
     : { kind: "unavailable", localProvider: state.localProvider };
-}
-export function shouldAutoTranscribe(mimeType: string, opts: AutoTranscribeOptions = {}): boolean {
-  return classifyAutoTranscribe(mimeType, opts).kind === "transcribe";
 }
 
 export type AttachmentTranscriptionDecision =

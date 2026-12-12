@@ -61,6 +61,7 @@ import {
   type BinaryArchCheckResult,
 } from "./transcription/resolve-binary.ts";
 import {
+  isRemovedTranscriptionProvider,
   resolveTranscriptionModelId,
   resolveTranscriptionProviderName,
   TRANSCRIPTION_PROVIDERS,
@@ -347,12 +348,15 @@ export async function handleTranscriptionPut(
       typeof body.provider !== "string" ||
       !(TRANSCRIPTION_PROVIDERS as readonly string[]).includes(body.provider)
     ) {
+      const removed = typeof body.provider === "string" && isRemovedTranscriptionProvider(body.provider);
       return Response.json(
         {
-          error: "provider invalid",
+          error: removed ? "provider removed" : "provider invalid",
           error_type: "validation",
           field: "provider",
-          message: `provider must be one of: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
+          message: removed
+            ? `provider "${body.provider}" has been removed. Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`
+            : `provider must be one of: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
         },
         { status: 400 },
       );

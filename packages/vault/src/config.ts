@@ -244,7 +244,7 @@ export interface VaultConfig {
    * Per-vault auto-transcribe override (vault#353 follow-up). When set, this
    * vault's value takes precedence over the server-wide
    * `GlobalConfig.auto_transcribe.enabled`. Resolution at the decision point
-   * (`shouldAutoTranscribe`) is **per-vault → global → true**: a vault that
+   * (`decideAttachmentTranscription`) is **per-vault → global → true**: a vault that
    * sets `enabled` here uses it; a vault that leaves it unset falls back to
    * the global toggle, which itself defaults ON.
    *

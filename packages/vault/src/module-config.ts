@@ -99,7 +99,7 @@ export function buildConfigSchema(): ModuleConfigSchema {
  *
  * `autoTranscribe.enabled` IS per-vault: it reports the value THIS vault will
  * actually use, resolving per-vault override → global default → true (mirrors
- * `shouldAutoTranscribe`). That's a per-vault effective value, not the raw
+ * `decideAttachmentTranscription`). That's a per-vault effective value, not the raw
  * daemon-global toggle — reporting it doesn't leak the global setting (an
  * unset vault simply inherits, which is the per-vault truth).
  */
@@ -112,7 +112,7 @@ export function buildConfigValues(
     autoTranscribe: {
       // Per-vault effective value: this vault's own override wins; otherwise it
       // inherits the server default; otherwise true. Same ladder as
-      // shouldAutoTranscribe, so the admin SPA shows what this vault will do.
+      // decideAttachmentTranscription, so the admin SPA shows what this vault will do.
       enabled:
         vaultConfig.auto_transcribe?.enabled
         ?? globalConfig.auto_transcribe?.enabled

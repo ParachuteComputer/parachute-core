@@ -67,7 +67,7 @@ import {
   TRANSCRIPTION_REPAIR_COMMAND,
   type BinaryArchCheckResult,
 } from "../resolve-binary.ts";
-import { defaultSpawnRunner, type SpawnRunner } from "./transcribe-cpp.ts";
+import { defaultSpawnRunner, type SpawnRunner } from "../spawn.ts";
 
 /** Local CPU inference on long audio can be slow; generous default. */
 const DEFAULT_TIMEOUT_MS = 600_000;
