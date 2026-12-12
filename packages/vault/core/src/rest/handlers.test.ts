@@ -444,4 +444,25 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       expect((await put({ fields: null })).status).toBe(200);
     },
   );
+  // Found by the R4 door run: without a cursor, a scoped list read `limit` rows of the whole vault and then dropped
+  // the ones the key can't see, so a key whose records sat past the first page of others got `[]`, no cursor, no
+  // warning. The cursor path already read on until the page was full (scope gap 2); now this one does too.
+  test("a scoped list without a cursor fills its page with what the key can see, past records it can't", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (let i = 0; i < 230; i++) await store.createNote(`other ${i}`, { path: `Other/${i}`, tags: ["other"] });
+    const mine = [];
+    for (let i = 0; i < 3; i++) mine.push((await store.createNote(`recipe ${i}`, { path: `Recipes/${i}`, tags: ["recipe"] })).id);
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["recipe"], host);
+    const ctx = makeCtx(store, { host, tagScope: { allowed, raw: ["recipe"] } });
+    const list = async (q: string) => {
+      const r = await handleNotes(new Request(`http://localhost/api/notes?${q}`), "", ctx);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as any[]).map((n) => n.id);
+    };
+    expect((await list("limit=100")).sort()).toEqual([...mine].sort());
+    expect(await list("limit=2")).toHaveLength(2);
+    expect((await list("limit=2&offset=2")).length).toBe(1);
+    expect((await list("limit=100&sort=desc")).sort()).toEqual([...mine].sort());
+  });
 });

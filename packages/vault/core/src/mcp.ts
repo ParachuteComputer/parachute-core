@@ -1877,7 +1877,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             results = page.notes;
             nextCursor = page.next_cursor;
           } else {
-            results = await store.queryNotes(queryOpts);
+            // A scoped page holds the first `limit` notes the caller may see (not a page of all notes, filtered after).
+            results = await store.queryNotes(queryOpts, searchVisibility);
             // Truncation-honesty (vault contracts-brief V1.3): no cursor was
             // requested, so `next_cursor` never surfaces as an honest
             // "more may follow" signal — this is that signal. Mirrors the

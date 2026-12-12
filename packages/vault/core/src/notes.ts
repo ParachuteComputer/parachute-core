@@ -2358,6 +2358,35 @@ function queryVisibleNotesPaged(db: Database, opts: QueryOpts, visible: (note: N
  * `updated_at > 0 OR (updated_at = 0 AND id > "")` matches every row
  * with a non-null `updated_at` greater than the unix epoch).
  */
+/**
+ * `queryNotes` for a caller who sees only some records, with no cursor: the page holds the first `limit` records it
+ * may see (after skipping `offset` of them), in the query's own order. Reading `limit` rows of the whole vault and
+ * then dropping the hidden ones gave a narrow key an empty or short page whenever records it can't see came first
+ * (found by the R4 door run); this reads on in batches, as `queryVisibleNotesPaged` does for a cursor.
+ */
+export function queryVisibleNotes(db: Database, opts: QueryOpts, visible: (note: Note) => boolean): Note[] {
+  // A bad limit or offset gets queryNotes' own error, before anything is read.
+  validateLimitOffset(opts);
+  const limit = typeof opts.limit === "number" ? opts.limit : 100; // queryNotes' default
+  let skip = typeof opts.offset === "number" ? opts.offset : 0;
+  const notes: Note[] = [];
+  if (limit === 0) return notes;
+  const batch = Math.max(limit, 200);
+  for (let at = 0; ; at += batch) {
+    const rows = queryNotes(db, { ...opts, limit: batch, offset: at });
+    for (const note of rows) {
+      if (!visible(note)) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      notes.push(note);
+      if (notes.length === limit) return notes;
+    }
+    if (rows.length < batch) return notes;
+  }
+}
+
 export function queryNotesPaged(db: Database, opts: QueryOpts, visible?: (note: Note) => boolean): QueryNotesPage {
   if (visible) return queryVisibleNotesPaged(db, opts, visible);
   // Capture each page row's integer keyset key (vault#586) from the SAME
