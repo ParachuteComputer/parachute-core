@@ -158,6 +158,30 @@ describe("PATCH /api/vault: description is admin, config stays write, tag-scoped
     must(!listed, "a tag-scoped admin session saw update-vault in tools/list");
     must(updateRefused && infoRefused && (await vaultNow()).description === before.description, "a tag-scoped admin session changed the vault description over MCP");
   });
+
+  // T-700 K-8: a tag-scoped key reaches only the tools the engine narrows (deny by default). Dropping indexed-field
+  // columns and making a tag a type act on the whole vault; before K-8 a tag-scoped admin session could do both.
+  test("MCP: a tag-scoped admin session can't prune the schema or make a tag a type, by the 0.9 name or the old one", async () => {
+    const c = await mcp(`${s.vaultViaHub}/mcp`, await scopedAdmin([MINE]));
+    const ran: string[] = [];
+    const reasons: string[] = [];
+    try {
+      for (const [name, args] of [
+        ["manage-types", { action: "prune", apply: true }],
+        ["prune-schema", { apply: true }],
+        ["manage-types", { action: "promote", name: MINE }],
+      ] as const) {
+        const r = await c.refused(name, args);
+        if (r === null) ran.push(`${name} ${JSON.stringify(args)}`);
+        else if (r?.error_type !== "tag_scope_violation") reasons.push(`${name}: ${r?.error_type ?? "no structured refusal"}`);
+      }
+    } finally {
+      await c.close();
+    }
+    must(ran.length === 0, `a tag-scoped admin session ran a whole-vault tool: ${ran.join("; ")}`);
+    // The refusal names its reason, by either name: the same key without a tag scope has these tools.
+    must(reasons.length === 0, `a whole-vault tool was refused for a reason other than the tag scope: ${reasons.join("; ")}`);
+  });
 });
 
 describe("a tag-scoped reader learns nothing about hidden notes from the truncated warning (L3-10 #2)", () => {

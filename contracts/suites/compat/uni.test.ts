@@ -129,8 +129,12 @@ describe("compat/uni: NIP-98 sign-in", () => {
     expect(init.body.result.serverInfo.name).toBe("parachute-account");
     const list = await d.rpc("tools/list");
     const tools = list.body.result.tools.map((t: any) => t.name);
-    for (const t of ["query-notes", "create-note", "update-note", "list-vaults", "request-attachment-upload", "doctor"]) expect(tools).toContain(t);
-    const create = list.body.result.tools.find((t: any) => t.name === "create-note");
+    // Since T-700 K-8 the account door lists no old name (query-notes, create-note, update-note,
+    // request-attachment-upload): it lists the record tools and attachment-url. Hermes still calls the old names by
+    // name, with `vault`, and they still answer (the probes below).
+    for (const t of ["query-records", "create-record", "update-record", "list-vaults", "attachment-url", "doctor"]) expect(tools).toContain(t);
+    for (const t of ["query-notes", "create-note", "update-note", "request-attachment-upload"]) expect(tools).not.toContain(t);
+    const create = list.body.result.tools.find((t: any) => t.name === "create-record");
     expect(Object.keys(create.inputSchema.properties)).toContain("vault"); // the `vault` selector every call carries
   });
 

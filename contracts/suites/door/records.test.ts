@@ -13,7 +13,10 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const tools = await c.tools();
       const names = tools.map((t) => t.name);
       for (const t of ["query-records", "create-record", "update-record", "delete-record", "list-types"]) expect(names).toContain(t);
+      // The note tools stay listed while Prism's agent allowlists name them (T-700 K-8); the other old names 1.0 removes
+      // are not listed, and still answer.
       for (const t of ["query-notes", "create-note", "update-note", "delete-note", "list-tags"]) expect(names).toContain(t);
+      for (const t of ["update-tag", "rename-tag", "merge-tags", "delete-tag", "prune-schema", "request-attachment-upload", "manage-token"]) expect(names).not.toContain(t);
       const listed = (await c.client.listTools()).tools.map((t) => t.name);
       // The order a model reads them in. A box's own key tools are named apart (deliberate.json).
       fp("records/mcp.order", listed.filter((n) => n !== "manage-keys" && n !== "manage-token"));

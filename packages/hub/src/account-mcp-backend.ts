@@ -62,12 +62,6 @@ export interface ModuleMcpBackend {
 const VAULT_FIELD_REQUIRED = "Vault name";
 const VAULT_FIELD_FAN_OUT = "Vault name; omit for all vaults";
 
-/** The 0.8 names 0.9 lists as aliases until 1.0: vault core/src/mcp-short.ts TOOL_ALIASES (docs-links-parity.test.ts). */
-export const OLD_NAMES: ReadonlySet<string> = new Set([
-  "find-path", "update-tag", "rename-tag", "merge-tags", "delete-tag", "prune-schema",
-  "request-attachment-upload", "request-attachment-download", "manage-token",
-]);
-
 const listCache = new WeakMap<AccountToolContext, Promise<readonly ListedMcpTool[]>>();
 
 export function vaultMcpUrl(vault: AccountVaultMeta): string {
@@ -345,11 +339,11 @@ async function listVaultToolsUncached(ctx: AccountToolContext): Promise<readonly
         // list (contracts door/multivault): an AI stores a file through the vault it was connected to, and Cloud's
         // account door has no attachment tools. A call naming it still reaches the vault, which checks the write verb.
         .filter((t) => t.name !== "add-attachment")
-        // T-592: a write session sees manage-types here as at the vault (Core #230: owner write evolves types). To keep
-        // that list in the same budget, a write session isn't shown the 0.8 names (each has a 0.9 tool that does the
-        // same: find-path is query-records, the request-attachment pair attachment-url); a call naming one still
-        // reaches the vault. A read or admin session's list is as before, aliases and all.
-        .filter((t) => top !== "write" || !OLD_NAMES.has(t.name))
+        // No old name 1.0 removes (T-700 K-8): the vault leaves most out itself (vault core mcp-surface.ts listedTools)
+        // and marks the rest, which it still lists for Prism's per-vault allowlists, "Deprecated" (the line every old
+        // name's description starts with). This door has no such client, and a writer's list keeps its budget. A call
+        // naming one still reaches the vault (account-mcp-http.ts).
+        .filter((t) => !(typeof t.description === "string" && t.description.startsWith("Deprecated")))
         .map((t) => injectVaultSelector(COMPOSED_VERB_RANK[verbForVault(ctx, vault.name)] < topRank ? { ...t, annotations: undefined } : t));
     } catch {
       // Try the next covered vault (highest-verb first). Empty catch continues.

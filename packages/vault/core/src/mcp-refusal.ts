@@ -10,7 +10,8 @@
  * What stays a JSON-RPC error: the protocol's own (bad JSON, an unknown method, a missing session), never a tool's.
  *
  * - `error_type`: the stable word to branch on (the same vocabulary as before: `conflict`, `not_found`, …; a tool the
- *   caller can't see or that doesn't exist is `unknown_tool`; a crash nobody tagged is `internal_error`).
+ *   caller's level doesn't have or that doesn't exist is `unknown_tool`; one outside its tag scope is
+ *   `tag_scope_violation`; a crash nobody tagged is `internal_error`).
  * - `message`: the words for a person, without the `[error_type]` prefix the JSON-RPC message carried.
  * - every other field the refusal had before (`current_updated_at`, `violations`, `hint`, `how_to`, …), unchanged.
  *
@@ -162,7 +163,7 @@ export function refusalOfError(err: unknown): McpRefusal | null {
 const LEVEL_WORDS: Record<"read" | "write" | "admin", string> = {
   read: "This connection can read; tools that write or need admin aren't listed for it.",
   write: "This connection can read and write; tools that need admin aren't listed for it.",
-  admin: "tools/list names every tool this connection has.",
+  admin: "tools/list names this connection's tools (old names it still answers are left off the list).",
 };
 
 /**

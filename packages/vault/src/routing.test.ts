@@ -1016,9 +1016,9 @@ describe("canonical root /mcp — token-derived vault dispatch (U1)", () => {
     const names = (rootList as { result: { tools: { name: string }[] } }).result.tools.map(
       (t) => t.name,
     );
-    expect(names).toContain("query-notes");
-    expect(names).not.toContain("create-note");
-    expect(names).not.toContain("manage-token");
+    expect(names).toContain("query-records");
+    expect(names).not.toContain("create-record");
+    expect(names).not.toContain("manage-keys");
   });
 
   test("a vault-A token ALWAYS lands in A through root /mcp — never another vault's data", async () => {

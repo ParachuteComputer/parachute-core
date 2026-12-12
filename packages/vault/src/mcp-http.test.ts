@@ -223,7 +223,7 @@ describe("handleMcp refusals — end to end (vault#555 fix 6, T-476)", () => {
     expect(body.result.structuredContent).toEqual({
       error_type: "unknown_tool",
       // T-476: the caller's own level, the same words whether the tool exists above it or not at all
-      message: "Unknown tool: nope. tools/list names every tool this connection has.",
+      message: "Unknown tool: nope. tools/list names this connection's tools (old names it still answers are left off the list).",
       tool: "nope",
       docs: docsFor("unknown_tool"),
     });
@@ -239,7 +239,7 @@ describe("unknown_tool says the level that decides what is listed (T-476)", () =
     });
     const auth = { ...fullAuth(), scoped_tags: ["projects"] };
     const body: any = await (await handleMcp(req, toolsWith(() => ({})), "test-server", "v", auth, "")).json();
-    expect(body.result.structuredContent.message).toBe("Unknown tool: nope. tools/list names every tool this connection has.");
+    expect(body.result.structuredContent.message).toBe("Unknown tool: nope. tools/list names this connection's tools (old names it still answers are left off the list).");
   });
 });
 

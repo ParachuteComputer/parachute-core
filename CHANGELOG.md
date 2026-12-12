@@ -6,6 +6,40 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: one MCP tool list, and a tag-scoped key reaches only what is narrowed for it (T-700 K-8; no schema change) [#PR]
+
+- **A tag-scoped key reaches only the MCP tools the engine narrows for it (deny by default).** The tag-scope wrappers
+  moved from the box into the engine (`packages/vault/core/src/mcp-scope.ts`), so Parachute Cloud can share them. Each
+  tool a tag-scoped key may call is named there with how it is narrowed; any other tool, including one added later, is
+  neither listed nor run for such a key: a call to it answers `tag_scope_violation` (a tool above the key's level is still `unknown_tool`). Every tool such a key
+  reached on a box before, and what it reaches now:
+  - unchanged, narrowed by a wrapper: `query-records`/`query-notes`, `create-record`/`create-note`,
+    `update-record`/`update-note`, `delete-record`/`delete-note`, `list-types`/`list-tags`, `find-path`
+    (`query-records {path_between}`), `vault-info`, `doctor` (a deep audit stays refused), and `manage-types`
+    `update`, `rename`, `merge` and `delete` with their old names `update-tag`, `rename-tag`, `merge-tags`, `delete-tag`
+    (only tags inside the key's scope);
+  - unchanged, narrowed by the tool itself (the owning record must be in scope): `read-attachment`, `add-attachment`,
+    `attachment-url` and its old names `request-attachment-upload`, `request-attachment-download`;
+  - unchanged, narrowed by the box: `manage-keys`/`manage-token` (a mint never widens past the key's tags);
+  - unchanged, no vault data: `docs`;
+  - **now refused**: `prune-schema` and `manage-types {action: "prune"}` (drop indexed-field columns across every
+    type) and `manage-types {action: "promote"}` (make a tag a type for the whole vault). A tag-scoped admin key could
+    run all three before; since 0.9.1 such keys are no longer minted, but one minted earlier still could;
+  - already refused, still refused: `update-vault`, `manage-types {action: "migrate"}` and
+    `{action: "merge", kind: "relationship"}`.
+  A key with only a skills pin is not held to this set.
+- **The old tool names leave `tools/list`, and keep working until 1.0.** `update-tag`, `rename-tag`,
+  `merge-tags`, `delete-tag`, `prune-schema`, `request-attachment-upload` and `manage-token` are no longer listed;
+  each still answers a call with its `deprecation` note, and its use is still counted. The seven old names Prism's
+  agent allowlists name (`query-notes`, `create-note`, `update-note`, `delete-note`, `list-tags`, `find-path`,
+  `request-attachment-download`) stay listed on a vault's own door until Prism names the record tools. A writer's list
+  goes from 20 tools to 19 on a vault's door; through the account door no old name is listed (a writer sees 12).
+- **The account door keeps no list of its own.** It passes on the vault's list, less any tool the vault marks
+  `Deprecated`, and sends a call naming a vault to that vault, which runs it or refuses it at the key's level there
+  (an old name, or `add-attachment`, which it doesn't list). A key carrying a tag scope, a skills pin or a grant is
+  refused at the account door (its hop to a vault would carry none).
+- **The account brief says "Each vault is a separate space with its own set of people"**, not "a notebook".
+
 ## Unreleased: a lost vault.db is never made again empty, nor pruned out of the backups (T-700 P0/P1; no schema change) [#PR]
 
 - **A vault whose `vault.db` is gone is served as 503, never as an empty vault.** A registered vault (its `vault.yaml`

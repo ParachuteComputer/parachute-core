@@ -219,36 +219,31 @@ function jwtScope(req: Request): string {
   }
 }
 
+/**
+ * What a vault (T-700 K-8) calls at the minted level: what it lists (its tools, and the old names Prism's allowlists
+ * still name), and the old names it no longer lists but still runs.
+ */
+const PRISM_LISTED_OLD = ["query-notes", "list-tags", "find-path", "request-attachment-download", "create-note", "update-note", "delete-note"];
+
+function callableForMintedScope(scope: string): { listed: string[]; old: string[] } {
+  const verb = scope.includes(":admin") ? "admin" : scope.includes(":write") ? "write" : "read";
+  const read = ["query-records", "list-types", "vault-info", "doctor", "read-attachment", "attachment-url", "query-notes", "list-tags", "find-path", "request-attachment-download"];
+  const write = [...read, "create-record", "update-record", "delete-record", "manage-types", "add-attachment", "create-note", "update-note", "delete-note"];
+  const admin = [...write, "update-vault", "manage-keys"];
+  const oldWrite = ["request-attachment-upload"];
+  const oldAdmin = [...oldWrite, "manage-token", "update-tag", "delete-tag", "rename-tag", "merge-tags", "prune-schema"];
+  return verb === "admin" ? { listed: admin, old: oldAdmin } : verb === "write" ? { listed: write, old: oldWrite } : { listed: read, old: [] };
+}
+
 function toolsForMintedScope(scope: string): Array<{
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
 }> {
-  const verb = scope.includes(":admin") ? "admin" : scope.includes(":write") ? "write" : "read";
-  const read = [
-    "query-records",
-    "query-notes",
-    "list-tags",
-    "find-path",
-    "vault-info",
-    "doctor",
-    "request-attachment-download",
-    "read-attachment",
-  ];
-  const write = [...read, "create-note", "update-note", "delete-note", "manage-types", "request-attachment-upload", "add-attachment"];
-  const admin = [
-    ...write,
-    "manage-token",
-    "update-tag",
-    "delete-tag",
-    "rename-tag",
-    "merge-tags",
-    "prune-schema",
-  ];
-  const names = verb === "admin" ? admin : verb === "write" ? write : read;
-  return names.map((name) => ({
+  return callableForMintedScope(scope).listed.map((name) => ({
     name,
-    description: `${name} (vault MCP)`,
+    // the vault marks an old name it still lists (core mcp-short.ts aliasDescription, mcp-records.ts noteAliasDescription)
+    description: PRISM_LISTED_OLD.includes(name) ? "Deprecated (gone in 1.0): use the record tool." : `${name} (vault MCP)`,
     inputSchema: {
       type: "object",
       properties:
@@ -319,7 +314,14 @@ async function routeVaultMcp(
       if (custom && typeof custom === "object" && "content" in custom) return jsonRpcOk(custom);
       return mcpTextResult(custom);
     }
-    if (rpc.params?.name === "query-notes") return mcpTextResult([]);
+    // As a vault answers (core mcp-surface.ts callableTool): a name it can't call at the minted level is unknown.
+    const name = rpc.params?.name ?? "";
+    const can = callableForMintedScope(call.scope);
+    if (!can.listed.includes(name) && !can.old.includes(name)) {
+      const structuredContent = { error_type: "unknown_tool", message: `Unknown tool: ${name}` };
+      return jsonRpcOk({ isError: true, content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent });
+    }
+    if (name === "query-notes" || name === "query-records") return mcpTextResult([]);
     return mcpTextResult({ ok: true });
   }
   return new Response("not mcp", { status: 404 });
@@ -633,13 +635,13 @@ describe("account MCP — initialize + tools", () => {
       const keyOnly = ["invite-to-vault", "take-back-invite"];
       for (const n of ACCOUNT_MCP_TOOLS.map((t) => t.name).filter((n) => !keyOnly.includes(n))) expect(names).toContain(n);
       for (const n of keyOnly) expect(names).not.toContain(n);
-      expect(names).toContain("query-notes");
-      expect(names).toContain("create-note");
-      expect(names).toContain("delete-note");
-      expect(names).toContain("list-tags");
-      expect(names).toContain("manage-token");
+      expect(names).toContain("query-records");
+      expect(names).toContain("create-record");
+      expect(names).toContain("delete-record");
+      expect(names).toContain("list-types");
+      expect(names).toContain("manage-keys");
       expect(names[0]).toBe("list-vaults");
-      const qn = listBody.result.tools.find((t) => t.name === "query-notes");
+      const qn = listBody.result.tools.find((t) => t.name === "query-records");
       expect(qn?.inputSchema?.properties).toHaveProperty("vault");
       expect(qn?.inputSchema?.required ?? []).not.toContain("vault");
       // T-476: the vault lists add-attachment; this door doesn't (a file goes through the vault the AI connected to).
@@ -650,20 +652,20 @@ describe("account MCP — initialize + tools", () => {
       const writeNames = ((await writeListed.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
       expect(writeNames).toContain("manage-types");
       expect(writeNames).not.toContain("add-attachment");
-      // ...and, for the budget, not the 0.8 names an admin or read session still sees (find-path, request-attachment-*)
+      // T-700 K-8: no session's list here carries an old name: the vault leaves most out (its listedTools), and the
+      // hub drops the ones it still lists for Prism, which it marks "Deprecated".
       const readToken = await bearer(h, ["account:self:vaults:personal:read"]);
       const readListed = await handleAccountMcp(bearerReq(readToken, rpc("tools/list")), mcpDeps(h));
       const readNames = ((await readListed.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
-      for (const n of ["find-path", "request-attachment-upload", "request-attachment-download"]) {
+      for (const n of ["request-attachment-upload", "manage-token", "prune-schema", "update-tag", "merge-tags", ...PRISM_LISTED_OLD]) {
         expect(writeNames).not.toContain(n);
-        expect(names).toContain(n);
+        expect(names).not.toContain(n);
+        expect(readNames).not.toContain(n);
       }
-      expect(readNames).toContain("find-path");
-      expect(readNames).toContain("request-attachment-download");
       // The catalog caveat is said once, on list-vaults, not on every proxied tool (the writer-list budget).
       expect(listBody.result.tools.find((t) => t.name === "list-vaults")?.description).toMatch(/Catalog caveat/);
       expect(qn?.description).not.toMatch(/Catalog caveat/);
-      const del = listBody.result.tools.find((t) => t.name === "delete-note");
+      const del = listBody.result.tools.find((t) => t.name === "delete-record");
       expect(del?.inputSchema?.required).toContain("vault");
     } finally {
       h.cleanup();
@@ -1197,7 +1199,7 @@ describe("account MCP — query-notes", () => {
           }>;
         };
       };
-      const qn = listBody.result.tools.find((t) => t.name === "query-notes");
+      const qn = listBody.result.tools.find((t) => t.name === "query-records");
       expect(qn?.inputSchema?.properties).toHaveProperty("sort");
       expect(qn?.inputSchema?.properties).toHaveProperty("include_content");
       expect(qn?.inputSchema?.properties).toHaveProperty("order_by");
@@ -1313,7 +1315,9 @@ describe("account MCP — create-note", () => {
       expect(body.result?.isError).toBe(true);
       expect(body.result?.content?.[0]?.text).toMatch(/Unknown tool: create-note/);
       expect((body.result as { structuredContent?: { error_type?: string } } | undefined)?.structuredContent?.error_type).toBe("unknown_tool");
-      expect(methods).toEqual(["tools/list"]);
+      // T-700 K-8: the hub keeps no list of old names; the vault refuses it at the key's level there (read: the stub
+      // vault, like a real one, would run it for a write hop).
+      expect(methods).toEqual(["tools/list", "tools/call"]);
     } finally {
       h.cleanup();
     }
@@ -1342,7 +1346,9 @@ describe("account MCP — create-note", () => {
       expect(body.result?.isError).toBe(true);
       expect(body.result?.content?.[0]?.text).toMatch(/Unknown tool: create-note/);
       expect((body.result as { structuredContent?: { error_type?: string } } | undefined)?.structuredContent?.error_type).toBe("unknown_tool");
-      expect(methods).toEqual(["tools/list"]);
+      // T-700 K-8: the hub keeps no list of old names; the vault refuses it at the key's level there (read: the stub
+      // vault, like a real one, would run it for a write hop).
+      expect(methods).toEqual(["tools/list", "tools/call"]);
     } finally {
       h.cleanup();
     }
@@ -1371,7 +1377,9 @@ describe("account MCP — create-note", () => {
       expect(body.result?.isError).toBe(true);
       expect(body.result?.content?.[0]?.text).toMatch(/Unknown tool: create-note/);
       expect((body.result as { structuredContent?: { error_type?: string } } | undefined)?.structuredContent?.error_type).toBe("unknown_tool");
-      expect(methods).toEqual(["tools/list"]);
+      // T-700 K-8: the hub keeps no list of old names; the vault refuses it at the key's level there (read: the stub
+      // vault, like a real one, would run it for a write hop).
+      expect(methods).toEqual(["tools/list", "tools/call"]);
     } finally {
       h.cleanup();
     }
@@ -1452,7 +1460,8 @@ describe("account MCP — create-note", () => {
         (await listed.json()) as { result: { tools: Array<{ name: string }> } }
       ).result.tools.map((t) => t.name);
       expect(names).toContain("list-vaults");
-      expect(names).toContain("query-notes");
+      expect(names).toContain("query-records");
+      expect(names).not.toContain("create-record");
       expect(names).not.toContain("create-note");
       expect(names).not.toContain("update-note");
       expect(names).not.toContain("grant-access");
@@ -1573,7 +1582,9 @@ describe("account MCP — update-note", () => {
       expect(body.result?.isError).toBe(true);
       expect(body.result?.content?.[0]?.text).toMatch(/Unknown tool: update-note/);
       expect((body.result as { structuredContent?: { error_type?: string } } | undefined)?.structuredContent?.error_type).toBe("unknown_tool");
-      expect(methods).toEqual(["tools/list"]);
+      // T-700 K-8: the hub keeps no list of old names; the vault refuses it at the key's level there (read: the stub
+      // vault, like a real one, would run it for a write hop).
+      expect(methods).toEqual(["tools/list", "tools/call"]);
     } finally {
       h.cleanup();
     }
@@ -1605,7 +1616,9 @@ describe("account MCP — update-note", () => {
       expect(body.result?.isError).toBe(true);
       expect(body.result?.content?.[0]?.text).toMatch(/Unknown tool: update-note/);
       expect((body.result as { structuredContent?: { error_type?: string } } | undefined)?.structuredContent?.error_type).toBe("unknown_tool");
-      expect(methods).toEqual(["tools/list"]);
+      // T-700 K-8: the hub keeps no list of old names; the vault refuses it at the key's level there (read: the stub
+      // vault, like a real one, would run it for a write hop).
+      expect(methods).toEqual(["tools/list", "tools/call"]);
     } finally {
       h.cleanup();
     }
@@ -1702,8 +1715,8 @@ describe("account MCP — vault module proxy", () => {
         (await listed.json()) as { result: { tools: Array<{ name: string }> } }
       ).result.tools.map((t) => t.name);
       expect(lists).toEqual(["beta", "personal"]);
-      expect(names).toContain("query-notes");
-      expect(names).toContain("manage-token");
+      expect(names).toContain("query-records");
+      expect(names).toContain("manage-keys");
       expect(names).toContain("list-vaults");
     } finally {
       h.cleanup();
@@ -1776,8 +1789,8 @@ describe("account MCP — vault module proxy", () => {
       expect(byName.get("list-access")?.title).toBe("List vault access");
       expect(byName.get("invite-to-vault")?.title).toBe("Invite to vault");
       expect(byName.get("take-back-invite")?.title).toBe("Cancel vault invite");
-      expect(byName.get("query-notes")?.title).toBe("Title for query-notes");
-      expect(byName.get("query-notes")?.annotations?.title).toBe("Title for query-notes");
+      expect(byName.get("query-records")?.title).toBe("Title for query-records");
+      expect(byName.get("query-records")?.annotations?.title).toBe("Title for query-records");
       for (const t of tools) {
         expect(typeof t.title, t.name).toBe("string");
         expect(String(t.title).trim().length, t.name).toBeGreaterThan(0);
@@ -1796,7 +1809,7 @@ describe("account MCP — vault module proxy", () => {
         routeVaultMcp(input, init, { onList: ({ vault }) => ({ tools: toolsForMintedScope(`vault:${vault}:admin`) }) });
       const listed = await handleAccountMcp(bearerReq(token, rpc("tools/list")), mcpDeps(h, { fetchImpl }));
       const tools = ((await listed.json()) as { result: { tools: Array<{ name: string; title?: unknown; annotations?: Record<string, unknown> }> } }).result.tools;
-      expect(tools.find((t) => t.name === "query-notes")?.title).toBe("Query notes");
+      expect(tools.find((t) => t.name === "query-records")?.title).toBe("Query records");
       for (const t of tools) {
         expect({ tool: t.name, titled: typeof t.title === "string" && t.title !== "" }).toEqual({ tool: t.name, titled: true });
         expect({ tool: t.name, same: t.annotations?.title }).toEqual({ tool: t.name, same: t.title });
@@ -1875,7 +1888,7 @@ describe("account MCP — vault module proxy", () => {
     }
   });
 
-  test("list-tags and manage-token exist only because the live list included them", async () => {
+  test("list-types and manage-keys exist only because the live list included them", async () => {
     const h = await makeHarness();
     try {
       const token = await bearer(h, [HOST_ADMIN_SCOPE]);
@@ -1883,8 +1896,8 @@ describe("account MCP — vault module proxy", () => {
       const names = (
         (await listed.json()) as { result: { tools: Array<{ name: string }> } }
       ).result.tools.map((t) => t.name);
-      expect(names).toContain("list-tags");
-      expect(names).toContain("manage-token");
+      expect(names).toContain("list-types");
+      expect(names).toContain("manage-keys");
     } finally {
       h.cleanup();
     }
@@ -3257,6 +3270,97 @@ describe("account MCP — hop token at the key's level (T-446)", () => {
       });
       expect(r.isError).toBe(true);
       for (const hop of r.hops) expect(hop.scope).toBe("vault:beta:read");
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+// T-700 K-8: one tool list for every door. The vault leaves the old names out of tools/list and still runs them; the
+// hub keeps no list of its own, so a call naming one reaches the vault, at the key's level there.
+describe("account MCP — the old names (T-700 K-8)", () => {
+  test("an old name the list leaves out still reaches the vault and runs there", async () => {
+    const h = await makeHarness();
+    const calls: Array<{ name?: string; scope: string }> = [];
+    try {
+      const token = await bearer(h, ["account:self:vaults:personal:admin"]);
+      const fetchImpl = (input: string | URL | Request, init?: RequestInit) =>
+        routeVaultMcp(input, init, { onRequest: (c) => c.rpc.method === "tools/call" && calls.push({ name: c.rpc.params?.name, scope: c.scope }) });
+      const listed = await handleAccountMcp(bearerReq(token, rpc("tools/list")), mcpDeps(h, { fetchImpl }));
+      const names = ((await listed.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+      expect(names).not.toContain("prune-schema");
+      const res = await handleAccountMcp(
+        bearerReq(token, rpc("tools/call", { name: "prune-schema", arguments: { vault: "personal" } })),
+        mcpDeps(h, { fetchImpl }),
+      );
+      const body = (await res.json()) as { result?: { isError?: boolean } };
+      expect(body.result?.isError).toBeFalsy();
+      expect(calls).toEqual([{ name: "prune-schema", scope: "vault:personal:admin" }]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a name naming no vault is the hub's unknown tool, with no hop", async () => {
+    const h = await makeHarness();
+    const methods: string[] = [];
+    try {
+      const token = await bearer(h, ["account:self:vaults:personal:admin"]);
+      const fetchImpl = (input: string | URL | Request, init?: RequestInit) =>
+        routeVaultMcp(input, init, { onRequest: ({ rpc }) => methods.push(rpc.method ?? "") });
+      const res = await handleAccountMcp(bearerReq(token, rpc("tools/call", { name: "prune-schema", arguments: {} })), mcpDeps(h, { fetchImpl }));
+      const body = (await res.json()) as { result?: { structuredContent?: { error_type?: string; message?: string } } };
+      expect(body.result?.structuredContent?.error_type).toBe("unknown_tool");
+      expect(methods).not.toContain("tools/call");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  // The account door keeps no tag scope: its hop to a vault carries none. A key narrowed to tags, a skills pin or a
+  // grant would come out wider than it went in, so it is refused at the door.
+  for (const permissions of [{ scoped_tags: ["work"] }, { skills_pin: "none" }, { grant: "g1" }, { grant: null }, { skills_pin: null }]) {
+    test(`a key carrying ${JSON.stringify(permissions)} can't use the account door`, async () => {
+      const h = await makeHarness();
+      let fetched = 0;
+      try {
+        const minted = await signAccessToken(h.db, {
+          sub: h.ownerId,
+          scopes: ["account:self:vaults:personal:admin"],
+          audience: "account",
+          clientId: "parachute-hub-spa",
+          issuer: ISSUER,
+          ttlSeconds: 600,
+          extraClaims: { permissions },
+        });
+        for (const [name, args] of [["list-vaults", {}], ["create-vault", { name: "x" }], ["list-access", { vault: "personal" }], ["grant-access", { vault: "personal" }], ["manage-types", { vault: "personal", action: "prune" }], ["prune-schema", { vault: "personal" }]] as const) {
+          const res = await handleAccountMcp(
+            bearerReq(minted.token, rpc("tools/call", { name, arguments: args })),
+            mcpDeps(h, { fetchImpl: async (input, init) => { fetched += 1; return routeVaultMcp(input, init); } }),
+          );
+          expect({ name, status: res.status }).toEqual({ name, status: 403 });
+        }
+        expect(fetched).toBe(0);
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
+
+  test("a key whose scoped_tags is null (unscoped, as on the vault) is not refused", async () => {
+    const h = await makeHarness();
+    try {
+      const minted = await signAccessToken(h.db, {
+        sub: h.ownerId,
+        scopes: ["account:self:vaults:personal:admin"],
+        audience: "account",
+        clientId: "parachute-hub-spa",
+        issuer: ISSUER,
+        ttlSeconds: 600,
+        extraClaims: { permissions: { scoped_tags: null } },
+      });
+      const res = await handleAccountMcp(bearerReq(minted.token, rpc("tools/call", { name: "list-vaults", arguments: {} })), mcpDeps(h, { fetchImpl: (input, init) => routeVaultMcp(input, init) }));
+      expect(res.status).toBe(200);
     } finally {
       h.cleanup();
     }

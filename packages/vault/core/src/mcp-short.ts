@@ -496,7 +496,10 @@ export const PATH_BETWEEN: Schema = PATH_BETWEEN_REF;
 /** Tools reached only through a 0.9 tool's `action`, never listed on their own. */
 export const FOLD_ONLY: ReadonlySet<string> = new Set(["migrate-field", "promote-tag"]);
 
-/** The nine old names 0.9 keeps as listed, working aliases until 1.0 (Prism allow-lists some by name). */
+/**
+ * The nine short old names: working aliases until 1.0. With the note-named tools they make mcp-surface.ts
+ * OLD_TOOL_NAMES, which tools/list leaves out (T-700 K-8; but for the ones Prism allow-lists, OLD_NAMES_PRISM_LISTS).
+ */
 export const TOOL_ALIASES: Record<string, string> = {
   "find-path": "query-records {path_between: {source, target}}",
   "update-tag": 'manage-types {action: "update"}',
@@ -514,7 +517,7 @@ export function aliasDescription(tool: string): string {
   return `Deprecated (gone in 1.0): use ${TOOL_ALIASES[tool]}.`;
 }
 
-/** The order tools/list sends: the eleven (record tools first, T-407), then the aliases, note-named ones first. */
+/** The order tools/list sends: the eleven (record tools first, T-407), then any old name still listed, note-named first. */
 export const TOOL_ORDER = [
   "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor",
   "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys",

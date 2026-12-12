@@ -23,13 +23,14 @@ import type { Database } from "bun:sqlite";
 import { ACCOUNT_VAULTS_UNNARROWED } from "@openparachute/door-contract";
 import pkg from "../package.json" with { type: "json" };
 import type { AccountApiDeps } from "./account-api.ts";
-import { callVaultModuleTool, FAN_OUT_TOOLS, listVaultModuleTools, OLD_NAMES } from "./account-mcp-backend.ts";
+import { callVaultModuleTool, FAN_OUT_TOOLS, listVaultModuleTools } from "./account-mcp-backend.ts";
 import {
   type AccountMcpPrincipal,
   type AccountToolContext,
   AccountToolError,
   briefRows,
   buildAccountConnectionGrant,
+  HUB_NATIVE_TOOL_NAMES,
   toolsForPrincipal,
 } from "./account-mcp.ts";
 import {
@@ -239,6 +240,20 @@ async function authenticateBearer(
   }
   const sub = typeof validated.payload.sub === "string" ? validated.payload.sub : null;
   if (!sub) throw new AdminAuthError(401, "token missing required `sub` claim");
+  // T-700 K-8 (fail closed): the account door keeps no tag scope, skills pin or grant. Its hop to a vault is minted
+  // without one (account-mcp-backend.ts), so a narrowed key would come out wider than it went in. No key the hub
+  // mints for this door carries one; a key that does is refused here, never widened. As on the vault (src/auth.ts,
+  // core skills-rev.ts): a null scoped_tags is unscoped; a skills_pin or grant key that is present is never ignored,
+  // and a null one is malformed.
+  const permissions = (validated.payload as { permissions?: unknown }).permissions;
+  if (permissions && typeof permissions === "object") {
+    const p = permissions as Record<string, unknown>;
+    const malformed = ["skills_pin", "grant"].find((k) => k in p && p[k] === null);
+    if (malformed) throw new AdminAuthError(403, `malformed key: permissions.${malformed} is present but null`);
+    if (p.scoped_tags != null || "skills_pin" in p || "grant" in p) {
+      throw new AdminAuthError(403, "a key narrowed to tags, a skills pin or a grant can't use the account door: connect it to its vault");
+    }
+  }
   const scopeClaim = (validated.payload as { scope?: unknown }).scope;
   const scopes =
     typeof scopeClaim === "string" ? scopeClaim.split(/\s+/).filter((s) => s.length > 0) : [];
@@ -338,9 +353,14 @@ async function callTool(
     }
   }
   const vaultTools = await listVaultModuleTools(ctx);
-  // a 0.8 name a write session's list leaves out (OLD_NAMES) is still a vault tool: the call goes on, and the vault
-  // answers it at the key's level there
-  if (!vaultTools.some((t) => t.name === name) && !OLD_NAMES.has(name)) return result(id, refusalResult(unknownToolRefusal(name)));
+  // A name the list leaves out (an old name 1.0 removes, add-attachment) is still the vault's to decide: a call that
+  // names a vault goes there, and the vault runs it or refuses it at the key's level (vault core mcp-surface.ts
+  // callableTool), so the hub keeps no list of its own. A call naming no vault isn't a vault tool here.
+  // A hub tool this key isn't given (grant-access for a reader) is never sent on.
+  const forVault = vaultTools.some((t) => t.name === name)
+    || (vaultTools.length > 0 && !HUB_NATIVE_TOOL_NAMES.has(name)
+      && (FAN_OUT_TOOLS.has(name) || (typeof args.vault === "string" && args.vault.length > 0)));
+  if (!forVault) return result(id, refusalResult(unknownToolRefusal(name)));
   try {
     const out = await callVaultModuleTool(name, args, ctx);
     if (FAN_OUT_TOOLS.has(name)) {
