@@ -40,6 +40,7 @@ let origin = "";
 let base: Record<string, string> = {};
 let serveEnv: Record<string, string> = {};
 let writer = "";
+let admin = "";
 let nine = "";
 /** A read key 0.8 minted after the first rollback: in the second backup, revoked under 0.9 since. */
 let afterRollback = "";
@@ -124,7 +125,7 @@ beforeAll(async () => {
     const rot = await prev(["auth", "rotate-operator"]);
     must(rot.code === 0, `setup: 0.8 auth rotate-operator exited ${rot.code}: ${rot.stderr.slice(-600)}`);
     writer = await mintWith(prevBin, "old-writer", "write");
-    const admin = await mintWith(prevBin, "old-admin", "admin");
+    admin = await mintWith(prevBin, "old-admin", "admin");
     const t = await api(admin).put("/tags/project", { fields: { status: { type: "string" } } });
     must(t.status === 200 || t.status === 201, `setup: a tag with fields gave ${t.status}: ${JSON.stringify(t.body).slice(0, 300)}`);
     await post(writer, "plan", "A made-up plan for the community garden.", ["project"]);
@@ -449,6 +450,7 @@ describe("lifecycle/upgrade", () => {
       expect((await api(writer).get(`/notes/${ids.nine}`)).status).toBe(404); // in the export, not in the vault
       expect((await api(nine).get(`/notes/${ids.plan}`)).status).toBe(401); // a key made since the backup is gone with it
       await post(writer, "eight", "Written under 0.8 after the rollback.", ["project", "eight-label"]);
+      await post(writer, "retagged", "Tagged under 0.8; only its tag is renamed under 0.9.", ["rename-me"]);
       afterRollback = await mintWith(prevBin, "after-rollback", "read");
     } finally {
       await box.stop();
@@ -497,6 +499,9 @@ describe("lifecycle/upgrade", () => {
       must(linked.status === 200, `linking the late note gave ${linked.status}: ${JSON.stringify(linked.body).slice(0, 300)}`);
       const tagged = await api(writer).patch(`/notes/${ids.eight}`, { tags: { add: ["tagged-late"] }, force: true });
       must(tagged.status === 200, `tagging the 0.8 note gave ${tagged.status}: ${JSON.stringify(tagged.body).slice(0, 300)}`);
+      // Tag rename updates note_tags without bumping notes.updated_at, proving exportChanged compares tags, not timestamps.
+      const renamed = await api(admin).post("/tags/rename-me/rename", { new_name: "renamed-late" });
+      must(renamed.status === 200, `renaming rename-me gave ${renamed.status}: ${JSON.stringify(renamed.body).slice(0, 300)}`);
       const typed = await api(writer).patch(`/notes/${ids.label}`, { types: { add: ["project"] }, force: true });
       must(typed.status === 200, `giving the label note a type gave ${typed.status}: ${JSON.stringify(typed.body).slice(0, 300)}`);
       must((await core(["keys", "revoke", "after-rollback"])).code === 0, "keys revoke after-rollback");
@@ -530,6 +535,7 @@ describe("lifecycle/upgrade", () => {
     expect(lateRow?.tags).toContain("late-tag");
     expect(lateRow?.links).toEqual(expect.arrayContaining([expect.objectContaining({ target_id: ids.plan, relationship: "follows" })]));
     expect(changed.find((n) => n.id === ids.eight)?.tags).toContain("tagged-late");
+    expect(changed.find((n) => n.id === ids.retagged)?.tags).toContain("renamed-late");
 
     const back = await serve(prevBin, "0.8 serve on the restored home");
     try {
