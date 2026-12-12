@@ -191,6 +191,25 @@ describe("checkTranscriptFaithfulness", () => {
     }
   });
 
+  test("never drops a filler-looking word next to a number, nor mm or er", () => {
+    expect(checkTranscriptFaithfulness("cut it to 5 mm", "Cut it to 5.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("treffen um 5 uhr er kommt", "Treffen 5 Uhr, er kommt.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("treffen um 5 uhr er kommt", "Treffen um 5 Uhr, kommt.").ok).toBe(false);
+    // A filler away from numbers still goes.
+    expect(checkTranscriptFaithfulness("um so we meet at 5", "So we meet at 5.").ok).toBe(true);
+  });
+
+  test("keeps German um unless set off, and both halves of uh-huh / uh-oh", () => {
+    expect(checkTranscriptFaithfulness("wir treffen uns um halb fünf", "Wir treffen uns halb fünf.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("wir gehen um die ecke", "Wir gehen die Ecke.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("i think, um, we should go", "I think we should go.").ok).toBe(true);
+    expect(checkTranscriptFaithfulness("uh-huh that works", "Huh, that works.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("uh-oh we missed it", "Oh, we missed it.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("uh-huh that works", "Uh-huh, that works.").ok).toBe(true);
+    // A spaced dash isn't a hyphen.
+    expect(checkTranscriptFaithfulness("we should - uh - go", "We should go.").ok).toBe(true);
+  });
+
   test("handles empty raw transcript consistently", () => {
     expect(checkTranscriptFaithfulness("", "").ok).toBe(true);
     expect(checkTranscriptFaithfulness("   ", "").ok).toBe(true);

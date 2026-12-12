@@ -145,4 +145,24 @@ describe("cleanupTranscript", () => {
       fallbackReason: "invalid_response",
     });
   });
+
+  test("a caller's abort ends a slow cleanup request at once and falls back to raw", async () => {
+    const stop = new AbortController();
+    const started = Date.now();
+    const pending = cleanupTranscript("um hello world", {
+      url: "http://127.0.0.1:9",
+      timeoutMs: 60_000,
+      signal: stop.signal,
+      fetchImpl: ((_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        })) as unknown as typeof fetch,
+    });
+    setTimeout(() => stop.abort(), 20);
+    const res = await pending;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(res.cleaned).toBe(false);
+    expect(res.text).toBe("um hello world");
+    expect(res.fallbackReason).toBe("network_error");
+  });
 });

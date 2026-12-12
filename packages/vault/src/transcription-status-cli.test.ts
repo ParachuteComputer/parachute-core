@@ -265,11 +265,30 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
 
+    // A non-loopback origin is never followed (the request can carry VAULT_AUTH_TOKEN); the port is.
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({ services: [{ name: "parachute-vault", origin: "https://vault.example.com", port: 1945 }] }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+
     // run/ready.json wins over services.json
     mkdirSync(join(home, "run"), { recursive: true });
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
+
+    // A non-loopback listen address in ready.json isn't followed; a wildcard bind is reached on loopback.
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "192.168.1.5:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "0.0.0.0:2940" }),
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
 

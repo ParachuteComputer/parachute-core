@@ -255,7 +255,8 @@ export function buildTranscriptionSnapshot(
         ready = false;
         status = "engine_broken";
         errorCode = "engine_broken";
-        reason = "The transcription engine's files changed since it failed. Restart the vault to try them.";
+        reason =
+          "The transcription engine's files changed since it failed. Retry a failed transcription to try them, or restart the vault.";
         fix = "parachute restart";
       } else if (
         runtimeReadiness &&

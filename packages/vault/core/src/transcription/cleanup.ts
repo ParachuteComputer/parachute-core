@@ -26,7 +26,7 @@ export const DEFAULT_CLEANUP_TIMEOUT_MS = 15_000;
  */
 export const CLEANUP_SYSTEM_PROMPT =
   "You clean up raw speech-to-text transcripts. Fix punctuation, capitalization, and paragraph breaks, " +
-  "and remove pure hesitation fillers (um, uh, er, erm, ah, hmm, mm). " +
+  "and remove pure hesitation fillers (um, uh, erm, ah, hmm) that are not next to a number. " +
   "Preserve every single other word in the exact same order. " +
   "Never add, substitute, rephrase, summarize, translate, or add commentary. " +
   "Return ONLY the cleaned transcript text.";
@@ -46,6 +46,8 @@ export interface TranscriptCleanupConfig {
   timeoutMs?: number;
   /** Injectable fetch implementation for tests; defaults to global `fetch`. */
   fetchImpl?: typeof fetch;
+  /** Aborts the request early (the caller is stopping); the result falls back to raw. */
+  signal?: AbortSignal;
   /** Optional logger for non-fatal fallback warnings. */
   logger?: { warn?: (...args: unknown[]) => void };
 }
@@ -127,6 +129,9 @@ export async function cleanupTranscript(
   const timeoutMs = config?.timeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  config?.signal?.addEventListener("abort", onAbort, { once: true });
+  if (config?.signal?.aborted) controller.abort();
 
   try {
     const headers: Record<string, string> = {
@@ -204,5 +209,6 @@ export async function cleanupTranscript(
     return { text: raw, raw, cleaned: false, fallbackReason: "network_error" };
   } finally {
     clearTimeout(timer);
+    config?.signal?.removeEventListener("abort", onAbort);
   }
 }

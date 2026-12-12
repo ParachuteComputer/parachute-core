@@ -459,6 +459,16 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
               if (currentFp === latchedFingerprint) {
                 return { ok: false, code: "engine_broken", reason: latchedReason, fixCommand: latchedFix };
               }
+              // Taken away rather than replaced: nothing to probe, and not broken either. The latch stays on the old
+              // files, so the next retry after an install probes the new ones.
+              if (!nextBin || !existsSync(modelPath)) {
+                return {
+                  ok: false,
+                  code: "missing_provider",
+                  reason: `The ${nextBin ? "model" : "transcription engine binary"} is missing.`,
+                  fixCommand: "parachute-vault transcription install",
+                };
+              }
               const nextFfmpeg = resolveFfmpeg();
               const candidate = new WhisperCppProvider({
                 binPath: nextBin,

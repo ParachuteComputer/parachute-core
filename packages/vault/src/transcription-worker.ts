@@ -276,6 +276,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   });
 
   let stopped = false;
+  /** This worker's cleanup requests: aborted by stop(), so a slow cleanup endpoint never holds shutdown. */
+  const cleanupAbort = new AbortController();
   /** This worker's provider calls: cancelled by stop() (see transcription/spawn.ts). */
   const scope: TranscriptionScope = { cancelled: false };
   let inflight: Promise<void> = Promise.resolve();
@@ -701,6 +703,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       ? await cleanupTranscript(rawTranscript, {
           ...opts.cleanup,
           fetchImpl: opts.cleanup.fetchImpl ?? fetchImpl,
+          signal: cleanupAbort.signal,
           logger: { warn: (...args) => logger.error(...args) },
         })
       : { text: rawTranscript, raw: rawTranscript, cleaned: false };
@@ -930,6 +933,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       if (timer) { clearTimeout(timer); timer = null; }
       // A local provider's subprocess would otherwise run on until its timeout (600 s), or start after this.
       cancelTranscriptionScope(scope);
+      cleanupAbort.abort();
       await Promise.allSettled([inflight, bootProbeInflight]);
     },
     tick,

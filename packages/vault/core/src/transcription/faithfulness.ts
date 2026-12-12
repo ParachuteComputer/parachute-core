@@ -33,7 +33,7 @@ export interface FaithfulnessResult {
 /**
  * Pure spoken-hesitation fillers that cleanup is allowed to remove (never add).
  *
- * Deliberately excludes words that also function as content words (e.g.
+ * Deliberately excludes words that also function as content words: `mm` (millimetres), `er` (German "he"), and (e.g.
  * `"like"`, `"so"`, `"well"`, `"right"`, `"actually"`, `"just"`, `"you know"`)
  * so the guard never silently accepts content deletion.
  */
@@ -46,7 +46,6 @@ export const ALLOWED_FILLER_WORDS: ReadonlySet<string> = new Set([
   "uhhh",
   "uhm",
   "uhmm",
-  "er",
   "erm",
   "errm",
   "ah",
@@ -55,8 +54,6 @@ export const ALLOWED_FILLER_WORDS: ReadonlySet<string> = new Set([
   "hm",
   "hmm",
   "hmmm",
-  "mm",
-  "mmm",
 ]);
 
 /**
@@ -204,6 +201,7 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
   }
 
   const rawExact = exactTokens(rawTrimmed);
+  const rawCtx = rawContext(rawTrimmed);
   const cleanedExact = exactTokens(cleanedTrimmed);
 
   const removedFillers: string[] = [];
@@ -225,7 +223,7 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
       j++;
       continue;
     }
-    if (ALLOWED_FILLER_WORDS.has(r)) {
+    if (droppableFiller(rawTokens, i, rawCtx)) {
       removedFillers.push(r);
       i++;
       continue;
@@ -234,7 +232,7 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
   }
 
   // Consume any trailing fillers in raw.
-  while (i < rawTokens.length && ALLOWED_FILLER_WORDS.has(rawTokens[i]!)) {
+  while (i < rawTokens.length && droppableFiller(rawTokens, i, rawCtx)) {
     removedFillers.push(rawTokens[i]!);
     i++;
   }
@@ -256,6 +254,56 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
   }
 
   return { ok: true, removedFillers };
+}
+
+/**
+ * Fillers that are also words in another language (German `um`: "um halb fünf"). Cleanup may drop one only where the
+ * raw text sets it off: at the start or end, or next to punctuation (`Um, so…`).
+ */
+const SET_OFF_ONLY: ReadonlySet<string> = new Set(["um"]);
+
+/** Where each raw token sits, and whether punctuation, a hyphen or the text's edge borders it. */
+interface RawToken {
+  /** The nearest non-space character on each side ("" at the text's edge). */
+  before: string;
+  after: string;
+  /** Whether a hyphen touches it with no space between. */
+  hyphened: boolean;
+}
+
+function rawContext(text: string): RawToken[] {
+  const s = text.normalize("NFKC").toLowerCase().replace(/([\p{L}\p{N}])’(?=[\p{L}\p{N}])/gu, "$1'");
+  const re = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)*/gu;
+  const out: RawToken[] = [];
+  for (const m of s.matchAll(re)) {
+    const start = m.index!;
+    const end = start + m[0].length;
+    out.push({
+      before: s.slice(0, start).replace(/[ \t]+$/, "").slice(-1),
+      after: s.slice(end).replace(/^[ \t]+/, "").slice(0, 1),
+      hyphened: s[start - 1] === "-" || s[end] === "-",
+    });
+  }
+  return out;
+}
+
+/**
+ * A filler may go unless dropping it would change what is said: next to a number (`um 5 Uhr`, `5 uh`, a unit), half
+ * of a hyphened word (`uh-huh`, `uh-oh`), or a word in another language not set off by punctuation (German `um`).
+ */
+function droppableFiller(tokens: string[], i: number, ctx: RawToken[]): boolean {
+  const t = tokens[i]!;
+  if (!ALLOWED_FILLER_WORDS.has(t)) return false;
+  const isNumber = (x: string | undefined) => x !== undefined && /^\p{N}/u.test(x);
+  if (isNumber(tokens[i - 1]) || isNumber(tokens[i + 1])) return false;
+  const c = ctx[i];
+  if (!c) return false;
+  if (c.hyphened) return false;
+  if (SET_OFF_ONLY.has(t)) {
+    const edge = (ch: string) => ch === "" || ch === "\n" || /[\p{P}]/u.test(ch);
+    return edge(c.before) || edge(c.after);
+  }
+  return true;
 }
 
 function classifyMismatch(

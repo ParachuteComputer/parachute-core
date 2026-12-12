@@ -50,6 +50,15 @@ function processAlive(pid: number): boolean {
   }
 }
 
+function isLoopback(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname;
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "localhost" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function normalizeHttpOrigin(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed) return undefined;
@@ -83,8 +92,9 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
       };
       // A ready.json left by an unclean stop names a port another program may hold now.
       if (typeof ready.vault_listen === "string" && !(typeof ready.pid === "number" && !processAlive(ready.pid))) {
-        const url = normalizeHttpOrigin(ready.vault_listen);
-        if (url) return url;
+        // A wildcard bind is reached on loopback; any other non-loopback address isn't followed (see isLoopback).
+        const url = normalizeHttpOrigin(ready.vault_listen.replace(/^(?:0\.0\.0\.0|\[::\])(?=:)/, "127.0.0.1"));
+        if (url && isLoopback(url)) return url;
       }
     } catch {
       // Malformed or racing ready.json — fall through to services.json.
@@ -106,9 +116,10 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
         ? manifest.services.find((s) => s && s.name === "parachute-vault")
         : undefined;
       if (entry) {
+        // Only a loopback origin: the request may carry VAULT_AUTH_TOKEN, which must never leave this machine.
         if (typeof entry.origin === "string" && entry.origin.trim()) {
           const url = normalizeHttpOrigin(entry.origin);
-          if (url) return url;
+          if (url && isLoopback(url)) return url;
         }
         if (typeof entry.port === "number" && Number.isInteger(entry.port) && entry.port > 0 && entry.port <= 65535) {
           return `http://127.0.0.1:${entry.port}`;

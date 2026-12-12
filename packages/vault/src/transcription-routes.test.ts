@@ -298,7 +298,7 @@ describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
     expect(s.fix_command).toBe("parachute setup transcription");
   });
 
-  test("after a repair on disk, the broken engine reads as 'restart to try it', not the old reason", () => {
+  test("after a repair on disk, the broken engine reads as 'retry or restart to try it', not the old reason", () => {
     const broken = {
       status: "engine_broken" as const,
       provider: "whisper-cpp",
@@ -319,7 +319,8 @@ describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
     expect(fixed.ready).toBe(false);
     expect(fixed.active).toBe(false);
     expect(fixed.restart_required).toBe(true);
-    expect(fixed.reason).toContain("Restart");
+    expect(fixed.reason).toContain("Retry a failed transcription");
+    expect(fixed.reason).toContain("restart");
     expect(fixed.fix_command).toBe("parachute restart");
 
     // Files changed, but the binary on disk is still for another machine: a restart wouldn't help.
