@@ -32,7 +32,7 @@ export async function startBoxDoor(info: CandidateInfo, opts: { keep?: boolean; 
   try {
     const s = running.services;
     const session = await signInAdmin(s.hub, s.admin);
-    return { running, issuer: s.hub, vaultOrigin: s.hub, vault: s.vaultName, session, admin: s.admin };
+    return { running, issuer: s.hub, vaultOrigin: s.hub, accountMcp: `${s.hub}/account/mcp`, vault: s.vaultName, session, admin: s.admin };
   } catch (err) {
     await running.stop();
     throw err;
@@ -108,7 +108,7 @@ export async function serveBoxHome(info: CandidateInfo, home: string) {
       await Bun.sleep(300);
     }
     const session = await signInAdmin(hub, admin);
-    return { issuer: hub, vaultOrigin: hub, session, stop, logs: tail };
+    return { issuer: hub, vaultOrigin: hub, accountMcp: `${hub}/account/mcp`, session, stop, logs: tail };
   } catch (err) {
     await stop();
     throw err;

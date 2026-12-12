@@ -155,12 +155,12 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     return !!tools?.includes("add-attachment");
   },
 
-  /** `POST /account/keys` with a `vaults` map answers 201, and that key opens `/account/mcp`. */
+  /** `POST /account/keys` with a `vaults` map answers 201, and that key opens `door.accountMcp`. */
   "account-door-key": async (ctx) => (await ctx.multiVaultWriteTools()) !== null,
 
-  /** The plain account credential (`POST /account/token`) opens `/account/mcp`. */
+  /** The plain account credential (`POST /account/token`) opens `door.accountMcp`. */
   "account-door-account-credential": async (ctx) => {
-    const tools = await mcpListTools(`${ctx.door.issuer}/account/mcp`, await ctx.accountBearer());
+    const tools = await mcpListTools(ctx.door.accountMcp, await ctx.accountBearer());
     return tools !== null;
   },
 
@@ -202,7 +202,7 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
   /** The account door lists `invite-to-vault` to the owner. */
   "share-a-vault": async (ctx) => {
     if (!ctx.door.ownerKey) return false;
-    const tools = await nip98ListTools(`${ctx.door.issuer}/account/mcp`, ctx.door.ownerKey);
+    const tools = await nip98ListTools(ctx.door.accountMcp, ctx.door.ownerKey);
     return !!tools?.includes("invite-to-vault");
   },
 
@@ -320,7 +320,7 @@ export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
           return null;
         }
         try {
-          return await mcpListTools(`${d.issuer}/account/mcp`, j.token);
+          return await mcpListTools(d.accountMcp, j.token);
         } finally {
           await revokeProbeKey(d, bearer, name);
         }
