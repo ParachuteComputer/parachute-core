@@ -435,7 +435,9 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             provider: whisperProvider,
             runBootProbe: true,
             onBootProbeSettled: (res) => {
-              if (res.ok) {
+              if (res.ok && res.unproven) {
+                console.warn(`[transcribe] boot probe inconclusive (${res.unproven}); whisper-cpp will be judged at first use`);
+              } else if (res.ok) {
                 console.log(`[transcribe] boot probe passed → whisper-cpp ready (${model.label}, ${binPath})`);
               } else {
                 console.warn(`[transcribe] engine_broken (boot probe failed): ${res.reason}`);

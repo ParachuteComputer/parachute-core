@@ -254,12 +254,16 @@ export function noProviderErrorFor(localProvider: string | null): string {
 }
 const NO_PROVIDER_WARN_INTERVAL_MS = 60_000;
 let lastNoProviderWarnAt = 0;
+let lastNoProviderWarnReason: string | undefined;
 export function warnNoTranscriptionProvider(now: () => number = Date.now, reason?: string): void {
   const t = now();
-  if (t - lastNoProviderWarnAt < NO_PROVIDER_WARN_INTERVAL_MS) return;
+  // Rate-limited per reason: a new reason (say, missing_provider turning into
+  // engine_broken) is always logged at once.
+  if (reason === lastNoProviderWarnReason && t - lastNoProviderWarnAt < NO_PROVIDER_WARN_INTERVAL_MS) return;
   lastNoProviderWarnAt = t;
+  lastNoProviderWarnReason = reason;
   console.warn(reason
     ? `[transcribe] attachment accepted, transcription refused: ${reason}`
     : `[transcribe] audio attachment accepted but ${NO_PROVIDER_ERROR}`);
 }
-export function _resetNoProviderWarnForTest(): void { lastNoProviderWarnAt = 0; }
+export function _resetNoProviderWarnForTest(): void { lastNoProviderWarnAt = 0; lastNoProviderWarnReason = undefined; }

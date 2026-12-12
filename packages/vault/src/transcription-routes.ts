@@ -215,6 +215,8 @@ export function buildTranscriptionSnapshot(
     );
     const archCheck = binPath ? checkArch(binPath) : null;
     if (archCheck && !archCheck.ok) {
+      // The files on disk are still wrong: a restart wouldn't help.
+      repairedOnDisk = false;
       ready = false;
       status = "engine_broken";
       errorCode = "engine_broken";

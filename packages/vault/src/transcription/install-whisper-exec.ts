@@ -145,11 +145,27 @@ export async function ensureBinaries(
         rmSync(tmp, { force: true });
         throw err;
       }
-      // Only now, with the replacement on disk, remove the old binaries, so a
-      // wrong-arch one can't survive in place or trigger ETXTBSY on extract.
+      // Only now, with the replacement on disk, move the old binaries aside
+      // (so a wrong-arch one can't survive in place or trigger ETXTBSY on
+      // extract), and put them back if the new ones don't extract or check
+      // out. A failed reinstall never leaves the box with less than it had.
+      const aside: [string, string][] = [];
       for (const binName of ["whisper-cli", "parakeet-cli"]) {
-        rmSync(join(plan.binDir, binName), { force: true });
+        const p = join(plan.binDir, binName);
+        if (!existsSync(p)) continue;
+        const old = `${p}.old`;
+        rmSync(old, { force: true });
+        renameSync(p, old);
+        aside.push([p, old]);
       }
+      const restore = (): void => {
+        // A bad new binary never stays, even when there was none before it.
+        rmSync(marker, { force: true });
+        for (const [p, old] of aside) {
+          rmSync(p, { force: true });
+          renameSync(old, p);
+        }
+      };
       // Extract with --strip-components=1: the tarball nests everything under
       // `whisper-bin-ubuntu-<arch>/`, and we want the binaries and their
       // shared objects side by side in binDir so the loader finds them.
@@ -158,9 +174,11 @@ export async function ensureBinaries(
       });
       rmSync(tmp, { force: true });
       if (res.exitCode !== 0) {
+        restore();
         return { ok: false, message: `extracting ${plan.binary.assetName} failed: ${tail(res.stderr)}` };
       }
       if (!exists(marker)) {
+        restore();
         return {
           ok: false,
           message: `${plan.binary.assetName} extracted but ${binaryNameFor(plan.model.engine)} isn't in ${plan.binDir}`,
@@ -168,12 +186,13 @@ export async function ensureBinaries(
       }
       const postArch = checkArch(marker, { platform: plan.platform, arch: plan.arch });
       if (!postArch.ok) {
-        rmSync(marker, { force: true });
+        restore();
         return {
           ok: false,
           message: `extracted ${binaryNameFor(plan.model.engine)} failed architecture check: ${postArch.reason}`,
         };
       }
+      for (const [, old] of aside) rmSync(old, { force: true });
       await spawn(["chmod", "+x", marker], { timeoutMs: 30_000 });
       return {
         ok: true,
@@ -319,12 +338,19 @@ export async function verifyOrReplaceBinary(
       replaced: true,
     };
   }
-  if (freshBin === binPath && !binPath.startsWith(`${reinstallPlan.binDir}/`)) {
+  // Brew reinstalls in place (its own prefix), so the same path is the new
+  // binary there; elsewhere, the same path outside the dir we installed into
+  // means an earlier entry on the search path still wins.
+  if (
+    reinstallPlan.binary.kind !== "homebrew" &&
+    freshBin === binPath &&
+    !binPath.startsWith(`${reinstallPlan.binDir}/`)
+  ) {
     return {
       ok: false,
       message:
         `Installed a fresh copy into ${reinstallPlan.binDir}, but ${binPath} is found first and still fails. ` +
-        `Remove it${process.env.WHISPER_CPP_BIN_DIR ? " or unset WHISPER_CPP_BIN_DIR" : ""}, then run this again.`,
+        `Remove it${(deps.env ?? process.env).WHISPER_CPP_BIN_DIR ? " or unset WHISPER_CPP_BIN_DIR" : ""}, then run this again.`,
       binPath,
       replaced: true,
     };

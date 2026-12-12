@@ -74,7 +74,7 @@ const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 60_000;
 
 export type BootProbeResult =
-  | { ok: true }
+  | { ok: true; /** Set when the probe settled without proof either way (timeout, kill, busy box). */ unproven?: string }
   | { ok: false; code: "engine_broken"; reason: string; fixCommand: string };
 
 export type BootProbeState =
@@ -293,20 +293,21 @@ export class WhisperCppProvider implements TranscriptionProvider {
         // Slow is not broken, so don't refuse uploads for the whole process.
         if (res.exitCode === 124) {
           this.probeState = { status: "ready" };
-          return { ok: true };
+          return { ok: true, unproven: "probe timed out while the engine was still running" };
         }
         // A spawn the box was too busy to start says nothing about the engine.
         // Go back to idle: transcribe() runs normally and its own errors decide.
         if (res.exitCode === 127 && TRANSIENT_SPAWN_FAILURE_RE.test(res.stderr)) {
           this.probeState = { status: "idle" };
-          return { ok: true };
+          return { ok: true, unproven: `the box couldn't start the probe: ${tail(res.stderr)}` };
         }
-        // Killed by a signal (exit > 128): `stop()` killing the probe on
-        // shutdown (143), or the OOM killer on a box short of memory (137).
-        // Neither says the engine is broken; go back to idle.
-        if (res.exitCode > 128) {
+        // Killed from outside (exit > 128 that isn't a crash): `stop()` on
+        // shutdown (143) or the OOM killer (137). Neither says the engine is
+        // broken; go back to idle. A crash (SIGILL, SIGABRT, SIGSEGV, SIGBUS)
+        // falls through and latches below.
+        if (res.exitCode > 128 && !isPermanentEngineFailure(res.exitCode, res.stderr)) {
           this.probeState = { status: "idle" };
-          return { ok: true };
+          return { ok: true, unproven: `probe killed by a signal (exit ${res.exitCode})` };
         }
         // Exit 125 is `defaultSpawnRunner`'s sentinel when the worker's scope
         // was cancelled (shutdown) before the probe spawned. Reset to idle
@@ -337,12 +338,12 @@ export class WhisperCppProvider implements TranscriptionProvider {
           reason,
           fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
         };
-      } catch {
+      } catch (err) {
         // The probe itself couldn't run (for example the temp WAV couldn't be
         // written: disk full). That proves nothing about the engine, so don't
         // latch it broken; transcribe() runs normally and its own errors decide.
         this.probeState = { status: "idle" };
-        return { ok: true };
+        return { ok: true, unproven: `the probe couldn't run: ${err instanceof Error ? err.message : String(err)}` };
       } finally {
         await unlink(wavPath).catch(() => {});
       }

@@ -409,6 +409,18 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
       spawn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     })).rejects.toThrow("offline");
     expect(existsSync(marker)).toBe(true);
+
+    // The download arrives but won't extract (truncated): the old binary is put back.
+    const r = await ensureBinaries(tarballPlan, {
+      forceReplace: true,
+      download: async (_url, dest) => { writeFileSync(dest, "truncated"); },
+      spawn: async (cmd) => (cmd[0] === "tar"
+        ? { exitCode: 2, stdout: "", stderr: "gzip: unexpected end of file" }
+        : { exitCode: 0, stdout: "", stderr: "" }),
+    });
+    expect(r.ok).toBe(false);
+    expect(existsSync(marker)).toBe(true);
+    expect(existsSync(`${marker}.old`)).toBe(false);
   });
 
   test("ensureModel rejects 0-byte existing model, rejects 0-byte download, and verifies sha256", async () => {

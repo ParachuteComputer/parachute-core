@@ -397,20 +397,27 @@ describe("Spark arch-mismatch regression & boot probe (T-701 C1)", () => {
   test("a probe that times out or can't spawn on a busy box never latches engine_broken", async () => {
     // Timeout (exit 124): the binary launched and was still loading a big model.
     const slow = makeProvider(async () => ({ exitCode: 124, stdout: "", stderr: "[transcribe-cli timed out]" }));
-    expect(await slow.startBootProbe()).toEqual({ ok: true });
+    expect((await slow.startBootProbe()).ok).toBe(true);
     expect(slow.getProbeState().status).toBe("ready");
 
     // Out of file descriptors at boot: says nothing about the engine.
     const busy = makeProvider(async () => ({ exitCode: 127, stdout: "", stderr: "EMFILE: too many open files" }));
-    expect(await busy.startBootProbe()).toEqual({ ok: true });
+    expect((await busy.startBootProbe()).ok).toBe(true);
     expect(busy.getProbeState().status).toBe("idle");
     expect((await busy.available()).code).not.toBe("engine_broken");
 
     // Killed by a signal: stop() on shutdown (143) or the OOM killer (137).
     for (const code of [137, 143]) {
       const killed = makeProvider(async () => ({ exitCode: code, stdout: "", stderr: "" }));
-      expect(await killed.startBootProbe()).toEqual({ ok: true });
+      expect((await killed.startBootProbe()).ok).toBe(true);
       expect(killed.getProbeState().status).toBe("idle");
+    }
+
+    // A crash is the engine's own fault: SIGILL (CPU features this box lacks), SIGABRT, SIGSEGV.
+    for (const code of [132, 134, 139]) {
+      const crashed = makeProvider(async () => ({ exitCode: code, stdout: "", stderr: "" }));
+      expect((await crashed.startBootProbe()).ok).toBe(false);
+      expect(crashed.getProbeState().status).toBe("engine_broken");
     }
 
     // A transient 127 during transcribe stays retriable too.

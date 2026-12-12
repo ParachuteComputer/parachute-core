@@ -487,8 +487,17 @@ export const PERMANENT_ENGINE_FAILURE_RE =
 export const TRANSIENT_SPAWN_FAILURE_RE = /EMFILE|ENFILE|EAGAIN|ENOMEM|EBUSY|ETXTBSY/;
 
 /** True when a CLI exit means the engine itself can't run (not a blip, not slowness). */
+/**
+ * Crash signals (128 + n) that mean the engine itself can't run here: SIGILL
+ * (built for CPU features this box lacks), SIGABRT (a ggml assert on a bad
+ * model), SIGBUS, SIGSEGV. A kill from outside (SIGTERM on shutdown, SIGKILL
+ * from the OOM killer) is not in this list: it says nothing about the engine.
+ */
+export const ENGINE_CRASH_EXIT_CODES = new Set([132, 134, 135, 139]);
+
 export function isPermanentEngineFailure(exitCode: number, stderr: string): boolean {
   if (PERMANENT_ENGINE_FAILURE_RE.test(stderr)) return true;
+  if (ENGINE_CRASH_EXIT_CODES.has(exitCode)) return true;
   if (exitCode === 126) return true;
   if (exitCode === 127) return !TRANSIENT_SPAWN_FAILURE_RE.test(stderr);
   return false;

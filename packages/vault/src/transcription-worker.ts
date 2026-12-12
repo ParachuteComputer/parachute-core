@@ -183,7 +183,7 @@ export interface TranscriptionWorkerOpts {
    */
   runBootProbe?: boolean;
   /** Invoked once the startup boot probe settles (when `runBootProbe` is true). */
-  onBootProbeSettled?: (result: { ok: boolean; code?: string; reason?: string; fixCommand?: string }) => void;
+  onBootProbeSettled?: (result: { ok: boolean; code?: string; reason?: string; fixCommand?: string; unproven?: string }) => void;
   logger?: { info?: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
 
@@ -833,7 +833,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   // until the probe settles; once ready, run a tick to catch anything queued
   // before boot.
   type BootProbable = {
-    startBootProbe: () => Promise<{ ok: boolean; code?: string; reason?: string; fixCommand?: string }>;
+    startBootProbe: () => Promise<{ ok: boolean; code?: string; reason?: string; fixCommand?: string; unproven?: string }>;
   };
   if (opts.runBootProbe && typeof (provider as unknown as Partial<BootProbable>).startBootProbe === "function") {
     bootProbeInflight = runInTranscriptionScope(scope, () =>
