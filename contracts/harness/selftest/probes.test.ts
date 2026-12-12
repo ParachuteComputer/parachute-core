@@ -274,8 +274,10 @@ describe("live door probes (_probes.ts)", () => {
   test("share-by-email: no join route is false; an answer that is neither no_mail nor no_invite fails the run", async () => {
     features = { ...ALL_ON };
     try {
-      joinReply = { status: 404 };
-      expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+      for (const reply of [{ status: 404 }, { status: 405 }, { status: 404, body: { error: "not_found" } }]) {
+        joinReply = reply;
+        expect((await probeDoor(baseDoor()))["share-by-email"], JSON.stringify(reply)).toBe(false);
+      }
       joinReply = { status: 404, body: { error: "invite_not_found" } };
       await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 404/);
       joinReply = { status: 400, body: { error: "invalid_code" } };

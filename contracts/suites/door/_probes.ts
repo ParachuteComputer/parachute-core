@@ -191,7 +191,8 @@ async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoi
       await r.arrayBuffer().catch(() => {});
       if (!r.ok) failed.push(`${hint}: ${r.status}`);
     } catch (e) {
-      if ((e as Error).message.startsWith("refused:")) throw e; // the harness's own guard, not the door
+      // the harness's own guard, not the door: say so, and still say what is left to revoke
+      if ((e as Error).message.startsWith("refused:")) throw new Error(`${left}; the harness refused its revocation endpoint (${(e as Error).message}); revoke that app by hand`);
       failed.push(`${hint}: ${(e as Error).message}`);
     }
   }
@@ -293,8 +294,9 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     if (j.status === 409 && body?.error === "no_mail") return false;
     // The route is there and would mail a real invite's address: it refuses the made-up code as no invite.
     if (j.status === 404 && body?.error === "no_invite") return true;
-    // No join route at all (a bare 404/405/501, no error of its own): invites are not mailed here.
-    if ((j.status === 404 || j.status === 405 || j.status === 501) && body?.error === undefined) return false;
+    // No join route at all (a 404/405/501 that says nothing of invites): invites are not mailed here. One that names an
+    // invite some other way is an answer this probe can't read, and fails the run below.
+    if ((j.status === 404 || j.status === 405 || j.status === 501) && !/invite/i.test(String(body?.error ?? ""))) return false;
     // Any other answer says neither: no clear answer fails the run.
     throw new Error(`probe: POST /account/invites/join with a made-up code gave ${j.status} ${JSON.stringify(body).slice(0, 200)}`);
   },
