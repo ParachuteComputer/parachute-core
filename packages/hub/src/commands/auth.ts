@@ -25,6 +25,7 @@
 
 import { appendFileSync } from "node:fs";
 import { userInfo } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
   DEFAULT_REAP_AGE_MS,
@@ -40,6 +41,11 @@ import { CONFIG_DIR } from "../config.ts";
 import { GrantError, parseGrantPubkey } from "../grant-access.ts";
 import { listGrantsForUser, revokeGrant } from "../grants.ts";
 import { HUB_SVC } from "../hub-control.ts";
+import {
+  collectSameBoxVaultPorts,
+  notifyLocalVaultsOfRevocation,
+  signRevocationPushToken,
+} from "../vault-revocation-push.ts";
 import { openHubDb } from "../hub-db.ts";
 import { resolveHubIssuer } from "../hub-issuer.ts";
 import { inferAudience } from "../jwt-audience.ts";
@@ -618,7 +624,7 @@ async function runRotateOperator(args: readonly string[], deps: AuthDeps): Promi
     const owner = users[0];
     if (!owner) {
       console.error(
-        "no hub users yet — run `parachute auth set-password` to create the first one before issuing an operator token",
+        "no hub users yet — run `parachute user password` to create the first one before issuing an operator token",
       );
       return 1;
     }
@@ -1337,7 +1343,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`parachute auth mint-token: operator token invalid — ${msg}`);
       console.error(
-        "run `parachute auth rotate-operator` to mint a fresh one, or check that the hub origin matches",
+        "run `parachute user password` to refresh it, or check that the hub origin matches",
       );
       return 1;
     }
@@ -1346,7 +1352,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
         "parachute auth mint-token: no operator token found at ~/.parachute/operator.token",
       );
       console.error(
-        "run `parachute auth set-password` (first run) or `parachute auth rotate-operator` to mint one",
+        "run `parachute user password` to create an admin and mint an operator credential",
       );
       return 1;
     }
@@ -1380,7 +1386,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
     if (!tokenScope.includes("parachute:host:auth")) {
       console.error("parachute auth mint-token: operator token lacks parachute:host:auth scope");
       console.error(
-        "narrowed scope-sets without `auth` (install/start/expose/vault) can't mint follow-on tokens — run `parachute auth rotate-operator --scope-set auth` (or `admin`) for a token that can",
+        "narrowed scope-sets without `auth` (install/start/expose/vault) can't mint follow-on tokens — run `parachute user password` to refresh the operator credential with full admin scope",
       );
       return 1;
     }
@@ -1613,7 +1619,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`parachute auth revoke-token: operator token invalid — ${msg}`);
       console.error(
-        "run `parachute auth rotate-operator` to mint a fresh one, or check that the hub origin matches",
+        "run `parachute user password` to refresh it, or check that the hub origin matches",
       );
       return 1;
     }
@@ -1622,7 +1628,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
         "parachute auth revoke-token: no operator token found at ~/.parachute/operator.token",
       );
       console.error(
-        "run `parachute auth set-password` (first run) or `parachute auth rotate-operator` to mint one",
+        "run `parachute user password` to create an admin and mint an operator credential",
       );
       return 1;
     }
@@ -1643,7 +1649,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
     if (!tokenScope.includes("parachute:host:auth")) {
       console.error("parachute auth revoke-token: operator token lacks parachute:host:auth scope");
       console.error(
-        "narrowed scope-sets without `auth` (install/start/expose/vault) can't revoke tokens — run `parachute auth rotate-operator --scope-set auth` (or `admin`) for a token that can",
+        "narrowed scope-sets without `auth` (install/start/expose/vault) can't revoke tokens — run `parachute user password` to refresh the operator credential with full admin scope",
       );
       return 1;
     }
@@ -1695,6 +1701,22 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
         `parachute auth revoke-token: jti ${jti} could not be revoked (race or concurrent change)`,
       );
       return 1;
+    }
+    // P1-7: immediately notify same-box vault(s) so any live WebSocket
+    // authenticated by this jti closes at once (<1 s) instead of waiting for
+    // the periodic B2 sweep. Best-effort: never fails the CLI revoke.
+    const sameBoxVaultPorts = collectSameBoxVaultPorts({
+      manifestPath: join(configDir, "services.json"),
+      configDir,
+    });
+    if (sameBoxVaultPorts.length > 0) {
+      await notifyLocalVaultsOfRevocation({
+        jtis: [jti],
+        ports: sameBoxVaultPorts,
+        // A push-only pass, not the operator token: with --break-glass the operator token may be the very jti just
+        // revoked, and the vault would refuse it.
+        getBearer: () => signRevocationPushToken(db, issuer),
+      });
     }
     // Use the canonical `tokenRowIdentity` helper rather than reading
     // userId/subject inline. The label is `identity=` (not `subject=`)

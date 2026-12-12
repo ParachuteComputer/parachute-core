@@ -20,7 +20,7 @@
  * so nothing here consumes (or depends on) the process-wide default
  * tracker's counters.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,13 +98,21 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
 // ===========================================================================
 
 describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
+  // The hub dials the upstream before upgrading (P1-6), so the gate tests need one that accepts. Stopping it closes
+  // the sockets the hub pre-dialed for upgrades the spy never bridged.
+  let up: { port: number; stop: () => void };
+  beforeAll(() => {
+    up = startWsEchoUpstream();
+  });
+  afterAll(() => up.stop());
+
   test("HEADLINE: a same-IP upgrade flood is refused past the default per-IP cap (429), not accepted unboundedly", async () => {
     // Pre-fix evidence: run against the unmodified tree (with the default
     // tracker), this expressed-behavior test failed with accepted=40 — the
     // hub had NO connection bound at all.
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       const spy = upgradeSpy("127.0.0.1");
       const tracker = new WsConnectionTracker(); // built-in defaults: 32 / 512
       const fetcher = hubFetch(h.dir, {
@@ -142,7 +150,7 @@ describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
   test("global cap: distinct client IPs are refused once the total is saturated", async () => {
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       const spy = upgradeSpy("127.0.0.1");
       const tracker = new WsConnectionTracker(10, 3); // per-IP generous, total=3
       const fetcher = hubFetch(h.dir, {
@@ -172,7 +180,7 @@ describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
   test("forwarded-header trust: spoofed XFF from a direct (non-loopback) peer does NOT escape the peer's bucket", async () => {
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       // Direct public peer — its XFF is attacker-controlled and must be ignored.
       const spy = upgradeSpy("203.0.113.50");
       const tracker = new WsConnectionTracker(2, 100);
@@ -196,7 +204,7 @@ describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
   test("forwarded-header trust: XFF from a loopback (trusted forwarder) peer DOES key distinct buckets", async () => {
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       const spy = upgradeSpy("127.0.0.1");
       const tracker = new WsConnectionTracker(2, 100);
       const fetcher = hubFetch(h.dir, {
@@ -220,7 +228,7 @@ describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
   test("a failed server.upgrade releases the slot (no leak without a socket)", async () => {
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       const spy = upgradeSpy("127.0.0.1", false); // handshake malformed → upgrade() = false
       const tracker = new WsConnectionTracker(1, 1);
       const fetcher = hubFetch(h.dir, {
@@ -243,7 +251,7 @@ describe("WS connection caps — upgrade-gate refusal (hub#649)", () => {
   test("caps are configurable: an env-built tracker enforces the overridden values", async () => {
     const h = makeHarness();
     try {
-      writeManifest({ services: [wsEntry(12345)] }, h.manifestPath);
+      writeManifest({ services: [wsEntry(up.port)] }, h.manifestPath);
       const caps = wsCapsFromEnv({
         PARACHUTE_WS_MAX_PER_IP: "2",
         PARACHUTE_WS_MAX_TOTAL: "50",
@@ -429,7 +437,7 @@ describe("WS connection caps — integration (real sockets, churn to zero)", () 
     }
   });
 
-  test("bridge-initiated teardown (unreachable upstream) also releases the slot", async () => {
+  test("an unreachable upstream (refused before upgrade) also releases the slot", async () => {
     const h = makeHarness();
     // Bind a port + release it so the upstream connect gets ECONNREFUSED.
     const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
@@ -445,7 +453,8 @@ describe("WS connection caps — integration (real sockets, churn to zero)", () 
       const closed = new Promise<number>((resolve) => {
         ws.addEventListener("close", (ev) => resolve(ev.code));
       });
-      expect(await closed).toBe(1011);
+      // The hub dials the upstream first and refuses the handshake (502), so the client never opens: 1006.
+      expect(await closed).toBe(1006);
       await waitFor(() => tracker.totalCount === 0);
       expect(tracker.keyCount).toBe(0);
     } finally {

@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
  * to swap if a downstream integration needs the ULID prefix.
  */
 import { hash as argonHash, verify as argonVerify } from "@node-rs/argon2";
+import { emitTokensRevoked } from "./jwt-sign.ts";
 
 export interface User {
   id: string;
@@ -824,18 +825,26 @@ export function endVaultAuthorityBeyondRole(db: Database, userId: string, vaultN
   if (isHubAdmin(db, userId)) return;
   const beyond = (scopes: string) => scopesBeyondRole(db, userId, scopes.split(" ").filter((x) => x.length > 0), vaultName);
 
-  const revokeRow = db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL");
-  const revokeFamily = db.prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL");
+  const revokeRow = db.query<{ jti: string }, [string, string]>(
+    "UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL RETURNING jti",
+  );
+  const revokeFamilyRows = db.query<{ jti: string }, [string, string]>(
+    "UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL RETURNING jti",
+  );
   const rows = db
     .query<{ jti: string; family_id: string | null; scopes: string }, [string]>(
       "SELECT jti, family_id, scopes FROM tokens WHERE user_id = ? AND revoked_at IS NULL",
     )
     .all(userId);
+  const revokedJtis: string[] = [];
   for (const row of rows) {
     if (beyond(row.scopes).length === 0) continue;
-    revokeRow.run(stamp, row.jti);
-    if (row.family_id) revokeFamily.run(stamp, row.family_id);
+    for (const r of revokeRow.all(stamp, row.jti)) revokedJtis.push(r.jti);
+    if (row.family_id) {
+      for (const r of revokeFamilyRows.all(stamp, row.family_id)) revokedJtis.push(r.jti);
+    }
   }
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
 
   const dropGrant = db.prepare("DELETE FROM grants WHERE user_id = ? AND client_id = ?");
   const narrowGrant = db.prepare("UPDATE grants SET scopes = ? WHERE user_id = ? AND client_id = ?");
@@ -974,6 +983,7 @@ export async function resetUserPassword(
   // delete race). The outer caller needs to know so its 200/{ok,user} response
   // isn't a lie when the user is gone. Reviewer fold on hub#427.
   let updated = false;
+  let revokedJtis: string[] = [];
   db.transaction(() => {
     const result = db
       .prepare(
@@ -985,10 +995,12 @@ export async function resetUserPassword(
     // Revoke still-active tokens. Audit trail stays on the user row —
     // we don't null `user_id` because the parent users row sticks
     // around (unlike `deleteUser` where the parent vanishes).
-    db.prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(
-      stamp,
-      userId,
-    );
+    revokedJtis = db
+      .query<{ jti: string }, [string, string]>(
+        "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+      )
+      .all(stamp, userId)
+      .map((r) => r.jti);
     // Item G — also kill active sessions in the same transaction. A token
     // revoke alone left a live session cookie valid; an admin reset must
     // force re-auth with the new password (the "old password leaked / stolen
@@ -996,6 +1008,7 @@ export async function resetUserPassword(
     // (same shape as deleteUser).
     db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
   })();
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
   return updated;
 }
 
@@ -1032,16 +1045,19 @@ export function deleteUser(db: Database, userId: string): boolean {
   const row = db.query<Row, [string]>("SELECT * FROM users WHERE id = ?").get(userId);
   if (!row) return false;
   const now = new Date().toISOString();
+  let revokedJtis: string[] = [];
   db.transaction(() => {
     // 1. Revoke + retain tokens for audit. Mark every un-revoked token
     //    revoked, then null out user_id on every token (revoked or
     //    not) so the FK doesn't block the users delete. Backfill
     //    `subject` with the username so the audit trail isn't anchored
     //    to a primary key that just vanished.
-    db.prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(
-      now,
-      userId,
-    );
+    revokedJtis = db
+      .query<{ jti: string }, [string, string]>(
+        "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+      )
+      .all(now, userId)
+      .map((r) => r.jti);
     db.prepare(
       "UPDATE tokens SET subject = COALESCE(subject, ?), user_id = NULL WHERE user_id = ?",
     ).run(row.username, userId);
@@ -1058,6 +1074,7 @@ export function deleteUser(db: Database, userId: string): boolean {
     // 3. Drop the user row itself. The no-FK attribution proof archive remains.
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   })();
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
   return true;
 }
 

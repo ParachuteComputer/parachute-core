@@ -453,6 +453,10 @@ export async function serveInProcess(args: string[]): Promise<never> {
     const hub = await coordinator.track(
       serve({
         supervisor: new InProcessSupervisor({ killTimeoutMs: 2_000 }),
+        onTokensRevoked: (jtis) => {
+          vault.running?.revokeTokens(jtis);
+        },
+        inProcessVaultPort: () => vault.running?.port,
         ...(flags.listen ? { port: flags.listen.port, ...(flags.listen.host !== undefined ? { hostname: flags.listen.host } : {}) } : {}),
       }),
     );

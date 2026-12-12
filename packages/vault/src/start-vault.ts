@@ -80,9 +80,11 @@ import {
   resolveFfmpeg,
 } from "./transcription/resolve-binary.ts";
 import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
+import crypto from "node:crypto";
 import { createSubscribeWsBinding, isWebSocketUpgrade } from "./ws-server.ts";
 import { warnLegacyGlobalApiKeys } from "./auth.ts";
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
+import { validateHubJwt } from "./hub-jwt.ts";
 import pkg from "../package.json" with { type: "json" };
 
 // Register webhook triggers from global config. Replaces the old hardcoded
@@ -127,6 +129,11 @@ export interface RunningVault {
   hostname: string;
   /** When the listener came up (ISO). */
   startedAt: string;
+  /**
+   * Immediately close live WebSockets authenticated by any of `jtis` (4401) and drop the vault's revocation cache
+   * (P1-7, in-process same-box revocation hook).
+   */
+  revokeTokens(jtis: readonly string[]): number;
   /**
    * Stop within `deadline` ms (default 5000): the listener first (requests in flight finish; whatever is still open at
    * 40% of the deadline is closed), then drain the mirror managers, hooks and workers until shortly before the
@@ -944,6 +951,56 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           return new Response(null, { status: 204, headers: corsHeaders });
         }
 
+        // Same-box immediate revocation push (P1-7): loopback-only, authenticated by VAULT_AUTH_TOKEN or a
+        // hub-signed JWT carrying `parachute:revocations:push`. Immediately closes every live WS authenticated by the
+        // revoked jti(s) and drops the vault's revocation cache without waiting for the periodic B2 sweep.
+        if (path === "/internal/revocations") {
+          if (req.method !== "POST") {
+            return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { allow: "POST" } });
+          }
+          const peer = server.requestIP(req)?.address ?? "";
+          if (peer !== "127.0.0.1" && peer !== "::1" && peer !== "::ffff:127.0.0.1") {
+            return Response.json({ error: "forbidden", message: "loopback only" }, { status: 403 });
+          }
+          const authHeader = req.headers.get("authorization");
+          const bearer = authHeader && /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+          if (!bearer) {
+            return Response.json({ error: "unauthorized" }, { status: 401 });
+          }
+          const envToken = process.env.VAULT_AUTH_TOKEN?.trim() ?? "";
+          let authorized = false;
+          if (envToken.length > 0) {
+            const a = Buffer.from(bearer, "utf8");
+            const b = Buffer.from(envToken, "utf8");
+            if (a.length === b.length && crypto.timingSafeEqual(a, b)) authorized = true;
+          }
+          if (!authorized) {
+            try {
+              const claims = await validateHubJwt(bearer);
+              // The hub's push-only scope (hub vault-revocation-push.ts REVOCATION_PUSH_SCOPE): good for this route only.
+              if (!claims.scopes.includes("parachute:revocations:push")) {
+                return Response.json({ error: "insufficient_scope" }, { status: 403 });
+              }
+              authorized = true;
+            } catch {
+              return Response.json({ error: "unauthorized" }, { status: 401 });
+            }
+          }
+          let body: unknown;
+          try {
+            body = await req.json();
+          } catch {
+            return Response.json({ error: "invalid_request", message: "body must be JSON" }, { status: 400 });
+          }
+          const rawJtis = (body && typeof body === "object" && "jtis" in body) ? (body as { jtis: unknown }).jtis : undefined;
+          if (!Array.isArray(rawJtis) || rawJtis.length > 1000) {
+            return Response.json({ error: "invalid_request", message: "jtis must be an array (max 1000)" }, { status: 400 });
+          }
+          const jtis = rawJtis.filter((j): j is string => typeof j === "string" && j.length > 0 && j.length <= 256);
+          const closed = subscribeWs.revokeTokens(jtis);
+          return Response.json({ ok: true, revoked: jtis.length, closed }, { status: 200 });
+        }
+
         // Refuse before WS upgrade and before any route can open/maintain a paused DB.
         const vaultSegment = /^\/vault\/([^/]+)/.exec(path)?.[1];
         const vaultsNow = vaultSegment ? listVaults() : null;
@@ -1024,7 +1081,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     }, STOP_POLL_MS);
     stopTimer.unref();
 
-    return { port: server.port ?? port, hostname, startedAt, stop };
+    return { port: server.port ?? port, hostname, startedAt, revokeTokens: subscribeWs.revokeTokens, stop };
   } catch (err) {
     await stop({ reason: "start failed" });
     throw err;

@@ -843,3 +843,56 @@ describe("WS live-query — snapshot=none skips the snapshot (T-700 F11)", () =>
     }
   });
 });
+
+describe("WS live-query — immediate same-box revocation push (P1-7)", () => {
+  it("revokeTokens closes matching live sockets immediately (4401), leaks zero subsequent writes, drops revocation cache, and leaves other sockets open", async () => {
+    let cacheResets = 0;
+    const jtiAuth: SubscribeWsDeps["authenticate"] = async (req) => {
+      const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+      if (token === "tok-a" || token === "tok-b") {
+        return {
+          permission: "full",
+          scopes: ["vault:read"],
+          legacyDerived: false,
+          scoped_tags: null,
+          vault_name: null,
+          caller_jti: token === "tok-a" ? "jti-a" : "jti-b",
+          actor: "test",
+          via: "api",
+        };
+      }
+      return { error: Response.json({ error: "Unauthorized" }, { status: 401 }) };
+    };
+    // Huge revalidateMs so the periodic B2 sweep cannot fire during this test.
+    const { server, binding } = makeServer({
+      authenticate: jtiAuth,
+      revalidateMs: 600_000,
+      resetRevocationCache: () => {
+        cacheResets++;
+      },
+    });
+    const a = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    const b = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await Promise.all([a.ready(), b.ready()]);
+    a.send({ type: "auth", token: "tok-a" });
+    b.send({ type: "auth", token: "tok-b" });
+    await Promise.all([a.readSnapshot(), b.readSnapshot()]);
+
+    await store.createNote("before revoke", { tags: ["chat"] });
+    expect((await a.nextMessage()).note.content).toBe("before revoke");
+    expect((await b.nextMessage()).note.content).toBe("before revoke");
+
+    // Push revocation for jti-a and IMMEDIATELY write a note (0 ms gap).
+    const closedCount = binding.revokeTokens(["jti-a"]);
+    await store.createNote("after revoke", { tags: ["chat"] });
+
+    expect(closedCount).toBe(1);
+    expect(cacheResets).toBe(1);
+    const closed = await a.waitClose(1_000);
+    expect(closed).toEqual({ code: 4401, reason: "token revoked" });
+    // Socket B stays open and receives the post-revocation write; Socket A never saw it.
+    expect((await b.nextMessage()).note.content).toBe("after revoke");
+    await expect(a.nextMessage(150)).rejects.toThrow("ws message timeout");
+    b.close();
+  });
+});
