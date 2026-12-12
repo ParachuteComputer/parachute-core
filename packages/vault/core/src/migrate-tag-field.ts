@@ -39,6 +39,7 @@ import type { Store, Note } from "./types.js";
 import type { ValidationWarning } from "./schema-defaults.js";
 import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
 import { enforceStrictWrite } from "./mcp.js";
+import { walkNotesPaged } from "./notes.js";
 
 // Re-export for callers (tests, server layer) that work with the bypass
 // logger's violation list without importing schema-defaults directly.
@@ -402,40 +403,46 @@ export async function migrateTagField(
       ? makeFieldValidator(store, tag, field)
       : undefined;
 
-  const notes = await collectTaggedNotes(store, tag);
-
   const changes: MigrateChange[] = [];
   const errors: MigrateErroredNote[] = [];
-  // Parallel list of (note, result) for the write phase — keeps the transform
-  // pass and the write pass from diverging on which notes change.
-  const pending: { note: Note; result: TransformResult }[] = [];
+  // Parallel list of lean note headers + transform result for the write phase —
+  // keeps the transform pass and the write pass from diverging without holding
+  // every note's full body in memory across pages (T-700 K-5).
+  const pending: { note: Pick<Note, "id" | "path" | "tags" | "metadata">; result: TransformResult }[] = [];
+  let scanned = 0;
 
-  for (const note of notes) {
-    const meta = (note.metadata ?? {}) as Record<string, unknown>;
-    const present = Object.prototype.hasOwnProperty.call(meta, field);
-    const current = present ? meta[field] : undefined;
-    let result: TransformResult | null;
-    try {
-      result = applyTransform(field, current, present, transform, isValid);
-    } catch (err) {
-      errors.push({
-        id: note.id,
-        path: note.path ?? null,
-        before: current,
-        error: err instanceof Error ? err.message : String(err),
+  for await (const batch of walkNotesPaged(store, { tags: [tag] })) {
+    for (const note of batch) {
+      scanned++;
+      const meta = (note.metadata ?? {}) as Record<string, unknown>;
+      const present = Object.prototype.hasOwnProperty.call(meta, field);
+      const current = present ? meta[field] : undefined;
+      let result: TransformResult | null;
+      try {
+        result = applyTransform(field, current, present, transform, isValid);
+      } catch (err) {
+        errors.push({
+          id: note.id,
+          path: note.path ?? null,
+          before: current,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+      if (result === null) continue; // unchanged
+      pending.push({
+        note: { id: note.id, path: note.path, tags: note.tags, metadata: note.metadata },
+        result,
       });
-      continue;
-    }
-    if (result === null) continue; // unchanged
-    pending.push({ note, result });
-    if (changes.length < sampleSize) {
-      changes.push({
-        id: note.id,
-        path: note.path ?? null,
-        before: current,
-        after: result.value,
-        ...(result.dropField ? { renamedTo: result.setField } : {}),
-      });
+      if (changes.length < sampleSize) {
+        changes.push({
+          id: note.id,
+          path: note.path ?? null,
+          before: current,
+          after: result.value,
+          ...(result.dropField ? { renamedTo: result.setField } : {}),
+        });
+      }
     }
   }
 
@@ -443,9 +450,9 @@ export async function migrateTagField(
     tag,
     field,
     transform,
-    scanned: notes.length,
+    scanned,
     changed: pending.length,
-    unchanged: notes.length - pending.length - errors.length,
+    unchanged: scanned - pending.length - errors.length,
     errored: errors.length,
     sample: changes,
     errors,
@@ -540,13 +547,6 @@ function makeFieldValidator(
       (w) => w.field === field && w.schema === decider && w.reason !== "schema_conflict" && w.reason !== "missing_required",
     );
   };
-}
-
-/** Pull every note carrying `tag` (hierarchy-expanded by the store). */
-async function collectTaggedNotes(store: Store, tag: string): Promise<Note[]> {
-  // The migration must see EVERY tagged note, not a default page. Use a large
-  // limit — the same approach `syncAllWikilinks` takes for a whole-vault sweep.
-  return store.queryNotes({ tags: [tag], limit: 1_000_000 });
 }
 
 // ---------------------------------------------------------------------------

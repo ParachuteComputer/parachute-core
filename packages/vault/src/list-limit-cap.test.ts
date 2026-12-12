@@ -119,6 +119,17 @@ describe("list limit is capped at 1000", () => {
     const result = (await query.execute({ search: "made", limit: 5000 })) as any;
     const notes = Array.isArray(result) ? result : result.notes;
     expect(notes.length).toBe(1000);
+    expect(result.warnings.find((w: any) => w.code === "limit_clamped")).toMatchObject({ requested: 5000, limit: 1000 });
+  });
+
+  it("MCP query-records: limit 1000000 returns 1000 records with the limit_clamped warning", async () => {
+    const { addRecordTools } = await import("../core/src/mcp-records.ts");
+    const queryRecords = addRecordTools(generateMcpTools(store)).find((t) => t.name === "query-records")!;
+    const result = (await queryRecords.execute({ limit: 1000000 })) as any;
+    expect(result.records.length).toBe(1000);
+    const clamped = result.warnings.find((w: any) => w.code === "limit_clamped");
+    expect(clamped).toMatchObject({ requested: 1000000, limit: 1000 });
+    expect(clamped.message).toContain('cursor: ""');
   });
 
   it("a scoped aggregate still counts every match, past 1000", async () => {

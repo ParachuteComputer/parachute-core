@@ -51,10 +51,16 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
     },
     runPrune: async ({ outDir }) => {
       const store = getVaultStore(vaultName);
-      // Build the valid-id sets the prune sweep needs. Single-query
-      // walk per dimension; cheap on typical vaults.
-      const allNotes = await store.queryNotes({ limit: 1_000_000, sort: "asc" });
-      const validNoteIds = new Set(allNotes.map((n) => n.id));
+      // The valid-id sets the prune sweep needs: ids only, one read each, so no
+      // note body is loaded (T-700 K-5). One snapshot, not a cursor walk: a walk
+      // ordered by update time misses a note written mid-walk with an older
+      // timestamp (an import), and the sweep would delete its fresh file.
+      const ids = (sql: string) => new Set(store.db.query<{ id: string }, []>(sql).all().map((r) => r.id));
+      const { validNoteIds, validAttachmentIds } = store.db.transaction(() => ({
+        validNoteIds: ids("SELECT id FROM notes"),
+        // Only a live note's attachments, without relying on the cascade having run.
+        validAttachmentIds: ids("SELECT a.id FROM attachments a JOIN notes n ON n.id = a.note_id"),
+      })).deferred();
       // The mirror exports in the default format (4; definitions as in 3): every type the vault defines gets `.parachute/types/<name>.yaml`
       // (a built-in only when a person added fields to it), and a plain tag with a description gets
       // `.parachute/tags/<name>.yaml`. The keep-lists name exactly those, or every mirror run would write a sidecar and
@@ -64,12 +70,6 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
       const validPlainTagNames = new Set(
         listPlainTags(store.db).filter((t) => t.description).map((t) => t.name),
       );
-      // Attachment IDs across all notes (the prune sweep keys on id).
-      const validAttachmentIds = new Set<string>();
-      for (const note of allNotes) {
-        const atts = await store.getAttachments(note.id);
-        for (const a of atts) validAttachmentIds.add(a.id);
-      }
       const stats = pruneOrphans({
         outDir,
         validNoteIds,

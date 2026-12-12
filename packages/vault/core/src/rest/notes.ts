@@ -70,6 +70,7 @@ import {
   validateCreatedAt,
   validateExtension,
   validatePath,
+  walkNotesPaged,
 } from "../notes.js";
 import { notificationCreatePlan, refuseNotificationSideChanges } from "../notifications.js";
 import { normalizePath } from "../paths.js";
@@ -1130,42 +1131,29 @@ async function handleNotesInner(
           if (tagScope.raw === null && !skillsAreHidden(db, tagScope)) {
             rows = await store.aggregateNotes({ ...queryOpts, aggregate: aggregateParsed.aggregate });
           } else {
-            // Tag-scoped or skills-pinned: filter to visible notes FIRST — fetch every note
-            // the OTHER filters match (unpaginated, same `limit: 1000000`
-            // "get everything" convention core's `syncAllWikilinks` uses),
-            // narrow via the SAME visibility filter every other read
-            // path applies, THEN aggregate over just that visible id set
-            // (reusing the `ids` filter `near` already pushes into SQL).
-            const allMatches = await store.queryNotes({ ...queryOpts, limit: 1000000, offset: 0 });
-            let visible = filterNotesByVisibility(db, allMatches, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
-            // vault#581 auth review: a rollup over `has_ambiguous_links` is
-            // the same oracle as the note-level filter — a non-zero count
-            // still reveals the collision — so re-decide each note's
-            // ambiguity on the visible sub-vault before aggregating.
-            visible = narrowByVisibleAmbiguity(
-              db,
-              visible,
-              parseBoolOrUndef(parseQuery(url, "has_ambiguous_links")),
-              ambiguityVisibilityFor(db, tagScope),
-            );
-            // vault#239: the `has_broken_links` rollup is the same oracle for
-            // the same reason — re-decide brokenness on the sub-vault too.
-            visible = narrowByVisibleBrokenness(
-              db,
-              visible,
-              parseBoolOrUndef(parseQuery(url, "has_broken_links")),
-              ambiguityVisibilityFor(db, tagScope),
-            );
-            visible = linkOps.narrowByVisibleLinks(
-              db,
-              visible,
-              parseBoolOrUndef(parseQuery(url, "has_links")),
-              ambiguityVisibilityFor(db, tagScope),
-            );
+            // Tag-scoped or skills-pinned: page through matching visible notes
+            // in bounded batches (T-700 K-5 — no million-row read in memory),
+            // narrow each page via the reader's view of link predicates, and
+            // keep only surviving ids for the rollup (reusing the `ids` filter
+            // `near` already pushes into SQL).
+            // vault#581 / vault#239: rollups over `has_ambiguous_links` /
+            // `has_broken_links` are the same oracle as the note-level filter,
+            // so re-decide each batch on the visible sub-vault first.
+            const visibleIds: string[] = [];
+            const hasAmbiguousLinks = parseBoolOrUndef(parseQuery(url, "has_ambiguous_links"));
+            const hasBrokenLinks = parseBoolOrUndef(parseQuery(url, "has_broken_links"));
+            const hasLinks = parseBoolOrUndef(parseQuery(url, "has_links"));
+            const ambVisible = ambiguityVisibilityFor(db, tagScope);
+            for await (const batch of walkNotesPaged(store, queryOpts, scopeVisible)) {
+              let visible = narrowByVisibleAmbiguity(db, batch, hasAmbiguousLinks, ambVisible);
+              visible = narrowByVisibleBrokenness(db, visible, hasBrokenLinks, ambVisible);
+              visible = linkOps.narrowByVisibleLinks(db, visible, hasLinks, ambVisible);
+              for (const n of visible) visibleIds.push(n.id);
+            }
             // Always run the rollup, even on an empty visible set: ungrouped
             // count (vault#626) must return `[{group:null,value:0}]`, not `[]`.
             // (the prefix again: under a folder, group_by "folder" groups one step below it)
-            rows = await store.aggregateNotes({ ids: visible.map((n) => n.id), pathPrefix: queryOpts.pathPrefix, aggregate: aggregateParsed.aggregate });
+            rows = await store.aggregateNotes({ ids: visibleIds, pathPrefix: queryOpts.pathPrefix, aggregate: aggregateParsed.aggregate });
             // That note-level narrowing isn't sufficient on its own under
             // `group_by: "tag"`: a note can be in scope via one tag while
             // ALSO carrying an out-of-scope co-tag, and a tag rollup's
