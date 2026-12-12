@@ -18,6 +18,7 @@
  * graceful exit. No real wall-clock sleeps longer than the interval.
  */
 
+import { Database } from "bun:sqlite";
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -76,6 +77,8 @@ function setupBareVault(parachuteHome: string, name: string): void {
     path.join(vaultsDir, name, "vault.yaml"),
     `name: ${name}\napi_keys: []\n`,
   );
+  // And its database, as `vault new` makes it: a vault.yaml with no vault.db is a vault whose data is missing (T-700 P0-1).
+  new Database(path.join(vaultsDir, name, "vault.db")).close();
   const globalPath = path.join(parachuteHome, "vault", "config.yaml");
   if (!fs.existsSync(globalPath)) {
     fs.mkdirSync(path.dirname(globalPath), { recursive: true });

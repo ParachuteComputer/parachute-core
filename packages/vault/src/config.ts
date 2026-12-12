@@ -1906,6 +1906,23 @@ export class UnreadablePrivateTagsError extends Error {
   }
 }
 
+/**
+ * The vaults this process is making (wrote the first vault.yaml of, database not yet opened), by database path
+ * (T-700 P0-1). Only the process making a vault opens its database before there is one; anywhere else a vault.yaml without its vault.db is a vault
+ * whose data is missing, never one to make again empty (vault-store.ts VaultDataMissingError).
+ */
+const madeHere = new Set<string>();
+
+/** Whether this process is making the vault (wrote its first vault.yaml, hasn't opened its vault.db yet). */
+export function vaultMadeHere(name: string): boolean {
+  return madeHere.has(vaultDbPath(name));
+}
+
+/** The vault's database is made: from here on, its vault.db going missing is data missing, here too. */
+export function vaultDbMade(name: string): void {
+  madeHere.delete(vaultDbPath(name));
+}
+
 export function writeVaultConfig(config: VaultConfig, nameOnlySource?: string): void {
   // Name-only mode re-emits the original YAML verbatim (only `name:` changes),
   // so an unreadable private_tags key survives untouched; only a full
@@ -1916,6 +1933,7 @@ export function writeVaultConfig(config: VaultConfig, nameOnlySource?: string): 
   const dir = vaultDir(config.name);
   mkdirSync(dir, { recursive: true });
   const configPath = vaultConfigPath(config.name);
+  if (!existsSync(configPath)) madeHere.add(vaultDbPath(config.name));
   // Rename changes only identity. Preserve even unknown fields and raw YAML
   // (including private_tags) that this version's serializer cannot round-trip.
   const yaml = nameOnlySource === undefined ? serializeVaultConfig(config)
