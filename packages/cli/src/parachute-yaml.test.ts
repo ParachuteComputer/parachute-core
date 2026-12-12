@@ -270,4 +270,23 @@ describe("transcription.* settings in parachute.yaml (T-701 C3)", () => {
       from: "env TRANSCRIPTION_URL",
     });
   });
+
+  test("supports transcription.cleanup.url and transcription.cleanup.model without false fileWarnings (T-701 C4)", () => {
+    setSetting(home, "transcription.cleanup.url", "http://127.0.0.1:11434/");
+    setSetting(home, "transcription.cleanup.model", "llama3.2");
+
+    expect(getSetting(home, "transcription.cleanup.url")).toBe("http://127.0.0.1:11434");
+    expect(getSetting(home, "transcription.cleanup.model")).toBe("llama3.2");
+    expect(fileWarnings(read())).toEqual([]);
+
+    const env: NodeJS.ProcessEnv = {};
+    applyParachuteYaml(home, { env, server: false });
+    expect(env.TRANSCRIPTION_CLEANUP_URL).toBe("http://127.0.0.1:11434");
+    expect(env.TRANSCRIPTION_CLEANUP_MODEL).toBe("llama3.2");
+
+    // Misspelled key under transcription.cleanup is still warned about.
+    const w = fileWarnings("transcription:\n  cleanup:\n    modle: llama3.2\n");
+    expect(w).toHaveLength(1);
+    expect(w[0]).toMatch(/transcription\.cleanup\.modle.*Did you mean "transcription\.cleanup\.model"/);
+  });
 });

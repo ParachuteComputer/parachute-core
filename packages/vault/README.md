@@ -446,6 +446,16 @@ user edited the note while pending).
 - `transcription.http_extensions` (`TRANSCRIPTION_HTTP_EXTENSIONS`, default
   `true` on a box): sends Parachute extension form parts (`diarize`, `context`)
   on `http` requests. Set `false` for strict third-party OpenAI-compatible APIs.
+- `transcription.cleanup.url` (`TRANSCRIPTION_CLEANUP_URL`, default **off** on a
+  box): optional OpenAI-compatible chat-completions endpoint for punctuation,
+  casing, and hesitation-filler cleanup. Every cleanup output is checked by a
+  deterministic word-preservation faithfulness guard; any added, altered,
+  reordered, or dropped content word (or endpoint error) falls back to the raw
+  transcript.
+- `transcription.cleanup.model` (`TRANSCRIPTION_CLEANUP_MODEL`): optional model
+  id forwarded to the cleanup endpoint.
+- `TRANSCRIPTION_CLEANUP_TOKEN` (`.env` secret): optional Bearer token for the
+  cleanup endpoint.
 
 The `http` engine POSTs multipart audio with `response_format=verbose_json` to
 `${TRANSCRIPTION_URL}/v1/audio/transcriptions` and accepts both `verbose_json`
@@ -458,10 +468,13 @@ uninstall scribe` removes them again. With `transcription.engine: off`, uploads
 are not transcribed and no failed transcript notes are written.
 
 Request timeouts scale with audio duration (the upload's `duration_ms`: `max(120 s, 2 × duration)`, capped
-at 60 min). On success the worker records `transcript` + `transcribe_done_at` +
-`transcribe_duration_ms` on the attachment row. Failures retry 5xx / network
-errors with exponential backoff up to three attempts before flipping
-`transcribe_status` to `"failed"`; 4xx responses are treated as terminal.
+at 60 min). On success the worker records the unified attachment metadata contract on the attachment row:
+`transcript` (always the raw ASR words, even when cleaned text was written to the note body),
+`transcribe_cleaned` (`true` only when cleaned text passed the faithfulness guard), `transcribe_audio_seconds`
+(`number | null`, from provider duration when reported), `transcribe_duration_ms`, `transcribe_engine`
+(`"local"` or `"http"`), `transcribe_model` (`string | null`), and `transcribe_done_at`. Failures retry 5xx /
+network errors with exponential backoff up to three attempts before flipping `transcribe_status` to `"failed"`
+with `transcribe_error` and `transcribe_error_code`; 4xx responses are treated as terminal.
 
 Per-vault `audio_retention` controls what happens to the audio file on disk once the worker reaches a terminal state. It's readable and mutable at runtime via `GET` / `PATCH /api/vault` (under `config.audio_retention`), or by hand-editing `vault.yaml`.
 

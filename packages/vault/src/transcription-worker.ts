@@ -66,7 +66,12 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "../core/src/transcription/provider.ts";
+import {
+  cleanupTranscript,
+  type TranscriptCleanupConfig,
+} from "../core/src/transcription/cleanup.ts";
 import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
+import { normalizeTranscriptionEngine } from "./transcription/select.ts";
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 
 /**
@@ -172,6 +177,13 @@ export interface TranscriptionWorkerOpts {
    */
   provider?: TranscriptionProvider;
   /**
+   * Optional OpenAI-compatible post-transcription cleanup pass (default OFF).
+   * When `cleanup.url` is configured, cleaned text is verified by the
+   * faithfulness guard and written to the note body while raw words always
+   * remain in attachment `metadata.transcript`.
+   */
+  cleanup?: TranscriptCleanupConfig;
+  /**
    * When true and the provider implements `startBootProbe()`, run the one-time
    * startup silent-WAV probe immediately inside this worker's cancellation
    * scope (so `stop()` cleanly kills an in-flight probe). Default false so
@@ -207,7 +219,13 @@ interface PendingMeta {
   transcribe_backoff_until?: string;
   transcribe_requested_at?: string;
   transcribe_error?: string;
+  transcribe_error_code?: string;
   transcript?: string;
+  transcribe_cleaned?: boolean;
+  transcribe_audio_seconds?: number | null;
+  transcribe_duration_ms?: number;
+  transcribe_engine?: string;
+  transcribe_model?: string | null;
   transcribe_done_at?: string;
   /**
    * Marker stamped by the attachment-write code path (vault#353) when the
@@ -258,6 +276,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   });
 
   let stopped = false;
+  /** This worker's cleanup requests: aborted by stop(), so a slow cleanup endpoint never holds shutdown. */
+  const cleanupAbort = new AbortController();
   /** This worker's provider calls: cancelled by stop() (see transcription/spawn.ts). */
   const scope: TranscriptionScope = { cancelled: false };
   let inflight: Promise<void> = Promise.resolve();
@@ -552,6 +572,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         ...meta,
         transcribe_status: "failed",
         transcribe_error: "audio file not found",
+        transcribe_error_code: "audio_missing",
       }, { skillAuthority: attSkillAuthority });
       if (isAutoOrigin) {
         await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined);
@@ -570,7 +591,12 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       context = await fetchContextEntries(store, predicates, logger);
     }
 
-    let scribeResult: { text: string; durationMs: number };
+    let scribeResult: {
+      text: string;
+      durationMs: number;
+      audioSeconds: number | null;
+      model: string | null;
+    };
     try {
       // Read the audio + call the provider inside this try so a read failure
       // (a race deleting the file between existsSync and read) is handled the
@@ -595,13 +621,27 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
         }),
       );
-      scribeResult = { text: result.text, durationMs: Date.now() - startedAt };
+      const rawAudioSeconds = result.audioSeconds ?? result.duration;
+      const audioSeconds =
+        typeof rawAudioSeconds === "number" && Number.isFinite(rawAudioSeconds) && rawAudioSeconds >= 0
+          ? rawAudioSeconds
+          : null;
+      const reportedModel = result.model?.trim() || provider.model?.trim() || null;
+      scribeResult = {
+        text: result.text,
+        durationMs: Date.now() - startedAt,
+        audioSeconds,
+        model: reportedModel,
+      };
     } catch (err) {
       // Stopped while the provider worked (its subprocess killed by stop()): write nothing, the attachment stays
       // pending for the next start; the store may be closed now.
       if (stopped) return;
       const errMsg = err instanceof Error ? err.message : String(err);
       const apiErr = err instanceof TranscriptionError ? err : null;
+      const errorCode =
+        apiErr?.code ??
+        (apiErr?.httpStatus !== undefined ? `http_${apiErr.httpStatus}` : "transcription_error");
       // A non-retriable provider error (a 4xx the operator must fix — no
       // provider configured, bad auth) is terminal immediately. Re-POSTing the
       // same audio would keep failing; retries don't help. This is the
@@ -621,7 +661,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           transcribe_status: "failed",
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
-          ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
+          transcribe_error_code: errorCode,
         };
         await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
@@ -647,12 +687,30 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         transcribe_attempts: nextAttempts,
         transcribe_backoff_until: backoffUntil,
         transcribe_error: errMsg,
+        transcribe_error_code: errorCode,
       }, { skillAuthority: attSkillAuthority });
       return;
     }
 
     if (stopped) return; // as above: no write after stop()
-    const { text: transcript, durationMs } = scribeResult;
+    const { text: rawTranscript, durationMs, audioSeconds, model: modelId } = scribeResult;
+
+    // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
+    // Cleaned text is verified by the deterministic faithfulness guard and
+    // written to the note body; raw words ALWAYS remain in attachment
+    // `metadata.transcript`. Any error or guard rejection falls back to raw.
+    const cleanupOutcome = opts.cleanup?.url
+      ? await cleanupTranscript(rawTranscript, {
+          ...opts.cleanup,
+          fetchImpl: opts.cleanup.fetchImpl ?? fetchImpl,
+          signal: cleanupAbort.signal,
+          logger: { warn: (...args) => logger.error(...args) },
+        })
+      : { text: rawTranscript, raw: rawTranscript, cleaned: false };
+    if (stopped) return;
+    const noteBodyText = cleanupOutcome.text;
+    const transcribeCleaned = cleanupOutcome.cleaned;
+    const transcribeEngine = normalizeTranscriptionEngine(provider.name) ?? provider.name;
 
     // Auto-origin success: materialize the transcript note (vault#353). The
     // note's path is `<attachment-path>.transcript.md`, its frontmatter links
@@ -664,7 +722,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           attachmentId: attachment.id,
           attachmentNoteId: attachment.noteId,
           status: "complete",
-          text: transcript,
+          text: noteBodyText,
           durationMs,
         });
       } catch (err) {
@@ -709,13 +767,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
             // user content, and String.replace treats `$&`, `$\``, `$'`,
             // `$1`-`$9` as special patterns in a string replacement. A
             // transcript containing `$&` would otherwise inject the matched
-            // marker text into the body. `() => transcript` returns the text
+            // marker text into the body. `() => noteBodyText` returns the text
             // verbatim.
-            body = note.content.replace(successTarget, () => transcript);
+            body = note.content.replace(successTarget, () => noteBodyText);
           } else {
             body = note.content.length > 0
-              ? `${note.content}\n\n${transcript}`
-              : transcript;
+              ? `${note.content}\n\n${noteBodyText}`
+              : noteBodyText;
           }
           // Segmented: the stub is SHARED across this note's parts — keep it
           // set so sibling parts still resolve their own slots. Return content
@@ -731,15 +789,19 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       );
     }
 
-    // Always record the transcript on the attachment, even if the note
-    // already moved on — the transcript is otherwise discarded.
+    // Always record the raw transcript + canonical metadata contract (T-701 C4)
+    // on the attachment, even if the note already moved on.
     const doneMeta: PendingMeta = {
       ...meta,
       transcribe_status: "done",
       transcribe_attempts: attempts + 1,
       transcribe_done_at: new Date().toISOString(),
       transcribe_duration_ms: durationMs,
-      transcript,
+      transcribe_audio_seconds: audioSeconds,
+      transcribe_engine: transcribeEngine,
+      transcribe_model: modelId,
+      transcribe_cleaned: transcribeCleaned,
+      transcript: rawTranscript,
     };
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
@@ -871,6 +933,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       if (timer) { clearTimeout(timer); timer = null; }
       // A local provider's subprocess would otherwise run on until its timeout (600 s), or start after this.
       cancelTranscriptionScope(scope);
+      cleanupAbort.abort();
       await Promise.allSettled([inflight, bootProbeInflight]);
     },
     tick,

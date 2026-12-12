@@ -90,6 +90,8 @@ export interface WhisperCppProviderOpts {
   binPath?: string;
   /** Which CLI `binPath` is — decides the argv shape. */
   engine: TranscriptionEngine;
+  /** Configured catalog model id (e.g. `parakeet-tdt-0.6b-v3-q8_0`), recorded on attachment metadata. */
+  modelId?: string;
   /** Path to the ggml model `.bin`. Undefined ⇒ unavailable. */
   modelPath?: string;
   /** ffmpeg binary (default "ffmpeg", resolved on PATH). */
@@ -112,6 +114,12 @@ export interface WhisperCppProviderOpts {
   arch?: string;
   /** Header reader override for binary architecture check (tests inject). */
   readHeaderImpl?: (p: string) => Uint8Array | null;
+  /** Optional dynamic binary resolver used on P1-9 retry re-probe so path changes are detected. */
+  resolveBinPath?: () => string | undefined;
+  /** Optional dynamic model path resolver used on P1-9 retry re-probe. */
+  resolveModelPath?: () => string | undefined;
+  /** Optional engine fingerprint override (tests inject). */
+  fingerprintImpl?: (binPath: string | undefined, modelPath: string | undefined) => string;
 }
 
 /**
@@ -156,10 +164,11 @@ export function parseCliOutput(stdout: string): string {
 
 export class WhisperCppProvider implements TranscriptionProvider {
   readonly name = "local";
+  readonly model: string | undefined;
 
-  private readonly binPath: string | undefined;
+  private binPath: string | undefined;
   private readonly engine: TranscriptionEngine;
-  private readonly modelPath: string | undefined;
+  private modelPath: string | undefined;
   private readonly ffmpegPath: string;
   private readonly timeoutMs: number;
   private readonly probeTimeoutMs: number;
@@ -170,6 +179,9 @@ export class WhisperCppProvider implements TranscriptionProvider {
   private readonly platform: string | undefined;
   private readonly arch: string | undefined;
   private readonly readHeaderImpl: ((p: string) => Uint8Array | null) | undefined;
+  private readonly resolveBinPath: (() => string | undefined) | undefined;
+  private readonly resolveModelPath: (() => string | undefined) | undefined;
+  private readonly fingerprintImpl: (binPath: string | undefined, modelPath: string | undefined) => string;
   /** Once available, stays available for this process — avoids re-statting. */
   private cachedAvailable = false;
   /** Cached header-check / startup boot-probe state. */
@@ -178,6 +190,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
   constructor(opts: WhisperCppProviderOpts) {
     this.binPath = opts.binPath;
     this.engine = opts.engine;
+    this.model = opts.modelId?.trim() || undefined;
     this.modelPath = opts.modelPath;
     this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -189,6 +202,9 @@ export class WhisperCppProvider implements TranscriptionProvider {
     this.platform = opts.platform;
     this.arch = opts.arch;
     this.readHeaderImpl = opts.readHeaderImpl;
+    this.resolveBinPath = opts.resolveBinPath;
+    this.resolveModelPath = opts.resolveModelPath;
+    this.fingerprintImpl = opts.fingerprintImpl ?? engineFingerprint;
   }
 
   /** Latch `engine_broken` with `reason` and return the matching probe result. */
@@ -197,7 +213,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
       status: "engine_broken",
       reason,
       fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
-      fingerprint: engineFingerprint(this.binPath, this.modelPath),
+      fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
     };
     this.cachedAvailable = false;
     return { ok: false, code: "engine_broken", reason, fixCommand: TRANSCRIPTION_REPAIR_COMMAND };
@@ -206,6 +222,38 @@ export class WhisperCppProvider implements TranscriptionProvider {
   /** Current cached startup probe / header check state. */
   getProbeState(): BootProbeState {
     return this.probeState;
+  }
+
+  /**
+   * P1-9: when `engine_broken` is latched, check whether the binary or model
+   * files on disk changed (mtime, size, or resolved path) since the failure
+   * was latched. If changed, reset the latch and re-run the 1-second silence
+   * probe automatically; if unchanged, refuse immediately without spawning.
+   */
+  async reprobeIfChanged(): Promise<BootProbeResult> {
+    if (this.probeState.status === "starting") return this.probeState.promise;
+    if (this.probeState.status === "ready") return { ok: true };
+    if (this.probeState.status === "idle") return this.startBootProbe();
+
+    // Currently `engine_broken`: compare current disk fingerprint against latched.
+    const nextBinPath = this.resolveBinPath ? this.resolveBinPath() : this.binPath;
+    const nextModelPath = this.resolveModelPath ? this.resolveModelPath() : this.modelPath;
+    const currentFp = this.fingerprintImpl(nextBinPath, nextModelPath);
+    if (currentFp === this.probeState.fingerprint) {
+      return {
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      };
+    }
+
+    // Binary/model changed on disk — clear latch and re-probe automatically.
+    this.binPath = nextBinPath;
+    this.modelPath = nextModelPath;
+    this.probeState = { status: "idle" };
+    this.cachedAvailable = false;
+    return this.startBootProbe();
   }
 
   /** Instant, spawn-free binary header architecture check. Latches `engine_broken` on mismatch. */
@@ -221,7 +269,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
         status: "engine_broken",
         reason: res.reason,
         fixCommand: res.fixCommand,
-        fingerprint: engineFingerprint(this.binPath, this.modelPath),
+        fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
       };
       this.cachedAvailable = false;
     }
@@ -329,7 +377,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
           status: "engine_broken",
           reason,
           fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
-          fingerprint: engineFingerprint(this.binPath, this.modelPath),
+          fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
         };
         this.cachedAvailable = false;
         return {
@@ -499,7 +547,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
             status: "engine_broken",
             reason,
             fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
-            fingerprint: engineFingerprint(this.binPath, this.modelPath),
+            fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
           };
           this.cachedAvailable = false;
           throw new TranscriptionError(reason, { code: "engine_broken", retriable: false });
@@ -516,7 +564,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
         // anyway, and a transient blip gets its retry.
         throw new Error("transcription produced no text");
       }
-      return { text };
+      return { text, ...(this.model ? { model: this.model } : {}) };
     } finally {
       await Promise.all([
         unlink(srcPath).catch(() => {}),

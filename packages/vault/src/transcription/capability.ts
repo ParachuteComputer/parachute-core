@@ -70,6 +70,7 @@ export function defaultTranscriptionProvider(): TranscriptionProvider {
     return new WhisperCppProvider({
       binPath: model ? resolveCliBinary(model.engine) : undefined,
       engine: model?.engine ?? "whisper",
+      modelId: model?.id,
       modelPath: model ? join(managedModelDir(), model.filename) : undefined,
       ffmpegPath: resolveFfmpeg(),
     });

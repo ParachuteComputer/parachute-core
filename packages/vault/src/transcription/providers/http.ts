@@ -121,9 +121,14 @@ export function parseVerboseJsonResponse(raw: unknown): TranscribeResult {
     language?: unknown;
     segments?: unknown;
     speakers?: unknown;
+    model?: unknown;
   };
 
   const result: TranscribeResult = { text: body.text };
+
+  if (typeof body.model === "string" && body.model.trim().length > 0) {
+    result.model = body.model.trim();
+  }
 
   if (typeof body.duration === "number" && Number.isFinite(body.duration) && body.duration >= 0) {
     result.duration = body.duration;
@@ -200,7 +205,7 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
 
   private readonly url: string | undefined;
   private readonly token: string | undefined;
-  private readonly model: string | undefined;
+  readonly model: string | undefined;
   private readonly httpExtensions: boolean;
   private readonly timeoutMs: number | undefined;
   private readonly maxTimeoutMs: number | undefined;

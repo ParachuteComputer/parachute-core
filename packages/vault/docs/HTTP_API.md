@@ -917,6 +917,15 @@ surface. Auth scope and HTTP method are noted on each.
 Liveness ping. Unauthenticated callers get `{status: "ok"}`; authenticated
 callers also get `{vaults: string[]}`.
 
+Both also get `transcription`, the running server's live engine state, which
+`parachute-vault transcription status` reads (a latched `engine_broken` shows
+there, not only in the files on disk): `status` (`ready` | `starting` |
+`engine_broken` | `unavailable`), `ready`, `active`, `provider`, `error_code`
+(`engine_broken` | `missing_provider` | `null`) and `fix_command`. An admin
+also gets `reason` and `restart_required`; the reason can name install paths
+and a crash's stderr, so an anonymous caller doesn't get it (as with
+`embeddings`). The block is left out if the engine's files can't be read.
+
 #### `GET /auth/status` — no auth
 Tells a first-contact client what auth shapes the server accepts: whether
 there's an owner password set, TOTP enrolled, vaults configured, and
@@ -2258,6 +2267,18 @@ Legacy-form error branch:
   there's nothing to retry.
 - `404 audio_missing` — the failed attachment's audio file no longer exists
   on disk.
+
+Engine-readiness error branches (both forms):
+
+- `409 engine_broken` — the running server has latched `engine_broken` (wrong-arch
+  binary or failed boot probe). If the engine binary/model files on disk changed
+  since latching, the endpoint automatically re-runs the 1-second silence probe
+  first; if the probe now passes, `engine_broken` clears and the retry proceeds
+  with `202`. Otherwise the retry is refused with `409` and an actionable
+  `fix_command` instead of falsely returning `202 queued`.
+- `409 missing_provider` — the running server has no configured or available
+  transcription engine (e.g. `transcription.engine=off`, or missing local binary/model
+  or HTTP URL).
 
 ### Graph queries
 
