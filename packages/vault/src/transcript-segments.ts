@@ -181,18 +181,18 @@ export async function emitAttachmentTranscribedEvent(opts: {
 }
 
 /**
- * Replace the last occurrence of `prior` that stands as whole paragraphs (starts
+ * Replace the last occurrence of `prior` that stands as whole lines (starts
  * at the body's start or after a line break, ends at its end or before one), so a
  * short earlier transcript like "Yes." never swaps the user's own words. Null when
  * there is no such occurrence.
  */
-function replaceWholeParagraphs(content: string, prior: string, next: string): string | null {
+function replaceWholeLines(content: string, prior: string, next: string): string | null {
   if (prior.length === 0) return null;
   let i = content.lastIndexOf(prior);
   while (i >= 0) {
     const end = i + prior.length;
     const startOk = i === 0 || content[i - 1] === "\n";
-    const endOk = end === content.length || content[end] === "\n";
+    const endOk = end === content.length || content[end] === "\n" || content[end] === "\r";
     if (startOk && endOk) return content.slice(0, i) + next + content.slice(end);
     i = i === 0 ? -1 : content.lastIndexOf(prior, i - 1);
   }
@@ -248,7 +248,9 @@ export async function applyTranscriptWriteback(opts: {
           .filter(Boolean)
           .join(" ");
 
-  const speakerBody = formatSpeakerTurns(segments);
+  // An explicit diarize:false keeps the body plain, as the worker does.
+  const diarizeOff = prevMeta.transcribe_diarize === "off";
+  const speakerBody = diarizeOff ? null : formatSpeakerTurns(segments);
   const noteBodyText = speakerBody ?? rawText;
 
   const engine = payload.engine
@@ -337,7 +339,7 @@ export async function applyTranscriptWriteback(opts: {
   }
 
   // Clear `transcribe_diarize: "wanted"` to `"done"` once speakers are provided (labels or a `speakers` list).
-  if (speakers.length > 0) {
+  if (speakers.length > 0 && !diarizeOff) {
     nextMeta.transcribe_diarize = "done";
   }
 
@@ -392,7 +394,7 @@ export async function applyTranscriptWriteback(opts: {
           // Enriching an already-transcribed memo in place: swap what an earlier run
           // wrote (speaker turns or plain transcript) while keeping embeds and edits.
           const replaced = prevBodyCandidates
-            .map((c) => replaceWholeParagraphs(fresh.content, c, noteBodyText))
+            .map((c) => replaceWholeLines(fresh.content, c, noteBodyText))
             .find((r) => r !== null);
           if (replaced != null) {
             nextContent = replaced;

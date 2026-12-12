@@ -1086,6 +1086,15 @@ describe("T-701 C6 §4.3: PUT /api/notes/:id/attachments/:attachmentId/transcrip
     expect((await store.getNote(failed.id))?.content).toBe("![[f.m4a]]\n\nhello");
     expect((await put(yes.id, attY.id, { text: "Yes, sure." })).status).toBe(200);
     expect((await store.getNote(yes.id))?.content).toBe("![[y.m4a]]\n\nYes, sure.\n\nThen I wrote Yes.");
+
+    // CRLF bodies still match; a diarize:false row keeps a plain body and stays "off".
+    writeAudioFile(assetsRoot, "2026-12-12/c.m4a");
+    const crlf = await store.createNote("![[c.m4a]]\r\n\r\nOld words.\r\n", { path: "memos/crlf" });
+    const attC = await store.addAttachment(crlf.id, "2026-12-12/c.m4a", "audio/mp4", { transcribe_status: "done", transcript: "Old words.", transcribe_diarize: "off" }, OWNER);
+    const res = await put(crlf.id, attC.id, { segments: [{ start: 0, end: 1, text: "New words.", speaker: "SPEAKER_00" }] });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { metadata: Record<string, unknown> }).metadata.transcribe_diarize).toBe("off");
+    expect((await store.getNote(crlf.id))?.content).toBe("![[c.m4a]]\r\n\r\nNew words.\r\n");
   });
 
   test("refuses non-recordings and empty text; a shared audio file gets its own segments path; delete spares client rows", async () => {

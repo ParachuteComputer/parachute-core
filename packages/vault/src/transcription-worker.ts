@@ -1103,8 +1103,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       ? "done"
       : diarizeExplicitlyWanted
         ? "wanted"
-        : meta.transcribe_diarize === "off"
-          ? "off"
+        : meta.transcribe_diarize === "auto"
+          ? "auto"
           : undefined;
     if (diarizeState === undefined) delete doneMeta.transcribe_diarize;
     else doneMeta.transcribe_diarize = diarizeState;

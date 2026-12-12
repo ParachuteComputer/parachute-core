@@ -2249,7 +2249,7 @@ supplied (cleaning up any duplicate rows), updates `transcript_segments`,
 `transcribe_diarize: "wanted"` to `"done"` when speakers are provided), emits
 `attachment.transcribed` (`source: "writeback"`), and returns the updated
 `Attachment`. In the note body it replaces what an earlier run wrote (speaker
-turns or the plain transcript, matched only as whole paragraphs); if the body no longer holds either, it is left
+turns or the plain transcript, matched only as whole lines; a row uploaded with `diarize: false` keeps a plain body); if the body no longer holds either, it is left
 as is rather than given a second copy. A write-back without `segments` removes
 the earlier segments attachment and pointer, since its timings no longer match
 the words (a worker run that returns no segments does the same). While the
