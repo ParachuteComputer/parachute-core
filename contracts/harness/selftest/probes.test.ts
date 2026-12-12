@@ -54,7 +54,7 @@ let forbidPath = "";
 let accountMcpPaths: string[] = [];
 let revokedGrants: string[] = [];
 let revokeStatus = 200;
-let joinReply: { status: number; body: unknown } | null = null;
+let joinReply: { status: number; body?: unknown } | null = null;
 
 function jsonRpc(id: unknown, result: unknown) {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -143,7 +143,7 @@ const server = Bun.serve({
       return features.shareByEmail ? Response.json({ error: "email_required" }, { status: 400 }) : new Response("not found", { status: 404 });
     }
     if (p === "/account/invites/join" && req.method === "POST") {
-      if (joinReply) return Response.json(joinReply.body, { status: joinReply.status });
+      if (joinReply) return joinReply.body === undefined ? new Response("not found", { status: joinReply.status }) : Response.json(joinReply.body, { status: joinReply.status });
       if (!features.shareByEmail) return new Response("not found", { status: 404 });
       return features.inviteMail
         ? Response.json({ error: "no_invite" }, { status: 404 })
@@ -274,8 +274,10 @@ describe("live door probes (_probes.ts)", () => {
   test("share-by-email: no join route is false; an answer that is neither no_mail nor no_invite fails the run", async () => {
     features = { ...ALL_ON };
     try {
-      joinReply = { status: 404, body: { error: "not_found" } };
+      joinReply = { status: 404 };
       expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+      joinReply = { status: 404, body: { error: "invite_not_found" } };
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 404/);
       joinReply = { status: 400, body: { error: "invalid_code" } };
       await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 400/);
     } finally {
