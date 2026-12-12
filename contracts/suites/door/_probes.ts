@@ -272,16 +272,17 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
       resource: `${d.vaultOrigin}/vault/${enc(d.vault)}/mcp`,
     });
     const auth = await safeFetch(`${as.authorization_endpoint}?${params}`, { headers: { cookie: d.signIn.cookie } });
-    if (auth.status === 302) {
-      // Straight back to the app with a code (already approved); an error redirect (`?error=…`) is no approval.
-      const loc = auth.headers.get("location") ?? "";
-      if (!loc.startsWith(PROBE_REDIRECT)) return false;
-      const back = new URL(loc).searchParams;
-      return back.has("code") && !back.has("error");
+    if (auth.status >= 300 && auth.status < 400) {
+      // Straight back to the app with a code: already approved. `access_denied` is a refusal; any other error is no
+      // answer. A redirect anywhere else (a sign-in page) shows this session no consent screen.
+      const back = new URL(auth.headers.get("location") ?? "", as.authorization_endpoint);
+      if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) return false;
+      const error = back.searchParams.get("error");
+      if (error === "access_denied") return false;
+      if (error) throw new Error(`probe: the authorization endpoint sent the app back with error=${error}`);
+      return back.searchParams.has("code");
     }
     if (auth.status !== 200) {
-      // A redirect elsewhere (to a sign-in page) is a door that shows this session no consent screen.
-      if (auth.status >= 300 && auth.status < 400) return false;
       refusedOrThrow("GET the authorization endpoint", auth.status);
       return false;
     }

@@ -103,6 +103,8 @@ describe("deliberate.json schema validation and review_by expiry", () => {
     expect(errs.some((e) => e.includes("bad-date"))).toBe(true);
     expect(errs.some((e) => e.includes("drift-with-decided"))).toBe(true);
     expect(errs.some((e) => e.includes("lacks-no-has-key"))).toBe(true);
+    const unprobed = validateDeliberate([{ id: "no-such-probe", keys: ["has/no-such-probe"], between: ["box", "cloud"], lacks: ["cloud"], status: "drift", review_by: "2027-02-01", owner: "o", why: "w" }]);
+    expect(unprobed).toEqual(["no-such-probe: lacks entry has no probe in suites/door/_probes.ts"]);
 
     const r = compare({ "box-0.9.1": fp({ "a/1": 1 }), "cloud-0.9.1": fp({ "a/1": 2 }) }, [bad[0]!]);
     expect(r.ok).toBe(false);
