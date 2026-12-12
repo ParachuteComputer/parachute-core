@@ -43,6 +43,8 @@ export interface ProbeContext {
   accountBearer: () => Promise<string>;
   vaultAdminToken: () => Promise<string | null>;
   multiVaultWriteTools: () => Promise<string[] | null>;
+  /** The `oauth-approval` answer, asked once per run. */
+  oauthApproval: () => Promise<boolean>;
 }
 
 /** Resolve file-backed remote credentials into a shallow copy without mutating the door object written to disk. */
@@ -178,11 +180,13 @@ async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoi
   if (typeof as.revocation_endpoint !== "string") throw new Error(`${left} and names no revocation endpoint; revoke that app by hand`);
   for (const [token, hint] of [[j?.refresh_token, "refresh_token"], [j?.access_token, "access_token"]] as const) {
     if (typeof token !== "string") continue;
-    await safeFetch(as.revocation_endpoint, {
+    const r = await safeFetch(as.revocation_endpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ token, token_type_hint: hint, client_id: clientId }),
-    }).catch(() => {});
+    });
+    await r.arrayBuffer().catch(() => {});
+    if (!r.ok) throw new Error(`${left}, and revoking its ${hint} gave ${r.status}; revoke that app by hand`);
   }
 }
 
@@ -281,9 +285,8 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     if (j.status === 409 && body?.error === "no_mail") return false;
     // The route is there and would mail a real invite's address: it refuses the made-up code as no invite.
     if (j.status === 404 && body?.error === "no_invite") return true;
-    if (j.ok || j.status === 400 || j.status === 422) return true;
-    refusedOrThrow("POST /account/invites/join", j.status);
-    return false;
+    // Any other answer says neither: no clear answer fails the run.
+    throw new Error(`probe: POST /account/invites/join with a made-up code gave ${j.status} ${JSON.stringify(body).slice(0, 200)}`);
   },
 
   /** `GET /account/pubkeys` with the account credential is a route. */
@@ -308,7 +311,7 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
    */
   "account-door-admin": async (ctx) => {
     const d = ctx.door;
-    if (d.kind === "box" || !(await PROBES["oauth-approval"](ctx))) {
+    if (d.kind === "box" || !(await ctx.oauthApproval())) {
       const tools = await mcpListTools(d.accountMcp, await ctx.accountBearer());
       return !!tools?.includes("create-vault");
     }
@@ -319,9 +322,12 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
       return false;
     }
     const as: any = await disc.json();
-    if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
+    // The door has OAuth approval (asked above): from here, anything but a clear refusal or a code is no answer.
+    if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") {
+      throw new Error("probe: the door approves apps but its discovery names no authorization or registration endpoint");
+    }
     const clientId = await registerProbeClient(as);
-    if (!clientId) return false;
+    if (!clientId) throw new Error("probe: the door approves apps but refused to register one");
     const verifier = randomBytes(32).toString("base64url");
     const params = {
       client_id: clientId,
@@ -358,12 +364,12 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
       }
     }
     const back = new URL(loc, as.authorization_endpoint);
-    if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) return false;
+    if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) throw new Error(`probe: the account door's consent went to ${back.origin}${back.pathname}, not back to the app`);
     const error = back.searchParams.get("error");
     if (error === "access_denied" || error === "invalid_scope") return false;
     if (error) throw new Error(`probe: the account door's consent sent the app back with error=${error}`);
     const code = back.searchParams.get("code");
-    if (!code) return false;
+    if (!code) throw new Error("probe: the account door's consent sent the app back with neither a code nor an error");
     // Approved: take the grant back, so a probe leaves no app holding the whole account.
     await revokeProbeGrant(as, clientId, code, verifier, d.accountMcp);
     return true;
@@ -422,11 +428,13 @@ export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
   let accountPromise: Promise<string> | null = null;
   let adminPromise: Promise<string | null> | null = null;
   let mvToolsPromise: Promise<string[] | null> | null = null;
+  let oauthPromise: Promise<boolean> | null = null;
 
   const ctx: ProbeContext = {
     door: d,
     accountBearer: () => (accountPromise ??= fetchAccountBearer(d)),
     vaultAdminToken: () => (adminPromise ??= ctx.accountBearer().then((b) => fetchVaultAdminToken(d, b))),
+    oauthApproval: () => (oauthPromise ??= Promise.resolve(PROBES["oauth-approval"](ctx))),
     multiVaultWriteTools: () =>
       (mvToolsPromise ??= (async () => {
         const bearer = await ctx.accountBearer();
@@ -451,7 +459,7 @@ export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
 
   const out = {} as Record<ProbeId, boolean>;
   for (const id of PROBE_IDS) {
-    out[id] = await PROBES[id](ctx);
+    out[id] = id === "oauth-approval" ? await ctx.oauthApproval() : await PROBES[id](ctx);
   }
   return out;
 }

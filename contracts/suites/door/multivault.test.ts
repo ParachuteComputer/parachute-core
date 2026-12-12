@@ -70,7 +70,7 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
         const old = await c.refused("request-attachment-download", { vault: write, attachment_id: "no-such-attachment" });
         expect(old, "a made-up attachment is refused").not.toBeNull();
         if (d.kind === "box") expect(old?.error_type, JSON.stringify(old)).not.toBe("unknown_tool");
-        fp("multivault/old-name.call", old?.error_type === "unknown_tool" ? "unknown_tool" : "reaches the vault");
+        fp("multivault/old-name.call", typeof old?.error_type !== "string" ? "refused with no error_type" : old.error_type === "unknown_tool" ? "unknown_tool" : "reaches the vault");
       }
       const create = tools.find((t) => t.name === "create-record")!;
       expect((create.inputSchema as { required?: string[] }).required ?? []).toContain("vault");
