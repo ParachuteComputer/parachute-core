@@ -118,6 +118,7 @@
 {"key":"account-door/admin.tool.vault-info.present","value":true}
 {"key":"account-door/admin.tool.vault-info.schema","value":"ca7c2c5d2d814fa5"}
 {"key":"account-door/admin.tool.vault-info.words","value":"c54c645e22aebb49"}
+{"key":"account-door/connect.server.name","value":"parachute-account"}
 {"key":"account-door/connect.write.landed","value":true}
 {"key":"account-door/discovery.ok","value":true}
 {"key":"account-door/protected-resource.authorization_servers","value":["string"]}

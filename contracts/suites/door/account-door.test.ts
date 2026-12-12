@@ -97,7 +97,8 @@ describe.skipIf(!is091)("the account door over MCP", () => {
       const parsed = JSON.parse(data);
       accepted = Array.isArray(parsed?.result?.tools);
     } else {
-      expect([401, 403]).toContain(r.status);
+      // the same refusals the probe counts (_probes.ts REFUSED)
+      expect([400, 401, 403, 404, 405, 422, 501]).toContain(r.status);
     }
     expect(accepted).toBe(!lacks("account-door-account-credential"));
     fp("account-door/account-credential", accepted ? "accepted" : "refused");
@@ -158,6 +159,7 @@ describe.skipIf(!is091)("the account door over MCP", () => {
       fp("account-door/admin.capabilities", Object.keys((s.client as any).getServerCapabilities?.() ?? {}).sort());
       const instructions: string = (s.client as any).getInstructions?.() ?? "";
       expect(instructions).toContain(d.vault);
+      // sections only, no hash: the admin brief lists every vault on the account, which other suites add to
       fp("account-door/admin.instructions.sections", briefSections(instructions));
     } finally {
       await s.close();
@@ -322,7 +324,7 @@ describe.skipIf(!is091)("connecting an AI client to the account door", () => {
     const c = await mcp("write", { url: d.accountMcp, bearer: tokenBody.access_token });
     try {
       const serverInfo: any = (c.client as any).getServerVersion?.() ?? null;
-      expect(serverInfo?.name).toBe("parachute-account");
+      fp("account-door/connect.server.name", serverInfo?.name ?? null);
       const instructions: string = (c.client as any).getInstructions?.() ?? "";
       expect(instructions).toContain(d.vault);
 
@@ -345,6 +347,15 @@ describe.skipIf(!is091)("connecting an AI client to the account door", () => {
     } finally {
       await rest("write", d.vault).del(`/notes/${enc(path)}`).catch(() => {});
       await c.close();
+      // the run leaves no live grant behind on the door
+      if (typeof as.revocation_endpoint === "string") {
+        const [t, hint] = tokenBody.refresh_token ? [tokenBody.refresh_token, "refresh_token"] : [tokenBody.access_token, "access_token"];
+        await safeFetch(as.revocation_endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token: t, token_type_hint: hint, client_id: clientId }),
+        }).catch(() => {});
+      }
     }
   });
 });
