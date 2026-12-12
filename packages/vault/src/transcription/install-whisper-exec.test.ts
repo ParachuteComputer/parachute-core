@@ -21,7 +21,7 @@ import {
   verifyOrReplaceBinary,
   verifyTranscription,
 } from "./install-whisper-exec.ts";
-import type { SpawnRunner } from "./providers/transcribe-cpp.ts";
+import type { SpawnRunner } from "./spawn.ts";
 
 const GB = 1024 * 1024 * 1024;
 const env = { PARACHUTE_HOME: "/ph" } as NodeJS.ProcessEnv;
@@ -406,7 +406,7 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
     });
 
     for (const failure of [
-      { exitCode: 124, stderr: "[transcribe-cli timed out]" },
+      { exitCode: 124, stderr: "[transcription subprocess timed out]" },
       { exitCode: 1, stderr: "error: failed to load model" },
     ]) {
       let tarCalls = 0;

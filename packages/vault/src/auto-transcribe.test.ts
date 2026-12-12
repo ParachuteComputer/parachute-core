@@ -7,7 +7,6 @@ import {
   classifyAutoTranscribe,
   classifyTranscriptionReadiness,
   decideAttachmentTranscription,
-  shouldAutoTranscribe,
   noProviderErrorFor,
   NO_PROVIDER_ERROR,
   warnNoTranscriptionProvider,
@@ -27,7 +26,7 @@ const absent = () => ({ ready: false, localProvider: null });
 describe("automatic transcription eligibility", () => {
   for (const mime of ["audio/wav", "audio/mp4", "audio/webm", "AUDIO/WAV"]) {
     test(`ready worker accepts ${mime}`, () => {
-      expect(shouldAutoTranscribe(mime, { readGlobalConfigImpl: config(), providerStateImpl: ready })).toBe(true);
+      expect(classifyAutoTranscribe(mime, { readGlobalConfigImpl: config(), providerStateImpl: ready }).kind).toBe("transcribe");
     });
   }
   for (const mime of ["image/png", "video/mp4", "application/pdf", "", null as any]) {
@@ -57,24 +56,34 @@ describe("automatic transcription eligibility", () => {
         providerStateImpl: () => ({ ready: false, localProvider: local }) })).toEqual({ kind: "unavailable", localProvider: local });
     });
   }
-  test("unavailable is false, not an enqueue", () => {
-    expect(shouldAutoTranscribe("audio/wav", { readGlobalConfigImpl: config(), providerStateImpl: absent })).toBe(false);
+  test("unavailable does not enqueue", () => {
+    expect(classifyAutoTranscribe("audio/wav", { readGlobalConfigImpl: config(), providerStateImpl: absent }).kind).toBe("unavailable");
   });
 });
 
 test("real gate requires a matching registered worker; stale URL cannot enable a missing local worker", () => {
-  const previous = { provider: process.env.TRANSCRIPTION_PROVIDER, url: process.env.SCRIBE_URL };
+  const keys = ["PARACHUTE_HOME", "WHISPER_CPP_BIN_DIR", "TRANSCRIPTION_PROVIDER", "TRANSCRIPTION_MODEL", "SCRIBE_URL"] as const;
+  const previous = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const home = mkdtempSync(join(tmpdir(), "auto-gate-"));
   const worker = getTranscriptionWorker();
   const provider = getTranscriptionWorkerProvider();
   const fake = { stop: async () => {}, tick: async () => 0, kick: async () => {} };
   try {
-    process.env.TRANSCRIPTION_PROVIDER = "transcribe-cpp";
+    process.env.PARACHUTE_HOME = home;
+    process.env.WHISPER_CPP_BIN_DIR = join(home, "bin");
+    process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+    process.env.TRANSCRIPTION_MODEL = "whisper-base.en";
     process.env.SCRIBE_URL = "http://stale.invalid";
+    mkdirSync(join(home, "bin"), { recursive: true });
+    mkdirSync(join(home, "transcription", "models"), { recursive: true });
+    writeFileSync(join(home, "bin", "whisper-cli"), "fixture");
+    writeFileSync(join(home, "bin", "ffmpeg"), "fixture");
+    writeFileSync(join(home, "transcription", "models", findModel("whisper-base.en")!.filename), "fixture");
     setTranscriptionWorker(null);
     expect(classifyAutoTranscribe("audio/wav", { perVaultEnabled: true }).kind).toBe("unavailable");
     setTranscriptionWorker(fake, "scribe-http");
     expect(classifyAutoTranscribe("audio/wav", { perVaultEnabled: true }).kind).toBe("unavailable");
-    setTranscriptionWorker(fake, "transcribe-cpp");
+    setTranscriptionWorker(fake, "whisper-cpp");
     expect(classifyAutoTranscribe("audio/wav", { perVaultEnabled: true }).kind).toBe("transcribe");
     process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
     expect(classifyAutoTranscribe("audio/wav", { perVaultEnabled: true }).kind).toBe("unavailable");
@@ -82,10 +91,11 @@ test("real gate requires a matching registered worker; stale URL cannot enable a
     expect(classifyAutoTranscribe("audio/wav", { perVaultEnabled: true }).kind).toBe("transcribe");
   } finally {
     setTranscriptionWorker(worker, provider);
-    if (previous.provider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
-    else process.env.TRANSCRIPTION_PROVIDER = previous.provider;
-    if (previous.url === undefined) delete process.env.SCRIBE_URL;
-    else process.env.SCRIBE_URL = previous.url;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

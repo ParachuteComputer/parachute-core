@@ -4439,7 +4439,7 @@ const VALID_AUDIO_RETENTION = ["keep", "until_transcribed", "never"] as const;
 
 /**
  * Resolve the effective auto-transcribe toggle for a vault's GET response, the
- * SAME resolution `shouldAutoTranscribe` uses at the decision point:
+ * SAME resolution `decideAttachmentTranscription` uses at the decision point:
  * **per-vault → global → true**. A vault that set its own `auto_transcribe`
  * shows that; one that left it unset shows the server-wide default (itself
  * default-ON). This keeps the GET in lock-step with what the worker actually

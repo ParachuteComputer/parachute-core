@@ -196,36 +196,6 @@ export const DEPENDENCY_REGISTRY: Readonly<Record<string, DepSpec>> = Object.fre
     docsUrl: "https://ss64.com/mac/launchctl.html",
     install: {},
   },
-  "parakeet-mlx": {
-    binary: "parakeet-mlx",
-    why: "transcribe audio with the parakeet-mlx provider",
-    docsUrl: "https://github.com/senstella/parakeet-mlx",
-    install: {
-      generic: "uv tool install parakeet-mlx",
-    },
-    optional: true,
-    altHint: "or switch transcription provider",
-  },
-  "whisper-ctranslate2": {
-    binary: "whisper-ctranslate2",
-    why: "transcribe with the whisper provider",
-    docsUrl: "https://github.com/Softcatala/whisper-ctranslate2",
-    install: {
-      generic: "pip install whisper-ctranslate2",
-    },
-    optional: true,
-    altHint: "or switch transcription provider",
-  },
-  "onnx-asr": {
-    binary: "onnx-asr",
-    why: "transcribe with the onnx-asr provider",
-    docsUrl: "https://github.com/istupakov/onnx-asr",
-    install: {
-      generic: "pip install onnx-asr",
-    },
-    optional: true,
-    altHint: "or switch transcription provider",
-  },
   "parachute-vault": {
     binary: "parachute-vault",
     why: "run the Vault module Hub supervises",

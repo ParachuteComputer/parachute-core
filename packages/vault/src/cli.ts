@@ -127,42 +127,11 @@ import {
   getTotpSecret,
 } from "./two-factor.ts";
 import {
-  planInstall,
-  detectTotalRamBytes,
-  isSharedLibFile,
-  MODELS,
-  type InstallPlan,
-  type ModelChoice,
-} from "./transcription/install.ts";
-import {
-  resolveTranscribeCppPaths,
-  resolveTranscriptionProviderName,
-  transcribeCppInstalled,
-  probeTranscribeCliRunnable,
-  readManifest,
-  transcriptionHomeDir,
-  pythonVenvDir,
-  pythonManifestPath,
-  readPythonManifest,
-  resolveParakeetMlxBin,
-  resolveParakeetMlxModel,
-  resolveOnnxAsrBin,
-  resolveOnnxAsrModel,
-  parakeetMlxInstalled,
-  onnxAsrInstalled,
-  type TranscribeCppManifest,
-  type PythonInstallManifest,
+  isRemovedTranscriptionProvider,
+  TRANSCRIPTION_PROVIDERS,
 } from "./transcription/select.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
-import {
-  buildTranscribeCli,
-  cliSourceUrl,
-  compilerInstallHint,
-  TRANSCRIBE_CPP_SOURCE_REF,
-  type CliBuildResult,
-} from "./transcription/build.ts";
-import { downloadTo, ensureDownloaded } from "./transcription/download.ts";
 import {
   describeWhisperPlan,
   planWhisperInstall,
@@ -179,13 +148,6 @@ import {
   resolveCliBinary,
   resolveFfmpeg,
 } from "./transcription/resolve-binary.ts";
-import { selectDefaultProvider, NOMINAL_SLACK_GB, type TierPlan } from "./transcription/tiers.ts";
-import {
-  PYTHON_PROVIDERS,
-  buildDefaultPythonDeps,
-  installPythonBackend,
-  type PythonProviderName,
-} from "./transcription/install-python.ts";
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -3535,49 +3497,21 @@ function printHistoryUsage(): void {
 // ---------------------------------------------------------------------------
 
 /**
- * `parachute-vault transcription install` — set up a LOCAL transcription
- * provider. With no `--provider`, the ratified RAM/arch/OS tier table
- * (scribe-fold Phase 2b, `tiers.ts`) picks the host's default:
+ * `parachute-vault transcription install` — set up local transcription
+ * (`whisper-cpp` with `parakeet-cli`/`whisper-cli`, or switch to the legacy
+ * remote `scribe-http` provider). Activation is honest: `TRANSCRIPTION_PROVIDER`
+ * flips only after a real CLI transcribes a real WAV clip. `--dry-run`/`--plan`
+ * prints the plan without downloading.
  *
- *   - macOS Apple Silicon 8GB+ → parakeet-mlx (Python venv, MLX)
- *   - Linux 4GB+               → onnx-asr (Python venv, int8 ONNX)
- *   - Linux ~2GB               → transcribe-cpp + small whisper GGUF
- *   - ~1GB / below floor       → remote steer (scribe-http), never forced
- *
- * The pick + footprint is printed and the operator confirms (or overrides
- * with `--provider`/`--model`). Every path is idempotent + non-fatal, and
- * activation is HONEST: `TRANSCRIPTION_PROVIDER` flips only when a runnable
- * binary actually exists (PRs #532/#533 precedent). `--dry-run`/`--plan`
- * prints the selection without downloading.
- *
- * `parachute-vault transcription status` — show the configured provider +
- * per-provider install state.
+ * `parachute-vault transcription status` — show the configured provider and
+ * local binary/model/ffmpeg readiness.
  */
 async function cmdTranscription(args: string[]) {
   // Read the config this command REPORTS ON. Every transcription setting lives
-  // in `~/.parachute/vault/.env` (CLAUDE.md, "Conventions"), and the resolvers
-  // underneath — `resolveTranscriptionProviderName`, `resolveScribeUrl`,
-  // `resolveTranscribeCppPaths`, the model lookup — all read `process.env`.
-  // The daemon gets that env because `server.ts` calls `loadEnvFile()` at boot;
-  // a one-shot CLI process does not, so before this line `transcription status`
-  // answered from an EMPTY env and printed the fallback default as though it
-  // were the operator's configuration.
-  //
-  // Three ways that lied on a box whose `.env` set the values (all reproduced
-  // at 7652af4):
-  //   - `TRANSCRIPTION_PROVIDER=scribe-http` in the file → reported whisper-cpp
-  //   - `TRANSCRIPTION_MODEL=whisper-tiny.en` in the file → reported Parakeet
-  //   - `WHISPER_CPP_BIN_DIR=<dir>` in the file → "parakeet-cli not found"
-  //     while the binary sat in that very directory
-  //
-  // The failure mode is the nasty one: with nothing configured the fallback
-  // HAPPENS to equal the file, so the command looks correct right up until an
-  // operator changes something — i.e. it lies precisely during the task it
-  // exists for. Loading here (not just in `status`) covers `install` too, whose
-  // binary probing reads the same overrides.
-  //
-  // `loadEnvFile` only fills keys that are `undefined`, so a var passed
-  // explicitly on the command line still wins — same precedence the daemon has.
+  // in `~/.parachute/vault/.env`, and the resolvers underneath read
+  // `process.env`. `loadEnvFile` only fills keys that are `undefined`, so a var
+  // passed explicitly on the command line still wins — same precedence the
+  // daemon has.
   loadEnvFile();
 
   const sub = args[0];
@@ -3591,24 +3525,10 @@ async function cmdTranscription(args: string[]) {
   }
   console.error(`Unknown transcription subcommand: ${sub}`);
   console.error(
-    "Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <transcribe-cpp|parakeet-mlx|onnx-asr|scribe-http>]",
+    `Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_PROVIDERS.join("|")}>] [--force] [--yes]`,
   );
   console.error("       parachute-vault transcription status");
   process.exit(1);
-}
-
-/** Render an install plan for the human (shared by --dry-run + the real run). */
-function printTranscriptionPlan(plan: InstallPlan): void {
-  console.log(`Host:  ${plan.platform}/${plan.arch}, ${plan.totalRamGb}GB RAM`);
-  if (!plan.supported) {
-    console.log(`\n  ${plan.refused ? "Refused" : "Unsupported"}: ${plan.reason}`);
-    return;
-  }
-  const m = plan.model!;
-  console.log(`Binary: ${plan.asset!.asset}`);
-  console.log(`Model:  ${m.name}  (${m.file})`);
-  console.log(`        ${m.note}`);
-  console.log(`        ~${m.approxSizeMb}MB download, ~${m.approxRuntimeGb}GB peak RAM while transcribing`);
 }
 
 
@@ -3722,18 +3642,13 @@ async function cmdTranscriptionInstall(args: string[]) {
   const overrideModel = takeArgValue(args, "--model").value;
   const providerArg = takeArgValue(args, "--provider").value;
 
-  // whisper-cpp is the local path now, and the DEFAULT when no --provider is
-  // given. The legacy tier table below still serves an explicit
-  // `--provider transcribe-cpp|parakeet-mlx|onnx-asr`, but nothing routes
-  // there by default any more: transcribe-cpp's CLI has never shipped, and
-  // the Python providers need a venv plus a multi-GB model.
   if (!providerArg || providerArg === "whisper-cpp") {
     await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes, force });
     return;
   }
 
   if (providerArg === "scribe-http") {
-    // Just flip config back to the remote provider — no download.
+    // Flip config to the legacy remote provider — no download.
     if (dryRun) {
       console.log("Would set TRANSCRIPTION_PROVIDER=scribe-http in the vault .env (remote provider; no download).");
       return;
@@ -3743,498 +3658,26 @@ async function cmdTranscriptionInstall(args: string[]) {
     return;
   }
 
-  let provider: string;
-  let tierModel: string | undefined;
-  if (providerArg) {
-    if (!["transcribe-cpp", "parakeet-mlx", "onnx-asr"].includes(providerArg)) {
-      console.error(
-        `Unknown --provider "${providerArg}". Valid: whisper-cpp (default), transcribe-cpp, parakeet-mlx, onnx-asr, scribe-http.`,
-      );
-      process.exit(1);
-    }
-    provider = providerArg;
-  } else {
-    // Auto-default: the ratified RAM/arch/OS tier table (tiers.ts). Probe the
-    // host, print the pick + footprint; the operator confirms below (or
-    // re-runs with --provider/--model to override).
-    const tier = selectDefaultProvider({
-      platform: process.platform,
-      arch: process.arch,
-      totalRamBytes: detectTotalRamBytes(),
-    });
-    printTierPick(tier);
-    if (tier.provider === "scribe-http") {
-      // Remote steer — never force a local install on a below-tier box.
-      console.log("\nNo local install performed. To point at a remote provider now:");
-      console.log("  parachute-vault transcription install --provider scribe-http");
-      if (tier.localOptIn) {
-        console.log(`\nLocal opt-in (explicit only — not auto-installed): ${tier.localOptIn.note}`);
-      }
-      process.exit(dryRun ? 0 : 1);
-    }
-    provider = tier.provider;
-    tierModel = tier.model;
-    console.log("");
-  }
-
-  if (provider === "transcribe-cpp") {
-    // The tier's model pick (e.g. the Linux ~2GB whisper-small tier) seeds the
-    // transcribe-cpp flow; an explicit --model always wins.
-    await runTranscribeCppInstall({ dryRun, force, yes, overrideModel: overrideModel ?? tierModel });
-    return;
-  }
-  await runPythonProviderInstall(provider as PythonProviderName, {
-    dryRun,
-    force,
-    yes,
-    overrideModel,
-  });
-}
-
-/** Print the tier-table pick for this host (the install auto-default). */
-function printTierPick(tier: TierPlan): void {
-  console.log(`Host: ${tier.platform}/${tier.arch}, ${tier.totalRamGb}GB RAM`);
-  console.log(`Tier default: ${tier.provider}${tier.model ? ` (${tier.model})` : ""}`);
-  console.log(`  ${tier.reason}`);
-  if (tier.approxDiskMb) {
-    console.log(`  ~${tier.approxDiskMb}MB download${tier.peakRamNote ? `, ${tier.peakRamNote}` : ""}`);
-  }
-  console.log("  (override with --provider <transcribe-cpp|parakeet-mlx|onnx-asr|scribe-http>)");
-}
-
-/**
- * Install a Python-based local provider (parakeet-mlx / onnx-asr) into the
- * managed venv under `~/.parachute/transcription/venv/` and — honestly —
- * activate it only when a runnable binary verified (`install-python.ts` owns
- * the apt/venv/warm-pull steps; activation + manifest stay here, mirroring
- * the transcribe-cpp flow).
- */
-async function runPythonProviderInstall(
-  provider: PythonProviderName,
-  opts: { dryRun: boolean; force: boolean; yes: boolean; overrideModel?: string },
-): Promise<void> {
-  const spec = PYTHON_PROVIDERS[provider];
-  const venv = pythonVenvDir();
-  // `--model` wins; else env/manifest/ratified default. The pick lands in the
-  // install manifest, which the runtime model resolution reads back.
-  const model =
-    opts.overrideModel ??
-    (provider === "parakeet-mlx" ? resolveParakeetMlxModel() : resolveOnnxAsrModel());
-  const totalRamGb = Math.round((detectTotalRamBytes() / 2 ** 30) * 10) / 10;
-
-  console.log(`Transcription install plan (${provider} — local, Python venv):\n`);
-  console.log(`Host:    ${process.platform}/${process.arch}, ${totalRamGb}GB RAM`);
-  console.log(`Package: ${spec.pipTarget} → ${venv}`);
-  console.log(`Model:   ${model}`);
-  console.log(`         ~${spec.approxDiskMb}MB model download, ${spec.peakRamNote}`);
-
-  if (opts.dryRun) {
-    // Preview the guards the real run would hit — pure, no side effects.
-    if (spec.platform && spec.platform !== process.platform) {
-      console.log(`\n  Refused: ${provider} only runs on ${spec.platform}; this host is ${process.platform}.`);
-    } else if (spec.arch && spec.arch !== process.arch) {
-      console.log(`\n  Refused: ${provider} needs ${spec.arch} (Apple Silicon); this host is ${process.arch}.`);
-    } else if (totalRamGb < spec.minRamGb - NOMINAL_SLACK_GB && !opts.force) {
-      console.log(`\n  Refused: ${totalRamGb}GB RAM < the ~${spec.minRamGb}GB ${provider} floor. ${spec.ramFloorRationale}`);
-    }
-    console.log("\n(--dry-run) Nothing installed.");
-    return;
-  }
-
-  if (!opts.yes) {
-    const ok = await confirm(
-      `Install ${spec.pipTarget} into ${venv} (model ~${spec.approxDiskMb}MB ${provider === "parakeet-mlx" ? "downloads on first use" : "warm-pulled now"})?`,
-      true,
-    );
-    if (!ok) {
-      console.log("Aborted.");
-      return;
-    }
-  }
-
-  const outcome = await installPythonBackend(buildDefaultPythonDeps(), {
-    provider,
-    force: opts.force,
-    model,
-  });
-
-  if (!outcome.ok || !outcome.binPath) {
-    console.error(`\n✗ ${outcome.summary}`);
+  if (isRemovedTranscriptionProvider(providerArg)) {
     console.error(
-      "Your current provider is unchanged — the verb is idempotent; fix the issue and re-run. Or use the remote provider: parachute-vault transcription install --provider scribe-http",
+      `Provider "${providerArg}" has been removed. Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
     );
     process.exit(1);
   }
 
-  // Manifest + honest activation (a runnable binary exists — verified above).
-  const manifest: PythonInstallManifest = {
-    provider,
-    pipTarget: spec.pipTarget,
-    bin: outcome.binPath,
-    venv: outcome.venv ?? "",
-    model,
-    os: process.platform,
-    arch: process.arch,
-    ram_gb: totalRamGb,
-    installedAt: new Date().toISOString(),
-  };
-  mkdirSync(transcriptionHomeDir(), { recursive: true });
-  writeFileSync(pythonManifestPath(), JSON.stringify(manifest, null, 2));
-
-  setEnvVar("TRANSCRIPTION_PROVIDER", provider);
-  console.log(`\n✓ Installed and activated → TRANSCRIPTION_PROVIDER=${provider} set in the vault .env.`);
-  console.log(`  Binary: ${outcome.binPath}`);
-  console.log(`  Model:  ${model}`);
-  if (provider === "parakeet-mlx") {
-    console.log(`  NOTE: the model (~${spec.approxDiskMb}MB) downloads into the HuggingFace cache on the first transcription.`);
-  }
-  console.log(`  Restart vault to activate:  parachute restart vault`);
-}
-
-async function runTranscribeCppInstall(opts: {
-  dryRun: boolean;
-  force: boolean;
-  yes: boolean;
-  overrideModel?: string;
-}) {
-  const { dryRun, force, yes, overrideModel } = opts;
-  const plan = planInstall({
-    platform: process.platform,
-    arch: process.arch,
-    totalRamBytes: detectTotalRamBytes(),
-    overrideModel,
-  });
-
-  console.log("Transcription install plan (transcribe-cpp — local, no Python):\n");
-  printTranscriptionPlan(plan);
-
-  if (!plan.supported) {
-    // Refused / unsupported is not a hard error — it's a steer to remote.
-    console.log("\nNo local install performed. See the note above.");
-    process.exit(dryRun ? 0 : 1);
-  }
-
-  const paths = resolveTranscribeCppPaths();
-  console.log(`\nInstall dir: ${paths.dir}`);
-
-  if (dryRun) {
-    console.log("\n(--dry-run) No files downloaded.");
-    return;
-  }
-
-  if (!yes) {
-    const ok = await confirm(`Download ~${plan.footprintMb}MB and install to ${paths.dir}?`, true);
-    if (!ok) {
-      console.log("Aborted.");
-      return;
-    }
-  }
-
-  // ffmpeg hint (non-fatal — the transcode path checks at runtime).
-  if (!Bun.which("ffmpeg")) {
-    console.warn(
-      "\n⚠  ffmpeg not found on PATH. transcribe-cli needs 16kHz mono WAV; non-WAV capture audio is transcoded via ffmpeg.\n" +
-        "   Install it: apt install ffmpeg  (Debian/Ubuntu)  |  brew install ffmpeg  (macOS)",
-    );
-  }
-
-  try {
-    mkdirSync(paths.binDir, { recursive: true });
-    mkdirSync(paths.libsDir, { recursive: true });
-    mkdirSync(paths.modelsDir, { recursive: true });
-
-    // 1) Release library bundle → extract the runtime dylibs/sos into libs/.
-    //    transcribe.cpp v0.1.1 ships a LIBRARY, not a prebuilt transcribe-cli,
-    //    so a CLI is usually NOT placed here — `installTranscribeLibs` still
-    //    opportunistically places one if a (future) asset includes it.
-    const existingLibs = (readdirSync(paths.libsDir) as string[]).filter(isSharedLibFile);
-    let libFiles = existingLibs;
-    if (existingLibs.length && !force) {
-      console.log(`\n✓ runtime libraries already present (${paths.libsDir}) — skipping (use --force to re-download).`);
-    } else {
-      console.log(`\nDownloading ${plan.asset!.asset} …`);
-      libFiles = await installTranscribeLibs(plan, paths);
-      console.log(
-        libFiles.length
-          ? `✓ Extracted ${libFiles.length} runtime library file(s) → ${paths.libsDir}`
-          : `⚠  no shared libraries found in ${plan.asset!.asset} (the asset layout may have changed).`,
-      );
-    }
-
-    // 2) Model GGUF.
-    const modelDest = join(paths.modelsDir, plan.model!.file);
-    // `ensureDownloaded` (vault#531) replaces a bare existsSync skip: when the
-    // host publishes a digest (HuggingFace does for every GGUF here) an
-    // already-present file is VERIFIED before it's trusted, so a model left
-    // corrupt by an interrupted run gets repaired instead of being skipped
-    // forever by every future non---force re-run.
-    const modelResult = await ensureDownloaded(plan.model!.url, modelDest, {
-      force,
-      onBeforeDownload: (reason) => {
-        if (reason === "corrupt") {
-          console.log(
-            `⚠  model at ${modelDest} failed its checksum — re-downloading ${plan.model!.file} …`,
-          );
-        } else {
-          console.log(`Downloading model ${plan.model!.file} (~${plan.model!.approxSizeMb}MB) …`);
-        }
-      },
-    });
-    if (modelResult.outcome === "reused") {
-      console.log(
-        modelResult.verified
-          ? `✓ model already present and checksum-verified (${modelDest}) — skipping.`
-          : `✓ model already present (${modelDest}) — skipping (use --force to re-download).`,
-      );
-    } else if (modelResult.verified) {
-      console.log(`✓ model checksum verified.`);
-    }
-
-    // 3) Build transcribe-cli from source against the extracted dylibs.
-    //    transcribe.cpp v0.1.1 ships a LIBRARY, not a prebuilt CLI, so we
-    //    compile examples/cli/main.cpp + examples/common/wav.cpp against
-    //    libtranscribe (a tiny ~127KB compile — no ggml rebuild). Non-fatal:
-    //    any failure keeps the current provider + prints guidance.
-    const buildResult = await maybeBuildTranscribeCli(paths, libFiles, force);
-
-    // 4) Manifest.
-    const manifest: TranscribeCppManifest = {
-      version: plan.asset!.asset,
-      asset: plan.asset!.asset,
-      binFile: "transcribe-cli",
-      model: plan.model!.name,
-      modelFile: plan.model!.file,
-      libFiles,
-      binBuiltFrom: buildResult?.ok ? TRANSCRIBE_CPP_SOURCE_REF : undefined,
-      os: plan.platform,
-      arch: plan.arch,
-      ram_gb: plan.totalRamGb,
-      installedAt: new Date().toISOString(),
-    };
-    writeFileSync(paths.manifestPath, JSON.stringify(manifest, null, 2));
-
-    // 5) CLI resolution + provider switch — honest, no silent success. `binPath`
-    //    resolves to TRANSCRIBE_CPP_BIN or the built binary; we activate
-    //    transcribe-cpp only when one actually EXECUTES (`--help` exits 0 —
-    //    vault#534: an existsSync-only check activated Linux installs whose CLI
-    //    exited 1 on every run). Otherwise we keep the current provider and
-    //    report the gap rather than taking transcription offline behind a
-    //    provider that can't run.
-    if (existsSync(paths.binPath)) {
-      const probe = await probeTranscribeCliRunnable(paths.binPath);
-      if (probe.ok) {
-        setEnvVar("TRANSCRIPTION_PROVIDER", "transcribe-cpp");
-        console.log(`\n✓ Installed and activated → TRANSCRIPTION_PROVIDER=transcribe-cpp set in the vault .env.`);
-        console.log(`  CLI:   ${paths.binPath} (verified runnable)`);
-        console.log(`  Restart vault to activate:  parachute restart vault`);
-      } else {
-        console.log(
-          `\n⚠  transcribe-cli exists at ${paths.binPath} but is NOT runnable (${probe.reason}).`,
-        );
-        console.log("   NOT activating transcribe-cpp — your current provider is unchanged.");
-        console.log(noRunnableCliGuidance(paths, buildResult));
-      }
-    } else {
-      console.log(`\n✓ Libraries + model installed to ${paths.dir} — transcription is NOT yet activated.`);
-      console.log(noRunnableCliGuidance(paths, buildResult));
-    }
-  } catch (err) {
-    console.error(`\nInstall failed: ${err instanceof Error ? err.message : String(err)}`);
-    console.error("The verb is idempotent — fix the issue and re-run. Or use the remote provider: parachute-vault transcription install --provider scribe-http");
-    process.exit(1);
-  }
-}
-
-/**
- * Download the release tarball, extract it, and place its runtime shared
- * libraries (libtranscribe + libggml `.dylib`/`.so`) into `paths.libsDir`,
- * returning the extracted lib filenames. transcribe.cpp v0.1.1 ships a LIBRARY,
- * not a prebuilt `transcribe-cli` — so we also look for a CLI binary (a future
- * asset may include one) and, if present, place it at `paths.binPath` + chmod +x
- * (the caller decides activation from whether a CLI exists). Uses system `tar`
- * (present on Linux + macOS). Kept out of the plan/dry-run path so tests never
- * hit the network.
- */
-async function installTranscribeLibs(
-  plan: InstallPlan,
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-): Promise<string[]> {
-  const tmpRoot = join(paths.dir, ".dl");
-  mkdirSync(tmpRoot, { recursive: true });
-  const tarball = join(tmpRoot, plan.asset!.asset);
-  await downloadTo(plan.asset!.url, tarball);
-
-  const extractDir = join(tmpRoot, "x");
-  rmSync(extractDir, { recursive: true, force: true });
-  mkdirSync(extractDir, { recursive: true });
-  const tarProc = Bun.spawnSync(["tar", "-xzf", tarball, "-C", extractDir]);
-  if (tarProc.exitCode !== 0) {
-    throw new Error(`tar extract failed: ${new TextDecoder().decode(tarProc.stderr)}`);
-  }
-
-  // Walk the extracted tree: keep the shared libs, opportunistically place a CLI.
-  mkdirSync(paths.libsDir, { recursive: true });
-  const libFiles: string[] = [];
-  for (const rel of readdirSync(extractDir, { recursive: true }) as string[]) {
-    const abs = join(extractDir, rel);
-    if (!statSync(abs).isFile()) continue;
-    const base = rel.split("/").pop()!;
-    if (isSharedLibFile(base)) {
-      copyFileSync(abs, join(paths.libsDir, base));
-      libFiles.push(base);
-    } else if (base === "transcribe-cli") {
-      copyFileSync(abs, paths.binPath);
-      chmodSync(paths.binPath, 0o755);
-    }
-  }
-  rmSync(tmpRoot, { recursive: true, force: true });
-  return libFiles;
-}
-
-/**
- * Build `transcribe-cli` from source against the extracted dylibs, honoring
- * idempotency + the `TRANSCRIBE_CPP_BIN` operator override. Returns the build
- * result, or `null` when the build was intentionally skipped (already built /
- * operator-provided binary / no libs to link). Non-fatal — logs progress and
- * warnings; failures come back as a typed `{ ok:false }` the caller reports.
- */
-async function maybeBuildTranscribeCli(
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-  libFiles: string[],
-  force: boolean,
-): Promise<CliBuildResult | null> {
-  if (process.env.TRANSCRIBE_CPP_BIN?.trim()) {
-    console.log(
-      existsSync(paths.binPath)
-        ? `\n✓ Using operator-provided TRANSCRIBE_CPP_BIN=${paths.binPath} — skipping source build.`
-        : `\n⚠  TRANSCRIBE_CPP_BIN=${paths.binPath} is set but no file exists there — skipping source build; nothing will be activated until it points at a real binary.`,
-    );
-    return null;
-  }
-  if (existsSync(paths.binPath) && !force) {
-    console.log(`\n✓ transcribe-cli already built (${paths.binPath}) — skipping build (use --force to rebuild).`);
-    return null;
-  }
-  if (libFiles.length === 0) {
-    console.warn(`\n⚠  no runtime libraries were extracted — cannot build transcribe-cli. Skipping build.`);
-    return null;
-  }
-
-  console.log(`\nBuilding transcribe-cli from source (transcribe.cpp @ ${TRANSCRIBE_CPP_SOURCE_REF.slice(0, 12)}) …`);
-  mkdirSync(paths.binDir, { recursive: true });
-  const srcDir = join(paths.dir, ".src");
-  const result = await buildTranscribeCli(
-    { srcDir, libsDir: paths.libsDir, binPath: paths.binPath },
-    {
-      platform: process.platform,
-      which: (c) => Bun.which(c),
-      fetchSource: async (files, dir) => {
-        rmSync(dir, { recursive: true, force: true });
-        for (const rel of files) {
-          const dest = join(dir, rel);
-          mkdirSync(dirname(dest), { recursive: true });
-          await downloadTo(cliSourceUrl(rel), dest);
-        }
-      },
-      readFile: (p) => readFileSync(p, "utf8"),
-      writeFile: (p, content) => writeFileSync(p, content),
-      compile: (cmd) => {
-        const p = Bun.spawnSync(cmd);
-        return { exitCode: p.exitCode ?? 1, stderr: new TextDecoder().decode(p.stderr) };
-      },
-      exists: existsSync,
-      removeBin: (p) => rmSync(p, { force: true }),
-      rename: (from, to) => renameSync(from, to),
-    },
+  console.error(
+    `Unknown --provider "${providerArg}". Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
   );
-
-  if (result.ok) {
-    chmodSync(paths.binPath, 0o755); // belt-and-suspenders; the compiler emits 0755
-    rmSync(srcDir, { recursive: true, force: true }); // tidy — source is re-fetchable
-    console.log(`✓ Built transcribe-cli → ${result.binPath}`);
-  } else {
-    // Keep srcDir on failure so the printed compile command can be re-run by hand.
-    console.warn(`⚠  transcribe-cli build failed (${result.stage}): ${result.message}`);
-    if (result.command) console.warn(`   compile command tried:\n     ${result.command}`);
-  }
-  return result;
-}
-
-/**
- * The "no runnable CLI" guidance printed when activation can't proceed —
- * tailored to WHY (build failed at toolchain vs compile, or was skipped).
- */
-function noRunnableCliGuidance(
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-  build: CliBuildResult | null,
-): string {
-  const lines: string[] = [];
-  if (build && !build.ok && build.stage === "toolchain") {
-    lines.push(
-      `\n⚠  Could not build transcribe-cli — ${build.message}`,
-      "   To finish, either:",
-      `     • install a C++ compiler and re-run this verb (${compilerInstallHint(process.platform)}); OR`,
-      "     • build transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok && build.stage === "fetch") {
-    lines.push(
-      `\n⚠  Could not fetch the transcribe-cli source — ${build.message}`,
-      "   The libraries + model are installed; only the source download failed (check network/proxy).",
-      "   To finish, either:",
-      "     • re-run this verb once connectivity is restored; OR",
-      "     • build transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok && build.stage === "patch") {
-    lines.push(
-      `\n⚠  Could not apply the vault#534 backend-init source patch — ${build.message}`,
-      "   The pinned upstream source no longer matches the patch anchor. This needs a code fix",
-      "   (re-anchor or drop the patch), not a toolchain fix. Until then, either:",
-      "     • build a transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok) {
-    lines.push(
-      `\n⚠  transcribe-cli build failed (${build.stage}). The libraries + model are installed;`,
-      "   the CLI is not. To finish, either:",
-      "     • fix the toolchain and re-run this verb; OR",
-      "     • build transcribe-cli yourself (the compile command tried is printed above),",
-      "       point TRANSCRIBE_CPP_BIN at the result, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else {
-    // Build skipped (no libs, or an operator-provided binary that isn't present).
-    lines.push(
-      "\n⚠  No runnable transcribe-cli is available yet. To finish, either:",
-      `     • re-run this verb so it builds a transcribe-cli against ${paths.libsDir} (needs a C++ compiler); OR`,
-      "     • point TRANSCRIBE_CPP_BIN at a transcribe-cli you built, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  }
-  lines.push("   Your current provider is unchanged — check with `parachute-vault transcription status`.");
-  return lines.join("\n");
+  process.exit(1);
 }
 
 /**
  * `parachute-vault transcription status` — is transcription working, and if
  * not, what do I run.
- *
- * Rewritten to answer that in the first line. It used to open with a "tier
- * default for this host" recommending `parakeet-mlx`, then list three
- * superseded providers, and only then (after vault#641 taught it the word)
- * mention whisper-cpp — which is the actual default and the only one
- * `transcription install` sets up. An operator read a recommendation for
- * something we no longer ship, above a wall of "not installed" for things they
- * should never install.
- *
- * The legacy providers still WORK if an operator configured one, so they are
- * not removed — they are demoted. They print only when actually active or
- * actually installed, which on a normal box means they never print at all.
  */
 async function cmdTranscriptionStatus(): Promise<void> {
-  const active = resolveTranscriptionProviderName();
   const snap = buildTranscriptionSnapshot();
+  const active = snap.provider;
 
   // The headline: one line, answering the question that brought them here.
   //
@@ -4273,36 +3716,6 @@ async function cmdTranscriptionStatus(): Promise<void> {
       console.log(`  searched:      ${snap.binary.searched.join(", ")}`);
       console.log("  (installed elsewhere? set WHISPER_CPP_BIN_DIR to that directory)");
     }
-  }
-
-  // Legacy providers — demoted, and silent unless one is genuinely in play.
-  // Printing "not installed" for three superseded providers on every run
-  // trained operators to skim past the part that mattered.
-  const legacy: string[] = [];
-  const cppPaths = resolveTranscribeCppPaths();
-  if (active === "transcribe-cpp" || transcribeCppInstalled(cppPaths)) {
-    const probe = transcribeCppInstalled(cppPaths)
-      ? await probeTranscribeCliRunnable(cppPaths.binPath)
-      : { ok: false, reason: "not installed" };
-    legacy.push(`  transcribe-cpp   ${probe.ok ? "runnable" : `not runnable (${probe.reason})`}`);
-  }
-  if (active === "parakeet-mlx" || parakeetMlxInstalled()) {
-    const bin = resolveParakeetMlxBin();
-    const probe = bin ? await probeTranscribeCliRunnable(bin) : { ok: false, reason: "not installed" };
-    legacy.push(
-      `  parakeet-mlx     ${probe.ok ? `runnable (${bin})` : `not runnable (${probe.reason})`}`,
-    );
-  }
-  if (active === "onnx-asr" || onnxAsrInstalled()) {
-    const bin = resolveOnnxAsrBin();
-    const probe = bin ? await probeTranscribeCliRunnable(bin) : { ok: false, reason: "not installed" };
-    legacy.push(
-      `  onnx-asr         ${probe.ok ? `runnable (${bin})` : `not runnable (${probe.reason})`}`,
-    );
-  }
-  if (legacy.length > 0) {
-    console.log("\nLegacy providers (superseded by whisper-cpp):");
-    for (const line of legacy) console.log(line);
   }
 
   // The model catalog is what `--model` accepts, so it belongs with the
@@ -5279,29 +4692,18 @@ Schema maintenance:
                                                        Writes through strict enforcement (migrate
                                                        bypass). See \`schema migrate-field --help\`.
 
-Transcription (scribe-fold):
+Transcription:
   parachute-vault transcription install [--dry-run] [--model <id>] [--force] [--yes]
-                                           Install this host's tier-default LOCAL provider (probes
-                                           OS/arch + RAM, prints the pick + footprint, confirms):
-                                             macOS Apple Silicon 8GB+ → parakeet-mlx (Python venv, MLX)
-                                             Linux 4GB+               → onnx-asr (Python venv, int8 ONNX)
-                                             Linux ~2GB               → transcribe-cpp + small whisper GGUF
-                                             ~1GB / below floor       → remote steer (never forced)
-                                           Activation is honest: TRANSCRIPTION_PROVIDER flips only when
-                                           a runnable binary exists. Idempotent; --dry-run prints the
-                                           pick without downloading; --force re-downloads / bypasses the
-                                           RAM floor on an explicit --provider; --yes skips the confirm.
-  parachute-vault transcription install --provider <name>
-                                           Override the tier default. transcribe-cpp downloads the
-                                           runtime libs + a GGUF (--model overrides the RAM-tier pick:
-                                           whisper-tiny.en | whisper-small.en | parakeet-tdt-0.6b-v3;
-                                           builds transcribe-cli from source — needs a C++ compiler).
-                                           parakeet-mlx / onnx-asr install a Python venv under
-                                           ~/.parachute/transcription/venv (needs python3; apt-installs
-                                           python3/ffmpeg on Linux). scribe-http switches back to the
-                                           remote provider (no download).
-  parachute-vault transcription status     Show the configured provider, this host's tier default, and
-                                           per-provider install state.
+                                           Install local transcription (whisper-cpp: parakeet-cli /
+                                           whisper-cli + GGUF model) and verify a real clip before
+                                           activating TRANSCRIPTION_PROVIDER=whisper-cpp. Idempotent;
+                                           --dry-run prints the plan without downloading; --force
+                                           reinstalls; --yes skips confirmation.
+  parachute-vault transcription install --provider <whisper-cpp|scribe-http>
+                                           Select the provider explicitly (scribe-http switches to
+                                           the legacy remote HTTP provider with no download).
+  parachute-vault transcription status     Show the configured provider and local binary, ffmpeg,
+                                           and model readiness.
 
 ── Advanced / standalone ──────────────────────────────────────────────
 

@@ -33,9 +33,6 @@ describe("every provider the CLI can resolve is one status knows about", () => {
     const handled = new Set([
       "scribe-http",
       "whisper-cpp",
-      "transcribe-cpp",
-      "parakeet-mlx",
-      "onnx-asr",
     ]);
     for (const p of TRANSCRIPTION_PROVIDERS) {
       expect(handled.has(p)).toBe(true);
@@ -218,4 +215,22 @@ describe("`transcription status` reads ~/.parachute/vault/.env", () => {
     expect(out).toContain(exe);
     expect(out).not.toContain("parakeet-cli   not found");
   });
+
+  for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
+    test(`transcription install --provider ${removed} fails cleanly naming supported providers`, () => {
+      const home = homeWithEnv([]);
+      const proc = Bun.spawnSync({
+        cmd: ["bun", CLI, "transcription", "install", "--provider", removed],
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, PARACHUTE_HOME: home },
+      });
+      expect(proc.exitCode).toBe(1);
+      const err = new TextDecoder().decode(proc.stderr);
+      expect(err).toContain(removed);
+      expect(err).toContain("removed");
+      expect(err).toContain("whisper-cpp");
+      expect(err).toContain("scribe-http");
+    });
+  }
 });

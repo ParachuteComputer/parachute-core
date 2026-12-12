@@ -22,7 +22,7 @@ import {
   WhisperCppProvider,
   type WhisperCppProviderOpts,
 } from "./whisper-cpp.ts";
-import type { SpawnRunner } from "./transcribe-cpp.ts";
+import type { SpawnRunner } from "../spawn.ts";
 
 const AUDIO = new Uint8Array([1, 2, 3, 4]);
 
@@ -396,7 +396,7 @@ describe("Spark arch-mismatch regression & boot probe (T-701 C1)", () => {
 
   test("a probe that times out or can't spawn on a busy box never latches engine_broken", async () => {
     // Timeout (exit 124): the binary launched and was still loading a big model.
-    const slow = makeProvider(async () => ({ exitCode: 124, stdout: "", stderr: "[transcribe-cli timed out]" }));
+    const slow = makeProvider(async () => ({ exitCode: 124, stdout: "", stderr: "[transcription subprocess timed out]" }));
     expect((await slow.startBootProbe()).ok).toBe(true);
     expect(slow.getProbeState().status).toBe("ready");
 

@@ -182,7 +182,7 @@ describe("config", () => {
   test("round-trips per-vault auto_transcribe.enabled (true + false)", () => {
     // The PATCH /api/vault handler persists the per-vault toggle via
     // writeVaultConfig; confirm it survives a read-back — this is the exact
-    // field shouldAutoTranscribe reads per-vault (per-vault → global → true).
+    // field decideAttachmentTranscription reads per-vault (per-vault → global → true).
     const base: VaultConfig = {
       name: "testvault",
       api_keys: [],

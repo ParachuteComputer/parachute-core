@@ -51,7 +51,7 @@
  * again, which scribe and the metadata writes handle idempotently.
  */
 
-import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/providers/transcribe-cpp.ts";
+import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
 import { existsSync, readFileSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
 import type { SkillAuthority } from "../core/src/skills.ts";
@@ -145,7 +145,7 @@ export interface TranscriptionWorkerOpts {
   getStore: (name: string) => Store;
   /**
    * Scribe base URL (no trailing slash). Only used to build the default
-   * `scribe-http` provider when no `provider` is injected — a `transcribe-cpp`
+   * `scribe-http` provider when no `provider` is injected — a `whisper-cpp`
    * (or any injected) provider needs no scribe URL, so this is optional.
    */
   scribeUrl?: string;
@@ -265,7 +265,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   });
 
   let stopped = false;
-  /** This worker's provider calls: cancelled by stop() (see transcribe-cpp.ts). */
+  /** This worker's provider calls: cancelled by stop() (see transcription/spawn.ts). */
   const scope: TranscriptionScope = { cancelled: false };
   let inflight: Promise<void> = Promise.resolve();
   let bootProbeInflight: Promise<void> = Promise.resolve();

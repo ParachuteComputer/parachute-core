@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { resolveTranscriptionCapability, defaultTranscriptionProvider } from "./capability.ts";
 import { ScribeHttpProvider } from "./providers/scribe-http.ts";
-import { TranscribeCppProvider } from "./providers/transcribe-cpp.ts";
+import { WhisperCppProvider } from "./providers/whisper-cpp.ts";
 import { setTranscriptionReadiness } from "../transcription-registry.ts";
 import type { TranscriptionProvider } from "../../core/src/transcription/provider.ts";
 
@@ -54,20 +54,26 @@ describe("resolveTranscriptionCapability", () => {
     expect("minutes_remaining" in cap).toBe(false);
   });
 
-  test("a transcribe-cpp provider (installed) resolves to enabled: transcribe-cpp", async () => {
-    // existsImpl stubs the binary + model as present so available() is ok
-    // without touching disk.
-    const p = new TranscribeCppProvider({
-      binPath: "/tc/transcribe-cli",
-      modelPath: "/tc/model.gguf",
+  test("a whisper-cpp provider (installed) resolves to enabled: whisper-cpp", async () => {
+    const p = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.gguf",
       existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
     });
     const cap = await resolveTranscriptionCapability(p);
-    expect(cap).toEqual({ enabled: true, provider: "transcribe-cpp" });
+    expect(cap).toEqual({ enabled: true, provider: "whisper-cpp" });
   });
 
-  test("a transcribe-cpp provider (not installed) resolves to disabled", async () => {
-    const p = new TranscribeCppProvider({ binPath: "/tc/transcribe-cli", modelPath: "/tc/model.gguf", existsImpl: () => false });
+  test("a whisper-cpp provider (not installed) resolves to disabled", async () => {
+    const p = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.gguf",
+      existsImpl: () => false,
+      whichImpl: () => "/usr/bin/ffmpeg",
+    });
     const cap = await resolveTranscriptionCapability(p);
     expect(cap.enabled).toBe(false);
     expect(cap.provider).toBeUndefined();
@@ -148,33 +154,25 @@ describe("defaultTranscriptionProvider — provider selection", () => {
     expect(cap.provider).toBeUndefined();
   });
 
-  test("TRANSCRIPTION_PROVIDER=transcribe-cpp → the transcribe-cpp provider", () => {
-    process.env.TRANSCRIPTION_PROVIDER = "transcribe-cpp";
-    expect(defaultTranscriptionProvider().name).toBe("transcribe-cpp");
-  });
-
-  test("TRANSCRIPTION_PROVIDER=parakeet-mlx → the parakeet-mlx provider (2b)", () => {
-    process.env.TRANSCRIPTION_PROVIDER = "parakeet-mlx";
-    expect(defaultTranscriptionProvider().name).toBe("parakeet-mlx");
-  });
-
-  test("TRANSCRIPTION_PROVIDER=onnx-asr → the onnx-asr provider (2b)", () => {
-    process.env.TRANSCRIPTION_PROVIDER = "onnx-asr";
-    expect(defaultTranscriptionProvider().name).toBe("onnx-asr");
-  });
-
-  test("an unconfigured python provider resolves to disabled (no throw)", async () => {
-    // No venv/PATH binary in a fresh env → available() is ok:false and the
-    // landing capability is {enabled:false} rather than a crash.
-    process.env.TRANSCRIPTION_PROVIDER = "parakeet-mlx";
-    const prevBin = process.env.PARAKEET_MLX_BIN;
-    process.env.PARAKEET_MLX_BIN = "/definitely/not/a/real/parakeet-mlx";
+  test("removed provider name in TRANSCRIPTION_PROVIDER falls back cleanly without throwing", () => {
+    delete process.env.SCRIBE_URL;
+    process.env.PARACHUTE_HOME = join(tmpdir(), `pv-cap-${randomUUID()}`);
+    const origWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args) => { warnings.push(args.join(" ")); };
     try {
-      const cap = await resolveTranscriptionCapability(defaultTranscriptionProvider());
-      expect(cap.enabled).toBe(false);
+      for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
+        process.env.TRANSCRIPTION_PROVIDER = removed;
+        expect(defaultTranscriptionProvider().name).toBe("whisper-cpp");
+      }
+      expect(warnings.length).toBe(3);
+      for (const w of warnings) {
+        expect(w).toContain("removed");
+        expect(w).toContain("whisper-cpp");
+        expect(w).toContain("scribe-http");
+      }
     } finally {
-      if (prevBin === undefined) delete process.env.PARAKEET_MLX_BIN;
-      else process.env.PARAKEET_MLX_BIN = prevBin;
+      console.warn = origWarn;
     }
   });
 });
