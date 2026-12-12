@@ -335,15 +335,18 @@ describe("parachute restore", () => {
     // No key at all, however written, is fine.
     for (const none of ["[]  # none", "null", "~"]) expect(renamedVaultYaml(`name: a\ncreated_at: "t"\napi_keys: ${none}\nother: 1\n`, "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
     // Block form: trailing comments stay, a stray line after them is refused, prose that names key_hash is fine.
-    expect(renamedVaultYaml('name: a\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\napi_keys:\n  - id: k1\n    key_hash: h\n# keys are stored as key_hash only\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\n# keys are stored as key_hash only\n\n# Search\nsearch:\n  auto_hybrid: true\n');
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\napi_keys:\n  - id: k1\n    key_hash: h\n# keys are stored as key_hash only\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\n\n# Search\nsearch:\n  auto_hybrid: true\n');
     expect(() => renamedVaultYaml("name: a\napi_keys:\n  - {id: k1,\n    label: x\n\n}\nother: 1\n", "b")).toThrow(/api_keys in a form/);
     // An empty created_at is stamped; one over several lines, twice, or one the vault can't read back, is refused.
     expect(renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toMatch(/^name: b\nother: 1\ncreated_at: "\d{4}-/);
     expect(() => renamedVaultYaml('name: a\ncreated_at:\nother: 1\ncreated_at: "x"\n', "b")).toThrow(/twice/);
     expect(renamedVaultYaml("name: a\ncreated_at: # made\n  # note\nother: 1\n", "b")).toMatch(/^name: b\ncreated_at: "\d{4}-[^"]*" # made\n  # note\nother: 1\n$/);
+    // Prose, a longer name or a URL that holds key_hash isn't a key.
+    const prose = 'name: a\ncreated_at: "t"\ndescription: "Never paste a key_hash: value here"\n# keys are stored as key_hash: sha256 only\nother: "https://x.example/h?key_hash=1"\nprevious_key_hash: x\n';
+    expect(renamedVaultYaml(prose, "b")).toBe(prose.replace("name: a", "name: b"));
     // A key_hash field, quoted or commented out, never reaches the copy: refused, or dropped with the block.
     expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - {id: k1,\n"key_hash": h}\nother: 1\n', "b")).toThrow(/a key would stay/);
-    for (const tail of ["#   'key_hash': x\n", "# ? key_hash\n#  : x\n"]) {
+    for (const tail of ["#   'key_hash': x\n", "# ? key_hash\n#  : x\n", "# ?\n#   key_hash\n# : sha256:x\n"]) {
       expect(renamedVaultYaml(`name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n${tail}other: 1\n`, "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
     }
     expect(() => renamedVaultYaml('name: a\ncreated_at:\n\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toThrow(/created_at/);

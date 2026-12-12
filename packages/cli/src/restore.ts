@@ -603,7 +603,9 @@ function newVaultName(home: string, as: string | undefined): string {
 }
 
 const TOP_LEVEL = /^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/; // a line that can follow the api_keys block
-const KEY_FIELD = /key_hash["']?\s*:|\?\s*["']?key_hash/; // a key's hash as a field, quoted or not, written or commented out
+// key_hash as a field: at a line's start (past `#`, `-`, `?`) or after `{`/`,` in a flow, quoted or not. Prose that
+// names it elsewhere on a line isn't one.
+const KEY_FIELD = /^[#\s-]*(\?\s*)?["']?key_hash["']?\s*(:|$)|[{,]\s*["']?key_hash["']?\s*:/m;
 
 /**
  * vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). The text is
@@ -611,8 +613,8 @@ const KEY_FIELD = /key_hash["']?\s*:|\?\s*["']?key_hash/; // a key's hash as a f
  * vault's own reader (readVaultConfig) checks the result: it must find no key, and every other setting as in the
  * original. Where it doesn't, the restore is refused rather than write a vault.yaml that keeps a key or loses a setting.
  * The check runs in a scratch home inside `home`'s vault/data (private to it), or the temp folder when no home is given.
- * Blank lines and comments inside the api_keys block go with it; those after its last item stay, unless they hold a
- * commented-out key (a `# key_hash:` line). Any key_hash field left in the result refuses the restore.
+ * Blank lines and comments inside the api_keys block go with it; those after its last item stay, unless one of them
+ * names key_hash (a commented-out key, in whatever form). Any key_hash field left in the result refuses the restore.
  */
 export function renamedVaultYaml(raw: string, name: string, home?: string): string {
   const refuse = (why: string) =>
@@ -639,8 +641,11 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
         while (j < lines.length && quiet(lines[j]!)) j++;
         if (j < lines.length && indented(lines[j]!)) continue;
         if (j < lines.length && !TOP_LEVEL.test(lines[j]!)) throw refuse("api_keys in a form it doesn't read");
-        if (lines.slice(i, j).some((l) => KEY_FIELD.test(l))) {
-          i = j - 1;
+        // Through the comment group (to a blank line) that names key_hash, the lines go; the rest stays.
+        let last = lines.slice(i, j).findLastIndex((l) => /key_hash/.test(l));
+        if (last >= 0) {
+          while (i + last + 1 < j && lines[i + last + 1]!.trim()) last++;
+          i += last;
           continue;
         }
       } else if (!TOP_LEVEL.test(line)) throw refuse("api_keys in a form it doesn't read");
