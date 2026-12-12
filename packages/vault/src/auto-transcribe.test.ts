@@ -3,9 +3,22 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findModel } from "./transcription/models.ts";
-import { classifyAutoTranscribe, shouldAutoTranscribe, noProviderErrorFor,
-  NO_PROVIDER_ERROR, warnNoTranscriptionProvider, _resetNoProviderWarnForTest } from "./auto-transcribe.ts";
-import { getTranscriptionWorker, getTranscriptionWorkerProvider, setTranscriptionWorker } from "./transcription-registry.ts";
+import {
+  classifyAutoTranscribe,
+  classifyTranscriptionReadiness,
+  decideAttachmentTranscription,
+  shouldAutoTranscribe,
+  noProviderErrorFor,
+  NO_PROVIDER_ERROR,
+  warnNoTranscriptionProvider,
+  _resetNoProviderWarnForTest,
+} from "./auto-transcribe.ts";
+import {
+  getTranscriptionWorker,
+  getTranscriptionWorkerProvider,
+  setTranscriptionReadiness,
+  setTranscriptionWorker,
+} from "./transcription-registry.ts";
 
 const config = (enabled?: boolean) => () => ({ port: 1940, auto_transcribe: { enabled } }) as any;
 const ready = () => ({ ready: true, localProvider: "whisper-cpp" });
@@ -137,4 +150,173 @@ test("missing-provider warning is throttled and resets", () => {
     warnNoTranscriptionProvider(() => 120_001);
     expect(messages).toHaveLength(3);
   } finally { console.warn = previous; _resetNoProviderWarnForTest(); }
+});
+
+describe("T-701 C1 (B12): three-answer readiness for explicit transcribe: true", () => {
+  test("ready → enqueue (legacy), even when auto_transcribe policy is off", () => {
+    const d = decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      perVaultEnabled: false,
+      readinessImpl: () => ({ kind: "ready" }),
+    });
+    expect(d).toEqual({ action: "enqueue", origin: "legacy" });
+  });
+
+  test("starting (boot probe in flight) → enqueue (legacy, starting: true), never falsely failed", () => {
+    const d = decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      readinessImpl: () => ({ kind: "starting", reason: "boot probe in flight" }),
+    });
+    expect(d).toEqual({ action: "enqueue", origin: "legacy", starting: true });
+  });
+
+  test("unavailable (missing_provider) → fail immediately with missing_provider", () => {
+    const d = decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      readinessImpl: () => ({
+        kind: "unavailable",
+        code: "missing_provider",
+        reason: NO_PROVIDER_ERROR,
+        localProvider: null,
+      }),
+      workerLiveImpl: () => false,
+    });
+    expect(d).toEqual({
+      action: "fail",
+      origin: "legacy",
+      code: "missing_provider",
+      reason: NO_PROVIDER_ERROR,
+    });
+  });
+
+  test("a running worker takes an explicit request the snapshot doubts; a broken engine still refuses", () => {
+    // A provider edit waiting on a restart, or a snapshot that threw: the old
+    // worker is still running and will try it, so the caller's ask is queued.
+    const missing = () => ({
+      kind: "unavailable" as const,
+      code: "missing_provider" as const,
+      reason: NO_PROVIDER_ERROR,
+      localProvider: null,
+    });
+    expect(decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      readinessImpl: missing,
+      workerLiveImpl: () => true,
+    })).toEqual({ action: "enqueue", origin: "legacy" });
+    // The auto path stays strict: no guess on a doubtful snapshot.
+    expect(decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      perVaultEnabled: true,
+      readinessImpl: missing,
+      workerLiveImpl: () => true,
+    }).action).toBe("fail");
+    expect(decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      readinessImpl: () => ({
+        kind: "unavailable",
+        code: "engine_broken",
+        reason: "broken",
+        localProvider: "whisper-cpp",
+      }),
+      workerLiveImpl: () => true,
+    }).action).toBe("fail");
+  });
+
+  test("engine_broken → fail immediately with engine_broken and repair hint", () => {
+    const reason = "parakeet-cli wrong arch — run `parachute setup transcription`";
+    const d = decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: true,
+      readinessImpl: () => ({
+        kind: "unavailable",
+        code: "engine_broken",
+        reason,
+        localProvider: "whisper-cpp",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(d).toEqual({
+      action: "fail",
+      origin: "legacy",
+      code: "engine_broken",
+      reason,
+    });
+  });
+
+  test("explicit transcribe: false skips readiness entirely", () => {
+    const d = decideAttachmentTranscription({
+      mimeType: "audio/webm",
+      transcribe: false,
+      readinessImpl: () => { throw new Error("should not probe"); },
+    });
+    expect(d).toEqual({ action: "skip" });
+  });
+
+  test("live classifyTranscriptionReadiness distinguishes ready, starting, engine_broken, missing_provider", () => {
+    const keys = ["PARACHUTE_HOME", "WHISPER_CPP_BIN_DIR", "TRANSCRIPTION_PROVIDER", "TRANSCRIPTION_MODEL", "SCRIBE_URL"] as const;
+    const original = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const home = mkdtempSync(join(tmpdir(), "readiness-c1-"));
+    const oldWorker = getTranscriptionWorker();
+    const oldProvider = getTranscriptionWorkerProvider();
+    try {
+      process.env.PARACHUTE_HOME = home;
+      process.env.WHISPER_CPP_BIN_DIR = join(home, "bin");
+      process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+      process.env.TRANSCRIPTION_MODEL = "whisper-base.en";
+      delete process.env.SCRIBE_URL;
+      mkdirSync(join(home, "bin"));
+      mkdirSync(join(home, "transcription", "models"), { recursive: true });
+      writeFileSync(join(home, "bin", "whisper-cli"), "#!/bin/sh\nexit 0\n");
+      writeFileSync(join(home, "bin", "ffmpeg"), "#!/bin/sh\nexit 0\n");
+      writeFileSync(join(home, "transcription", "models", findModel("whisper-base.en")!.filename), "model");
+      const fake = { stop: async () => {}, tick: async () => 0, kick: async () => {} };
+
+      // No worker → missing_provider
+      setTranscriptionWorker(null);
+      expect(classifyTranscriptionReadiness()).toMatchObject({ kind: "unavailable", code: "missing_provider" });
+
+      // Worker live + boot probe starting → starting
+      setTranscriptionWorker(fake, "whisper-cpp", {
+        status: "starting",
+        provider: "whisper-cpp",
+        reason: "boot probe in flight",
+      });
+      expect(classifyTranscriptionReadiness()).toMatchObject({ kind: "starting" });
+
+      // Boot probe passed → ready
+      setTranscriptionWorker(fake, "whisper-cpp", { status: "ready", provider: "whisper-cpp" });
+      expect(classifyTranscriptionReadiness()).toEqual({ kind: "ready" });
+
+      // Boot probe failed → engine_broken
+      setTranscriptionWorker(fake, "whisper-cpp", {
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "boot probe failed — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      });
+      expect(classifyTranscriptionReadiness()).toMatchObject({ kind: "unavailable", code: "engine_broken" });
+
+      // Wrong-arch binary at boot (no worker started) → engine_broken
+      setTranscriptionWorker(null);
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "wrong arch — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      });
+      expect(classifyTranscriptionReadiness()).toMatchObject({ kind: "unavailable", code: "engine_broken" });
+    } finally {
+      setTranscriptionWorker(oldWorker, oldProvider);
+      setTranscriptionReadiness(null);
+      for (const key of keys) {
+        if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key];
+      }
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

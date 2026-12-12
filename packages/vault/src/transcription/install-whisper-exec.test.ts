@@ -10,7 +10,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { planWhisperInstall } from "./install-whisper-cpp.ts";
@@ -18,6 +18,7 @@ import {
   ensureBinaries,
   ensureModel,
   silentWav16kMono,
+  verifyOrReplaceBinary,
   verifyTranscription,
 } from "./install-whisper-exec.ts";
 import type { SpawnRunner } from "./providers/transcribe-cpp.ts";
@@ -240,5 +241,217 @@ describe("silentWav16kMono", () => {
 
   test("a zero/negative duration still yields a structurally valid file", () => {
     expect(silentWav16kMono(0).length).toBeGreaterThan(44);
+  });
+});
+
+function elfHeader(eMachine: number): Uint8Array {
+  const buf = new ArrayBuffer(64);
+  const b = new Uint8Array(buf);
+  const v = new DataView(buf);
+  b[0] = 0x7f; b[1] = 0x45; b[2] = 0x4c; b[3] = 0x46;
+  b[4] = 2; b[5] = 1; b[6] = 1;
+  v.setUint16(18, eMachine, true);
+  return b;
+}
+
+describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies models", () => {
+  test("Linux ensureBinaries replaces an existing x86-64 binary on arm64 instead of saying 'already present'", async () => {
+    const home = mkdtempSync(join(tmpdir(), "wcpp-replace-"));
+    tmpHomes.push(home);
+    const binDir = join(home, "transcription", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const marker = join(binDir, "parakeet-cli");
+    // Drop a wrong-arch x86-64 ELF binary on disk before install runs.
+    writeFileSync(marker, elfHeader(62));
+
+    const plan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 8 * GB,
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+      resolveExisting: () => marker,
+    });
+    expect(plan.binary.kind).toBe("tarball");
+
+    const downloaded: string[] = [];
+    const r = await ensureBinaries(plan, {
+      download: async (url) => {
+        downloaded.push(url);
+      },
+      spawn: async (cmd) => {
+        if (cmd[0] === "tar") {
+          // Simulate tar extracting the correct ARM64 ELF binary.
+          writeFileSync(marker, elfHeader(183));
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(r.ok).toBe(true);
+    expect(r.message).toContain("Replaced");
+    expect(downloaded[0]).toContain("whisper-bin-ubuntu-arm64.tar.gz");
+    // On-disk binary is now ARM64, not the stale x86-64 file.
+    expect(new DataView(readFileSync(marker).buffer).getUint16(18, true)).toBe(183);
+  });
+
+  test("ensureBinaries fails if the extracted tarball STILL contains a wrong-arch binary", async () => {
+    const home = mkdtempSync(join(tmpdir(), "wcpp-bad-tar-"));
+    tmpHomes.push(home);
+    const plan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 8 * GB,
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+    });
+    const marker = join(plan.binDir, "parakeet-cli");
+    const r = await ensureBinaries(plan, {
+      download: async () => {},
+      spawn: async (cmd) => {
+        if (cmd[0] === "tar") writeFileSync(marker, elfHeader(62)); // wrong arch!
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("failed architecture check");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("verifyOrReplaceBinary replaces an already-present binary that fails verification and re-verifies", async () => {
+    const home = mkdtempSync(join(tmpdir(), "wcpp-reverify-"));
+    tmpHomes.push(home);
+    const binDir = join(home, "transcription", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const marker = join(binDir, "parakeet-cli");
+    writeFileSync(marker, elfHeader(183)); // right arch, but broken runtime (e.g. missing .so)
+
+    const plan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 8 * GB,
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+      resolveExisting: () => marker,
+    });
+    expect(plan.binary.kind).toBe("already-present");
+
+    let verifyCalls = 0;
+    let tarCalls = 0;
+    const res = await verifyOrReplaceBinary(plan, marker, {
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+      resolveBinary: () => marker,
+      download: async () => {},
+      spawn: async (cmd) => {
+        if (cmd[0] === "tar") {
+          tarCalls++;
+          writeFileSync(marker, elfHeader(183));
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd[0] === marker) {
+          verifyCalls++;
+          // First verification fails (missing libggml.so); after reinstall it passes!
+          return verifyCalls === 1
+            ? { exitCode: 127, stdout: "", stderr: "libggml.so: cannot open shared object file" }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.replaced).toBe(true);
+    expect(tarCalls).toBe(1);
+    expect(verifyCalls).toBe(2);
+  });
+
+  test("a verify that times out or trips on the model never reinstalls a working binary; a failed download keeps it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "wcpp-keep-"));
+    tmpHomes.push(home);
+    const binDir = join(home, "transcription", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const marker = join(binDir, "parakeet-cli");
+    writeFileSync(marker, elfHeader(183));
+    const plan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 8 * GB,
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+      resolveExisting: () => marker,
+    });
+
+    for (const failure of [
+      { exitCode: 124, stderr: "[transcribe-cli timed out]" },
+      { exitCode: 1, stderr: "error: failed to load model" },
+    ]) {
+      let tarCalls = 0;
+      const res = await verifyOrReplaceBinary(plan, marker, {
+        env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+        resolveBinary: () => marker,
+        download: async () => {},
+        spawn: async (cmd) => {
+          if (cmd[0] === "tar") tarCalls++;
+          return cmd[0] === marker ? { exitCode: failure.exitCode, stdout: "", stderr: failure.stderr } : { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(res.ok).toBe(false);
+      expect(res.replaced).toBe(false);
+      expect(tarCalls).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+    }
+
+    // Forced reinstall while offline: the download fails, and the binary that was there stays.
+    const tarballPlan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 8 * GB,
+      env: { PARACHUTE_HOME: home } as NodeJS.ProcessEnv,
+      force: true,
+    });
+    await expect(ensureBinaries(tarballPlan, {
+      forceReplace: true,
+      download: async () => { throw new Error("offline"); },
+      spawn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    })).rejects.toThrow("offline");
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  test("ensureModel rejects 0-byte existing model, rejects 0-byte download, and verifies sha256", async () => {
+    const plan = linuxPlan();
+    mkdirSync(plan.modelPath.slice(0, plan.modelPath.lastIndexOf("/")), { recursive: true });
+    // Empty existing model must be replaced, not trusted!
+    writeFileSync(plan.modelPath, new Uint8Array(0));
+    const goodBytes = new TextEncoder().encode("valid-ggml-model-bytes");
+    const goodSha = new Bun.CryptoHasher("sha256").update(goodBytes).digest("hex");
+
+    // 1. Empty downloaded .part is rejected and cleaned up (never renamed to final path).
+    const emptyRes = await ensureModel(plan, {
+      download: async (_url, dest) => {
+        writeFileSync(dest, new Uint8Array(0));
+      },
+    });
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.message).toContain("empty");
+    expect(existsSync(`${plan.modelPath}.part`)).toBe(false);
+
+    // 2. Checksum mismatch is rejected and .part removed.
+    const badShaRes = await ensureModel(plan, {
+      fetchDigest: async () => ({ sha256: goodSha, source: "test" }),
+      download: async (_url, dest) => {
+        writeFileSync(dest, new TextEncoder().encode("corrupted-bytes"));
+      },
+    });
+    expect(badShaRes.ok).toBe(false);
+    expect(badShaRes.message).toContain("failed checksum");
+    expect(existsSync(`${plan.modelPath}.part`)).toBe(false);
+    // The old file is only ever replaced by a verified one: a failed download
+    // leaves it where it was, never a box with no model at all.
+    expect(existsSync(plan.modelPath)).toBe(true);
+
+    // 3. Valid download passes sha256 and atomically renames .part → modelPath.
+    const okRes = await ensureModel(plan, {
+      fetchDigest: async () => ({ sha256: goodSha, source: "test" }),
+      download: async (_url, dest) => {
+        writeFileSync(dest, goodBytes);
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    expect(existsSync(`${plan.modelPath}.part`)).toBe(false);
+    expect(readFileSync(plan.modelPath, "utf8")).toBe("valid-ggml-model-bytes");
   });
 });

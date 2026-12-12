@@ -32,7 +32,12 @@ import { clearLiveTriggers, loadVaultTriggers, unloadVaultTriggers } from "./tri
 import { route } from "./routing.ts";
 import { notesDeprecationHeaders } from "../core/src/rest-records.ts";
 import { startTranscriptionWorker, registerTranscriptionHook, type TranscriptionWorker } from "./transcription-worker.ts";
-import { setTranscriptionWorker } from "./transcription-registry.ts";
+import {
+  setTranscriptionReadiness,
+  setTranscriptionWorker,
+  type ReadinessSource,
+  type RuntimeTranscriptionReadiness,
+} from "./transcription-registry.ts";
 import { assetsDir, MAX_REQUEST_BODY_BYTES } from "./routes.ts";
 import { resolveScribeAuthToken, ensureScribeBearer } from "./scribe-env.ts";
 import { getCachedScribeUrl } from "./scribe-discovery.ts";
@@ -73,6 +78,8 @@ import { join } from "node:path";
 import { TRANSCRIPTION_MODELS, findModel } from "./transcription/models.ts";
 import {
   candidateBinDirs,
+  checkBinaryArch,
+  engineFingerprint,
   managedModelDir,
   resolveCliBinary,
   resolveFfmpeg,
@@ -359,13 +366,16 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
 
     // Shared worker wiring: the event-driven `attachment:created` hot path + the
     // REST-retry registry. Same for whichever provider the worker was built with.
-    const wireTranscriptionWorker = (worker: TranscriptionWorker): void => {
+    const wireTranscriptionWorker = (
+      worker: TranscriptionWorker,
+      readiness?: ReadinessSource,
+    ): void => {
       undo.push(registerTranscriptionHook(
         defaultHookRegistry,
         worker,
         (store) => getVaultNameForStore(store as never),
       ));
-      setTranscriptionWorker(worker, providerName);
+      setTranscriptionWorker(worker, providerName, readiness);
       undo.push(() => setTranscriptionWorker(null));
     };
 
@@ -397,18 +407,63 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
         const binPath = resolveCliBinary(model.engine);
         const modelPath = join(managedModelDir(), model.filename);
         const ffmpegPath = resolveFfmpeg();
-        if (binPath && existsSync(modelPath)) {
+        const archCheck = binPath ? checkBinaryArch(binPath) : null;
+
+        if (archCheck && !archCheck.ok) {
+          // Wrong-architecture or corrupt binary on disk: fail honestly at boot
+          // without ever spawning it or advertising readiness.
+          setTranscriptionReadiness({
+            status: "engine_broken",
+            provider: "whisper-cpp",
+            reason: archCheck.reason,
+            fixCommand: archCheck.fixCommand,
+            // The files as they were found broken; a status read compares
+            // against it to tell "still broken" from "changed since".
+            fingerprint: engineFingerprint(binPath, modelPath),
+          });
+          undo.push(() => setTranscriptionReadiness(null));
+          console.warn(`[transcribe] engine_broken: ${archCheck.reason}`);
+        } else if (binPath && existsSync(modelPath)) {
+          const whisperProvider = new WhisperCppProvider({
+            binPath,
+            engine: model.engine,
+            modelPath,
+            ffmpegPath,
+          });
           transcriptionWorker = startTranscriptionWorker({
             ...commonWorkerOpts,
-            provider: new WhisperCppProvider({
-              binPath,
-              engine: model.engine,
-              modelPath,
-              ffmpegPath,
-            }),
+            provider: whisperProvider,
+            runBootProbe: true,
+            onBootProbeSettled: (res) => {
+              if (res.ok) {
+                console.log(`[transcribe] boot probe passed → whisper-cpp ready (${model.label}, ${binPath})`);
+              } else {
+                console.warn(`[transcribe] engine_broken (boot probe failed): ${res.reason}`);
+              }
+            },
           });
-          wireTranscriptionWorker(transcriptionWorker);
-          console.log(`[transcribe] worker started → whisper-cpp (${model.label}, ${binPath})`);
+          const liveReadiness = (): RuntimeTranscriptionReadiness => {
+            const st = whisperProvider.getProbeState();
+            if (st.status === "starting") {
+              return {
+                status: "starting",
+                provider: "whisper-cpp",
+                reason: "whisper-cpp is starting up (boot probe in progress)",
+              };
+            }
+            if (st.status === "engine_broken") {
+              return {
+                status: "engine_broken",
+                provider: "whisper-cpp",
+                reason: st.reason,
+                fixCommand: st.fixCommand,
+                fingerprint: st.fingerprint,
+              };
+            }
+            return { status: "ready", provider: "whisper-cpp" };
+          };
+          wireTranscriptionWorker(transcriptionWorker, liveReadiness);
+          console.log(`[transcribe] worker started → whisper-cpp (${model.label}, ${binPath}); running boot probe`);
           if (!ffmpegPath) {
             console.warn(
               "[transcribe] ffmpeg was not found — audio still has to be transcoded to 16 kHz mono " +

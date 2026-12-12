@@ -169,13 +169,21 @@ export interface TranscriptionWorkerOpts {
   fetchImpl?: typeof fetch;
   /**
    * Transcription provider (scribe-fold Phase 1). When omitted, a behavior-
-   * preserving `scribe-http` provider is built from `scribeUrl` / `scribeToken`
-   * / `timeoutMs` / `fetchImpl` — reproducing exactly the former `callScribe`.
-   * Phase 2+ (local-ASR backends, the cloud Workers-AI provider) inject one
-   * here; the worker's queue/backoff/retry/transcript-note/retention logic is
-   * unchanged regardless.
+   * preserving `scribe-http` provider is built from the same
+   * scribeUrl/token/timeout/fetch the worker was already constructed with —
+   * so existing installs transcribe byte-identically. Callers may inject a
+   * different provider without touching any of the queue/retry logic below.
    */
   provider?: TranscriptionProvider;
+  /**
+   * When true and the provider implements `startBootProbe()`, run the one-time
+   * startup silent-WAV probe immediately inside this worker's cancellation
+   * scope (so `stop()` cleanly kills an in-flight probe). Default false so
+   * unit tests with mock providers never spawn unexpectedly.
+   */
+  runBootProbe?: boolean;
+  /** Invoked once the startup boot probe settles (when `runBootProbe` is true). */
+  onBootProbeSettled?: (result: { ok: boolean; code?: string; reason?: string; fixCommand?: string }) => void;
   logger?: { info?: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
 
@@ -260,6 +268,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   /** This worker's provider calls: cancelled by stop() (see transcribe-cpp.ts). */
   const scope: TranscriptionScope = { cancelled: false };
   let inflight: Promise<void> = Promise.resolve();
+  let bootProbeInflight: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   /**
@@ -818,6 +827,35 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
 
   schedule();
 
+  // Optional one-time startup boot probe (T-701 Slice C1): runs inside `scope`
+  // so `stop()` kills any in-flight probe subprocess cleanly. Uploads arriving
+  // while `starting` queue as `pending` and wait inside `provider.transcribe()`
+  // until the probe settles; once ready, run a tick to catch anything queued
+  // before boot.
+  type BootProbable = {
+    startBootProbe: () => Promise<{ ok: boolean; code?: string; reason?: string; fixCommand?: string }>;
+  };
+  if (opts.runBootProbe && typeof (provider as unknown as Partial<BootProbable>).startBootProbe === "function") {
+    bootProbeInflight = runInTranscriptionScope(scope, () =>
+      (provider as unknown as BootProbable).startBootProbe(),
+    )
+      .then((res) => {
+        if (stopped) return;
+        opts.onBootProbeSettled?.(res);
+        if (res.ok) {
+          inflight = inflight
+            .then(() => (stopped ? undefined : tick().then(() => {})))
+            .catch((err) => {
+              logger.error("[transcribe] post-probe tick error:", err);
+            });
+        }
+      })
+      .catch((err) => {
+        if (stopped) return;
+        logger.error("[transcribe] boot probe error:", err);
+      });
+  }
+
   async function kick(vault: string, attachment: Attachment): Promise<void> {
     if (stopped) return;
     try {
@@ -833,7 +871,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       if (timer) { clearTimeout(timer); timer = null; }
       // A local provider's subprocess would otherwise run on until its timeout (600 s), or start after this.
       cancelTranscriptionScope(scope);
-      await inflight;
+      await Promise.allSettled([inflight, bootProbeInflight]);
     },
     tick,
     kick,

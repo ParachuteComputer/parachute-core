@@ -2150,6 +2150,20 @@ unavailable._` the same way (surgical replace of the placeholder, or
 append if it's gone — never a full-body replace); a failed legacy memo can
 be retried via `/retry-transcription` (legacy in-body form) below.
 
+Path A checks the engine first (the same check Path B uses). Ready, or
+still starting (the one-time startup probe on a second of silence is
+running): the job is queued as `pending`. No engine (`missing_provider`)
+or a broken one (`engine_broken`: a binary built for another machine,
+or one that failed the startup probe): the attachment is marked
+`transcribe_status: "failed"` at once, with `transcribe_error_code` and
+a `transcribe_error` that names the repair (`parachute setup
+transcription`), and the note's `_Transcript pending._` becomes
+`_Transcription unavailable._`. Retry once the engine is fixed and the
+vault restarted. The same applies to an upload ticket minted with
+`transcribe: true`. `GET /.parachute/transcription` reports the engine as
+`status`: `ready`, `starting`, `engine_broken` or `unavailable`, with
+`error_code`.
+
 **Path B — auto-transcribe (vault#353, shipped 0.4.8-rc.1).** When
 `mimeType` starts with `audio/` AND `autoTranscribe.enabled === true` AND
 scribe is discoverable, the attachment is queued automatically — no caller

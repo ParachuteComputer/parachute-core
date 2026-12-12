@@ -17,7 +17,12 @@ import { removeAssetFile } from "./asset-paths.ts";
 import type { TagScopeCtx } from "./routes.ts";
 import { extractApiKey } from "./auth.ts";
 import { startTranscriptionWorker } from "./transcription-worker.ts";
-import { setTranscriptionWorker } from "./transcription-registry.ts";
+import {
+  getTranscriptionWorker,
+  getTranscriptionWorkerProvider,
+  setTranscriptionReadiness,
+  setTranscriptionWorker,
+} from "./transcription-registry.ts";
 import { clearScribeUrlCache } from "./scribe-discovery.ts";
 import type { Store } from "../core/src/types.ts";
 
@@ -3318,24 +3323,156 @@ describe("HTTP /notes", async () => {
   });
 
   describe("POST /notes/:id/attachments with transcribe flag", async () => {
-    test("transcribe: true seeds pending status and marks note as stub", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/v1/attachments", {
-          path: "memos/memo-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/v1/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.transcribe_status).toBe("pending");
-      expect(att.metadata?.transcribe_requested_at).toBeTruthy();
+    async function withReadyWorker<T>(fn: () => Promise<T>): Promise<T> {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker({ stop: async () => {}, tick: async () => 0, kick: async () => {} }, "scribe-http");
+      try {
+        return await fn();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
+    }
 
-      const note = await store.getNote("v1");
-      expect((note!.metadata as any)?.transcribe_stub).toBe(true);
+    test("transcribe: true seeds pending status and marks note as stub when provider is ready", async () => {
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1/attachments", {
+            path: "memos/memo-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("pending");
+        expect(att.metadata?.transcribe_requested_at).toBeTruthy();
+
+        const note = await store.getNote("v1");
+        expect((note!.metadata as any)?.transcribe_stub).toBe(true);
+      });
+    });
+
+    test("T-701 C1 (B12): transcribe: true with no provider fails immediately with missing_provider and replaces pending marker", async () => {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const prevScribeUrl = process.env.SCRIBE_URL;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      delete process.env.SCRIBE_URL;
+      clearScribeUrlCache();
+      setTranscriptionWorker(null);
+      try {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1-unavail" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1-unavail/attachments", {
+            path: "memos/memo-unavail.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1-unavail/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("failed");
+        expect(att.metadata?.transcribe_error_code).toBe("missing_provider");
+        expect(att.metadata?.transcribe_origin).toBe("legacy");
+        expect(att.metadata?.transcribe_error).toMatch(/no transcription provider/i);
+
+        const note = await store.getNote("v1-unavail");
+        expect(note!.content).toBe("# 🎙️ Voice memo\n\n_Transcription unavailable._");
+        expect((note!.metadata as any)?.transcribe_stub).toBeUndefined();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+        if (prevScribeUrl === undefined) delete process.env.SCRIBE_URL;
+        else process.env.SCRIBE_URL = prevScribeUrl;
+        clearScribeUrlCache();
+      }
+    });
+
+    test("T-701 C1 (B12): transcribe: true when engine_broken fails immediately with engine_broken, and retry works once fixed", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "memos"), { recursive: true });
+      writeFileSync(join(assetsRoot, "memos/broken-retry.webm"), Buffer.from([1, 2, 3, 4]));
+      process.env.ASSETS_DIR = assetsRoot;
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+      setTranscriptionWorker(null);
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      });
+      try {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1-broken" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1-broken/attachments", {
+            path: "memos/broken-retry.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1-broken/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("failed");
+        expect(att.metadata?.transcribe_error_code).toBe("engine_broken");
+        expect(att.metadata?.transcribe_error).toContain("parachute setup transcription");
+        expect(att.metadata?.transcribe_origin).toBe("legacy");
+
+        const failedNote = await store.getNote("v1-broken");
+        expect(failedNote!.content).toBe("# 🎙️ Voice memo\n\n_Transcription unavailable._");
+
+        // Operator fixes transcription and hits retry → succeeds and replaces marker!
+        setTranscriptionReadiness(null);
+        const worker = startTranscriptionWorker({
+          vaultList: () => ["default"],
+          getStore: () => store as unknown as Store,
+          scribeUrl: "http://scribe.test",
+          resolveAssetsDir: () => assetsRoot,
+          pollIntervalMs: 10_000_000,
+          fetchImpl: (async () => new Response(
+            JSON.stringify({ text: "Recovered transcript after repair." }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof fetch,
+          logger: { error: () => {}, info: () => {} },
+        });
+        setTranscriptionWorker(worker, "scribe-http");
+        try {
+          const retryRes = await handleNotes(
+            mkReq("POST", "/notes/v1-broken/retry-transcription", {}),
+            store,
+            "/v1-broken/retry-transcription",
+            "default",
+          );
+          expect(retryRes.status).toBe(202);
+          await worker.tick();
+          const recovered = await store.getNote("v1-broken");
+          expect(recovered!.content).toBe("# 🎙️ Voice memo\n\nRecovered transcript after repair.");
+        } finally {
+          await worker.stop();
+        }
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
     });
 
     // vault#643: audio with no explicit `transcribe` flag takes the AUTO path.
@@ -3458,40 +3595,59 @@ describe("HTTP /notes", async () => {
     });
 
     test("transcribe: true preserves other note metadata", async () => {
-      await store.createNote("body", { id: "v3", metadata: { summary: "keep me" } });
-      await handleNotes(
-        mkReq("POST", "/notes/v3/attachments", {
-          path: "memos/memo-3.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/v3/attachments",
-      );
-      const note = await store.getNote("v3");
-      const meta = note!.metadata as any;
-      expect(meta?.summary).toBe("keep me");
-      expect(meta?.transcribe_stub).toBe(true);
+      await withReadyWorker(async () => {
+        await store.createNote("body", { id: "v3", metadata: { summary: "keep me" } });
+        await handleNotes(
+          mkReq("POST", "/notes/v3/attachments", {
+            path: "memos/memo-3.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v3/attachments",
+        );
+        const note = await store.getNote("v3");
+        const meta = note!.metadata as any;
+        expect(meta?.summary).toBe("keep me");
+        expect(meta?.transcribe_stub).toBe(true);
+      });
     });
   });
 
   describe("POST /notes/:id/attachments with segment_index (voice W2)", async () => {
+    async function withReadyWorker<T>(fn: () => Promise<T>): Promise<T> {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker({ stop: async () => {}, tick: async () => 0, kick: async () => {} }, "scribe-http");
+      try {
+        return await fn();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
+    }
+
     test("valid segment_index (integer >= 0) lands on the attachment's metadata", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending (part 1)._", { id: "seg1" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/seg1/attachments", {
-          path: "memos/part-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 0,
-        }),
-        store,
-        "/seg1/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBe(0);
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending (part 1)._", { id: "seg1" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/seg1/attachments", {
+            path: "memos/part-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 0,
+          }),
+          store,
+          "/seg1/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBe(0);
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     test.each([
@@ -3499,41 +3655,45 @@ describe("HTTP /notes", async () => {
       ["non-integer", 1.5],
       ["string", "1"],
     ])("invalid segment_index (%s) is dropped, not stored, same as cloud's fallback", async (_label, bad) => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: `seg-bad-${_label}` });
-      const res = await handleNotes(
-        mkReq("POST", `/notes/seg-bad-${_label}/attachments`, {
-          path: "memos/bad.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: bad,
-        }),
-        store,
-        `/seg-bad-${_label}/attachments`,
-      );
-      // Malformed segment_index is NOT a request error — it silently falls
-      // back to the un-segmented path (mirrors cloud's notes.ts validSegment
-      // check), so linking still succeeds.
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBeUndefined();
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: `seg-bad-${_label}` });
+        const res = await handleNotes(
+          mkReq("POST", `/notes/seg-bad-${_label}/attachments`, {
+            path: "memos/bad.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: bad,
+          }),
+          store,
+          `/seg-bad-${_label}/attachments`,
+        );
+        // Malformed segment_index is NOT a request error — it silently falls
+        // back to the un-segmented path (mirrors cloud's notes.ts validSegment
+        // check), so linking still succeeds.
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBeUndefined();
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     test("absent segment_index leaves the un-segmented path byte-unchanged", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "seg-absent" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/seg-absent/attachments", {
-          path: "memos/bare.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/seg-absent/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBeUndefined();
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "seg-absent" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/seg-absent/attachments", {
+            path: "memos/bare.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/seg-absent/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBeUndefined();
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     // ---- The join test, not just the door's half ------------------------
@@ -3571,33 +3731,6 @@ describe("HTTP /notes", async () => {
         { id: "seg-e2e", metadata: { transcribe_stub: true } },
       );
 
-      // Link both parts through the REAL REST endpoint, exactly as the
-      // (now-fixed) app will call it: top-level segment_index, not nested.
-      const res0 = await handleNotes(
-        mkReq("POST", "/notes/seg-e2e/attachments", {
-          path: "memos/e2e-0.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 0,
-        }),
-        store,
-        "/seg-e2e/attachments",
-      );
-      const res1 = await handleNotes(
-        mkReq("POST", "/notes/seg-e2e/attachments", {
-          path: "memos/e2e-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 1,
-        }),
-        store,
-        "/seg-e2e/attachments",
-      );
-      expect(res0.status).toBe(201);
-      expect(res1.status).toBe(201);
-      const att0 = await res0.json() as any;
-      const att1 = await res1.json() as any;
-
       const worker = startTranscriptionWorker({
         vaultList: () => ["default"],
         getStore: () => store as unknown as Store,
@@ -3611,7 +3744,39 @@ describe("HTTP /notes", async () => {
         )) as typeof fetch,
         logger: { error: () => {}, info: () => {} },
       });
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker(worker, "scribe-http");
       try {
+        // Link both parts through the REAL REST endpoint, exactly as the
+        // (now-fixed) app will call it: top-level segment_index, not nested.
+        const res0 = await handleNotes(
+          mkReq("POST", "/notes/seg-e2e/attachments", {
+            path: "memos/e2e-0.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 0,
+          }),
+          store,
+          "/seg-e2e/attachments",
+        );
+        const res1 = await handleNotes(
+          mkReq("POST", "/notes/seg-e2e/attachments", {
+            path: "memos/e2e-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 1,
+          }),
+          store,
+          "/seg-e2e/attachments",
+        );
+        expect(res0.status).toBe(201);
+        expect(res1.status).toBe(201);
+        const att0 = await res0.json() as any;
+        const att1 = await res1.json() as any;
+
         // Complete part 2 first, then part 1 — out of order, same as the
         // original bug report.
         await worker.kick("default", att1);
@@ -3636,6 +3801,9 @@ describe("HTTP /notes", async () => {
         // so this test doesn't silently rely on behavior this PR didn't add.
         expect((final!.metadata as any)?.transcribe_stub).toBe(true);
       } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
         await worker.stop();
         delete process.env.ASSETS_DIR;
       }

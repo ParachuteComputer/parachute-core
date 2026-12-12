@@ -5,6 +5,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { BunStore } from "./vault-store.ts";
 import { startTranscriptionWorker, registerTranscriptionHook } from "./transcription-worker.ts";
+import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import { HookRegistry } from "../core/src/hooks.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { Store } from "../core/src/types.ts";
@@ -1845,5 +1846,192 @@ describe("transcription worker: stop with a transcription in flight", () => {
     const [att] = await store.getAttachments("nstop");
     expect(att.metadata?.transcribe_status).toBe("pending");
     expect((await store.getNote("nstop"))!.content).toBe("# 🎙️ Voice memo\n\n_Transcript pending._\n");
+  });
+
+  test("T-701 C1 Spark regression: wrong-arch whisper-cpp binary fails fast on attempt 1 with engine_broken (no 3 retries)", async () => {
+    const elfX64 = new Uint8Array(64);
+    elfX64[0] = 0x7f; elfX64[1] = 0x45; elfX64[2] = 0x4c; elfX64[3] = 0x46;
+    elfX64[4] = 2; elfX64[5] = 1; elfX64[6] = 1;
+    new DataView(elfX64.buffer).setUint16(18, 62, true); // EM_X86_64
+
+    let spawns = 0;
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfX64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async () => {
+        spawns++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "spark-1",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/spark.webm");
+    const att = await store.addAttachment("spark-1", "memos/spark.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      pollIntervalMs: 10_000_000,
+      maxAttempts: 3,
+      logger: silentLogger,
+    });
+    try {
+      await worker.kick("default", att);
+      const [after] = await store.getAttachments("spark-1");
+      expect(after!.metadata?.transcribe_status).toBe("failed");
+      expect(after!.metadata?.transcribe_error_code).toBe("engine_broken");
+      expect(after!.metadata?.transcribe_attempts).toBe(1);
+      expect(String(after!.metadata?.transcribe_error)).toContain("parachute setup transcription");
+      expect((await store.getNote("spark-1"))!.content).toBe("# Voice memo\n\n_Transcription unavailable._\n");
+      expect(spawns).toBe(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-701 C1 boot probe: upload arriving during starting waits cleanly and succeeds once ready", async () => {
+    const elfArm64 = new Uint8Array(64);
+    elfArm64[0] = 0x7f; elfArm64[1] = 0x45; elfArm64[2] = 0x4c; elfArm64[3] = 0x46;
+    elfArm64[4] = 2; elfArm64[5] = 1; elfArm64[6] = 1;
+    new DataView(elfArm64.buffer).setUint16(18, 183, true); // EM_AARCH64
+
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => (releaseProbe = r));
+    let settledResult: { ok: boolean } | null = null;
+
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfArm64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async (cmd) => {
+        if (cmd[4]?.includes("parachute-boot-probe-")) {
+          await probeGate;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd[0] === "ffmpeg") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "Hello after startup probe.", stderr: "" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "probe-ok",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/probe-ok.webm");
+    const att = await store.addAttachment("probe-ok", "memos/probe-ok.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      runBootProbe: true,
+      onBootProbeSettled: (r) => { settledResult = r; },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(provider.getProbeState().status).toBe("starting");
+      const kicking = worker.kick("default", att);
+      releaseProbe();
+      await kicking;
+
+      expect(settledResult?.ok).toBe(true);
+      const [after] = await store.getAttachments("probe-ok");
+      expect(after!.metadata?.transcribe_status).toBe("done");
+      expect(after!.metadata?.transcript).toBe("Hello after startup probe.");
+      expect((await store.getNote("probe-ok"))!.content).toBe("# Voice memo\n\nHello after startup probe.\n");
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-701 C1 boot probe: failed probe marks waiting upload engine_broken on attempt 1 without 3 retries", async () => {
+    const elfArm64 = new Uint8Array(64);
+    elfArm64[0] = 0x7f; elfArm64[1] = 0x45; elfArm64[2] = 0x4c; elfArm64[3] = 0x46;
+    elfArm64[4] = 2; elfArm64[5] = 1; elfArm64[6] = 1;
+    new DataView(elfArm64.buffer).setUint16(18, 183, true); // EM_AARCH64
+
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => (releaseProbe = r));
+    let spawnCount = 0;
+
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfArm64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async () => {
+        spawnCount++;
+        await probeGate;
+        return { exitCode: 1, stdout: "", stderr: "failed to load model: corrupt ggml header" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "probe-bad",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/probe-bad.webm");
+    const att = await store.addAttachment("probe-bad", "memos/probe-bad.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      runBootProbe: true,
+      pollIntervalMs: 10_000_000,
+      maxAttempts: 3,
+      logger: silentLogger,
+    });
+    try {
+      expect(provider.getProbeState().status).toBe("starting");
+      const kicking = worker.kick("default", att);
+      releaseProbe();
+      await kicking;
+
+      const [after] = await store.getAttachments("probe-bad");
+      expect(after!.metadata?.transcribe_status).toBe("failed");
+      expect(after!.metadata?.transcribe_error_code).toBe("engine_broken");
+      expect(after!.metadata?.transcribe_attempts).toBe(1);
+      expect(String(after!.metadata?.transcribe_error)).toContain("corrupt ggml header");
+      expect((await store.getNote("probe-bad"))!.content).toBe("# Voice memo\n\n_Transcription unavailable._\n");
+      expect(spawnCount).toBe(1);
+    } finally {
+      await worker.stop();
+    }
   });
 });

@@ -31,6 +31,12 @@ const { writeVaultConfig } = await import("./config.ts");
 const { getVaultStore } = await import("./vault-store.ts");
 const { clearScribeUrlCache } = await import("./scribe-discovery.ts");
 const {
+  getTranscriptionWorker,
+  getTranscriptionWorkerProvider,
+  setTranscriptionReadiness,
+  setTranscriptionWorker,
+} = await import("./transcription-registry.ts");
+const {
   getSharedAttachmentTicketProvider,
   InProcessAttachmentTicketProvider,
   sweepExpiredAttachmentTickets,
@@ -298,27 +304,133 @@ describe("attachment tickets — upload lifecycle", () => {
     expect(correctRes.status).toBe(404);
   });
 
+  /** Run a callback with a live, ready transcription worker registered (cleaned up in finally). */
+  async function withReadyWorker<T>(fn: () => Promise<T>): Promise<T> {
+    const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+    const oldWorker = getTranscriptionWorker();
+    const oldProvider = getTranscriptionWorkerProvider();
+    const fakeWorker = { stop: async () => {}, tick: async () => 0, kick: async () => {} };
+    process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+    setTranscriptionWorker(fakeWorker, "scribe-http");
+    try {
+      return await fn();
+    } finally {
+      setTranscriptionWorker(oldWorker, oldProvider);
+      if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+      else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+    }
+  }
+
   test("transcribe: true rides through to the attachment row and stamps the note's transcribe_stub", async () => {
-    const vaultName = freshVault("tickets-transcribe");
-    const store = getVaultStore(vaultName);
-    const note = await store.createNote("# Voice memo\n", { path: "memo" });
+    await withReadyWorker(async () => {
+      const vaultName = freshVault("tickets-transcribe");
+      const store = getVaultStore(vaultName);
+      const note = await store.createNote("# Voice memo\n", { path: "memo" });
 
-    const mint = await callTool(vaultName, "request-attachment-upload", {
-      note: note.id,
-      filename: "memo.wav",
-      size_bytes: 4,
-      transcribe: true,
+      const mint = await callTool(vaultName, "request-attachment-upload", {
+        note: note.id,
+        filename: "memo.wav",
+        size_bytes: 4,
+        transcribe: true,
+      });
+      const res = await routeReq(
+        new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
+      );
+      expect(res.status).toBe(201);
+      const attachment = (await res.json()) as any;
+      expect(attachment.metadata.transcribe_status).toBe("pending");
+      expect(attachment.metadata.transcribe_origin).toBe("legacy");
+
+      const updatedNote = await store.getNote(note.id);
+      expect((updatedNote!.metadata as any)?.transcribe_stub).toBe(true);
     });
-    const res = await routeReq(
-      new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
-    );
-    expect(res.status).toBe(201);
-    const attachment = (await res.json()) as any;
-    expect(attachment.metadata.transcribe_status).toBe("pending");
-    expect(attachment.metadata.transcribe_origin).toBe("legacy");
+  });
 
-    const updatedNote = await store.getNote(note.id);
-    expect((updatedNote!.metadata as any)?.transcribe_stub).toBe(true);
+  test("T-701 C1 (B12): explicit transcribe: true with no provider fails immediately and replaces pending marker", async () => {
+    const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+    const prevScribeUrl = process.env.SCRIBE_URL;
+    const oldWorker = getTranscriptionWorker();
+    const oldProvider = getTranscriptionWorkerProvider();
+    process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+    delete process.env.SCRIBE_URL;
+    clearScribeUrlCache();
+    setTranscriptionWorker(null);
+    try {
+      const vaultName = freshVault("tickets-explicit-unavail");
+      const store = getVaultStore(vaultName);
+      const note = await store.createNote("# Voice memo\n\n_Transcript pending._\n", { path: "memo-unavail" });
+
+      const mint = await callTool(vaultName, "request-attachment-upload", {
+        note: note.id,
+        filename: "memo.wav",
+        size_bytes: 4,
+        transcribe: true,
+      });
+      const res = await routeReq(
+        new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
+      );
+      expect(res.status).toBe(201);
+      const attachment = (await res.json()) as any;
+      expect(attachment.metadata.transcribe_status).toBe("failed");
+      expect(attachment.metadata.transcribe_error_code).toBe("missing_provider");
+      expect(attachment.metadata.transcribe_origin).toBe("legacy");
+
+      const updatedNote = await store.getNote(note.id);
+      expect(updatedNote!.content).toBe("# Voice memo\n\n_Transcription unavailable._\n");
+      expect((updatedNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+    } finally {
+      setTranscriptionWorker(oldWorker, oldProvider);
+      if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+      else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      if (prevScribeUrl === undefined) delete process.env.SCRIBE_URL;
+      else process.env.SCRIBE_URL = prevScribeUrl;
+      clearScribeUrlCache();
+    }
+  });
+
+  test("T-701 C1 (B12): explicit transcribe: true when engine_broken fails immediately with engine_broken", async () => {
+    const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+    const oldWorker = getTranscriptionWorker();
+    const oldProvider = getTranscriptionWorkerProvider();
+    process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+    setTranscriptionWorker(null);
+    setTranscriptionReadiness({
+      status: "engine_broken",
+      provider: "whisper-cpp",
+      reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host — run `parachute setup transcription`",
+      fixCommand: "parachute setup transcription",
+    });
+    try {
+      const vaultName = freshVault("tickets-explicit-broken");
+      const store = getVaultStore(vaultName);
+      const note = await store.createNote("# Voice memo\n\n_Transcript pending (part 2)._\n", { path: "memo-broken" });
+
+      const mint = await callTool(vaultName, "request-attachment-upload", {
+        note: note.id,
+        filename: "part-2.wav",
+        size_bytes: 4,
+        transcribe: true,
+        segment_index: 1,
+      });
+      const res = await routeReq(
+        new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
+      );
+      expect(res.status).toBe(201);
+      const attachment = (await res.json()) as any;
+      expect(attachment.metadata.transcribe_status).toBe("failed");
+      expect(attachment.metadata.transcribe_error_code).toBe("engine_broken");
+      expect(attachment.metadata.transcribe_error).toContain("parachute setup transcription");
+      expect(attachment.metadata.segment_index).toBe(1);
+      expect(attachment.metadata.transcribe_origin).toBe("legacy");
+
+      const updatedNote = await store.getNote(note.id);
+      expect(updatedNote!.content).toBe("# Voice memo\n\n_Transcription unavailable (part 2)._\n");
+    } finally {
+      setTranscriptionWorker(oldWorker, oldProvider);
+      setTranscriptionReadiness(null);
+      if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+      else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+    }
   });
 
   // vault#643 — the fresh-install case. Auto-transcribe is ON by default and
@@ -409,24 +521,26 @@ describe("attachment tickets — upload lifecycle", () => {
   });
 
   test("segment_index (voice W2): a valid integer >= 0 rides ticket mint through to the attachment row", async () => {
-    const vaultName = freshVault("tickets-segment");
-    const store = getVaultStore(vaultName);
-    const note = await store.createNote("# Voice memo\n\n_Transcript pending (part 2)._", { path: "memo-seg" });
+    await withReadyWorker(async () => {
+      const vaultName = freshVault("tickets-segment");
+      const store = getVaultStore(vaultName);
+      const note = await store.createNote("# Voice memo\n\n_Transcript pending (part 2)._", { path: "memo-seg" });
 
-    const mint = await callTool(vaultName, "request-attachment-upload", {
-      note: note.id,
-      filename: "part-2.wav",
-      size_bytes: 4,
-      transcribe: true,
-      segment_index: 1,
+      const mint = await callTool(vaultName, "request-attachment-upload", {
+        note: note.id,
+        filename: "part-2.wav",
+        size_bytes: 4,
+        transcribe: true,
+        segment_index: 1,
+      });
+      const res = await routeReq(
+        new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
+      );
+      expect(res.status).toBe(201);
+      const attachment = (await res.json()) as any;
+      expect(attachment.metadata.segment_index).toBe(1);
+      expect(attachment.metadata.transcribe_status).toBe("pending");
     });
-    const res = await routeReq(
-      new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
-    );
-    expect(res.status).toBe(201);
-    const attachment = (await res.json()) as any;
-    expect(attachment.metadata.segment_index).toBe(1);
-    expect(attachment.metadata.transcribe_status).toBe("pending");
   });
 
   test.each([
@@ -434,24 +548,26 @@ describe("attachment tickets — upload lifecycle", () => {
     ["non-integer", 1.5],
     ["string", "1"],
   ])("segment_index (voice W2): an invalid value (%s) is dropped at mint, not stored — same fallback as the REST path", async (_label, bad) => {
-    const vaultName = freshVault(`tickets-segment-bad-${_label}`);
-    const store = getVaultStore(vaultName);
-    const note = await store.createNote("# Voice memo\n\n_Transcript pending._", { path: "memo-seg-bad" });
+    await withReadyWorker(async () => {
+      const vaultName = freshVault(`tickets-segment-bad-${_label}`);
+      const store = getVaultStore(vaultName);
+      const note = await store.createNote("# Voice memo\n\n_Transcript pending._", { path: "memo-seg-bad" });
 
-    const mint = await callTool(vaultName, "request-attachment-upload", {
-      note: note.id,
-      filename: "bad.wav",
-      size_bytes: 4,
-      transcribe: true,
-      segment_index: bad,
+      const mint = await callTool(vaultName, "request-attachment-upload", {
+        note: note.id,
+        filename: "bad.wav",
+        size_bytes: 4,
+        transcribe: true,
+        segment_index: bad,
+      });
+      const res = await routeReq(
+        new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
+      );
+      expect(res.status).toBe(201);
+      const attachment = (await res.json()) as any;
+      expect(attachment.metadata.segment_index).toBeUndefined();
+      expect(attachment.metadata.transcribe_status).toBe("pending");
     });
-    const res = await routeReq(
-      new Request(mint.url, { method: "PUT", headers: { "content-type": "audio/wav" }, body: new Uint8Array([1, 2, 3, 4]) }),
-    );
-    expect(res.status).toBe(201);
-    const attachment = (await res.json()) as any;
-    expect(attachment.metadata.segment_index).toBeUndefined();
-    expect(attachment.metadata.transcribe_status).toBe("pending");
   });
 
   test("blocked extension is refused at MINT — no ticket is ever created", async () => {

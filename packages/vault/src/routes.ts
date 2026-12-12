@@ -336,10 +336,8 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "fs";
 import { assetsDir, readGlobalConfig, readVaultConfig, servedDescription } from "./config.ts";
 import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import {
-  NO_PROVIDER_ERROR,
-  noProviderErrorFor,
-  classifyAutoTranscribe,
-  shouldAutoTranscribe,
+  decideAttachmentTranscription,
+  markNotePendingMarkerUnavailable,
   warnNoTranscriptionProvider,
 } from "./auto-transcribe.ts";
 // usage.ts imports `assetsDir` from config.ts (neutral ground), so this import
@@ -3497,49 +3495,28 @@ async function handleNotesInner(
       // regardless of the auto-transcribe toggle (back-compat).
       const explicitOptIn = body.transcribe === true;
       // Explicit opt-OUT. `transcribe: false` is a caller saying no, and it is
-      // NOT the same as saying nothing — which is the only reading this route
-      // had until now (`body.transcribe` was read once, as `=== true`, so
-      // `false` and absent were indistinguishable).
-      //
-      // That collapse is what put the auto path in front of a decision the user
-      // had already made: the app's `voice-capture-plan.ts` sets this from the
-      // capture's transcribe toggle, its docstring states the invariant
-      // ("every link sends `transcribe: false`"), and the sync queue dropped
-      // the `false` in transit. With both halves in place a "no" arrives as a
-      // "no" and auto-transcribe is never consulted — it exists to guess when
-      // nobody expressed a preference, which is no longer this case.
-      //
-      // Absent still means absent, so old app builds and any caller with
-      // genuinely no opinion are byte-unchanged; this is additive.
+      // NOT the same as saying nothing. The app's `voice-capture-plan.ts` sets
+      // it from the capture's transcribe toggle ("every link sends
+      // `transcribe: false`"), so a "no" arrives as a "no" and auto-transcribe
+      // is never consulted. Absent still means absent: old app builds and any
+      // caller with genuinely no opinion are unchanged.
       const explicitOptOut = body.transcribe === false;
-      // Per-vault auto-transcribe: read THIS vault's `auto_transcribe.enabled`
-      // (vault.yaml) and pass it as the precedence-winning toggle. A vault that
-      // set its own value uses it; one that left it unset falls through to the
-      // global toggle inside `shouldAutoTranscribe` (per-vault → global → true).
+      // Per-vault auto-transcribe: THIS vault's `auto_transcribe.enabled`
+      // (vault.yaml) wins; unset falls through to the global toggle
+      // (per-vault → global → true).
       const perVaultEnabled = vault
         ? readVaultConfig(vault)?.auto_transcribe?.enabled
         : undefined;
-      // vault#643: classify rather than collapse to a boolean. "Operator
-      // turned it off" and "nothing is configured to do it" both used to read
-      // as `false`, so a misconfigured box silently accepted audio and
-      // transcribed nothing — no marker, no status, no log.
-      // An explicit opt-out resolves to `disabled`, which already carries
-      // exactly the right meaning here — "silence is correct: they asked for
-      // nothing to happen" (see `AutoTranscribeDecision`). Reusing it rather
-      // than adding a kind means the downstream branches need no changes: not
-      // `transcribe`, so nothing is enqueued; not `unavailable`, so no `failed`
-      // marker and no missing-provider warning. The attachment links as a plain
-      // audio file, which is what the caller asked for.
-      const autoDecision = explicitOptIn
-        ? ({ kind: "transcribe" } as const)
-        : explicitOptOut
-          ? ({ kind: "disabled" } as const)
-          : classifyAutoTranscribe(body.mimeType, { perVaultEnabled });
-      const autoOptIn = !explicitOptIn && autoDecision.kind === "transcribe";
-      // Enabled, audio, but no reachable provider. Record it on the attachment
-      // so the state is visible in the API and the admin SPA instead of the
-      // upload looking like an ordinary file.
-      const transcribeUnavailable = !explicitOptIn && autoDecision.kind === "unavailable";
+      // T-701 Slice C1 (B12): apply the same three-answer readiness gate
+      // (`ready` / `starting` / `unavailable` | `engine_broken`) to BOTH
+      // explicit `transcribe: true` (Capture / Lens) AND auto-transcribe.
+      // Explicit `transcribe: true` still overrides the auto-transcribe policy
+      // toggle, while explicit `transcribe: false` skips transcription silently.
+      const decision = decideAttachmentTranscription({
+        mimeType: body.mimeType,
+        transcribe: explicitOptIn ? true : explicitOptOut ? false : undefined,
+        perVaultEnabled,
+      });
       // Per-segment slots (voice W2, cloud twin: workers/vault/src/rest/notes.ts
       // ~791-800): an optional `segment_index` (integer >= 0) lets one recording
       // split across several attachments on ONE note, each resolving into its
@@ -3548,29 +3525,25 @@ async function handleNotesInner(
       // still links, it just falls back to the bare, un-segmented markers.
       const segIdx = body.segment_index;
       const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
-      const transcribeMeta = (explicitOptIn || autoOptIn)
+      const transcribeMeta = decision.action === "enqueue"
         ? {
             transcribe_status: "pending" as const,
             transcribe_requested_at: new Date().toISOString(),
-            transcribe_origin: (explicitOptIn ? "legacy" : "auto") as "legacy" | "auto",
+            transcribe_origin: decision.origin,
             ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
             ...(validSegment ? { segment_index: segIdx } : {}),
           }
-        : transcribeUnavailable
+        : decision.action === "fail"
           ? {
               transcribe_status: "failed" as const,
-              // Name the real situation — see noProviderErrorFor. On a box
-              // with a local provider configured, the flat NO_PROVIDER_ERROR
-              // told the operator to do what they had already done.
-              transcribe_error: noProviderErrorFor(
-                autoDecision.kind === "unavailable" ? autoDecision.localProvider : null,
-              ),
+              transcribe_error_code: decision.code,
+              transcribe_error: decision.reason,
               transcribe_requested_at: new Date().toISOString(),
-              transcribe_origin: "auto" as const,
+              transcribe_origin: decision.origin,
               ...(validSegment ? { segment_index: segIdx } : {}),
             }
           : undefined;
-      if (transcribeUnavailable) warnNoTranscriptionProvider();
+      if (decision.action === "fail") warnNoTranscriptionProvider(undefined, decision.reason);
       const attMeta = transcribeMeta || Object.keys(fileMeta).length > 0 ? { ...fileMeta, ...transcribeMeta } : undefined;
 
       const rawAttIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
@@ -3581,7 +3554,7 @@ async function handleNotesInner(
       const noteIsSkill = isSkillTags(note.tags, skillTypeNames(db));
       const { result: attachment, skills_rev_after: attRevAfter } = await withSkillsPrecondition(db, attIfSkillsRev, noteIsSkill, async () => {
         const att = await store.addAttachment(note.id, body.path, body.mimeType, attMeta, { skillAuthority: callerSkillAuthority });
-        if (explicitOptIn) {
+        if (decision.action === "enqueue" && decision.origin === "legacy") {
           const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
           if (noteMeta.transcribe_stub !== true) {
             await store.updateNote(note.id, {
@@ -3590,6 +3563,10 @@ async function handleNotesInner(
               skillAuthority: callerSkillAuthority,
             });
           }
+        } else if (decision.action === "fail" && decision.origin === "legacy" && !noteIsSkill) {
+          // Do not leave a voice-memo stub stuck reading "_Transcript pending._"
+          // forever when transcription is unavailable or engine_broken.
+          await markNotePendingMarkerUnavailable(store, note, validSegment ? segIdx : undefined);
         }
         return att;
       });

@@ -5,6 +5,7 @@ import { join } from "path";
 import { resolveTranscriptionCapability, defaultTranscriptionProvider } from "./capability.ts";
 import { ScribeHttpProvider } from "./providers/scribe-http.ts";
 import { TranscribeCppProvider } from "./providers/transcribe-cpp.ts";
+import { setTranscriptionReadiness } from "../transcription-registry.ts";
 import type { TranscriptionProvider } from "../../core/src/transcription/provider.ts";
 
 /**
@@ -70,6 +71,20 @@ describe("resolveTranscriptionCapability", () => {
     const cap = await resolveTranscriptionCapability(p);
     expect(cap.enabled).toBe(false);
     expect(cap.provider).toBeUndefined();
+  });
+
+  test("runtime engine_broken makes live capability { enabled: false } (door golden shape)", async () => {
+    try {
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "wrong arch",
+        fixCommand: "parachute setup transcription",
+      });
+      expect(await resolveTranscriptionCapability()).toEqual({ enabled: false });
+    } finally {
+      setTranscriptionReadiness(null);
+    }
   });
 });
 

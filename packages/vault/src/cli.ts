@@ -186,11 +186,12 @@ import {
 import {
   ensureBinaries,
   ensureModel,
-  verifyTranscription,
+  verifyOrReplaceBinary,
 } from "./transcription/install-whisper-exec.ts";
 import {
   binaryNameFor,
   candidateBinDirs,
+  checkBinaryArch,
   resolveCliBinary,
   resolveFfmpeg,
 } from "./transcription/resolve-binary.ts";
@@ -3841,9 +3842,11 @@ async function runWhisperCppInstall(opts: {
   modelId?: string;
   dryRun: boolean;
   yes: boolean;
+  force?: boolean;
 }): Promise<void> {
   const plan = planWhisperInstall(opts.modelId, {
     resolveExisting: (engine) => resolveCliBinary(engine),
+    force: opts.force,
   });
   for (const line of describeWhisperPlan(plan)) console.log(line);
 
@@ -3873,11 +3876,11 @@ async function runWhisperCppInstall(opts: {
 
   const log = (l: string) => console.log(`  ${l}`);
 
-  const bin = await ensureBinaries(plan, { log });
+  const bin = await ensureBinaries(plan, { log, forceReplace: opts.force });
   console.log(`${bin.ok ? "✓" : "✗"} ${bin.message}`);
   if (!bin.ok) process.exit(1);
 
-  const model = await ensureModel(plan, { log });
+  const model = await ensureModel(plan, { log, forceReplace: opts.force });
   console.log(`${model.ok ? "✓" : "✗"} ${model.message}`);
   if (!model.ok) process.exit(1);
 
@@ -3890,8 +3893,23 @@ async function runWhisperCppInstall(opts: {
     );
     process.exit(1);
   }
+  // The new binary went to the managed dir (or brew), but the vault runs the
+  // FIRST one on its search path. If that is still an incompatible binary (a
+  // WHISPER_CPP_BIN_DIR override, a stale managed copy on a Mac), say which
+  // file to remove rather than verify the bad one and fail obscurely.
+  const shadow = checkBinaryArch(binPath);
+  if (!shadow.ok) {
+    console.error(
+      `✗ ${binPath} is found before the new install and is still incompatible: ${shadow.reason}\n` +
+        `  Remove it${process.env.WHISPER_CPP_BIN_DIR ? " or unset WHISPER_CPP_BIN_DIR" : ""}, then run this again.`,
+    );
+    process.exit(1);
+  }
 
-  const verified = await verifyTranscription(plan, binPath, { log });
+  const verified = await verifyOrReplaceBinary(plan, binPath, {
+    log,
+    resolveBinary: (engine) => resolveCliBinary(engine),
+  });
   console.log(`${verified.ok ? "✓" : "✗"} ${verified.message}`);
   if (!verified.ok) {
     console.error("\nNot activating — an install that can't transcribe isn't installed.");
@@ -3926,7 +3944,7 @@ async function cmdTranscriptionInstall(args: string[]) {
   // there by default any more: transcribe-cpp's CLI has never shipped, and
   // the Python providers need a venv plus a multi-GB model.
   if (!providerArg || providerArg === "whisper-cpp") {
-    await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes });
+    await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes, force });
     return;
   }
 
@@ -4444,6 +4462,10 @@ async function cmdTranscriptionStatus(): Promise<void> {
   // shows it and this command doesn't pretend to.
   if (snap.ready) {
     console.log(`Transcription: ready (${active})`);
+  } else if (snap.status === "engine_broken") {
+    console.log(`Transcription: BROKEN (${active}, engine_broken)`);
+    if (snap.reason) console.log(`  ${snap.reason}`);
+    if (snap.fix_command) console.log(`  fix:  ${snap.fix_command}`);
   } else {
     console.log(`Transcription: NOT running (${active})`);
     if (snap.reason) console.log(`  ${snap.reason}`);
