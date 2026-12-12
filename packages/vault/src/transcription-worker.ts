@@ -64,15 +64,27 @@ import { confineAssetPath, releaseAssetIfUnheld, removeAssetFile } from "./asset
 import type { Database } from "bun:sqlite";
 import {
   TranscriptionError,
+  type DiarizeHint,
   type TranscriptionProvider,
+  type TranscriptSegment,
 } from "../core/src/transcription/provider.ts";
 import {
   cleanupTranscript,
   type TranscriptCleanupConfig,
 } from "../core/src/transcription/cleanup.ts";
+import {
+  collectSpeakers,
+  formatSpeakerTurns,
+  type TranscriptSegmentsPointer,
+} from "../core/src/transcription/segments.ts";
 import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
-import { normalizeTranscriptionEngine } from "./transcription/select.ts";
+import { engineSupportsDiarize, normalizeTranscriptionEngine } from "./transcription/select.ts";
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import {
+  emitAttachmentTranscribedEvent,
+  removeSegmentsAttachment,
+  upsertSegmentsAttachment,
+} from "./transcript-segments.ts";
 
 /**
  * The in-body transcription markers.
@@ -159,6 +171,8 @@ export interface TranscriptionWorkerOpts {
   resolveAssetsDir: (vault: string) => string;
   /** Per-vault audio retention. Default "keep". */
   getAudioRetention?: (vault: string) => AudioRetention;
+  /** Per-vault default diarization setting (`true | false | "auto"`). Default `false`. */
+  getTranscriptionDiarize?: (vault: string) => DiarizeHint | undefined;
   /**
    * Per-vault context predicates for enriching the scribe POST. When present,
    * the worker runs each predicate against the vault store and attaches the
@@ -231,6 +245,9 @@ interface PendingMeta {
   transcribe_engine?: string;
   transcribe_model?: string | null;
   transcribe_done_at?: string;
+  transcribe_diarize?: string;
+  transcribe_language?: string;
+  transcript_segments?: TranscriptSegmentsPointer;
   /**
    * Marker stamped by the attachment-write code path (vault#353) when the
    * audio attachment was queued via the auto-transcribe pipeline (mime-type
@@ -556,14 +573,23 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       const owner = await store.getNote(fresh.noteId);
       if (owner && isSkillTags(owner.tags, skillTypeNames(store.db))) {
         const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
-        await store.setAttachmentMetadata(attachment.id, {
+        const skillFailMeta: PendingMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_error: why,
           transcribe_error_code: "skill_needs_admin",
-        }, { skillAuthority: "owner-below-door" });
+        };
+        await store.setAttachmentMetadata(attachment.id, skillFailMeta, { skillAuthority: "owner-below-door" });
         // As every auto failure: a failed transcript note, which is where a retry starts from (and keeps it auto).
         if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined, hasSavedPartial);
+        await emitAttachmentTranscribedEvent({
+          store,
+          vault,
+          attachment: fresh,
+          meta: skillFailMeta,
+          status: "failed",
+          note: owner,
+        });
         return;
       }
     }
@@ -585,19 +611,62 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     const filePath = confineAssetPath(assetsRoot, attachment.path);
     if (!filePath || !existsSync(filePath)) {
       // Audio gone — nothing to transcribe. Mark failed so we don't loop.
-      await store.setAttachmentMetadata(attachment.id, {
+      const missingMeta: PendingMeta = {
         ...meta,
         transcribe_status: "failed",
         transcribe_error: "audio file not found",
         transcribe_error_code: "audio_missing",
-      }, { skillAuthority: attSkillAuthority });
+      };
+      await store.setAttachmentMetadata(attachment.id, missingMeta, { skillAuthority: attSkillAuthority });
       if (isAutoOrigin) {
         await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined, hasSavedPartial);
       } else {
         await applyFailureMarker(store, attachment.noteId, segmentIndex);
       }
+      await emitAttachmentTranscribedEvent({
+        store,
+        vault,
+        attachment: fresh,
+        meta: missingMeta,
+        status: "failed",
+      });
       return;
     }
+
+    // Resolve effective diarization intent (T-701 C6 §4.1):
+    //   - Attachment explicit `"off"` → never diarize.
+    //   - Attachment explicit `"wanted"` → want diarization (pass `diarize: true`
+    //     when engine supports it; keep `"wanted"` when it cannot).
+    //   - Otherwise consult vault setting `transcription.diarize` (default `false`):
+    //     - `true` → want diarization (`diarize: true` or `"wanted"`).
+    //     - `"auto"` → diarize iff engine supports it (never `"wanted"`).
+    //     - `false` / unset → do not diarize.
+    const providerCanDiarize =
+      typeof provider.supportsDiarize === "boolean"
+        ? provider.supportsDiarize
+        : engineSupportsDiarize(provider.name);
+    const vaultDiarize = opts.getTranscriptionDiarize?.(vault);
+    let wantDiarize = false;
+    let diarizeExplicitlyWanted = false;
+    if (meta.transcribe_diarize === "off") {
+      wantDiarize = false;
+    } else if (meta.transcribe_diarize === "wanted") {
+      wantDiarize = true;
+      diarizeExplicitlyWanted = true;
+    } else if (meta.transcribe_diarize === "auto") {
+      // The upload asked for "auto" itself: diarize iff the engine can, whatever the vault says.
+      wantDiarize = providerCanDiarize;
+    } else if (vaultDiarize === true) {
+      wantDiarize = true;
+      diarizeExplicitlyWanted = true;
+    } else if (meta.transcribe_diarize === "done" && vaultDiarize !== false) {
+      // A retry of a row that got speakers asks a capable engine again, but is not an
+      // explicit request: an incapable engine does not mark it "wanted".
+      wantDiarize = providerCanDiarize;
+    } else if (vaultDiarize === "auto") {
+      wantDiarize = providerCanDiarize;
+    }
+    const passDiarizeToProvider = wantDiarize && providerCanDiarize;
 
     // Fetch context predicates for this vault. Errors are logged inside
     // fetchContextEntries — we always have a payload (possibly empty) to
@@ -613,6 +682,9 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       durationMs: number;
       audioSeconds: number | null;
       model: string | null;
+      language?: string;
+      segments?: TranscriptSegment[];
+      speakers?: string[];
       partial?: boolean;
       partialError?: string;
       partialErrorCode?: string;
@@ -637,6 +709,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           filename: attachment.path.split("/").pop() ?? "audio",
           mimeType: attachment.mimeType,
           context,
+          ...(passDiarizeToProvider ? { diarize: true } : {}),
           ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
           onProgress: async (progress) => {
             if (stopped) return;
@@ -670,6 +743,9 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         durationMs: Date.now() - startedAt,
         audioSeconds,
         model: reportedModel,
+        ...(result.language ? { language: result.language } : {}),
+        ...(result.segments && result.segments.length > 0 ? { segments: result.segments } : {}),
+        ...(result.speakers && result.speakers.length > 0 ? { speakers: result.speakers } : {}),
         ...(result.partial
           ? {
               partial: true,
@@ -708,6 +784,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
           transcribe_error_code: errorCode,
+          ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
         };
         delete failedMeta.transcribe_progress;
         await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
@@ -729,6 +806,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         if (retentionFor(vault) === "never") {
           await releaseRetainedAudio(store, attachment, failedMeta, attSkillAuthority, assetsRoot, logger);
         }
+        await emitAttachmentTranscribedEvent({
+          store,
+          vault,
+          attachment: fresh,
+          meta: failedMeta,
+          status: "failed",
+        });
         return;
       }
       // Exponential backoff: 30s, 2m, 8m, ...
@@ -754,24 +838,33 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       durationMs,
       audioSeconds,
       model: modelId,
+      language,
+      segments,
+      speakers: resultSpeakers,
       partial,
       partialError,
       partialErrorCode,
       partialSeconds,
     } = scribeResult;
 
+    // An explicit diarize:false keeps the body plain even if the engine labelled speakers.
+    const speakerTurns = meta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments);
+
     // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
     // Cleaned text is verified by the deterministic faithfulness guard and
     // written to the note body; raw words ALWAYS remain in attachment
     // `metadata.transcript`. Any error or guard rejection falls back to raw.
-    const cleanupOutcome = opts.cleanup?.url
-      ? await cleanupTranscript(rawTranscript, {
-          ...opts.cleanup,
-          fetchImpl: opts.cleanup.fetchImpl ?? fetchImpl,
-          signal: cleanupAbort.signal,
-          logger: { warn: (...args) => logger.error(...args) },
-        })
-      : { text: rawTranscript, raw: rawTranscript, cleaned: false };
+    // When speaker turns were formatted from diarized segments, preserve the
+    // turn layout verbatim in the note body (raw words remain on `metadata.transcript`).
+    const cleanupOutcome =
+      !speakerTurns && opts.cleanup?.url
+        ? await cleanupTranscript(rawTranscript, {
+            ...opts.cleanup,
+            fetchImpl: opts.cleanup.fetchImpl ?? fetchImpl,
+            signal: cleanupAbort.signal,
+            logger: { warn: (...args) => logger.error(...args) },
+          })
+        : { text: speakerTurns ?? rawTranscript, raw: rawTranscript, cleaned: false };
     if (stopped) return;
     const noteBodyText = cleanupOutcome.text;
     const transcribeCleaned = cleanupOutcome.cleaned;
@@ -840,14 +933,31 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         transcribe_attempts: attempts + 1,
         transcribe_error: errMsg,
         transcribe_error_code: errCode,
+        ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
       };
       if (!keepSaved && partialSeconds === undefined) delete partialMeta.transcribe_partial_seconds;
+      if (!keepSaved) {
+        // These words replace the saved ones; an earlier run's timings no longer match them.
+        delete partialMeta.transcript_segments;
+        try {
+          await removeSegmentsAttachment({ store, audioAttachment: fresh, skillAuthority: attSkillAuthority });
+        } catch (err) {
+          logger.error(`[transcribe] failed to remove stale segments attachment for ${attachment.id}:`, err);
+        }
+      }
       delete partialMeta.transcribe_backoff_until;
       delete partialMeta.transcribe_progress;
       await store.setAttachmentMetadata(attachment.id, partialMeta, { skillAuthority: attSkillAuthority });
       if (retentionFor(vault) === "never") {
         await releaseRetainedAudio(store, attachment, partialMeta, attSkillAuthority, assetsRoot, logger);
       }
+      await emitAttachmentTranscribedEvent({
+        store,
+        vault,
+        attachment: fresh,
+        meta: partialMeta,
+        status: "failed",
+      });
       return;
     }
 
@@ -928,6 +1038,35 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       );
     }
 
+    // Store timed segments as a derived `<audio path>.transcript.json` attachment
+    // on the same note when the engine produced them (T-701 C6 §4.2).
+    let segmentsPointer: TranscriptSegmentsPointer | undefined;
+    if (segments && segments.length > 0) {
+      const speakers = collectSpeakers(segments, resultSpeakers);
+      try {
+        const res = await upsertSegmentsAttachment({
+          store,
+          vault,
+          assetsRoot,
+          audioAttachment: fresh,
+          filePayload: {
+            version: 1,
+            engine: transcribeEngine,
+            model: modelId,
+            text: rawTranscript,
+            duration: audioSeconds,
+            language: language ?? null,
+            segments,
+            speakers,
+          },
+          skillAuthority: attSkillAuthority,
+        });
+        segmentsPointer = res.pointer;
+      } catch (err) {
+        logger.error(`[transcribe] failed to persist segments attachment for ${attachment.id}:`, err);
+      }
+    }
+
     // Always record the raw transcript + canonical metadata contract (T-701 C4)
     // on the attachment, even if the note already moved on.
     const doneMeta: PendingMeta = {
@@ -941,7 +1080,34 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       transcribe_model: modelId,
       transcribe_cleaned: transcribeCleaned,
       transcript: rawTranscript,
+      ...(language ? { transcribe_language: language } : {}),
+      ...(segmentsPointer ? { transcript_segments: segmentsPointer } : {}),
     };
+    if (!segmentsPointer) {
+      // A run without segments (a retry on another engine, or a failed segments write)
+      // must not keep pointing at an earlier run's timings and speakers.
+      delete doneMeta.transcript_segments;
+      try {
+        await removeSegmentsAttachment({ store, audioAttachment: fresh, skillAuthority: attSkillAuthority });
+      } catch (err) {
+        logger.error(`[transcribe] failed to remove stale segments attachment for ${attachment.id}:`, err);
+      }
+    }
+    if (!language) delete doneMeta.transcribe_language;
+    // "done" only when speakers actually came back; an engine that ignored the
+    // request leaves "wanted" for an enricher (T-701 C6 §4.1).
+    // Speakers nobody asked for (an engine that diarizes by default) keep an explicit "off".
+    const diarizeState = meta.transcribe_diarize === "off"
+      ? "off"
+      : collectSpeakers(segments, resultSpeakers).length > 0
+      ? "done"
+      : diarizeExplicitlyWanted
+        ? "wanted"
+        : meta.transcribe_diarize === "auto"
+          ? "auto"
+          : undefined;
+    if (diarizeState === undefined) delete doneMeta.transcribe_diarize;
+    else doneMeta.transcribe_diarize = diarizeState;
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
@@ -956,6 +1122,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     if (retention === "until_transcribed" || retention === "never") {
       await releaseRetainedAudio(store, attachment, doneMeta, attSkillAuthority, assetsRoot, logger);
     }
+
+    await emitAttachmentTranscribedEvent({
+      store,
+      vault,
+      attachment: fresh,
+      meta: doneMeta,
+      status: "done",
+    });
   }
 
   /**

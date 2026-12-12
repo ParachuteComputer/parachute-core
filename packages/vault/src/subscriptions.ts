@@ -63,7 +63,12 @@
 
 import { getGrant, grantState } from "../core/src/grants.ts";
 import type { Note, Store } from "../core/src/types.ts";
-import type { DeletedNoteRef, HookEvent, NoteHookPayload } from "../core/src/hooks.ts";
+import type {
+  AttachmentTranscribedEvent,
+  DeletedNoteRef,
+  HookEvent,
+  NoteHookPayload,
+} from "../core/src/hooks.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
 import { toNoteIndex } from "../core/src/notes.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
@@ -334,7 +339,62 @@ export class SubscriptionManager {
       this.registry.onNote({ name: "live-subscribe:created", event: "created", handler: onNoteEvent("created") }),
       this.registry.onNote({ name: "live-subscribe:updated", event: "updated", handler: onNoteEvent("updated") }),
       this.registry.onNote({ name: "live-subscribe:deleted", event: "deleted", handler: onNoteEvent("deleted") }),
+      this.registry.onAttachmentTranscribed({
+        name: "live-subscribe:attachment.transcribed",
+        handler: async (payload, store) => {
+          await this.dispatchAttachmentTranscribed(payload, store);
+        },
+      }),
     );
+  }
+
+  /**
+   * Fan out an `attachment.transcribed` event (T-701 C6 §4.3) to every live
+   * subscriber on the same vault whose grant, tag scope, skills pin, and query
+   * filter cover the owning note.
+   */
+  private async dispatchAttachmentTranscribed(
+    payload: AttachmentTranscribedEvent,
+    store: Store,
+  ): Promise<void> {
+    // As `dispatch`: a store we can't map to a vault can't be scope-checked; drop.
+    const vaultName = this.resolveVault(store);
+    if (!vaultName) return;
+    if (this.subs.size === 0) return;
+
+    const note = await store.getNote(payload.note_id);
+    if (!note) return;
+
+    const scopes = new Map<string, Set<string> | null>();
+    const grants = new Map<string, boolean>();
+
+    for (const sub of this.subs) {
+      if (sub.closed) continue;
+      if (sub.vaultName !== vaultName) continue;
+      if (sub.grant !== null) {
+        if (!grants.has(sub.grant)) grants.set(sub.grant, grantInForce(store, sub.grant));
+        if (!grants.get(sub.grant)) {
+          this.remove(sub);
+          continue;
+        }
+      }
+      if (sub.tagScopeRaw !== null) {
+        const key = JSON.stringify(sub.tagScopeRaw);
+        if (!scopes.has(key)) scopes.set(key, expandTokenTagScopeNow(store, sub.tagScopeRaw));
+        sub.tagScopeAllowed = scopes.get(key)!;
+      }
+
+      const inScope = noteVisibleWithSkillsPin(
+        store.db,
+        note,
+        sub.tagScopeAllowed,
+        sub.tagScopeRaw,
+        sub.skillsPin,
+      );
+      if (inScope && sub.matcher.match(note)) {
+        this.emit(sub, "attachment.transcribed", payload);
+      }
+    }
   }
 
   /**

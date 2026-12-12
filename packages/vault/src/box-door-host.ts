@@ -9,8 +9,10 @@
  */
 
 import { statSync } from "fs";
-import type { Note, Store } from "../core/src/types.ts";
+import type { Attachment, Note, Store } from "../core/src/types.ts";
 import type { SkillAuthority } from "../core/src/skills.ts";
+import type { DiarizeHint } from "../core/src/transcription/provider.ts";
+import type { ValidatedTranscriptWriteback } from "../core/src/transcription/segments.ts";
 import type {
   AudioRetention,
   DoorHost,
@@ -46,6 +48,7 @@ export type VaultConfigLike = {
   description?: string | null;
   audio_retention?: AudioRetention;
   auto_transcribe?: { enabled?: boolean };
+  transcription?: { diarize?: DiarizeHint; [k: string]: unknown };
   search?: { auto_hybrid?: boolean };
 };
 
@@ -68,6 +71,16 @@ export interface BoxDoorHostOptions {
     note: Note,
     vault: string,
     skillAuthority: SkillAuthority,
+  ) => Promise<Response>;
+  /** Box-side `PUT /notes/:idOrPath/attachments/:attachmentId/transcript` write-back handler (T-701 C6). */
+  writeTranscript?: (
+    store: Store,
+    note: Note,
+    attachment: Attachment,
+    vault: string,
+    payload: ValidatedTranscriptWriteback,
+    skillAuthority: SkillAuthority,
+    inScope: (note: Note | null) => boolean,
   ) => Promise<Response>;
 }
 
@@ -105,6 +118,9 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
       auto_transcribe: {
         enabled: resolveAutoTranscribeEnabled(cfg),
       },
+      ...(cfg.transcription?.diarize !== undefined
+        ? { transcription: { diarize: cfg.transcription.diarize } }
+        : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
     };
   };
@@ -159,6 +175,12 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
             if (patch.auto_transcribe !== undefined) {
               cfg.auto_transcribe = { ...cfg.auto_transcribe, enabled: patch.auto_transcribe.enabled };
             }
+            if (patch.transcription !== undefined) {
+              const { diarize: _old, ...rest } = cfg.transcription ?? {};
+              const next = patch.transcription.diarize === null ? rest : { ...rest, diarize: patch.transcription.diarize };
+              if (Object.keys(next).length > 0) cfg.transcription = next;
+              else delete cfg.transcription;
+            }
             if ("search" in patch) {
               if (patch.search === null) delete cfg.search;
               else if (patch.search !== undefined) cfg.search = { auto_hybrid: patch.search.auto_hybrid };
@@ -212,6 +234,18 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
       ? {
           retryTranscription: (note: Note, skillAuthority: SkillAuthority) =>
             opts.retryTranscription!(store, note, opts.vault!, skillAuthority),
+        }
+      : {}),
+
+    ...(opts.vault && opts.writeTranscript
+      ? {
+          writeTranscript: (
+            note: Note,
+            attachment: Attachment,
+            payload: ValidatedTranscriptWriteback,
+            skillAuthority: SkillAuthority,
+            inScope: (note: Note | null) => boolean,
+          ) => opts.writeTranscript!(store, note, attachment, opts.vault!, payload, skillAuthority, inScope),
         }
       : {}),
   };

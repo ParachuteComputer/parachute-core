@@ -29,8 +29,14 @@ import { join } from "path";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import crypto from "node:crypto";
 import type { Note, Store, Attachment } from "../core/src/types.ts";
-import type { HookRegistry, HookEvent, NoteHookPayload } from "../core/src/hooks.ts";
+import type {
+  AttachmentTranscribedEvent,
+  HookRegistry,
+  HookEvent,
+  NoteHookPayload,
+} from "../core/src/hooks.ts";
 import { matchesOperator } from "../core/src/query-operators.ts";
+import { filterAttachmentsForDisplay } from "../core/src/transcription/segments.ts";
 import type { TriggerConfig, TriggerWhen } from "./config.ts";
 import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import type { StoredTrigger } from "../core/src/triggers-store.ts";
@@ -128,6 +134,62 @@ export function buildPredicate(when: TriggerWhen, triggerName: string): (note: N
 
     return true;
   };
+}
+
+/**
+ * Evaluate a trigger's `when` predicate for an `attachment.transcribed` event.
+ * Matches tag/content predicates against the owning note and metadata
+ * predicates against the note's metadata plus the event's fields under an
+ * `event.` prefix (`event.status`, `event.source`, `event.transcribe_diarize`,
+ * `event.mime_type`, `event.audio_seconds`), so they never shadow a note's own
+ * `status` or `source`. Unlike note-mutation
+ * triggers, does NOT gate on note-level `_pending_at`/`_rendered_at` markers
+ * so retries and multiple attachments on the same note still fire.
+ */
+function matchesTranscribedWhen(
+  note: Note,
+  event: AttachmentTranscribedEvent,
+  when: TriggerWhen,
+): boolean {
+  if (when.tags?.length) {
+    if (!when.tags.every((t) => note.tags?.includes(t))) return false;
+  }
+  if (when.has_content === true) {
+    if (!note.content || !note.content.trim()) return false;
+  }
+  if (when.has_content === false) {
+    if (note.content && note.content.trim().length > 0) return false;
+  }
+
+  const combinedMeta: Record<string, unknown> = {
+    ...((note.metadata as Record<string, unknown> | undefined) ?? {}),
+    "event.status": event.status,
+    "event.transcribe_diarize": event.transcribe_diarize,
+    "event.mime_type": event.mime_type,
+    "event.audio_seconds": event.audio_seconds,
+    "event.source": event.source,
+  };
+
+  if (when.missing_metadata?.length) {
+    for (const key of when.missing_metadata) {
+      if (combinedMeta[key] != null) return false;
+    }
+  }
+  if (when.has_metadata?.length) {
+    for (const key of when.has_metadata) {
+      if (combinedMeta[key] == null) return false;
+    }
+  }
+  if (when.metadata) {
+    for (const [field, opObj] of Object.entries(when.metadata)) {
+      try {
+        if (!matchesOperator(field, combinedMeta[field], opObj)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -371,15 +433,18 @@ export function registerTriggers(
 
     const predicate = buildPredicate(trigger.when, trigger.name);
     const events = trigger.events ?? ["created", "updated"];
+    const noteEvents = events.filter((e): e is "created" | "updated" => e === "created" || e === "updated");
+    const wantsTranscribed = events.includes("attachment.transcribed");
     const pendingKey = `${trigger.name}_pending_at`;
     const renderedKey = `${trigger.name}_rendered_at`;
     const timeout = trigger.action.timeout ?? DEFAULT_TIMEOUT;
     const sendMode = trigger.action.send ?? "json";
     const authHeaders = buildAuthHeaders(trigger.action);
 
+    if (noteEvents.length > 0) {
     const unregister = hooks.onNote({
       name: trigger.name,
-      event: events,
+      event: noteEvents,
       when: (payload: NoteHookPayload) => {
         // Triggers don't subscribe to "deleted"; if the union ever
         // widens via config, the predicate sees a partial shape that
@@ -547,6 +612,126 @@ export function registerTriggers(
     });
 
     unregisters.push(unregister);
+    }
+
+    if (wantsTranscribed && sendMode !== "json") {
+      logger.error(
+        `[trigger:${trigger.name}] attachment.transcribed posts the event as JSON; send=${sendMode} is not supported, so this trigger skips that event`,
+      );
+    }
+    if (wantsTranscribed && sendMode === "json") {
+      const unregisterTranscribed = hooks.onAttachmentTranscribed({
+        name: `${trigger.name}:attachment.transcribed`,
+        handler: async (event: AttachmentTranscribedEvent, store: Store) => {
+          if (scopedVault !== undefined && getVaultNameForStore(store) !== scopedVault) {
+            return;
+          }
+
+          // A write-back's own event would wake the enricher that wrote it, without end.
+          // Skipped unless the trigger names `event.source` in its `when.metadata`.
+          if (event.source === "writeback" && !(trigger.when.metadata && "event.source" in trigger.when.metadata)) return;
+          const note = await store.getNote(event.note_id);
+          if (!note) return;
+          if (!matchesTranscribedWhen(note, event, trigger.when)) return;
+
+          if (!outboundAllowed(trigger.action.webhook)) {
+            logger.error(
+              `[trigger:${trigger.name}] offline: not calling ${new URL(trigger.action.webhook).origin} for attachment ${event.attachment_id}`,
+            );
+            return;
+          }
+
+          if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
+            logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+            return;
+          }
+
+          const existingMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+          const attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id));
+          const context = trigger.action.include_context?.length
+            ? await fetchContextEntries(store, trigger.action.include_context, logger)
+            : null;
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeout);
+          let webhookResult: WebhookResponse = {};
+          try {
+            const resp = await fetch(trigger.action.webhook, {
+              ...offlineFetchInit(),
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...authHeaders },
+              body: JSON.stringify({
+                trigger: trigger.name,
+                event: "attachment.transcribed",
+                ...event,
+                note: {
+                  id: note.id,
+                  content: note.content,
+                  path: note.path,
+                  tags: note.tags,
+                  metadata: existingMeta,
+                  attachments,
+                  createdAt: note.createdAt,
+                  updatedAt: note.updatedAt,
+                },
+                ...(context && context.entries.length ? { context } : {}),
+              }),
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              throw new Error(`webhook returned ${resp.status}: ${await resp.text().catch(() => "")}`);
+            }
+            const text = await resp.text();
+            webhookResult = text ? (JSON.parse(text) as WebhookResponse) : {};
+          } finally {
+            // A failure is thrown on to the hook runner (hooks.ts), which logs it once.
+            clearTimeout(timer);
+          }
+
+          if (webhookResult.skipped_reason) return;
+
+          if (webhookResult.attachments?.length) {
+            const assetsRoot = resolveAssetsDir(store);
+            for (const att of webhookResult.attachments) {
+              const path = typeof att?.path === "string" ? canonicalAssetPath(assetsRoot, att.path) : null;
+              const ok =
+                path !== null &&
+                typeof att.mimeType === "string" &&
+                (await mayAttachPath(store, assetsRoot, path, (owner) => owner.id === note.id));
+              if (!ok) {
+                logger.error(
+                  `[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`,
+                );
+                continue;
+              }
+              let meta = att.meta;
+              if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+                const { file_released: _released, ...rest } = meta as Record<string, unknown>;
+                meta = rest;
+              }
+              await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, {
+                skillAuthority: "caller-may-not",
+              });
+            }
+          }
+
+          if (webhookResult.content !== undefined || webhookResult.metadata !== undefined) {
+            const fresh = await store.getNote(note.id);
+            const freshMeta = (fresh?.metadata as Record<string, unknown> | undefined) ?? existingMeta;
+            await store.updateNote(note.id, {
+              ...(webhookResult.content !== undefined ? { content: webhookResult.content } : {}),
+              ...(webhookResult.metadata !== undefined
+                ? { metadata: { ...freshMeta, ...webhookResult.metadata } }
+                : {}),
+              skipUpdatedAt: true,
+              skillAuthority: "caller-may-not",
+            });
+          }
+        },
+      });
+      unregisters.push(unregisterTranscribed);
+    }
+
     const modeStr = sendMode !== "json" ? ` (send=${sendMode})` : "";
     logger.info?.(`[triggers] registered: ${trigger.name} → ${trigger.action.webhook}${modeStr}`);
   }

@@ -10,6 +10,7 @@ import { SCHEMA_VERSION } from "../schema.js";
 import { effectiveHybridAuto } from "../hybrid.js";
 import { getVaultMap } from "../notes.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../type-write.js";
+import { isDiarizeHint } from "../transcription/segments.js";
 import { json, parseJsonBody } from "./json.js";
 import { parseBool, parseQuery } from "./parse.js";
 import { scopedCountFilterWithSkillsPin } from "./scope.js";
@@ -39,6 +40,9 @@ function formatVaultResponse(info: VaultInfoState, isAdmin = false): Record<stri
       auto_transcribe: {
         enabled: info.auto_transcribe?.enabled ?? true,
       },
+      ...(info.transcription?.diarize !== undefined
+        ? { transcription: { diarize: info.transcription.diarize } }
+        : {}),
       // 0.9.3: the effective auto-hybrid setting (the vault's own, else the default). Admin only, like setting it.
       ...(isAdmin ? { search: { auto_hybrid: effectiveHybridAuto(info.search?.auto_hybrid) } } : {}),
     },
@@ -149,7 +153,12 @@ export async function handleVault(
     if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.body as {
       description?: unknown;
-      config?: { audio_retention?: string; auto_transcribe?: { enabled?: unknown }; search?: { auto_hybrid?: unknown } | null };
+      config?: {
+        audio_retention?: string;
+        auto_transcribe?: { enabled?: unknown };
+        transcription?: { diarize?: unknown };
+        search?: { auto_hybrid?: unknown } | null;
+      };
     };
     const patch: VaultConfigPatch = {};
     let dirty = false;
@@ -228,6 +237,31 @@ export async function handleVault(
       }
       patch.auto_transcribe = { enabled };
       dirty = true;
+    }
+
+    // transcription.diarize (T-701 C6): per-vault diarization default (`true | false | "auto"`);
+    // `null` (or `transcription: null`) clears it so the vault follows the default again.
+    if (body.config?.transcription !== undefined) {
+      const tx = body.config.transcription;
+      if (tx === null || (typeof tx === "object" && !Array.isArray(tx) && tx.diarize === null)) {
+        patch.transcription = { diarize: null };
+        dirty = true;
+      } else if (typeof tx !== "object" || Array.isArray(tx) || !isDiarizeHint(tx.diarize)) {
+        return json(
+          {
+            error: "invalid_transcription_diarize",
+            error_type: "invalid_transcription_diarize",
+            field: "config.transcription.diarize",
+            got: tx && typeof tx === "object" ? (tx as { diarize?: unknown }).diarize : tx,
+            message: 'transcription.diarize must be true, false, "auto", or null',
+            hint: 'pass true, false, or "auto"; null clears the setting',
+          },
+          400,
+        );
+      } else {
+        patch.transcription = { diarize: tx.diarize };
+        dirty = true;
+      }
     }
 
     // search.auto_hybrid (0.9.3): true/false overrides the default for this vault; null clears it (follow the

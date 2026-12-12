@@ -393,13 +393,14 @@ describe("snapshot — long_audio capability flag (T-701 C5)", () => {
     expect(localMissing.ready).toBe(false);
     expect(localMissing.long_audio).toBe(false);
 
-    // local ready → long_audio: true
+    // local ready → long_audio: true, diarize: false
     installBinary("parakeet-cli");
     installModel("ggml-parakeet-tdt-0.6b-v3-q4_k.bin");
     installFfmpeg();
     const localReady = buildTranscriptionSnapshot(deps(true));
     expect(localReady.ready).toBe(true);
     expect(localReady.long_audio).toBe(true);
+    expect(localReady.diarize).toBe(false);
 
     // local engine_broken → long_audio: false
     const localBroken = buildTranscriptionSnapshot({
@@ -413,18 +414,31 @@ describe("snapshot — long_audio capability flag (T-701 C5)", () => {
     });
     expect(localBroken.status).toBe("engine_broken");
     expect(localBroken.long_audio).toBe(false);
+    expect(localBroken.diarize).toBe(false);
 
-    // http ready → long_audio: true
+    // http ready → long_audio: true, diarize: true (when http_extensions enabled), false when disabled
     process.env.TRANSCRIPTION_ENGINE = "http";
     process.env.TRANSCRIPTION_URL = "http://asr.test";
     const httpReady = buildTranscriptionSnapshot(deps(true));
     expect(httpReady.ready).toBe(true);
     expect(httpReady.long_audio).toBe(true);
+    expect(httpReady.diarize).toBe(true);
 
-    // off → long_audio: false
+    process.env.TRANSCRIPTION_HTTP_EXTENSIONS = "false";
+    try {
+      const httpStrict = buildTranscriptionSnapshot(deps(true));
+      expect(httpStrict.ready).toBe(true);
+      expect(httpStrict.long_audio).toBe(true);
+      expect(httpStrict.diarize).toBe(false);
+    } finally {
+      delete process.env.TRANSCRIPTION_HTTP_EXTENSIONS;
+    }
+
+    // off → long_audio: false, diarize: false
     process.env.TRANSCRIPTION_ENGINE = "off";
     const offSnap = buildTranscriptionSnapshot(deps(false));
     expect(offSnap.ready).toBe(false);
     expect(offSnap.long_audio).toBe(false);
+    expect(offSnap.diarize).toBe(false);
   });
 });

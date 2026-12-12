@@ -45,6 +45,14 @@ export interface TranscriptionContext {
   entries: TranscriptionContextEntry[];
 }
 
+/** Caller / vault hint for speaker diarization (T-701 C6). */
+export type DiarizeHint = boolean | "auto";
+
+/** Per-upload transcription options accepted on attach & upload-ticket routes (T-701 C6). */
+export interface TranscriptionAttachOptions {
+  diarize?: DiarizeHint;
+}
+
 /** A single timestamped (and optionally speaker-attributed) transcript segment. */
 export interface TranscriptSegment {
   start: number;
@@ -160,6 +168,11 @@ export interface TranscriptionProvider {
   readonly name: string;
   /** Configured model id, when known by this provider instance. */
   readonly model?: string;
+  /**
+   * True when this provider instance can perform speaker diarization (e.g.
+   * `http` with `http_extensions: true`). False/omitted when it cannot.
+   */
+  readonly supportsDiarize?: boolean;
   /** Turn audio into text (or throw — see `TranscriptionError` for the retry contract). */
   transcribe(input: TranscribeInput): Promise<TranscribeResult>;
   /**

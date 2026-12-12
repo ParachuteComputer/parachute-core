@@ -114,6 +114,12 @@ import {
   type NearTypeWarning,
 } from "../tag-kind.js";
 import { transactionAsync } from "../txn.js";
+import {
+  filterAttachmentsForDisplay,
+  isDerivedAttachment,
+  parseTranscriptionAttachOptions,
+  validateTranscriptWritebackBody,
+} from "../transcription/segments.js";
 import { isNoteIdShape, ULID_REGEX } from "../ulid.js";
 import {
   ambiguousLinkWarning,
@@ -450,6 +456,15 @@ function foldRestTypes(
   }
 }
 
+function parseIncludeDerived(url: URL): boolean {
+  for (const raw of url.searchParams.getAll("include")) {
+    for (const part of raw.split(",")) {
+      if (part.trim().toLowerCase() === "derived") return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Notes — GET/POST/PATCH/DELETE /api/notes[/:idOrPath]
 // ---------------------------------------------------------------------------
@@ -584,7 +599,9 @@ async function handleNotesInner(
           result.ambiguous_links = getAmbiguousLinksForNote(db, note.id, ambiguityVisibilityFor(db, tagScope));
         }
         if (parseBool(parseQuery(url, "include_attachments"), false)) {
-          result.attachments = await store.getAttachments(note.id);
+          result.attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id), {
+            includeDerived: parseIncludeDerived(url),
+          });
         }
         // linkCount injected after filterMetadata on purpose — same as
         // links/attachments above; filterMetadata only touches `metadata`.
@@ -1450,13 +1467,18 @@ async function handleNotesInner(
         const ambiguousLinksByNote = includeAmbiguousLinks
           ? getAmbiguousLinksForNotes(db, output.map((n: any) => n.id), ambiguityVisibilityFor(db, tagScope))
           : null;
+        const includeDerived = parseIncludeDerived(url);
         const enrichedOut: any[] = [];
         for (const n of output) {
           const enriched: any = { ...n };
           if (linksByNote) enriched.links = linksByNote.get(n.id) ?? { out: [], in: [] };
           if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
           if (ambiguousLinksByNote) enriched.ambiguous_links = ambiguousLinksByNote.get(n.id) ?? [];
-          if (includeAttachments) enriched.attachments = await store.getAttachments(n.id);
+          if (includeAttachments) {
+            enriched.attachments = filterAttachmentsForDisplay(await store.getAttachments(n.id), {
+              includeDerived,
+            });
+          }
           enrichedOut.push(enriched);
         }
         // Cursor mode wraps the list in {notes, next_cursor} so an agent
@@ -2041,6 +2063,7 @@ async function handleNotesInner(
         path: string;
         mimeType: string;
         transcribe?: boolean;
+        transcription?: unknown;
         segment_index?: unknown;
         original_name?: unknown;
         name?: unknown;
@@ -2058,6 +2081,14 @@ async function handleNotesInner(
       if (typeof body.path !== "string") {
         return json({ error: "path must be a string", error_type: "invalid_request", field: "path" }, 400);
       }
+      const parsedTxOpts = parseTranscriptionAttachOptions(body.transcription);
+      if (!parsedTxOpts.ok) {
+        return json(
+          { error: parsedTxOpts.message, error_type: "invalid_request", field: parsedTxOpts.field },
+          400,
+        );
+      }
+      const diarizeHint = parsedTxOpts.diarize;
       // T-684 0.5: a path that would leave the assets folder is never stored, and one inside it is stored in its one
       // spelling (`/a/./b.png` as `a/b.png`), since which rows still hold a file is decided by comparing paths.
       if (host.attachments?.confinePath) {
@@ -2144,11 +2175,20 @@ async function handleNotesInner(
       // still links, it just falls back to the bare, un-segmented markers.
       const segIdx = body.segment_index;
       const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
+      const diarizeMeta =
+        diarizeHint === true
+          ? { transcribe_diarize: "wanted" as const }
+          : diarizeHint === false
+            ? { transcribe_diarize: "off" as const }
+            : diarizeHint === "auto"
+              ? { transcribe_diarize: "auto" as const }
+            : {};
       const transcribeMeta = decision.action === "enqueue"
         ? {
             transcribe_status: "pending" as const,
             transcribe_requested_at: new Date().toISOString(),
             transcribe_origin: decision.origin,
+            ...diarizeMeta,
             ...(callerSkillAuthority === "caller-may" ? { transcribe_skill_authority: "caller-may" as const } : {}),
             ...(validSegment ? { segment_index: segIdx } : {}),
           }
@@ -2159,6 +2199,7 @@ async function handleNotesInner(
               transcribe_error: decision.reason,
               transcribe_requested_at: new Date().toISOString(),
               transcribe_origin: decision.origin,
+              ...diarizeMeta,
               ...(validSegment ? { segment_index: segIdx } : {}),
             }
           : undefined;
@@ -2189,6 +2230,26 @@ async function handleNotesInner(
         }
         return att;
       });
+      if (decision.action === "fail") {
+        store.hooks?.dispatchAttachmentTranscribed(
+          {
+            vault: host.vaultName,
+            note_id: note.id,
+            note_path: note.path ?? null,
+            attachment_id: attachment.id,
+            path: attachment.path,
+            mime_type: attachment.mimeType,
+            status: "failed",
+            transcribe_diarize:
+              typeof attachment.metadata?.transcribe_diarize === "string"
+                ? attachment.metadata.transcribe_diarize
+                : null,
+            audio_seconds: null,
+            source: "attach",
+          },
+          store,
+        );
+      }
       if (decision.action === "enqueue" && host.autoTranscribe?.enqueue) {
         const enq = host.autoTranscribe.enqueue(note.id, attachment.id);
         if (enq && typeof (enq as Promise<unknown>).then === "function") {
@@ -2215,7 +2276,9 @@ async function handleNotesInner(
       if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
-      const atts = await store.getAttachments(note.id);
+      const atts = filterAttachmentsForDisplay(await store.getAttachments(note.id), {
+        includeDerived: parseIncludeDerived(url),
+      });
       if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
         return json({ error: "Not found", error_type: "not_found" }, 404);
       }
@@ -2251,6 +2314,75 @@ async function handleNotesInner(
       });
     }
     return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+  }
+
+  const attTranscriptMatch = sub.match(/^\/attachments\/([^/]+)\/transcript$/);
+  if (attTranscriptMatch) {
+    if (method !== "PUT") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    if (!host.writeTranscript) return json({ error: "Vault context required", error_type: "invalid_request" }, 400);
+    const attId = decodeURIComponent(attTranscriptMatch[1]!);
+    const note = await resolveNote(store, idOrPath, scopeVisible);
+    if (!note) return json({ error: "Not found", error_type: "not_found" }, 404);
+    if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    if (!allowsSkillWrite(callerSkillAuthority) && isSkillTags(note.tags, skillTypeNames(db))) {
+      throw new SkillWriteError("update a transcript on a skill");
+    }
+    const parsedBody = await parseJsonBody(req);
+    if (!parsedBody.ok) return parsedBody.response;
+    const validated = validateTranscriptWritebackBody(parsedBody.body);
+    if (!validated.ok) {
+      return json(
+        { error: validated.message, error_type: "invalid_request", field: validated.field },
+        400,
+      );
+    }
+    const attachment = await store.getAttachment(attId);
+    if (!attachment || attachment.noteId !== note.id) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    if (isDerivedAttachment(attachment)) {
+      return json(
+        {
+          error: "cannot write transcript onto a derived attachment",
+          error_type: "invalid_request",
+          field: "attachmentId",
+        },
+        400,
+      );
+    }
+    // Only a recording has a transcript: audio/video, or a row already in the transcription flow.
+    const isRecording = /^(audio|video)\//i.test(attachment.mimeType) || attachment.metadata?.transcribe_status !== undefined;
+    if (!isRecording) {
+      return json(
+        {
+          error: "only an audio or video attachment takes a transcript",
+          error_type: "invalid_request",
+          field: "attachmentId",
+        },
+        400,
+      );
+    }
+    // A pending row is still the box's to transcribe: its run (in flight or after backoff)
+    // would overwrite this write-back, so the caller writes once it is done or failed.
+    if (attachment.metadata?.transcribe_status === "pending") {
+      return json(
+        {
+          error: "this attachment is still being transcribed; write the transcript once it is done or failed",
+          error_type: "transcription_pending",
+          field: "attachmentId",
+        },
+        409,
+      );
+    }
+    // The sibling transcript note (auto-origin audio) carries its own tags, so the write
+    // checks it against this token's scope too; `null` asks about creating a new one.
+    const inScope = (n: Note | null): boolean =>
+      n === null
+        ? tagScope.allowed === null
+        : noteVisibleWithSkillsPin(db, n, tagScope.allowed, tagScope.raw, tagScope.skillsPin);
+    return host.writeTranscript(note, attachment, validated.value, callerSkillAuthority, inScope);
   }
 
   // POST /notes/:idOrPath/retry-transcription — vault#353 design Q5 + finding F.
@@ -2497,7 +2629,9 @@ async function handleNotesInner(
       if (form.form !== "none") result.links = linksForRecord(db, note.id, form, linkViewFor(db, tagScope));
     }
     if (parseBool(parseQuery(url, "include_attachments"), false)) {
-      result.attachments = await store.getAttachments(note.id);
+      result.attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id), {
+        includeDerived: parseIncludeDerived(url),
+      });
     }
     if (parseBool(parseQuery(url, "include_link_count"), false)) {
       result.linkCount = linkOps.getLinkCounts(db, [note.id], parseLinkCountDirection(url), ambiguityVisibilityFor(db, tagScope)).get(note.id) ?? 0;

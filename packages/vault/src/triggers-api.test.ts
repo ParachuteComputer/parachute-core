@@ -292,6 +292,25 @@ describe("triggers REST CRUD", () => {
     });
     expect(res.status).toBe(400);
   });
+
+  test("attachment.transcribed posts JSON only: send=attachment → 400, send=json → 200", async () => {
+    createVault("alpha");
+    const token = await adminToken("alpha");
+    const bad = await post("alpha", token, {
+      name: "enrich",
+      events: ["attachment.transcribed"],
+      when: {},
+      action: { webhook: "http://127.0.0.1:9/hook", send: "attachment" },
+    });
+    expect(bad.status).toBe(400);
+    const ok = await post("alpha", token, {
+      name: "enrich",
+      events: ["attachment.transcribed"],
+      when: {},
+      action: { webhook: "http://127.0.0.1:9/hook", send: "json" },
+    });
+    expect(ok.status).toBe(200);
+  });
 });
 
 // ---------------------------------------------------------------------------

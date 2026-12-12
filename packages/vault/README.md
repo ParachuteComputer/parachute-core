@@ -375,6 +375,10 @@ triggers:
       webhook: https://example.com/announce
 ```
 
+Besides `created` and `updated`, `events` may list `attachment.transcribed`: the trigger then POSTs the event (`json`
+only) when one of a matching note's recordings finishes or fails transcription. Its `when.metadata` sees the event's
+fields as `event.status`, `event.source` and so on; it skips write-back events unless it names `event.source`.
+
 **Two-phase markers**: On match, the trigger sets `<name>_pending_at` metadata before calling the webhook, then replaces it with `<name>_rendered_at` on success. This prevents re-entry and concurrent runs.
 
 #### Send modes
@@ -482,6 +486,14 @@ with `transcribe_partial: true`, the words so far in `transcript` (and in the tr
 `transcribe_partial_seconds`, how much audio they cover. Until a retry succeeds, a failed retry leaves them and the
 note's body alone; a retry that ends partial replaces them only if it covers at least as much audio. `GET /api/vault` reports `transcription.long_audio: true` when the ready engine takes
 a long recording whole (`local` or `http`), so a client need not slice it.
+
+Speakers (T-701 C6): an attach can ask `transcription: { diarize: true | false | "auto" }`, and `vault.yaml`'s
+`transcription.diarize` sets the default (`false`). An engine that can diarize (`http` with extensions, reported as
+`transcription.diarize: true` on `GET /api/vault`) gets the request and the note gets one paragraph per speaker; one
+that can't transcribes plainly and leaves `transcribe_diarize: "wanted"` for a later enricher. Timed segments are kept
+as `<audio path>.transcript.json`, an attachment hidden from listings unless `?include=derived`. An enricher writes
+back with `PUT /api/notes/:id/attachments/:attachmentId/transcript`, and every finished or failed transcription emits
+`attachment.transcribed` to live subscribers and to triggers listening for it (see `docs/HTTP_API.md`).
 
 Per-vault `audio_retention` controls what happens to the audio file on disk once the worker reaches a terminal state. It's readable and mutable at runtime via `GET` / `PATCH /api/vault` (under `config.audio_retention`), or by hand-editing `vault.yaml`.
 

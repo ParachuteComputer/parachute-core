@@ -51,10 +51,13 @@ export interface StoredTriggerAction {
   [key: string]: unknown;
 }
 
+/** Supported trigger event names. */
+export type TriggerEventName = "created" | "updated" | "attachment.transcribed";
+
 /** A persisted trigger row, decoded. */
 export interface StoredTrigger {
   name: string;
-  events: Array<"created" | "updated">;
+  events: TriggerEventName[];
   when: StoredTriggerWhen;
   action: StoredTriggerAction;
   created_at: string;
@@ -64,7 +67,7 @@ export interface StoredTrigger {
 /** The writable subset callers pass to upsert. */
 export interface TriggerInput {
   name: string;
-  events?: Array<"created" | "updated">;
+  events?: TriggerEventName[];
   when: StoredTriggerWhen;
   action: StoredTriggerAction;
 }
@@ -81,7 +84,7 @@ interface TriggerRow {
 function decodeRow(row: TriggerRow): StoredTrigger {
   return {
     name: row.name,
-    events: safeParse(row.events, ["created", "updated"]) as Array<"created" | "updated">,
+    events: safeParse(row.events, ["created", "updated"]) as TriggerEventName[],
     when: safeParse(row.when, {}) as StoredTriggerWhen,
     action: safeParse(row.action, { webhook: "" }) as StoredTriggerAction,
     created_at: row.created_at,
