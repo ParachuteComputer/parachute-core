@@ -21,4 +21,4 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run contracts.yml --repo "$GITHUB_REPOSITORY" --ref next
+        run: gh workflow run contracts.yml --repo "$GITHUB_REPOSITORY" --ref next -f nightly=true

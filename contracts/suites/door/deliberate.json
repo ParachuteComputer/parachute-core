@@ -1,5 +1,5 @@
 {
-  "comment": "Every difference between doors that the door contracts allow. An entry names the facts it excuses (harness/doors/compare.ts), says why in words a person building an app can act on, names who decides whether it stays, and says how it ends: `deliberate` carries `decided` (who and when), `drift` carries `review_by` (ISO date YYYY-MM-DD). An entry that excuses nothing — or whose `lacks` door now probes `has/<id>: true` (suites/door/_probes.ts) — fails the comparison as stale, so this list can't outlive the differences.",
+  "comment": "Every difference between doors that the door contracts allow. An entry names the facts it excuses (harness/doors/compare.ts), says why in words a person building an app can act on, names who decides whether it stays, and says how it ends: `deliberate` carries `decided` (who and when; \"Aaron, 2026-12-11\" is his approval of the T-700 one-door-parity design, which kept these), `drift` carries `review_by` (ISO date YYYY-MM-DD). An entry that excuses nothing — or whose `lacks` door now probes `has/<id>: true` (suites/door/_probes.ts) — fails the comparison as stale, so this list can't outlive the differences.",
   "differences": [
     {
       "id": "export-key",

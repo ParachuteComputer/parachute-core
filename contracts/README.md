@@ -163,7 +163,7 @@ bun run moves                                    # a made-up vault through all t
   each door directly what it serves (`has/<id>`). An entry that excuses nothing — or whose `lacks` door now probes
   `has/<id>: true` — fails the run as stale, so the list can't outlive the differences. A contract skips itself only
   through a live probe (`lacks(id)`). `bun run doors:expired` (or `--fail-expired`) fails on a `drift` entry past its
-  `review_by` date; CI runs it nightly and by hand, never on a pull request.
+  `review_by` date; CI runs it nightly, never on a pull request or a manual run.
 - **Across repos**, the box's fingerprint is kept in `suites/door/golden/`, one file per release line. CI here builds
   the box from this branch and fails when it no longer matches its file (`box-0.9.jsonl` on `next`; after a meant
   change, `bun run doors:keep box-0.9` and commit the diff). parachute-cloud's CI runs its own door from its pin of

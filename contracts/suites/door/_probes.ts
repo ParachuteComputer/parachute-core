@@ -273,8 +273,11 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     });
     const auth = await safeFetch(`${as.authorization_endpoint}?${params}`, { headers: { cookie: d.signIn.cookie } });
     if (auth.status === 302) {
+      // Straight back to the app with a code (already approved); an error redirect (`?error=…`) is no approval.
       const loc = auth.headers.get("location") ?? "";
-      return loc.startsWith(PROBE_REDIRECT);
+      if (!loc.startsWith(PROBE_REDIRECT)) return false;
+      const back = new URL(loc).searchParams;
+      return back.has("code") && !back.has("error");
     }
     if (auth.status !== 200) {
       // A redirect elsewhere (to a sign-in page) is a door that shows this session no consent screen.

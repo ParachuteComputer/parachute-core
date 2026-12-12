@@ -40,6 +40,11 @@ on:
     branches: [main, next]
   pull_request:
   workflow_dispatch:
+    inputs:
+      nightly:
+        description: "the nightly run (nightly.yml): also fail on a drift entry in deliberate.json past its review_by"
+        type: boolean
+        default: false
 
 concurrency:
   # A newer push cancels a stale fast run on the same PR or on next. A release's full run is never cancelled: on a
@@ -217,8 +222,8 @@ jobs:
           CANDIDATE_DIR: ${{ runner.temp }}/build/candidate
           DOOR_RESULTS: ${{ runner.temp }}/doors-v1
         run: bun run doors -- --doors box suites/door-v1
-      - name: no drift in deliberate.json is past its review_by date (nightly and manual runs only; a pull request never fails for the calendar)
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+      - name: no drift in deliberate.json is past its review_by date (the nightly run only; a pull request or a manual run never fails for the calendar)
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.nightly }}
         run: bun run doors:expired
       - name: what failed (the box's output and the comparison)
         if: failure()

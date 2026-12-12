@@ -6,6 +6,7 @@
 // as stale: the list of deliberate differences can't outlive the differences.
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { PROBE_IDS } from "../../suites/door/_probes.ts";
 
 export interface Deliberate {
   /** A short id, used in reports. */
@@ -101,6 +102,10 @@ export function validateDeliberate(entries: Deliberate[]): string[] {
 
     if (d.lacks?.length && Array.isArray(d.keys) && !d.keys.some((p) => matches(p, `has/${d.id}`))) {
       errors.push(`${label}: lacks entry must cover "has/${d.id}" in keys`);
+    }
+    // Without a probe no door records has/<id>, so the entry could never switch itself off.
+    if (d.lacks?.length && !(PROBE_IDS as readonly string[]).includes(d.id)) {
+      errors.push(`${label}: lacks entry has no probe in suites/door/_probes.ts`);
     }
   }
   return errors;
@@ -241,7 +246,7 @@ export function matrix(byDoor: Record<string, Map<string, "pass" | "fail" | "ski
     const v = [...byDoor[l]!.values()];
     return `${v.filter((x) => x === "pass").length} pass, ${v.filter((x) => x === "fail").length} fail, ${v.filter((x) => x === "skip").length} skipped`;
   });
-  return [`# Door contracts: every contract, every door`, "", `| Contract | ${labels.join(" | ")} |`, `|---|${labels.map(() => "---").join("|")}|`, ...rows, `| **Total** | ${totals.join(" | ")} |`, "", "A skipped contract is one the door's release doesn't have yet (the record door and keys are 0.9), or one a named difference in `deliberate.json` covers.", ""].join("\n");
+  return [`# Door contracts: every contract, every door`, "", `| Contract | ${labels.join(" | ")} |`, `|---|${labels.map(() => "---").join("|")}|`, ...rows, `| **Total** | ${totals.join(" | ")} |`, "", "A skipped contract is one the door's release doesn't have yet (the record door and keys are 0.9), or one whose surface the door's live probe (`suites/door/_probes.ts`) found missing.", ""].join("\n");
 }
 
 // Standalone schema + expiry check for nightly / cron runs:

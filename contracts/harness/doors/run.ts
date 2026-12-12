@@ -321,18 +321,6 @@ if (!files.length && labels.length) writeFileSync(join(results, "MATRIX.md"), ma
 // The second half: what an app could branch on must be the same on every door, apart from what deliberate.json names.
 if (!files.length && labels.length) {
   const deliberate: Deliberate[] = JSON.parse(readFileSync(join(contracts, "suites", "door", "deliberate.json"), "utf8")).differences;
-  const schemaErrors = validateDeliberate(deliberate);
-  if (schemaErrors.length) {
-    for (const err of schemaErrors) console.error(`[doors] deliberate.json: ${err}`);
-    lines.push(`FAIL deliberate.json (${schemaErrors.length} schema errors)`);
-    failed++;
-  }
-  const expired = expiredDrift(deliberate);
-  if (failExpired && expired.length) {
-    for (const d of expired) console.error(`[doors] expired drift: ${d.id} (review_by ${d.review_by}; owner: ${d.owner})`);
-    lines.push(`FAIL expired drift (${expired.length} past review_by)`);
-    failed++;
-  }
   const prints = Object.fromEntries(labels.map((l) => [l, readFingerprint(join(results, l, "fingerprint.jsonl"))]));
   let checkedGolden = 0;
   for (const l of labels) {
@@ -374,6 +362,20 @@ if (!files.length && labels.length) {
     console.log(c.summary);
     lines.push(c.summary);
     if (!c.ok) failed++;
+  } else {
+    // One door, nothing to compare: deliberate.json is still checked (compare() does this when it runs).
+    const schemaErrors = validateDeliberate(deliberate);
+    if (schemaErrors.length) {
+      for (const err of schemaErrors) console.error(`[doors] deliberate.json: ${err}`);
+      lines.push(`FAIL deliberate.json (${schemaErrors.length} schema errors)`);
+      failed++;
+    }
+    const expired = expiredDrift(deliberate);
+    if (failExpired && expired.length) {
+      for (const d of expired) console.error(`[doors] expired drift: ${d.id} (review_by ${d.review_by}; owner: ${d.owner})`);
+      lines.push(`FAIL expired drift (${expired.length} past review_by)`);
+      failed++;
+    }
   }
 }
 writeFileSync(join(results, "SUMMARY.txt"), `${lines.join("\n")}\n`);
