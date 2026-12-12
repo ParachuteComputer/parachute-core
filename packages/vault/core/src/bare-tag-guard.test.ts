@@ -244,3 +244,16 @@ describe("regression — existing bare-tag behavior unchanged", () => {
     expect(results.map((n) => n.id)).toContain(note.id);
   });
 });
+
+// R4-P2-05/06: update-tag spread a string or list `fields` into the type ({"0":"n",...}); a null field entry threw a
+// TypeError. Both are now an `invalid_request` refusal naming `fields`, before anything is written.
+describe("update-tag refuses a fields value that isn't a map of declarations", () => {
+  it.each([["nope"], [[1, 2]], [42], [{ a: "x" }], [{ a: null }]])("fields = %j", async (fields) => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const updateTag = generateMcpTools(store).find((t) => t.name === "update-tag")!;
+    const err = await Promise.resolve(updateTag.execute({ tag: "shape", fields } as any)).then(() => null, (e) => e);
+    expect(err?.error_type).toBe("invalid_request");
+    expect(err?.field).toBe("fields");
+    expect(await store.getTagSchema("shape")).toBeNull();
+  });
+});

@@ -3537,6 +3537,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // callers; doing it here keeps the merge correct.
         const tag = stripTagHash(params.tag as string);
         const existing = tagSchemaOps.getTagRecord(db, tag);
+        // R4-P2-05/06: `fields` is a map of field declarations or null; a string or list was spread in as
+        // {"0":"n",...}. Same refusal as REST's PUT /api/types/:name.
+        if (params.fields !== undefined && params.fields !== null) {
+          const bad = isPlainObject(params.fields) ? Object.keys(params.fields).find((k) => !isPlainObject((params.fields as Record<string, unknown>)[k])) : undefined;
+          if (!isPlainObject(params.fields) || bad !== undefined) {
+            throw structuredError(
+              bad !== undefined
+                ? `fields.${bad} must be an object declaring the field (e.g. {"type": "string"})`
+                : "fields must be an object mapping each field name to its declaration, or null to clear",
+              { error_type: "invalid_request", field: "fields", hint: 'pass e.g. {"fields": {"status": {"type": "string"}}}' },
+            );
+          }
+        }
 
         // ---- fields: three-way semantics, distinguishing `null` from
         // `undefined` (do NOT collapse with `?? {}` — that silently turns an

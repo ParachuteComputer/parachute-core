@@ -288,3 +288,76 @@ describe("Format 4 import", () => {
     expect(rows(db, doc.id).some((r) => r.relationship === "credits" && r.target_id === ada.id && JSON.parse(r.metadata).role === "author")).toBe(true);
   });
 });
+
+// R4-P0-03: a link's title is its record's first line, and a first line can hold `]` (a wikilink, a markdown link, a
+// task box). The importer read `[[file|Title]]` only when the title held no `]`, so such a link came back as a waiting
+// link to the whole string: its record lost. The importer now reads any title up to the closing `]]`; the exporter
+// writes a title with no brackets, so an importer from before the fix reads a new export right too.
+describe("a link to a record whose first line holds brackets or a bar (R4-P0-03)", () => {
+  const FIRST_LINES: Record<string, string> = {
+    "Sites/South": "South field. Next to [[Sites/North]].",
+    "Sites/Docs": "[md](https://example.com) notes",
+    "Sites/Todo": "- [ ] todo",
+    "Sites/Bar": "a | b",
+  };
+  async function bracketSource() {
+    const db = new Database(":memory:");
+    const store = new SqliteStore(db);
+    await store.createNote("North field.", { path: "Sites/North", ...own });
+    const ids: Record<string, string> = {};
+    for (const [path, first] of Object.entries(FIRST_LINES)) ids[path] = (await store.createNote(`${first}\nMore.`, { path, ...own })).id;
+    const plan = await store.createNote("A plan.", { path: "Plans/Field", ...own });
+    for (const [i, path] of Object.keys(FIRST_LINES).entries()) {
+      addDirectLink(db, plan.id, { target: ids[path]!, relationship: "covers", metadata: { order: i, note: `n${i}` } });
+      addDirectLink(db, plan.id, { target: ids[path]!, relationship: `plain-${i}` });
+    }
+    return { db, store, plan };
+  }
+  const direct = (db: Database, path: string) =>
+    rows(db, byPath(db, path).id).filter((r) => r.via === "direct")
+      .map((r) => ({ relationship: r.relationship, state: r.state, target: r.target_id ? (db.prepare("SELECT path FROM notes WHERE id = ?").get(r.target_id) as { path: string }).path : r.written, metadata: JSON.parse(r.metadata) }))
+      .sort((a, b) => a.relationship.localeCompare(b.relationship) || a.target.localeCompare(b.target));
+
+  it("export → import gives back every link bound to its record, with its fields", async () => {
+    const { db: before, store } = await bracketSource();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const db = new Database(":memory:");
+    const stats = await importPortableVault(new SqliteStore(db), { inDir: dir });
+    expect(stats.skipped_links).toEqual([]);
+    const got = direct(db, "Plans/Field");
+    expect(got).toHaveLength(8);
+    expect(got.every((l) => l.state === "bound")).toBe(true);
+    expect(got).toEqual(direct(before, "Plans/Field"));
+  });
+
+  it("the export writes each title without brackets, readable by an importer from before the fix", async () => {
+    const { store } = await bracketSource();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const md = readFileSync(join(dir, "Plans/Field.md"), "utf8");
+    const words = [...md.matchAll(/'(\[\[.*?\]\])'/g)].map((m) => m[1]!.replaceAll("''", "'"));
+    expect(words.length).toBeGreaterThanOrEqual(8);
+    for (const w of words) expect(w).toMatch(/^\[\[([^\]|]+)(?:\|([^\]]*))?\]\]$/); // the old importer's pattern
+    expect(md).toContain("[[Sites/South|South field. Next to Sites/North.]]");
+    expect(md).toContain("[[Sites/Todo|- todo]]");
+    expect(md).toContain("[[Sites/Bar|a | b]]");
+  });
+
+  it("an export already on disk, its titles written with brackets, restores every link to its record", async () => {
+    const { db: before, store } = await bracketSource();
+    await exportVaultToDir(store, { outDir: dir, exportedAt: "2026-12-10T00:00:00.000Z" });
+    const file = join(dir, "Plans/Field.md");
+    let md = readFileSync(file, "utf8");
+    // Put back exactly what the exporter wrote before the fix: the first line as it stands.
+    for (const [path, first] of Object.entries(FIRST_LINES)) {
+      md = md.replace(/\[\[([^|\]]+)\|[^']*\]\]/g, (all, p: string) => (p === path ? `[[${p}|${first.replaceAll("'", "''")}]]` : all));
+    }
+    expect(md).toContain("'[[Sites/South|South field. Next to [[Sites/North]].]]'");
+    expect(md).toContain("'[[Sites/Todo|- [ ] todo]]'");
+    writeFileSync(file, md);
+    const db = new Database(":memory:");
+    await importPortableVault(new SqliteStore(db), { inDir: dir });
+    const got = direct(db, "Plans/Field");
+    expect(got.every((l) => l.state === "bound")).toBe(true);
+    expect(got).toEqual(direct(before, "Plans/Field"));
+  });
+});

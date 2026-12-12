@@ -627,6 +627,23 @@ export async function handleTags(
         throw err;
       }
     }
+    // R4-P2-05/06: `fields` is a map from field name to its declaration, or null to clear. Anything else (a string, a
+    // list, a number) was spread into the type as {"0":"n","1":"o",...} with a 200.
+    const isMap = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
+    const badField = isMap(body.fields) ? Object.keys(body.fields!).find((k) => !isMap(body.fields![k])) : undefined;
+    if ((body.fields !== undefined && body.fields !== null && !isMap(body.fields)) || badField !== undefined) {
+      return json(
+        {
+          error: badField !== undefined
+            ? `fields.${badField} must be an object declaring the field (e.g. {"type": "string"})`
+            : "fields must be an object mapping each field name to its declaration, or null to clear",
+          error_type: "invalid_request",
+          field: "fields",
+          hint: 'pass e.g. {"fields": {"status": {"type": "string"}}}',
+        },
+        400,
+      );
+    }
     const replaceFields = body.replace_fields === true;
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write
     // credential without admin reaches this only on `/api/types/:name` (routing.ts), and may make only what write may:

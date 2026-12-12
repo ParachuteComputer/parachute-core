@@ -417,4 +417,31 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await headRec.text()).toBe("");
     expect(headRec.headers.get("etag")).toBe(getRec.headers.get("etag"));
   });
+  // R4-P2-05/06: `fields` was cast and spread unchecked, so `"nope"` was stored as {"0":"n","1":"o",...} with a 200.
+  test.each([["a string", "nope"], ["an array", [1, 2]], ["a number", 42], ["a boolean", true], ["a map with a string field", { a: "x" }], ["a map with a null field", { a: null }]])(
+    "PUT /api/types/:name refuses %s as fields with 400 and stores nothing",
+    async (_label, fields) => {
+      const store = new SqliteStore(new Database(":memory:"));
+      const ctx = makeCtx(store);
+      const put = (body: unknown) => {
+        const req = new Request("http://localhost/api/types/shape", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        TYPES_SPACE_REQUESTS.add(req);
+        return handleTags(req, "/shape", ctx);
+      };
+      for (const replace of [false, true]) {
+        const r = await put({ fields, ...(replace ? { replace_fields: true } : {}) });
+        expect(r.status).toBe(400);
+        const body = (await r.json()) as any;
+        expect(body.error_type).toBe("invalid_request");
+        expect(body.field).toBe("fields");
+      }
+      const get = new Request("http://localhost/api/types/shape");
+      TYPES_SPACE_REQUESTS.add(get);
+      const after = await handleTags(get, "/shape", ctx);
+      expect(after.status === 404 || ((await after.json()) as any).fields === null).toBe(true);
+      // A field map, and null to clear, still work.
+      expect((await put({ fields: { role: { type: "string" } } })).status).toBe(200);
+      expect((await put({ fields: null })).status).toBe(200);
+    },
+  );
 });
