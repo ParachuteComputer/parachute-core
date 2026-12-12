@@ -8,10 +8,11 @@
  * `DoorHost` seam and share one REST engine.
  */
 
-import type { Store } from "../types.js";
+import type { Note, Store } from "../types.js";
 import type { BuiltinWriteStanding } from "../store.js";
 import type { TagHolders } from "../tag-change-guard.js";
 import type { ValidationWarning } from "../schema-defaults.js";
+import type { SkillAuthority } from "../skills.js";
 
 /**
  * Result of reading a vault's configured `private_tags`.
@@ -111,7 +112,7 @@ export interface RestAuth {
 export interface StrictBypassEvent {
   readonly actor: string | null;
   readonly via: string | null;
-  readonly path: string | null;
+  readonly path?: string | null;
   readonly tags?: readonly string[];
   readonly violations: readonly ValidationWarning[];
 }
@@ -131,10 +132,13 @@ export interface EmbeddingCapability {
   error?: string;
 }
 
+/** Valid values for vault `config.audio_retention`. */
+export type AudioRetention = "keep" | "until_transcribed" | "never";
+
 /** Mutable vault-level config fields accepted by `PATCH /api/vault`. */
 export interface VaultConfigPatch {
   description?: string | null;
-  audio_retention?: "keep" | "delete_after_transcribe";
+  audio_retention?: AudioRetention;
   auto_transcribe?: { enabled: boolean };
   search?: { auto_hybrid: boolean } | null;
 }
@@ -144,10 +148,16 @@ export interface VaultInfoState {
   name: string;
   description: string | null;
   created_at?: string;
-  audio_retention?: "keep" | "delete_after_transcribe";
+  audio_retention?: AudioRetention;
   auto_transcribe?: { enabled?: boolean };
   search?: { auto_hybrid?: boolean };
   published_tag?: string;
+}
+
+/** Legacy token reference entry returned when a tag is in use by tag-scoped tokens. */
+export interface TagTokenReference {
+  readonly id: string;
+  readonly label: string;
 }
 
 /** File facts a host can read for an attachment stored outside SQLite (disk or R2). */
@@ -158,20 +168,40 @@ export interface AttachmentFileInfo {
 
 /** Host-specific attachment storage callbacks (box filesystem vs Cloud R2). */
 export interface AttachmentsHost {
-  /** Validate/confine an attachment path for this vault; return null if rejected. */
+  /** Validate/confine an attachment path for this vault; return canonical relative path or null if rejected. */
   confinePath?(relativePath: string): string | null;
-  /** Whether a scoped or unscoped caller may attach an existing storage path. */
-  mayAttachPath?(relativePath: string): boolean;
+  /** Whether a scoped or pinned caller may attach an existing storage path. */
+  mayAttachPath?(
+    relativePath: string,
+    ownerVisible: (note: Note) => boolean | Promise<boolean>,
+  ): boolean | Promise<boolean>;
   /** Stat an attachment file to populate `metadata.size` on attach. */
   statFile?(relativePath: string): AttachmentFileInfo | Promise<AttachmentFileInfo>;
   /** Notify the host that attachment bytes changed (e.g. invalidate usage cache). */
   onBytesChanged?(): void;
 }
 
+/** Readiness + policy decision for transcribing a newly attached file. */
+export type AttachmentTranscriptionDecision =
+  | { action: "skip" }
+  | { action: "enqueue"; origin: "legacy" | "auto"; starting?: boolean }
+  | {
+      action: "fail";
+      origin: "legacy" | "auto";
+      code: string;
+      reason: string;
+    };
+
 /** Host-specific auto-transcription hooks (box background worker vs Cloud queue). */
 export interface AutoTranscribeHost {
-  /** Whether auto-transcription is enabled for this vault. */
+  /** Whether auto-transcription is enabled for this vault (fallback when `decide` is omitted). */
   shouldAutoTranscribe?(mimeType: string): boolean;
+  /** Full readiness + policy decision for an attachment upload (takes precedence over `shouldAutoTranscribe`). */
+  decide?(opts: { mimeType: string; transcribe?: boolean }): AttachmentTranscriptionDecision;
+  /** Log/warn when transcription is refused (`decision.action === "fail"`). */
+  onRefused?(reason: string): void;
+  /** Replace a pending stub marker on the note when an explicit legacy transcription fails at attach time. */
+  onLegacyRefused?(note: Note, segmentIndex: number | undefined): void | Promise<void>;
   /** Notify/enqueue transcription after an audio attachment is added or retried. */
   enqueue?(noteId: string, attachmentId: string): void | Promise<void>;
 }
@@ -194,7 +224,7 @@ export interface DoorHost extends PrivateTagsHost {
   tagHolders?(): TagHolders | Promise<TagHolders>;
 
   /** Legacy token references to a tag (box token-store; omitted on Cloud). */
-  findTokensReferencingTag?(tag: string): number | Promise<number>;
+  findTokensReferencingTag?(tag: string): TagTokenReference[] | Promise<TagTokenReference[]>;
 
   /** Encode a narrow writer's view into a `links.scope` label for deferred link healing. */
   linkScopeName?(rawTags: string[] | null | undefined, skillsPin?: string | null): string | null;
@@ -228,6 +258,9 @@ export interface DoorHost extends PrivateTagsHost {
 
   /** Host-managed audio auto-transcription hooks. */
   autoTranscribe?: AutoTranscribeHost;
+
+  /** Host-specific `POST /notes/:idOrPath/retry-transcription` handler (stays host-side until Phase 3). */
+  retryTranscription?(note: Note, skillAuthority: SkillAuthority): Promise<Response>;
 
   /** Whether built-in `shell`/`trust` writes require the `shell` claim on this door. */
   readonly requireShellClaim?: boolean;

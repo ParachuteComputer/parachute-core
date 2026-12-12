@@ -1,0 +1,420 @@
+/**
+ * Direct tests for the portable REST handlers moved to `core/src/rest/` in
+ * T-700 Pass 2 K-1b (`notes.ts`, `tags.ts`, `find-path.ts`, `vault.ts`,
+ * `records.ts`).
+ *
+ * Exercises every moved handler purely through `RestContext` + a synthetic
+ * `DoorHost` (zero imports from `packages/vault/src/`), proving that Cloud
+ * (`workerd`) can adopt these handlers directly over the `DoorHost` seam.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "../store.js";
+import { SCHEMA_VERSION } from "../schema.js";
+import { recordsRoute } from "../rest-records.js";
+import {
+  expandTokenTagScope,
+  handleFindPath,
+  handleNotes,
+  handleRecordsRest,
+  handleTags,
+  handleVault,
+  NO_TAG_SCOPE,
+  NO_WRITE_CTX,
+  TYPES_SPACE_REQUESTS,
+  type DoorHost,
+  type RestContext,
+  type VaultInfoState,
+} from "./index.js";
+
+function makeMemoryHost(overrides: Partial<DoorHost> = {}): DoorHost {
+  return {
+    vaultName: "portable-test",
+    privateTags: () => ({ state: "none" }),
+    publishedTag: () => "publish",
+    ...overrides,
+  };
+}
+
+function makeCtx(
+  store: SqliteStore,
+  overrides: Partial<RestContext> = {},
+  hostOverrides: Partial<DoorHost> = {},
+): RestContext {
+  return {
+    store,
+    host: overrides.host ?? makeMemoryHost(hostOverrides),
+    tagScope: overrides.tagScope ?? NO_TAG_SCOPE,
+    writeCtx: overrides.writeCtx ?? NO_WRITE_CTX,
+    ...(overrides.auth ? { auth: overrides.auth } : {}),
+  };
+}
+
+describe("core/src/rest portable handlers via DoorHost", () => {
+  test("handleNotes CRUD, versions/restore, attachments, and host callbacks", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const enqueued: Array<{ noteId: string; attachmentId: string }> = [];
+    const afterPromises: Promise<unknown>[] = [];
+    const retryCalls: string[] = [];
+
+    const host = makeMemoryHost({
+      attachments: {
+        confinePath: (p) => (p.includes("..") ? null : p.replace(/^\/+/, "")),
+        mayAttachPath: async (p) => p.startsWith("2026-12-11/"),
+        statFile: async () => ({ exists: true, size: 4242 }),
+      },
+      autoTranscribe: {
+        shouldAutoTranscribe: (mime) => mime.startsWith("audio/"),
+        enqueue: async (noteId, attachmentId) => {
+          await Promise.resolve();
+          enqueued.push({ noteId, attachmentId });
+        },
+      },
+      afterResponse: (p) => {
+        afterPromises.push(p);
+      },
+      retryTranscription: async (note) => {
+        retryCalls.push(note.id);
+        return Response.json({ status: "queued", note_id: note.id }, { status: 202 });
+      },
+    });
+    const ctx = makeCtx(store, { host });
+
+    // Create
+    const createRes = await handleNotes(
+      new Request("http://localhost/api/notes", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: "# Hello\nWorld", path: "Notes/Hello", tags: ["work"] }),
+      }),
+      "",
+      ctx,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as any;
+    expect(created.path).toBe("Notes/Hello");
+
+    // Get + HEAD with validators
+    const getRes = await handleNotes(new Request(`http://localhost/api/notes/${created.id}`), `/${created.id}`, ctx);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("etag")).toBeTruthy();
+
+    const headRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}`, { method: "HEAD" }),
+      `/${created.id}`,
+      ctx,
+    );
+    expect(headRes.status).toBe(200);
+    expect(await headRes.text()).toBe("");
+    expect(headRes.headers.get("etag")).toBe(getRes.headers.get("etag"));
+
+    // Patch + versions
+    const patchRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: "# Hello\nUpdated", if_updated_at: created.updatedAt }),
+      }),
+      `/${created.id}`,
+      ctx,
+    );
+    expect(patchRes.status).toBe(200);
+
+    const verRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/versions`),
+      `/${created.id}/versions`,
+      ctx,
+    );
+    expect(verRes.status).toBe(200);
+    const verBody = (await verRes.json()) as any;
+    expect(verBody.total).toBeGreaterThanOrEqual(1);
+
+    // Attachment path confinement rejects traversal
+    const badAtt = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/attachments`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "../escape.mp3", mimeType: "audio/mpeg" }),
+      }),
+      `/${created.id}/attachments`,
+      ctx,
+    );
+    expect(badAtt.status).toBe(400);
+
+    // Attachment succeeds, populates statFile size, and triggers autoTranscribe.enqueue via afterResponse
+    const attRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/attachments`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "/2026-12-11/clip.mp3", mimeType: "audio/mpeg" }),
+      }),
+      `/${created.id}/attachments`,
+      ctx,
+    );
+    expect(attRes.status).toBe(201);
+    const att = (await attRes.json()) as any;
+    expect(att.path).toBe("2026-12-11/clip.mp3");
+    expect(att.metadata?.size).toBe(4242);
+    expect(att.metadata?.transcribe_status).toBe("pending");
+    await Promise.all(afterPromises);
+    expect(enqueued).toEqual([{ noteId: created.id, attachmentId: att.id }]);
+
+    // Retry-transcription delegates through host
+    const retryRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/retry-transcription`, { method: "POST" }),
+      `/${created.id}/retry-transcription`,
+      ctx,
+    );
+    expect(retryRes.status).toBe(202);
+    expect(retryCalls).toEqual([created.id]);
+
+    // Delete
+    const delRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}`, { method: "DELETE" }),
+      `/${created.id}`,
+      ctx,
+    );
+    expect(delRes.status).toBe(200);
+  });
+
+  test("handleTags uses async DoorHost.tagHolders and findTokensReferencingTag", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.createNote("hello", { tags: ["work"] });
+
+    let holderReads = 0;
+    const host = makeMemoryHost({
+      tagHolders: async () => {
+        holderReads++;
+        return {
+          keys: [{ name: "agent-key", tags: ["work"] }],
+          privateTags: [],
+          publishedTag: "publish",
+        };
+      },
+      findTokensReferencingTag: async (tag) => (tag === "locked" ? [{ id: "t_123", label: "legacy" }] : []),
+    });
+    const ctx = makeCtx(store, { host });
+
+    // Deleting a tag referenced by a live holder returns 409 tag_in_use
+    const blocked = await handleTags(
+      new Request("http://localhost/api/tags/work", { method: "DELETE" }),
+      "/work",
+      ctx,
+    );
+    expect(blocked.status).toBe(409);
+    expect(((await blocked.json()) as any).error_type).toBe("tag_in_use");
+    expect(holderReads).toBe(1);
+
+    // Repeating with ?force=true succeeds without reading holders again
+    const forced = await handleTags(
+      new Request("http://localhost/api/tags/work?force=true", { method: "DELETE" }),
+      "/work",
+      ctx,
+    );
+    expect(forced.status).toBe(200);
+    expect(holderReads).toBe(1);
+
+    // Legacy token reference guard returns 409 tag_in_use_by_tokens
+    const tokenBlocked = await handleTags(
+      new Request("http://localhost/api/tags/locked", { method: "DELETE" }),
+      "/locked",
+      ctx,
+    );
+    expect(tokenBlocked.status).toBe(409);
+    const tokenBody = (await tokenBlocked.json()) as any;
+    expect(tokenBody.error_type).toBe("tag_in_use_by_tokens");
+    expect(tokenBody.referenced_by).toEqual([{ id: "t_123", label: "legacy" }]);
+
+    // Types-space PUT + GET
+    const putReq = new Request("http://localhost/api/types/person", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ description: "People", fields: { role: { type: "string" } } }),
+    });
+    TYPES_SPACE_REQUESTS.add(putReq);
+    const putRes = await handleTags(putReq, "/person", ctx);
+    expect(putRes.status).toBe(200);
+
+    const getReq = new Request("http://localhost/api/types/person");
+    TYPES_SPACE_REQUESTS.add(getReq);
+    const getRes = await handleTags(getReq, "/person", ctx);
+    expect(getRes.status).toBe(200);
+    expect(((await getRes.json()) as any).description).toBe("People");
+  });
+
+  test("handleFindPath finds visible path and blocks hops through out-of-scope notes", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const a = await store.createNote("A links to [[B]]", { path: "A", tags: ["work"] });
+    const b = await store.createNote("B links to [[C]]", { path: "B", tags: ["personal"] });
+    const c = await store.createNote("C", { path: "C", tags: ["work"] });
+    await store.addLink(a.id, { target: b.id, relationship: "related" });
+    await store.addLink(b.id, { target: c.id, relationship: "related" });
+
+    // Unscoped sees A -> B -> C
+    const open = await handleFindPath(
+      new Request(`http://localhost/api/find-path?source=${a.id}&target=${c.id}`),
+      makeCtx(store),
+    );
+    expect(open.status).toBe(200);
+    expect(((await open.json()) as any).path).toEqual([a.id, b.id, c.id]);
+
+    // Scoped to ["work"] cannot hop through "personal" note B
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["work"], host);
+    const scoped = await handleFindPath(
+      new Request(`http://localhost/api/find-path?source=${a.id}&target=${c.id}`),
+      makeCtx(store, { host, tagScope: { allowed, raw: ["work"] } }),
+    );
+    expect(scoped.status).toBe(200);
+    expect(await scoped.json()).toBeNull();
+  });
+
+  test("handleVault GET/PATCH via DoorHost + RestAuth", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const state: VaultInfoState = {
+      name: "cloud-vault",
+      description: "Initial",
+      audio_retention: "keep",
+      auto_transcribe: { enabled: true },
+    };
+    let patchCalls = 0;
+    const host = makeMemoryHost({
+      vaultName: "cloud-vault",
+      vaultInfo: () => ({ ...state }),
+      patchVaultConfig: (patch) => {
+        patchCalls++;
+        if ("description" in patch) state.description = patch.description ?? null;
+        if (patch.audio_retention !== undefined) state.audio_retention = patch.audio_retention;
+        if (patch.auto_transcribe !== undefined) state.auto_transcribe = patch.auto_transcribe;
+        if ("search" in patch) {
+          if (patch.search === null) delete state.search;
+          else if (patch.search !== undefined) state.search = patch.search;
+        }
+        return { ...state };
+      },
+      transcriptionCapability: async () => ({ enabled: true, provider: "cloud-whisper" }),
+      embeddingCapability: async () => ({ enabled: true, state: "ready", provider: "workers-ai" }),
+    });
+
+    const adminCtx = makeCtx(store, {
+      host,
+      auth: { actor: "owner", via: "api", scopes: ["vault:admin"], scopedTags: null, admin: true, write: true },
+    });
+    const writeCtx = makeCtx(store, {
+      host,
+      auth: { actor: "bot", via: "api", scopes: ["vault:write"], scopedTags: null, admin: false, write: true },
+    });
+
+    const getAdmin = await handleVault(new Request("http://localhost/api/vault"), adminCtx);
+    expect(getAdmin.status).toBe(200);
+    const adminBody = (await getAdmin.json()) as any;
+    expect(adminBody.schema_version).toBe(SCHEMA_VERSION);
+    expect(adminBody.config.search.auto_hybrid).toBe(true);
+    expect(adminBody.transcription).toEqual({ enabled: true, provider: "cloud-whisper" });
+
+    // Write caller cannot see search.auto_hybrid or change description
+    const getWrite = await handleVault(new Request("http://localhost/api/vault"), writeCtx);
+    expect(((await getWrite.json()) as any).config.search).toBeUndefined();
+
+    const denied = await handleVault(
+      new Request("http://localhost/api/vault", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ description: "hijack" }),
+      }),
+      writeCtx,
+    );
+    expect(denied.status).toBe(403);
+    expect(patchCalls).toBe(0);
+
+    // Admin PATCH updates description + search.auto_hybrid in one patchVaultConfig call
+    const patched = await handleVault(
+      new Request("http://localhost/api/vault", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ description: "Updated", config: { search: { auto_hybrid: false } } }),
+      }),
+      adminCtx,
+    );
+    expect(patched.status).toBe(200);
+    const patchedBody = (await patched.json()) as any;
+    expect(patchedBody.description).toBe("Updated");
+    expect(patchedBody.config.search.auto_hybrid).toBe(false);
+    expect(patchCalls).toBe(1);
+
+    // Empty PATCH is a no-op (does not invoke patchVaultConfig)
+    const noop = await handleVault(
+      new Request("http://localhost/api/vault", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      adminCtx,
+    );
+    expect(noop.status).toBe(200);
+    expect(patchCalls).toBe(1);
+  });
+
+  test("handleRecordsRest translates /api/records and /api/types over portable handleNotes/handleTags", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const ctx = makeCtx(store);
+
+    // Create a type via /api/types/task
+    const typeRoute = recordsRoute("/types/task")!;
+    const putType = await handleRecordsRest(
+      new Request("http://localhost/vault/demo/api/types/task", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ description: "Action items", fields: { status: { type: "string" } } }),
+      }),
+      typeRoute,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleTags(twin, "/task", ctx),
+    );
+    expect(putType.status).toBe(200);
+
+    // Create a record via /api/records
+    const recRoute = recordsRoute("/records")!;
+    const createRec = await handleRecordsRest(
+      new Request("http://localhost/vault/demo/api/records", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ body: "Ship K-1b", types: ["task"], fields: { status: "open" } }),
+      }),
+      recRoute,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleNotes(twin, "", ctx),
+    );
+    expect(createRec.status).toBe(201);
+    const rec = (await createRec.json()) as any;
+    expect(rec.body).toBe("Ship K-1b");
+    expect(rec.types).toEqual(["task"]);
+    expect(rec.fields?.status).toBe("open");
+
+    // GET + HEAD single record
+    const oneRoute = recordsRoute(`/records/${rec.id}`)!;
+    const getRec = await handleRecordsRest(
+      new Request(`http://localhost/vault/demo/api/records/${rec.id}`),
+      oneRoute,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleNotes(twin, `/${rec.id}`, ctx),
+    );
+    expect(getRec.status).toBe(200);
+    expect(getRec.headers.get("etag")).toBeTruthy();
+
+    const headRec = await handleRecordsRest(
+      new Request(`http://localhost/vault/demo/api/records/${rec.id}`, { method: "HEAD" }),
+      oneRoute,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleNotes(twin, `/${rec.id}`, ctx),
+    );
+    expect(headRec.status).toBe(200);
+    expect(await headRec.text()).toBe("");
+    expect(headRec.headers.get("etag")).toBe(getRec.headers.get("etag"));
+  });
+});
