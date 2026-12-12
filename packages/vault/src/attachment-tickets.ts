@@ -401,6 +401,8 @@ export async function storeTicketUpload(
       ? { transcribe_diarize: "wanted" as const }
       : ticket.diarize === false
         ? { transcribe_diarize: "off" as const }
+        : ticket.diarize === "auto"
+          ? { transcribe_diarize: "auto" as const }
         : {};
   if (decision.action === "enqueue") {
     attMeta.transcribe_status = "pending";

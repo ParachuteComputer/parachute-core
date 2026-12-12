@@ -36,6 +36,7 @@ import type {
   NoteHookPayload,
 } from "../core/src/hooks.ts";
 import { matchesOperator } from "../core/src/query-operators.ts";
+import { filterAttachmentsForDisplay } from "../core/src/transcription/segments.ts";
 import type { TriggerConfig, TriggerWhen } from "./config.ts";
 import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import type { StoredTrigger } from "../core/src/triggers-store.ts";
@@ -646,7 +647,7 @@ export function registerTriggers(
           }
 
           const existingMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
-          const attachments = await store.getAttachments(note.id);
+          const attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id));
           const context = trigger.action.include_context?.length
             ? await fetchContextEntries(store, trigger.action.include_context, logger)
             : null;

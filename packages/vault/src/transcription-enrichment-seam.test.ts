@@ -396,6 +396,52 @@ describe("T-701 C6 §4.1: transcription.diarize hint & vault setting", () => {
       const meta = (await store.getAttachment(id))?.metadata ?? {};
       expect(meta.transcribe_status).toBe("done");
       expect(meta.transcribe_diarize).toBe("off");
+      expect((await store.getNote(note.id))?.content).toBe("![[unasked.m4a]]\n\nJust words.");
+      expect(meta.transcript_segments).toEqual({ path: `${relPath}.transcript.json`, count: 1, speakers: ["SPEAKER_00"] });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("a per-upload diarize:'auto' diarizes on a capable engine even with the vault at false", async () => {
+    const { vaultConfig, store, assetsRoot } = setupVault();
+    writeVaultConfig({ ...vaultConfig, transcription: { diarize: false } });
+    let sentDiarize: FormDataEntryValue | null = null;
+    const note = await store.createNote("![[auto.m4a]]", { path: "memos/http-auto" });
+    const relPath = "2026-12-12/auto.m4a";
+    writeAudioFile(assetsRoot, relPath);
+    const httpProvider = new HttpTranscriptionProvider({
+      url: "http://asr.test",
+      httpExtensions: true,
+      fetchImpl: (async (_u: unknown, init?: RequestInit) => {
+        sentDiarize = (init?.body as FormData).get("diarize");
+        return Response.json({ text: "Just words.", segments: [{ start: 0, end: 2, text: "Just words.", speaker: "SPEAKER_00" }] });
+      }) as unknown as typeof fetch,
+    });
+    const worker = startTranscriptionWorker({
+      vaultList: () => [VAULT],
+      getStore: () => store,
+      getTranscriptionDiarize: (v) => readVaultConfig(v)?.transcription?.diarize,
+      resolveAssetsDir: () => assetsRoot,
+      provider: httpProvider,
+      pollIntervalMs: 60_000,
+    });
+    setTranscriptionWorker(worker, "http");
+    try {
+      const res = await handleRoute(
+        authedReq(`/api/notes/${note.id}/attachments`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ path: relPath, mimeType: "audio/mp4", transcribe: true, transcription: { diarize: "auto" } }),
+        }),
+      );
+      expect(res.status).toBe(201);
+      const { id } = (await res.json()) as { id: string };
+      await worker.tick();
+      const meta = (await store.getAttachment(id))?.metadata ?? {};
+      expect(meta.transcribe_status).toBe("done");
+      expect(meta.transcribe_diarize).toBe("done");
+      expect(sentDiarize).toBe("true");
       expect(meta.transcript_segments).toEqual({ path: `${relPath}.transcript.json`, count: 1, speakers: ["SPEAKER_00"] });
     } finally {
       await worker.stop();
@@ -1018,6 +1064,28 @@ describe("T-701 C6 §4.3: PUT /api/notes/:id/attachments/:attachmentId/transcrip
     expect(meta.transcript_segments).toBeUndefined();
     expect((await store.getAttachments(note.id)).map((a) => a.id)).toEqual([att.id]);
     expect((await store.getNote(note.id))?.content).toBe("![[m.m4a]]\n\nCorrected words.");
+  });
+
+  test("segments-only write-back fills the failure marker; replace matches whole paragraphs only", async () => {
+    const { store, assetsRoot } = setupVault();
+    writeAudioFile(assetsRoot, "2026-12-12/f.m4a");
+    writeAudioFile(assetsRoot, "2026-12-12/y.m4a");
+    const failed = await store.createNote("![[f.m4a]]\n\n_Transcription unavailable._", { path: "memos/failed" });
+    const attF = await store.addAttachment(failed.id, "2026-12-12/f.m4a", "audio/mp4", { transcribe_status: "failed" }, OWNER);
+    const yes = await store.createNote("![[y.m4a]]\n\nYes.\n\nThen I wrote Yes.", { path: "memos/yes" });
+    const attY = await store.addAttachment(yes.id, "2026-12-12/y.m4a", "audio/mp4", { transcribe_status: "done", transcript: "Yes." }, OWNER);
+    const put = (noteId: string, attId: string, body: unknown) =>
+      handleRoute(
+        authedReq(`/api/notes/${noteId}/attachments/${attId}/transcript`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+    expect((await put(failed.id, attF.id, { segments: [{ start: 0, end: 1, text: "hello" }] })).status).toBe(200);
+    expect((await store.getNote(failed.id))?.content).toBe("![[f.m4a]]\n\nhello");
+    expect((await put(yes.id, attY.id, { text: "Yes, sure." })).status).toBe(200);
+    expect((await store.getNote(yes.id))?.content).toBe("![[y.m4a]]\n\nYes, sure.\n\nThen I wrote Yes.");
   });
 
   test("refuses non-recordings and empty text; a shared audio file gets its own segments path; delete spares client rows", async () => {

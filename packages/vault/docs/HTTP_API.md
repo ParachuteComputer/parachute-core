@@ -2118,7 +2118,7 @@ it restores rows to the same paths.
 Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, "transcription"?: {"diarize"?: boolean | "auto"}, "original_name"?: string,
 "size"?: number, "width"?: number, "height"?: number, "duration_ms"?: number}`.
 
-`transcription.diarize` (T-701 C6, default `"auto"`) resolves against the vault's `transcription.diarize` setting (`boolean | "auto"`, default `false`, configurable via `vault.yaml` or `PATCH /api/vault` `config.transcription.diarize`; `null` clears it). When diarization is requested and the active engine supports it (`http` with `http_extensions: true`, advertised as `transcription.diarize: true` on `GET /api/vault`), the worker passes `diarize: true` and records `transcribe_diarize: "done"` once speakers come back (an engine that returns none leaves `"wanted"`; a retry of a `"done"` row asks again). When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the worker transcribes plainly and leaves `transcribe_diarize: "wanted"` so an after-the-fact enricher can locate it. Passing `diarize: false` records `transcribe_diarize: "off"` and never requests diarization. The same `transcription.diarize` option is accepted on upload-ticket creation and inline `add-attachment`.
+`transcription.diarize` (T-701 C6; omitted, it follows) the vault's `transcription.diarize` setting (`boolean | "auto"`, default `false`, configurable via `vault.yaml` or `PATCH /api/vault` `config.transcription.diarize`; `null` clears it). When diarization is requested and the active engine supports it (`http` with `http_extensions: true`, advertised as `transcription.diarize: true` on `GET /api/vault`), the worker passes `diarize: true` and records `transcribe_diarize: "done"` once speakers come back (an engine that returns none leaves `"wanted"`; a retry of a `"done"` row asks again). When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the worker transcribes plainly and leaves `transcribe_diarize: "wanted"` so an after-the-fact enricher can locate it. Passing `diarize: false` records `transcribe_diarize: "off"`, never requests diarization and keeps the body plain even if the engine labels speakers. Passing `"auto"` records `"auto"`: diarize when the engine can, whatever the vault setting; omitting it follows the vault setting. The same `transcription.diarize` option is accepted on upload-ticket creation and inline `add-attachment`.
 
 What the file is goes on the attachment's `metadata`, with the same keys an upload ticket records (T-684):
 `original_name` (or send it as `name`), `size` (the file's own size when it is in the assets folder, else the one sent),
@@ -2249,7 +2249,7 @@ supplied (cleaning up any duplicate rows), updates `transcript_segments`,
 `transcribe_diarize: "wanted"` to `"done"` when speakers are provided), emits
 `attachment.transcribed` (`source: "writeback"`), and returns the updated
 `Attachment`. In the note body it replaces what an earlier run wrote (speaker
-turns or the plain transcript); if the body no longer holds either, it is left
+turns or the plain transcript, matched only as whole paragraphs); if the body no longer holds either, it is left
 as is rather than given a second copy. A write-back without `segments` removes
 the earlier segments attachment and pointer, since its timings no longer match
 the words (a worker run that returns no segments does the same). While the

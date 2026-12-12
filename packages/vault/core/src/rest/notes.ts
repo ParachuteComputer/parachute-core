@@ -2180,6 +2180,8 @@ async function handleNotesInner(
           ? { transcribe_diarize: "wanted" as const }
           : diarizeHint === false
             ? { transcribe_diarize: "off" as const }
+            : diarizeHint === "auto"
+              ? { transcribe_diarize: "auto" as const }
             : {};
       const transcribeMeta = decision.action === "enqueue"
         ? {

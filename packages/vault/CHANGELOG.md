@@ -13,7 +13,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `transcription.diarize` setting (`vault.yaml` / `PATCH /api/vault`, default `false`). When diarization is requested
   and the active engine supports it (`http` with `http_extensions: true`), the worker sends `diarize: true` and sets
   `transcribe_diarize: "done"` once speakers come back. `PATCH /api/vault` with `config.transcription.diarize: null`
-  clears the vault setting. When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the
+  clears the vault setting. A per-upload `"auto"` diarizes when the engine can, whatever the vault says; `false` also
+  keeps the body free of speaker turns. When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the
   worker transcribes plainly and records `transcribe_diarize: "wanted"` so an after-the-fact enricher can pick it up.
   `GET /api/vault` advertises `transcription.diarize` when enabled (omitted when disabled to preserve the disabled
   golden shape), and `GET /.parachute/transcription` reports `diarize`.

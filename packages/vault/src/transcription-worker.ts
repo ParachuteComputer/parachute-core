@@ -653,6 +653,9 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     } else if (meta.transcribe_diarize === "wanted") {
       wantDiarize = true;
       diarizeExplicitlyWanted = true;
+    } else if (meta.transcribe_diarize === "auto") {
+      // The upload asked for "auto" itself: diarize iff the engine can, whatever the vault says.
+      wantDiarize = providerCanDiarize;
     } else if (vaultDiarize === true) {
       wantDiarize = true;
       diarizeExplicitlyWanted = true;
@@ -844,7 +847,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       partialSeconds,
     } = scribeResult;
 
-    const speakerTurns = formatSpeakerTurns(segments);
+    // An explicit diarize:false keeps the body plain even if the engine labelled speakers.
+    const speakerTurns = meta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments);
 
     // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
     // Cleaned text is verified by the deterministic faithfulness guard and
@@ -932,6 +936,15 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
       };
       if (!keepSaved && partialSeconds === undefined) delete partialMeta.transcribe_partial_seconds;
+      if (!keepSaved) {
+        // These words replace the saved ones; an earlier run's timings no longer match them.
+        delete partialMeta.transcript_segments;
+        try {
+          await removeSegmentsAttachment({ store, audioAttachment: fresh, skillAuthority: attSkillAuthority });
+        } catch (err) {
+          logger.error(`[transcribe] failed to remove stale segments attachment for ${attachment.id}:`, err);
+        }
+      }
       delete partialMeta.transcribe_backoff_until;
       delete partialMeta.transcribe_progress;
       await store.setAttachmentMetadata(attachment.id, partialMeta, { skillAuthority: attSkillAuthority });

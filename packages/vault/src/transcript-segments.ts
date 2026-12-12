@@ -41,6 +41,11 @@ export async function upsertSegmentsAttachment(opts: {
   skillAuthority: SkillAuthority;
 }): Promise<{ attachment: Attachment; pointer: TranscriptSegmentsPointer }> {
   const { store, vault, assetsRoot, audioAttachment, filePayload, skillAuthority } = opts;
+  // The audio may have been deleted while it was transcribing; its cascade has already
+  // run, so a segments row made now would never be removed.
+  if (!(await store.getAttachment(audioAttachment.id))) {
+    throw new Error(`audio attachment ${audioAttachment.id} is gone; not writing its segments`);
+  }
   const existingAll = await store.getAttachments(audioAttachment.noteId);
   // This audio's own segments rows. Two attachment rows may share one audio file, so a
   // row is ours only by `transcript_of`, never by path alone.
@@ -173,6 +178,25 @@ export async function emitAttachmentTranscribedEvent(opts: {
     source: opts.source ?? "worker",
   };
   store.hooks.dispatchAttachmentTranscribed(event, store);
+}
+
+/**
+ * Replace the last occurrence of `prior` that stands as whole paragraphs (starts
+ * at the body's start or after a line break, ends at its end or before one), so a
+ * short earlier transcript like "Yes." never swaps the user's own words. Null when
+ * there is no such occurrence.
+ */
+function replaceWholeParagraphs(content: string, prior: string, next: string): string | null {
+  if (prior.length === 0) return null;
+  let i = content.lastIndexOf(prior);
+  while (i >= 0) {
+    const end = i + prior.length;
+    const startOk = i === 0 || content[i - 1] === "\n";
+    const endOk = end === content.length || content[end] === "\n";
+    if (startOk && endOk) return content.slice(0, i) + next + content.slice(end);
+    i = i === 0 ? -1 : content.lastIndexOf(prior, i - 1);
+  }
+  return null;
 }
 
 function escapeRegExp(literal: string): string {
@@ -327,7 +351,7 @@ export async function applyTranscriptWriteback(opts: {
   await store.setAttachmentMetadata(attachment.id, nextMeta, { skillAuthority });
 
   // Update note body (or sibling transcript note for auto-origin attachments).
-  const hasBodyUpdate = payload.text !== undefined || speakerBody !== null;
+  const hasBodyUpdate = payload.text !== undefined || (segments !== undefined && segments.length > 0);
   if (hasBodyUpdate && noteBodyText.length > 0) {
     const sibling = await store.getNoteByPath(transcriptPathFor(attachment.path));
     const isAutoOrigin = prevMeta.transcribe_origin === "auto" || sibling !== null;
@@ -367,9 +391,11 @@ export async function applyTranscriptWriteback(opts: {
         } else {
           // Enriching an already-transcribed memo in place: swap what an earlier run
           // wrote (speaker turns or plain transcript) while keeping embeds and edits.
-          const prior = prevBodyCandidates.find((c) => fresh.content.includes(c));
-          if (prior !== undefined) {
-            nextContent = fresh.content.replace(prior, () => noteBodyText);
+          const replaced = prevBodyCandidates
+            .map((c) => replaceWholeParagraphs(fresh.content, c, noteBodyText))
+            .find((r) => r !== null);
+          if (replaced != null) {
+            nextContent = replaced;
           } else if (fresh.content.trim().length === 0) {
             nextContent = noteBodyText;
           } else if (!prevTranscript && !fresh.content.includes(noteBodyText)) {
