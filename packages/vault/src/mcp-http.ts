@@ -238,8 +238,8 @@ export function toolSurface(
 
   async function callTool(request: { params: { name: string; arguments?: Record<string, unknown> } }): Promise<any> {
     const { name, arguments: args } = request.params;
-    // A tool above this key's level (vault#376) is refused exactly as a tool that doesn't exist, so nothing leaks; one
-    // its level has but its tag scope doesn't cover (K-8) is refused as tag_scope_violation, below. An old name 1.0 removes is unlisted but still callable.
+    // A tool above this key's level (vault#376) is refused exactly as a tool that doesn't exist, so nothing
+    // leaks; one its level has but its tag scope doesn't cover (K-8) is refused as tag_scope_violation, below. An old name 1.0 removes is unlisted but still callable.
     const tool = callable(name)
       ?? (name.startsWith(OPEN_PREFIX) ? (await approved()).map((a) => openTool(a, vaultName)).find((t) => t.name === name) : undefined);
     if (!tool) {

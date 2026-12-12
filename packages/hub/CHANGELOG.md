@@ -13,9 +13,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   `Deprecated` (no old name is listed, at any level); a call to a name it doesn't list goes to the vault it names
   (`vault`), or fans out for `query-records`/`query-notes`, and the vault decides at the key's level. A hub tool the
   key isn't given is never sent on.
-- The account door refuses (403) a bearer whose `permissions` carry a non-null `scoped_tags` or `skills_pin`, or any
-  `grant`: its hop token carries none, so such a key would come out wider. (A null `scoped_tags` or `skills_pin` is
-  unscoped, as on the vault; the vault refuses any present `grant` that isn't a grant id.)
+- The account door refuses (403) a bearer whose `permissions` carry a non-null `scoped_tags`, or any `skills_pin` or
+  `grant`: its hop token carries none, so such a key would come out wider. As on the vault, a null `scoped_tags` is
+  unscoped, and a null `skills_pin` or `grant` is malformed (refused as such).
 - The account brief copy: "Each vault is a separate space with its own set of people".
 
 ### Fixed (T-700 P1-2, P1-4)

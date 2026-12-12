@@ -3319,7 +3319,7 @@ describe("account MCP — the old names (T-700 K-8)", () => {
 
   // The account door keeps no tag scope: its hop to a vault carries none. A key narrowed to tags, a skills pin or a
   // grant would come out wider than it went in, so it is refused at the door.
-  for (const permissions of [{ scoped_tags: ["work"] }, { skills_pin: "none" }, { grant: "g1" }, { grant: null }]) {
+  for (const permissions of [{ scoped_tags: ["work"] }, { skills_pin: "none" }, { grant: "g1" }, { grant: null }, { skills_pin: null }]) {
     test(`a key carrying ${JSON.stringify(permissions)} can't use the account door`, async () => {
       const h = await makeHarness();
       let fetched = 0;
@@ -3347,7 +3347,7 @@ describe("account MCP — the old names (T-700 K-8)", () => {
     });
   }
 
-  test("a key whose scoped_tags and skills_pin are null (unscoped, as on the vault) is not refused", async () => {
+  test("a key whose scoped_tags is null (unscoped, as on the vault) is not refused", async () => {
     const h = await makeHarness();
     try {
       const minted = await signAccessToken(h.db, {
@@ -3357,7 +3357,7 @@ describe("account MCP — the old names (T-700 K-8)", () => {
         clientId: "parachute-hub-spa",
         issuer: ISSUER,
         ttlSeconds: 600,
-        extraClaims: { permissions: { scoped_tags: null, skills_pin: null } },
+        extraClaims: { permissions: { scoped_tags: null } },
       });
       const res = await handleAccountMcp(bearerReq(minted.token, rpc("tools/call", { name: "list-vaults", arguments: {} })), mcpDeps(h, { fetchImpl: (input, init) => routeVaultMcp(input, init) }));
       expect(res.status).toBe(200);

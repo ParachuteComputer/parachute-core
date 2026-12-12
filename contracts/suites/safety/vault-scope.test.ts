@@ -173,7 +173,7 @@ describe("PATCH /api/vault: description is admin, config stays write, tag-scoped
       ] as const) {
         const r = await c.refused(name, args);
         if (r === null) ran.push(`${name} ${JSON.stringify(args)}`);
-        else if (r.error_type !== "tag_scope_violation") reasons.push(`${name}: ${r.error_type}`);
+        else if (r?.error_type !== "tag_scope_violation") reasons.push(`${name}: ${r?.error_type ?? "no structured refusal"}`);
       }
     } finally {
       await c.close();

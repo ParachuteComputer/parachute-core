@@ -242,11 +242,17 @@ async function authenticateBearer(
   if (!sub) throw new AdminAuthError(401, "token missing required `sub` claim");
   // T-700 K-8 (fail closed): the account door keeps no tag scope, skills pin or grant. Its hop to a vault is minted
   // without one (account-mcp-backend.ts), so a narrowed key would come out wider than it went in. No key the hub
-  // mints for this door carries one; a key that does is refused here, never widened. A null scoped_tags or skills_pin
-  // narrows nothing (the vault reads it as unscoped); any grant key, null included, is refused, as the vault refuses it.
+  // mints for this door carries one; a key that does is refused here, never widened. As on the vault (src/auth.ts,
+  // core skills-rev.ts): a null scoped_tags is unscoped; a skills_pin or grant key that is present is never ignored,
+  // and a null one is malformed.
   const permissions = (validated.payload as { permissions?: unknown }).permissions;
-  if (permissions && typeof permissions === "object" && (["scoped_tags", "skills_pin"].some((k) => (permissions as Record<string, unknown>)[k] != null) || "grant" in permissions)) {
-    throw new AdminAuthError(403, "a key narrowed to tags, a skills pin or a grant can't use the account door: connect it to its vault");
+  if (permissions && typeof permissions === "object") {
+    const p = permissions as Record<string, unknown>;
+    const malformed = ["skills_pin", "grant"].find((k) => k in p && p[k] === null);
+    if (malformed) throw new AdminAuthError(403, `malformed key: permissions.${malformed} is present but null`);
+    if (p.scoped_tags != null || "skills_pin" in p || "grant" in p) {
+      throw new AdminAuthError(403, "a key narrowed to tags, a skills pin or a grant can't use the account door: connect it to its vault");
+    }
   }
   const scopeClaim = (validated.payload as { scope?: unknown }).scope;
   const scopes =

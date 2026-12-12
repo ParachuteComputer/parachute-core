@@ -36,7 +36,7 @@ the wire-level detail.
   goes from 20 tools to 19 on a vault's door; through the account door no old name is listed (a writer sees 12).
 - **The account door keeps no list of its own.** It passes on the vault's list, less any tool the vault marks
   `Deprecated`, and sends a call naming a vault to that vault, which runs it or refuses it at the key's level there
-  (an old name, or `add-attachment`, which it doesn't list). A key carrying a tag scope, a skills pin (not null) or a grant is
+  (an old name, or `add-attachment`, which it doesn't list). A key carrying a tag scope, a skills pin or a grant is
   refused at the account door (its hop to a vault would carry none).
 - **The account brief says "Each vault is a separate space with its own set of people"**, not "a notebook".
 
