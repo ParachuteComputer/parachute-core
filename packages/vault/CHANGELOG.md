@@ -6,6 +6,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-700 K-2: the JSON body cap holds without a Content-Length)
+- **A JSON body over 10 MiB is refused while it streams in.** A body with no `Content-Length` (chunked) or a
+  `Content-Length` smaller than the body used to be read and parsed whole before its size was checked. The vault now
+  counts bytes as they arrive and stops reading at the cap: `413 payload_too_large`, as before. `got` is the bytes read
+  when it stopped, not the body's full size. The `Content-Length` check up front is unchanged.
+
 ### Removed (T-701 C2: dead transcription providers)
 - **`transcribe-cpp`, `parakeet-mlx` and `onnx-asr` are gone**, with their installers (the RAM-tier table, the Python
   venv install, the transcribe-cli source build) and the `TRANSCRIBE_CPP_*`, `PARAKEET_MLX_*` and `ONNX_ASR_*` env

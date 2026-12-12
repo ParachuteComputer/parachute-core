@@ -100,6 +100,163 @@ describe("core/src/rest/json.ts Web-standard helpers", () => {
     );
     expect(bigHeader.ok).toBe(false);
     if (!bigHeader.ok) expect(bigHeader.response.status).toBe(413);
+
+    const emptyNullBody = await parseJsonBody(new Request("http://localhost/test", { method: "POST" }));
+    expect(emptyNullBody.ok).toBe(false);
+    if (!emptyNullBody.ok) {
+      expect(emptyNullBody.response.status).toBe(400);
+      expect(((await emptyNullBody.response.json()) as any).error_type).toBe("invalid_json");
+    }
+
+    const emptyStringBody = await parseJsonBody(new Request("http://localhost/test", { method: "POST", body: "" }));
+    expect(emptyStringBody.ok).toBe(false);
+    if (!emptyStringBody.ok) {
+      expect(emptyStringBody.response.status).toBe(400);
+      expect(((await emptyStringBody.response.json()) as any).error_type).toBe("invalid_json");
+    }
+  });
+
+  test("parseJsonBody enforces MAX_JSON_BODY_BYTES via streaming counting reader without buffering past the cap", async () => {
+    const encoder = new TextEncoder();
+    const chunkSize = 256 * 1024; // 256 KiB
+
+    function makeOversizedJsonStream(totalPayloadBytes: number) {
+      const prefix = encoder.encode('{"content":"');
+      const suffix = encoder.encode('"}');
+      const fillBytes = totalPayloadBytes - prefix.byteLength - suffix.byteLength;
+      const fillChunk = new Uint8Array(chunkSize).fill(0x61); // 'a'
+      let sent = 0;
+      let state: "prefix" | "fill" | "suffix" | "done" = "prefix";
+      let bytesPulled = 0;
+      let cancelled = false;
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (state === "prefix") {
+            state = "fill";
+            bytesPulled += prefix.byteLength;
+            controller.enqueue(prefix);
+            return;
+          }
+          if (state === "fill") {
+            const remaining = fillBytes - sent;
+            if (remaining <= 0) {
+              state = "suffix";
+            } else {
+              const n = Math.min(chunkSize, remaining);
+              const slice = n === chunkSize ? fillChunk : fillChunk.subarray(0, n);
+              sent += n;
+              bytesPulled += slice.byteLength;
+              controller.enqueue(slice);
+              if (sent >= fillBytes) state = "suffix";
+              return;
+            }
+          }
+          if (state === "suffix") {
+            state = "done";
+            bytesPulled += suffix.byteLength;
+            controller.enqueue(suffix);
+            controller.close();
+          }
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+
+      return { stream, stats: () => ({ bytesPulled, cancelled }) };
+    }
+
+    // 1. Chunked / no Content-Length stream well over MAX_JSON_BODY_BYTES (20 MiB):
+    //    must reject 413 payload_too_large and stop pulling once the cap is crossed.
+    const noHeader = makeOversizedJsonStream(MAX_JSON_BODY_BYTES * 2);
+    const noHeaderRes = await parseJsonBody(
+      new Request("http://localhost/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: noHeader.stream,
+      }),
+    );
+    expect(noHeaderRes.ok).toBe(false);
+    if (!noHeaderRes.ok) {
+      expect(noHeaderRes.response.status).toBe(413);
+      const body = (await noHeaderRes.response.json()) as any;
+      expect(body.error_type).toBe("payload_too_large");
+      expect(body.limit).toBe(MAX_JSON_BODY_BYTES);
+      expect(body.got).toBeGreaterThan(MAX_JSON_BODY_BYTES);
+    }
+    const noHeaderStats = noHeader.stats();
+    expect(noHeaderStats.cancelled).toBe(true);
+    // Allow at most a small read-ahead (e.g. 2 chunks) from ReadableStream's internal queue, well below 2x cap.
+    expect(noHeaderStats.bytesPulled).toBeLessThanOrEqual(MAX_JSON_BODY_BYTES + chunkSize * 2);
+
+    // 2. Forged small Content-Length with an oversized stream: must NOT trust the header.
+    const forged = makeOversizedJsonStream(MAX_JSON_BODY_BYTES * 2);
+    const forgedRes = await parseJsonBody(
+      new Request("http://localhost/test", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": "16" },
+        body: forged.stream,
+      }),
+    );
+    expect(forgedRes.ok).toBe(false);
+    if (!forgedRes.ok) {
+      expect(forgedRes.response.status).toBe(413);
+      const body = (await forgedRes.response.json()) as any;
+      expect(body.error_type).toBe("payload_too_large");
+      expect(body.limit).toBe(MAX_JSON_BODY_BYTES);
+    }
+    const forgedStats = forged.stats();
+    expect(forgedStats.cancelled).toBe(true);
+    expect(forgedStats.bytesPulled).toBeLessThanOrEqual(MAX_JSON_BODY_BYTES + chunkSize * 2);
+
+    // 3. Exact boundary: MAX_JSON_BODY_BYTES succeeds; MAX_JSON_BODY_BYTES + 1 fails 413.
+    const exact = makeOversizedJsonStream(MAX_JSON_BODY_BYTES);
+    const exactRes = await parseJsonBody(
+      new Request("http://localhost/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: exact.stream,
+      }),
+    );
+    expect(exactRes.ok).toBe(true);
+    if (exactRes.ok) {
+      expect(exactRes.body.content.length).toBe(MAX_JSON_BODY_BYTES - '{"content":""}'.length);
+    }
+
+    const oneOver = makeOversizedJsonStream(MAX_JSON_BODY_BYTES + 1);
+    const oneOverRes = await parseJsonBody(
+      new Request("http://localhost/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: oneOver.stream,
+      }),
+    );
+    expect(oneOverRes.ok).toBe(false);
+    if (!oneOverRes.ok) {
+      expect(oneOverRes.response.status).toBe(413);
+      expect(((await oneOverRes.response.json()) as any).got).toBe(MAX_JSON_BODY_BYTES + 1);
+    }
+
+    // 4. Multi-byte UTF-8 sequence split across stream chunks decodes intact.
+    const utf8Bytes = encoder.encode(JSON.stringify({ text: "Grüße 東京 🪂" }));
+    const emojiStart = utf8Bytes.indexOf(0xf0); // 4-byte UTF-8 start for 🪂
+    expect(emojiStart).toBeGreaterThan(0);
+    const splitStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(utf8Bytes.subarray(0, emojiStart + 2));
+        controller.enqueue(utf8Bytes.subarray(emojiStart + 2));
+        controller.close();
+      },
+    });
+    const splitRes = await parseJsonBody(
+      new Request("http://localhost/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: splitStream,
+      }),
+    );
+    expect(splitRes).toEqual({ ok: true, body: { text: "Grüße 東京 🪂" } });
   });
 
   test("jsonWithWarnings percent-encodes non-ASCII warning messages", () => {
