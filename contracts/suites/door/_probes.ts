@@ -178,16 +178,26 @@ async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoi
     throw new Error(`${left}, and exchanging its code gave ${tok.status}; revoke that app by hand`);
   }
   if (typeof as.revocation_endpoint !== "string") throw new Error(`${left} and names no revocation endpoint; revoke that app by hand`);
+  // Try every token, then say what didn't go. A door may refuse to revoke an access token on its own (RFC 7009
+  // `unsupported_token_type`); revoking the refresh token then ends the grant.
+  const failed: string[] = [];
+  let refreshGone = false;
   for (const [token, hint] of [[j?.refresh_token, "refresh_token"], [j?.access_token, "access_token"]] as const) {
     if (typeof token !== "string") continue;
-    const r = await safeFetch(as.revocation_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ token, token_type_hint: hint, client_id: clientId }),
-    });
-    await r.arrayBuffer().catch(() => {});
-    if (!r.ok) throw new Error(`${left}, and revoking its ${hint} gave ${r.status}; revoke that app by hand`);
+    try {
+      const r = await safeFetch(as.revocation_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token, token_type_hint: hint, client_id: clientId }),
+      });
+      const rb: any = await r.json().catch(() => ({}));
+      if (r.ok) refreshGone ||= hint === "refresh_token";
+      else if (!(hint === "access_token" && refreshGone && r.status === 400 && rb?.error === "unsupported_token_type")) failed.push(`${hint}: ${r.status}`);
+    } catch (e) {
+      failed.push(`${hint}: ${(e as Error).message}`);
+    }
   }
+  if (failed.length) throw new Error(`${left}, and revoking it failed (${failed.join("; ")}); revoke that app by hand`);
 }
 
 async function revokeProbeKey(d: Door, accountBearer: string, name: string): Promise<void> {
@@ -285,6 +295,8 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     if (j.status === 409 && body?.error === "no_mail") return false;
     // The route is there and would mail a real invite's address: it refuses the made-up code as no invite.
     if (j.status === 404 && body?.error === "no_invite") return true;
+    // No join route at all: invites are not mailed here.
+    if (j.status === 404 || j.status === 405 || j.status === 501) return false;
     // Any other answer says neither: no clear answer fails the run.
     throw new Error(`probe: POST /account/invites/join with a made-up code gave ${j.status} ${JSON.stringify(body).slice(0, 200)}`);
   },

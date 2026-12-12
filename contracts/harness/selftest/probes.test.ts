@@ -53,6 +53,8 @@ let failPath = "";
 let forbidPath = "";
 let accountMcpPaths: string[] = [];
 let revokedGrants: string[] = [];
+let revokeStatus = 200;
+let joinReply: { status: number; body: unknown } | null = null;
 
 function jsonRpc(id: unknown, result: unknown) {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -141,6 +143,7 @@ const server = Bun.serve({
       return features.shareByEmail ? Response.json({ error: "email_required" }, { status: 400 }) : new Response("not found", { status: 404 });
     }
     if (p === "/account/invites/join" && req.method === "POST") {
+      if (joinReply) return Response.json(joinReply.body, { status: joinReply.status });
       if (!features.shareByEmail) return new Response("not found", { status: 404 });
       return features.inviteMail
         ? Response.json({ error: "no_invite" }, { status: 404 })
@@ -182,7 +185,7 @@ const server = Bun.serve({
     }
     if (p === "/oauth/revoke" && req.method === "POST") {
       revokedGrants.push(new URLSearchParams(await req.text()).get("token") ?? "");
-      return new Response(null, { status: 200 });
+      return new Response(null, { status: revokeStatus });
     }
     return new Response("not found", { status: 404 });
   },
@@ -266,6 +269,32 @@ describe("live door probes (_probes.ts)", () => {
   test("share-by-email: a door that takes an invite but sends no mail (409 no_mail on join) doesn't share by email", async () => {
     features = { ...ALL_ON, inviteMail: false };
     expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+  });
+
+  test("share-by-email: no join route is false; an answer that is neither no_mail nor no_invite fails the run", async () => {
+    features = { ...ALL_ON };
+    try {
+      joinReply = { status: 404, body: { error: "not_found" } };
+      expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+      joinReply = { status: 400, body: { error: "invalid_code" } };
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 400/);
+    } finally {
+      joinReply = null;
+    }
+  });
+
+  test("account-door-admin: an approved whole-account grant it can't take back fails the run", async () => {
+    const cloud = baseDoor({ kind: "cloud", label: "cloud-0.9.1", accountMcp: `${origin}/mcp` });
+    features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: true };
+    try {
+      revokeStatus = 503;
+      revokedGrants = [];
+      await expect(probeDoor(cloud)).rejects.toThrow(/revoke that app by hand/);
+      // both tokens were still tried
+      expect(revokedGrants.sort()).toEqual(["probe-access", "probe-refresh"]);
+    } finally {
+      revokeStatus = 200;
+    }
   });
 
   test("probes use door.accountMcp rather than hardcoding /account/mcp", async () => {
