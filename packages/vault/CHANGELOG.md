@@ -6,6 +6,14 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-700 P0-1, P1-5: data safety)
+- **A registered vault whose `vault.db` is gone is never made again empty.** `getVaultStore` throws
+  `VaultDataMissingError` unless this process is making the vault (it wrote the first `vault.yaml`); every door answers
+  503 `{ error_type: "vault_data_missing", message, vault, missing }`. The server starts without it (logged), and leaves
+  it out of the migrations, triggers and mirror. `beingMadeResponse` is now `vaultUnavailableResponse` (both 503s).
+- **`import` checks the export's format first** (`readExportFormat`, shared with core's restore) and prints an error in
+  words, never a stack.
+
 ### Removed (T-701 C2: dead transcription providers)
 - **`transcribe-cpp`, `parakeet-mlx` and `onnx-asr` are gone**, with their installers (the RAM-tier table, the Python
   venv install, the transcribe-cli source build) and the `TRANSCRIBE_CPP_*`, `PARAKEET_MLX_*` and `ONNX_ASR_*` env

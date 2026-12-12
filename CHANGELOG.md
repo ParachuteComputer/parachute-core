@@ -6,6 +6,34 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a lost vault.db is never made again empty, nor pruned out of the backups (T-700 P0/P1; no schema change) [#PR]
+
+- **A vault whose `vault.db` is gone is served as 503, never as an empty vault.** A registered vault (its `vault.yaml`
+  there) whose database is missing used to be opened as a new, empty database, which the mirror and the next backup
+  then took for the truth. Only the process making a vault (`vault new`, first boot) creates its database now. Every
+  other request for it answers 503 `vault_data_missing`, naming the file, `parachute backup verify`, and
+  `parachute restore <snapshot> --vault <name> --as <name>-recovered`. `serve` still starts and logs the vault as an
+  error. `parachute status` prints a `DATA MISSING` line for it (and exits 1), and `parachute doctor` fails it.
+- **Retention never prunes the last good copy of a vault.** A backup taken after a vault was deleted or emptied used
+  to prune the earlier, good snapshot (the same day's included). Manifests now record each vault's record count. When
+  the newest snapshot lacks a vault, or holds sharply fewer of its records (none, or half or fewer having lost at least
+  5), the newest earlier snapshot still holding it is kept, and the run says so (docs/BACKUPS.md, "Kept").
+- **`parachute backup verify` refuses what `restore` refuses.** It used to pass a snapshot whose manifest held a path
+  that leaves its vault's folder (or an attachment place with `../`), which the restore then refused. One rule now.
+- **`parachute doctor` checks hub.db and each vault.db by itself** (read-only, `PRAGMA quick_check`). A missing or
+  damaged one fails by its own path, with the restore that brings it back, instead of reading as "the hub is not
+  running" or "an older hub database".
+- **`parachute status` and `doctor` find a hub running on another port.** Core's `serve` never wrote the port file
+  they read, so a hub on a port other than 1939 read as down. They now read the running hub's own record, then
+  `server.port`, then 1939.
+- **A fresh home is never taken for 0.8.** A home whose first command was `vault new` printed "0.8 → 0.9.1 … backing
+  up its databases first" at its second command, and made an upgrade backup: the check for a 0.9 vault looked for a
+  column schema 34 removed. A real 0.8 home is still backed up before the step.
+- **`parachute restore <export> --as <name>` checks the export before it makes the vault.** An export in a format this
+  program can't read, or a file that isn't a tar, is refused with a plain message and leaves no vault behind. It used
+  to leave an empty vault, print the program's source and stack (or the file's bytes). `parachute vault import` says
+  what went wrong in words, never a stack.
+
 ## Unreleased: put a backup back, and check one (T-700 F6, restore half; no schema change) [#PR]
 
 - **`parachute backup verify [<snapshot>] [--json]`** checks a snapshot (the newest by default): every file against
