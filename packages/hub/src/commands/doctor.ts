@@ -99,6 +99,7 @@ import { scopedAdminProblem } from "../permissions-claim.ts";
 import {
   type DataDeps,
   applyDataFixes,
+  checkDatabases,
   dataChecks,
   describeDataFixes,
   findDataProblems,
@@ -1623,7 +1624,7 @@ export function checkScopedAdminKeys(configDir: string): CheckResult {
       fix: names.map((n) => `parachute keys revoke ${n}`).join(" && ") + "  (then mint a read or write key with the tags)",
     };
   } catch {
-    return { ...base, status: "pass", detail: "keys could not be read (an older hub database); nothing to check" };
+    return { ...base, status: "pass", detail: "keys could not be read (hub.db can't be read as this hub reads it); nothing to check" };
   } finally {
     try {
       db?.close();
@@ -1659,6 +1660,17 @@ async function runChecks(
   const migration = checkMigration(configDir, manifestPath, deps);
   const grants = checkGrants(configDir, deps);
   const versionDrift = checkVersionDrift(manifest);
+  // Each database by itself (T-700 P1-4): a missing or damaged one is what the hub and key checks trip over, so they
+  // name it rather than "the hub is not running" or "an older hub database".
+  const dbs = checkDatabases(configDir, !!backupHealth()?.last_ok_at);
+  const brokenDb = dbs.find((c) => c.status === "fail");
+  // What can stop serve: hub.db missing or damaged, or a damaged vault.db (a vault whose vault.db is gone is served as 503).
+  const stopsServe = dbs.find((c) => c.status === "fail" && (c.name === "database:hub" || c.detail.includes(" is damaged")));
+  if (stopsServe && hub.status !== "pass") {
+    hub.detail = `${hub.detail}; ${stopsServe.detail.split(". ")[0]}, which stops it (see Data)`;
+    hub.fix = stopsServe.fix;
+  }
+  if (brokenDb?.name === "database:hub" && scopedAdminKeys.status === "pass") scopedAdminKeys.detail = "keys could not be read: hub.db is missing or damaged (see Data)";
 
   const grouped: GroupedCheck[] = [];
   const add = (group: Group, checks: CheckResult[]) => {
@@ -1670,7 +1682,7 @@ async function runChecks(
   add("Grants", grants);
   add("Migration", [...migration, ...checkOldUnits(configDir)]);
   add("Exposure", [exposure, versionDrift]);
-  add("Data", dataChecks(findDataProblems(configDir, deps.data)));
+  add("Data", [...dbs, ...dataChecks(findDataProblems(configDir, deps.data))]);
   add("Backups", checkBackup());
   return grouped;
 }

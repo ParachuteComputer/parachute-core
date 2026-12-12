@@ -56,6 +56,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { vaultsMissingData } from "@openparachute/hub/src/vault-data-missing.ts";
 import { canonicalAssetPath, confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import core from "../../../package.json" with { type: "json" };
 import { isLockBusy, takeFileLock } from "./file-lock.ts";
@@ -434,18 +435,6 @@ export function homeVaults(home: string): string[] {
   try {
     return readdirSync(data)
       .filter((n) => !n.startsWith(".") && existsSync(join(data, n, "vault.db")))
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-/** Vaults registered in a home (a vault.yaml under vault/data) whose vault.db is not there: their data is missing. */
-export function vaultsMissingData(home: string): string[] {
-  const data = join(home, "vault", "data");
-  try {
-    return readdirSync(data)
-      .filter((n) => !n.startsWith(".") && existsSync(join(data, n, "vault.yaml")) && !existsSync(join(data, n, "vault.db")))
       .sort();
   } catch {
     return [];

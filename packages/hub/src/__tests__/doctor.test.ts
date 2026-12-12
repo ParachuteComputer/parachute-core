@@ -1438,3 +1438,57 @@ describe("doctor --fix — data housekeeping gate (stale history hints, unused O
     }
   });
 });
+
+describe("doctor — each database checked by itself (T-700 P1-4)", () => {
+  test("a damaged hub.db and a vault whose vault.db is gone are named by path, with the restore that brings each back", async () => {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      seedOperatorToken(h.configDir);
+      writeFileSync(hubDbPath(h.configDir), "this is not a database, just made-up bytes ".repeat(200));
+      const data = join(h.configDir, "vault", "data");
+      mkdirSync(join(data, "lost"), { recursive: true });
+      writeFileSync(join(data, "lost", "vault.yaml"), "name: lost\n");
+      const { code, checks } = await runDoctor(
+        h,
+        healthyDeps({ probeHubHealth: async () => false, queryHubUnitState: () => ({ state: "inactive" }) }),
+      );
+      const hubDb = byName(checks, "database:hub");
+      expect(hubDb?.status).toBe("fail");
+      expect(hubDb?.detail).toContain(`${hubDbPath(h.configDir)} is damaged`);
+      expect(hubDb?.fix).toContain("parachute restore <snapshot> --yes");
+      const lost = byName(checks, "database:vault:lost");
+      expect(lost?.status).toBe("fail");
+      expect(lost?.detail).toContain(`${join(data, "lost", "vault.db")} is missing`);
+      expect(lost?.fix).toBe("parachute restore <snapshot> --vault lost --as lost-recovered");
+      // Not "the hub is not running" alone, and not "an older hub database": the damaged file is the cause given.
+      const hub = byName(checks, "hub-reachable");
+      expect(hub?.detail).toContain("is damaged");
+      expect(hub?.fix).toContain("parachute restore");
+      expect(JSON.stringify(checks)).not.toContain("older hub database");
+      expect(code).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("a whole hub.db and vault.db pass", async () => {
+    const h = makeHarness();
+    try {
+      seedCurrentManifest(h.manifestPath);
+      seedOperatorToken(h.configDir);
+      openHubDb(hubDbPath(h.configDir)).close();
+      mkdirSync(join(h.configDir, "vault", "data", "fine"), { recursive: true });
+      writeFileSync(join(h.configDir, "vault", "data", "fine", "vault.yaml"), "name: fine\n");
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(join(h.configDir, "vault", "data", "fine", "vault.db"));
+      db.exec("CREATE TABLE notes (id TEXT PRIMARY KEY)");
+      db.close();
+      const { checks } = await runDoctor(h, healthyDeps());
+      expect(byName(checks, "database:hub")?.status).toBe("pass");
+      expect(byName(checks, "database:vault:fine")?.status).toBe("pass");
+    } finally {
+      h.cleanup();
+    }
+  });
+});
