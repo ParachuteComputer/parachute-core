@@ -169,8 +169,12 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
       const got = await connectAccount({ appName: `mv-${runId("app")}`, levels: { [read]: "read", [write]: "write", [third]: "none" } });
       expect(got.ok, got.ok ? "" : got.refusal).toBe(true);
       if (!got.ok) return;
-      const sub = d.kind === "box" ? "self" : String(claimsOf(got.access).sub ?? "");
-      fp("multivault/consent.scope", got.scope.split(" ").map((s) => asAccount(s, sub).replace(read, "<A>").replace(write, "<B>")).sort());
+      // The account a consent's scope names, read from the scope itself (an access token need not be a JWT): one, on
+      // every per-vault scope.
+      const subjects = [...new Set(got.scope.split(" ").map((s) => /^account:([^:]+):vaults:/.exec(s)?.[1]).filter(Boolean))];
+      expect(subjects.length, got.scope).toBe(1);
+      if (d.kind === "box") expect(subjects[0]).toBe("self");
+      fp("multivault/consent.scope", got.scope.split(" ").map((s) => asAccount(s, subjects[0]!).replace(read, "<A>").replace(write, "<B>")).sort());
       const c = await mcp("read", { url: accountMcp(), bearer: got.access });
       try {
         const listed = (await c.call("list-vaults", {})).vaults.map((v: { name: string }) => v.name).sort();

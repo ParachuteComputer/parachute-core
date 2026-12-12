@@ -233,9 +233,13 @@ describe("live door probes (_probes.ts)", () => {
     expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
     features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: true };
     expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
-    // The account credential opens the account door but lists no account tools: not an admin session.
-    features = { ...ALL_ON, accountAdminTools: false, accountAdminOAuth: false };
-    expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
+    // The account credential alone is enough on a door that refuses the whole-account grant.
+    features = { ...ALL_ON, accountAdminOAuth: false };
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
+    // A box whose account credential opens the account door but lists no account tools: not an admin session (a box's
+    // consent form is not posted; its golden fingerprint holds `has/account-door-admin`).
+    features = { ...ALL_ON, accountAdminTools: false };
+    expect((await probeDoor(baseDoor()))["account-door-admin"]).toBe(false);
     // A key-only door has no consent screen to ask.
     features = { ...ALL_ON, accountDoorAccountCred: false };
     expect((await probeDoor(baseDoor({ kind: "personal", label: "personal-0.9.1", app: null, signIn: { how: "nostr", secretKey: "22".repeat(32) } })))["account-door-admin"]).toBe(false);

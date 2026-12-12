@@ -405,7 +405,7 @@
       "status": "drift",
       "review_by": "2027-02-01",
       "owner": "one MCP tool list (T-700 K-8): the account door's words from the engine on every door",
-      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join (`POST /account/invites/join`) mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door sends no mail either: it takes the same invite but hands the owner a link and a code to pass on themself, Join answers `409 no_mail`, and the person accepts with a trusted door's sign-in or their own key."
+      "why": "A cloud-style account door describes `list-vaults` and `query-records` in more words than a box: `list-vaults` also names each vault's creation time, storage use and the `covered` field, and `query-records` says how `people` and `writers` name who wrote each record. The tools, their schemas and hints are the same; only the description differs."
     },
     {
       "id": "account-door-old-short-names",
@@ -446,7 +446,7 @@
       "status": "deliberate",
       "decided": "Aaron, 2026-12-11",
       "owner": "cloud's account door auth (OAuth connection with account:<id>:vaults, not the plain account credential)",
-      "why": "A box's account door (`<issuer>/account/mcp`) accepts the plain account credential (`POST /account/token`), whereas a cloud-style account door (`<issuer>/mcp`) refuses the plain account credential and takes an OAuth connection (`account:<id>:vaults`) instead. Account-door contracts (`annotations.test.ts`, `refusals.test.ts`, `account-door.test.ts`) use `accountSession(...)` (OAuth approval, or a multi-vault key) so they run on every door that has either; only this dedicated fact tracks plain account credential acceptance."
+      "why": "A box's account door (`<issuer>/account/mcp`) accepts the plain account credential (`POST /account/token`), whereas a cloud-style account door (`<issuer>/mcp`) refuses the plain account credential and takes an OAuth connection (`account:<id>:vaults`) instead. Account-door contracts (`annotations.test.ts`, `refusals.test.ts`, `account-door.test.ts`) open read and write sessions with `accountSession(...)` (OAuth approval, or a multi-vault key) so they run on every door that has either, and admin sessions only where `account-door-admin` holds; only this dedicated fact tracks plain account credential acceptance."
     },
     {
       "id": "share-a-vault",
@@ -488,7 +488,7 @@
       "status": "deliberate",
       "decided": "Aaron, 2026-11-30",
       "owner": "T-476 sharing (Aaron's five calls, 11-30): Cloud first, then the personal door after its gate",
-      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door is closed to strangers only because it sends no mail, so it refuses these routes until its gate (invited addresses only) is built."
+      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join (`POST /account/invites/join`) mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door sends no mail either: it takes the same invite but hands the owner a link and a code to pass on themself, Join answers `409 no_mail`, and the person accepts with a trusted door's sign-in or their own key."
     },
     {
       "id": "mcp-app-resources",

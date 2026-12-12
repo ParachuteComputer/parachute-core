@@ -255,8 +255,8 @@ export interface AccountSession {
  * - read/write: an OAuth connection with a level per vault (`connectAccount`), as an AI client holds one; on a door
  *   without OAuth approval, a multi-vault key (`POST /account/keys {vaults}`).
  * - admin (any level is `admin`): the level-less OAuth `account:vaults` grant, the owner's whole account; on a door
- *   without OAuth approval, the plain account credential if it opens the account door. Ask for one only where
- *   `!lacks("account-door-admin")`: a cloud-style door refuses the whole-account grant.
+ *   without OAuth approval (or that refuses that grant), the plain account credential if it opens the account door.
+ *   Ask for one only where `!lacks("account-door-admin")`: a cloud-style door refuses the whole-account grant.
  * `close()` closes the client and revokes what it made (the OAuth grant or the key).
  */
 export async function accountSession(opts: { levels?: Record<string, Level> } = {}): Promise<AccountSession> {
@@ -269,10 +269,14 @@ export async function accountSession(opts: { levels?: Record<string, Level> } = 
   let bearer: string;
   let cleanup: () => Promise<void> = async () => {};
 
-  if (!lacks("oauth-approval")) {
-    const { connectAccount } = await import("./_connect.ts");
-    const got = await connectAccount({ appName: `door-acct-${runId("app")}`, ...(needsAdmin ? {} : { levels }) });
-    if (!got.ok) throw new Error(`accountSession: the door refused the OAuth approval: ${got.refusal}`);
+  const { connectAccount } = await import("./_connect.ts");
+  const got = lacks("oauth-approval") ? null : await connectAccount({ appName: `door-acct-${runId("app")}`, ...(needsAdmin ? {} : { levels }) });
+  // A door that refuses the whole-account grant may still take its own account credential; the probe
+  // `account-door-admin` is true when either gives an admin session.
+  if (got && !got.ok && !(needsAdmin && !lacks("account-door-account-credential"))) {
+    throw new Error(`accountSession: the door refused the OAuth approval: ${got.refusal}`);
+  }
+  if (got?.ok) {
     bearer = got.access;
     const revoke = got.as?.revocation_endpoint;
     if (typeof revoke === "string") {

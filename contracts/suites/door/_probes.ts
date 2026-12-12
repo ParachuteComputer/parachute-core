@@ -140,6 +140,48 @@ async function nip98ListTools(url: string, secretKey: string): Promise<string[] 
   return json.result.tools.map((t: { name: string }) => t.name);
 }
 
+/** Register a throwaway public client at the door's registration endpoint: its client_id, or null if refused. */
+async function registerProbeClient(as: { registration_endpoint: string }): Promise<string | null> {
+  const reg = await safeFetch(as.registration_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: `Door probe ${randomBytes(3).toString("hex")}`,
+      redirect_uris: [PROBE_REDIRECT],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    }),
+  });
+  if (reg.status !== 200 && reg.status !== 201) {
+    refusedOrThrow("POST to the registration endpoint", reg.status);
+    return null;
+  }
+  const regBody: any = await reg.json();
+  if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+  return regBody.client_id;
+}
+
+/** Exchange a probe's code and revoke what it gave; best effort, as the probe's own answer is already known. */
+async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoint?: string }, clientId: string, code: string, verifier: string, resource: string): Promise<void> {
+  if (typeof as.token_endpoint !== "string") return;
+  const tok = await safeFetch(as.token_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: PROBE_REDIRECT, code_verifier: verifier, resource }),
+  }).catch(() => null);
+  const j: any = await tok?.json().catch(() => ({}));
+  if (typeof as.revocation_endpoint !== "string") return;
+  for (const [token, hint] of [[j?.refresh_token, "refresh_token"], [j?.access_token, "access_token"]] as const) {
+    if (typeof token !== "string") continue;
+    await safeFetch(as.revocation_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token, token_type_hint: hint, client_id: clientId }),
+    }).catch(() => {});
+  }
+}
+
 async function revokeProbeKey(d: Door, accountBearer: string, name: string): Promise<void> {
   await safeFetch(`${d.issuer}/account/keys/${enc(name)}`, {
     method: "DELETE",
@@ -270,28 +312,14 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     }
     const as: any = await disc.json();
     if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
-    const reg = await safeFetch(as.registration_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        client_name: `Door probe ${randomBytes(3).toString("hex")}`,
-        redirect_uris: [PROBE_REDIRECT],
-        token_endpoint_auth_method: "none",
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-      }),
-    });
-    if (reg.status !== 200 && reg.status !== 201) {
-      refusedOrThrow("POST to the registration endpoint", reg.status);
-      return false;
-    }
-    const regBody: any = await reg.json();
-    if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+    const clientId = await registerProbeClient(as);
+    if (!clientId) return false;
+    const verifier = randomBytes(32).toString("base64url");
     const params = {
-      client_id: regBody.client_id,
+      client_id: clientId,
       redirect_uri: PROBE_REDIRECT,
       response_type: "code",
-      code_challenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       code_challenge_method: "S256",
       scope: "account:vaults",
       state: randomBytes(6).toString("hex"),
@@ -326,7 +354,11 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     const error = back.searchParams.get("error");
     if (error === "access_denied" || error === "invalid_scope") return false;
     if (error) throw new Error(`probe: the account door's consent sent the app back with error=${error}`);
-    return back.searchParams.has("code");
+    const code = back.searchParams.get("code");
+    if (!code) return false;
+    // Approved: take the grant back, so a probe leaves no app holding the whole account.
+    await revokeProbeGrant(as, clientId, code, verifier, d.accountMcp);
+    return true;
   },
 
   /** Discovery names an authorization endpoint and the consent page renders for a signed-in browser session. */
@@ -340,26 +372,11 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     }
     const as: any = await disc.json();
     if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
-    const reg = await safeFetch(as.registration_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        client_name: `Door probe ${randomBytes(3).toString("hex")}`,
-        redirect_uris: [PROBE_REDIRECT],
-        token_endpoint_auth_method: "none",
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-      }),
-    });
-    if (reg.status !== 200 && reg.status !== 201) {
-      refusedOrThrow("POST to the registration endpoint", reg.status);
-      return false;
-    }
-    const regBody: any = await reg.json();
-    if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+    const clientId = await registerProbeClient(as);
+    if (!clientId) return false;
     const verifier = randomBytes(32).toString("base64url");
     const params = new URLSearchParams({
-      client_id: regBody.client_id,
+      client_id: clientId,
       redirect_uri: PROBE_REDIRECT,
       response_type: "code",
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
