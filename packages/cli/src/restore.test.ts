@@ -281,17 +281,42 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand([h.snapshot, "--yes"], h.home, {}, o, e));
     expect(r.code).toBe(1);
     expect(existsSync(join(h.base, "planted"))).toBe(false);
-    // One vault: a path inside the snapshot's home/ (so verify passes it) that leaves the vault's folder is refused
-    // when it would be written.
+    // One vault: a path inside the snapshot's home/ that leaves the vault's folder. verify refuses it as restore does
+    // (T-700 P1-3: before, verify passed it and only the restore refused it).
     delete manifest.files["../planted"];
     writeFileSync(join(h.dir, "snapshots", h.snapshot, "home", "x"), "payload");
     manifest.files["vault/data/notes/../../../x"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
     writeFileSync(m, JSON.stringify(manifest));
+    const v2 = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(v2.code).toBe(1);
+    expect(JSON.parse(v2.out).problems).toContainEqual({ path: "vault/data/notes/../../../x", problem: expect.stringContaining("leaves") });
     const one = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-x"], h.home, {}, o, e));
     expect(one.code).toBe(1);
     expect(one.err).toContain("leaves");
     expect(existsSync(join(h.home, "x"))).toBe(false);
     expect(existsSync(join(h.home, "vault", "data", "notes-x"))).toBe(false);
+  }, 60_000);
+
+  test("an attachment whose place would leave the vault's assets folder: verify refuses it, as restore does (T-700 P1-3)", () => {
+    const h = makeHome();
+    const m = join(h.dir, "snapshots", h.snapshot, "manifest.json");
+    const manifest = JSON.parse(readFileSync(m, "utf8"));
+    const good = manifest.vaults.notes.attachments["2026-12-01/photo.png"];
+    manifest.vaults.notes.attachments["../../../../escaped.png"] = good; // its copy in files/ is real and checks out
+    writeFileSync(m, JSON.stringify(manifest));
+    const v = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(v.code).toBe(1);
+    expect(JSON.parse(v.out).problems).toContainEqual({ path: "notes/../../../../escaped.png", problem: expect.stringContaining("leaves the vault's assets folder") });
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-y"], h.home, {}, o, e));
+    expect(r.code).toBe(1);
+    expect(existsSync(join(h.home, "vault", "data", "notes-y"))).toBe(false);
+    // A vault named by a path, in the vaults block: refused too.
+    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
+    manifest.vaults[".."] = { attachments: {}, released: 0, missing: [] };
+    writeFileSync(m, JSON.stringify(manifest));
+    const n = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(n.code).toBe(1);
+    expect(JSON.parse(n.out).problems).toContainEqual({ path: "vaults...", problem: expect.stringContaining("is a path, not a name") });
   }, 60_000);
 
   test("vault.yaml under a new name: the text kept but the name and api_keys; checked by the vault's own reader", () => {

@@ -197,18 +197,53 @@ function integrity(path: string): string | null {
   }
 }
 
+/** A vault's folder name as a manifest may give it: one plain name, never a path. */
+const plainName = (v: string) => v !== "" && v !== "." && v !== ".." && !/[/\\\0]/.test(v);
+
+/**
+ * A path as the backup writes one: relative, `/` between parts, no empty, `.` or `..` part. Any other spelling could
+ * lead out of the folder it is read against (the home, a vault's folder, its assets, files/), so it is refused.
+ */
+const canonical = (rel: unknown): boolean =>
+  typeof rel === "string" && rel !== "" && !/[\\\0]/.test(rel) && rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
+
+/**
+ * Every path in a manifest a restore would refuse to follow (T-700 P1-3), read once over the whole manifest, so
+ * `backup verify` refuses what `restore` does (and restore runs it first, through verifySnapshot): a file whose path
+ * could leave the home or its vault's folder, a vault named by a path, an attachment's copy that could leave files/
+ * or its place that could leave the vault's assets folder. The restore checks each path again where it writes it.
+ */
+export function manifestPathProblems(manifest: Manifest | OldManifest): Problem[] {
+  const out: Problem[] = [];
+  const leaves = (rel: unknown) => !canonical(rel);
+  for (const rel of Object.keys(manifest.files)) {
+    if (leaves(rel)) out.push({ path: rel, problem: "its path leaves the snapshot's home/: refused" });
+    const v = /^(?:vault\/data|vaults|vault\/vaults)\/([^/]+)\//.exec(rel)?.[1];
+    if (v !== undefined && !plainName(v)) out.push({ path: rel, problem: `the vault name ${JSON.stringify(v)} is a path, not a name: refused` });
+  }
+  if ((manifest as Manifest).version === 2) {
+    for (const [vault, entry] of Object.entries((manifest as Manifest).vaults ?? {})) {
+      if (!plainName(vault)) out.push({ path: `vaults.${vault}`, problem: `the vault name ${JSON.stringify(vault)} is a path, not a name: refused` });
+      for (const [path, a] of Object.entries(entry?.attachments ?? {})) {
+        if (leaves(path)) out.push({ path: `${vault}/${path}`, problem: "the attachment's place leaves the vault's assets folder: refused" });
+        if (leaves(a?.file)) out.push({ path: `files/${a?.file}`, problem: `its place leaves files/ (${vault}/${path}): refused` });
+      }
+    }
+  }
+  return out;
+}
+
 /** Check one snapshot: `only` limits it to the files under one prefix and one vault's attachments. */
 export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: string }): Verified {
   const out: Verified = { snapshot: snap.name, ok: true, files: 0, databases: 0, attachments: 0, attachments_backed_up: snap.v2, problems: [] };
   const problem = (path: string, why: string) => out.problems.push({ path, problem: why });
+  // Every path first, over the whole manifest: one that leads out of its folder makes the whole snapshot untrusted.
+  out.problems.push(...manifestPathProblems(snap.manifest));
   for (const [rel, hash] of Object.entries(snap.manifest.files)) {
     if (only && !rel.startsWith(only.prefix)) continue;
     out.files++;
     const at = confineAssetPath(join(snap.path, "home"), rel);
-    if (!at) {
-      problem(rel, "its path leaves the snapshot's home/: refused");
-      continue;
-    }
+    if (!at) continue; // named above
     if (!existsSync(at)) {
       problem(rel, "missing");
       continue;
@@ -227,11 +262,12 @@ export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: s
       for (const [path, a] of Object.entries(entry.attachments ?? {})) {
         out.attachments++;
         const shown = `files/${a.file}`;
-        const at = snap.dir ? confineAssetPath(join(snap.dir, "files"), a.file) : null;
-        if (!at) {
-          problem(shown, snap.dir ? "its place leaves files/" : `the snapshot is not in a backup folder's snapshots/, so its files/ can't be found (${vault}/${path})`);
+        if (!snap.dir) {
+          problem(shown, `the snapshot is not in a backup folder's snapshots/, so its files/ can't be found (${vault}/${path})`);
           continue;
         }
+        const at = confineAssetPath(join(snap.dir, "files"), a.file);
+        if (!at) continue; // named above
         if (!existsSync(at)) problem(shown, `missing (${vault}/${path})`);
         else if (sha256File(at) !== a.sha256) problem(shown, `its sha256 doesn't match the manifest (${vault}/${path}: changed or corrupted)`);
       }
