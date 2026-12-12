@@ -17,6 +17,7 @@
 
 import { NOTE_TOOL_NAMES } from "../core/src/mcp-records.ts";
 import { callableTool, listedTools, recordErrorData, type McpCaller } from "../core/src/mcp-surface.ts";
+import { tagScopedToolRefusal } from "../core/src/mcp-scope.ts";
 import { toolAnnotations } from "../core/src/mcp-annotations.ts";
 import { mcpCallResult } from "../core/src/mcp-result.ts";
 import { internalRefusal, refusalOfError, refusalResult, unknownToolRefusal, type McpRefusal } from "../core/src/mcp-refusal.ts";
@@ -241,7 +242,14 @@ export function toolSurface(
     // doesn't exist, so nothing leaks. An old name 1.0 removes is unlisted but still callable.
     const tool = callable(name)
       ?? (name.startsWith(OPEN_PREFIX) ? (await approved()).map((a) => openTool(a, vaultName)).find((t) => t.name === name) : undefined);
-    if (!tool) return refusalResult(unknownToolRefusal(name, listed));
+    if (!tool) {
+      // A tool this key's level has but its tag scope doesn't cover is refused as tag scope, as manage-types'
+      // whole-vault actions are; the same key without the scope sees it listed, so naming the reason leaks nothing.
+      if (tagScoped && callableTool(mcpTools, { ...caller, tagScoped: false }, name)) {
+        return refusalResult(refusalOfError(tagScopedToolRefusal(name, auth.scoped_tags ?? []))!);
+      }
+      return refusalResult(unknownToolRefusal(name, listed));
+    }
     try {
       // `resultContent`, when a tool defines it, decides the content blocks (read-attachment's image, the note
       // aliases' nudge); mcpCallResult adds `structuredContent` where a client needs it (T-456), and answers a

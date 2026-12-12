@@ -3309,8 +3309,9 @@ describe("account MCP — the old names (T-700 K-8)", () => {
       const fetchImpl = (input: string | URL | Request, init?: RequestInit) =>
         routeVaultMcp(input, init, { onRequest: ({ rpc }) => methods.push(rpc.method ?? "") });
       const res = await handleAccountMcp(bearerReq(token, rpc("tools/call", { name: "prune-schema", arguments: {} })), mcpDeps(h, { fetchImpl }));
-      const body = (await res.json()) as { result?: { structuredContent?: { error_type?: string } } };
+      const body = (await res.json()) as { result?: { structuredContent?: { error_type?: string; message?: string } } };
       expect(body.result?.structuredContent?.error_type).toBe("unknown_tool");
+      expect(body.result?.structuredContent?.message).toContain("name the vault"); // the tool exists with `vault`
       expect(methods).not.toContain("tools/call");
     } finally {
       h.cleanup();
@@ -3346,4 +3347,23 @@ describe("account MCP — the old names (T-700 K-8)", () => {
       }
     });
   }
+
+  test("a key whose permissions name no narrowing (null) is not refused", async () => {
+    const h = await makeHarness();
+    try {
+      const minted = await signAccessToken(h.db, {
+        sub: h.ownerId,
+        scopes: ["account:self:vaults:personal:admin"],
+        audience: "account",
+        clientId: "parachute-hub-spa",
+        issuer: ISSUER,
+        ttlSeconds: 600,
+        extraClaims: { permissions: { scoped_tags: null, skills_pin: null, grant: null } },
+      });
+      const res = await handleAccountMcp(bearerReq(minted.token, rpc("tools/call", { name: "list-vaults", arguments: {} })), mcpDeps(h, { fetchImpl: (input, init) => routeVaultMcp(input, init) }));
+      expect(res.status).toBe(200);
+    } finally {
+      h.cleanup();
+    }
+  });
 });

@@ -244,7 +244,7 @@ async function authenticateBearer(
   // without one (account-mcp-backend.ts), so a narrowed key would come out wider than it went in. No key the hub
   // mints for this door carries one; a key that does is refused here, never widened.
   const permissions = (validated.payload as { permissions?: unknown }).permissions;
-  if (permissions && typeof permissions === "object" && ["scoped_tags", "skills_pin", "grant"].some((k) => k in permissions)) {
+  if (permissions && typeof permissions === "object" && ["scoped_tags", "skills_pin", "grant"].some((k) => (permissions as Record<string, unknown>)[k] != null)) {
     throw new AdminAuthError(403, "a key narrowed to tags, a skills pin or a grant can't use the account door: connect it to its vault");
   }
   const scopeClaim = (validated.payload as { scope?: unknown }).scope;
@@ -353,7 +353,14 @@ async function callTool(
   const forVault = vaultTools.some((t) => t.name === name)
     || (vaultTools.length > 0 && !HUB_NATIVE_TOOL_NAMES.has(name)
       && (FAN_OUT_TOOLS.has(name) || (typeof args.vault === "string" && args.vault.length > 0)));
-  if (!forVault) return result(id, refusalResult(unknownToolRefusal(name)));
+  if (!forVault) {
+    // An old vault name (create-note, find-path) is unlisted here but still works with `vault`; say so rather than
+    // leave a bare "unknown" for a tool that exists.
+    const noVault = vaultTools.length > 0 && !HUB_NATIVE_TOOL_NAMES.has(name) && !(typeof args.vault === "string" && args.vault.length > 0);
+    return result(id, refusalResult(noVault
+      ? refusal("unknown_tool", `Unknown tool: ${name}. If it is a vault tool, name the vault in \`vault\`; tools/list names this connection's tools.`, { tool: name })
+      : unknownToolRefusal(name)));
+  }
   try {
     const out = await callVaultModuleTool(name, args, ctx);
     if (FAN_OUT_TOOLS.has(name)) {

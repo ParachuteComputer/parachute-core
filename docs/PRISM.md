@@ -177,7 +177,7 @@ on it unchanged (46 pass, 0 fail, on the tarball and the npm install). What chan
   `revoke-token`, `version --json`, `parachute-vault create`) is unchanged. The new front door (`parachute help`,
   `setup --embedded`, `keys new`) maps onto the same code. On an embedded home the old names print no deprecation
   line and nothing is counted. `parachute changes --json` lists every old name and what replaced it.
-- **MCP: 11 tools, with the old names listed as aliases.** An admin key sees all 11, a write key 9 and a read key
+- **MCP: 11 tools, with seven old names listed as aliases** (the ones Prism's allowlists name; since T-700 K-8 every other old name is callable but unlisted). An admin key sees all 11, a write key 9 and a read key
   6. "Record" is the noun (Aaron, 11-07): `query-notes`, `create-note`, `update-note`, `delete-note` and `list-tags`
   become `query-records`, `create-record`, `update-record`, `delete-record` and `list-types`, which speak `body`
   (was `content`), `fields` (was `metadata`), `records` for a batch and `{id}` for an anchor, and give `tags` as

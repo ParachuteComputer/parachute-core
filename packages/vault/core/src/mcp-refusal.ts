@@ -162,7 +162,7 @@ export function refusalOfError(err: unknown): McpRefusal | null {
 const LEVEL_WORDS: Record<"read" | "write" | "admin", string> = {
   read: "This connection can read; tools that write or need admin aren't listed for it.",
   write: "This connection can read and write; tools that need admin aren't listed for it.",
-  admin: "tools/list names every tool this connection has.",
+  admin: "tools/list names this connection's tools (old names it still answers are left off the list).",
 };
 
 /**

@@ -11,7 +11,7 @@ the wire-level detail.
 - **A tag-scoped key reaches only the MCP tools the engine narrows for it (deny by default).** The tag-scope wrappers
   moved from the box into the engine (`packages/vault/core/src/mcp-scope.ts`), so Parachute Cloud can share them. Each
   tool a tag-scoped key may call is named there with how it is narrowed; any other tool, including one added later, is
-  neither listed nor callable for such a key, and refuses with `tag_scope_violation` if reached. Every tool such a key
+  neither listed nor run for such a key: a call to it answers `tag_scope_violation` (a tool above the key's level is still `unknown_tool`). Every tool such a key
   reached on a box before, and what it reaches now:
   - unchanged, narrowed by a wrapper: `query-records`/`query-notes`, `create-record`/`create-note`,
     `update-record`/`update-note`, `delete-record`/`delete-note`, `list-types`/`list-tags`, `find-path`
@@ -28,7 +28,7 @@ the wire-level detail.
   - already refused, still refused: `update-vault`, `manage-types {action: "migrate"}` and
     `{action: "merge", kind: "relationship"}`.
   A key with only a skills pin is not held to this set.
-- **The old tool names leave `tools/list`, and keep working until 1.0.** `find-path`, `update-tag`, `rename-tag`,
+- **The old tool names leave `tools/list`, and keep working until 1.0.** `update-tag`, `rename-tag`,
   `merge-tags`, `delete-tag`, `prune-schema`, `request-attachment-upload` and `manage-token` are no longer listed;
   each still answers a call with its `deprecation` note, and its use is still counted. The seven old names Prism's
   agent allowlists name (`query-notes`, `create-note`, `update-note`, `delete-note`, `list-tags`, `find-path`,
@@ -37,7 +37,8 @@ the wire-level detail.
 - **The account door keeps no list of its own.** It passes on the vault's list, less any tool the vault marks
   `Deprecated`, and sends a call naming a vault to that vault, which runs it or refuses it at the key's level there
   (an old name, or `add-attachment`, which it doesn't list). A key carrying a tag scope, a skills pin or a grant is
-  refused at the account door (its hop to a vault would carry none).
+  refused at the account door (its hop to a vault would carry none). A vault tool called there without `vault` is
+  told to name one.
 - **The account brief says "Each vault is a separate space with its own set of people"**, not "a notebook".
 
 ## Unreleased: a lost vault.db is never made again empty, nor pruned out of the backups (T-700 P0/P1; no schema change) [#PR]

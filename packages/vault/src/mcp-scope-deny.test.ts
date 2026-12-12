@@ -84,7 +84,7 @@ describe("a tag-scoped key: deny by default (T-700 K-8)", () => {
     test(`${name} ${JSON.stringify(args)} is refused`, async () => {
       const r = await call(scopedAdmin(), name, args);
       expect(r.isError).toBe(true);
-      expect(["unknown_tool", "tag_scope_violation", "insufficient_scope"]).toContain(r.structuredContent.error_type);
+      expect(["tag_scope_violation", "insufficient_scope"]).toContain(r.structuredContent.error_type); // a scope reason by either name, never a bare "unknown"
       // The same call from an unscoped admin isn't refused for its scope (the control: the refusal is the scope's).
       const control = await call(scopedAdmin(null), name, args);
       expect(["unknown_tool", "tag_scope_violation"]).not.toContain(control.structuredContent?.error_type);

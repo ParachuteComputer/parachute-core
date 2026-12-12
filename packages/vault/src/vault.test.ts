@@ -8292,7 +8292,7 @@ describe("stateless MCP transport", async () => {
     const body = await res.json() as any;
     expect(body.error).toBeUndefined();
     expect(body.result.isError).toBe(true);
-    expect(body.result.structuredContent.error_type).toBe("unknown_tool");
+    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation") // K-8: the reason is named (an unscoped admin has the tool);
     expect(readVaultConfig(vaultName)?.description).toBe("original");
 
     // Defense-in-depth: invoking the tool directly bypasses mcp-http's visibleTools filter and still refuses.
@@ -8724,7 +8724,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names.length).toBe(21); // 14 tools + the 7 old names Prism lists (T-700 K-8)
   });
 
-  test("legacy-derived full token sees all 28 (back-compat)", async () => {
+  test("legacy-derived full token sees all 21 (back-compat)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
