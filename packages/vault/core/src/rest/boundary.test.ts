@@ -211,11 +211,22 @@ export function auditSourceImports(
   return violations;
 }
 
-/** Node/Bun globals that exist on the box but not on workerd (comments stripped; string contents still scanned). */
-const HOST_GLOBALS = [/\bBuffer\b/, /\bBun\./, /\bprocess\./, /\b__dirname\b/, /\brequire\s*\(/];
+/**
+ * Node/Bun globals that exist on the box but not on workerd. Matched as bare identifiers (not `x.process`) in
+ * source with comments removed and string/template contents blanked, so prose like "Buffer too large" passes.
+ */
+const HOST_GLOBALS = [
+  /(?<![.\w$])(?:Buffer|Bun|process|global|__dirname|__filename|setImmediate)(?![\w$])/,
+  /(?<![.\w$])require\s*\(/,
+  /\bimport\.meta\.(?:dir|dirname|file|filename|path|require|main)\b/,
+];
+
+function blankStrings(code: string): string {
+  return code.replace(/'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/g, (m) => m[0]! + m[0]!);
+}
 
 export function auditSourceGlobals(filePath: string, source: string): BoundaryViolation[] {
-  const clean = stripComments(source);
+  const clean = blankStrings(stripComments(source));
   return HOST_GLOBALS.filter((re) => re.test(clean)).map((re) => ({
     file: relative(CORE_SRC_DIR, filePath),
     specifier: re.source,
@@ -270,6 +281,16 @@ describe("core/src/rest/ import boundary (workerd safety)", () => {
 
     expect(auditSourceGlobals(fakeFile, `const n = Buffer.byteLength(s, "utf8");`).length).toBe(1);
     expect(auditSourceGlobals(fakeFile, `const v = process.env.X;`).length).toBe(1);
-    expect(auditSourceGlobals(fakeFile, `// Buffer.byteLength used to be here\nconst n = 1;`)).toEqual([]);
+    for (const bad of [`const { env } = process;`, `Bun["file"](p);`, `const d = import.meta.dir;`, `setImmediate(f);`]) {
+      expect(auditSourceGlobals(fakeFile, bad).length, bad).toBe(1);
+    }
+    for (const ok of [
+      `// Buffer.byteLength used to be here\nconst n = 1;`,
+      `throw new Error("Buffer too large for process.");`,
+      `const k = opts.process.kind;`,
+      `const t = \`run process now\`;`,
+    ]) {
+      expect(auditSourceGlobals(fakeFile, ok), ok).toEqual([]);
+    }
   });
 });
