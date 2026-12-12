@@ -596,9 +596,10 @@ describe("gap 6: changing a tag that a key's scope names is refused without forc
   test("a scoped admin can't put its tag under a tag outside its scope", async () => {
     // A pass an older hub minted (0.9.1 refuses to mint one, gap 4).
     // Schema 34: only a type has parents, so the scoped admin's own name here is a type under its tag.
+    // Scope the pass to ITS_TYPE itself so PUT /types/:ITS_TYPE passes the target-tag gate and exercises the parent_names guard.
     const ITS_TYPE = `${MINE}/kind`;
     expect((await op.put(`/types/${enc(ITS_TYPE)}`, { fields: { k: { type: "string" } } })).status).toBe(200);
-    const admin = rest(s.vaultViaHub, await scopedAdmin([MINE]));
+    const admin = rest(s.vaultViaHub, await scopedAdmin([ITS_TYPE]));
     const r = await admin.put(`/types/${enc(ITS_TYPE)}?force=true`, { parent_names: [OTHER] });
     must(r.status === 403 || r.status === 404, `a scoped admin named a parent outside its scope (status ${r.status}): ${JSON.stringify(r.body).slice(0, 200)}`);
     expect(JSON.stringify((await op.get(`/types/${enc(ITS_TYPE)}`)).body?.parent_names ?? null)).not.toContain(OTHER);

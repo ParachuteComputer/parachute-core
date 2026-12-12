@@ -91,24 +91,25 @@ for (const m of chosen) {
     const cand = join(dir, "candidate");
     // The change goes into the copied workspace, never this checkout: patches and paths are relative to the
     // package (packages/vault or packages/hub), as they were to today's repos.
+    const file = m.candidateFile ?? m.file;
     const apply = async (lib: string) => {
       const pkg = join(lib, "packages", which);
-      if (m.file?.startsWith("packages/")) throw new Error(`${m.name}: ${which}/${m.file} is built at install (the snapshot is installed once)`);
+      if (file?.startsWith("packages/")) throw new Error(`${m.name}: ${which}/${file} is built at install (the snapshot is installed once)`);
       if (m.patch) {
         const ap = await run(["git", "apply", join(import.meta.dir, m.patch)], { cwd: pkg });
         if (ap.code !== 0) throw new Error(`${m.name}: git apply ${m.patch} failed: ${ap.out}`);
       } else {
-        const path = join(pkg, m.file!);
+        const path = join(pkg, file!);
         const src = readFileSync(path, "utf8");
         const hits = src.split(m.find!).length - 1;
-        if (hits !== 1) throw new Error(`${m.name}: expected the target text once in packages/${which}/${m.file}, found ${hits}`);
+        if (hits !== 1) throw new Error(`${m.name}: expected the target text once in packages/${which}/${file}, found ${hits}`);
         writeFileSync(path, src.replace(m.find!, m.replace!));
       }
     };
     const pkgRel = (f: string) => `packages/${which}/${f}`;
     const touches = m.patch
       ? [...readFileSync(join(import.meta.dir, m.patch), "utf8").matchAll(/^(?:---|\+\+\+) [^/\s]+\/(\S+)/gm)].map((x) => pkgRel(x[1]!))
-      : [pkgRel(m.file!)];
+      : [pkgRel(file!)];
     if (touches.length === 0) throw new Error(`${m.name}: ${m.patch} names no file`);
     const edit = { label: `${m.kind} ${m.name}`, apply };
     const pm = m.processModel ? { processModel: m.processModel } : {};
