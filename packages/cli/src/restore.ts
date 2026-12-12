@@ -202,11 +202,12 @@ function integrity(path: string): string | null {
 const plainName = (v: string) => v !== "" && v !== "." && v !== ".." && !/[/\\\0]/.test(v);
 
 /**
- * A path as the backup writes one: relative, `/` between parts, no empty, `.` or `..` part. Any other spelling could
- * lead out of the folder it is read against (the home, a vault's folder, its assets, files/), so it is refused.
+ * A path as the backup writes one: relative, `/` between parts, no empty, `.` or `..` part, no NUL. Any other spelling
+ * could lead out of the folder it is read against (the home, a vault's folder, its assets, files/), so it is refused.
+ * A backslash is an ordinary character in a file name here, as the backup keeps it.
  */
 const canonical = (rel: unknown): boolean =>
-  typeof rel === "string" && rel !== "" && !/[\\\0]/.test(rel) && rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
+  typeof rel === "string" && rel !== "" && !rel.includes("\0") && rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
 
 /**
  * Every path in a manifest a restore would refuse to follow (T-700 P1-3), read once over the whole manifest, so
@@ -854,9 +855,15 @@ export function untar(file: string, dest: string): number {
       // The header's own checksum (the sum of its bytes, the checksum field read as spaces): a file that isn't a tar
       // archive, or a damaged one, is refused as that, never read as entries (T-700 P1-5).
       const stated = Number.parseInt(str(block, 148, 8).trim(), 8);
+      // POSIX: the unsigned sum, or the signed one some older writers made (they differ on bytes >= 0x80).
       let sum = 0;
-      for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 0x20 : block[i]!;
-      if (!Number.isFinite(stated) || stated !== sum) throw new RestoreError(EXIT.failed, `${file} is not a tar archive (or it is damaged); nothing was changed`);
+      let signed = 0;
+      for (let i = 0; i < 512; i++) {
+        const b = i >= 148 && i < 156 ? 0x20 : block[i]!;
+        sum += b;
+        signed += b >= 0x80 ? b - 0x100 : b;
+      }
+      if (!Number.isFinite(stated) || (stated !== sum && stated !== signed)) throw new RestoreError(EXIT.failed, `${file} is not a tar archive (or it is damaged); nothing was changed`);
       const size = Number.parseInt(str(block, 124, 12).trim() || "0", 8);
       const type = String.fromCharCode(block[156] || 0x30);
       const body = () => {

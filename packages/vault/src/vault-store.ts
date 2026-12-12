@@ -154,16 +154,20 @@ export class VaultBeingMadeError extends Error {
 export class VaultDataMissingError extends Error {
   readonly error_type = "vault_data_missing";
   readonly status = 503;
+  /** The file, absolute: for the server's log, never an HTTP answer. */
   readonly path: string;
+  /** The file relative to the home (`vault/data/<name>/vault.db`): what an answer names. */
+  readonly missing: string;
   constructor(readonly vault: string) {
-    const path = vaultDbPath(vault);
+    const missing = `vault/data/${vault}/vault.db`;
     super(
-      `vault "${vault}" is registered but its database ${path} is missing; nothing was created in its place. ` +
+      `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
         `Check the backups (\`parachute backup verify\`), then restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` ` +
         `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute.`,
     );
     this.name = "VaultDataMissingError";
-    this.path = path;
+    this.path = vaultDbPath(vault);
+    this.missing = missing;
   }
 }
 
@@ -187,7 +191,8 @@ export function vaultUnavailableResponse(err: unknown, headers: Record<string, s
     );
   }
   if (err instanceof VaultDataMissingError) {
-    return Response.json({ error_type: err.error_type, message: err.message, vault: err.vault, missing: err.path }, { status: err.status, headers });
+    // The home's own layout only, never its absolute path: the check runs before a caller is authenticated.
+    return Response.json({ error_type: err.error_type, message: err.message, vault: err.vault, missing: err.missing }, { status: err.status, headers });
   }
   return null;
 }

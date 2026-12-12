@@ -310,6 +310,13 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-y"], h.home, {}, o, e));
     expect(r.code).toBe(1);
     expect(existsSync(join(h.home, "vault", "data", "notes-y"))).toBe(false);
+    // A backslash is an ordinary character in a file name: a place holding one is no fault.
+    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
+    manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"] = good;
+    writeFileSync(m, JSON.stringify(manifest));
+    const bs = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
+    expect(bs.code, bs.out).toBe(0);
+    delete manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"];
     // A vault named by a path, in the vaults block: refused too.
     delete manifest.vaults.notes.attachments["../../../../escaped.png"];
     manifest.vaults[".."] = { attachments: {}, released: 0, missing: [] };

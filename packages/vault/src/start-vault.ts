@@ -581,7 +581,10 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // A registered vault whose vault.db is gone (T-700 P0-1) is the exception: it is never made again empty. The
     // others start; it is served as 503 vault_data_missing, and `parachute status` and `doctor` name it.
     const dataMissing = new Set(listVaults().filter(vaultDataMissing));
-    for (const vaultName of dataMissing) console.error(`[vault] ERROR: ${new VaultDataMissingError(vaultName).message}`);
+    for (const vaultName of dataMissing) {
+      const e = new VaultDataMissingError(vaultName);
+      console.error(`[vault] ERROR: ${e.message} (${e.path})`);
+    }
     const openVaults = () => listVaults().filter((n) => !dataMissing.has(n));
     for (const vaultName of openVaults()) {
       try {
@@ -734,6 +737,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
         const id = present.has(name) ? vaultIdentity(name) : null;
         if (present.has(name) && (id === null || known.get(name) === null || id === known.get(name))) {
           if (known.get(name) === null && id !== null) known.set(name, id);
+          // Its vault.db missing at boot and put back since: set it up as boot would have (triggers, mirror).
+          if (id !== null && dataMissing.delete(name)) void bootNewVault(name, startMirrorFor, () => known.has(name));
           continue;
         }
         known.delete(name);

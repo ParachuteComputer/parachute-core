@@ -615,7 +615,8 @@ async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<Statu
         db,
         issuer: statusOperatorTokenIssuer(configDir),
         configDir,
-        ...(sup.baseUrl !== undefined ? { baseUrl: sup.baseUrl } : {}),
+        // The hub where it was found (T-700 P1-2), not 1939 by default.
+        baseUrl: sup.baseUrl ?? `http://127.0.0.1:${port}`,
       });
     } catch (err) {
       if (err instanceof NoOperatorTokenError) {

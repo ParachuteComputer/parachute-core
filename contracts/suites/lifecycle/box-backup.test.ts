@@ -310,7 +310,8 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
       const notes = await s.ask(`${origin}/vault/${name}/api/notes`, operator);
       expect(notes.status, JSON.stringify(notes.body)).toBe(503); // not 200 []
-      expect(notes.body).toMatchObject({ error_type: "vault_data_missing", vault: name, missing: join(h, "vault", "data", name, "vault.db") });
+      expect(notes.body).toMatchObject({ error_type: "vault_data_missing", vault: name, missing: `vault/data/${name}/vault.db` });
+      expect(JSON.stringify(notes.body)).not.toContain(h); // never the home's absolute path
       expect(notes.body.message).toContain("parachute backup verify");
       expect(notes.body.message).toContain(`parachute restore <snapshot> --vault ${name} --as ${name}-recovered`);
       expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(false); // nothing made in its place

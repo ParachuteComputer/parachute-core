@@ -2774,6 +2774,14 @@ async function cmdImport(args: string[]) {
     const { getVaultStore } = await import("./vault-store.ts");
     const { assetsDir } = await import("./routes.ts");
 
+    // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
+    const { readExportFormat } = await import("../core/src/portable-md.ts");
+    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) {
+      console.error(`error: ${fmt.problem} Nothing was imported.`);
+      process.exit(1);
+    }
+
     if (blowAway && !assumeYes && !dryRun) {
       // Confirm-prompt the destructive action. Default NO — every other
       // destructive confirm in this CLI (uninstall's wipe, 2FA
@@ -2789,15 +2797,13 @@ async function cmdImport(args: string[]) {
       }
     }
 
-    // The export's format first, before the vault is opened or anything is read (T-700 P1-5).
-    const { readExportFormat } = await import("../core/src/portable-md.ts");
-    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
-    if ("problem" in fmt) {
-      console.error(`error: ${fmt.problem} Nothing was imported.`);
+    let store: ReturnType<typeof getVaultStore>;
+    try {
+      store = getVaultStore(vaultName);
+    } catch (err) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`); // a vault whose data is missing, in words
       process.exit(1);
     }
-
-    const store = getVaultStore(vaultName);
     console.log(
       `Importing portable-md export from ${fullPath} into vault "${vaultName}"` +
       `${blowAway ? " (BLOW-AWAY)" : ""}${dryRun ? " (dry-run)" : ""}`,
