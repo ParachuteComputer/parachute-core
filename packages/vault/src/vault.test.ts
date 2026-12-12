@@ -8292,7 +8292,7 @@ describe("stateless MCP transport", async () => {
     const body = await res.json() as any;
     expect(body.error).toBeUndefined();
     expect(body.result.isError).toBe(true);
-    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation") // K-8: the reason is named (an unscoped admin has the tool);
+    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation"); // K-8: the reason is named (an unscoped admin has the tool)
     expect(readVaultConfig(vaultName)?.description).toBe("original");
 
     // Defense-in-depth: invoking the tool directly bypasses mcp-http's visibleTools filter and still refuses.
