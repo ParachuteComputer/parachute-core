@@ -1013,8 +1013,8 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
 
 /**
  * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So are,
- * for each vault the newest lost (lossSince), the newest earlier snapshot showing the loss and the one holding most of
- * its records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
+ * for each vault the newest lost (lossSince), the newest earlier snapshot holding it and the one holding most of its
+ * records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
  */
 export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION, held: Held[] = []): number {
   const all = listSnapshots(dir);
@@ -1027,8 +1027,8 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     return m?.version === 2 && !m.unreadable?.length;
   });
   if (complete) keep.add(complete);
-  // For each lost vault, two copies at most: the newest earlier snapshot that shows the loss (the latest work) and the
-  // one holding most of its records (a vault lost over several backups, 100 then 40 then 0, keeps the 100 too).
+  // For each lost vault, two copies at most: the newest earlier snapshot holding it (the latest work, even when that
+  // one shows part of the loss) and the one holding most of its records (100 then 40 then 0 keeps the 100 too).
   const newest = all[all.length - 1];
   if (newest) {
     const newestAt = snapshotDate(newest)!.getTime();
@@ -1049,13 +1049,11 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
         if (!lastSeen.has(v)) (lastSeen.set(v, name), foundGone.set(v, later));
       }
       for (const [v, n] of r?.counts ?? []) {
+        if (!latest.has(v)) latest.set(v, name);
         const f = fullest.get(v);
         if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
       }
-      for (const l of lossSince(dir, name, newest)) {
-        if (!latest.has(l.vault)) latest.set(l.vault, name);
-        if (!lost.has(l.vault)) lost.set(l.vault, { reason: l.reason, vanished: l.vanished });
-      }
+      for (const l of lossSince(dir, name, newest)) if (!lost.has(l.vault)) lost.set(l.vault, { reason: l.reason, vanished: l.vanished });
       later = name;
     }
     const whys = new Map<string, Set<string>>();
