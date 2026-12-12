@@ -602,6 +602,9 @@ function newVaultName(home: string, as: string | undefined): string {
   return v.name;
 }
 
+const TOP_LEVEL = /^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/; // a line that can follow the api_keys block
+const KEY_FIELD = /key_hash["']?\s*:|\?\s*["']?key_hash/; // a key's hash as a field, quoted or not, written or commented out
+
 /**
  * vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). The text is
  * kept as it is (comments, settings this release doesn't know) but for the name line and the api_keys block. Then the
@@ -611,9 +614,6 @@ function newVaultName(home: string, as: string | undefined): string {
  * Blank lines and comments inside the api_keys block go with it; those after its last item stay, unless they hold a
  * commented-out key (a `# key_hash:` line). Any key_hash field left in the result refuses the restore.
  */
-const TOP_LEVEL = /^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/; // a line that can follow the api_keys block
-const KEY_FIELD = /^[#\s-]*key_hash\s*:|[{,]\s*key_hash\s*:/m; // a key's hash, written or commented out
-
 export function renamedVaultYaml(raw: string, name: string, home?: string): string {
   const refuse = (why: string) =>
     new RestoreError(EXIT.failed, `the snapshot's vault.yaml is laid out in a way this restore can't rename safely (${why}); nothing was changed. Restore the whole home, or copy the vault folder from the snapshot by hand.`);
@@ -660,9 +660,9 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
   if (ats.length > 1) throw refuse("it has created_at twice");
   let hasAt = ats.length === 1;
   if (hasAt && !/^created_at:[ \t]*[^\s#]/.test(out[ats[0]!]!)) {
-    const next = out.slice(ats[0]! + 1).find((l) => !quiet(l));
+    const next = out.slice(ats[0]! + 1).find((l) => l.trim() && !l.trim().startsWith("#"));
     if (next !== undefined && indented(next)) throw refuse("its created_at runs over several lines");
-    out[ats[0]!] = stamp;
+    out[ats[0]!] = stamp + (/\s#.*$/.exec(out[ats[0]!]!)?.[0] ?? "");
     hasAt = false;
   }
   if (!hasAt && ats.length === 0) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);

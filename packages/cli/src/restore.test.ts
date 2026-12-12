@@ -340,6 +340,12 @@ describe("parachute restore", () => {
     // An empty created_at is stamped; one over several lines, twice, or one the vault can't read back, is refused.
     expect(renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toMatch(/^name: b\nother: 1\ncreated_at: "\d{4}-/);
     expect(() => renamedVaultYaml('name: a\ncreated_at:\nother: 1\ncreated_at: "x"\n', "b")).toThrow(/twice/);
+    expect(renamedVaultYaml("name: a\ncreated_at: # made\n  # note\nother: 1\n", "b")).toMatch(/^name: b\ncreated_at: "\d{4}-[^"]*" # made\n  # note\nother: 1\n$/);
+    // A key_hash field, quoted or commented out, never reaches the copy: refused, or dropped with the block.
+    expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - {id: k1,\n"key_hash": h}\nother: 1\n', "b")).toThrow(/a key would stay/);
+    for (const tail of ["#   'key_hash': x\n", "# ? key_hash\n#  : x\n"]) {
+      expect(renamedVaultYaml(`name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n${tail}other: 1\n`, "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
+    }
     expect(() => renamedVaultYaml('name: a\ncreated_at:\n\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toThrow(/created_at/);
     expect(() => renamedVaultYaml('name: a\ncreated_at: ""\nother: 1\n', "b")).toThrow(/created_at/);
     expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
