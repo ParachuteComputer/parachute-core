@@ -4,7 +4,7 @@
 // Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
@@ -206,6 +206,10 @@ describe("parachute restore", () => {
     const old = join(h.base, "parachute-upgrade", "legacy");
     upgradeBackup(h.home, old, "0.8", ["vaults/legacy/vault.db"]);
     mkdirSync(join(h.home, "vaults", "bare"));
+    // A vault folder that is a link to another disk is carried too.
+    mkdirSync(join(h.base, "elsewhere"));
+    writeFileSync(join(h.base, "elsewhere", "vault.yaml"), "name: linked\n");
+    symlinkSync(join(h.base, "elsewhere"), join(h.home, "vaults", "linked"));
     writeFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "name: bare\n");
     const r = run((o, e) => restoreCommand([old, "--yes", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
@@ -214,6 +218,7 @@ describe("parachute restore", () => {
     // Carried whole, its notes are not counted as changed since the snapshot; a vault folder with no database goes too.
     expect(JSON.parse(r.out).rescued_notes).toBe(0);
     expect(readFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "utf8")).toBe("name: bare\n");
+    expect(readFileSync(join(h.home, "vaults", "linked", "vault.yaml"), "utf8")).toBe("name: linked\n");
   }, 60_000);
 
   test("an older snapshot keeps a vault in another folder than the home now does: refused, nothing changed", () => {
@@ -286,6 +291,8 @@ describe("parachute restore", () => {
     expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
     // A comment or a blank line inside the block, and an unindented list, don't end it.
     expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    // A flow list's closing bracket is the block's too.
+    expect(renamedVaultYaml("name: a\napi_keys: [\n  {id: k1, key_hash: h},\n]\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
     // Any other top-level line ends it: a quoted key keeps its place.
     expect(renamedVaultYaml('name: a\napi_keys:\n  - id: k1\n"private_tags": [x]\n', "b")).toBe('name: b\n"private_tags": [x]\n');
   });

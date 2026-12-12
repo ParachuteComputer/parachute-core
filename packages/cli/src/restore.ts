@@ -71,9 +71,10 @@ const INSTALLED = ["core", "bin", "transcription", ".bun"];
 function vaultFolders(home: string): string[] {
   return ["vault/data", "vaults", "vault/vaults"].flatMap((folder) => {
     try {
-      return readdirSync(join(home, folder), { withFileTypes: true })
-        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
-        .map((d) => `${folder}/${d.name}`);
+      // A folder, or a link to one (a vault on another disk); every name but a one-vault restore's own staging.
+      return readdirSync(join(home, folder))
+        .filter((n) => !n.startsWith(".restoring-") && statSync(join(home, folder, n), { throwIfNoEntry: false })?.isDirectory())
+        .map((n) => `${folder}/${n}`);
     } catch {
       return [];
     }
@@ -519,15 +520,16 @@ function putBack(err: unknown, w: { home: string; staged: string; aside: string;
   const first = err instanceof Error ? err.message : String(err);
   if (allBack) {
     // The home is back as it was. The staged copy goes, then the rescue export (a copy of the live notes, back in place).
-    const cleanup: string[] = [];
-    try {
-      rmSync(w.staged, { recursive: true, force: true });
-      if (w.rescue) rmSync(w.rescue, { recursive: true, force: true });
-    } catch (e) {
-      cleanup.push(e instanceof Error ? e.message : String(e));
+    const left: string[] = [];
+    for (const p of [w.staged, ...(w.rescue ? [w.rescue] : [])]) {
+      try {
+        rmSync(p, { recursive: true, force: true });
+      } catch (e) {
+        left.push(`${p} (${e instanceof Error ? e.message : String(e)})`);
+      }
     }
-    if (!cleanup.length) return err;
-    return new RestoreError(EXIT.failed, `${first}. The home is back as it was; the staged copy ${w.staged}${w.rescue ? ` and the rescue export ${w.rescue}` : ""} could not be removed (${cleanup.join("; ")}): remove them by hand.`);
+    if (!left.length) return err;
+    return new RestoreError(err instanceof Exit ? err.code : EXIT.failed, `${first}. The home is back as it was; remove by hand what could not be removed: ${left.join(", ")}.`);
   }
   return new RestoreError(EXIT.failed, `${first}; putting the home back failed too (${failures.join("; ") || "something carried is still in the staged copy"}). Nothing was deleted: the live home is ${existsSync(w.home) ? `at ${w.home}` : `in ${w.aside}`}, and the staged copy, with what was carried into it (${w.carried.join(", ") || "nothing"}), is in ${w.staged}.${w.rescue ? ` The notes changed since the snapshot are exported in ${w.rescue}.` : ""} Move ${existsSync(w.home) ? `those back into ${w.home}` : `${w.aside} back to ${w.home}`} by hand.`);
 }
@@ -579,7 +581,7 @@ export function renamedVaultYaml(text: string, name: string): string {
   for (const line of text.split(/\r?\n/)) {
     // The api_keys block runs to the next line at column 0 that is neither a comment nor a `- ` list item: indented
     // lines, list items, blanks and comments are its.
-    const ends = /^[^\s#-]/.test(line) || /^-[^\s]/.test(line);
+    const ends = (/^[^\s#-]/.test(line) || /^-[^\s]/.test(line)) && !/^[\]}],?\s*$/.test(line); // `]`/`}` close a flow list
     if (inKeys && !ends) continue;
     inKeys = false;
     if (/^api_keys:/.test(line)) {
