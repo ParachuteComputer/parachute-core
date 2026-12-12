@@ -609,33 +609,53 @@ function newVaultName(home: string, as: string | undefined): string {
  * original. Where it doesn't, the restore is refused rather than write a vault.yaml that keeps a key or loses a setting.
  * The check runs in a scratch home inside `scratchIn` (the home's own vault/data, private to it).
  */
-export function renamedVaultYaml(text: string, name: string, scratchIn: string = tmpdir()): string {
-  if (!text.trim()) return `name: ${name}\n`;
+export function renamedVaultYaml(raw: string, name: string, scratchIn: string = tmpdir()): string {
+  const text = raw.replace(/\r\n/g, "\n"); // compared and written with \n line endings
+  const stamp = `created_at: "${new Date().toISOString()}"`; // a file without one gets it, so it stays put
+  if (!text.trim()) return `name: ${name}\n${stamp}\n`;
+  const lines = text.split("\n");
+  const indented = (l: string) => /^\s+\S/.test(l) || /^-(\s|$)/.test(l);
+  const quiet = (l: string) => !l.trim() || /^#/.test(l); // a blank line or a comment at column 0
   const out: string[] = [];
   let inKeys = false;
-  let named = false;
-  for (const line of text.split(/\r?\n/)) {
-    // The api_keys block: its indented lines, list items, blanks and comments, to the next other line at column 0.
-    if (inKeys && !(/^[^\s#-]/.test(line) || /^-[^\s]/.test(line))) continue;
-    inKeys = false;
+  let depth = 0; // open [ and { of a flow-style api_keys
+  const brackets = (l: string) => [...l.replace(/#.*$/, "")].reduce((n, c) => n + ("[{".includes(c) ? 1 : "]}".includes(c) ? -1 : 0), 0);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (inKeys) {
+      if (depth > 0) {
+        depth += brackets(line);
+        continue;
+      }
+      if (indented(line)) continue;
+      // A blank line or comment is the block's only when more of the block follows it.
+      if (quiet(line)) {
+        let j = i + 1;
+        while (j < lines.length && quiet(lines[j]!)) j++;
+        if (j < lines.length && indented(lines[j]!)) continue;
+      }
+      inKeys = false;
+    }
     if (/^api_keys:/.test(line)) {
       inKeys = true;
+      depth = Math.max(0, brackets(line));
       continue;
     }
-    if (/^name:/.test(line) && !named) {
-      out.push(`name: ${name}`);
-      named = true;
-    } else out.push(line);
+    out.push(/^name:/.test(line) ? `name: ${name}` : line);
   }
-  if (!named) out.unshift(`name: ${name}`);
+  if (!out.some((l) => /^name:/.test(l))) out.splice(out[0] === "---" ? 1 : 0, 0, `name: ${name}`);
+  if (!/^created_at:[ \t]*\S/m.test(text)) {
+    const at = out.findIndex((l) => /^created_at:/.test(l));
+    if (at >= 0) out[at] = stamp;
+    else out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
+  }
   const edited = `${out.join("\n").replace(/\n+$/, "")}\n`;
 
   const home = process.env.PARACHUTE_HOME;
-  // Loaded with the real home in place (its constants are read once, at load), then pointed at the scratch home.
-  const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
   const scratch = mkdtempSync(join(scratchIn, ".restoring-yaml-"));
-  process.env.PARACHUTE_HOME = scratch;
+  process.env.PARACHUTE_HOME = scratch; // set before the vault's config loads: it refuses to load in a test run without
   try {
+    const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
     const read = (folder: string, body: string) => {
       mkdir(vc.vaultDir(folder));
       writeFileSync(vc.vaultConfigPath(folder), body, { mode: FILE_MODE });
@@ -647,11 +667,11 @@ export function renamedVaultYaml(text: string, name: string, scratchIn: string =
     const now = read("after", edited);
     const keys = (now.api_keys as unknown[] | undefined)?.length ?? 0;
     const rest = (c: Record<string, unknown>) => {
-      const { name: _n, api_keys: _k, ...r } = c;
-      if (!/^created_at:/m.test(text)) delete r.created_at; // made up afresh by each read
+      const { name: _n, api_keys: _k, created_at: _c, ...r } = c; // created_at: compared below, when the file has one
       return r;
     };
-    if (keys > 0 || !Bun.deepEquals(rest(was), rest(now))) {
+    const sameAt = !/^created_at:[ \t]*\S/m.test(text) || was.created_at === now.created_at;
+    if (keys > 0 || !sameAt || !Bun.deepEquals(rest(was), rest(now))) {
       throw new RestoreError(EXIT.failed, `the snapshot's vault.yaml is laid out in a way this restore can't rename safely (${keys > 0 ? "a key would stay in the copy" : "a setting would change"}); nothing was changed. Restore the whole home, or copy the vault folder from the snapshot by hand.`);
     }
     return edited;

@@ -319,11 +319,16 @@ describe("parachute restore", () => {
     const out = renamedVaultYaml(yaml, "notes-back");
     expect(out).toBe('name: notes-back\ndescription: >\n  hello\ncreated_at: "2026-12-01T00:00:00.000Z"\n# a comment\nprivate_tags:\n  - secret\nfuture_setting: on\n"quoted": 1\n');
     // A flow list is no key to the vault (it reads `- id:` blocks only); it goes all the same.
-    expect(renamedVaultYaml("name: a\napi_keys: [{id: k1, key_hash: h}]\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    expect(renamedVaultYaml("name: a\ncreated_at: \"t\"\napi_keys: [{id: k1, key_hash: h}]\nother: 1\n", "b")).toBe("name: b\ncreated_at: \"t\"\nother: 1\n");
     // A key block the vault would read outside api_keys: refused, never written into the copy.
     expect(() => renamedVaultYaml("name: a\nother:\n  - id: k9\n    key_hash: sha256:x\n", "b")).toThrow(/a key would stay/);
-    // No vault.yaml at all (an older snapshot): a fresh one with the new name.
-    expect(renamedVaultYaml("", "x")).toBe("name: x\n");
+    // No vault.yaml at all (an older snapshot): a fresh one with the new name and a creation time that stays put.
+    expect(renamedVaultYaml("", "x")).toMatch(/^name: x\ncreated_at: "\d{4}-/);
+    // A multi-line flow list goes to its closing bracket; a comment after the block stays; CRLF and --- are fine.
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys: [\n  {id: k1, key_hash: h}\n]\nother: 1\n', "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n    key_hash: h\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\n\n# Search\nsearch:\n  auto_hybrid: true\n');
+    expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
+    expect(renamedVaultYaml('---\ncreated_at: "t"\ndescription: hi\n', "b")).toBe('---\nname: b\ncreated_at: "t"\ndescription: hi\n');
   });
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
