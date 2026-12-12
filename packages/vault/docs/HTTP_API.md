@@ -2247,7 +2247,7 @@ shape or another kind of file, `404` on unknown or out-of-scope note/attachment,
 the `<audio path>.transcript.json` derived attachment when `segments` are
 supplied (cleaning up any duplicate rows), updates `transcript_segments`,
 `metadata.transcript`, and the note (or sibling transcript note) body, records
-`transcribe_engine` / `transcribe_model` / `transcribe_status: "done"` (clearing
+`transcribe_engine` (`"external"` when the write-back names no `engine`, never an earlier run's) / `transcribe_model` / `transcribe_status: "done"` (clearing
 `transcribe_diarize: "wanted"` to `"done"` when speakers are provided), emits
 `attachment.transcribed` (`source: "writeback"`), and returns the updated
 `Attachment`. In the note body it replaces what an earlier run wrote (speaker
@@ -2308,7 +2308,10 @@ Auto-flow error branches:
 — no `transcript_status` frontmatter. The note directly owns the audio
 attachment whose transcription failed; on failure the worker had replaced
 the `_Transcript pending._` placeholder with a `_Transcription unavailable._`
-marker (leaving the `![[<audio>]]` embed intact). This form finds the note's
+marker (leaving the `![[<audio>]]` embed intact). A long recording that failed
+part-way instead left the words so far followed by
+`_Transcription incomplete: earlier words kept; retry to finish._`; that whole
+block is remembered on the attachment (`transcribe_partial_body`). This form finds the note's
 own attachment with `transcribe_status: failed`, resets it to `pending`
 **preserving `transcribe_origin: "legacy"`** (forcing `"auto"` would switch
 to the sibling-transcript-note shape and orphan the in-body embed), and
@@ -2316,8 +2319,9 @@ to the sibling-transcript-note shape and orphan the in-body embed), and
 required: the worker's legacy success path only writes the transcript back
 into the body when the note carries `transcribe_stub`, and that flag was
 cleared when the failure marker was written. On a successful retry the
-transcript replaces the `_Transcription unavailable._` marker in place,
-yielding the same body a first-try success would have produced.
+transcript replaces the `_Transcription unavailable._` marker (or the kept
+partial block, whole) in place, yielding the same body a first-try success
+would have produced.
 
 Legacy-form error branch:
 
