@@ -928,6 +928,8 @@ export class BunSqliteStore implements Store {
   private readonly updatedHolds = new Map<string, number>();
   /** Held notes that were updated meanwhile: each gets one event when its last hold ends. */
   private readonly updatedPending = new Set<string>();
+  /** Released notes whose event waits for another request's transaction to end; a dispatch meanwhile announces them. */
+  private readonly updatedWaiting = new Set<string>();
 
   /** Fire `updated` for a note, read as committed now; or note it for later while a hold is open on it. */
   private dispatchUpdated(id: string, fallback: Note): void {
@@ -935,6 +937,7 @@ export class BunSqliteStore implements Store {
       this.updatedPending.add(id);
       return;
     }
+    this.updatedWaiting.delete(id);
     this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? fallback, this);
   }
 
@@ -964,7 +967,13 @@ export class BunSqliteStore implements Store {
       // announce its uncommitted writes, and afterCommit would lose the event with its rollback. A note is only pending
       // once its own write committed.
       for (const id of release) {
+        this.updatedWaiting.add(id);
         afterTxnEnd(this.db, () => {
+          if (!this.updatedWaiting.delete(id)) return; // that transaction's commit announced it already
+          if (this.updatedHolds.has(id)) {
+            this.updatedPending.add(id); // a new hold opened meanwhile: its release announces it
+            return;
+          }
           try {
             const fresh = noteOps.getNote(this.db, id);
             if (fresh) this.hooks.dispatch("updated", fresh, this);

@@ -171,4 +171,50 @@ describe("a PATCH that leaves a subscriber's scope fires one event, after it all
       expect(seen).toEqual(["a1"]);
     }
   });
+  test("a hold that ends inside another request's transaction that commits: one event, the committed note", async () => {
+    for (const other of ["none", "update", "delete"] as const) {
+      const a = await store.createNote("a", { skillAuthority: "caller-may" });
+      const seen: string[] = [];
+      store.hooks.onNote({ name: `test:commit-${other}`, event: "updated", when: (n) => ((n as Note).id === a.id && seen.push((n as Note).content), false) });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const held = store.holdUpdated([a.id], async () => {
+        await store.updateNote(a.id, { content: "a1", skillAuthority: "caller-may" });
+        await gate;
+      });
+      await transactionAsync(db, async () => {
+        if (other === "update") await store.updateNote(a.id, { content: "a2", skillAuthority: "caller-may" });
+        if (other === "delete") await store.deleteNote(a.id);
+        release();
+        await held;
+      });
+      expect(seen).toEqual(other === "none" ? ["a1"] : other === "update" ? ["a2"] : []);
+    }
+  });
+
+  test("a waiting release does not fire into a hold opened on the same note meanwhile", async () => {
+    const a = await store.createNote("a", { skillAuthority: "caller-may" });
+    const seen: string[] = [];
+    store.hooks.onNote({ name: "test:rehold", event: "updated", when: (n) => (seen.push((n as Note).content), false) });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const first = store.holdUpdated([a.id], async () => {
+      await store.updateNote(a.id, { content: "a1", skillAuthority: "caller-may" });
+      await gate;
+    });
+    let finish!: () => void;
+    const gate2 = new Promise<void>((r) => (finish = r));
+    let second!: Promise<void>;
+    await transactionAsync(db, async () => {
+      release();
+      await first;
+      second = store.holdUpdated([a.id], async () => {
+        await gate2;
+      });
+    });
+    expect(seen).toEqual([]); // the second hold is still open
+    finish();
+    await second;
+    expect(seen).toEqual(["a1"]);
+  });
 });

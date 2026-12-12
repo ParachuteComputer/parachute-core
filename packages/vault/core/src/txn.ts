@@ -277,11 +277,8 @@ export function transaction<T>(db: TxnCapableDb, fn: () => T): T {
     commitTxn(db, frame);
   } catch (err) {
     rollbackAfterCommitFrame(db);
-    try {
-      rollbackTxn(db, frame);
-    } finally {
-      flushTxnEnd(db);
-    }
+    rollbackTxn(db, frame); // if ROLLBACK itself fails, the waiters stay queued: the transaction may still be open
+    flushTxnEnd(db);
     throw err;
   }
   // The SQL transaction is already resolved. A callback error must propagate
@@ -340,11 +337,8 @@ export async function transactionAsync<T>(db: TxnCapableDb, fn: () => Promise<T>
     commitTxn(db, frame);
   } catch (err) {
     rollbackAfterCommitFrame(db);
-    try {
-      rollbackTxn(db, frame);
-    } finally {
-      flushTxnEnd(db);
-    }
+    rollbackTxn(db, frame); // if ROLLBACK itself fails, the waiters stay queued: the transaction may still be open
+    flushTxnEnd(db);
     throw err;
   }
   commitAfterCommitFrame(db);
