@@ -84,8 +84,9 @@ function engineOf(raw: string | undefined): string | undefined {
  * `opts.env` is the process environment the vault will start with: an engine
  * pinned there (env var or parachute.yaml `transcription.engine`, applied
  * before this runs) that isn't `http` means the operator chose something else,
- * so nothing is written. When the migration writes, it also fills unset keys
- * in `opts.env` so this process sees them without a second restart.
+ * so nothing is written; a URL set there is left alone. When the migration
+ * writes, it also fills the unset engine and URL (never the token) in
+ * `opts.env` so this process sees them without a second restart.
  */
 export function migrateScribeRowToHttpEngine(
   home: string,
@@ -120,6 +121,8 @@ export function migrateScribeRowToHttpEngine(
   const written: string[] = [];
   for (const [key, value] of want) {
     if (vaultEnv[key]?.trim()) continue;
+    // A URL already chosen in parachute.yaml or the env is the operator's; don't pin the scribe's under it.
+    if (key === "TRANSCRIPTION_URL" && opts.env?.TRANSCRIPTION_URL?.trim()) continue;
     lines = upsertEnvLine(lines, key, value);
     written.push(key);
   }
@@ -127,8 +130,9 @@ export function migrateScribeRowToHttpEngine(
 
   writeEnvFile(envPath, lines);
   if (opts.env) {
+    // Not the token: the vault reads it from vault/.env itself; in this env every child would inherit it.
     for (const [key, value] of want) {
-      if (written.includes(key) && !opts.env[key]?.trim()) opts.env[key] = value;
+      if (key !== "TRANSCRIPTION_TOKEN" && written.includes(key) && !opts.env[key]?.trim()) opts.env[key] = value;
     }
   }
   log(`migrated the parachute-scribe row to the http transcription engine (${written.join(", ")} in vault/.env, url ${url})`);

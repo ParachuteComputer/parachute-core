@@ -438,7 +438,7 @@ user edited the note while pending).
   (`whisper-cpp` → `local`, `scribe-http` → `http`) is accepted for one release.
 - `transcription.model` (`TRANSCRIPTION_MODEL`): model id (catalog default for
   `local`; forwarded as the `model` multipart field for `http` when set, unless
-  it is a local whisper.cpp catalog id).
+  it is a local whisper.cpp catalog id; for Groq use `whisper-large-v3`).
 - `transcription.url` (`TRANSCRIPTION_URL`): base URL for the `http` engine
   (a trailing `/v1` is fine; falls back to legacy `SCRIBE_URL` for one release).
 - `TRANSCRIPTION_TOKEN` (`.env` secret): optional Bearer token for the `http`

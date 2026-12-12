@@ -164,8 +164,9 @@ describe("T-701 C3 review fixes", () => {
     expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3" })).toBeUndefined();
     expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-base.en" })).toBeUndefined();
     expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-1" })).toBe("whisper-1");
-    // Groq serves this id too: an operator who sets it for http means it.
-    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" })).toBe("whisper-large-v3-turbo");
+    // Also a Groq id, but most often a leftover from a local install: not sent.
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" })).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3" })).toBe("whisper-large-v3");
   });
 
   test("engine names are case-insensitive, and a bad TRANSCRIPTION_ENGINE falls back to a good legacy TRANSCRIPTION_PROVIDER", () => {

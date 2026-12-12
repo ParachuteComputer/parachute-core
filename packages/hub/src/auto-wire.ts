@@ -23,7 +23,16 @@ export interface UnwireResult {
   readonly changed: boolean;
 }
 
-const sameUrl = (a: string, b: string) => a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+/** Compare URLs the way the migration stores them (`new URL` origin + path, no trailing slash). */
+function normUrl(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
+  }
+}
+const sameUrl = (a: string, b: string) => normUrl(a) === normUrl(b);
 
 /**
  * Drop the legacy auto-wired scribe keys from vault's `.env` when scribe is
@@ -53,9 +62,11 @@ export function unwireScribeAuth(opts: {
   const keys: string[] = [SCRIBE_URL_ENV_KEY, SCRIBE_AUTH_ENV_KEY];
   const scribeUrls = [...(opts.scribeUrls ?? []), ...(v[SCRIBE_URL_ENV_KEY] ? [v[SCRIBE_URL_ENV_KEY]] : [])];
   const url = v.TRANSCRIPTION_URL;
-  if (url !== undefined && scribeUrls.some((u) => sameUrl(u, url))) {
-    keys.push("TRANSCRIPTION_URL");
-    if (v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") keys.push("TRANSCRIPTION_ENGINE");
+  const urlIsScribe = url !== undefined && scribeUrls.some((u) => sameUrl(u, url));
+  if (urlIsScribe) keys.push("TRANSCRIPTION_URL");
+  // http with no URL left (it was the scribe's, or only SCRIBE_URL supplied one) would point nowhere.
+  if ((urlIsScribe || url === undefined) && v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") {
+    keys.push("TRANSCRIPTION_ENGINE");
   }
   // A legacy `scribe-http` pin names the scribe itself; left behind it resolves to http with no URL.
   if (v.TRANSCRIPTION_PROVIDER?.trim().toLowerCase() === "scribe-http") {

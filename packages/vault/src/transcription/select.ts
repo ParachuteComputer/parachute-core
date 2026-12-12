@@ -144,21 +144,20 @@ export function resolveTranscriptionModelId(env: NodeJS.ProcessEnv = process.env
   return raw && raw.length > 0 ? raw : DEFAULT_MODEL_ID;
 }
 
-/** Catalog ids that hosted OpenAI-compatible APIs also serve (Groq), so they are sent as set. */
-const HOSTED_MODEL_IDS = new Set(["whisper-large-v3-turbo", "whisper-large-v3"]);
-
 /**
  * The `model` the `http` engine sends: an explicitly configured
  * `TRANSCRIPTION_MODEL`, with no catalog default substituted, so the server
  * uses its own default unless the operator set one. A local whisper.cpp
  * catalog id (left behind by `transcription install` or the model picker
  * before a switch to http) is not a model any HTTP server knows; sending it
- * would turn every request into a terminal 4xx, so it is not sent.
+ * would turn every request into a terminal 4xx, so it is not sent. One id
+ * overlaps a hosted one (`whisper-large-v3-turbo`, also Groq's); a box can't
+ * tell a leftover from a choice, so for Groq set `whisper-large-v3`.
  */
 export function resolveExplicitTranscriptionModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const raw = env.TRANSCRIPTION_MODEL?.trim();
   if (!raw) return undefined;
-  return findModel(raw) && !HOSTED_MODEL_IDS.has(raw) ? undefined : raw;
+  return findModel(raw) ? undefined : raw;
 }
 
 /**

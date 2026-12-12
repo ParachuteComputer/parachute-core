@@ -58,6 +58,7 @@ describe("migrateScribeRowToHttpEngine", () => {
     expect(statSync(envPath()).mode & 0o777).toBe(0o600); // it holds tokens
     expect(env.TRANSCRIPTION_ENGINE).toBe("http");
     expect(env.TRANSCRIPTION_URL).toBe("http://127.0.0.1:1943");
+    expect(env.TRANSCRIPTION_TOKEN).toBeUndefined(); // the secret stays in vault/.env, out of the hub's env
     expect(logs.join("\n")).toContain("migrated the parachute-scribe row");
     expect(existsSync(join(home, "parachute.yaml"))).toBe(false);
 
@@ -126,5 +127,27 @@ describe("migrateScribeRowToHttpEngine", () => {
       TRANSCRIPTION_URL: "https://asr.example.test",
       TRANSCRIPTION_TOKEN: "other",
     });
+  });
+
+  test("a URL chosen in parachute.yaml (in the env) is not pinned under by the scribe's", () => {
+    writeServices([SCRIBE_ROW]);
+    writeVaultEnv(["X=1"]);
+    const res = migrateScribeRowToHttpEngine(home, { env: { TRANSCRIPTION_URL: "https://asr.example.test" } });
+    expect(res.written).toEqual(["TRANSCRIPTION_ENGINE"]);
+    expect(vaultEnv().TRANSCRIPTION_URL).toBeUndefined();
+  });
+
+  test("uninstall matches the scribe URL however it was spelled, and never leaves http pointing nowhere", () => {
+    writeServices([SCRIBE_ROW]);
+    writeVaultEnv(["SCRIBE_URL=http://LOCALHOST:1943/"]);
+    migrateScribeRowToHttpEngine(home);
+    expect(vaultEnv().TRANSCRIPTION_URL).toBe("http://localhost:1943");
+    unwireScribeAuth({ configDir: home });
+    expect(vaultEnv()).toEqual({});
+
+    // http pinned with only SCRIBE_URL supplying the URL (e.g. `transcription install --provider http`).
+    writeVaultEnv(["TRANSCRIPTION_ENGINE=http", "SCRIBE_URL=http://127.0.0.1:1943", "KEEP=1"]);
+    unwireScribeAuth({ configDir: home });
+    expect(vaultEnv()).toEqual({ KEEP: "1" });
   });
 });

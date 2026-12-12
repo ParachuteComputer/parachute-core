@@ -3705,12 +3705,12 @@ async function cmdTranscriptionStatus(): Promise<void> {
       } else if (health.status === 401 || health.status === 403) {
         console.log(`Transcription: refused (${active} → ${url})`);
         console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}: check TRANSCRIPTION_TOKEN.`);
-      } else if (health.status !== undefined) {
+      } else if (health.status !== undefined && health.status < 500) {
         // It answered: up, just without a /health route (hosted OpenAI-compatible APIs have none).
         console.log(`Transcription: reachable (${active} → ${url})`);
         console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}; transcription goes to /v1/audio/transcriptions.`);
       } else {
-        console.log(`Transcription: unreachable (${active} → ${url})`);
+        console.log(`Transcription: ${health.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${url})`);
         if (health.error) console.log(`  GET ${httpBaseUrl(url)}/health failed: ${health.error}`);
       }
     }
