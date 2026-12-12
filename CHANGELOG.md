@@ -6,6 +6,26 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a link survives the exit whatever its record's first line says (T-700 round 4; no schema change) [#PR]
+
+- **A typed link to a record whose first line holds `]` survives export and import.** The export names a link
+  `[[file|Title]]`, the title being the record's first line. A first line holding a wikilink, a markdown link or a
+  task box (`- [ ] todo`) made the importer read the whole string as the target: the link came back waiting, its
+  record lost. The importer now reads any title up to the closing `]]`, so exports already on disk restore as they
+  are; the exporter writes the title without brackets (`[[Sites/Todo|- todo]]`), so an older importer reads new
+  exports too.
+- **A narrow key's list fills its page.** Without a cursor, a typed or tag-scoped key's `GET /api/notes` (and MCP
+  query) read one page of the whole vault and dropped what the key can't see, so its records past others came back
+  short or `[]` with no sign of more. It now reads on until the page holds `limit` records it can see, as the cursor
+  path already did.
+- **`PUT /api/types/:name` refuses `fields` that aren't a map of declarations** (`"nope"`, `[1, 2]`, `42`,
+  `{"a": "x"}`) with `400 invalid_request`, `field: "fields"`; a string was stored as `{"0":"n","1":"o",...}`. MCP
+  `update-tag` refuses the same, and reads a map sent as JSON text.
+- **After `parachute restore <snapshot> --vault <v> --as <v>-recovered`, it says how to take back the name:**
+  `parachute backup now`, `parachute vault rm <v> --yes`, then `parachute vault rename <v>-recovered <v> --yes`, and
+  that keys made for `<v>` must be issued again (`vault rm` revokes them). The 503 for a lost or damaged vault,
+  `parachute status` and `parachute doctor` say the same; `restore --json` carries the commands as `reclaim`.
+
 ## Unreleased: one damaged vault no longer takes the box down, and live sockets hear a record leave (T-700 round 3; no schema change) [#PR]
 
 - **A damaged `vault.db` no longer stops `parachute serve`.** One vault whose database SQLite can't read (overwritten,

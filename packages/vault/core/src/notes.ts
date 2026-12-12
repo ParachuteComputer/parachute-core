@@ -1781,7 +1781,7 @@ function resolveQueryOrderBy(db: Database, opts: QueryOpts, cursorMode: boolean)
     return (
       `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
       `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
-      `n.created_at ${direction}`
+      `n.created_at ${direction}, n.id ${direction}`
     );
   }
   if (opts.orderBy) {
@@ -2332,6 +2332,35 @@ function queryVisibleNotesPaged(db: Database, opts: QueryOpts, visible: (note: N
     scanCursor = encode(scanMs, scanId);
   }
   return { notes, next_cursor: encode(lastUpdatedAt, lastId) };
+}
+
+/**
+ * `queryNotes` for a caller who sees only some records, with no cursor: the page holds the first `limit` records it
+ * may see (after skipping `offset` of them), in the query's own order. Reading `limit` rows of the whole vault and
+ * then dropping the hidden ones gave a narrow key an empty or short page whenever records it can't see came first
+ * (found by the R4 door run); this reads on in batches, as `queryVisibleNotesPaged` does for a cursor.
+ */
+export function queryVisibleNotes(db: Database, opts: QueryOpts, visible: (note: Note) => boolean): Note[] {
+  // A bad limit or offset gets queryNotes' own error, before anything is read.
+  validateLimitOffset(opts);
+  const limit = typeof opts.limit === "number" ? opts.limit : 100; // queryNotes' default
+  let skip = typeof opts.offset === "number" ? opts.offset : 0;
+  const notes: Note[] = [];
+  if (limit === 0) return notes;
+  const batch = Math.max(limit, 200);
+  for (let at = 0; ; at += batch) {
+    const rows = queryNotes(db, { ...opts, limit: batch, offset: at });
+    for (const note of rows) {
+      if (!visible(note)) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      notes.push(note);
+      if (notes.length === limit) return notes;
+    }
+    if (rows.length < batch) return notes;
+  }
 }
 
 /**

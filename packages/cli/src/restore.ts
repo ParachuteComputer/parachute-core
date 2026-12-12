@@ -646,6 +646,8 @@ export interface VaultRestored {
   path: string;
   attachments_backed_up: boolean;
   attachments: FilesBack;
+  /** The two commands that give the copy the vault's own name, replacing it (R4-P2-01). */
+  reclaim: string[];
 }
 
 /** The new name, checked: valid, and no vault (or folder) has it. */
@@ -814,8 +816,63 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
-  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got };
+  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
+  // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
+  // backup, or, when SQLite refuses its vault.db (a backup stops on it), by a copy beside the home; a bad page the
+  // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
+  const reclaim = reclaimSteps(home, vault, name);
+  const live = reclaim.length > 1;
+  say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
+  if (live && reclaim[0] === "parachute backup now") say(`  If the backup stops on ${vault}'s damaged database, copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
+  if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
+  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
+
+/** The commands that give the restored copy `name` the vault's own name, replacing the vault (R4-P2-01). */
+function reclaimSteps(home: string, vault: string, name: string): string[] {
+  const rename = `parachute vault rename ${name} ${vault} --yes`;
+  const dir = join(home, "vault", "data", vault);
+  if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
+  const keep = existsSync(join(dir, "vault.db")) && refusedDb(join(dir, "vault.db"))
+    ? copyAside(home, vault)
+    : "parachute backup now";
+  return [keep, `parachute vault rm ${vault} --yes`, rename];
+}
+
+/** Copy a damaged vault's folder beside the home, where a backup (which can't read it) would have kept it. */
+const copyAside = (home: string, vault: string) =>
+  `cp -a ${shellWord(join(home, "vault", "data", vault))} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`;
+
+/**
+ * Whether SQLite refuses a database outright (SQLITE_NOTADB / SQLITE_CORRUPT on opening and reading its schema): a
+ * damaged header. Cheap on purpose, no full scan of a live vault. A bad page further in shows only when the backup
+ * reads it, so the restore's words say what to do then. A busy or read-only-recovery open is not damage.
+ */
+function refusedDb(path: string): boolean {
+  try {
+    const db = new Database(path, { readonly: true });
+    try {
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      return false;
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return /SQLITE_(NOTADB|CORRUPT)/.test(`${(err as { code?: string }).code ?? ""} ${err instanceof Error ? err.message : ""}`);
+  }
+}
+
+/** Whether services.json still routes /vault/<vault> (the hub refuses a rename onto a name it lists). */
+function listedInServices(home: string, vault: string): boolean {
+  try {
+    const m = JSON.parse(readFileSync(join(home, "services.json"), "utf8")) as { services?: { paths?: unknown }[] };
+    return (m.services ?? []).some((svc) => Array.isArray(svc.paths) && svc.paths.includes(`/vault/${vault}`));
+  } catch {
+    return false;
+  }
+}
+
+const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not. */
 function register(home: string): string | null {

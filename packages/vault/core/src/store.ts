@@ -1738,8 +1738,10 @@ export class BunSqliteStore implements Store {
     return next;
   }
 
-  async queryNotes(opts: QueryOpts): Promise<Note[]> {
-    return noteOps.queryNotes(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)));
+  async queryNotes(opts: QueryOpts, visible?: (note: Note) => boolean): Promise<Note[]> {
+    const expanded = this.expandQueryTags(this.normalizeQueryTags(opts));
+    // `visible`: the page holds the first `limit` notes the caller may see, not a page of all notes filtered after.
+    return visible ? noteOps.queryVisibleNotes(this.db, expanded, visible) : noteOps.queryNotes(this.db, expanded);
   }
 
   async listMatchingNoteIds(

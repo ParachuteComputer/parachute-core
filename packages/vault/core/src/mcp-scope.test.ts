@@ -87,3 +87,19 @@ describe("tag scope: deny by default", () => {
     expect(listedTools(s, reader).map((t) => t.name)).not.toContain("create-record");
   });
 });
+
+// Found by the R4 door run (REST's twin is in rest/handlers.test.ts): without a cursor, a scoped query read `limit`
+// rows of the whole vault and dropped the hidden ones after, so a key whose records sat past others got none.
+describe("a scoped query without a cursor fills its page with what the caller can see", () => {
+  test("query-notes, limit 100, past 230 records the caller can't see", async () => {
+    const store = new BunSqliteStore(new Database(":memory:"));
+    for (let i = 0; i < 230; i++) await store.createNote(`other ${i}`, { path: `Other/${i}`, tags: ["other"] });
+    const mine: string[] = [];
+    for (let i = 0; i < 3; i++) mine.push((await store.createNote(`recipe ${i}`, { path: `Recipes/${i}`, tags: ["recipe"] })).id);
+    const visible = (n: { tags?: string[] }) => (n.tags ?? []).includes("recipe");
+    const q = generateMcpTools(store, { searchVisibility: visible }).find((t) => t.name === "query-notes")!;
+    const out = (await q.execute({ limit: 100 })) as any;
+    const notes = (Array.isArray(out) ? out : out.notes ?? out.results) as { id: string }[];
+    expect(notes.map((n) => n.id).sort()).toEqual([...mine].sort());
+  });
+});

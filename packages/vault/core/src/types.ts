@@ -585,7 +585,8 @@ export interface Store {
   compactNote(id: string): CompactResult;
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }): CompactSummary;
   deletedHistoryStats(): Promise<{ notes: number; versions: number; bytes: number; overflow_tombstones: number }>;
-  queryNotes(opts: QueryOpts): Promise<Note[]>;
+  /** With `visible`, the page holds the first `limit` notes it admits (a scoped caller's page). */
+  queryNotes(opts: QueryOpts, visible?: (note: Note) => boolean): Promise<Note[]>;
   /**
    * Lightweight ids-only query (T-700 Pass 2 PR K-4): returns matching note IDs
    * without reading note bodies or hydrating `Note` rows. Used to seed held IDs

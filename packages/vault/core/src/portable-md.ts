@@ -720,9 +720,24 @@ function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean, format:
   return v2Lines(entries);
 }
 
-/** `[[file|Title]]` (just `[[file]]` when the title says nothing more). */
+/**
+ * `[[file|Title]]` (just `[[file]]` when the title says nothing more). The title is the record's first line, shown to
+ * a reader and never read back, so it goes out without brackets and on one line: a first line holding `]` (a
+ * wikilink, a markdown link, a task box) can't end the link early, and an importer from before R4-P0-03 reads it too.
+ */
 function linkWords(file: string, title?: string): string {
-  return title && title !== file ? `[[${file}|${title}]]` : `[[${file}]]`;
+  const shown = title?.replace(/[[\]]/g, "").replace(/\s+/g, " ").trim();
+  return shown && shown !== file ? `[[${file}|${shown}]]` : `[[${file}]]`;
+}
+
+/**
+ * Read `[[file|Title]]` or `[[file]]`: the file runs to the first `|`, the title is anything up to the closing `]]`.
+ * An export from before R4-P0-03 wrote the title as it stood, brackets and all, and still reads (R4-P0-03).
+ */
+function readLinkWords(s: string): { file: string; title?: string } | null {
+  const m = /^\[\[([^|\n]+?)(?:\|([\s\S]*))?\]\]$/.exec(s.trim());
+  if (!m || m[1]!.trim() === "") return null;
+  return { file: m[1]!.trim(), ...(m[2] ? { title: m[2] } : {}) };
 }
 
 /** Format 4's `parachute.links`: relationship → one value, or a list when there are several (T-655 D10). */
@@ -768,10 +783,8 @@ export function directLinksFromMap(map: unknown, onSkip?: (relationship: string,
   const out: PortableDirectLink[] = [];
   for (const [relationship, raw] of Object.entries(map as Record<string, unknown>)) {
     for (const v of Array.isArray(raw) ? raw : [raw]) {
-      const words = (s: string) => /^\[\[([^\]|]+)(?:\|([^\]]*))?\]\]$/.exec(s.trim());
       if (typeof v === "string") {
-        const m = words(v);
-        out.push({ relationship, file: m ? m[1]!.trim() : v.trim(), ...(m?.[2] ? { title: m[2] } : {}) });
+        out.push({ relationship, ...(readLinkWords(v) ?? { file: v.trim() }) });
         continue;
       }
       if (!v || typeof v !== "object" || Array.isArray(v)) {
@@ -783,9 +796,8 @@ export function directLinksFromMap(map: unknown, onSkip?: (relationship: string,
       if (typeof o.href === "string") {
         out.push({ relationship, href: o.href, ...(typeof o.label === "string" ? { label: o.label } : {}), ...(metadata ? { metadata } : {}) });
       } else if (typeof o.link === "string") {
-        const m = words(o.link);
         out.push({
-          relationship, file: m ? m[1]!.trim() : o.link.trim(), ...(m?.[2] ? { title: m[2] } : {}),
+          relationship, ...(readLinkWords(o.link) ?? { file: o.link.trim() }),
           ...(metadata ? { metadata } : {}), ...(typeof o.scope === "string" ? { scope: o.scope } : {}),
         });
       } else onSkip?.(relationship, "a link object names `link` or `href`");

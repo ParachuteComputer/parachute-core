@@ -378,7 +378,7 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
   // A vault whose vault.db is gone (T-700 P0-1): served as 503, never made again empty. Named here, and a failure.
   const lost = vaultsMissingData(configDir);
   for (const v of lost) {
-    print(`vault ${v}: DATA MISSING: ${join(configDir, "vault", "data", v, "vault.db")} is gone; the vault answers 503 until it is back. \`parachute backup verify\`, then \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` (\`parachute restore\` lists the snapshots).`);
+    print(`vault ${v}: DATA MISSING: ${join(configDir, "vault", "data", v, "vault.db")} is gone; the vault answers 503 until it is back. \`parachute backup verify\`, then \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` (\`parachute restore\` lists the snapshots); then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` give it back its name, and its keys must be issued again.`);
   }
   // A database that is there but damaged (R3-P2-14): doctor's own read-only check (PRAGMA quick_check). The server
   // keeps serving the other vaults and answers 503 for this one (R3-P1-15); status names it, and fails.

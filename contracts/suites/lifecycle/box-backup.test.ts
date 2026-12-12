@@ -8,7 +8,8 @@
 // since and rescuing the notes changed since, with the live home moved aside; `--vault <name> --as <new>` adds one vault
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 // A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
-// vault, and the next backup keeps the earlier good snapshot, which still verifies.
+// vault, and the next backup keeps the earlier good snapshot, which still verifies. The restore beside it says how the
+// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it.
 // A vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16): serve starts and serves the other vaults, answers
 // 503 vault_data_unreadable for it, `status` flags it, and `restore <snapshot> --yes` puts it back byte for byte,
 // recording it "unreadable, not rescued".
@@ -341,6 +342,27 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(back.code, tail(back.stderr)).toBe(0);
       const n0 = await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000);
       expect(n0).toBe(true);
+
+      // R4-P2-01: the restore says how the copy takes back the vault's own name, and that its keys must be issued
+      // again; the 503 and doctor say it too. Those two commands, run as given, put the vault back under its name.
+      const reclaim = ["parachute backup now", `parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
+      expect(JSON.parse(back.stdout).reclaim).toEqual(reclaim);
+      expect(back.stderr + back.stdout).toContain("issue new ones");
+      for (const c of reclaim) {
+        expect(notes.body.message).toContain(c);
+        expect(check.detail).toContain(c);
+      }
+      // Run beside the hub (in its namespace). This home's operator token was made before serve, for the default
+      // address, and serve answers on a test port: rotate it, as the CLI's own refusal says to.
+      const rot = await s.cli(["auth", "rotate-operator"]);
+      expect(rot.code, tail(rot.stdout + rot.stderr)).toBe(0);
+      for (const c of reclaim) {
+        const r = await s.cli(c.split(" ").slice(1));
+        expect(r.code, `${c}: ${tail(r.stdout + r.stderr)}`).toBe(0);
+      }
+      const home = await until(async () => (await s.ask(`${origin}/vault/${name}/api/notes/n0`, operator)).status === 200, 15_000);
+      expect(home, tail(s.log())).toBe(true);
+      expect((await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status).not.toBe(200);
     } finally {
       await s.stop();
     }
@@ -393,6 +415,20 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
       const beside = await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered`, "--json"]);
       expect(beside.code, tail(beside.stderr)).toBe(0);
       expect(await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000)).toBe(true);
+
+      // R4-P2-01, damaged: a backup can't read the damaged vault.db (it stops), so the first step copies the folder
+      // aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
+      // are run live in the missing-vault test above; here the damaged vault stays for the whole-home restore below.)
+      expect(bad.body.message).toContain("somewhere safe");
+      expect(bad.body.message).not.toContain("backup now");
+      const reclaim: string[] = JSON.parse(beside.stdout).reclaim;
+      expect(reclaim).toHaveLength(3);
+      expect(reclaim[0]).toStartWith(`cp -a ${join(h, "vault", "data", name)} `);
+      expect(reclaim.slice(1)).toEqual([`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`]);
+      const copy = reclaim[0]!.split(" ")[3]!;
+      const cp = Bun.spawnSync(["cp", "-a", join(h, "vault", "data", name), copy]);
+      expect(cp.exitCode, cp.stderr.toString()).toBe(0);
+      expect(sha(join(copy, "vault.db"))).toBe(damagedSha);
     } finally {
       await s.stop();
     }

@@ -782,6 +782,7 @@ describe("status names a vault whose vault.db is gone (T-700 P0-1)", () => {
       const out = lines.join("\n");
       expect(out).toContain(`vault lost: DATA MISSING: ${join(configDir, "vault", "data", "lost", "vault.db")} is gone`);
       expect(out).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+      expect(out).toContain("`parachute vault rename lost-recovered lost --yes` give it back its name");
       expect(code).toBe(1);
     } finally {
       cleanup();

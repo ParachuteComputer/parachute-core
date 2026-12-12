@@ -232,3 +232,43 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
     expect((await call(key, "GET", "/api/export")).status).toBe(401);
   });
 });
+
+// R4-P0-03: a typed link's title in an export is its record's first line. A first line holding `]` (a wikilink, a
+// markdown link, a task box) was written as it stood, `[[file|South field. Next to [[Other]].]]`, and the importer,
+// which read a title only up to the first `]`, brought the link back as a waiting link to that whole string: its
+// record and fields lost. Every door's export now writes each link so the strict reader takes it: the record's file
+// whole, and a title without brackets. (The import side, and exports already on disk, are proven through the box's
+// own import in suites/safety/export-roundtrip.test.ts; no door imports over HTTP.)
+describe("the exit keeps a typed link whose record's first line holds brackets or a bar (R4-P0-03)", () => {
+  test("each link in the export names its record whole, with a title the strict reader takes, and keeps its fields", async () => {
+    const r = runId("brk");
+    const firstLines = ["South field. Next to [[Other]].", "[md](https://example.com) notes", "- [ ] todo", "a | b"];
+    const targets: string[] = [];
+    for (const [i, first] of firstLines.entries()) {
+      const made = await api.post("/notes", { path: `${r}/t${i}`, content: `${first}\nMore made-up text.\n` });
+      expect(made.status, made.text.slice(0, 200)).toBe(201);
+      targets.push(made.body.id);
+    }
+    const plan = await api.post("/notes", { path: `${r}/plan`, content: "A made-up plan.\n" });
+    expect(plan.status).toBe(201);
+    const add = targets.map((target, i) => ({ target, relationship: "covers", metadata: { order: i, role: `r${i}` } }));
+    const linked = await api.patch(`/notes/${plan.body.id}`, { links: { add }, if_updated_at: plan.body.updatedAt });
+    expect(linked.status, linked.text.slice(0, 300)).toBe(200);
+
+    const x = await safeFetch(`${vaultUrl()}/api/export`, { headers: { authorization: `Bearer ${await token("read")}` } });
+    expect(x.status).toBe(200);
+    const file = untar(new Uint8Array(await x.arrayBuffer())).find((f) => f.name === `${r}/plan.md`);
+    expect(file).toBeTruthy();
+    const text = new TextDecoder().decode(file!.bytes);
+    const fm = text.slice(0, text.indexOf("\n---", 4));
+    // YAML single-quoted scalars that are links: `''` is a quote inside one.
+    const words = [...fm.matchAll(/'(\[\[(?:[^']|'')*?\]\])'/g)].map((m) => m[1]!.replaceAll("''", "'"));
+    expect(words, fm).toHaveLength(firstLines.length);
+    const strict = /^\[\[([^\]|]+)(?:\|([^\]]*))?\]\]$/; // the importer's reader before R4-P0-03
+    expect(words.map((w) => strict.exec(w)?.[1]).sort(), fm).toEqual(firstLines.map((_, i) => `${r}/t${i}`).sort());
+    for (let i = 0; i < firstLines.length; i++) expect(fm).toContain(`role: r${i}`);
+    const back = await api.get(`/notes/${plan.body.id}?include_links=true`);
+    const items = (back.body.links?.out ?? []).flatMap((g: any) => g.items ?? []);
+    expect(items.map((it: any) => it.id).sort()).toEqual([...targets].sort());
+  });
+});

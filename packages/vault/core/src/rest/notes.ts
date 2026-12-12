@@ -1294,7 +1294,8 @@ async function handleNotesInner(
           results = page.notes;
           nextCursor = page.next_cursor;
         } else {
-          results = await store.queryNotes(queryOpts);
+          // A scoped page holds the first `limit` notes the caller may see (not a page of all notes, filtered after).
+          results = await store.queryNotes(queryOpts, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
         }
       } catch (e: any) {
         // QueryError (non-indexed order_by, unknown operator, ...) surfaces

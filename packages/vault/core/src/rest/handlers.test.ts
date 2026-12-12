@@ -417,4 +417,52 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await headRec.text()).toBe("");
     expect(headRec.headers.get("etag")).toBe(getRec.headers.get("etag"));
   });
+  // R4-P2-05/06: `fields` was cast and spread unchecked, so `"nope"` was stored as {"0":"n","1":"o",...} with a 200.
+  test.each([["a string", "nope"], ["an array", [1, 2]], ["a number", 42], ["a boolean", true], ["a map with a string field", { a: "x" }], ["a map with a null field", { a: null }]])(
+    "PUT /api/types/:name refuses %s as fields with 400 and stores nothing",
+    async (_label, fields) => {
+      const store = new SqliteStore(new Database(":memory:"));
+      const ctx = makeCtx(store);
+      const put = (body: unknown) => {
+        const req = new Request("http://localhost/api/types/shape", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        TYPES_SPACE_REQUESTS.add(req);
+        return handleTags(req, "/shape", ctx);
+      };
+      for (const replace of [false, true]) {
+        const r = await put({ fields, ...(replace ? { replace_fields: true } : {}) });
+        expect(r.status).toBe(400);
+        const body = (await r.json()) as any;
+        expect(body.error_type).toBe("invalid_request");
+        expect(body.field).toBe("fields");
+      }
+      const get = new Request("http://localhost/api/types/shape");
+      TYPES_SPACE_REQUESTS.add(get);
+      const after = await handleTags(get, "/shape", ctx);
+      expect(after.status === 404 || ((await after.json()) as any).fields === null).toBe(true);
+      // A field map, and null to clear, still work.
+      expect((await put({ fields: { role: { type: "string" } } })).status).toBe(200);
+      expect((await put({ fields: null })).status).toBe(200);
+    },
+  );
+  // Found by the R4 door run: without a cursor, a scoped list read `limit` rows of the whole vault and then dropped
+  // the ones the key can't see, so a key whose records sat past the first page of others got `[]`, no cursor, no
+  // warning. The cursor path already read on until the page was full (scope gap 2); now this one does too.
+  test("a scoped list without a cursor fills its page with what the key can see, past records it can't", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    for (let i = 0; i < 230; i++) await store.createNote(`other ${i}`, { path: `Other/${i}`, tags: ["other"] });
+    const mine = [];
+    for (let i = 0; i < 3; i++) mine.push((await store.createNote(`recipe ${i}`, { path: `Recipes/${i}`, tags: ["recipe"] })).id);
+    const host = makeMemoryHost();
+    const allowed = await expandTokenTagScope(store, ["recipe"], host);
+    const ctx = makeCtx(store, { host, tagScope: { allowed, raw: ["recipe"] } });
+    const list = async (q: string) => {
+      const r = await handleNotes(new Request(`http://localhost/api/notes?${q}`), "", ctx);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as any[]).map((n) => n.id);
+    };
+    expect((await list("limit=100")).sort()).toEqual([...mine].sort());
+    expect(await list("limit=2")).toHaveLength(2);
+    expect((await list("limit=2&offset=2")).length).toBe(1);
+    expect((await list("limit=100&sort=desc")).sort()).toEqual([...mine].sort());
+  });
 });
