@@ -324,9 +324,14 @@ describe("parachute restore", () => {
     expect(() => renamedVaultYaml("name: a\nother:\n  - id: k9\n    key_hash: sha256:x\n", "b")).toThrow(/a key would stay/);
     // No vault.yaml at all (an older snapshot): a fresh one with the new name and a creation time that stays put.
     expect(renamedVaultYaml("", "x")).toMatch(/^name: x\ncreated_at: "\d{4}-/);
-    // A multi-line flow list goes to its closing bracket; a comment after the block stays; CRLF and --- are fine.
-    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys: [\n  {id: k1, key_hash: h}\n]\nother: 1\n', "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
-    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n    key_hash: h\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\n\n# Search\nsearch:\n  auto_hybrid: true\n');
+    // A flow list over several lines is refused, whatever is quoted inside it.
+    expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys: [\n  {id: k1, label: "team #1"}, {id: k2, key_hash: h}\n]\nother: 1\n', "b")).toThrow(/flow list/);
+    expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  [\n  {id: k1}\n]\nother: 1\n', "b")).toThrow(/flow list/);
+    // A comment after the block stays, unless it is a commented-out key.
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n    key_hash: h\n#  - id: old\n#    key_hash: sha256:x\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\n\n# Search\nsearch:\n  auto_hybrid: true\n');
+    // A created_at on the next line is kept as it is; one the vault can't read back is refused.
+    expect(renamedVaultYaml('name: a\ncreated_at:\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toBe('name: b\ncreated_at:\n  "2020-01-01T00:00:00Z"\nother: 1\n');
+    expect(() => renamedVaultYaml('name: a\ncreated_at: ""\nother: 1\n', "b")).toThrow(/created_at/);
     expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
     expect(renamedVaultYaml('---\ncreated_at: "t"\ndescription: hi\n', "b")).toBe('---\nname: b\ncreated_at: "t"\ndescription: hi\n');
   });
