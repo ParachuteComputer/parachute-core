@@ -963,8 +963,8 @@ export interface Held {
 
 /**
  * A sharp loss (T-700 P0-2): a vault with records that has none now, or has lost at least half of them and at least
- * SHRINK_MIN_LOST. A snapshot holding a vault the newest one lost this way is not pruned: the newest may be of a
- * home whose vault.db was deleted or emptied, and the earlier one is then the only good copy.
+ * SHRINK_MIN_LOST. For a vault the newest one lost this way, prune keeps the latest and the fullest earlier copies: the
+ * newest may be of a home whose vault.db was deleted or emptied, and the earlier ones are then the only good copies.
  */
 export const SHRINK_MIN_LOST = 5;
 
@@ -1013,8 +1013,8 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
 
 /**
  * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So are,
- * for each vault the newest lost (lossSince), the newest earlier snapshot holding it and the one holding most of its
- * records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
+ * for each vault the newest lost (lossSince), the newest earlier snapshot holding more of it than the newest and the
+ * one holding most of its records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
  */
 export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION, held: Held[] = []): number {
   const all = listSnapshots(dir);
@@ -1027,8 +1027,8 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     return m?.version === 2 && !m.unreadable?.length;
   });
   if (complete) keep.add(complete);
-  // For each lost vault, two copies at most: the newest earlier snapshot holding it (the latest work, even when that
-  // one shows part of the loss) and the one holding most of its records (100 then 40 then 0 keeps the 100 too).
+  // For each lost vault, two copies at most: the newest earlier snapshot holding more of it than the newest does (the
+  // latest work) and the one holding most of its records (100 then 40 then 0 keeps the 100 too).
   const newest = all[all.length - 1];
   if (newest) {
     const newestAt = snapshotDate(newest)!.getTime();
@@ -1040,6 +1040,7 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     // was found gone. Both are pinned while it is held, so its 30 days count from the removal and don't slide.
     const lastSeen = new Map<string, string>();
     const foundGone = new Map<string, string>();
+    const now = vaultRecords(dir, newest);
     let later = newest;
     for (const name of [...all].reverse()) {
       if (name === newest) continue;
@@ -1049,7 +1050,8 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
         if (!lastSeen.has(v)) (lastSeen.set(v, name), foundGone.set(v, later));
       }
       for (const [v, n] of r?.counts ?? []) {
-        if (!latest.has(v)) latest.set(v, name);
+        // The latest work: the newest copy with more records than the newest snapshot has (one as empty adds nothing).
+        if (!latest.has(v) && (n == null || n > (now?.counts.get(v) ?? 0))) latest.set(v, name);
         const f = fullest.get(v);
         if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
       }

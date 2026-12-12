@@ -632,6 +632,21 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(listSnapshots(h.dir)).toEqual([full.snapshot!, partial.snapshot!, last.snapshot!]);
   });
 
+  test("a copy as empty as the newest is not held as the latest work", () => {
+    const h = makeHome();
+    addNotes(h.vault, 9); // 10 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes"); // 0
+    db.close();
+    runBackup(h.home, { now: at(1, 8), env: h.env });
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot)).toEqual([full.snapshot!]);
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, snapshotName(at(2, 8))]);
+  });
+
   test("work added between the fullest copy and the loss is kept too", () => {
     const h = makeHome();
     addNotes(h.vault, 99); // 100 records
@@ -645,8 +660,9 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     db2.run("DELETE FROM notes WHERE id LIKE 'new%'"); // 40: the 20 new ones are only in the day-1 snapshot
     db2.close();
     runBackup(h.home, { now: at(2, 8), env: h.env });
+    runBackup(h.home, { now: at(3, 8), env: h.env }); // one more backup after the loss: day 2 is as small as the newest
     const held: { snapshot: string; why: string }[] = [];
-    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    prune(h.dir, at(3, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
     expect(held.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, newer.snapshot!]);
     expect(held.find((x) => x.snapshot === newer.snapshot)!.why).toContain("(60 records)");
   });
