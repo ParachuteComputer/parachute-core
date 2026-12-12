@@ -85,8 +85,15 @@ export interface TranscribeResult {
 export interface ProviderAvailability {
   /** True when the provider can service `transcribe()` calls right now. */
   ok: boolean;
+  /**
+   * Optional machine-readable state/error code when `ok` is false (e.g.
+   * `"starting"`, `"engine_broken"`, `"missing_provider"`).
+   */
+  code?: string;
   /** Human-readable cause when `ok` is false (e.g. "no scribe URL configured"). */
   reason?: string;
+  /** Actionable repair command when the operator can fix it (e.g. "parachute setup transcription"). */
+  fixCommand?: string;
 }
 
 /**

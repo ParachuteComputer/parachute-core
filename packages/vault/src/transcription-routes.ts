@@ -39,7 +39,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readEnvFile, setEnvVar } from "./config.ts";
-import { getTranscriptionWorker } from "./transcription-registry.ts";
+import {
+  getTranscriptionReadiness,
+  getTranscriptionWorker,
+  type RuntimeTranscriptionReadiness,
+} from "./transcription-registry.ts";
 import {
   DEFAULT_MODEL_ID,
   findModel,
@@ -49,9 +53,12 @@ import {
 import {
   binaryNameFor,
   candidateBinDirs,
+  checkBinaryArch,
+  engineFingerprint,
   managedModelDir,
   resolveCliBinary,
   resolveFfmpeg,
+  type BinaryArchCheckResult,
 } from "./transcription/resolve-binary.ts";
 import {
   resolveTranscriptionModelId,
@@ -92,14 +99,22 @@ export interface TranscriptionSnapshot {
   /** ffmpeg, required for transcoding regardless of provider. */
   ffmpeg: { path: string | null };
   /**
-   * True when everything needed to transcribe is present. Distinct from
-   * `active`: flipping a preference changes `ready` immediately, but the
+   * True when everything needed to transcribe is present and healthy. Distinct
+   * from `active`: flipping a preference changes `ready` immediately, but the
    * running worker only picks it up on restart.
    */
   ready: boolean;
+  /**
+   * Machine-readable readiness state: `"ready"`, `"starting"` (one-time boot
+   * probe in flight), `"engine_broken"` (wrong-arch binary or failed probe),
+   * or `"unavailable"` (missing provider/binary/model/ffmpeg).
+   */
+  status: "ready" | "starting" | "engine_broken" | "unavailable";
+  /** Machine-readable refusal/error code when not ready/starting; `null` otherwise. */
+  error_code: "engine_broken" | "missing_provider" | null;
   /** Whether the running process has a transcription worker live. */
   active: boolean;
-  /** `true` when `ready !== active` — restart to apply. */
+  /** `true` when `ready !== active` (and not `starting`/`engine_broken`) — restart to apply. */
   restart_required: boolean;
   /** Human-readable reason when `ready` is false; `null` when ready. */
   reason: string | null;
@@ -140,6 +155,9 @@ export interface SnapshotDeps {
   resolveBinaryImpl?: (engine: "parakeet" | "whisper") => string | undefined;
   resolveFfmpegImpl?: () => string | undefined;
   existsImpl?: (p: string) => boolean;
+  checkBinaryArchImpl?: (binPath: string) => BinaryArchCheckResult;
+  readiness?: RuntimeTranscriptionReadiness | null;
+  fingerprintImpl?: (binPath: string | undefined, modelPath: string | undefined) => string;
 }
 
 /**
@@ -160,6 +178,9 @@ export function buildTranscriptionSnapshot(
   const exists = deps.existsImpl ?? existsSync;
   const resolveBin = deps.resolveBinaryImpl ?? resolveCliBinary;
   const resolveFf = deps.resolveFfmpegImpl ?? resolveFfmpeg;
+  const checkArch = deps.checkBinaryArchImpl ?? ((p: string) => checkBinaryArch(p));
+  const fingerprintOf = deps.fingerprintImpl ?? engineFingerprint;
+  const runtimeReadiness = deps.readiness !== undefined ? deps.readiness : getTranscriptionReadiness();
 
   const provider = resolveTranscriptionProviderName();
   const modelId = resolveTranscriptionModelId();
@@ -171,30 +192,83 @@ export function buildTranscriptionSnapshot(
   const ffmpegPath = resolveFf() ?? null;
   const modelInstalled = model ? exists(join(modelDir, model.filename)) : false;
 
-  // Readiness is provider-specific. `whisper-cpp` needs binary + model +
-  // ffmpeg; the remote provider needs a URL, which the worker resolves itself.
+  // Readiness is provider-specific. `whisper-cpp` needs a host-compatible
+  // binary + model + ffmpeg (plus a passing boot probe when running); the
+  // remote provider needs a URL, which the worker resolves itself.
   let ready: boolean;
+  let status: "ready" | "starting" | "engine_broken" | "unavailable";
+  let errorCode: "engine_broken" | "missing_provider" | null = null;
   let reason: string | null = null;
   let fix: string | null = null;
+  // The running engine is broken, but the binary or model on disk changed
+  // since it was found broken (the operator likely ran the repair). Whether
+  // the new files work only a fresh start's probe can tell, so say a restart
+  // is needed to try them, instead of repeating the old reason.
+  let repairedOnDisk = false;
 
   if (provider === "whisper-cpp") {
-    const missing: string[] = [];
-    if (!model) missing.push(`the model id "${modelId}" isn't in the catalog`);
-    if (!binPath) missing.push(`the ${binaryNameFor(engine)} binary`);
-    if (model && !modelInstalled) missing.push(`the model file (${model.label}, ${model.sizeMb} MB)`);
-    if (!ffmpegPath) missing.push("ffmpeg (needed to transcode audio to 16 kHz mono WAV)");
-    ready = missing.length === 0;
-    if (!ready) {
-      reason = `Not ready — missing ${missing.join("; ")}.`;
-      fix = !ffmpegPath && binPath && modelInstalled
-        ? "brew install ffmpeg   # or: sudo apt install ffmpeg"
-        : "parachute-vault transcription install";
+    const runtimeBroken = runtimeReadiness?.provider === provider && runtimeReadiness.status === "engine_broken"
+      ? runtimeReadiness : null;
+    repairedOnDisk = Boolean(
+      runtimeBroken?.fingerprint &&
+        runtimeBroken.fingerprint !== fingerprintOf(binPath ?? undefined, model ? join(modelDir, model.filename) : undefined),
+    );
+    const archCheck = binPath ? checkArch(binPath) : null;
+    if (archCheck && !archCheck.ok) {
+      // The files on disk are still wrong: a restart wouldn't help.
+      repairedOnDisk = false;
+      ready = false;
+      status = "engine_broken";
+      errorCode = "engine_broken";
+      reason = archCheck.reason;
+      fix = archCheck.fixCommand;
+    } else if (runtimeBroken && !repairedOnDisk) {
+      ready = false;
+      status = "engine_broken";
+      errorCode = "engine_broken";
+      reason = runtimeBroken.reason;
+      fix = runtimeBroken.fixCommand;
+    } else {
+      const missing: string[] = [];
+      if (!model) missing.push(`the model id "${modelId}" isn't in the catalog`);
+      if (!binPath) missing.push(`the ${binaryNameFor(engine)} binary`);
+      if (model && !modelInstalled) missing.push(`the model file (${model.label}, ${model.sizeMb} MB)`);
+      if (!ffmpegPath) missing.push("ffmpeg (needed to transcode audio to 16 kHz mono WAV)");
+
+      if (missing.length > 0) {
+        ready = false;
+        status = "unavailable";
+        errorCode = "missing_provider";
+        reason = `Not ready — missing ${missing.join("; ")}.`;
+        fix = !ffmpegPath && binPath && modelInstalled
+          ? "brew install ffmpeg   # or: sudo apt install ffmpeg"
+          : "parachute-vault transcription install";
+      } else if (repairedOnDisk) {
+        // Changed on disk; the running process still holds the broken engine.
+        ready = false;
+        status = "engine_broken";
+        errorCode = "engine_broken";
+        reason = "The transcription engine's files changed since it failed. Restart the vault to try them.";
+        fix = "parachute restart";
+      } else if (runtimeReadiness && runtimeReadiness.provider === provider && runtimeReadiness.status === "starting") {
+        ready = false;
+        status = "starting";
+        errorCode = null;
+        reason = runtimeReadiness.reason;
+        fix = null;
+      } else {
+        ready = true;
+        status = "ready";
+        errorCode = null;
+      }
     }
   } else {
     // Any other provider: we can't introspect it from here, so defer to
     // whether the server actually started a worker. Saying "ready" about a
     // provider we haven't checked is how the silent-no-op bug happened.
     ready = activeOverride ?? getTranscriptionWorker() !== null;
+    status = ready ? "ready" : "unavailable";
+    errorCode = ready ? null : "missing_provider";
     if (!ready) {
       reason =
         `Provider "${provider}" has no reachable backend. Local transcription needs ` +
@@ -206,7 +280,11 @@ export function buildTranscriptionSnapshot(
   // Read the SHARED registry the server populates at boot, mirroring how the
   // embeddings snapshot reads its provider state. Defaulting to `false` here
   // would report "not active" on a perfectly working box.
-  const active = activeOverride ?? getTranscriptionWorker() !== null;
+  const workerLive = activeOverride ?? getTranscriptionWorker() !== null;
+  const active = status === "engine_broken" ? false : workerLive;
+  const restart_required = repairedOnDisk
+    ? true
+    : status === "starting" || status === "engine_broken" ? false : ready !== active;
 
   return {
     provider,
@@ -223,8 +301,10 @@ export function buildTranscriptionSnapshot(
     },
     ffmpeg: { path: ffmpegPath },
     ready,
+    status,
+    error_code: errorCode,
     active,
-    restart_required: ready !== active,
+    restart_required,
     reason,
     fix_command: fix,
   };

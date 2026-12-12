@@ -216,3 +216,114 @@ describe("GET handler", () => {
     expect(typeof body.ready).toBe("boolean");
   });
 });
+
+describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
+  beforeEach(() => {
+    process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+    installBinary("parakeet-cli");
+    installModel("ggml-parakeet-tdt-0.6b-v3-q4_k.bin");
+    installFfmpeg();
+  });
+
+  test("wrong-arch binary reports status=engine_broken, ready=false, fix=parachute setup transcription", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(false),
+      checkBinaryArchImpl: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("engine_broken");
+    expect(s.error_code).toBe("engine_broken");
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.reason).toContain("x86-64");
+    expect(s.fix_command).toBe("parachute setup transcription");
+  });
+
+  test("boot probe starting reports status=starting, ready=false, restart_required=false", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(true),
+      readiness: {
+        status: "starting",
+        provider: "whisper-cpp",
+        reason: "whisper-cpp is starting up (boot probe in progress)",
+      },
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("starting");
+    expect(s.error_code).toBeNull();
+    expect(s.active).toBe(true);
+    expect(s.restart_required).toBe(false);
+  });
+
+  test("failed boot probe reports status=engine_broken with repair hint", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(true),
+      readiness: {
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "parakeet-cli failed startup probe (exit 127): libggml.so missing — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      },
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("engine_broken");
+    expect(s.error_code).toBe("engine_broken");
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.fix_command).toBe("parachute setup transcription");
+  });
+
+  test("after a repair on disk, the broken engine reads as 'restart to try it', not the old reason", () => {
+    const broken = {
+      status: "engine_broken" as const,
+      provider: "whisper-cpp",
+      reason: "parakeet-cli is built for linux/x86-64 (ELF) — run `parachute setup transcription`",
+      fixCommand: "parachute setup transcription",
+      fingerprint: "boot-files",
+    };
+    // Same files as at boot: still broken, old reason.
+    const still = buildTranscriptionSnapshot({ ...deps(false), readiness: broken, fingerprintImpl: () => "boot-files" });
+    expect(still.status).toBe("engine_broken");
+    expect(still.reason).toContain("x86-64");
+    expect(still.restart_required).toBe(false);
+
+    // The operator ran the repair: files changed, and they pass on their own.
+    const fixed = buildTranscriptionSnapshot({ ...deps(false), readiness: broken, fingerprintImpl: () => "new-files" });
+    expect(fixed.status).toBe("engine_broken");
+    // Not "ready": only a fresh start's probe can say the new files work.
+    expect(fixed.ready).toBe(false);
+    expect(fixed.active).toBe(false);
+    expect(fixed.restart_required).toBe(true);
+    expect(fixed.reason).toContain("Restart");
+    expect(fixed.fix_command).toBe("parachute restart");
+
+    // Files changed, but the binary on disk is still for another machine: a restart wouldn't help.
+    const stillWrong = buildTranscriptionSnapshot({
+      ...deps(false),
+      readiness: broken,
+      fingerprintImpl: () => "new-files",
+      checkBinaryArchImpl: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "built for linux/x86-64",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(stillWrong.status).toBe("engine_broken");
+    expect(stillWrong.restart_required).toBe(false);
+    expect(stillWrong.fix_command).toBe("parachute setup transcription");
+  });
+});

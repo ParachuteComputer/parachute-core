@@ -223,6 +223,255 @@ describe("transcribe — error taxonomy", () => {
 });
 
 // ---------------------------------------------------------------------------
+// T-701 Slice C1: Binary header arch check + one-time startup boot probe
+// ---------------------------------------------------------------------------
+
+function makeElfHeader(eMachine: number): Uint8Array {
+  const buf = new ArrayBuffer(64);
+  const b = new Uint8Array(buf);
+  const v = new DataView(buf);
+  b[0] = 0x7f; b[1] = 0x45; b[2] = 0x4c; b[3] = 0x46;
+  b[4] = 2; b[5] = 1; b[6] = 1;
+  v.setUint16(18, eMachine, true);
+  return b;
+}
+
+describe("Spark arch-mismatch regression & boot probe (T-701 C1)", () => {
+  test("wrong-arch ELF x86-64 binary on linux/arm64 reports engine_broken and NEVER spawns", async () => {
+    let spawnCount = 0;
+    const p = makeProvider(
+      async () => {
+        spawnCount++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      {
+        platform: "linux",
+        arch: "arm64",
+        readHeaderImpl: () => makeElfHeader(62), // EM_X86_64 on ARM64 Linux
+      },
+    );
+
+    const avail = await p.available();
+    expect(avail.ok).toBe(false);
+    expect(avail.code).toBe("engine_broken");
+    expect(avail.reason).toContain("x86-64");
+    expect(avail.reason).toContain("linux/arm64");
+    expect(avail.reason).toContain("parachute setup transcription");
+    expect(avail.fixCommand).toBe("parachute setup transcription");
+
+    // Boot probe must not spawn a mismatched binary either.
+    const probe = await p.startBootProbe();
+    expect(probe.ok).toBe(false);
+    if (!probe.ok) {
+      expect(probe.code).toBe("engine_broken");
+      expect(probe.fixCommand).toBe("parachute setup transcription");
+    }
+
+    // transcribe() fails fast as non-retriable engine_broken (never burns 3 retries).
+    let caught: TranscriptionError | undefined;
+    try {
+      await p.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      caught = e as TranscriptionError;
+    }
+    expect(caught).toBeInstanceOf(TranscriptionError);
+    expect(caught?.code).toBe("engine_broken");
+    expect(caught?.retriable).toBe(false);
+    expect(spawnCount).toBe(0);
+  });
+
+  test("boot probe starting → ready: uploads arriving while starting wait cleanly and succeed", async () => {
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    const cmds: string[][] = [];
+    let probeWavPath = "";
+
+    const p = makeProvider(
+      async (cmd) => {
+        cmds.push(cmd);
+        if (cmd[0] === "/bin/parakeet-cli" && cmd[4]?.includes("parachute-boot-probe-")) {
+          probeWavPath = cmd[4]!;
+          expect(existsSync(probeWavPath)).toBe(true);
+          await probeGate;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd[0] === "ffmpeg") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "  Transcribed after probe. \n", stderr: "" };
+      },
+      {
+        platform: "linux",
+        arch: "arm64",
+        readHeaderImpl: () => makeElfHeader(183), // EM_AARCH64 matches
+      },
+    );
+
+    const probePromise = p.startBootProbe();
+    expect(p.getProbeState().status).toBe("starting");
+    const duringAvail = await p.available();
+    expect(duringAvail.ok).toBe(false);
+    expect(duringAvail.code).toBe("starting");
+
+    // Upload arrives while `starting` — must wait rather than fail!
+    const transcribePromise = p.transcribe({
+      audio: AUDIO,
+      mimeType: "audio/webm",
+      filename: "memo.webm",
+    });
+
+    // Release the boot probe; both probe and queued transcription settle cleanly.
+    releaseProbe();
+    const probeRes = await probePromise;
+    expect(probeRes).toEqual({ ok: true });
+    expect(p.getProbeState().status).toBe("ready");
+    expect(existsSync(probeWavPath)).toBe(false); // temp silent WAV cleaned up
+
+    const result = await transcribePromise;
+    expect(result.text).toBe("Transcribed after probe.");
+    expect((await p.available()).ok).toBe(true);
+    // 1 boot probe + 1 ffmpeg + 1 CLI
+    expect(cmds).toHaveLength(3);
+  });
+
+  test("boot probe starting → engine_broken: waiting upload fails fast without retrying or spawning ffmpeg", async () => {
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    let spawnCount = 0;
+
+    const p = makeProvider(
+      async () => {
+        spawnCount++;
+        await probeGate;
+        return {
+          exitCode: 127,
+          stdout: "",
+          stderr: "parakeet-cli: error while loading shared libraries: libggml.so: cannot open shared object file",
+        };
+      },
+      {
+        platform: "linux",
+        arch: "arm64",
+        readHeaderImpl: () => makeElfHeader(183),
+      },
+    );
+
+    const probePromise = p.startBootProbe();
+    expect(p.getProbeState().status).toBe("starting");
+
+    const waitingTranscribe = p.transcribe({
+      audio: AUDIO,
+      mimeType: "audio/webm",
+      filename: "memo.webm",
+    });
+
+    releaseProbe();
+    const probeRes = await probePromise;
+    expect(probeRes.ok).toBe(false);
+    expect(p.getProbeState().status).toBe("engine_broken");
+
+    let caught: TranscriptionError | undefined;
+    try {
+      await waitingTranscribe;
+    } catch (e) {
+      caught = e as TranscriptionError;
+    }
+    expect(caught).toBeInstanceOf(TranscriptionError);
+    expect(caught?.code).toBe("engine_broken");
+    expect(caught?.retriable).toBe(false);
+    expect(caught?.message).toContain("libggml.so");
+    expect(caught?.message).toContain("parachute setup transcription");
+
+    // Subsequent upload fails fast immediately without spawning anything else.
+    let caught2: TranscriptionError | undefined;
+    try {
+      await p.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "memo2.webm" });
+    } catch (e) {
+      caught2 = e as TranscriptionError;
+    }
+    expect(caught2?.code).toBe("engine_broken");
+    expect(caught2?.retriable).toBe(false);
+    expect(spawnCount).toBe(1); // Only the one-time boot probe ever ran!
+  });
+
+  test("a probe that times out or can't spawn on a busy box never latches engine_broken", async () => {
+    // Timeout (exit 124): the binary launched and was still loading a big model.
+    const slow = makeProvider(async () => ({ exitCode: 124, stdout: "", stderr: "[transcribe-cli timed out]" }));
+    expect((await slow.startBootProbe()).ok).toBe(true);
+    expect(slow.getProbeState().status).toBe("ready");
+
+    // Out of file descriptors at boot: says nothing about the engine.
+    const busy = makeProvider(async () => ({ exitCode: 127, stdout: "", stderr: "EMFILE: too many open files" }));
+    expect((await busy.startBootProbe()).ok).toBe(true);
+    expect(busy.getProbeState().status).toBe("idle");
+    expect((await busy.available()).code).not.toBe("engine_broken");
+
+    // Killed by a signal: stop() on shutdown (143) or the OOM killer (137).
+    for (const code of [137, 143]) {
+      const killed = makeProvider(async () => ({ exitCode: code, stdout: "", stderr: "" }));
+      expect((await killed.startBootProbe()).ok).toBe(true);
+      expect(killed.getProbeState().status).toBe("idle");
+    }
+
+    // A crash is the engine's own fault: SIGILL (CPU features this box lacks), SIGABRT, SIGSEGV.
+    for (const code of [132, 134, 139]) {
+      const crashed = makeProvider(async () => ({ exitCode: code, stdout: "", stderr: "" }));
+      expect((await crashed.startBootProbe()).ok).toBe(false);
+      expect(crashed.getProbeState().status).toBe("engine_broken");
+    }
+
+    // On real audio, one odd file can crash the engine: that fails the file, not the engine.
+    const oneBadFile = makeProvider(scripted({}, { exitCode: 139, stderr: "" }));
+    let crashErr: TranscriptionError | undefined;
+    try {
+      await oneBadFile.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      crashErr = e as TranscriptionError;
+    }
+    expect(crashErr?.retriable).toBe(true);
+    expect(oneBadFile.getProbeState().status).not.toBe("engine_broken");
+
+    // SIGILL is the binary built for CPU features this box lacks: no audio causes it, so it is the engine.
+    const noAvx = makeProvider(scripted({}, { exitCode: 132, stderr: "" }));
+    let illErr: TranscriptionError | undefined;
+    try {
+      await noAvx.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      illErr = e as TranscriptionError;
+    }
+    expect(illErr?.code).toBe("engine_broken");
+    expect(noAvx.getProbeState().status).toBe("engine_broken");
+
+    // A transient 127 during transcribe stays retriable too.
+    const blip = makeProvider(scripted({}, { exitCode: 127, stderr: "EAGAIN: resource temporarily unavailable" }));
+    let caught: TranscriptionError | undefined;
+    try {
+      await blip.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      caught = e as TranscriptionError;
+    }
+    expect(caught?.retriable).toBe(true);
+    expect(blip.getProbeState().status).toBe("idle");
+  });
+
+  test("permanent exec failure during transcribe (exit 126 / Exec format error) latches engine_broken non-retriable", async () => {
+    const p = makeProvider(
+      scripted({}, { exitCode: 126, stderr: "cannot execute binary file: Exec format error" }),
+    );
+    let caught: TranscriptionError | undefined;
+    try {
+      await p.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      caught = e as TranscriptionError;
+    }
+    expect(caught?.code).toBe("engine_broken");
+    expect(caught?.retriable).toBe(false);
+    expect(p.getProbeState().status).toBe("engine_broken");
+    expect((await p.available()).code).toBe("engine_broken");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // LIVE — shells the real binaries. Skipped when they aren't installed.
 //
 // Everything above is only as true as its fixtures. This is the block that

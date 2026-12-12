@@ -69,6 +69,8 @@ export interface TranscriptionModel {
   minRamMb: number;
   /** One line for the picker — what this trades away. */
   note: string;
+  /** Optional pinned lowercase-hex sha256 digest for offline/catalog integrity verification. */
+  sha256?: string;
 }
 
 /**

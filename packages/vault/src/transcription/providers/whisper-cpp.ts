@@ -57,10 +57,38 @@ import {
   type TranscriptionProvider,
 } from "../../../core/src/transcription/provider.ts";
 import type { TranscriptionEngine } from "../models.ts";
+import { silentWav16kMono } from "../install-whisper-exec.ts";
+import {
+  checkBinaryArch,
+  ENGINE_CRASH_EXIT_CODES,
+  engineFingerprint,
+  isPermanentEngineFailure,
+  TRANSIENT_SPAWN_FAILURE_RE,
+  TRANSCRIPTION_REPAIR_COMMAND,
+  type BinaryArchCheckResult,
+} from "../resolve-binary.ts";
 import { defaultSpawnRunner, type SpawnRunner } from "./transcribe-cpp.ts";
 
 /** Local CPU inference on long audio can be slow; generous default. */
 const DEFAULT_TIMEOUT_MS = 600_000;
+/** Startup silent-WAV probe timeout (ms). */
+const DEFAULT_PROBE_TIMEOUT_MS = 60_000;
+
+export type BootProbeResult =
+  | { ok: true; /** Set when the probe settled without proof either way (timeout, kill, busy box). */ unproven?: string }
+  | { ok: false; code: "engine_broken"; reason: string; fixCommand: string };
+
+export type BootProbeState =
+  | { status: "idle" }
+  | { status: "starting"; promise: Promise<BootProbeResult> }
+  | { status: "ready" }
+  | {
+      status: "engine_broken";
+      reason: string;
+      fixCommand: string;
+      /** `engineFingerprint()` of the binary + model when this was latched. */
+      fingerprint: string;
+    };
 
 export interface WhisperCppProviderOpts {
   /** Path to `parakeet-cli` or `whisper-cli`. Undefined ⇒ unavailable. */
@@ -73,6 +101,8 @@ export interface WhisperCppProviderOpts {
   ffmpegPath?: string;
   /** Per-transcription timeout (ms). Default 600s. */
   timeoutMs?: number;
+  /** Boot-probe timeout (ms). Default 60s. */
+  probeTimeoutMs?: number;
   /** Subprocess runner (tests inject a mock). */
   spawn?: SpawnRunner;
   /** Existence probe (tests inject). */
@@ -81,6 +111,12 @@ export interface WhisperCppProviderOpts {
   whichImpl?: (cmd: string) => string | null;
   /** Scratch dir for temp audio. Default `os.tmpdir()`. */
   tmpDir?: string;
+  /** Host platform override for binary header architecture check (tests inject). */
+  platform?: string;
+  /** Host arch override for binary header architecture check (tests inject). */
+  arch?: string;
+  /** Header reader override for binary architecture check (tests inject). */
+  readHeaderImpl?: (p: string) => Uint8Array | null;
 }
 
 /**
@@ -131,12 +167,18 @@ export class WhisperCppProvider implements TranscriptionProvider {
   private readonly modelPath: string | undefined;
   private readonly ffmpegPath: string;
   private readonly timeoutMs: number;
+  private readonly probeTimeoutMs: number;
   private readonly spawn: SpawnRunner;
   private readonly existsImpl: (p: string) => boolean;
   private readonly whichImpl: (cmd: string) => string | null;
   private readonly tmpDir: string;
+  private readonly platform: string | undefined;
+  private readonly arch: string | undefined;
+  private readonly readHeaderImpl: ((p: string) => Uint8Array | null) | undefined;
   /** Once available, stays available for this process — avoids re-statting. */
   private cachedAvailable = false;
+  /** Cached header-check / startup boot-probe state. */
+  private probeState: BootProbeState = { status: "idle" };
 
   constructor(opts: WhisperCppProviderOpts) {
     this.binPath = opts.binPath;
@@ -144,10 +186,178 @@ export class WhisperCppProvider implements TranscriptionProvider {
     this.modelPath = opts.modelPath;
     this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.spawn = opts.spawn ?? defaultSpawnRunner;
     this.existsImpl = opts.existsImpl ?? existsSync;
     this.whichImpl = opts.whichImpl ?? ((cmd) => Bun.which(cmd));
     this.tmpDir = opts.tmpDir ?? tmpdir();
+    this.platform = opts.platform;
+    this.arch = opts.arch;
+    this.readHeaderImpl = opts.readHeaderImpl;
+  }
+
+  /** Latch `engine_broken` with `reason` and return the matching probe result. */
+  private latchBroken(reason: string): BootProbeResult {
+    this.probeState = {
+      status: "engine_broken",
+      reason,
+      fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+      fingerprint: engineFingerprint(this.binPath, this.modelPath),
+    };
+    this.cachedAvailable = false;
+    return { ok: false, code: "engine_broken", reason, fixCommand: TRANSCRIPTION_REPAIR_COMMAND };
+  }
+
+  /** Current cached startup probe / header check state. */
+  getProbeState(): BootProbeState {
+    return this.probeState;
+  }
+
+  /** Instant, spawn-free binary header architecture check. Latches `engine_broken` on mismatch. */
+  private checkArch(): BinaryArchCheckResult {
+    if (!this.binPath) return { ok: true, header: { format: "unknown" } };
+    const res = checkBinaryArch(this.binPath, {
+      platform: this.platform,
+      arch: this.arch,
+      readHeaderImpl: this.readHeaderImpl,
+    });
+    if (!res.ok) {
+      this.probeState = {
+        status: "engine_broken",
+        reason: res.reason,
+        fixCommand: res.fixCommand,
+        fingerprint: engineFingerprint(this.binPath, this.modelPath),
+      };
+      this.cachedAvailable = false;
+    }
+    return res;
+  }
+
+  /**
+   * Run the one-time startup probe against a tiny 1-second silent 16 kHz mono
+   * WAV to verify the binary + model actually launch and exit 0 (catching
+   * missing shared libraries, corrupt models, bad flags, etc.).
+   *
+   * Idempotent: returns the in-flight promise if already `starting`, or the
+   * cached result once settled. Never spawns if the binary is absent, the
+   * model is absent, or the ELF/Mach-O header arch check fails.
+   */
+  startBootProbe(): Promise<BootProbeResult> {
+    if (this.probeState.status === "starting") return this.probeState.promise;
+    if (this.probeState.status === "ready") return Promise.resolve({ ok: true });
+    if (this.probeState.status === "engine_broken") {
+      return Promise.resolve({
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      });
+    }
+
+    const cliName = this.engine === "whisper" ? "whisper-cli" : "parakeet-cli";
+    if (!this.binPath || !this.existsImpl(this.binPath)) {
+      return Promise.resolve(this.latchBroken(`${cliName} binary is missing — run \`${TRANSCRIPTION_REPAIR_COMMAND}\`.`));
+    }
+
+    // Header check BEFORE spawning: wrong-arch binary fails instantly without exec.
+    const archCheck = this.checkArch();
+    if (!archCheck.ok) {
+      return Promise.resolve({
+        ok: false,
+        code: "engine_broken",
+        reason: archCheck.reason,
+        fixCommand: archCheck.fixCommand,
+      });
+    }
+
+    if (!this.modelPath || !this.existsImpl(this.modelPath)) {
+      return Promise.resolve(this.latchBroken(`transcription model file is missing — run \`${TRANSCRIPTION_REPAIR_COMMAND}\`.`));
+    }
+
+    const binPath = this.binPath;
+    const modelPath = this.modelPath;
+    const wavPath = join(this.tmpDir, `parachute-boot-probe-${randomUUID()}.wav`);
+
+    const promise = (async (): Promise<BootProbeResult> => {
+      try {
+        await writeFile(wavPath, silentWav16kMono(1));
+        const res = await this.spawn(
+          buildCliArgs(this.engine, binPath, modelPath, wavPath),
+          { timeoutMs: this.probeTimeoutMs },
+        );
+        if (res.exitCode === 0) {
+          this.probeState = { status: "ready" };
+          return { ok: true };
+        }
+        // Exit 124 is the runner's timeout: the binary launched and was still
+        // working when the probe gave up (a large model on a slow or busy CPU).
+        // Slow is not broken, so don't refuse uploads for the whole process.
+        if (res.exitCode === 124) {
+          this.probeState = { status: "ready" };
+          return { ok: true, unproven: "probe timed out while the engine was still running" };
+        }
+        // A spawn the box was too busy to start says nothing about the engine.
+        // Go back to idle: transcribe() runs normally and its own errors decide.
+        if (res.exitCode === 127 && TRANSIENT_SPAWN_FAILURE_RE.test(res.stderr)) {
+          this.probeState = { status: "idle" };
+          return { ok: true, unproven: `the box couldn't start the probe: ${tail(res.stderr)}` };
+        }
+        // Killed from outside (exit > 128 that isn't a crash): `stop()` on
+        // shutdown (143) or the OOM killer (137). Neither says the engine is
+        // broken; go back to idle. A crash (SIGILL, SIGABRT, SIGSEGV, SIGBUS)
+        // falls through and latches below.
+        if (
+          res.exitCode > 128 &&
+          !ENGINE_CRASH_EXIT_CODES.has(res.exitCode) &&
+          !isPermanentEngineFailure(res.exitCode, res.stderr)
+        ) {
+          this.probeState = { status: "idle" };
+          return { ok: true, unproven: `probe killed by a signal (exit ${res.exitCode})` };
+        }
+        // Exit 125 is `defaultSpawnRunner`'s sentinel when the worker's scope
+        // was cancelled (shutdown) before the probe spawned. Reset to idle
+        // rather than poisoning readiness.
+        if (res.exitCode === 125 && res.stderr.includes("transcription stopped")) {
+          this.probeState = { status: "idle" };
+          return {
+            ok: false,
+            code: "engine_broken",
+            reason: "boot probe cancelled on shutdown",
+            fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+          };
+        }
+        const detail = tail(res.stderr);
+        const reason =
+          `${cliName} failed startup probe (exit ${res.exitCode})` +
+          `${detail ? `: ${detail}` : ""} — run \`${TRANSCRIPTION_REPAIR_COMMAND}\` to repair.`;
+        this.probeState = {
+          status: "engine_broken",
+          reason,
+          fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+          fingerprint: engineFingerprint(this.binPath, this.modelPath),
+        };
+        this.cachedAvailable = false;
+        return {
+          ok: false,
+          code: "engine_broken",
+          reason,
+          fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+        };
+      } catch (err) {
+        // The probe itself couldn't run (for example the temp WAV couldn't be
+        // written: disk full). That proves nothing about the engine, so don't
+        // latch it broken; transcribe() runs normally and its own errors decide.
+        this.probeState = { status: "idle" };
+        return { ok: true, unproven: `the probe couldn't run: ${err instanceof Error ? err.message : String(err)}` };
+      } finally {
+        await unlink(wavPath).catch(() => {});
+      }
+    })();
+
+    // Transition synchronously BEFORE returning so concurrent callers observe
+    // `starting` immediately.
+    this.probeState = { status: "starting", promise };
+    return promise;
   }
 
   /**
@@ -180,13 +390,39 @@ export class WhisperCppProvider implements TranscriptionProvider {
    * honestly isn't offered.
    */
   async available(): Promise<ProviderAvailability> {
+    if (this.probeState.status === "engine_broken") {
+      return {
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      };
+    }
+    if (this.probeState.status === "starting") {
+      return {
+        ok: false,
+        code: "starting",
+        reason: "whisper-cpp is starting up (boot probe in progress)",
+      };
+    }
     if (this.cachedAvailable) return { ok: true };
     const missing: string[] = [];
-    if (!this.binPath || !this.existsImpl(this.binPath)) {
+    const binPresent = Boolean(this.binPath && this.existsImpl(this.binPath));
+    if (!binPresent) {
       missing.push(
         `the ${this.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} binary ` +
           "(install it with `parachute-vault transcription install`, or `brew install whisper-cpp` on macOS)",
       );
+    } else {
+      const archCheck = this.checkArch();
+      if (!archCheck.ok) {
+        return {
+          ok: false,
+          code: "engine_broken",
+          reason: archCheck.reason,
+          fixCommand: archCheck.fixCommand,
+        };
+      }
     }
     if (!this.modelPath || !this.existsImpl(this.modelPath)) {
       missing.push("the model file (`parachute-vault transcription install` downloads it)");
@@ -195,17 +431,32 @@ export class WhisperCppProvider implements TranscriptionProvider {
       missing.push("ffmpeg (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Linux)");
     }
     if (missing.length > 0) {
-      return { ok: false, reason: `whisper-cpp is not ready — missing ${missing.join(" and ")}` };
+      return {
+        ok: false,
+        code: "missing_provider",
+        reason: `whisper-cpp is not ready — missing ${missing.join(" and ")}`,
+      };
     }
     this.cachedAvailable = true;
     return { ok: true };
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeResult> {
+    // Uploads arriving while the boot probe is in flight wait cleanly for it
+    // to settle rather than falsely failing or racing the startup check.
+    if (this.probeState.status === "starting") {
+      const probeRes = await this.probeState.promise;
+      if (!probeRes.ok) {
+        throw new TranscriptionError(probeRes.reason, {
+          code: "engine_broken",
+          retriable: false,
+        });
+      }
+    }
     const avail = await this.available();
     if (!avail.ok) {
       throw new TranscriptionError(avail.reason ?? "whisper-cpp is not ready", {
-        code: "missing_provider",
+        code: avail.code ?? "missing_provider",
         retriable: false,
       });
     }
@@ -243,8 +494,23 @@ export class WhisperCppProvider implements TranscriptionProvider {
         timeoutMs: this.timeoutMs,
       });
       if (run.exitCode !== 0) {
+        const cliName = this.engine === "whisper" ? "whisper-cli" : "parakeet-cli";
+        const detail = tail(run.stderr);
+        if (isPermanentEngineFailure(run.exitCode, run.stderr)) {
+          const reason =
+            `${cliName} cannot execute (exit ${run.exitCode})` +
+            `${detail ? `: ${detail}` : ""} — run \`${TRANSCRIPTION_REPAIR_COMMAND}\` to repair.`;
+          this.probeState = {
+            status: "engine_broken",
+            reason,
+            fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+            fingerprint: engineFingerprint(this.binPath, this.modelPath),
+          };
+          this.cachedAvailable = false;
+          throw new TranscriptionError(reason, { code: "engine_broken", retriable: false });
+        }
         throw new TranscriptionError(
-          `${this.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} exited ${run.exitCode}: ${tail(run.stderr)}`,
+          `${cliName} exited ${run.exitCode}: ${detail}`,
           { code: "whisper_cli_error", retriable: true },
         );
       }

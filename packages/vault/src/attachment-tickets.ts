@@ -17,6 +17,7 @@
  */
 
 import { getGrant, grantState } from "../core/src/grants.ts";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSync } from "fs";
 import { join } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
@@ -25,9 +26,8 @@ import { sanitizeAttachmentExtension, contentTypeForAttachmentPath } from "../co
 import { assetsDir, readVaultConfig } from "./config.ts";
 import { confineAssetPath } from "./asset-paths.ts";
 import {
-  NO_PROVIDER_ERROR,
-  noProviderErrorFor,
-  classifyAutoTranscribe,
+  decideAttachmentTranscription,
+  markNotePendingMarkerUnavailable,
   warnNoTranscriptionProvider,
 } from "./auto-transcribe.ts";
 import { invalidateUsageCache } from "./usage.ts";
@@ -371,38 +371,34 @@ export async function storeTicketUpload(
   invalidateUsageCache(vaultName);
 
   // Mirrors the REST POST /notes/:id/attachments transcribe decision
-  // exactly (src/routes.ts): explicit opt-in (here, `transcribe: true` at
-  // mint) wins; otherwise infer from mime-type + the owning vault's
-  // auto-transcribe toggle.
+  // exactly (src/routes.ts): explicit opt-in (`transcribe: true` at mint)
+  // overrides the auto-transcribe policy toggle, and BOTH explicit and auto
+  // paths enforce three-answer engine readiness (`ready` / `starting` /
+  // `unavailable` | `engine_broken`) so uploads never sit in "Transcript
+  // pending" forever when transcription is absent or broken (T-701 B12).
   const explicitOptIn = ticket.transcribe === true;
   // NO explicit-opt-out branch here, deliberately — unlike the REST attach
   // route this path CANNOT express one today. `generateMcpTools` mints the
-  // ticket with `transcribe: params.transcribe === true` (core/src/mcp.ts),
-  // so a caller who says nothing and a caller who says `false` both arrive
-  // as `false`. Reading `false` as an opt-out here would therefore disable
-  // auto-transcribe for every ticket that didn't explicitly opt in — the
-  // collapse this work exists to undo, in the opposite direction.
-  //
-  // Making the ticket path symmetric means preserving the tri-state at mint
-  // first, which is a change to the MCP tool contract and belongs with that
-  // argument rather than smuggled in here.
+  // ticket with `transcribe: params.transcribe === true` (core/src/mcp.ts), so
+  // a caller who says nothing and a caller who says `false` both arrive as
+  // `false`. Reading `false` as an opt-out would disable auto-transcribe for
+  // every ticket that didn't opt in. Making this path symmetric means keeping
+  // the tri-state at mint first, a change to the MCP tool contract.
   const perVaultEnabled = readVaultConfig(vaultName)?.auto_transcribe?.enabled;
-  const autoDecision = explicitOptIn
-    ? ({ kind: "transcribe" } as const)
-    : classifyAutoTranscribe(mimeType, { perVaultEnabled });
-  const autoOptIn = !explicitOptIn && autoDecision.kind === "transcribe";
-  // vault#643 — same honesty as the REST path: enabled-but-unconfigured is a
-  // misconfiguration, not a silent no-op.
-  const transcribeUnavailable = !explicitOptIn && autoDecision.kind === "unavailable";
+  const decision = decideAttachmentTranscription({
+    mimeType,
+    transcribe: explicitOptIn ? true : undefined,
+    perVaultEnabled,
+  });
   const skillAuthority = ticket.skillAuthority ?? "caller-may-not";
   const attMeta: Record<string, unknown> = {
     original_name: originalName,
     size: bytes.length,
   };
-  if (explicitOptIn || autoOptIn) {
+  if (decision.action === "enqueue") {
     attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
-    attMeta.transcribe_origin = explicitOptIn ? "legacy" : "auto";
+    attMeta.transcribe_origin = decision.origin;
     if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     // Per-segment slots (voice W2) — already validated at mint (the ticket
     // only carries `segmentIndex` when it passed the integer->=0 check), so
@@ -410,19 +406,16 @@ export async function storeTicketUpload(
     if (ticket.segmentIndex !== undefined) {
       attMeta.segment_index = ticket.segmentIndex;
     }
-  } else if (transcribeUnavailable) {
+  } else if (decision.action === "fail") {
     attMeta.transcribe_status = "failed";
-    // Name the real situation. On a box with a local provider configured,
-    // the flat NO_PROVIDER_ERROR told the operator to do what they'd done.
-    attMeta.transcribe_error = noProviderErrorFor(
-      autoDecision.kind === "unavailable" ? autoDecision.localProvider : null,
-    );
+    attMeta.transcribe_error_code = decision.code;
+    attMeta.transcribe_error = decision.reason;
     attMeta.transcribe_requested_at = new Date().toISOString();
-    attMeta.transcribe_origin = "auto";
+    attMeta.transcribe_origin = decision.origin;
     if (ticket.segmentIndex !== undefined) {
       attMeta.segment_index = ticket.segmentIndex;
     }
-    warnNoTranscriptionProvider();
+    warnNoTranscriptionProvider(undefined, decision.reason);
   }
 
   let attachment: Attachment;
@@ -433,7 +426,7 @@ export async function storeTicketUpload(
     throw err;
   }
 
-  if (explicitOptIn) {
+  if (decision.action === "enqueue" && decision.origin === "legacy") {
     const note = await store.getNote(noteId);
     if (note) {
       const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
@@ -444,6 +437,11 @@ export async function storeTicketUpload(
           skillAuthority,
         });
       }
+    }
+  } else if (decision.action === "fail" && decision.origin === "legacy") {
+    const note = await store.getNote(noteId);
+    if (note && !isSkillTags(note.tags, skillTypeNames(store.db))) {
+      await markNotePendingMarkerUnavailable(store, note, ticket.segmentIndex);
     }
   }
 

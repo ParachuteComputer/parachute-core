@@ -22,6 +22,7 @@ import { OnnxAsrProvider } from "./providers/onnx-asr.ts";
 import { WhisperCppProvider } from "./providers/whisper-cpp.ts";
 import { getCachedScribeUrl } from "../scribe-discovery.ts";
 import { resolveScribeAuthToken } from "../scribe-env.ts";
+import { getTranscriptionReadiness } from "../transcription-registry.ts";
 import { findModel } from "./models.ts";
 import { managedModelDir, resolveCliBinary, resolveFfmpeg } from "./resolve-binary.ts";
 import { join } from "path";
@@ -111,9 +112,20 @@ export function defaultTranscriptionProvider(): TranscriptionProvider {
  * provider built from live config.
  */
 export async function resolveTranscriptionCapability(
-  provider: TranscriptionProvider = defaultTranscriptionProvider(),
+  provider?: TranscriptionProvider,
 ): Promise<TranscriptionCapability> {
-  const avail = await provider.available();
+  // When using the process's live default provider (no test injection), honor
+  // the header-check / boot-probe state: never advertise `{ enabled: true }`
+  // for an `engine_broken` engine. While `starting`, uploads queue and wait
+  // for the probe, so the capability says yes, matching the upload routes.
+  if (!provider) {
+    const runtime = getTranscriptionReadiness();
+    if (runtime?.status === "engine_broken") {
+      return { enabled: false };
+    }
+  }
+  const active = provider ?? defaultTranscriptionProvider();
+  const avail = await active.available();
   if (!avail.ok) return { enabled: false };
-  return { enabled: true, provider: provider.name };
+  return { enabled: true, provider: active.name };
 }
