@@ -603,30 +603,61 @@ function newVaultName(home: string, as: string | undefined): string {
 }
 
 /**
- * vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials), read and
- * written by the vault's own config code (readVaultConfig, writeVaultConfig), so every other setting comes out as the
- * vault itself would write it. Done in a scratch home: the vault's config finds its files through PARACHUTE_HOME.
+ * vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). The text is
+ * kept as it is (comments, settings this release doesn't know) but for the name line and the api_keys block. Then the
+ * vault's own reader (readVaultConfig) checks the result: it must find no key, and every other setting as in the
+ * original. Where it doesn't, the restore is refused rather than write a vault.yaml that keeps a key or loses a setting.
+ * The check runs in a scratch home inside `scratchIn` (the home's own vault/data, private to it).
  */
-export function renamedVaultYaml(text: string, name: string): string {
-  const scratch = mkdtempSync(join(tmpdir(), "parachute-vault-yaml-"));
-  const was = process.env.PARACHUTE_HOME;
+export function renamedVaultYaml(text: string, name: string, scratchIn: string = tmpdir()): string {
+  if (!text.trim()) return `name: ${name}\n`;
+  const out: string[] = [];
+  let inKeys = false;
+  let named = false;
+  for (const line of text.split(/\r?\n/)) {
+    // The api_keys block: its indented lines, list items, blanks and comments, to the next other line at column 0.
+    if (inKeys && !(/^[^\s#-]/.test(line) || /^-[^\s]/.test(line))) continue;
+    inKeys = false;
+    if (/^api_keys:/.test(line)) {
+      inKeys = true;
+      continue;
+    }
+    if (/^name:/.test(line) && !named) {
+      out.push(`name: ${name}`);
+      named = true;
+    } else out.push(line);
+  }
+  if (!named) out.unshift(`name: ${name}`);
+  const edited = `${out.join("\n").replace(/\n+$/, "")}\n`;
+
+  const home = process.env.PARACHUTE_HOME;
+  // Loaded with the real home in place (its constants are read once, at load), then pointed at the scratch home.
+  const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
+  const scratch = mkdtempSync(join(scratchIn, ".restoring-yaml-"));
   process.env.PARACHUTE_HOME = scratch;
   try {
-    // Loaded here, not at the top: the vault's config refuses to load in a test run with no PARACHUTE_HOME set.
-    const vc = require("@openparachute/vault/src/config.ts") as typeof import("@openparachute/vault/src/config.ts");
-    mkdir(vc.vaultDir("source"));
-    writeFileSync(vc.vaultConfigPath("source"), text, { mode: FILE_MODE });
-    const config = text.trim() ? vc.readVaultConfig("source") : null;
-    if (text.trim() && !config) throw new RestoreError(EXIT.failed, "the snapshot's vault.yaml can't be read; nothing was changed");
-    try {
-      vc.writeVaultConfig({ ...(config ?? { created_at: new Date().toISOString() }), name, api_keys: [] });
-    } catch (err) {
-      throw new RestoreError(EXIT.failed, `the snapshot's vault.yaml can't be written under the new name (${err instanceof Error ? err.message : String(err)}); nothing was changed`);
+    const read = (folder: string, body: string) => {
+      mkdir(vc.vaultDir(folder));
+      writeFileSync(vc.vaultConfigPath(folder), body, { mode: FILE_MODE });
+      const c = vc.readVaultConfig(folder);
+      if (!c) throw new RestoreError(EXIT.failed, "the snapshot's vault.yaml can't be read; nothing was changed");
+      return c as unknown as Record<string, unknown>;
+    };
+    const was = read("before", text);
+    const now = read("after", edited);
+    const keys = (now.api_keys as unknown[] | undefined)?.length ?? 0;
+    const rest = (c: Record<string, unknown>) => {
+      const { name: _n, api_keys: _k, ...r } = c;
+      if (!/^created_at:/m.test(text)) delete r.created_at; // made up afresh by each read
+      return r;
+    };
+    if (keys > 0 || !Bun.deepEquals(rest(was), rest(now))) {
+      throw new RestoreError(EXIT.failed, `the snapshot's vault.yaml is laid out in a way this restore can't rename safely (${keys > 0 ? "a key would stay in the copy" : "a setting would change"}); nothing was changed. Restore the whole home, or copy the vault folder from the snapshot by hand.`);
     }
-    return readFileSync(vc.vaultConfigPath(name), "utf8");
+    return edited;
   } finally {
-    if (was === undefined) delete process.env.PARACHUTE_HOME;
-    else process.env.PARACHUTE_HOME = was;
+    if (home === undefined) delete process.env.PARACHUTE_HOME;
+    else process.env.PARACHUTE_HOME = home;
     rmSync(scratch, { recursive: true, force: true });
   }
 }
@@ -655,7 +686,7 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
       copyChecked(under(join(snap.path, "home"), rel), under(staged, sub), hash, rel);
     }
     const yaml = join(staged, "vault.yaml");
-    writeFileSync(yaml, renamedVaultYaml(existsSync(yaml) ? readFileSync(yaml, "utf8") : "", name), { mode: FILE_MODE });
+    writeFileSync(yaml, renamedVaultYaml(existsSync(yaml) ? readFileSync(yaml, "utf8") : "", name, data), { mode: FILE_MODE });
     // A fresh registration: the copy keeps none of the old vault's own credential rows (they name the old vault).
     const db = new Database(join(staged, "vault.db"));
     try {
