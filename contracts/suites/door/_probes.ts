@@ -162,16 +162,20 @@ async function registerProbeClient(as: { registration_endpoint: string }): Promi
   return regBody.client_id;
 }
 
-/** Exchange a probe's code and revoke what it gave; best effort, as the probe's own answer is already known. */
+/** Exchange a probe's code and revoke what it gave; a grant it can't take back fails the probe, loudly. */
 async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoint?: string }, clientId: string, code: string, verifier: string, resource: string): Promise<void> {
-  if (typeof as.token_endpoint !== "string") return;
+  const left = `probe: the door approved the whole account for probe client ${clientId}`;
+  if (typeof as.token_endpoint !== "string") throw new Error(`${left} and names no token endpoint to take it back; revoke that app by hand`);
   const tok = await safeFetch(as.token_endpoint, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: PROBE_REDIRECT, code_verifier: verifier, resource }),
-  }).catch(() => null);
-  const j: any = await tok?.json().catch(() => ({}));
-  if (typeof as.revocation_endpoint !== "string") return;
+  });
+  const j: any = await tok.json().catch(() => ({}));
+  if (!tok.ok || (typeof j.access_token !== "string" && typeof j.refresh_token !== "string")) {
+    throw new Error(`${left}, and exchanging its code gave ${tok.status}; revoke that app by hand`);
+  }
+  if (typeof as.revocation_endpoint !== "string") throw new Error(`${left} and names no revocation endpoint; revoke that app by hand`);
   for (const [token, hint] of [[j?.refresh_token, "refresh_token"], [j?.access_token, "access_token"]] as const) {
     if (typeof token !== "string") continue;
     await safeFetch(as.revocation_endpoint, {
@@ -294,17 +298,21 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
   },
 
   /**
-   * The owner can hold an admin session on the account door (`accountSession({levels: {<v>: "admin"}})`): the plain
-   * account credential opens `door.accountMcp` and lists `create-vault`, or, for a browser session, the consent screen
-   * approves the level-less `account:vaults` grant (the whole account) and sends the app back with a code. A cloud-style
-   * door refuses that grant (400) so no third-party app gains account-wide admin over OAuth; a key-only door has no
-   * consent screen. Only the cloud-style consent form is posted here: a box's account credential answers first.
+   * The owner can hold an admin session on the account door, by the way `accountSession({levels: {<v>: "admin"}})`
+   * opens one: on a cloud-style door with OAuth approval, the consent screen approves the level-less `account:vaults`
+   * grant (the whole account) and sends the app back with a code; elsewhere, the plain account credential opens
+   * `door.accountMcp` and lists `create-vault`. A cloud-style door refuses that grant (400) so no third-party app gains
+   * account-wide admin over OAuth; a key-only door has no consent screen and its account credential doesn't open the
+   * account door. A box is asked by its account credential (its consent form isn't posted here); its admin contracts
+   * still run over OAuth, so a box that stops approving the whole account fails them.
    */
   "account-door-admin": async (ctx) => {
     const d = ctx.door;
-    const tools = await mcpListTools(d.accountMcp, await ctx.accountBearer());
-    if (tools?.includes("create-vault")) return true;
-    if (d.signIn.how !== "cookie" || d.kind === "box") return false;
+    if (d.kind === "box" || !(await PROBES["oauth-approval"](ctx))) {
+      const tools = await mcpListTools(d.accountMcp, await ctx.accountBearer());
+      return !!tools?.includes("create-vault");
+    }
+    if (d.signIn.how !== "cookie") return false;
     const disc = await safeFetch(`${d.issuer}/.well-known/oauth-authorization-server`);
     if (!disc.ok) {
       refusedOrThrow("GET /.well-known/oauth-authorization-server", disc.status);

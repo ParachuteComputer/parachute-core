@@ -36,7 +36,7 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
     expect(claims.aud).toBe("account");
     // The scope names the account it is on: `self` on a single-owner box, the account's own id (the token's `sub`) on
     // a door with many accounts (deliberate.json `account-scope-subject`). The vaults and levels are the same on every door.
-    expect(typeof claims.sub === "string" && claims.sub.length > 0, `sub ${JSON.stringify(claims.sub)}`).toBe(true);
+    if (d.kind !== "box") expect(typeof claims.sub === "string" && claims.sub.length > 0 && claims.sub !== "self", `sub ${JSON.stringify(claims.sub)}`).toBe(true);
     const subject = d.kind === "box" ? "self" : claims.sub;
     expect(String(claims.scope).split(" ").sort()).toEqual([`account:${subject}:vaults:${read}:read`, `account:${subject}:vaults:${write}:write`].sort());
     fp("multivault/key.scope", String(claims.scope).split(" ").map((s) => asAccount(s, subject).replace(read, "<A>").replace(write, "<B>")).sort());
@@ -57,7 +57,9 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
       for (const t of ["list-vaults", "query-records", "create-record", "update-record", "delete-record"]) expect(names).toContain(t);
       for (const t of ["create-vault", "grant-access", "revoke-access", "list-access", "invite-to-vault", "take-back-invite", "manage-token"]) expect(names).not.toContain(t);
       expect(tokens(forModel(tools))).toBeLessThanOrEqual(4000);
-      fp("multivault/writer.tools", names);
+      // add-attachment is recorded on its own (account-door/write.tool.add-attachment.*, deliberate.json
+      // `account-door-add-attachment`), so a difference in the rest of the list stays a difference.
+      fp("multivault/writer.tools", names.filter((n) => n !== "add-attachment"));
       // T-592: a write session changes types here as at the vault (owner write evolves types); for the budget its list
       // leaves out the 0.8 names, and a call naming one still reaches the vault: the vault's own refusal of a made-up
       // attachment, not `unknown_tool`. Recorded, so the box's golden fingerprint holds it and a door that doesn't
@@ -67,6 +69,7 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
         for (const t of ["find-path", "request-attachment-upload", "request-attachment-download"]) expect(names).not.toContain(t);
         const old = await c.refused("request-attachment-download", { vault: write, attachment_id: "no-such-attachment" });
         expect(old, "a made-up attachment is refused").not.toBeNull();
+        if (d.kind === "box") expect(old?.error_type, JSON.stringify(old)).not.toBe("unknown_tool");
         fp("multivault/old-name.call", old?.error_type === "unknown_tool" ? "unknown_tool" : "reaches the vault");
       }
       const create = tools.find((t) => t.name === "create-record")!;
@@ -162,10 +165,6 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
       expect(stranger.ok, "a vault that doesn't exist").toBe(false);
       const nothing = await connectAccount({ appName: `mv-none-${runId("z")}`, levels: { [read]: "none" } });
       expect(nothing.ok, "every vault at none").toBe(false);
-      // The app can't choose a level itself: a per-vault scope in its own ask never reaches the token.
-      const smuggled = await connectAccount({ appName: `mv-ask-${runId("s")}`, scope: `account:vaults account:self:vaults:${write}:write`, levels: { [read]: "read", [write]: "none" } });
-      expect(smuggled.ok && smuggled.scope.includes(write), "a per-vault scope the app asked for itself").toBe(false);
-
       const got = await connectAccount({ appName: `mv-${runId("app")}`, levels: { [read]: "read", [write]: "write", [third]: "none" } });
       expect(got.ok, got.ok ? "" : got.refusal).toBe(true);
       if (!got.ok) return;
@@ -175,6 +174,12 @@ describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () 
       expect(subjects.length, got.scope).toBe(1);
       if (d.kind === "box") expect(subjects[0]).toBe("self");
       fp("multivault/consent.scope", got.scope.split(" ").map((s) => asAccount(s, subjects[0]!).replace(read, "<A>").replace(write, "<B>")).sort());
+      // The app can't choose a level itself: a per-vault scope in its own ask, spelled as this door spells its own,
+      // never reaches the token.
+      for (const who of new Set(["self", subjects[0]!])) {
+        const smuggled = await connectAccount({ appName: `mv-ask-${runId("s")}`, scope: `account:vaults account:${who}:vaults:${write}:write`, levels: { [read]: "read", [write]: "none" } });
+        expect(smuggled.ok && smuggled.scope.includes(write), `a per-vault scope the app asked for itself (account:${who})`).toBe(false);
+      }
       const c = await mcp("read", { url: accountMcp(), bearer: got.access });
       try {
         const listed = (await c.call("list-vaults", {})).vaults.map((v: { name: string }) => v.name).sort();

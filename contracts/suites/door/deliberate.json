@@ -369,9 +369,7 @@
     {
       "id": "account-door-add-attachment",
       "keys": [
-        "account-door/tools.write",
-        "account-door/write.tool.add-attachment.*",
-        "multivault/writer.tools"
+        "account-door/write.tool.add-attachment.*"
       ],
       "between": [
         "box",

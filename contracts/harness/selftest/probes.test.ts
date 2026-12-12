@@ -52,6 +52,7 @@ let lastExportQuery = "";
 let failPath = "";
 let forbidPath = "";
 let accountMcpPaths: string[] = [];
+let revokedGrants: string[] = [];
 
 function jsonRpc(id: unknown, result: unknown) {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -153,6 +154,8 @@ const server = Bun.serve({
         issuer: origin,
         authorization_endpoint: `${origin}/oauth/authorize`,
         registration_endpoint: `${origin}/oauth/register`,
+        token_endpoint: `${origin}/oauth/token`,
+        revocation_endpoint: `${origin}/oauth/revoke`,
       });
     }
     if (p === "/oauth/register" && req.method === "POST") {
@@ -171,6 +174,15 @@ const server = Bun.serve({
       if (form.get("scope") !== "account:vaults" || form.has("account_vault_levels")) return new Response("bad", { status: 400 });
       if (!features.accountAdminOAuth) return new Response("<title>Invalid request</title>", { status: 400, headers: { "content-type": "text/html" } });
       return Response.redirect(`${form.get("redirect_uri")}?code=probe-code&state=${form.get("state")}`, 302);
+    }
+    if (p === "/oauth/token" && req.method === "POST") {
+      const form = new URLSearchParams(await req.text());
+      if (form.get("code") !== "probe-code" || !form.get("code_verifier")) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return Response.json({ access_token: "probe-access", refresh_token: "probe-refresh", token_type: "Bearer" });
+    }
+    if (p === "/oauth/revoke" && req.method === "POST") {
+      revokedGrants.push(new URLSearchParams(await req.text()).get("token") ?? "");
+      return new Response(null, { status: 200 });
     }
     return new Response("not found", { status: 404 });
   },
@@ -231,10 +243,16 @@ describe("live door probes (_probes.ts)", () => {
     const cloud = baseDoor({ kind: "cloud", label: "cloud-0.9.1", accountMcp: `${origin}/mcp` });
     features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: false };
     expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
+    // Approved: true, and the probe takes the grant back.
     features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: true };
+    revokedGrants = [];
     expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
-    // The account credential alone is enough on a door that refuses the whole-account grant.
+    expect(revokedGrants.sort()).toEqual(["probe-access", "probe-refresh"]);
+    // A door with OAuth approval is asked the way accountSession asks it: its account credential doesn't count.
     features = { ...ALL_ON, accountAdminOAuth: false };
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
+    // Without OAuth approval the account credential answers, as in accountSession.
+    features = { ...ALL_ON, oauthConsent: false, accountAdminOAuth: false };
     expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
     // A box whose account credential opens the account door but lists no account tools: not an admin session (a box's
     // consent form is not posted; its golden fingerprint holds `has/account-door-admin`).
