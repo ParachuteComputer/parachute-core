@@ -184,6 +184,10 @@ export interface LastBackup {
   swept: number;
   /** Why the file sweep did not run (a manifest or a live database it could not read). */
   sweep_skipped?: string;
+  /** Registered vaults (a vault.yaml) whose vault.db was not there: not in this snapshot. */
+  vaults_missing?: string[];
+  /** Earlier snapshots retention would have removed, kept because a vault in them is gone or shrank sharply since. */
+  held?: Held[];
   /** The backup folder sits on the same disk (device) as the home. */
   same_disk: boolean;
   post_hook?: { exit_code: number | null; error?: string };
@@ -324,8 +328,12 @@ export interface Manifest {
       released: number;
       /** Paths whose file was not on disk. */
       missing: string[];
+      /** How many records (notes) its database held. Absent in snapshots from before T-700 P0-2: read from the copy. */
+      records?: number;
     }
   >;
+  /** Registered vaults (a vault.yaml) whose vault.db was not there when this ran: not in this snapshot. */
+  vaults_missing?: string[];
 }
 
 export interface BackupOptions {
@@ -426,6 +434,18 @@ export function homeVaults(home: string): string[] {
   try {
     return readdirSync(data)
       .filter((n) => !n.startsWith(".") && existsSync(join(data, n, "vault.db")))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Vaults registered in a home (a vault.yaml under vault/data) whose vault.db is not there: their data is missing. */
+export function vaultsMissingData(home: string): string[] {
+  const data = join(home, "vault", "data");
+  try {
+    return readdirSync(data)
+      .filter((n) => !n.startsWith(".") && existsSync(join(data, n, "vault.yaml")) && !existsSync(join(data, n, "vault.db")))
       .sort();
   } catch {
     return [];
@@ -538,6 +558,21 @@ export function homeFiles(home: string, env: NodeJS.ProcessEnv, vaultList: strin
   return { copy: listed.filter((rel) => !isDb(rel)), leftOut: listed.filter((rel) => isDb(rel) && rel !== "hub.db" && !vaultDb(rel)) };
 }
 
+/** How many records (notes) a vault database holds; null when it can't be read. */
+export function recordsIn(dbPath: string): number | null {
+  try {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes'").get()) return 0;
+      return (db.query("SELECT count(*) AS n FROM notes").get() as { n: number }).n;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 /** The attachment paths a vault database names, each with whether every row naming it let its file go. */
 function attachmentsIn(dbPath: string): Map<string, boolean> {
   const db = new Database(dbPath, { readonly: true });
@@ -648,7 +683,12 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     partial = join(s.dir, "snapshots", `.partial-${name}`);
     const snapHome = join(partial, "home");
     mkdir(snapHome);
-    const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {}, ...(leftOut.length ? { left_out: leftOut } : {}) };
+    const missingData = vaultsMissingData(home);
+    const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {}, ...(leftOut.length ? { left_out: leftOut } : {}), ...(missingData.length ? { vaults_missing: missingData } : {}) };
+    if (missingData.length) {
+      result.vaults_missing = missingData;
+      say(`  WARNING: ${missingData.map((v) => `vault/data/${v}/vault.db`).join(", ")} ${missingData.length === 1 ? "is" : "are"} missing: not in this snapshot`);
+    }
 
     // 2. Databases first (VACUUM INTO: consistent under live writers), then the small files beside them.
     for (const rel of dbs) {
@@ -674,7 +714,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const plan: { vault: string; path: string; key: string; src: string; size: number; mtime: number }[] = [];
     for (const v of vaults) {
       const root = assetsRoot(home, v, env);
-      const entry: Manifest["vaults"][string] = { attachments: {}, released: 0, missing: [] };
+      const entry: Manifest["vaults"][string] = { attachments: {}, released: 0, missing: [], records: recordsIn(join(snapHome, "vault", "data", v, "vault.db")) ?? 0 };
       manifest.vaults[v] = entry;
       for (const [stored, released] of attachmentsIn(join(snapHome, "vault", "data", v, "vault.db"))) {
         const path = canonicalAssetPath(root, stored);
@@ -760,8 +800,13 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
       ? `the snapshot was made (${name}) without ${plural(unreadable.length, "file or folder", "files or folders")} that can't be read (${unreadable.slice(0, 5).map(said).join(", ")}${unreadable.length > 5 ? `, and ${unreadable.length - 5} more` : ""}): check their permissions`
       : undefined;
 
-    // 4. Retention (the newest complete snapshot always stays), then the file sweep.
-    result.pruned = prune(s.dir, now);
+    // 4. Retention (the newest complete snapshot always stays, and any holding a vault this one lost), then the sweep.
+    const held: Held[] = [];
+    result.pruned = prune(s.dir, now, RETENTION, held);
+    if (held.length) {
+      result.held = held;
+      for (const h of held) say(`  WARNING: kept ${h.snapshot}: ${h.why}`);
+    }
     const sweep = sweepFiles(home, s.dir, env);
     result.swept = sweep.removed;
     if (sweep.skipped) result.sweep_skipped = sweep.skipped;
@@ -926,8 +971,56 @@ export function listSnapshots(dir: string): string[] {
   }
 }
 
-/** Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. Returns how many went. */
-export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION): number {
+/** A snapshot retention would have removed, kept: what it holds that the newest snapshot lost. */
+export interface Held {
+  snapshot: string;
+  why: string;
+}
+
+/**
+ * A sharp loss (T-700 P0-2): a vault with records that has none now, or has lost at least half of them and at least
+ * SHRINK_MIN_LOST. A snapshot holding a vault the newest one lost this way is not pruned: the newest may be of a
+ * home whose vault.db was deleted or emptied, and the earlier one is then the only good copy.
+ */
+export const SHRINK_MIN_LOST = 5;
+
+/** Each vault in a snapshot with its record count (null: unknown), from its manifest, else its copied database. */
+function vaultRecords(dir: string, name: string): Map<string, number | null> | null {
+  const m = readJson(join(dir, "snapshots", name, "manifest.json")) as Manifest | undefined;
+  if (!m || m.version !== 2 || typeof m.vaults !== "object" || m.vaults === null) return null;
+  const out = new Map<string, number | null>();
+  for (const [v, e] of Object.entries(m.vaults)) {
+    out.set(v, typeof e?.records === "number" ? e.records : recordsIn(join(dir, "snapshots", name, "home", "vault", "data", v, "vault.db")));
+  }
+  return out;
+}
+
+/** Each vault `older` holds that `newest` lost, or holds far fewer records of (a sharp loss), and how. */
+export function lossSince(dir: string, older: string, newest: string): { vault: string; why: string }[] {
+  const was = vaultRecords(dir, older);
+  const now = vaultRecords(dir, newest);
+  if (!was || !now) return [];
+  const lost: { vault: string; why: string }[] = [];
+  for (const [v, before] of was) {
+    if (!now.has(v)) {
+      lost.push({ vault: v, why: `the vault ${v} is in it${before ? ` (${plural(before, "record")})` : ""} but not in ${newest}` });
+      continue;
+    }
+    const after = now.get(v);
+    if (before == null || after == null) continue;
+    if (before > 0 && (after === 0 || (before - after >= SHRINK_MIN_LOST && after * 2 <= before))) {
+      lost.push({ vault: v, why: `the vault ${v} had ${plural(before, "record")} in it and has ${after} in ${newest}` });
+    }
+  }
+  return lost;
+}
+
+/**
+ * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So is,
+ * for each vault the newest lost or shrank sharply in, the newest earlier snapshot still holding it whole, when the
+ * policy wouldn't keep one anyway (each pushed to `held`). Returns how many went.
+ */
+export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION, held: Held[] = []): number {
   const all = listSnapshots(dir);
   const keep = keepSet(all, policy);
   if (all.length) keep.add(all[all.length - 1]!);
@@ -938,6 +1031,18 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     return m?.version === 2 && !m.unreadable?.length;
   });
   if (complete) keep.add(complete);
+  // Newest first, so each lost vault is covered by its latest good copy: one snapshot per vault, not every one since.
+  const newest = all[all.length - 1];
+  const covered = new Set<string>();
+  for (const name of [...all].reverse()) {
+    if (name === newest) continue;
+    const lost = lossSince(dir, name, newest!);
+    const fresh = lost.filter((l) => !covered.has(l.vault));
+    for (const l of lost) covered.add(l.vault);
+    if (!fresh.length || keep.has(name)) continue;
+    keep.add(name);
+    held.push({ snapshot: name, why: `${fresh.map((l) => l.why).join("; ")}. Kept as the last good copy; it ages out once a backup holds the vault whole again` });
+  }
   let n = 0;
   for (const name of all) {
     if (keep.has(name)) continue;
@@ -1148,6 +1253,8 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     else if (r.result === "ok") {
       out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
+      for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
+      for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);
     } else err(`parachute backup: failed: ${r.error}`);
