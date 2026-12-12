@@ -1041,6 +1041,7 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     const newestAt = snapshotDate(newest)!.getTime();
     const lost = new Map<string, { reason: string; vanished: boolean }>();
     const latest = new Map<string, string>();
+    const unreadable = new Map<string, string>(); // the newest copy that can't be counted, when newer than `latest`
     const fullest = new Map<string, { snapshot: string; records: number | null }>();
     const records = new Map<string, Map<string, number | null>>(); // snapshot → vault → its records
     // A vanished vault: the last snapshot listing it (held or missing) and the first after it that doesn't, when it
@@ -1059,8 +1060,9 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
       for (const [v, n] of r?.counts ?? []) {
         // The latest work: the newest copy with more records than the newest snapshot has (one as empty adds nothing).
         // Counts only: a copy with as many records as the newest, but different ones, isn't told apart. An unreadable
-        // copy is passed over; an unreadable newest counts as empty.
+        // copy newer than that is held too (it may hold newer work); an unreadable newest counts as empty.
         if (!latest.has(v) && n != null && n > (newestRecords?.counts.get(v) ?? 0)) latest.set(v, name);
+        if (!latest.has(v) && !unreadable.has(v) && n == null) unreadable.set(v, name);
         const f = fullest.get(v);
         if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
       }
@@ -1078,7 +1080,7 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
       if (l.vanished && (!gone || newestAt - snapshotDate(gone)!.getTime() > grace)) continue;
       const reason = l.vanished ? `and gone from the home at ${gone}` : l.reason;
       const until = l.vanished ? `kept until ${VANISHED_GRACE_DAYS} days after it was found gone` : "kept until a backup holds the vault whole again";
-      for (const snap of new Set([latest.get(v), fullest.get(v)?.snapshot])) {
+      for (const snap of new Set([latest.get(v), unreadable.get(v), fullest.get(v)?.snapshot])) {
         if (!snap) continue;
         const n = records.get(snap)?.get(v);
         hold(snap, `the vault ${v} is in it${n ? ` (${plural(n, "record")})` : ""}, ${reason} (${until})`);
