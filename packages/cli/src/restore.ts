@@ -818,11 +818,12 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
   // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
   // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
-  // backup, or, when its vault.db is damaged (a backup can't read it and stops), by a copy beside the home. With no
-  // vault of that name left, the rename alone.
+  // backup, or, when SQLite refuses its vault.db (a backup stops on it), by a copy beside the home; a bad page the
+  // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
   say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
+  if (live && reclaim[0] === "parachute backup now") say(`  If the backup stops on ${vault}'s damaged database, copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
@@ -832,24 +833,32 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   const rename = `parachute vault rename ${name} ${vault} --yes`;
   const dir = join(home, "vault", "data", vault);
   if (!existsSync(dir) && !listedInServices(home, vault)) return [rename];
-  const keep = existsSync(join(dir, "vault.db")) && !readableDb(join(dir, "vault.db"))
-    ? `cp -a ${shellWord(dir)} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`
+  const keep = existsSync(join(dir, "vault.db")) && refusedDb(join(dir, "vault.db"))
+    ? copyAside(home, vault)
     : "parachute backup now";
   return [keep, `parachute vault rm ${vault} --yes`, rename];
 }
 
-/** Whether a database passes PRAGMA quick_check, as doctor asks: a damaged page anywhere stops a backup's VACUUM INTO. */
-function readableDb(path: string): boolean {
+/** Copy a damaged vault's folder beside the home, where a backup (which can't read it) would have kept it. */
+const copyAside = (home: string, vault: string) =>
+  `cp -a ${shellWord(join(home, "vault", "data", vault))} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`;
+
+/**
+ * Whether SQLite refuses a database outright (SQLITE_NOTADB / SQLITE_CORRUPT on opening and reading its schema): a
+ * damaged header. Cheap on purpose, no full scan of a live vault. A bad page further in shows only when the backup
+ * reads it, so the restore's words say what to do then. A busy or read-only-recovery open is not damage.
+ */
+function refusedDb(path: string): boolean {
   try {
     const db = new Database(path, { readonly: true });
     try {
-      const rows = db.query("PRAGMA quick_check").all() as { quick_check: string }[];
-      return rows.length === 1 && rows[0]!.quick_check === "ok";
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      return false;
     } finally {
       db.close();
     }
-  } catch {
-    return false;
+  } catch (err) {
+    return /SQLITE_(NOTADB|CORRUPT)/.test(`${(err as { code?: string }).code ?? ""} ${err instanceof Error ? err.message : ""}`);
   }
 }
 

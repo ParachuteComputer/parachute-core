@@ -421,7 +421,7 @@ describe("parachute restore", () => {
 
   // R4-P2-01: the reclaim steps keep what the old folder holds before `vault rm`. A backup can't read a damaged
   // vault.db (one bad page anywhere stops VACUUM INTO), so then the first step copies the folder aside instead.
-  test("one vault beside a damaged live one: the reclaim steps copy the old folder aside, not back it up", () => {
+  test("one vault beside a live one with a bad page: back it up first, and if the backup stops there, copy it aside", () => {
     const h = makeHome();
     const live = join(h.home, "vault", "data", "journal", "vault.db");
     const db = new Database(live);
@@ -436,11 +436,22 @@ describe("parachute restore", () => {
     expect(bytes.length).toBeGreaterThan(pageSize * 40);
     bytes.fill(0x41, pageSize * 30, pageSize * 31);
     writeFileSync(live, bytes);
+    const check = new Database(live, { readonly: true });
+    expect((check.query("PRAGMA quick_check").all() as { quick_check: string }[])[0]!.quick_check).not.toBe("ok"); // a full read finds it
+    check.close();
     const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
-    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    // The cheap check (no full scan of a live vault) can't see a bad page inside: backup first, the copy as fallback.
+    expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    expect(r.err + r.out).toContain(`If the backup stops on journal's damaged database, copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    // A damaged header SQLite refuses outright: the copy is the first step.
+    bytes.fill(0x41, 0, 100);
+    writeFileSync(live, bytes);
+    const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back2", "--json"], h.home, {}, o, e));
+    expect(again.code, again.err).toBe(0);
+    const reclaim: string[] = JSON.parse(again.out).reclaim;
     expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
-    expect(reclaim.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    expect(reclaim.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back2 journal --yes"]);
   }, 60_000);
 
   test("a portable export (a tar) into a new vault, with the import's report", () => {
