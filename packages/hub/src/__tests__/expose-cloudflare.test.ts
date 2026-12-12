@@ -216,7 +216,7 @@ describe("exposeCloudflareUp", () => {
 
       // Security copy surfaces both paths plus a pointer to the auth doc.
       const joined = logs.join("\n");
-      expect(joined).toContain("parachute auth set-password");
+      expect(joined).toContain("parachute user password");
       // Scripts/machines path points at the hub-JWT mint (vault#412 / hub#466
       // DROPped `vault tokens create`), not the removed pvt_* command.
       expect(joined).toContain("parachute keys new <name> --vault <vault> --can read");
@@ -1273,11 +1273,11 @@ describe("exposeCloudflareUp", () => {
         expect(code).toBe(0);
         const joined = logs.join("\n");
         // hub#473: real hub-login 2FA — the recommendation now leads with the
-        // friendly "strongly recommended" framing and the real `parachute auth
+        // friendly "strongly recommended" framing and the real `parachute user
         // 2fa enroll` / `/account/2fa` paths.
         expect(joined).toContain("Strongly recommended: turn on two-factor authentication");
         expect(joined).toContain("https://vault.example.com/login");
-        expect(joined).toContain("parachute auth 2fa enroll");
+        expect(joined).toContain("parachute user 2fa enroll");
       } finally {
         env.cleanup();
       }
@@ -1329,8 +1329,8 @@ describe("exposeCloudflareUp", () => {
         // always-shown owner-password guidance from `printAuthGuidance` still
         // appears, and it now (hub#473) also surfaces the real `2fa enroll`
         // path in the humans section.
-        expect(joined).toContain("parachute auth set-password");
-        expect(joined).toContain("parachute auth 2fa enroll");
+        expect(joined).toContain("parachute user password");
+        expect(joined).toContain("parachute user 2fa enroll");
       } finally {
         env.cleanup();
       }

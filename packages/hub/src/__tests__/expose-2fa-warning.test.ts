@@ -95,9 +95,9 @@ describe("printPublic2FAWarning", () => {
     expect(joined).toContain("reachable from the public internet");
     expect(joined).toContain("https://vault.example.com/login");
     expect(joined).toContain("https://vault.example.com/account/2fa");
-    expect(joined).toContain("parachute auth 2fa enroll");
+    expect(joined).toContain("parachute user 2fa enroll");
     expect(joined).toContain("It's a recommendation, not a requirement");
-    expect(joined).toContain("parachute auth set-password");
+    expect(joined).toContain("parachute user password");
   });
 
   test("enrolled → suppressed, returns false, logs nothing", () => {

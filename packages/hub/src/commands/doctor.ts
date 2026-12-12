@@ -61,7 +61,7 @@ import { CHANNEL_GRANT_VIA_PREFIX } from "../channel-reconciler.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { unfencedOldUnits } from "../core-host.ts";
 import { type ExposeState, readExposeState } from "../expose-state.ts";
-import { HUB_SVC, hubPort } from "../hub-control.ts";
+import { HUB_SVC, hubPort, recordedHubPort } from "../hub-control.ts";
 import { GRANT_ATTRIBUTION_MIGRATION, hubDbPath } from "../hub-db.ts";
 import {
   HIJACK_INCIDENT_REF,
@@ -1055,7 +1055,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "pass",
       detail:
-        "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute auth set-password` when ready)",
+        "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute user password` when ready)",
     };
   }
   if (token.length === 0) {
@@ -1111,7 +1111,7 @@ function checkOperatorToken(
   // Build the issuer set the live auth path validates against (loopback aliases
   // ∪ expose-state public origin ∪ platform origin). Seed with the resolved
   // loopback issuer so a never-exposed box still has its own loopback in the set.
-  const seedIssuer = `http://127.0.0.1:${hubPort(configDir)}`;
+  const seedIssuer = `http://127.0.0.1:${recordedHubPort(configDir)}`;
   let knownIssuers: readonly string[] = [];
   try {
     knownIssuers = buildKnownIssuersForOperatorToken(configDir, seedIssuer);
@@ -1700,7 +1700,9 @@ function checkBackup(): CheckResult[] {
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
       : b.status === "off"
         ? "parachute backup schedule on"
-        : b.status === "ok"
+        : b.status === "degraded"
+          ? (b.vaults_missing ?? ["<name>"]).map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
+          : b.status === "ok"
           ? undefined
           : "parachute backup now";
   return [{ name: "backup", title: `Home backup: ${b.status}`, status, detail: `${b.detail} (folder ${b.dir})`, ...(fix ? { fix } : {}) }];

@@ -20,7 +20,7 @@
 import { readLastExport } from "./export-stamp.ts";
 import { resolve, join, dirname } from "path";
 import { homedir } from "os";
-import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
 // JSON import — resolved at module load, works for both dev runs
 // (`bun src/cli.ts …`) and the published package (`bunx @openparachute/vault`)
 // because package.json ships at the root next to src/.
@@ -426,7 +426,7 @@ async function cmdInit(args: string[] = []) {
   } else {
     if (vaultNameFlagSupplied) {
       console.log(
-        `  --vault-name ignored: ${vaults.length} vault(s) already exist. Use \`parachute-vault create\` to add another.`,
+        `  --vault-name ignored: ${vaults.length} vault(s) already exist. Use \`parachute vault new\` to add another.`,
       );
     }
     console.log(`Found ${vaults.length} existing vault(s)`);
@@ -566,7 +566,7 @@ async function cmdInit(args: string[] = []) {
       console.log(
         "Hub supervisor detected — not registering a separate daemon. The hub manages vault's lifecycle.",
       );
-      console.log("  To force a standalone daemon anyway: parachute-vault init --autostart");
+      console.log("  To force a standalone daemon anyway: parachute vault init --autostart");
     } else {
       console.log("Autostart disabled — skipping daemon registration.");
     }
@@ -575,9 +575,9 @@ async function cmdInit(args: string[] = []) {
     } else if (isLinux && isSystemdAvailable()) {
       await uninstallSystemdService();
     }
-    console.log("  To run vault: parachute-vault serve   (or use your own supervisor)");
+    console.log("  To run vault: parachute serve   (or use your own supervisor)");
     if (autostartDecision.reason !== "hub-default-off") {
-      console.log("  To re-enable: parachute-vault init --autostart");
+      console.log("  To re-enable: parachute vault init --autostart");
     }
   } else {
     if (autostartDecision.overrodeHub) {
@@ -778,7 +778,7 @@ async function cmdSetPassword(args: string[]) {
   console.warn(
     "[deprecated] vault's standalone OAuth consent was retired in 0.4.x; OAuth runs on the hub.\n" +
       "             This command writes a legacy YAML field but no longer gates auth inside vault.\n" +
-      "             Set hub credentials with `parachute auth set-password`.\n",
+      "             Set hub credentials with `parachute user password`.\n",
   );
   const wantsClear = args.includes("--clear") || args.includes("--unset");
   if (wantsClear) {
@@ -1068,7 +1068,7 @@ async function cmdCreate(args: string[]) {
   }
   const name = positional[0];
   if (!name) {
-    console.error("Usage: parachute-vault create <name> [--json] [--no-mirror] [--bare] [--description <text>]");
+    console.error("Usage: parachute vault new <name> [--json] [--no-mirror] [--bare] [--description <text>]");
     process.exit(1);
   }
 
@@ -1188,7 +1188,7 @@ async function cmdCreate(args: string[]) {
 function cmdList() {
   const vaults = listVaults();
   if (vaults.length === 0) {
-    console.log("No vaults. Run: parachute-vault init");
+    console.log("No vaults. Run: parachute vault new <name>");
     return;
   }
 
@@ -1436,10 +1436,10 @@ async function cmdMcpInstallInteractive(): Promise<void> {
 async function cmdMcpConfig(args: string[]): Promise<void> {
   const vaultName = args[0];
   if (!vaultName || vaultName.startsWith("--")) {
-    console.error("Usage: parachute-vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]");
+    console.error("Usage: parachute vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]");
     console.error("");
     console.error("Emits the JSON config consumed by `claude -p --mcp-config '<json>'`.");
-    console.error("Pattern: claude -p --mcp-config \"$(parachute-vault mcp-config <name>)\" --strict-mcp-config ...");
+    console.error("Pattern: claude -p --mcp-config \"$(parachute vault mcp-config <name>)\" --strict-mcp-config ...");
     process.exit(1);
   }
 
@@ -1474,7 +1474,7 @@ async function cmdMcpConfig(args: string[]): Promise<void> {
   // require a bearer (either --token or PARACHUTE_VAULT_TOKEN env).
   if (!readVaultConfig(vaultName)) {
     const available = listVaults();
-    console.error(`Vault "${vaultName}" not found. Available: ${available.join(", ") || "(none — run `parachute-vault create <name>`)"}.`);
+    console.error(`Vault "${vaultName}" not found. Available: ${available.join(", ") || "(none — run `parachute vault new <name>`)"}.`);
     process.exit(1);
   }
 
@@ -1579,7 +1579,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
     console.log(`  Entry key:      ${entryKey}`);
     console.log(`  MCP URL:        ${url} (${source})`);
     console.log(`  Auth mode:      ${mode}${mode === "mint" ? ` (scope vault:${vaultName}:${verb})` : ""}`);
-    console.log(`  Vault:          ${vaultName}${vaultExists ? "" : " (does not exist yet — create with `parachute-vault create " + vaultName + "`)"}`);
+    console.log(`  Vault:          ${vaultName}${vaultExists ? "" : " (does not exist yet — create with `parachute vault new " + vaultName + "`)"}`);
     console.log(`  Re-run without --dry-run to apply.`);
     return;
   }
@@ -1690,7 +1690,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
 function cmdRemove(args: string[]) {
   const name = args[0];
   if (!name) {
-    console.error("Usage: parachute-vault remove <name>");
+    console.error("Usage: parachute vault rm <name>");
     process.exit(1);
   }
 
@@ -1704,7 +1704,7 @@ function cmdRemove(args: string[]) {
   if (!force) {
     console.log(`This will permanently delete vault "${name}" and all its data.`);
     console.log(`  Path: ${vaultDir(name)}`);
-    console.log(`\nTo confirm: parachute-vault remove ${name} --yes`);
+    console.log(`\nTo confirm: parachute vault rm ${name} --yes`);
     return;
   }
 
@@ -1741,7 +1741,7 @@ function cmdRemove(args: string[]) {
     console.log(
       `  Last vault removed — wrote auto_create: false to ${GLOBAL_CONFIG_PATH} so the` +
         ` server won't auto-create a first vault on next boot. Create one with:` +
-        ` parachute-vault create <name>`,
+        ` parachute vault new <name>`,
     );
   }
   if (configDirty) writeGlobalConfig(globalConfig);
@@ -1802,7 +1802,7 @@ async function cmdConfig(args: string[]) {
     }
     setEnvVar(key, value);
     console.log(`Set ${key}=${key.includes("KEY") ? value.slice(0, 8) + "..." : value}`);
-    console.log("Restart the daemon to apply: parachute-vault restart");
+    console.log("Restart the daemon to apply: parachute restart");
     return;
   }
 
@@ -1815,7 +1815,7 @@ async function cmdConfig(args: string[]) {
     }
     unsetEnvVar(key);
     console.log(`Removed ${key}`);
-    console.log("Restart the daemon to apply: parachute-vault restart");
+    console.log("Restart the daemon to apply: parachute restart");
     return;
   }
 
@@ -1879,7 +1879,7 @@ function cmdTokens(args: string[]) {
     if (!anyTokens) {
       console.log(
         "No vault-DB tokens found. Vault tokens are now hub-issued JWTs — " +
-          "run `parachute-vault mcp-install` to mint one.",
+          "run `parachute keys new <name> --vault <vault>` or `parachute setup mcp`.",
       );
     }
     return;
@@ -1895,7 +1895,7 @@ function cmdTokens(args: string[]) {
     console.error(
       "`parachute-vault tokens create` was removed at 0.5.0 — vault no longer mints its own tokens.\n" +
         "  Mint a hub-issued JWT instead:\n" +
-        "    parachute-vault mcp-install --scope vault:<verb>   # wire an MCP client\n" +
+        "    parachute setup mcp                                          # wire an MCP client\n" +
         "    parachute keys new <name> --vault <vault> --can read|write   # for scripts\n" +
         "  See UPGRADING.md (pvt_* token removal, vault#282).",
     );
@@ -2014,7 +2014,7 @@ async function cmdStop() {
       return;
     }
   }
-  console.error("Vault did not stop within 5s. Check vault logs or `parachute-vault status`.");
+  console.error("Vault did not stop within 5s. Check vault logs or `parachute status`.");
   process.exit(1);
 }
 
@@ -2229,7 +2229,7 @@ async function cmdUninstall(argsList: string[]) {
     }
   }
 
-  console.log("\nDone. To reinstall: `parachute-vault init`.");
+  console.log("\nDone. To reinstall: `parachute vault init`.");
 }
 
 interface DoctorCheck {
@@ -2248,7 +2248,7 @@ async function cmdDoctor() {
       name: "server-path pointer",
       status: "fail",
       detail: `missing: ${SERVER_PATH_FILE}`,
-      fix: "Run `parachute-vault init` to create it.",
+      fix: "Run `parachute vault init` to create it.",
     });
   } else {
     const pointed = readServerPathPointer();
@@ -2257,14 +2257,14 @@ async function cmdDoctor() {
         name: "server-path pointer",
         status: "fail",
         detail: `empty: ${SERVER_PATH_FILE}`,
-        fix: "Run `parachute-vault init` to rewrite it.",
+        fix: "Run `parachute vault init` to rewrite it.",
       });
     } else if (!existsSync(pointed)) {
       checks.push({
         name: "server.ts at pointer target",
         status: "fail",
         detail: `points to ${pointed}, which does not exist`,
-        fix: "Run `parachute-vault init` from the current repo location.",
+        fix: "Run `parachute vault init` from the current repo location.",
       });
     } else {
       checks.push({
@@ -2282,7 +2282,7 @@ async function cmdDoctor() {
       name: "wrapper script",
       status: "fail",
       detail: `missing: ${WRAPPER_PATH}`,
-      fix: "Run `parachute-vault init`.",
+      fix: "Run `parachute vault init`.",
     });
   } else {
     checks.push({ name: "wrapper script", status: "pass", detail: WRAPPER_PATH });
@@ -2295,7 +2295,7 @@ async function cmdDoctor() {
       name: "launchd agent",
       status: loaded ? "pass" : "warn",
       detail: loaded ? "loaded" : "not loaded",
-      fix: loaded ? undefined : "Run `parachute-vault init` or `parachute-vault restart`.",
+      fix: loaded ? undefined : "Run `parachute vault init` or `parachute restart`.",
     });
   } else if (isSystemdAvailable()) {
     const active = await isServiceActive();
@@ -2303,7 +2303,7 @@ async function cmdDoctor() {
       name: "systemd service",
       status: active ? "pass" : "warn",
       detail: active ? "active" : "not active",
-      fix: active ? undefined : "Run `parachute-vault init` or `parachute-vault restart`.",
+      fix: active ? undefined : "Run `parachute vault init` or `parachute restart`.",
     });
   }
 
@@ -2334,7 +2334,7 @@ async function cmdDoctor() {
       name: "MCP entry in MCP client config",
       status: "warn",
       detail: mcpEntry.reason,
-      fix: "Run `parachute-vault mcp-install` to register the vault with Claude.",
+      fix: "Run `parachute setup mcp` to register the vault with Claude.",
     });
   } else {
     checks.push({
@@ -2357,7 +2357,7 @@ async function cmdDoctor() {
         name: "MCP URL port matches vault",
         status: "warn",
         detail: `MCP URL port ${mcpEntry.port ?? "(unparseable)"} ≠ vault port ${port}`,
-        fix: "Re-run `parachute-vault mcp-install` to refresh the MCP URL.",
+        fix: "Re-run `parachute setup mcp` to refresh the MCP URL.",
       });
     }
 
@@ -2377,7 +2377,7 @@ async function cmdDoctor() {
         name: "MCP URL reachable",
         status: "warn",
         detail: reach.detail,
-        fix: "Start the daemon: `parachute-vault restart` (or `init` if not yet installed).",
+        fix: "Start the daemon: `parachute restart` (or `init` if not yet installed).",
       });
     }
   }
@@ -2406,7 +2406,7 @@ async function cmdDoctor() {
         name: `port ${port} availability`,
         status: "warn",
         detail: `port in use by non-vault process: ${collision.detail}`,
-        fix: "Stop the conflicting process, or set a different PORT in ~/.parachute/vault/.env and re-run `parachute-vault init`.",
+        fix: "Stop the conflicting process, or set a different PORT in ~/.parachute/vault/.env and re-run `parachute vault init`.",
       });
       break;
     case "unknown":
@@ -2430,12 +2430,12 @@ async function cmdDoctor() {
   const hasWarn = checks.some((c) => c.status === "warn");
   console.log();
   if (hasFailure) {
-    console.log("doctor: problems found (exit 1). See `parachute-vault status` for runtime details.");
+    console.log("doctor: problems found (exit 1). See `parachute status` for runtime details.");
     process.exit(1);
   } else if (hasWarn) {
-    console.log("doctor: warnings only. `parachute-vault status` has live runtime detail.");
+    console.log("doctor: warnings only. `parachute status` has live runtime detail.");
   } else {
-    console.log("doctor: all checks passed. For live runtime state: `parachute-vault status`.");
+    console.log("doctor: all checks passed. For live runtime state: `parachute status`.");
   }
 }
 
@@ -2680,7 +2680,33 @@ async function describeProcess(pid: number): Promise<string | null> {
 // Import / Export
 // ---------------------------------------------------------------------------
 
+function importUsage(): string {
+  return [
+    "Usage: parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]",
+    "",
+    "Imports a portable-md export directory OR a legacy Obsidian vault. Format is",
+    "autodetected by the presence of `.parachute/vault.yaml` in the input dir.",
+    "For a .tar export archive, use `parachute restore <file> --as <name>`.",
+    "",
+    "Options:",
+    "  --vault <name>   Target vault (default: 'default')",
+    "  --blow-away      DESTRUCTIVE: wipe the target vault first, then replay",
+    "                   the import. Disaster-recovery path. Confirms unless",
+    "                   `--yes` is set.",
+    "  --include-shell  Into a vault that has records, import the export's settings, applet",
+    "                   settings, pointers and receipts over the vault's own (by default the",
+    "                   vault keeps its own and the summary lists each one it kept).",
+    "  --yes, -y        Skip the destructive-action confirm prompt.",
+    "  --dry-run        Show what would be imported without writing.",
+  ].join("\n");
+}
+
 async function cmdImport(args: string[]) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(importUsage());
+    return;
+  }
+
   // Parse flags
   let vaultName = "default";
   let sourcePath = "";
@@ -2722,19 +2748,7 @@ async function cmdImport(args: string[]) {
   sourcePath = positional[0] ?? "";
 
   if (!sourcePath) {
-    console.error("Usage: parachute-vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]");
-    console.error("\nImports a portable-md export OR a legacy Obsidian vault. Format is");
-    console.error("autodetected by the presence of `.parachute/vault.yaml` in the input dir.");
-    console.error("\nOptions:");
-    console.error("  --vault <name>   Target vault (default: 'default')");
-    console.error("  --blow-away      DESTRUCTIVE: wipe the target vault first, then replay");
-    console.error("                   the import. Disaster-recovery path. Confirms unless");
-    console.error("                   `--yes` is set.");
-    console.error("  --include-shell  Into a vault that has records, import the export's settings, applet");
-    console.error("                   settings, pointers and receipts over the vault's own (by default the");
-    console.error("                   vault keeps its own and the summary lists each one it kept).");
-    console.error("  --yes, -y        Skip the destructive-action confirm prompt.");
-    console.error("  --dry-run        Show what would be imported without writing.");
+    console.error(importUsage());
     process.exit(1);
   }
 
@@ -2747,10 +2761,27 @@ async function cmdImport(args: string[]) {
     process.exit(1);
   }
 
+  try {
+    accessSync(fullPath, fsConstants.R_OK);
+  } catch {
+    console.error(`Path is not readable: ${fullPath}`);
+    process.exit(1);
+  }
+
+  const st = statSync(fullPath);
+  if (!st.isDirectory()) {
+    console.error(
+      `Path is not a directory: ${fullPath}\n` +
+        "`parachute vault import` imports a directory (a portable-md export or Obsidian vault).\n" +
+        `To import an export archive (.tar), run: parachute restore ${sourcePath} --as <name>`,
+    );
+    process.exit(1);
+  }
+
   // Verify vault exists
   const config = readVaultConfig(vaultName);
   if (!config) {
-    console.error(`Vault "${vaultName}" not found. Run: parachute-vault create ${vaultName}`);
+    console.error(`Vault "${vaultName}" not found. Run: parachute vault new ${vaultName}`);
     process.exit(1);
   }
 
@@ -2765,7 +2796,7 @@ async function cmdImport(args: string[]) {
   if (health.status === "healthy" || health.status === "unhealthy") {
     console.error(
       `error: vault daemon is running on port ${port}; stop it first with:\n` +
-        `  parachute stop vault\n` +
+        `  parachute stop\n` +
         `the import requires exclusive write access to the SQLite database.`,
     );
     process.exit(1);
@@ -2935,7 +2966,49 @@ async function cmdImport(args: string[]) {
   }
 }
 
+function exportUsage(): string {
+  return [
+    "Usage: parachute vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3|4]",
+    "                                    [--watch [--interval <seconds>]]",
+    "                                    [--git-commit [--git-message-template <tpl>] [--git-push]]",
+    "",
+    "Exports a Parachute Vault as portable markdown — round-trippable across",
+    "Obsidian / Logseq / Foam / Quartz / Dendron and most markdown SSGs.",
+    "",
+    "Options:",
+    "  --vault <name>              Source vault (default: 'default')",
+    "  --since <iso>               Only export notes whose updated_at >= ISO timestamp",
+    "                              (incremental — useful for git-projection cadences)",
+    "  --format <1|2|3|4>          Export format (default 4). 4 writes `types:` beside `tags:`,",
+    "                              record fields flat in frontmatter, and a record's own links as a",
+    "                              `parachute.links` map. 1, 2 and 3 remain writable for older",
+    "                              readers. Import reads 1, 2, 3 and 4.",
+    "  --watch                     Stay alive; re-export incrementally on every",
+    "                              vault write. Polls every --interval seconds.",
+    "  --interval <seconds>        Watch poll interval (default: 5)",
+    "  --git-commit                After each export, `git add -A` + commit in <dir>.",
+    "                              Requires <dir> to be an initialized git repo.",
+    "                              Combine with --watch for auto-history.",
+    "  --git-message-template <t>  Commit message template. Variables:",
+    "                                {{date}}, {{notes_changed}}, {{plural}},",
+    "                                {{first_note_title}}, {{vault_name}}",
+    '                              (default: "export: {{date}} ({{notes_changed}} note{{plural}})")',
+    "  --git-push                  After commit, run `git push` (non-fatal on failure).",
+    "  --strict-case-collision     On case-insensitive filesystems (macOS APFS-default,",
+    "                              Windows NTFS, FAT/exFAT), abort the export if two notes",
+    "                              have paths differing only by case (vault#327).",
+    "                              Without this flag, colliding notes are auto-disambiguated",
+    "                              with an `__<id-short>` filename suffix (lossless; both",
+    "                              files land, canonical path preserved in frontmatter).",
+  ].join("\n");
+}
+
 async function cmdExport(args: string[]) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(exportUsage());
+    return;
+  }
+
   let vaultName = "default";
   let outputPath = "";
   let since: string | undefined;
@@ -3014,38 +3087,7 @@ async function cmdExport(args: string[]) {
   outputPath = positional[0] ?? "";
 
   if (!outputPath) {
-    console.error(
-      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3|4]\n" +
-        "                                  [--watch [--interval <seconds>]]\n" +
-        "                                  [--git-commit [--git-message-template <tpl>] [--git-push]]",
-    );
-    console.error("\nExports a Parachute Vault as portable markdown — round-trippable across");
-    console.error("Obsidian / Logseq / Foam / Quartz / Dendron and most markdown SSGs.");
-    console.error("\nOptions:");
-    console.error("  --vault <name>              Source vault (default: 'default')");
-    console.error("  --since <iso>               Only export notes whose updated_at >= ISO timestamp");
-    console.error("                              (incremental — useful for git-projection cadences)");
-    console.error("  --format <1|2|3|4>          Export format (default 4). 4 writes `types:` beside `tags:`,");
-    console.error("                              record fields flat in frontmatter, and a record's own links as a");
-    console.error("                              `parachute.links` map. 1, 2 and 3 remain writable for older");
-    console.error("                              readers. Import reads 1, 2, 3 and 4.");
-    console.error("  --watch                     Stay alive; re-export incrementally on every");
-    console.error("                              vault write. Polls every --interval seconds.");
-    console.error("  --interval <seconds>        Watch poll interval (default: 5)");
-    console.error("  --git-commit                After each export, `git add -A` + commit in <dir>.");
-    console.error("                              Requires <dir> to be an initialized git repo.");
-    console.error("                              Combine with --watch for auto-history.");
-    console.error("  --git-message-template <t>  Commit message template. Variables:");
-    console.error("                                {{date}}, {{notes_changed}}, {{plural}},");
-    console.error("                                {{first_note_title}}, {{vault_name}}");
-    console.error("                              (default: \"export: {{date}} ({{notes_changed}} note{{plural}})\")");
-    console.error("  --git-push                  After commit, run `git push` (non-fatal on failure).");
-    console.error("  --strict-case-collision     On case-insensitive filesystems (macOS APFS-default,");
-    console.error("                              Windows NTFS, FAT/exFAT), abort the export if two notes");
-    console.error("                              have paths differing only by case (vault#327).");
-    console.error("                              Without this flag, colliding notes are auto-disambiguated");
-    console.error("                              with an `__<id-short>` filename suffix (lossless; both");
-    console.error("                              files land, canonical path preserved in frontmatter).");
+    console.error(exportUsage());
     process.exit(1);
   }
 
@@ -3501,13 +3543,13 @@ async function cmdHistory(args: string[]) {
 }
 
 function printHistoryUsage(): void {
-  console.error("Usage: parachute-vault history rebuild-state [--vault <name>] [--check] [--json]");
+  console.error("Usage: parachute vault history rebuild-state [--vault <name>] [--check] [--json]");
   console.error("Rebuild compaction hints and reset refusals; does not compact or change history.");
   console.error("--check only counts the notes whose hints differ from history and writes nothing (`parachute doctor` runs this, and `parachute doctor --fix` the rebuild).");
   console.error("The current server may stay running: writes serialize with the rebuild transaction.");
   console.error("Stop the server optionally to avoid write contention; do not run older writers concurrently.\n");
   console.error(
-    "Usage: parachute-vault history [--note <path>] [--limit N] [--vault <name>] [--json]\n" +
+    "Usage: parachute vault history [--note <path>] [--limit N] [--vault <name>] [--json]\n" +
       "                              [--note <path> --show <sha>]",
   );
   console.error("\nSurface the vault's git write history. The vault is already git-backed via the");
@@ -3552,9 +3594,9 @@ async function cmdTranscription(args: string[]) {
   }
   console.error(`Unknown transcription subcommand: ${sub}`);
   console.error(
-    `Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_ENGINES.join("|")}>] [--force] [--yes]`,
+    `Usage: parachute setup transcription [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_ENGINES.join("|")}>] [--force] [--yes]`,
   );
-  console.error("       parachute-vault transcription status");
+  console.error("       parachute vault transcription status");
   process.exit(1);
 }
 
@@ -3749,7 +3791,7 @@ async function cmdSchema(args: string[] = []) {
     return;
   }
   if (sub !== "prune") {
-    console.error("Usage: parachute-vault schema <prune|migrate-field> ...");
+    console.error("Usage: parachute vault schema <prune|migrate-field> ...");
     console.error("\nSubcommands:");
     console.error("  prune          Drop orphaned indexed-field columns whose declaring tags are gone.");
     console.error("                 Dry-run by default (--dry-run is an explicit alias); pass --apply (or --yes) to execute.");
@@ -3845,7 +3887,7 @@ async function cmdSchema(args: string[] = []) {
  */
 async function cmdSchemaMigrateField(args: string[]) {
   const usageLine =
-    "Usage: parachute-vault schema migrate-field <tag> <field> --transform <spec> [--vault <name>] [--apply|--yes] [--continue-on-error]";
+    "Usage: parachute vault schema migrate-field <tag> <field> --transform <spec> [--vault <name>] [--apply|--yes] [--continue-on-error]";
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usageLine);
     console.log("\nTransform specs:");
@@ -4100,7 +4142,7 @@ async function mintBootstrapCredential(
       guidance:
         "No token issued — no hub origin configured (PARACHUTE_HUB_ORIGIN unset, no active " +
         "expose-state). Start the hub and set PARACHUTE_HUB_ORIGIN (or bring up an exposure), " +
-        "then run `parachute-vault mcp-install`, or set VAULT_AUTH_TOKEN.",
+        "then run `parachute setup mcp`, or set VAULT_AUTH_TOKEN.",
     };
   }
   const result = await mintHubJwt({
@@ -4118,7 +4160,7 @@ async function mintBootstrapCredential(
       token: null,
       guidance:
         `No token issued — ${detail}. Verify the hub is running, ` +
-        "then run `parachute-vault mcp-install`, or set VAULT_AUTH_TOKEN.",
+        "then run `parachute setup mcp`, or set VAULT_AUTH_TOKEN.",
     };
   }
   return {
@@ -4385,7 +4427,7 @@ async function cmdAddPack(args: string[]) {
   };
 
   if (!packName) {
-    console.error("Usage: parachute-vault add-pack <pack> [--vault <name>]");
+    console.error("Usage: parachute vault pack add <pack> [--vault <name>]");
     printPacks();
     process.exit(1);
   }
@@ -4403,7 +4445,7 @@ async function cmdAddPack(args: string[]) {
 
   const config = readVaultConfig(vaultName);
   if (!config) {
-    console.error(`Vault "${vaultName}" not found. Run: parachute-vault create ${vaultName}`);
+    console.error(`Vault "${vaultName}" not found. Run: parachute vault new ${vaultName}`);
     process.exit(1);
   }
 
@@ -4451,10 +4493,16 @@ async function cmdPacks(args: string[]) {
       else if (args[i]!.startsWith("--")) throw new Error(`Unknown option: ${args[i]}`);
       else positional.push(args[i]!);
     }
-    const [verb, source] = positional;
+    const [rawVerb, source] = positional;
+    const verb = rawVerb === "rm" ? "remove" : rawVerb;
     if (!["add", "list", "remove"].includes(verb ?? "") || positional.length !== (verb === "list" ? 1 : 2))
-      throw new Error("Usage: parachute-vault packs add <file|dir|URL> | list | remove <id> [--vault <name>]");
+      throw new Error("Usage: parachute vault pack add <name|file|dir|URL> | list | rm <id> [--vault <name>]");
     if (!readVaultConfig(vault)) throw new Error(`Vault "${vault}" not found`);
+    // `vault pack add <name>` also takes a named seed pack (it replaced `add-pack`): a bare name that is one goes there.
+    if (verb === "add" && !source!.includes("/") && !existsSync(source!)) {
+      const { getSeedPack } = await import("../core/src/seed-packs.ts");
+      if (getSeedPack(source!)) return cmdAddPack([source!, "--vault", vault]);
+    }
     const { loadManifest, installPack, listPacks, removePack, migratePackState } = await import("./external-packs.ts");
     const dir = migratePackState(vaultDir(vault));
     mkdirSync(dir, { recursive: true });
@@ -4476,254 +4524,85 @@ function usage() {
   console.log(`
 Parachute Vault — self-hosted knowledge graph
 
-If you installed via the Parachute Hub, prefer the wrapper commands for
-lifecycle — \`parachute start vault\`, \`parachute stop vault\`,
-\`parachute status\` — and use the vault-direct commands below for setup,
-data, and debugging.
+For lifecycle and server operations, use \`parachute start\`, \`parachute stop\`,
+\`parachute serve\`, and \`parachute status\`.
 
-── Standard use ───────────────────────────────────────────────────────
-
-Setup:
-  parachute-vault init [--configure-claude-code|--no-mcp] [--token|--no-token]
-                       [--vault-name <name>] [--autostart|--no-autostart]
-                                           Set up everything (one command, idempotent). init's
-                                           job is to get you to the web setup wizard and surface
-                                           your connector URL + a ready-to-paste \`claude mcp add\`
-                                           command — it does NOT write the Claude Code MCP config
-                                           (~/.claude.json) by default. Pass --configure-claude-code
-                                           (alias --mcp-install / --mcp) to opt in and have init
-                                           write that entry for you (per-user OAuth — no baked token;
-                                           sign in on first connect); --no-mcp is the explicit "don't".
-                                           The standalone \`parachute-vault mcp-install\` command remains
-                                           the canonical way to wire Claude Code anytime.
-                                           --token opts into ALSO minting a scope-narrow
-                                           header-auth token (vault:<name>:read) for non-OAuth clients /
-                                           scripts; --no-token (the default) skips minting entirely.
-                                           --vault-name skips the prompt and names the vault
-                                           (lowercase alphanumeric, hyphens, underscores;
-                                           omit to be prompted interactively, default "default").
-                                           --autostart registers vault with launchd / systemd so
-                                           it starts on boot AND auto-restarts on crash; it forces
-                                           registration even when a hub supervisor is detected
-                                           (logged with a warning). --no-autostart skips daemon
-                                           registration AND uninstalls any prior registration — for
-                                           CI, dev sandboxes, Docker, or environments where another
-                                           supervisor manages the process. Default: register when
-                                           standalone, but skip when a hub is detected (the hub
-                                           supervisor owns vault's lifecycle). An explicit flag
-                                           persists in config.yaml as 'autostart: true|false'.
-                                           Upgrade note: a box with a persisted 'autostart: true'
-                                           (from an earlier explicit --autostart) keeps registering
-                                           even under a hub — run init --no-autostart once to clear
-                                           it and let the hub manage vault.
-  parachute-vault doctor                   Diagnose install/config issues
-  parachute-vault uninstall [--wipe] [--yes]
-                                           Remove daemon + MCP entry; --wipe also removes vaults, .env,
-                                           config.yaml, and daemon logs (vault.log, vault.err).
-                                           --yes skips prompts (DANGEROUS with --wipe: no confirmation).
-  parachute-vault url                      Print the local server URL (for scripts)
-  parachute --version                      Print the installed version (alias: -v, version)
+── Vault commands ─────────────────────────────────────────────────────
 
 Vaults:
-  parachute-vault create <name> [--json] [--no-mirror] [--bare] [--mint [--scope read|write]] [--token <bearer>] [--description <text>]
+  parachute vault list                     List all vaults
+  parachute vault new <name> [--json] [--no-mirror] [--bare] [--description <text>]
                                            Create a new vault (--json: emit { name, token, paths, set_as_default }).
                                            --description: the vault's description from the start (every AI connection reads it).
                                            --bare: kept for compatibility (all new vaults start empty).
-                                           Default auth is per-user OAuth — NO token is minted; connect with
-                                           "claude mcp add --transport http parachute-<name> <endpoint>" and sign in
-                                           on first use. --mint opts into a scope-narrow hub JWT for the header-auth /
-                                           script case (--scope read [default] | write — admin is NOT mintable from
-                                           create); --token <bearer> pastes an existing bearer instead of minting.
-                                           New vaults default to an internal live mirror — a local git backup of
-                                           the markdown projection (backup on by default; GitHub off-site is an
-                                           opt-in upgrade). --no-mirror creates a bare vault with no mirror config.
-                                           Operators can flip the server-wide default with 'default_mirror: off' in
-                                           config.yaml (recommended for cloud / disk-constrained boxes).
-  parachute-vault packs add <file|dir|URL> | list | remove <id> [--vault <name>]
-  parachute-vault add-pack <pack|manifest> [--vault <name>]
-                                           Add a named seed pack (starter notes + tags) to a vault
-                                           (default vault: "default"). Run with no arguments to list
-                                           the available packs. New vaults start empty; every pack
-                                           is opt-in via this command. Idempotent: notes are only
-                                           created when absent — a re-run never clobbers an edited
-                                           note.
-  parachute-vault list                     List all vaults
-  parachute-vault remove <name> [--yes]    Remove a vault
-  parachute-vault rename <old> <new> [--yes] [--json]  Back up and rename a vault (see rename --help)
-  parachute-vault mcp-install [--mint|--token <t>]
-                              [--scope vault:read|vault:write|vault:admin]
-                              [--install-scope local|user|project]
-                              [--vault <name>] [--client claude-code]
-                              [--dry-run]
-                                            Install vault MCP into a client config.
-                                            From a terminal with no flags: walks you
-                                            through a contextual conversation (vault,
-                                            location, auth) with smart defaults +
-                                            preview before write. Pass any flag and
-                                            the command runs non-interactively.
-                                            Default (non-interactive): --mint
-                                            (hub-issued JWT via ~/.parachute/operator.token)
-                                            into ~/.claude.json under
-                                            projects[<cwd>].mcpServers (local scope,
-                                            matches Claude Code's claude-mcp-add
-                                            default) with vault:read scope.
-                                            --token <t>: paste an existing bearer
-                                            (hub JWT or VAULT_AUTH_TOKEN) instead of
-                                            minting. (vault#282 Stage 2 removed the
-                                            --legacy-pat pvt_* mint — vault is a pure
-                                            hub resource-server now; without a hub,
-                                            paste a bearer or set VAULT_AUTH_TOKEN.)
-                                            --scope vault:admin IS mintable via
-                                            --mint (hub#449): hub mints
-                                            vault:<name>:admin when the operator
-                                            bearer carries parachute:host:admin
-                                            (the default operator.token does).
-                                            Requires a hub running hub#449.
-                                            --install-scope local (default) writes
-                                            ~/.claude.json under
-                                            projects[<cwd>].mcpServers (this
-                                            directory only). user writes top-level
-                                            mcpServers (every project). project
-                                            writes ./.mcp.json (check into the repo).
-                                            For headless flows (\`claude -p\` in
-                                            scripts, cron jobs, runners), prefer
-                                            --install-scope user — local-scope
-                                            entries don't propagate to claude -p
-                                            subprocesses; interactive sessions
-                                            from the install directory still see
-                                            local just fine.
-                                            --vault <name> targets a specific
-                                            vault and keys the entry as
-                                            parachute-vault-<name>.
-                                            --dry-run prints the write that would
-                                            happen (target file, entry key, URL)
-                                            without touching disk or hitting the
-                                            hub. Useful for probing.
+                                           --no-mirror creates a bare vault with no mirror config.
+  parachute vault rename <old> <new> [--yes] [--hub-origin <url>]
+                                           Rename a vault through the hub's identity cascade
+  parachute vault rm <name> [--yes] [--hub-origin <url>]
+                                           Remove a vault through the hub's identity cascade
+  parachute vault pack add <name|file|dir|URL> | list | rm <id> [--vault <name>]
+                                           Add a pack (a named starter pack, or a pack file, folder or URL),
+                                           list the added ones, or remove one
+  parachute vault channel attach|detach|list|sync
+                                           Manage Buzz channel-to-vault bindings (see \`vault channel list --help\`)
 
-  parachute-vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>]
-                                          [--env-vars]
-                                            Emit the JSON config consumed by
-                                            \`claude -p --mcp-config '<json>'\`.
-                                            Pattern:
-                                              claude -p --mcp-config \\
-                                                "$(parachute-vault mcp-config <name>)" \\
-                                                --strict-mcp-config ...
-                                            --token or PARACHUTE_VAULT_TOKEN env
-                                            supplies the bearer; both absent
-                                            exits 1 with a clear error.
-                                            --base-url overrides the auto-detected
-                                            origin (e.g. tailnet-exposed hubs).
-                                            --env-vars emits the template form
-                                            with \${PARACHUTE_HUB_URL} and
-                                            \${PARACHUTE_VAULT_TOKEN} placeholders
-                                            (safe to commit; expanded at runtime).
-
-Tokens (vault#282 Stage 2 — vault is a pure hub resource-server; it no longer
-mints its own tokens. Mint a hub-issued JWT with \`parachute-vault mcp-install\`
-or \`parachute keys new <name> --vault <vault> --can read|write\`. \`list\` / \`revoke\`
-below operate on any vestigial pre-0.5.0 rows for cleanup.):
-  parachute-vault tokens                          List vault-DB tokens (every vault)
-  parachute-vault tokens list --vault <name>      List tokens for one vault only
-  parachute-vault tokens revoke <token-id>        Revoke a vestigial token (default vault)
-
-OAuth — owner password + 2FA (LEGACY):
-  Vault's standalone OAuth consent page was retired in 0.4.x (workstream E).
-  OAuth runs on the hub now. These commands still write the legacy YAML
-  fields (hub's \`expose public\` posture-check reads them), but they
-  don't gate any consent flow inside vault. Set hub credentials with
-  \`parachute auth set-password\`.
-
-  parachute-vault set-password             Set/change owner password (legacy YAML field)
-  parachute-vault set-password --clear     Remove the owner password
-  parachute-vault 2fa status               Show 2FA state
-  parachute-vault 2fa enroll               Enable TOTP 2FA (QR + backup codes)
-  parachute-vault 2fa disable              Disable 2FA
-  parachute-vault 2fa backup-codes         Regenerate backup codes
-
-Config:
-  parachute-vault config                   Show current configuration
-  parachute-vault config set <key> <val>   Set a config value
-  parachute-vault config unset <key>       Remove a config value
-
-Backup:
-  parachute backup [now|status|list|verify|schedule]   The whole home (every vault, its files, the hub), nightly
-  parachute restore <snapshot> --vault <name> --as <new>   One vault from a backup, beside the live ones
+Keys & MCP:
+  parachute keys list|new|revoke|approve   Manage access keys for your vaults
+  parachute setup mcp [--vault <name>] [--mint|--token <t>]
+                      [--scope vault:read|vault:write|vault:admin]
+                      [--install-scope local|user|project] [--dry-run]
+                                           Wire a vault's MCP endpoint into Claude Code
+                                           (--scope vault:admin IS mintable via --mint)
+  parachute vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]
+                                           Emit JSON config for \`claude -p --mcp-config '<json>'\`
 
 Import/Export:
-  parachute-vault import <path>                       Import portable-md export OR legacy
-                                                       Obsidian vault (autodetected by
-                                                       presence of .parachute/vault.yaml)
-  parachute-vault import <path> --blow-away           DESTRUCTIVE: wipe target vault, replay
-                                                       (disaster recovery; confirms)
-  parachute-vault import <path> --dry-run             Preview import without writing
-  parachute-vault export <dir>                        Export vault as portable markdown
-                                                       (Obsidian/Logseq/Foam/Quartz-compatible)
-  parachute-vault export <dir> --since <iso>          Incremental: only notes updated_at >= ISO
-  parachute-vault export <dir> --watch                Stay alive; re-export on every write
-                                                       (poll every --interval seconds, default 5)
-  parachute-vault export <dir> --git-commit           After export, git add -A + commit in <dir>
-                                                       (combine with --watch for auto-history;
-                                                       template via --git-message-template;
-                                                       --git-push to push after commit)
+  parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]
+                                           Import a portable-md export dir OR legacy Obsidian vault
+                                           (for a .tar archive, use \`parachute restore <file> --as <name>\`)
+  parachute vault export <dir> [--vault <name>] [--since <iso>] [--format 1|2|3|4]
+                                           Export vault as portable markdown (Obsidian/Logseq/Foam/Quartz)
+  parachute vault export <dir> --watch     Stay alive; re-export on every write (--interval seconds)
+  parachute vault export <dir> --git-commit
+                                           After export, git add -A + commit in <dir> (--git-push to push)
+
+Backup & Restore:
+  parachute backup [now|status|list|verify|schedule]
+                                           Back up the whole home (every vault, its files, the hub), nightly
+  parachute restore [<snapshot>|<export.tar>] [--vault <name> --as <new>]
+                                           Restore a snapshot or import an export archive
 
 History:
-  parachute-vault history-import plan|prepare|apply|retire|cancel --vault <name>
-                                                       Import a local git archive into note history;
-                                                       plan/prepare: --selections <file> for audited duplicates;
-                                                       see UPGRADING.md for offline cutover and recovery.
-  parachute-vault history [--vault <name>]             Show the vault's git write history (the
-                                                       mirror is git-backed — one file per note,
-                                                       so git log IS a tamper-evident history)
-  parachute-vault history --note <path>                Scope to one note's history (git log --follow)
-  parachute-vault history --limit N                    Cap the number of commits (default 100)
-  parachute-vault history --note <path> --show <sha>   Print that note's content at a past revision
-  parachute-vault history --json                       Emit history as JSON
+  parachute vault history [--vault <name>] Show the vault's git write history
+  parachute vault history --note <path> [--limit N] [--show <sha>] [--json]
+                                           Inspect one note's revision history
+  parachute vault history-import plan|prepare|apply|retire|cancel --vault <name>
+                                           Import a local git archive into note history
 
 Schema maintenance:
-  parachute-vault schema prune [--vault <name>]       Drop orphaned indexed-field columns +
-                                                       indexes whose declaring tags no longer
-                                                       exist. Dry-run by default (--dry-run is an
-                                                       explicit alias) — prints the drop plan
-                                                       without changing anything.
-  parachute-vault schema prune --apply                Execute the prune (alias: --yes). Co-declared
-                                                       fields keep their column; a drop loses only
-                                                       the index (data lives in notes.metadata).
-  parachute-vault schema migrate-field <tag> <field>  Evolve a tag-schema field across existing
-    --transform <spec>                                 notes (rename:<key>, remap:<old>=<new>,
-                                                       set-default:<v>, to_string/to_int/to_number/
-                                                       to_boolean). Dry-run by default — prints the
-                                                       plan; pass --apply (or --yes) to write.
-                                                       Writes through strict enforcement (migrate
-                                                       bypass). See \`schema migrate-field --help\`.
+  parachute vault schema prune [--vault <name>] [--apply]
+                                           Drop orphaned indexed-field columns + indexes (dry-run by default)
+  parachute vault schema migrate-field <tag> <field> --transform <spec> [--apply]
+                                           Evolve a tag-schema field across existing notes
 
-Transcription:
-  parachute-vault transcription install [--dry-run] [--model <id>] [--force] [--yes]
-                                           Install local transcription (whisper.cpp: parakeet-cli /
-                                           whisper-cli + GGUF model) and verify a real clip before
-                                           activating TRANSCRIPTION_ENGINE=local. Idempotent;
-                                           --dry-run prints the plan without downloading; --force
-                                           reinstalls; --yes skips confirmation.
-  parachute-vault transcription install --provider <local|http|off>
-                                           Select the engine explicitly (http uses an OpenAI-compatible
-                                           server at TRANSCRIPTION_URL; off disables transcription).
-  parachute-vault transcription status     Show the configured engine and local binary/ffmpeg/model
-                                           or HTTP /health readiness.
-
-── Advanced / standalone ──────────────────────────────────────────────
-
-Direct daemon controls. For normal use, prefer the Parachute Hub wrappers
-— they add PID tracking, log rotation, and cross-service \`parachute status\`
-visibility. Use these when running vault without the hub or when debugging.
-
-  parachute-vault serve                    Run server in the foreground (no PID tracking).
-                                           Prefer \`parachute start vault\` for managed lifecycle.
-  parachute-vault status                   Vault-only daemon status.
-                                           Prefer \`parachute status\` for a cross-service view.
-  parachute-vault logs                     Stream server logs
-  parachute-vault restart                  Restart the daemon
-  parachute-vault stop                     Signal a graceful shutdown of the running server
-                                           (writes \`~/.parachute/vault/stop.signal\` — useful
-                                           when no signal channel is available, e.g. Docker
-                                           exec or unmanaged foreground runs).
+Setup & diagnostics:
+  parachute vault init [--vault-name <name>] [--configure-claude-code|--no-mcp]
+                       [--autostart|--no-autostart]
+                                           Set up the vault (idempotent)
+  parachute vault uninstall [--wipe] [--yes]
+                                           Remove the vault daemon registration (--wipe: data too)
+  parachute setup transcription            Install local transcription (whisper.cpp) and check it
+  parachute vault transcription status     Show the transcription engine and whether it's ready
+  parachute vault config [set <key> <val> | unset <key>]
+                                           The vault's own settings (vault/.env)
+  parachute vault url                      Print the vault's local server URL (for scripts)
+  parachute user list|password|2fa|pubkey add
+                                           Manage hub accounts and credentials
+  parachute config get|set|unset           Read or change settings in parachute.yaml
+  parachute status                         Show server and vault status
+  parachute doctor [--fix]                 Diagnose and repair safe issues
+  parachute serve                          Run Parachute in the foreground
+  parachute logs [-f]                      Print or tail the server log
+  parachute --version                      Print the installed version
 `);
 }

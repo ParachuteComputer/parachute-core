@@ -874,7 +874,9 @@ function emitFrontmatterKeys(fm: Record<string, unknown>): string {
  *     raw content as-is (no frontmatter prepend). The metadata lives in
  *     `.parachute/notes-meta/<id>.yaml`; see `toSidecarYaml`.
  *
- * Trailing-newline: frontmatter form always ends with `\n`. Raw content
+ * Trailing-newline: the frontmatter form ends with the content's own bytes in
+ * formats 2+ (import reads them back verbatim); format 1 adds a `\n` when the
+ * content lacks one. Raw content
  * form is returned verbatim — if the note's content has no trailing
  * newline, the file ends without one. Callers wanting strict
  * trailing-newline normalization (re-emit invariant) should add it
@@ -895,9 +897,11 @@ export function toPortableMarkdown(note: PortableNote, format: ExportFormat = EX
       ? emitFrontmatterV2(note, false)
       : emitFrontmatterKeys(buildFrontmatter(note));
   out += "---\n";
-  // Preserve content as-is; ensure exactly one trailing newline if missing.
+  // Preserve content byte-for-byte in formats 2+ (which import with verbatimBody: true)
+  // so export → import round-trips never append a synthetic trailing newline.
+  // Format 1 retains its historical trailing newline (pinned by portable-md-golden.test.ts).
   out += note.content;
-  if (!out.endsWith("\n")) out += "\n";
+  if (format === 1 && !out.endsWith("\n")) out += "\n";
   return out;
 }
 

@@ -935,7 +935,7 @@ export async function init(opts: InitOpts = {}): Promise<number> {
     const appCode = await installAppModuleImpl(configDir, manifestPath, installChannel);
     if (appCode !== 0) {
       log(
-        `⚠ app install returned ${appCode}; your hub still works and \`/\` will land on /admin. Retry with \`parachute install app\`.`,
+        `⚠ app install returned ${appCode}; your hub still works and \`/\` will land on /admin.`,
       );
     }
     log("");
@@ -972,7 +972,7 @@ export async function init(opts: InitOpts = {}): Promise<number> {
       log(`✗ Hub failed to start: ${err instanceof Error ? err.message : String(err)}`);
       log("");
       log("Try checking the logs:");
-      log("  parachute logs hub");
+      log("  parachute logs");
       return 1;
     }
   }
@@ -1006,7 +1006,7 @@ export async function init(opts: InitOpts = {}): Promise<number> {
       log("");
       log("The hub service manager rejected the restart command.");
       log("Try checking the logs:");
-      log("  parachute logs hub");
+      log("  parachute logs");
       return 1;
     }
     // `match` / `not-running` / `restarted` / `still-mismatched` → continue.
@@ -1054,7 +1054,7 @@ export async function init(opts: InitOpts = {}): Promise<number> {
       log(`✓ Vault "${opts.vaultName}" created.`);
     } else {
       log(
-        `⚠ \`parachute-vault create ${opts.vaultName}\` exited ${createCode} — the vault may already exist, or creation failed. Check \`parachute status\` / re-run \`parachute vault create ${opts.vaultName}\`.`,
+        `⚠ \`parachute vault new ${opts.vaultName}\` exited ${createCode} — the vault may already exist, or creation failed. Check \`parachute status\` / re-run \`parachute vault new ${opts.vaultName}\`.`,
       );
     }
     log("");

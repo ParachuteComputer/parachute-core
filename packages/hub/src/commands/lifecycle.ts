@@ -3,13 +3,12 @@ import { join } from "node:path";
 import { rethrowIfMissing } from "@openparachute/depcheck";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { readExposeState } from "../expose-state.ts";
-import { HUB_SVC, readHubPort } from "../hub-control.ts";
+import { HUB_SVC, hubPort, recordedHubPort, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { deriveHubOrigin } from "../hub-origin.ts";
 import {
   type EnsureHubUnitOpts,
   type EnsureHubUnitResult,
-  HUB_UNIT_DEFAULT_PORT,
   type HubUnitDeps,
   type HubUnitManagerOpResult,
   defaultHubUnitDeps,
@@ -379,18 +378,12 @@ async function requireSupervisedOrOffer(r: Resolved): Promise<boolean> {
  * Resolve the hub origin used as the operator token's `iss` validator in the
  * supervisor path. Unlike {@link resolveHubOrigin} (which returns `undefined`
  * for pure loopback so the spawn env omits PARACHUTE_HUB_ORIGIN), the operator
- * token ALWAYS carries an `iss`, so this falls back to the canonical loopback
- * origin. Mirrors `commands/auth.ts`'s `resolveHubIssuer` so the issuer the CLI
- * validates the token against matches what `auth rotate-operator` minted under.
- * The fallback differs cosmetically — here `readHubPort(configDir) ??
- * HUB_UNIT_DEFAULT_PORT`, in auth.ts `127.0.0.1:${HUB_DEFAULT_PORT}` — but both
- * resolve to 1939 under canonical-ports today, so they agree in practice.
- * See #508: consolidate with auth.ts:resolveHubIssuer to prevent drift.
+ * token ALWAYS carries an `iss`, so this falls back to the loopback origin on
+ * {@link recordedHubPort}, the same port `resolveHubIssuer` mints under.
  */
 function resolveOperatorTokenIssuer(hubOrigin: string | undefined, configDir: string): string {
   if (hubOrigin) return hubOrigin;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 /**
@@ -524,7 +517,7 @@ async function ensureHubForOp(r: Resolved, port: number): Promise<boolean> {
 
 /** `start <svc>` / `start` (no svc) over the supervisor (§3.3). */
 async function startViaSupervisor(svc: string | undefined, r: Resolved): Promise<number> {
-  const port = readHubPort(r.configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = recordedHubPort(r.configDir);
   // `start hub` / `start` (no svc): ensure the hub unit is up — it transitively
   // boots every installed module from services.json via bootSupervisedModules.
   if (svc === HUB_SVC || svc === undefined) {
@@ -548,7 +541,7 @@ async function startViaSupervisor(svc: string | undefined, r: Resolved): Promise
 
 /** `stop <svc>` / `stop` (no svc) over the supervisor / platform manager (§3.3). */
 async function stopViaSupervisor(svc: string | undefined, r: Resolved): Promise<number> {
-  const port = readHubPort(r.configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = recordedHubPort(r.configDir);
   // `stop hub` / `stop` (no svc): stop the hub UNIT via the platform manager.
   // MUST go through the manager — a PID signal would be undone by launchd
   // KeepAlive / systemd Restart=always (R17). Children die with the hub.
@@ -594,7 +587,7 @@ async function restartViaSupervisor(svc: string | undefined, r: Resolved): Promi
     return 1;
   }
   // `restart <svc>`: ensure the hub is up, then drive supervisor.restart.
-  const port = readHubPort(r.configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = recordedHubPort(r.configDir);
   if (!(await ensureHubForOp(r, port))) return 1;
   const restartRes = await driveSupervisorOp(svc, "restart", r);
   if (restartRes.httpError) {

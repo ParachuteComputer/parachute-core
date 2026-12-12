@@ -282,8 +282,7 @@ never silently wider than asked.
 
 Every mint writes a row to the hub's token registry (one source of
 truth for revocation, admin UI introspection). Requires a valid
-~/.parachute/operator.token (run \`parachute auth set-password\` or
-\`rotate-operator\` first).
+~/.parachute/operator.token (run \`parachute user password\` first).
 
 revoke-token flips \`revoked_at\` on a registry row by jti. The
 revocation list endpoint
@@ -940,7 +939,7 @@ function resolveTargetUser(
   }
   const users = listUsers(db);
   if (users.length === 0)
-    return { error: "no hub users yet — run `parachute auth set-password` first" };
+    return { error: "no hub users yet — run `parachute user password` first" };
   if (users.length > 1) {
     return {
       error: `multiple hub users exist; pass --username <name> to ${cmd} a specific user's grant`,
@@ -1792,7 +1791,7 @@ async function run2fa(args: readonly string[], deps: AuthDeps): Promise<number> 
         console.log(`  backup_codes:  ${state.backupCodes.length} remaining`);
       } else {
         console.log(`Two-factor authentication: OFF for "${target.username}".`);
-        console.log("Run `parachute auth 2fa enroll` to turn it on.");
+        console.log("Run `parachute user 2fa enroll` to turn it on.");
       }
       return 0;
     }
@@ -1967,7 +1966,7 @@ function runListUsers(deps: AuthDeps): number {
   try {
     const users = listUsers(db);
     if (users.length === 0) {
-      console.log("(no hub users yet — run `parachute auth set-password` to create the first one)");
+      console.log("(no hub users yet — run `parachute user password` to create the first one)");
       return 0;
     }
     console.log("USERNAME           ID                                    CREATED");

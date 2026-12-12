@@ -591,8 +591,8 @@ function printAuthGuidance(log: (line: string) => void, vaultUrl: string): void 
   log("Pick the path that matches how you'll reach it:");
   log("");
   log("  Humans (claude.ai / ChatGPT connectors, browser):");
-  log("    parachute auth set-password         # set a STRONG owner password");
-  log("    parachute auth 2fa enroll           # add a second factor (recommended)");
+  log("    parachute user password             # set a STRONG owner password");
+  log("    parachute user 2fa enroll           # add a second factor (recommended)");
   log("    #  (or set 2FA up in the browser at /account/2fa for a scannable QR)");
   log("    then point your connector at:");
   log(`    ${vaultUrl}`);

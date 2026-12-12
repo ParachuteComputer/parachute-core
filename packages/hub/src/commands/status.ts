@@ -4,11 +4,10 @@ import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { servingCoreVaultDir } from "../core-host.ts";
-import { hubPort, readHubPort } from "../hub-control.ts";
+import { hubPort, recordedHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { type SelfProbeState, readHubInstanceFile } from "../hub-instance.ts";
 import {
-  HUB_UNIT_DEFAULT_PORT,
   type HubUnitDeps,
   type HubUnitState,
   type HubUnitStateResult,
@@ -510,12 +509,11 @@ function resolveStatusSupervisor(opts: StatusOpts["supervisor"]): ResolvedStatus
 
 /**
  * Resolve the issuer the operator token is validated against — the hub's
- * current loopback origin. Mirrors lifecycle.ts's `resolveOperatorTokenIssuer`
- * fallback (`readHubPort ?? HUB_UNIT_DEFAULT_PORT`); both resolve to 1939 under
- * canonical-ports, so they agree with what `auth rotate-operator` minted under.
+ * current loopback origin on {@link recordedHubPort}, the port `resolveHubIssuer`
+ * mints operator tokens under.
  */
 function statusOperatorTokenIssuer(configDir: string): string {
-  return `http://127.0.0.1:${readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT}`;
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 /**

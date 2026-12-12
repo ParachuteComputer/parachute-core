@@ -237,7 +237,7 @@ export function readLastBackup(home: string, dir: string): LastBackup | undefine
   return all.sort((a, b) => b.at.localeCompare(a.at))[0];
 }
 
-export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk";
+export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk" | "degraded";
 
 export interface BackupHealth {
   status: BackupStatus;
@@ -247,6 +247,10 @@ export interface BackupHealth {
   dir: string;
   last_at?: string;
   last_ok_at?: string;
+  /** Vaults registered on this home whose vault.db is missing on disk now. */
+  vaults_missing?: string[];
+  /** Human-readable warnings for degraded backup state (e.g. missing vaults). */
+  warnings?: string[];
 }
 
 /** Device ids of two paths, or undefined when either can't be read. */
@@ -269,13 +273,29 @@ export function sameDisk(home: string, dir: string): boolean {
 
 /**
  * The home's backup health (§5.5): off (no schedule), never, failed (the last run), stale (no good backup for two
- * days), same-disk (the backups die with the home's disk: cleared by a folder on another device or a post_hook that
- * copies them off), else ok.
+ * days), degraded (a registered vault's vault.db is missing on disk), same-disk (the backups die
+ * with the home's disk: cleared by a folder on another device or a post_hook that copies them off), else ok.
  */
 export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env, now = new Date()): BackupHealth {
   const s = backupSettings(home, env);
   const last = readLastBackup(home, s.dir);
-  const base = { schedule: s.schedule, dir: s.dir, ...(last ? { last_at: last.at } : {}), ...(last?.last_ok_at ? { last_ok_at: last.last_ok_at } : {}) };
+  // A registered vault with no vault.db, as it stands now: a vault restored since the last backup no longer counts.
+  // last-backup.json (already this home's, never another's) only says whether the newest snapshot lacks it too.
+  const vaultsMissing = vaultsMissingData(home);
+  const inSnapshot = new Set(last?.result === "ok" ? (last.vaults_missing ?? []) : []);
+  const warnings = vaultsMissing.map(
+    (v) =>
+      `vault ${v}: vault/data/${v}/vault.db is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ` +
+      `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover.`,
+  );
+  const missingMeta = vaultsMissing.length ? { vaults_missing: vaultsMissing, warnings } : {};
+  const base = {
+    schedule: s.schedule,
+    dir: s.dir,
+    ...(last ? { last_at: last.at } : {}),
+    ...(last?.last_ok_at ? { last_ok_at: last.last_ok_at } : {}),
+    ...missingMeta,
+  };
   if (s.schedule === "off") return { ...base, status: "off", detail: "scheduled backups are off: `parachute backup schedule on` turns them on, `parachute backup now` runs one" };
   if (s.dirProblem) return { ...base, status: "failed", detail: s.dirProblem };
   if (!last) return { ...base, status: "never", detail: `no backup yet; the server backs up at ${s.schedule} daily and at its start, or run \`parachute backup now\`` };
@@ -283,8 +303,18 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const okAt = Date.parse(last.last_ok_at ?? last.at);
   if (!(now.getTime() - okAt <= 2 * INTERVAL_MS)) return { ...base, status: "stale", detail: `the last good backup is from ${last.last_ok_at ?? last.at}, more than two days ago; is the server running? \`parachute backup now\` runs one` };
   const offDisk = s.postHook ? last.post_hook?.exit_code === 0 : !sameDisk(home, s.dir);
+  const why = s.postHook ? "its post_hook did not finish" : `${s.dir} is on the same disk as the home`;
+  if (vaultsMissing.length > 0) {
+    // Degraded outranks same-disk, so the same-disk warning rides along rather than being lost.
+    const sameDiskWarning = offDisk ? [] : [`${why}: one failing disk loses both (docs/BACKUPS.md)`];
+    return {
+      ...base,
+      warnings: [...warnings, ...sameDiskWarning],
+      status: "degraded",
+      detail: `backed up at ${last.at}, but vault.db is missing for: ${vaultsMissing.join(", ")}; run \`parachute restore\` to recover`,
+    };
+  }
   if (!offDisk) {
-    const why = s.postHook ? "its post_hook did not finish" : `${s.dir} is on the same disk as the home`;
     return { ...base, status: "same-disk", detail: `backed up at ${last.at}, but ${why}: one failing disk loses both. Set backup.dir to another disk, or a backup.post_hook that copies it off (docs/BACKUPS.md)` };
   }
   return { ...base, status: "ok", detail: `backed up at ${last.at}${s.postHook ? " and copied off by its post_hook" : ""}` };
@@ -1268,7 +1298,7 @@ export function armBackupSchedule(home: string, opts: { say?: (s: string) => voi
 
 const USAGE = [
   "usage: parachute backup [now]              back the whole home up now",
-  "       parachute backup status [--json]    is it backed up: ok, never, stale, failed, off or same-disk",
+  "       parachute backup status [--json]    is it backed up: ok, never, stale, failed, off, same-disk or degraded",
   "       parachute backup list [--json]      the snapshots kept",
   "       parachute backup verify [<snapshot>] [--json]   check a snapshot (default the newest): hashes, integrity, files",
   "       parachute backup schedule [off|on|HH:MM]   when the running server backs up (default daily 03:00)",
@@ -1340,6 +1370,8 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);
+      // Degraded outranks same-disk; its warnings carry the same-disk one (the missing vaults are printed above).
+      if (h.status === "degraded") for (const w of h.warnings ?? []) if (!w.startsWith("vault ")) err(`parachute backup: WARNING: ${w}`);
     } else err(`parachute backup: failed: ${r.error}`);
     return r.result === "ok" ? 0 : r.busy ? EXIT_BUSY : 1;
   }
@@ -1359,10 +1391,11 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       out(`backup: ${h.status}: ${h.detail}`);
       out(`  folder:   ${h.dir}`);
       out(`  schedule: ${h.schedule === "off" ? "off" : `daily at ${h.schedule}`}`);
+      for (const w of h.warnings ?? []) out(`  WARNING: ${w}`);
       const legacy = legacyVaultBackup(home);
       if (legacy) out(`  note: ${legacy}`);
     }
-    return 0;
+    return h.vaults_missing?.length ? 1 : 0;
   }
   if (verb === "list") {
     if (rest.includes("--help") || rest.includes("-h")) {

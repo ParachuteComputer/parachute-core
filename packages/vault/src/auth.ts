@@ -947,6 +947,19 @@ async function authenticateHubJwt(
       // revocation-related diagnostics server-side. Other HubJwtError codes
       // (signature, audience, expired, etc.) carry generic messages and are
       // forwarded as-is; the existing test suite pins those exact strings.
+      // Expired: plain English, whichever scope-guard build is installed (the vault takes the published one, whose
+      // message is jose's "exp" claim text; T-700 R2-P2-05).
+      if (err.code === "expired") {
+        return {
+          error: Response.json(
+            {
+              error: "Unauthorized",
+              message: "this token expired; sign in again, or make a new key with `parachute keys new`",
+            },
+            { status: 401 },
+          ),
+        };
+      }
       if (err.code === "revoked") {
         console.warn(`[auth] hub JWT rejected: ${err.message}`);
         return {

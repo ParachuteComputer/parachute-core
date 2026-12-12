@@ -34,8 +34,7 @@ import { configDir } from "./config.ts";
 import { readEmbeddedState } from "./embedded-home.ts";
 import { EXPOSE_STATE_PATH, readExposeState } from "./expose-state.ts";
 import { validateHostAdminToken } from "./host-admin-token-validation.ts";
-import { readHubPort } from "./hub-control.ts";
-import { HUB_UNIT_DEFAULT_PORT } from "./hub-unit.ts";
+import { recordedHubPort } from "./hub-control.ts";
 import {
   TokenMintPrincipalGoneError,
   recordTokenMint,
@@ -444,7 +443,7 @@ function flyDefaultOrigin(env: NodeJS.ProcessEnv): string | undefined {
  *     `r.hubOrigin` / public for lifecycle). Kept as a seed so callers that
  *     pass a value still contribute it; never the sole gate.
  *   - loopback aliases — `http://127.0.0.1:<port>` AND `http://localhost:<port>`
- *     for the hub's port (`readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT`),
+ *     for the hub's port (`recordedHubPort(configDir)`),
  *     matching the hub's own loopback alias set (`buildHubBoundOrigins`).
  *   - the expose-state public origin — `expose-state.json`'s `hubOrigin`, the
  *     public URL the hub stamps on tokens once exposed.
@@ -462,7 +461,7 @@ export function buildKnownIssuersForOperatorToken(
   seedIssuer: string,
 ): readonly string[] {
   const dir = configDirOverride ?? configDir();
-  const loopbackPort = readHubPort(dir) ?? HUB_UNIT_DEFAULT_PORT;
+  const loopbackPort = recordedHubPort(dir);
   let exposeHubOrigin: string | undefined;
   try {
     exposeHubOrigin = readExposeState(join(dir, "expose-state.json"))?.hubOrigin;
@@ -552,7 +551,19 @@ export async function useOperatorTokenWithAutoRotate(
   // failures (signature mismatch, missing kid, expired-by-jose, revoked, or an
   // `iss` foreign to the whole set) bubble out for the caller to render.
   const knownIssuers = buildKnownIssuersForOperatorToken(opts.configDir, opts.issuer);
-  const validated = await validateHostAdminToken(db, token, knownIssuers);
+  let validated: Awaited<ReturnType<typeof validateHostAdminToken>>;
+  try {
+    validated = await validateHostAdminToken(db, token, knownIssuers);
+  } catch (err) {
+    // A token made before the hub's port or origin changed names the old address; say how to replace it.
+    if (err instanceof Error && /"iss" claim/.test(err.message)) {
+      throw new Error(
+        `the operator token names an address this hub no longer answers on (${err.message}); ` +
+          "run `parachute auth rotate-operator` to make one for this hub",
+      );
+    }
+    throw err;
+  }
   const { payload } = validated;
 
   const exp = typeof payload.exp === "number" ? payload.exp : 0;

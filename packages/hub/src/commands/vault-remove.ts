@@ -47,11 +47,9 @@
 
 import { CONFIG_DIR } from "../config.ts";
 import { readExposeState } from "../expose-state.ts";
-import { readHubPort } from "../hub-control.ts";
+import { recordedHubPort, resolveHubBaseUrl } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
-import { HUB_UNIT_DEFAULT_PORT } from "../hub-unit.ts";
 import {
-  DEFAULT_HUB_BASE_URL,
   ModuleOpHttpError,
   NoOperatorTokenError,
   OperatorTokenExpiredError,
@@ -74,8 +72,10 @@ export interface VaultRemoveDeps {
   readonly resolveBearer?: () => Promise<string>;
   /** fetch seam — `globalThis.fetch` in production; a recorder in tests. */
   readonly fetch?: typeof fetch;
-  /** Loopback hub base URL. Defaults to {@link DEFAULT_HUB_BASE_URL}. */
+  /** Loopback hub base URL. Defaults to {@link resolveHubBaseUrl}. */
   readonly baseUrl?: string;
+  /** Config dir override (where hub.db, operator.token, ready.json live). Defaults to `CONFIG_DIR`. */
+  readonly configDir?: string;
   /** Output sink. Defaults to `console.log`. */
   readonly log?: (line: string) => void;
   /** Error sink. Defaults to `console.error`. */
@@ -115,8 +115,7 @@ interface DeleteVaultSuccessWire {
 function resolveOperatorTokenIssuer(configDir: string): string {
   const state = readExposeState(`${configDir}/expose-state.json`);
   if (state?.hubOrigin) return state.hubOrigin;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 /**
@@ -186,7 +185,7 @@ function renderCascadeSummary(
   }
 }
 
-const USAGE = "usage: parachute vault remove <name> [--yes] [--hub-origin <url>]";
+const USAGE = "usage: parachute vault rm <name> [--yes] [--hub-origin <url>]";
 
 /**
  * Route `parachute vault remove <name>` (and the `rm` alias) through the hub's
@@ -195,6 +194,7 @@ const USAGE = "usage: parachute vault remove <name> [--yes] [--hub-origin <url>]
 export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): Promise<number> {
   const log = deps.log ?? ((line: string) => console.log(line));
   const logError = deps.logError ?? ((line: string) => console.error(line));
+  const configDir = deps.configDir ?? CONFIG_DIR;
 
   // --- Parse args: positional <name> + flags (--yes/-y, --hub-origin <url>). --
   let name: string | undefined;
@@ -211,7 +211,7 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
     if (a === "--hub-origin") {
       const v = args[i + 1];
       if (!v) {
-        logError("parachute vault remove: --hub-origin requires a URL argument");
+        logError("parachute vault rm: --hub-origin requires a URL argument");
         return 1;
       }
       baseUrlOverride = v;
@@ -223,7 +223,7 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
       continue;
     }
     if (a?.startsWith("-")) {
-      logError(`parachute vault remove: unknown flag "${a}"`);
+      logError(`parachute vault rm: unknown flag "${a}"`);
       logError(USAGE);
       return 1;
     }
@@ -231,13 +231,13 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
       name = a;
       continue;
     }
-    logError(`parachute vault remove: unexpected argument "${a}"`);
+    logError(`parachute vault rm: unexpected argument "${a}"`);
     logError(USAGE);
     return 1;
   }
 
   if (!name) {
-    logError("parachute vault remove: a vault name is required");
+    logError("parachute vault rm: a vault name is required");
     logError(USAGE);
     return 1;
   }
@@ -247,21 +247,21 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
   try {
     bearer = deps.resolveBearer
       ? await deps.resolveBearer()
-      : await defaultResolveBearer(CONFIG_DIR);
+      : await defaultResolveBearer(configDir);
   } catch (err) {
     if (err instanceof NoOperatorTokenError || err instanceof OperatorTokenExpiredError) {
       // Already-actionable ("run `parachute auth rotate-operator`") — surface
       // verbatim, never a raw 401.
-      logError(`parachute vault remove: ${err.message}`);
+      logError(`parachute vault rm: ${err.message}`);
       return 1;
     }
-    logError(`parachute vault remove: ${err instanceof Error ? err.message : String(err)}`);
+    logError(`parachute vault rm: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 
   // --- DELETE /vaults/<name> with the confirm body. --------------------------
   const doFetch = deps.fetch ?? fetch;
-  const baseUrl = (baseUrlOverride ?? DEFAULT_HUB_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = (baseUrlOverride ?? resolveHubBaseUrl(configDir)).replace(/\/+$/, "");
   const url = `${baseUrl}/vaults/${encodeURIComponent(name)}`;
 
   let res: Response;
@@ -281,7 +281,7 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
     const refused = /econnrefused|connection refused|failed to fetch|unable to connect/i.test(msg);
     if (refused) {
       logError(
-        "parachute vault remove: the hub must be running to delete a vault with the identity cascade.",
+        "parachute vault rm: the hub must be running to delete a vault with the identity cascade.",
       );
       logError("Run `parachute start`, then retry.");
       logError(
@@ -289,7 +289,7 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
       );
       return 1;
     }
-    logError(`parachute vault remove: request failed: ${msg}`);
+    logError(`parachute vault rm: request failed: ${msg}`);
     return 1;
   }
 
@@ -312,20 +312,20 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
 
   if (res.status === 400 && error === "confirm_mismatch") {
     // Pass the hub's confirm message through.
-    logError(`parachute vault remove: ${error_description}`);
+    logError(`parachute vault rm: ${error_description}`);
     return 1;
   }
 
   if (res.status === 401 || res.status === 403) {
     // The operator token was rejected by the hub — guide to re-mint rather than
     // dumping the raw status (matches module-ops-client's posture).
-    logError(`parachute vault remove: the hub rejected the operator token (${error_description}).`);
+    logError(`parachute vault rm: the hub rejected the operator token (${error_description}).`);
     logError("Run `parachute user password` to refresh the operator credential, then retry.");
     return 1;
   }
 
   // Any other non-2xx — name the failure class without a raw dump.
-  logError(`parachute vault remove: ${error}: ${error_description}`);
+  logError(`parachute vault rm: ${error}: ${error_description}`);
   return 1;
 }
 

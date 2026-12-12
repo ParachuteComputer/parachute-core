@@ -248,7 +248,7 @@ parachute-vault logs                       # stream vault.log + vault.err (tail 
 
 # Backup (the whole home; docs/BACKUPS.md)
 parachute backup now                           # back up now; the server also does it nightly at 03:00
-parachute backup status                        # ok, never, stale, failed, off or same-disk
+parachute backup status                        # ok, never, stale, failed, off, same-disk or degraded (a vault.db missing: exit 1)
 ```
 
 ## MCP tools (13 core, + attachments + admin)

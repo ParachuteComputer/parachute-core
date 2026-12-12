@@ -778,4 +778,47 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(listSnapshots(h.dir)).toEqual([good.snapshot!, snapshotName(at(5, 8)), snapshotName(at(6, 8))]);
     expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
   });
+
+  test("R2-P2-08: backup status warns and degrades when a vault's vault.db is missing in the newest manifest or live", () => {
+    const h = makeHome();
+    const withHook = { ...h.env, PARACHUTE_BACKUP_POST_HOOK: "true" };
+    // Healthy baseline: backup status is ok, exit 0, no missing vaults.
+    expect(runBackup(h.home, { now: new Date(), env: withHook }).result).toBe("ok");
+    const okOut: string[] = [];
+    expect(backupCommand(["status"], h.home, withHook, (l) => okOut.push(l))).toBe(0);
+    expect(okOut.join("\n")).toContain("backup: ok:");
+    expect(okOut.join("\n")).not.toContain("WARNING");
+
+    // Delete vault.db and run a backup so the newest manifest records vaults_missing: ["notes"].
+    rmSync(join(h.vault, "vault.db"));
+    const after = runBackup(h.home, { now: new Date(Date.now() + 1000), env: withHook });
+    expect(after.result).toBe("ok");
+    expect(after.vaults_missing).toEqual(["notes"]);
+
+    // Human output: warns loudly naming the missing vault and returns non-zero (1).
+    const humanOut: string[] = [];
+    const humanCode = backupCommand(["status"], h.home, withHook, (l) => humanOut.push(l));
+    expect(humanCode).toBe(1);
+    const humanText = humanOut.join("\n");
+    expect(humanText).toContain("degraded");
+    expect(humanText).toContain("notes");
+    expect(humanText).toMatch(/WARNING/i);
+    expect(humanText).toContain("the newest snapshot has no copy of it");
+
+    // JSON output: includes degraded status, vaults_missing, and warnings, and returns non-zero (1).
+    const jsonOut: string[] = [];
+    const jsonCode = backupCommand(["status", "--json"], h.home, withHook, (l) => jsonOut.push(l));
+    expect(jsonCode).toBe(1);
+    const parsed = JSON.parse(jsonOut.join("\n"));
+    expect(parsed.status).toBe("degraded");
+    expect(parsed.vaults_missing).toEqual(["notes"]);
+    expect(Array.isArray(parsed.warnings)).toBe(true);
+    expect(parsed.warnings.join("\n")).toContain("notes");
+
+    // Once the vault is back, status is no longer degraded, though the newest snapshot still lacks it.
+    writeFileSync(join(h.vault, "vault.db"), "");
+    const backOut: string[] = [];
+    expect(backupCommand(["status"], h.home, withHook, (l) => backOut.push(l))).toBe(0);
+    expect(backOut.join("\n")).not.toContain("WARNING");
+  });
 });

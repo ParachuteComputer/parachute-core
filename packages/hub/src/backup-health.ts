@@ -4,7 +4,7 @@
  * The backup itself is core's (packages/cli/src/backup.ts): it knows the settings, the folder and last-backup.json.
  * Core sets the probe before it runs a hub command; the hub on its own (no core) has none, and reports nothing.
  */
-export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk";
+export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk" | "degraded";
 
 export interface BackupHealth {
   status: BackupStatus;
@@ -14,6 +14,8 @@ export interface BackupHealth {
   dir: string;
   last_at?: string;
   last_ok_at?: string;
+  vaults_missing?: string[];
+  warnings?: string[];
 }
 
 let probe: (() => BackupHealth) | null = null;
