@@ -1103,7 +1103,10 @@ export class BunSqliteStore implements Store {
     // post-commit; afterCommit carries these through to the outer boundary.
     afterCommit(this.db, () => {
       this.invalidateConfigCachesForPath(note.path, oldPath);
-      this.hooks.dispatch("updated", note, this);
+      // Read after commit (R3-P1-01/02): a REST PATCH or MCP update-note runs this update, then its tag/type
+      // add/remove, inside one transaction; the event must carry the note as it stands once all of them landed,
+      // never the half-applied row this update returned.
+      this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? note, this);
       for (const otherId of rewritten) {
         if (otherId === id) continue;
         // Read after commit: a note both cascades touched dispatches once, final state.

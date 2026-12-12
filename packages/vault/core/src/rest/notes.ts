@@ -3174,7 +3174,7 @@ async function handleNotesInner(
           }
         }
         return warnings;
-      });
+      }, hasTagMutation || hasLinkMutation);
 
       // Response shape: full Note (back-compat default) or lean NoteIndex
       // (vault#285 friction point 2.response — opt-out for callers making

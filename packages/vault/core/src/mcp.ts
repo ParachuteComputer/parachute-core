@@ -3201,7 +3201,10 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           await runBatch();
           if (touchedSkill && !hideSkills) skillsRevAfter = computeSkillsRev(db);
         };
-        await (touchedSkill ? withSerializedAsyncTxn(db, runUpdateAll) : batched ? transactionAsync(db, runUpdateAll) : runUpdateAll());
+        // An item that changes tags/types or links is several store writes (update, then tag, untag, links): run them
+        // as one transaction so the single `updated` event fires once all landed (R3-P1-01/02), never between.
+        const multiStep = items.some((i: any) => i?.tags?.add?.length || i?.tags?.remove?.length || (Array.isArray(i?.tags) && i.tags.length) || i?.links !== undefined);
+        await (touchedSkill || multiStep ? withSerializedAsyncTxn(db, runUpdateAll) : batched ? transactionAsync(db, runUpdateAll) : runUpdateAll());
 
         // Response shape: full Note (back-compat default) or lean NoteIndex
         // (#285 friction point 2.response — opt-out for callers making

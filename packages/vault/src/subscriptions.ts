@@ -168,13 +168,11 @@ export class SubscriptionManager {
   private ensureHooks(): void {
     if (this.hooksRegistered) return;
     this.hooksRegistered = true;
-    // Scope gap 7: wait one macrotask, then read the note again. A REST PATCH
-    // or an MCP update-note applies `tags` add/remove AFTER the update that
-    // fires this hook, so the hook's own read can see the tags from before.
+    // The payload is the note as committed: a REST PATCH or MCP update-note applies its update and its tag/type
+    // changes in one transaction and fires `updated` once after it (R3-P1-01/02), and the hook registry re-reads
+    // the note before the handler runs. No wait or second read here, the same as on Cloud.
     const onNoteEvent = (event: HookEvent) => async (payload: NoteHookPayload, store: Store) => {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const fresh = event === "deleted" ? payload : ((await store.getNote(payload.id)) ?? payload);
-      this.dispatch(event, fresh, store);
+      this.dispatch(event, payload, store);
     };
     // NO `when` — a subscription must see all events to detect set-exit.
     this.unregisters.push(
