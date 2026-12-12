@@ -230,14 +230,8 @@
         "connect/admin-scope.as-drawn",
         "connect/revoke.*",
         "writers/*",
-        "annotations/account.*",
-        "refusals/account.*",
-        "account-door/tools.*",
-        "account-door/read.*",
-        "account-door/write.*",
-        "account-door/admin.*",
-        "account-door/refusal.*",
-        "account-door/connect.*"
+        "account-door/connect.*",
+        "multivault/consent.scope"
       ],
       "between": [
         "box",
@@ -250,7 +244,7 @@
       "review_by": "2027-03-01",
       "owner": "T-430 (the personal door): a browser sign-in for an owner who holds only a key",
       "why": "On a personal door the owner signs in with a Nostr key at `POST /account/token` and nowhere else, so there is no browser session to approve an app on the consent screen. A consumer AI app that connects by OAuth (Claude's connectors, any app that follows the MCP sign-in) can't be approved there; apps use a named key from `/account/keys` instead. Discovery and registration answer as on a box.",
-      "note": "Covers every fact the approval contracts record, because none of them can run on a personal door today. The account-door facts (`account-door/*`, `annotations/account.*`, `refusals/account.*`) are here because their session (`accountSession`) needs OAuth approval or a multi-vault key, and a personal door has neither (account-door-key); if it gains the key first, move those facts out of this entry. When the personal door gains a browser sign-in, delete this entry rather than narrowing it: each of those facts must then be equal or named on its own."
+      "note": "Covers only the facts recorded by contracts that approve an app on the consent screen: connecting an app (connect.test.ts), writers (writers.test.ts), the account door's real AI-client connect path (`account-door/connect.*`) and the per-vault consent (`multivault/consent.scope`). The rest of the account door runs on a personal door with a multi-vault key (`account-door-key`), and an admin session there is `account-door-admin`. When the personal door gains a browser sign-in, delete this entry rather than narrowing it: each of those facts must then be equal or named on its own."
     },
     {
       "id": "sign-in-keys-on-the-account-door",
@@ -329,12 +323,12 @@
       "why": "A box serves what 0.9 renamed at `/.well-known/parachute-changes.json` (the bytes `parachute changes --json` prints). A cloud-style door doesn't serve it yet: read the same list from the box's docs or the parachute-core repo."
     },
     {
-      "id": "account-door-key",
+      "id": "account-door-admin",
       "keys": [
-        "has/account-door-key",
-        "has/account-manage-types",
-        "multivault/*",
-        "several/*"
+        "has/account-door-admin",
+        "account-door/admin.*",
+        "account-door/tools.admin",
+        "several/create-vault.says-the-rule"
       ],
       "between": [
         "box",
@@ -348,10 +342,88 @@
         "cloud",
         "personal"
       ],
+      "status": "deliberate",
+      "decided": "Aaron, 2026-12-11",
+      "owner": "cloud's account door auth: no app gets the whole account over OAuth",
+      "why": "A box's owner holds an admin session on the account door (`<issuer>/account/mcp`): the account credential, or an app they approve for the whole account, sees the account tools (`create-vault`, `update-vault`) beside the record tools. A cloud-style door gives no app the whole account: its consent screen approves each vault at none, read or write, and refuses an account-wide grant (400), so no third-party AI app gains account-wide admin over OAuth, and a personal door has no consent screen at all. There, create and change vaults in Parachute itself (`POST /account/vaults`), and connect apps per vault."
+    },
+    {
+      "id": "account-scope-subject",
+      "keys": [
+        "multivault/key.scope",
+        "multivault/consent.scope"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
+      "status": "deliberate",
+      "decided": "Aaron, 2026-12-11",
+      "owner": "cloud's multi-tenant identity",
+      "why": "A per-vault account scope names the account it is on. A box has one account and writes `account:self:vaults:<vault>:<level>`; a cloud-style door holds many accounts and writes the account's own id, the token's `sub`: `account:<sub>:vaults:<vault>:<level>` (Cloud finds an account's keys by that prefix when it hands over, deletes or revokes). The vault names and levels are the same on every door and the contracts hold them. Read the vault and level from the last two parts; don't match on `self`."
+    },
+    {
+      "id": "account-door-add-attachment",
+      "keys": [
+        "account-door/tools.write",
+        "account-door/write.tool.add-attachment.*",
+        "multivault/writer.tools"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
       "status": "drift",
       "review_by": "2027-02-01",
-      "owner": "parachute-cloud 0.9.1 multi-vault door (T-446)",
-      "why": "On a box one key can cover several vaults, each at its own level (`POST /account/keys {name, vaults: {<vault>: \"read\"|\"write\"}}`), and the account door (`/account/mcp`) serves the record tools plus `list-vaults` with it: `vault` named on every write, each vault reached at that key's level there. A cloud-style door's account door doesn't take such a key yet; an app that needs several vaults there holds one key per vault. The several-vaults contract (several-vaults.test.ts: the connect brief, `list-vaults`' `main`, `shared`, `level` and `for`, and `PUT /account/vaults/<v>/brief`) mints such a key too, so it waits on the same gate; the brief's words are the engine's on every door (account-brief.ts), and parachute-cloud holds its own door to them in workers/identity/test/several-vaults.test.ts."
+      "owner": "parachute-cloud T-646 (large files at the account door); the box's twin is core's",
+      "why": "A cloud-style account door lists `add-attachment` to a session that can write: it takes a file the AI app hands over (Claude's file input, or ChatGPT's file link) and stores it in the named vault. A box's account door doesn't list it; there an app asks `attachment-url` for an upload address and sends the bytes itself. Every door lists `attachment-url`."
+    },
+    {
+      "id": "account-door-tool-words",
+      "keys": [
+        "account-door/read.tool.list-vaults.words",
+        "account-door/write.tool.list-vaults.words",
+        "account-door/read.tool.query-records.words",
+        "account-door/write.tool.query-records.words"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
+      "status": "drift",
+      "review_by": "2027-02-01",
+      "owner": "one MCP tool list (T-700 K-8): the account door's words from the engine on every door",
+      "why": "Parachute Cloud invites a person by email: the owner names an address (`POST /account/vaults/<v>/invites`), the mailed link's code only shows the invite, Join (`POST /account/invites/join`) mails the address a sign-in code, and that code lets them in as a member, read and write or read only, never admin. A box sends no mail and shares by link and key (`share-a-vault`). A personal Cloudflare door sends no mail either: it takes the same invite but hands the owner a link and a code to pass on themself, Join answers `409 no_mail`, and the person accepts with a trusted door's sign-in or their own key."
+    },
+    {
+      "id": "account-door-old-short-names",
+      "keys": [
+        "multivault/old-name.call"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "releases": [
+        "0.9.1"
+      ],
+      "status": "drift",
+      "review_by": "2027-02-01",
+      "owner": "parachute-cloud: the account door's one call rule (T-700 K-8) for every core OLD_TOOL_NAMES name",
+      "why": "Every name 1.0 removes stays callable until then, unlisted (core OLD_TOOL_NAMES: the nine short aliases and the five note names). A box's account door forwards all of them to the vault. A cloud-style account door forwards the note names (`create-note`, `query-notes`, …) but answers `unknown_tool` for the short aliases (`request-attachment-download`, `find-path`, …). Call the listed names (`attachment-url`, `query-records`) at the account door."
     },
     {
       "id": "account-door-account-credential",
@@ -394,7 +466,7 @@
       "status": "deliberate",
       "decided": "Aaron, 2026-12-11",
       "owner": "T-476 sharing: paired with `share-by-email` (box shares by key invite at the account door; Cloud shares by email)",
-      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): its `/account/invites/look` and `/accept` take the mailed link's code with the 6-digit code mailed to the address (`join: \"email\"`), not a NIP-98 signature; a person who links a key to their Cloud account accepts as that account. A personal door has no second person yet: its gate (invited addresses only) comes before any guest."
+      "why": "A box lets the owner's key invite someone to one vault by name (account door `invite-to-vault`, `take-back-invite`; `list-access` names people), and the friend reads the invite (`POST /account/invites/look`) and accepts it with their own key (`POST /account/invites/accept`, NIP-98), becoming a member of that vault. Parachute Cloud invites by email instead (`share-by-email`): its `/account/invites/look` and `/accept` take the mailed link's code with the 6-digit code mailed to the address (`join: \"email\"`), not a NIP-98 signature; a person who links a key to their Cloud account accepts as that account. A personal door lists no `invite-to-vault` either: its owner invites through `POST /account/vaults/<v>/invites` and passes the link and code on themself (`share-by-email`)."
     },
     {
       "id": "share-by-email",

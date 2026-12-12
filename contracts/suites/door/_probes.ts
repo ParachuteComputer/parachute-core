@@ -24,6 +24,7 @@ const PROBE_REDIRECT = "https://probe-app.example/oauth/callback";
 
 export const PROBE_IDS = [
   "account-door-account-credential",
+  "account-door-admin",
   "account-door-key",
   "account-manage-types",
   "add-attachment",
@@ -206,7 +207,12 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     return !!tools?.includes("invite-to-vault");
   },
 
-  /** `POST /account/vaults/<v>/invites` is a route (not 404). */
+  /**
+   * `POST /account/vaults/<v>/invites` is a route (not 404), and `POST /account/invites/join` mails the invited address
+   * its code: asked with a made-up invite code, it answers that there is no such invite, not `409 no_mail`. A door that
+   * sends no mail (a personal door) serves the invite route too, to pass an invite on as a link and a code, but
+   * shares nothing by email.
+   */
   "share-by-email": async (ctx) => {
     const r = await safeFetch(`${ctx.door.issuer}/account/vaults/${enc(ctx.door.vault)}/invites`, {
       method: "POST",
@@ -216,8 +222,21 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     await r.arrayBuffer().catch(() => {});
     // Served: it takes the request, or refuses the empty body as invalid. A 401/403 is a door refusing the route
     // (a personal door before its gate), a 404/405/501 a door without it.
-    if (r.ok || r.status === 400 || r.status === 422) return true;
-    refusedOrThrow(`POST /account/vaults/${ctx.door.vault}/invites`, r.status);
+    if (!(r.ok || r.status === 400 || r.status === 422)) {
+      refusedOrThrow(`POST /account/vaults/${ctx.door.vault}/invites`, r.status);
+      return false;
+    }
+    const j = await safeFetch(`${ctx.door.issuer}/account/invites/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: `probe-${randomBytes(16).toString("hex")}` }),
+    });
+    const body: any = await j.json().catch(() => ({}));
+    if (j.status === 409 && body?.error === "no_mail") return false;
+    // The route is there and would mail a real invite's address: it refuses the made-up code as no invite.
+    if (j.status === 404 && body?.error === "no_invite") return true;
+    if (j.ok || j.status === 400 || j.status === 422) return true;
+    refusedOrThrow("POST /account/invites/join", j.status);
     return false;
   },
 
@@ -230,6 +249,84 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     if (r.ok) return true;
     refusedOrThrow("GET /account/pubkeys", r.status);
     return false;
+  },
+
+  /**
+   * The owner can hold an admin session on the account door (`accountSession({levels: {<v>: "admin"}})`): the plain
+   * account credential opens `door.accountMcp` and lists `create-vault`, or, for a browser session, the consent screen
+   * approves the level-less `account:vaults` grant (the whole account) and sends the app back with a code. A cloud-style
+   * door refuses that grant (400) so no third-party app gains account-wide admin over OAuth; a key-only door has no
+   * consent screen. Only the cloud-style consent form is posted here: a box's account credential answers first.
+   */
+  "account-door-admin": async (ctx) => {
+    const d = ctx.door;
+    const tools = await mcpListTools(d.accountMcp, await ctx.accountBearer());
+    if (tools?.includes("create-vault")) return true;
+    if (d.signIn.how !== "cookie" || d.kind === "box") return false;
+    const disc = await safeFetch(`${d.issuer}/.well-known/oauth-authorization-server`);
+    if (!disc.ok) {
+      refusedOrThrow("GET /.well-known/oauth-authorization-server", disc.status);
+      return false;
+    }
+    const as: any = await disc.json();
+    if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
+    const reg = await safeFetch(as.registration_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: `Door probe ${randomBytes(3).toString("hex")}`,
+        redirect_uris: [PROBE_REDIRECT],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    if (reg.status !== 200 && reg.status !== 201) {
+      refusedOrThrow("POST to the registration endpoint", reg.status);
+      return false;
+    }
+    const regBody: any = await reg.json();
+    if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+    const params = {
+      client_id: regBody.client_id,
+      redirect_uri: PROBE_REDIRECT,
+      response_type: "code",
+      code_challenge: createHash("sha256").update(randomBytes(32).toString("base64url")).digest("base64url"),
+      code_challenge_method: "S256",
+      scope: "account:vaults",
+      state: randomBytes(6).toString("hex"),
+      resource: d.accountMcp,
+    };
+    // As _connect.ts approve() does it on a cloud-style door: the consent page first, then the form with no per-vault
+    // levels, so the whole account.
+    const first = await safeFetch(`${as.authorization_endpoint}?${new URLSearchParams(params)}`, { headers: { cookie: d.signIn.cookie } });
+    let loc = first.status >= 300 && first.status < 400 ? (first.headers.get("location") ?? "") : "";
+    await first.arrayBuffer().catch(() => {});
+    if (!loc) {
+      if (first.status !== 200) {
+        refusedOrThrow("GET the account door's consent page", first.status);
+        return false;
+      }
+      const consent = await safeFetch(as.authorization_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: d.issuer, cookie: d.signIn.cookie },
+        body: new URLSearchParams({ ...params, __action: "consent", __csrf: d.signIn.csrf, decision: "approve" }),
+      });
+      const body = await consent.text();
+      const bridged = body.match(/location\.replace\((.*)\);<\/script>/)?.[1];
+      loc = consent.headers.get("location") ?? (bridged ? (JSON.parse(bridged) as string) : "");
+      if (!loc) {
+        // Cloud refuses the whole-account grant with 400.
+        refusedOrThrow("POST the account door's consent for the whole account", consent.status);
+        return false;
+      }
+    }
+    const back = new URL(loc, as.authorization_endpoint);
+    if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) return false;
+    const error = back.searchParams.get("error");
+    if (error === "access_denied" || error === "invalid_scope") return false;
+    if (error) throw new Error(`probe: the account door's consent sent the app back with error=${error}`);
+    return back.searchParams.has("code");
   },
 
   /** Discovery names an authorization endpoint and the consent page renders for a signed-in browser session. */

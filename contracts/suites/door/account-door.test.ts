@@ -131,7 +131,7 @@ describe.skipIf(!is091)("the account door over MCP", () => {
     });
   }
 
-  test.skipIf(lacks("oauth-approval") && lacks("account-door-account-credential"))("an admin session fingerprints the account door's tools, schemas, words and brief", async () => {
+  test.skipIf(lacks("account-door-admin"))("an admin session fingerprints the account door's tools, schemas, words and brief", async () => {
     const s = await accountSession({ levels: { [d.vault]: "admin" } });
     try {
       const tools = await s.tools();
