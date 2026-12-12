@@ -102,7 +102,11 @@ function commitAfterCommitFrame(db: TxnCapableDb): void {
     return;
   }
   afterCommitFrames.delete(db);
-  for (const callback of callbacks) callback();
+  try {
+    for (const callback of callbacks) callback();
+  } finally {
+    flushTxnEnd(db);
+  }
 }
 
 function rollbackAfterCommitFrame(db: TxnCapableDb): void {
@@ -122,6 +126,39 @@ const rollbackCounts = new WeakMap<TxnCapableDb, number>();
  */
 export function txnState(db: TxnCapableDb): { open: boolean; rollbacks: number } {
   return { open: (afterCommitFrames.get(db)?.length ?? 0) > 0, rollbacks: rollbackCounts.get(db) ?? 0 };
+}
+
+/** Callbacks waiting for the open transaction stack to end, by commit or rollback ({@link afterTxnEnd}). */
+const txnEndWaiters = new WeakMap<TxnCapableDb, Array<() => void>>();
+
+/** Run the {@link afterTxnEnd} callbacks once no transaction is open on the connection any more. */
+function flushTxnEnd(db: TxnCapableDb): void {
+  if ((afterCommitFrames.get(db)?.length ?? 0) > 0) return;
+  const waiters = txnEndWaiters.get(db);
+  if (!waiters) return;
+  txnEndWaiters.delete(db);
+  for (const callback of waiters) {
+    try {
+      callback();
+    } catch (err) {
+      console.error("[txn] callback after transaction end failed:", err);
+    }
+  }
+}
+
+/**
+ * Run a callback once the connection's open transaction stack has ended, whether it commits or rolls back; at once
+ * when none is open. For work that must not read another request's uncommitted writes, yet must not be lost with its
+ * rollback (store.holdUpdated's release).
+ */
+export function afterTxnEnd(db: TxnCapableDb, callback: () => void): void {
+  if ((afterCommitFrames.get(db)?.length ?? 0) === 0) {
+    callback();
+    return;
+  }
+  const waiters = txnEndWaiters.get(db) ?? [];
+  waiters.push(callback);
+  txnEndWaiters.set(db, waiters);
 }
 
 /**
@@ -220,6 +257,7 @@ export function transaction<T>(db: TxnCapableDb, fn: () => T): T {
       result = db.transactionSync(fn);
     } catch (err) {
       rollbackAfterCommitFrame(db);
+      flushTxnEnd(db);
       throw err;
     }
     commitAfterCommitFrame(db);
@@ -230,6 +268,7 @@ export function transaction<T>(db: TxnCapableDb, fn: () => T): T {
     frame = enterTxn(db);
   } catch (err) {
     rollbackAfterCommitFrame(db);
+    flushTxnEnd(db);
     throw err;
   }
   let result: T;
@@ -238,7 +277,11 @@ export function transaction<T>(db: TxnCapableDb, fn: () => T): T {
     commitTxn(db, frame);
   } catch (err) {
     rollbackAfterCommitFrame(db);
-    rollbackTxn(db, frame);
+    try {
+      rollbackTxn(db, frame);
+    } finally {
+      flushTxnEnd(db);
+    }
     throw err;
   }
   // The SQL transaction is already resolved. A callback error must propagate
@@ -277,6 +320,7 @@ export async function transactionAsync<T>(db: TxnCapableDb, fn: () => Promise<T>
       result = await db.transactionAsync(fn);
     } catch (err) {
       rollbackAfterCommitFrame(db);
+      flushTxnEnd(db);
       throw err;
     }
     commitAfterCommitFrame(db);
@@ -287,6 +331,7 @@ export async function transactionAsync<T>(db: TxnCapableDb, fn: () => Promise<T>
     frame = enterTxn(db);
   } catch (err) {
     rollbackAfterCommitFrame(db);
+    flushTxnEnd(db);
     throw err;
   }
   let result: T;
@@ -295,7 +340,11 @@ export async function transactionAsync<T>(db: TxnCapableDb, fn: () => Promise<T>
     commitTxn(db, frame);
   } catch (err) {
     rollbackAfterCommitFrame(db);
-    rollbackTxn(db, frame);
+    try {
+      rollbackTxn(db, frame);
+    } finally {
+      flushTxnEnd(db);
+    }
     throw err;
   }
   commitAfterCommitFrame(db);

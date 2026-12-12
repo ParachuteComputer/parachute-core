@@ -47,7 +47,7 @@ import {
 import { normalizePath } from "./paths.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
-import { afterCommit, transaction } from "./txn.js";
+import { afterCommit, afterTxnEnd, transaction } from "./txn.js";
 import { HookRegistry } from "./hooks.js";
 import {
   loadTagHierarchy,
@@ -960,11 +960,18 @@ export class BunSqliteStore implements Store {
           if (this.updatedPending.delete(id)) release.push(id);
         }
       }
-      // Straight away, never through afterCommit: a note is only pending once its write committed (dispatchUpdated runs
-      // after the outermost commit), and a transaction open now may be another request's, whose rollback would drop it.
+      // Once no transaction is open on the connection: one open now is another request's, so reading inside it could
+      // announce its uncommitted writes, and afterCommit would lose the event with its rollback. A note is only pending
+      // once its own write committed.
       for (const id of release) {
-        const fresh = noteOps.getNote(this.db, id);
-        if (fresh) this.hooks.dispatch("updated", fresh, this);
+        afterTxnEnd(this.db, () => {
+          try {
+            const fresh = noteOps.getNote(this.db, id);
+            if (fresh) this.hooks.dispatch("updated", fresh, this);
+          } catch (err) {
+            console.error("[store] updated event after a hold failed:", err);
+          }
+        });
       }
     }
   }

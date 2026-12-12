@@ -149,4 +149,26 @@ describe("a PATCH that leaves a subscriber's scope fires one event, after it all
     })).rejects.toThrow("the other request fails");
     expect(seen).toEqual(["a1"]);
   });
+  test("a hold that ends inside another request's transaction waits for it: never its uncommitted writes, never dropped", async () => {
+    for (const other of ["update", "delete"] as const) {
+      const a = await store.createNote("a", { skillAuthority: "caller-may" });
+      const seen: string[] = [];
+      store.hooks.onNote({ name: `test:phantom-${other}`, event: "updated", when: (n) => ((n as Note).id === a.id && seen.push((n as Note).content), false) });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const held = store.holdUpdated([a.id], async () => {
+        await store.updateNote(a.id, { content: "a1", skillAuthority: "caller-may" });
+        await gate;
+      });
+      await expect(transactionAsync(db, async () => {
+        if (other === "update") await store.updateNote(a.id, { content: "phantom", skillAuthority: "caller-may" });
+        else await store.deleteNote(a.id);
+        release();
+        await held;
+        expect(seen).toEqual([]); // nothing announced while the other transaction is open
+        throw new Error("the other request fails");
+      })).rejects.toThrow("the other request fails");
+      expect(seen).toEqual(["a1"]);
+    }
+  });
 });
