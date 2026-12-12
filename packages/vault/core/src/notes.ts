@@ -1781,7 +1781,7 @@ function resolveQueryOrderBy(db: Database, opts: QueryOpts, cursorMode: boolean)
     return (
       `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
       `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
-      `n.created_at ${direction}`
+      `n.created_at ${direction}, n.id ${direction}`
     );
   }
   if (opts.orderBy) {
@@ -2335,30 +2335,6 @@ function queryVisibleNotesPaged(db: Database, opts: QueryOpts, visible: (note: N
 }
 
 /**
- * Cursor-paginated wrapper around `queryNotes` (vault#313).
- *
- * Always returns `{ notes, next_cursor }`. `next_cursor` advances even on
- * an empty result page — the caller can persist a single watermark and
- * keep polling without special-casing the empty-page condition. The
- * empty-page cursor's `last_updated_at` is the larger of:
- *   - the prior cursor's `last_updated_at` (when `opts.cursor` was set), or
- *   - the prior cursor's `last_updated_at` (defaults to 0 when not).
- *
- * Holding the watermark at the prior value on an empty page is the
- * conservative choice: if a note is written between this call and the
- * next at a timestamp BEFORE wall-clock-now (clock skew, batch import
- * with explicit `created_at`), advancing the watermark to `now()` would
- * skip it. The watermark advances only when actual rows are returned.
- *
- * First-call semantics (`opts.cursor` absent): query_hash is computed
- * from the result-set-affecting opts and bound into the minted cursor.
- * If zero rows match, the returned cursor encodes
- * `last_updated_at = 0, last_id = ""` so the next call returns
- * everything written since (the keyset predicate
- * `updated_at > 0 OR (updated_at = 0 AND id > "")` matches every row
- * with a non-null `updated_at` greater than the unix epoch).
- */
-/**
  * `queryNotes` for a caller who sees only some records, with no cursor: the page holds the first `limit` records it
  * may see (after skipping `offset` of them), in the query's own order. Reading `limit` rows of the whole vault and
  * then dropping the hidden ones gave a narrow key an empty or short page whenever records it can't see came first
@@ -2387,6 +2363,30 @@ export function queryVisibleNotes(db: Database, opts: QueryOpts, visible: (note:
   }
 }
 
+/**
+ * Cursor-paginated wrapper around `queryNotes` (vault#313).
+ *
+ * Always returns `{ notes, next_cursor }`. `next_cursor` advances even on
+ * an empty result page — the caller can persist a single watermark and
+ * keep polling without special-casing the empty-page condition. The
+ * empty-page cursor's `last_updated_at` is the larger of:
+ *   - the prior cursor's `last_updated_at` (when `opts.cursor` was set), or
+ *   - the prior cursor's `last_updated_at` (defaults to 0 when not).
+ *
+ * Holding the watermark at the prior value on an empty page is the
+ * conservative choice: if a note is written between this call and the
+ * next at a timestamp BEFORE wall-clock-now (clock skew, batch import
+ * with explicit `created_at`), advancing the watermark to `now()` would
+ * skip it. The watermark advances only when actual rows are returned.
+ *
+ * First-call semantics (`opts.cursor` absent): query_hash is computed
+ * from the result-set-affecting opts and bound into the minted cursor.
+ * If zero rows match, the returned cursor encodes
+ * `last_updated_at = 0, last_id = ""` so the next call returns
+ * everything written since (the keyset predicate
+ * `updated_at > 0 OR (updated_at = 0 AND id > "")` matches every row
+ * with a non-null `updated_at` greater than the unix epoch).
+ */
 export function queryNotesPaged(db: Database, opts: QueryOpts, visible?: (note: Note) => boolean): QueryNotesPage {
   if (visible) return queryVisibleNotesPaged(db, opts, visible);
   // Capture each page row's integer keyset key (vault#586) from the SAME

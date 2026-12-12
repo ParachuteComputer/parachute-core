@@ -256,4 +256,11 @@ describe("update-tag refuses a fields value that isn't a map of declarations", (
     expect(err?.field).toBe("fields");
     expect(await store.getTagSchema("shape")).toBeNull();
   });
+
+  it("a map sent as JSON text is read as the map", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const updateTag = generateMcpTools(store).find((t) => t.name === "update-tag")!;
+    await updateTag.execute({ tag: "shape", fields: JSON.stringify({ status: { type: "string" } }) } as any);
+    expect((await store.getTagSchema("shape"))?.fields).toEqual({ status: { type: "string" } });
+  });
 });

@@ -173,19 +173,21 @@ export class VaultDataMissingError extends Error {
 }
 
 /**
+ * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
+ * made for the old vault don't carry over (`vault rm` revokes them; a restored copy holds none). The backup first, so
+ * removing the old folder loses nothing it still holds (files added since the snapshot, its settings).
+ */
+export function reclaimHint(vault: string): string {
+  return `To give the restored copy back the name ${vault}: \`parachute backup now\` (it keeps what ${vault}'s folder still holds), ` +
+    `\`parachute vault rm ${vault} --yes\`, then \`parachute vault rename ${vault}-recovered ${vault} --yes\`; ` +
+    `keys and app connections made for ${vault} must then be issued again.`;
+}
+
+/**
  * A registered vault whose vault.db is there but can't be read as a database (R3-P1-15): overwritten, truncated,
  * corrupted. It isn't opened again and nothing is made in its place; the other vaults, the hub and MCP serve as
  * usual, and this one answers 503 naming it and the way back until its file changes (a restore, a file put back).
  */
-/**
- * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
- * made for the old vault don't carry over (a restored copy holds no keys).
- */
-export function reclaimHint(vault: string): string {
-  return `To give the restored copy back the name ${vault}: \`parachute vault rm ${vault} --yes\`, then ` +
-    `\`parachute vault rename ${vault}-recovered ${vault} --yes\`; keys and app connections made for ${vault} must then be issued again.`;
-}
-
 export class VaultDataUnreadableError extends Error {
   readonly error_type = "vault_data_unreadable";
   readonly status = 503;

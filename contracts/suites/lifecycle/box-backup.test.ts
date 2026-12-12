@@ -345,12 +345,13 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
 
       // R4-P2-01: the restore says how the copy takes back the vault's own name, and that its keys must be issued
       // again; the 503 and doctor say it too. Those two commands, run as given, put the vault back under its name.
-      const reclaim = [`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
+      const reclaim = ["parachute backup now", `parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
       expect(JSON.parse(back.stdout).reclaim).toEqual(reclaim);
       expect(back.stderr + back.stdout).toContain("issue new ones");
-      expect(notes.body.message).toContain(reclaim[0]);
-      expect(notes.body.message).toContain(reclaim[1]);
-      expect(check.detail).toContain(reclaim[1]);
+      for (const c of reclaim) {
+        expect(notes.body.message).toContain(c);
+        expect(check.detail).toContain(c);
+      }
       // Run beside the hub (in its namespace). This home's operator token was made before serve, for the default
       // address, and serve answers on a test port: rotate it, as the CLI's own refusal says to.
       const rot = await s.cli(["auth", "rotate-operator"]);

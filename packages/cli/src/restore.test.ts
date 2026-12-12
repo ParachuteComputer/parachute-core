@@ -395,7 +395,7 @@ describe("parachute restore", () => {
     expect(r.code, r.err).toBe(0);
     expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "journal", as: "journal-back", attachments: { restored: 1 } });
     // R4-P2-01: how the copy takes back the vault's own name, and that keys made for it must be issued again.
-    expect(JSON.parse(r.out).reclaim).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+    expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
     expect(r.err + r.out).toContain("`parachute vault rm journal --yes`, then `parachute vault rename journal-back journal --yes`");
     expect(r.err + r.out).toContain("issue new ones");
     const back = join(h.home, "vault", "data", "journal-back");

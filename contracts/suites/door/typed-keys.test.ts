@@ -198,6 +198,32 @@ describe("a key for an AI that reads and adds recipes", () => {
   });
 });
 
+// Found by the R4 door run: without a cursor, a narrow key's list read one page of the whole vault and dropped what
+// the key can't see after, so a key whose records sat past others got a short page, or `[]`, and no sign of more.
+describe("a typed key's list without a cursor", () => {
+  test("finds every record it reaches, past 230 it can't see, oldest first and newest first", async () => {
+    const T = await declareType("far");
+    const made: string[] = [];
+    const make = async () => {
+      const r = await owner.make({ types: [T], body: "made up" });
+      must(r.status === 201, `setup: a record gave ${r.status}`);
+      made.push(r.body.id);
+    };
+    await make();
+    await make();
+    const hidden = await rest("write").post("/notes", { notes: Array.from({ length: 230 }, (_, i) => ({ path: `${runId("far")}/h${i}`, content: "hidden" })) });
+    must(hidden.status === 201 || hidden.status === 200, `setup: the hidden records gave ${hidden.status} ${hidden.text.slice(0, 200)}`);
+    await make();
+    await make();
+    const ai = records({ bearer: (await typedKey([T], "read")).token });
+    for (const sort of ["asc", "desc"]) {
+      const r = await ai.call("GET", `/notes?limit=100&sort=${sort}`);
+      expect(r.status).toBe(200);
+      expect(ids(r), sort).toEqual([...made].sort());
+    }
+  });
+});
+
 describe("who reaches the vault, and ending it", () => {
   test("the list names the key, what it may do, to which types, and when it ends", async () => {
     const w = await theWorld();

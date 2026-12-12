@@ -6,6 +6,19 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-700 round 4)
+- `core/src/portable-md.ts`: `parachute.links` values are read with any title up to the closing `]]` (an export
+  written before this restores a link whose record's first line holds `]`), and written with the title stripped of
+  `[`/`]` and collapsed to one line (R4-P0-03).
+- `core/src/notes.ts` `queryVisibleNotes`, `store.queryNotes(opts, visible?)`: a scoped list or query without a cursor
+  reads in batches until `limit` visible notes (after `offset` of them), in the query's order; REST `GET /notes` and
+  MCP query pass the caller's visibility. `order_by: "link_count"` breaks ties on `n.id` too.
+- `core/src/rest/tags.ts` `PUT /types/:name`, MCP `update-tag`: `fields` that isn't an object of objects is
+  `400 invalid_request`, `field: "fields"` (R4-P2-05/06).
+- `src/vault-store.ts`: the 503 bodies for a missing or damaged `vault.db` name the commands that give the restored
+  copy back the vault's name (`reclaimHint`, R4-P2-01). `docs/HTTP_API.md`: a link item's own fields are `metadata` on
+  `/api/notes`, `fields` on `/api/records` and the MCP record tools (R4-P2-02).
+
 ### Fixed (T-700 round 3)
 - `core/src/rest/notes.ts` PATCH and MCP `update-note`: the note's `updated` event is held while the update and its
   tag/type/link writes run (`store.holdUpdated(ids, fn)`, per note, no transaction held), then fired once with the note

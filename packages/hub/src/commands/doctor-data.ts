@@ -311,7 +311,7 @@ export function checkDatabases(configDir: string, everBackedUp: boolean): DbChec
     const title = `vault "${v}": vault.db is there and whole`;
     const fix = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
     // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
-    const reclaim = `After \`${fix}\`: \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
+    const reclaim = `After \`${fix}\`: \`parachute backup now\` (it keeps what the old folder still holds), \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
     if (missing.includes(v)) {
       out.push({ name: `database:vault:${v}`, title, status: "fail", detail: `${path} is missing: the vault is served as 503 vault_data_missing, and nothing was made in its place. ${RESTORE_HINT}. ${reclaim}.`, fix });
       continue;

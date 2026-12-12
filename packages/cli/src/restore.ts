@@ -816,10 +816,14 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
-  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault).
-  const reclaim = [`parachute vault rm ${vault} --yes`, `parachute vault rename ${name} ${vault} --yes`];
-  say(`  To replace ${vault} with it and take back the name: \`${reclaim[0]}\`, then \`${reclaim[1]}\`.`);
-  say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
+  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). A backup
+  // first, so removing the old folder loses nothing it still holds (files added since the snapshot, its settings);
+  // with no vault of that name left, the rename alone.
+  const live = existsSync(join(data, vault));
+  const rename = `parachute vault rename ${name} ${vault} --yes`;
+  const reclaim = live ? ["parachute backup now", `parachute vault rm ${vault} --yes`, rename] : [rename];
+  say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
+  if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
 
