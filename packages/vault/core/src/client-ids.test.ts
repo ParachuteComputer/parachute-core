@@ -62,13 +62,13 @@ describe("createNote with an id a record already has", () => {
   it("throws IdConflictError naming only the id, and leaves the record as it was", () => {
     const d = db();
     const id = generateUlid();
-    const first = createNote(d, "first", { id, path: "A", tags: ["t"] });
+    const first = createNote(d, "first", { id, path: "Zq-path", tags: ["t"] });
     let err: unknown;
-    try { createNote(d, "second", { id, path: "A" }); } catch (e) { err = e; }
+    try { createNote(d, "second", { id, path: "Zq-path" }); } catch (e) { err = e; }
     // The id is checked before the insert, so a resend that also repeats the path is an id conflict, not a path one.
     expect(err).toBeInstanceOf(IdConflictError);
     expect((err as IdConflictError).id).toBe(id);
-    expect((err as Error).message).not.toContain("A\"");
+    expect((err as Error).message).not.toContain("Zq-path");
     expect(getNote(d, id)).toEqual(first);
   });
   it("rolls a bulk create back whole", () => {

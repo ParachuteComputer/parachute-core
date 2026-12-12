@@ -2,13 +2,17 @@
 // `.parachute-backups` beside it (hub.db and each vault.db by VACUUM INTO, the settings, a version 2 manifest), folders
 // 0700 and files 0600; `parachute backup status` says why it isn't ok (never, same-disk); the vault's old name runs the
 // same backup; `parachute serve` backs a never-backed-up home up at its start, in a child, and a vault admin's
-// /vault/<name>/api/health and the root /health report it to an admin, never to a reader or the unauthenticated. Restore and verify are PR 1D.
+// /vault/<name>/api/health and the root /health report it to an admin, never to a reader or the unauthenticated.
+// The restore half: `parachute backup verify` catches a corrupted database byte and a tampered or missing attachment
+// file; `parachute restore <snapshot>` refuses while serve runs, then puts the whole home back carrying a revocation made
+// since and rescuing the notes changed since, with the live home moved aside; `--vault <name> --as <new>` adds one vault
+// beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 //
 // Runs on the candidate (`TMPDIR=/tmp bun run candidate -- suites/lifecycle/box-backup.test.ts`), made-up data only.
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cli, freePort, newHome, until } from "../candidate-lib.ts";
 import { serveInNs } from "./_ns-serve.ts";
@@ -141,5 +145,144 @@ describe("parachute backup", () => {
     } finally {
       await s.stop();
     }
+  }, 180_000);
+});
+
+// Made-up test data written into the vault the way its own writers leave it (a note row, an attachment row and its
+// file); everything after that is the candidate's own commands.
+function seed(h: string, vault: string, id: string, content: string, file?: { path: string; bytes: string }) {
+  const db = new Database(join(h, "vault", "data", vault, "vault.db"));
+  db.run("INSERT OR REPLACE INTO notes (id, content, path, created_at, updated_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z', ?)", [id, content, id, new Date().toISOString()]);
+  if (file) db.run("INSERT INTO attachments (id, note_id, path, mime_type, created_at) VALUES (?, ?, ?, 'image/png', '2026-12-01')", [`a-${id}`, id, file.path]);
+  db.close();
+  if (file) {
+    const at = join(h, "vault", "data", vault, "assets", file.path);
+    mkdirSync(dirname(at), { recursive: true });
+    writeFileSync(at, file.bytes);
+  }
+}
+
+describe("parachute backup verify and parachute restore", () => {
+  test("verify passes a good snapshot and fails a corrupted database byte and a tampered or missing attachment file", async () => {
+    const { h, name, dir } = await home("verify");
+    seed(h, name, "n1", "a made-up note", { path: "2026-12-01/photo.png", bytes: "made-up image bytes" });
+    const b = await cli(h, ["backup", "now", "--json"]);
+    expect(b.code, tail(b.stderr)).toBe(0);
+    const snap = JSON.parse(b.stdout).snapshot as string;
+    const ok = await cli(h, ["backup", "verify", "--json"]);
+    expect(ok.code, tail(ok.stderr)).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({ ok: true, snapshot: snap, databases: 2, attachments: 1 });
+
+    const file = join(dir, "files", name, "2026-12-01", "photo.png");
+    writeFileSync(file, "tampered");
+    const tampered = await cli(h, ["backup", "verify", snap]);
+    expect(tampered.code).toBe(1);
+    expect(tampered.stderr).toContain(`files/${name}/2026-12-01/photo.png`);
+
+    const db = join(dir, "snapshots", snap, "home", "vault", "data", name, "vault.db");
+    const bytes = readFileSync(db);
+    const mid = Math.floor(bytes.length / 2);
+    bytes[mid] = bytes[mid]! ^ 0xff;
+    writeFileSync(db, bytes);
+    const corrupt = await cli(h, ["backup", "verify", snap, "--json"]);
+    expect(corrupt.code).toBe(1);
+    expect(JSON.parse(corrupt.stdout).problems.map((p: { path: string }) => p.path)).toContain(`vault/data/${name}/vault.db`);
+  }, 120_000);
+
+  test("restore: refused while serve runs; one vault beside the live one while it runs; the whole home back once stopped", async () => {
+    const { h, name, dir } = await home("restore");
+    seed(h, name, "n1", "as backed up", { path: "2026-12-01/photo.png", bytes: "made-up image bytes" });
+    const mint = await cli(h, ["auth", "mint-token", "--scope", `vault:${name}:read`, "--ephemeral"]);
+    expect(mint.code, tail(mint.stderr)).toBe(0);
+    const jti = JSON.parse(Buffer.from(mint.stdout.trim().split("\n").pop()!.split(".")[1]!, "base64url").toString()).jti;
+    const b = await cli(h, ["backup", "now", "--json"]);
+    expect(b.code, tail(b.stderr)).toBe(0);
+    const snap = JSON.parse(b.stdout).snapshot as string;
+    const list = await cli(h, ["restore", "--json"]);
+    expect(JSON.parse(list.stdout).snapshots[0]).toMatchObject({ name: snap, vaults: [name], attachments: 1, manifest_version: 2 });
+
+    // After the snapshot: the token is revoked, the note edited, a note added.
+    expect((await cli(h, ["auth", "revoke-token", jti, "--break-glass"])).code).toBe(0);
+    seed(h, name, "n1", "edited after the snapshot");
+    seed(h, name, "n2", "written after the snapshot");
+
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const refused = await cli(h, ["restore", snap, "--yes"]);
+      expect(refused.code, tail(refused.stderr)).toBe(7);
+      expect(readdirSync(dirname(h)).filter((n) => n.includes("before-restore"))).toEqual([]);
+
+      // One vault, under a new name, beside the live one: the server serves it, the live vault keeps its edit.
+      const one = await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-back`, "--json"]);
+      expect(one.code, tail(one.stderr)).toBe(0);
+      expect(JSON.parse(one.stdout)).toMatchObject({ restored: true, as: `${name}-back`, attachments: { restored: 1 } });
+      expect(readFileSync(join(h, "vault", "data", `${name}-back`, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+      const back = await s.ask(`${origin}/vault/${name}-back/api/notes/n1`, operator);
+      expect(back.status, JSON.stringify(back.body)).toBe(200);
+      expect(JSON.stringify(back.body)).toContain("as backed up");
+      const live = await s.ask(`${origin}/vault/${name}/api/notes/n1`, operator);
+      expect(JSON.stringify(live.body)).toContain("edited after the snapshot");
+      expect((await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-back`])).code).toBe(1); // the name is taken
+    } finally {
+      await s.stop();
+    }
+
+    // Stopped: the whole home goes back.
+    const r = await cli(h, ["restore", snap, "--yes", "--json"]);
+    expect(r.code, tail(r.stderr)).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out).toMatchObject({ restored: true, snapshot: snap, attachments_backed_up: true });
+    expect(out.revocations_kept).toBeGreaterThanOrEqual(1);
+    expect(r.stderr + r.stdout).not.toContain(jti);
+    const hub = new Database(join(h, "hub.db"), { readonly: true });
+    expect((hub.query("SELECT revoked_at FROM tokens WHERE jti = ?").get(jti) as { revoked_at: string | null }).revoked_at).not.toBeNull();
+    hub.close();
+    const v = new Database(join(h, "vault", "data", name, "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content).toBe("as backed up");
+    expect(v.query("SELECT 1 FROM notes WHERE id = 'n2'").get()).toBeNull();
+    v.close();
+    expect(existsSync(join(h, "vault", "data", `${name}-back`))).toBe(false); // added after the snapshot: in the home moved aside
+    expect(readFileSync(join(h, "vault", "data", name, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    const rescued = JSON.parse(readFileSync(join(out.rescue_dir, `${name}.json`), "utf8"));
+    expect(rescued.changed.map((n: { id: string }) => n.id).sort()).toEqual(["n1", "n2"]);
+    expect(existsSync(join(out.moved_aside, "vault", "data", `${name}-back`, "vault.db"))).toBe(true);
+    expect(lstatSync(h).mode & 0o777).toBe(0o700);
+    expect(dir).toBe(join(dirname(h), ".parachute-backups"));
+    // The restored home serves again, the snapshot's note from it.
+    const s2 = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s2.proc.exitCode !== null || (await s2.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s2.proc.exitCode === null, tail(s2.log())).toBe(true);
+      const n1 = await s2.ask(`${origin}/vault/${name}/api/notes/n1`, operator);
+      expect(n1.status, JSON.stringify(n1.body)).toBe(200);
+      expect(JSON.stringify(n1.body)).toContain("as backed up");
+    } finally {
+      await s2.stop();
+    }
+  }, 240_000);
+
+  test("restore <export.tar> --as <new-name> imports a portable export into a new vault", async () => {
+    const { h, name } = await home("restore-export");
+    // The import refuses while a server answers on the home's vault port: the run's own box holds 1940, so a port of its own.
+    const cfg = join(h, "vault", "config.yaml");
+    writeFileSync(cfg, `${readFileSync(cfg, "utf8").replace(/^port:.*\n?/m, "")}port: ${await freePort()}\n`);
+    seed(h, name, "n1", "exported note", { path: "2026-12-01/photo.png", bytes: "made-up image bytes" });
+    const folder = join(dirname(h), "export");
+    const ex = await cli(h, ["export", folder, "--vault", name], { vault: true });
+    expect(ex.code, tail(ex.stderr)).toBe(0);
+    const tar = join(dirname(h), "export.tar");
+    expect(Bun.spawnSync(["tar", "--format=pax", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);
+    const r = await cli(h, ["restore", tar, "--as", "from-tar"]);
+    expect(r.code, tail(r.stderr)).toBe(0);
+    expect(r.stdout).toContain("created 1 note");
+    const v = new Database(join(h, "vault", "data", "from-tar", "vault.db"), { readonly: true });
+    expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content.trim()).toBe("exported note");
+    v.close();
+    expect((await cli(h, ["restore", tar, "--as", "from-tar"])).code).toBe(1);
   }, 180_000);
 });

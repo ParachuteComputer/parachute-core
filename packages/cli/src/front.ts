@@ -1,7 +1,7 @@
 // The 0.9 front door (DESIGN-0.9 §1, §6): one command, about a dozen verbs you can guess.
 //
 //   parachute setup | serve | start | stop | restart | status | logs | doctor | vault | keys | user | backup
-//             | upgrade | changes | version
+//             | restore | upgrade | changes | version
 //
 // Each new verb runs code that is already here (the hub's and the vault's commands); this file only maps names.
 // Every old name keeps working through 0.9: it runs as it did and prints one line on stderr saying what replaced it,
@@ -66,8 +66,8 @@ export interface Door {
 type Rewrite = (rest: string[]) => string[];
 
 /**
- * New verbs, mapped onto today's commands (longest prefix first). `keys`, `changes` and `backup` are answered by core
- * itself (keys.ts, changes below, backup.ts), so they pass through unchanged.
+ * New verbs, mapped onto today's commands (longest prefix first). `keys`, `changes`, `backup` and `restore` are
+ * answered by core itself (keys.ts, changes below, backup.ts, restore.ts), so they pass through unchanged.
  */
 const VERBS: [string[], Rewrite][] = [
   [["user", "list"], (r) => ["auth", "list-users", ...r]],
@@ -212,7 +212,8 @@ export function frontHelp(): string {
     "  config get|set|unset          the settings file, parachute.yaml (port, origin, vault descriptions)",
     "",
     "Safety",
-    "  backup [now|status|list|schedule]   the whole home, nightly (docs/BACKUPS.md)",
+    "  backup [now|status|list|verify|schedule]   the whole home, nightly (docs/BACKUPS.md)",
+    "  restore [<snapshot>] [--vault <name> --as <new>]   put a snapshot or an export back",
     "  doctor [--fix]                check, and repair what is safe to repair",
     "",
     "About",

@@ -233,7 +233,7 @@ const SERVER = /(^|[\s/])(parachute|parachute-core|parachute-vault)(\.ts)? serve
  * server counts here (a backup tool or a script reading a database doesn't make the home anyone's), so the unit's
  * own first start is never stopped by a reader.
  */
-const servedBy = (home: string) => holders(home).filter((h) => SERVER.test(h.cmd));
+export const servedBy = (home: string) => holders(home).filter((h) => SERVER.test(h.cmd));
 
 function notServed(home: string, doing: string): void {
   const served = servedBy(home);
