@@ -608,8 +608,12 @@ function newVaultName(home: string, as: string | undefined): string {
  * vault's own reader (readVaultConfig) checks the result: it must find no key, and every other setting as in the
  * original. Where it doesn't, the restore is refused rather than write a vault.yaml that keeps a key or loses a setting.
  * The check runs in a scratch home inside `home`'s vault/data (private to it), or the temp folder when no home is given.
- * Comments and blank lines inside the api_keys block go with it: a commented-out key is still a key.
+ * Blank lines and comments inside the api_keys block go with it; those after its last item stay, unless they hold a
+ * commented-out key (a `# key_hash:` line). Any key_hash field left in the result refuses the restore.
  */
+const TOP_LEVEL = /^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/; // a line that can follow the api_keys block
+const KEY_FIELD = /^[#\s-]*key_hash\s*:|[{,]\s*key_hash\s*:/m; // a key's hash, written or commented out
+
 export function renamedVaultYaml(raw: string, name: string, home?: string): string {
   const refuse = (why: string) =>
     new RestoreError(EXIT.failed, `the snapshot's vault.yaml is laid out in a way this restore can't rename safely (${why}); nothing was changed. Restore the whole home, or copy the vault folder from the snapshot by hand.`);
@@ -634,11 +638,12 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
         let j = i + 1;
         while (j < lines.length && quiet(lines[j]!)) j++;
         if (j < lines.length && indented(lines[j]!)) continue;
-        if (lines.slice(i, j).some((l) => /key_hash/.test(l))) {
+        if (j < lines.length && !TOP_LEVEL.test(lines[j]!)) throw refuse("api_keys in a form it doesn't read");
+        if (lines.slice(i, j).some((l) => KEY_FIELD.test(l))) {
           i = j - 1;
           continue;
         }
-      } else if (!/^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/.test(line)) throw refuse("api_keys in a form it doesn't read");
+      } else if (!TOP_LEVEL.test(line)) throw refuse("api_keys in a form it doesn't read");
       inKeys = false;
     }
     if (/^api_keys:/.test(line)) {
@@ -650,11 +655,19 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
     out.push(/^name:/.test(line) ? `name: ${name}` : line);
   }
   if (!out.some((l) => /^name:/.test(l))) out.splice(out[0] === "---" ? 1 : 0, 0, `name: ${name}`);
-  const hasAt = /^created_at:/m.test(text); // kept as written, and checked below
-  if (hasAt && !/^created_at:[ \t]*[^\s#]/m.test(text)) throw refuse("its created_at has no value on its line");
-  if (!hasAt) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
+  // created_at: kept as written and checked below; stamped when missing or empty, so it stays put.
+  const ats = out.flatMap((l, i) => (/^created_at:/.test(l) ? [i] : []));
+  if (ats.length > 1) throw refuse("it has created_at twice");
+  let hasAt = ats.length === 1;
+  if (hasAt && !/^created_at:[ \t]*[^\s#]/.test(out[ats[0]!]!)) {
+    const next = out.slice(ats[0]! + 1).find((l) => !quiet(l));
+    if (next !== undefined && indented(next)) throw refuse("its created_at runs over several lines");
+    out[ats[0]!] = stamp;
+    hasAt = false;
+  }
+  if (!hasAt && ats.length === 0) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
   const edited = `${out.join("\n").replace(/\n+$/, "")}\n`;
-  if (/key_hash/.test(edited)) throw refuse("a key would stay in the copy"); // whatever the layout, no key leaves with it
+  if (KEY_FIELD.test(edited)) throw refuse("a key would stay in the copy"); // whatever the layout, no key leaves with it
 
   const was$ = process.env.PARACHUTE_HOME;
   const scratch = mkdtempSync(join(home ? join(home, "vault", "data") : tmpdir(), ".restoring-yaml-"));

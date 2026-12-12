@@ -334,8 +334,12 @@ describe("parachute restore", () => {
     expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - {id: k1,\nkey_hash: h}\nother: 1\n', "b")).toThrow(/a key would stay/);
     // No key at all, however written, is fine.
     for (const none of ["[]  # none", "null", "~"]) expect(renamedVaultYaml(`name: a\ncreated_at: "t"\napi_keys: ${none}\nother: 1\n`, "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
-    // A created_at without a value on its line, or one the vault can't read back, is refused.
-    expect(() => renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toThrow(/created_at/);
+    // Block form: trailing comments stay, a stray line after them is refused, prose that names key_hash is fine.
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\napi_keys:\n  - id: k1\n    key_hash: h\n# keys are stored as key_hash only\n\n# Search\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  Never paste a key_hash here.\n# keys are stored as key_hash only\n\n# Search\nsearch:\n  auto_hybrid: true\n');
+    expect(() => renamedVaultYaml("name: a\napi_keys:\n  - {id: k1,\n    label: x\n\n}\nother: 1\n", "b")).toThrow(/api_keys in a form/);
+    // An empty created_at is stamped; one over several lines, twice, or one the vault can't read back, is refused.
+    expect(renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toMatch(/^name: b\nother: 1\ncreated_at: "\d{4}-/);
+    expect(() => renamedVaultYaml('name: a\ncreated_at:\nother: 1\ncreated_at: "x"\n', "b")).toThrow(/twice/);
     expect(() => renamedVaultYaml('name: a\ncreated_at:\n\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toThrow(/created_at/);
     expect(() => renamedVaultYaml('name: a\ncreated_at: ""\nother: 1\n', "b")).toThrow(/created_at/);
     expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
