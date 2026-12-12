@@ -193,7 +193,7 @@ describe("files", () => {
     }
   });
 
-  test.skipIf(door().release !== "0.9.1" || lacks("typed-keys"))(
+  test.skipIf(door().release !== "0.9.1")(
     "a tag-scoped key cannot attach to an out-of-scope note, steal an out-of-scope file, or escape assets",
     async () => {
       const r = runId("attscope");

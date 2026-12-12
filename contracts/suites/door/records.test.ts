@@ -1,7 +1,7 @@
 // Surface H: the record door (0.9). "Record" is the noun: `body`, `fields`, `types`, plain `tags`. The note door of
 // 0.8 keeps answering over the same data through 0.9. Runs only on a 0.9 door.
 import { describe, expect, test } from "bun:test";
-import { door, enc, fp, lacks, mcp, refusal, rest, runId, safeFetch, sha, shape, token, vaultUrl } from "./_door.ts";
+import { door, enc, fp, mcp, refusal, rest, runId, safeFetch, sha, shape, token, vaultUrl } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const one = (r: any) => (Array.isArray(r) ? r[0] : r);
@@ -130,7 +130,7 @@ describe.skipIf(!is09)("the record door over MCP", () => {
   });
 });
 
-describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST", () => {
+describe.skipIf(!is09)("the record door over REST", () => {
   const api = rest("write");
   const admin = rest("admin");
 
@@ -177,7 +177,7 @@ describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST"
 
 // HEAD on one record: the same answer as GET without the body, so a client can ask "is it there, and has it changed?"
 // cheaply. Same keys as GET (0.9.3, T-463). The tag-scope case (hidden is 404) is in packages/vault/src/head-record.test.ts.
-describe.skipIf(!is09 || lacks("records-over-rest"))("HEAD on one record", () => {
+describe.skipIf(!is09)("HEAD on one record", () => {
   const api = rest("write");
   // `identity`: the length compared is the representation's own. A door behind a compressing edge (Cloudflare brotli)
   // sends no Content-Length for a compressed answer, on GET and HEAD alike.

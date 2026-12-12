@@ -17,7 +17,7 @@
 //
 // Written red first: before the rule no reply had a `link` and nothing named the app.
 import { describe, expect, test } from "bun:test";
-import { door, fp, mcp, runId, shape } from "./_door.ts";
+import { door, fp, lacks, mcp, runId, shape } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const CODE = 'import { Page } from "parachute";\nexport default function Seeds() { return <Page title="Seeds">Nothing yet.</Page>; }\n';
@@ -28,7 +28,7 @@ async function saidApp(c: Awaited<ReturnType<typeof mcp>>): Promise<string | nul
   return (await c.call("vault-info", {})).coordinates?.app ?? null;
 }
 
-const noApp = door().app === null;
+const noApp = lacks("app-links-no-web-app");
 
 describe.skipIf(!is09 || !noApp)("app links: a door with no web app gives no link, and says so", () => {
   test("vault-info says app: null and names no address; a write's reply has no link", async () => {

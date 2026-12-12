@@ -5,7 +5,6 @@
 // starts with a grant that must be taken, so a refusal further down can't pass because nothing is ever taken.
 import { describe, expect, test } from "bun:test";
 import { KIND, LANE, NO_GRANTS, declareType, door, eventSize, file, grantEvent, grantRow, granted, hashedSize, ids, must, newKey, ownerKey, rec, records, red, rest, revokeEvent, runId, sign, statements, tokenAs, tokenReply, vaultId, vaultRecordEvent, type Event, type Key } from "./_grants.ts";
-import { lacks } from "../door/_door.ts";
 
 const owner = records("write");
 
@@ -335,8 +334,8 @@ describe("what no grant opens", () => {
     // It may delete the record (it holds `delete`), but never erase its history: that is admin (§4.4).
     expect((await bo.call("DELETE", `/notes/${kept.body.id}?erase_history=true`)).status).toBe(403);
     expect((await owner.get(kept.body.id)).status).toBe(200);
-    // Export is never granted (§4.4), even to a grant over every record. Only where the door exports over HTTP.
-    if (!lacks("export-over-http")) expect((await bo.call("GET", "/export")).status).toBe(403);
+    // Export is never granted (§4.4), even to a grant over every record.
+    expect((await bo.call("GET", "/export")).status).toBe(403);
     // It signs a grant for a friend: no standing (a `by self` grantee would be a member, and still couldn't).
     // Carried by the grantee it is told nothing (401, §7.1); carried by the owner it is told why.
     const friend = await newKey();

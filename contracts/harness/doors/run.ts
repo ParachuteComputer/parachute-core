@@ -28,9 +28,10 @@ import { enterSandbox, inSandbox } from "../sandbox.ts";
 import { BOX_APP_ORIGIN, loadCandidate, prepareInfo } from "../candidate.ts";
 import { safeFetch } from "../guard.ts";
 import type { Door } from "../../suites/door/_door.ts";
+import { probeDoor } from "../../suites/door/_probes.ts";
 import { linkOwnerKeyOnBox, startBoxDoor } from "./box.ts";
 import { linkOwnerKeyOnCloud, makeOwnerKey, nostrAuthorization, signUp, startWorkersDoor } from "./workers.ts";
-import { compare, matrix, readFingerprint, readJunit, serializeFingerprint, type Deliberate } from "./compare.ts";
+import { compare, expiredDrift, matrix, readFingerprint, readJunit, serializeFingerprint, validateDeliberate, type Deliberate } from "./compare.ts";
 
 const contracts = resolve(import.meta.dir, "..", "..");
 if (!inSandbox() && !process.env.PCORE_SANDBOX) {
@@ -62,6 +63,7 @@ const has = (name: string) => {
 };
 const withGolden = flag("--with-golden");
 const checkGolden = has("--check-golden");
+const failExpired = has("--fail-expired") || process.env.DOOR_FAIL_EXPIRED === "1";
 // The box with meaning search on (the bundled model): for the suites that need embeddings (suites/v093/hybrid). The
 // suites see it as DOOR_EMBEDDINGS=on.
 if (has("--embeddings")) process.env.DOOR_EMBEDDINGS = "on";
@@ -273,13 +275,27 @@ for (const name of want) {
     continue;
   }
   const label = s.door.label;
-  labels.push(label);
   const out = join(results, label);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const doorFile = join(scratch, `${label}.door.json`);
   const fingerprint = join(out, "fingerprint.jsonl");
-  writeFileSync(doorFile, JSON.stringify({ ...s.door, fingerprint }), { mode: 0o600 });
+  let probed: Awaited<ReturnType<typeof probeDoor>>;
+  try {
+    probed = await probeDoor(s.door);
+  } catch (err) {
+    console.error(`[doors] ${label}: the probes got no answer: ${(err as Error).message}`);
+    lines.push(`FAIL ${label} (probes: ${(err as Error).message.slice(0, 200)})`);
+    failed++;
+    await s.stop();
+    continue;
+  }
+  labels.push(label);
+  const hasLines = Object.keys(probed)
+    .sort()
+    .map((id) => JSON.stringify({ key: `has/${id}`, value: probed[id as keyof typeof probed] }));
+  writeFileSync(fingerprint, `${hasLines.join("\n")}\n`);
+  writeFileSync(doorFile, JSON.stringify({ ...s.door, has: probed, fingerprint }), { mode: 0o600 });
   console.log(`[doors] ${label}: ${s.provenance} (${Date.now() - t0} ms)`);
   writeFileSync(join(out, "provenance.txt"), `${s.provenance}\n`);
   const child = Bun.spawn(
@@ -341,11 +357,25 @@ if (!files.length && labels.length) {
     if (!prints[withGolden]) prints[withGolden] = readFingerprint(kept);
   }
   if (Object.keys(prints).length > 1) {
-    const c = compare(prints, deliberate);
+    const c = compare(prints, deliberate, { failExpired });
     writeFileSync(join(results, "COMPARE.md"), c.report);
     console.log(c.summary);
     lines.push(c.summary);
     if (!c.ok) failed++;
+  } else {
+    // One door, nothing to compare: deliberate.json is still checked (compare() does this when it runs).
+    const schemaErrors = validateDeliberate(deliberate);
+    if (schemaErrors.length) {
+      for (const err of schemaErrors) console.error(`[doors] deliberate.json: ${err}`);
+      lines.push(`FAIL deliberate.json (${schemaErrors.length} schema errors)`);
+      failed++;
+    }
+    const expired = expiredDrift(deliberate);
+    if (failExpired && expired.length) {
+      for (const d of expired) console.error(`[doors] expired drift: ${d.id} (review_by ${d.review_by}; owner: ${d.owner})`);
+      lines.push(`FAIL expired drift (${expired.length} past review_by)`);
+      failed++;
+    }
   }
 }
 writeFileSync(join(results, "SUMMARY.txt"), `${lines.join("\n")}\n`);

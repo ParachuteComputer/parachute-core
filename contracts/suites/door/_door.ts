@@ -39,15 +39,18 @@ export interface Door {
   signIn: { how: "cookie"; cookie: string; csrf: string; cookieFile?: string } | { how: "nostr"; secretKey: string; secretKeyFile?: string };
   /** 0.9.1 doors: a made-up key the owner can sign in with (NIP-98), as hex. On a key-only door it is the sign-in. */
   ownerKey?: string;
+  /** Live probe results recorded once per door before the suites run (suites/door/_probes.ts). */
+  has?: Record<string, boolean>;
   /** Where this run may write its fingerprint (one JSON object per line). */
   fingerprint?: string;
 }
 
 let cached: Door | null = null;
+let cachedPath: string | null = null;
 export function door(): Door {
-  if (cached) return cached;
   const path = process.env.CONTRACT_DOOR;
   if (!path) throw new Error("CONTRACT_DOOR is not set: run the suite with `bun run doors` (harness/doors/run.ts)");
+  if (cached && cachedPath === path) return cached;
   const d: Door = JSON.parse(readFileSync(path, "utf8"));
   // These contracts make and delete vaults. They run against a door on this machine's loopback, or against a
   // deployed door whose hosts the person running them has named (DOOR_REMOTE_HOSTS), and never Parachute Cloud.
@@ -65,6 +68,7 @@ export function door(): Door {
   if (!d.ownerKey && d.signIn.how === "nostr") d.ownerKey = d.signIn.secretKey;
   allowOrigins(d.issuer, d.vaultOrigin);
   cached = d;
+  cachedPath = path;
   return d;
 }
 
@@ -309,18 +313,15 @@ export const mediaType = (h: Headers) => (h.get("content-type") ?? "").split(";"
 // ── What a door is allowed to lack ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Whether this door lacks a surface, by an entry in deliberate.json that says so (`lacks` lists the kinds). A
- * contract may skip itself only through this, so a missing surface is always a named, owned difference and never a
- * quiet skip. The answer is recorded, so the comparison shows it.
+ * Whether this door lacks a surface, from the live probes run once per door before the suites (`suites/door/_probes.ts`).
+ * Synchronous: reads `!door().has[id]` and throws for any id that has no probe, so dead or misspelled gates fail loudly.
  */
 export function lacks(id: string): boolean {
-  const all = JSON.parse(readFileSync(new URL("./deliberate.json", import.meta.url), "utf8")).differences as { id: string; lacks?: string[]; releases?: string[] }[];
-  const entry = all.find((d) => d.id === id);
-  // An entry for one release line says nothing about a door on another: nothing is recorded there.
-  if (entry?.releases && !entry.releases.includes(door().release)) return false;
-  const missing = !!entry?.lacks?.includes(door().kind);
-  fp(`has/${id}`, !missing);
-  return missing;
+  const has = door().has;
+  if (!has || !Object.prototype.hasOwnProperty.call(has, id)) {
+    throw new Error(`lacks: no probe answer for "${id}" (add a probe in suites/door/_probes.ts or remove the dead lacks() call)`);
+  }
+  return !has[id];
 }
 
 export function paths(notes: { path?: string }[]): string[] {

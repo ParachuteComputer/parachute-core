@@ -1,0 +1,335 @@
+// Live surface probes: ask the door itself what it serves, once per door before the contracts run.
+//
+// Every id a contract may pass to `lacks(id)` lives here. The harness runs `probeDoor(door)` once, writes the answers
+// into the door file (`door.has`) and records `has/<id>` in the fingerprint for every probed id whether or not a
+// contract asks. A surface a door gains turns its `has/<id>` from false to true on the next run, which switches off
+// its `lacks` excuse in compare.ts and flags the entry in deliberate.json as stale.
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { safeFetch } from "../../harness/guard.ts";
+import { nostrAuthorization } from "../../harness/doors/workers.ts";
+import type { Door } from "./_door.ts";
+
+const enc = encodeURIComponent;
+
+/**
+ * A probe answers false only when the door clearly refuses: no such route, or the credential isn't taken. Anything else
+ * (a 5xx, a network error, a reply it can't read) throws, so a hiccup fails the run instead of skipping contracts.
+ */
+const REFUSED = new Set([400, 401, 403, 404, 405, 422, 501]);
+function refusedOrThrow(what: string, status: number): void {
+  if (!REFUSED.has(status)) throw new Error(`probe: ${what} gave ${status}`);
+}
+const PROBE_REDIRECT = "https://probe-app.example/oauth/callback";
+
+export const PROBE_IDS = [
+  "account-door-account-credential",
+  "account-door-key",
+  "account-manage-types",
+  "add-attachment",
+  "app-links-no-web-app",
+  "export-key",
+  "oauth-approval",
+  "share-a-vault",
+  "share-by-email",
+  "sign-in-keys-on-the-account-door",
+] as const;
+
+export type ProbeId = (typeof PROBE_IDS)[number];
+
+export interface ProbeContext {
+  door: Door;
+  accountBearer: () => Promise<string>;
+  vaultAdminToken: () => Promise<string | null>;
+  multiVaultWriteTools: () => Promise<string[] | null>;
+}
+
+/** Resolve file-backed remote credentials into a shallow copy without mutating the door object written to disk. */
+function resolveCredentials(d: Door): Door {
+  const copy: Door = { ...d, signIn: { ...d.signIn } };
+  const files = copy as Door & { signIn: { cookieFile?: string; secretKeyFile?: string }; ownerKeyFile?: string };
+  if (copy.signIn.how === "nostr" && !copy.signIn.secretKey && files.signIn.secretKeyFile) {
+    copy.signIn.secretKey = readFileSync(files.signIn.secretKeyFile, "utf8").trim();
+  }
+  if (copy.signIn.how === "cookie" && !copy.signIn.cookie && files.signIn.cookieFile) {
+    Object.assign(copy.signIn, JSON.parse(readFileSync(files.signIn.cookieFile, "utf8")));
+  }
+  if (!copy.ownerKey && files.ownerKeyFile) copy.ownerKey = readFileSync(files.ownerKeyFile, "utf8").trim();
+  if (!copy.ownerKey && copy.signIn.how === "nostr") copy.ownerKey = copy.signIn.secretKey;
+  return copy;
+}
+
+async function fetchAccountBearer(d: Door): Promise<string> {
+  const url = `${d.issuer}/account/token`;
+  const r =
+    d.signIn.how === "nostr"
+      ? await safeFetch(url, { method: "POST", headers: { authorization: await nostrAuthorization(d.signIn.secretKey, url, "POST") } })
+      : await safeFetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: d.issuer, cookie: d.signIn.cookie, "x-csrf-token": d.signIn.csrf },
+          body: JSON.stringify({ __csrf: d.signIn.csrf }),
+        });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || typeof j.token !== "string") throw new Error(`probe: POST /account/token gave ${r.status} ${JSON.stringify(j).slice(0, 200)}`);
+  return j.token;
+}
+
+async function fetchVaultAdminToken(d: Door, accountBearer: string): Promise<string | null> {
+  const r = await safeFetch(`${d.issuer}/account/vaults/${enc(d.vault)}/token`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${accountBearer}`, "content-type": "application/json" },
+    body: JSON.stringify({ scopes: [`vault:${d.vault}:read`, `vault:${d.vault}:write`, `vault:${d.vault}:admin`] }),
+  });
+  const j: any = await r.json().catch(() => ({}));
+  if (r.ok && typeof j.vault_token === "string") return j.vault_token;
+  refusedOrThrow(`POST /account/vaults/${d.vault}/token`, r.status);
+  return null;
+}
+
+/** Connect over MCP with a bearer token and return the listed tool names, or null if the door refuses it. */
+async function mcpListTools(url: string, bearer: string): Promise<string[] | null> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+  const { UnauthorizedError } = await import("@modelcontextprotocol/sdk/client/auth.js");
+  const client = new Client({ name: "parachute-door-probe", version: "0.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: { authorization: `Bearer ${bearer}` } },
+    fetch: safeFetch,
+  });
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    return listed.tools.map((t) => t.name);
+  } catch (e) {
+    // A refused credential (401 with no auth provider, or 403/404/405 on the POST) is "doesn't take it"; anything
+    // else is not an answer.
+    const code = (e as { code?: unknown }).code;
+    if (e instanceof UnauthorizedError || (typeof code === "number" && REFUSED.has(code))) return null;
+    throw new Error(`probe: MCP tools/list at ${url} failed: ${(e as Error).message}`);
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+/** One NIP-98 signed `tools/list` on the account MCP door (box key-only tools like `invite-to-vault` require it). */
+async function nip98ListTools(url: string, secretKey: string): Promise<string[] | null> {
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const r = await safeFetch(url, {
+    method: "POST",
+    headers: {
+      authorization: await nostrAuthorization(secretKey, url, "POST", body),
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body,
+  });
+  const text = await r.text();
+  if (r.status !== 200) {
+    refusedOrThrow(`NIP-98 tools/list at ${url}`, r.status);
+    return null;
+  }
+  const raw = text.trimStart().startsWith("{") ? text : (text.split("\n").find((l) => l.startsWith("data:")) ?? "data:{}").slice(5);
+  const json = JSON.parse(raw);
+  // An internal error is no answer; any other JSON-RPC error (unknown method, refused request) is the door saying no.
+  if (json?.error) {
+    if (json.error.code === -32603) throw new Error(`probe: NIP-98 tools/list at ${url} gave an internal error: ${text.slice(0, 200)}`);
+    return null;
+  }
+  if (!Array.isArray(json?.result?.tools)) throw new Error(`probe: NIP-98 tools/list at ${url} gave no tools: ${text.slice(0, 200)}`);
+  return json.result.tools.map((t: { name: string }) => t.name);
+}
+
+async function revokeProbeKey(d: Door, accountBearer: string, name: string): Promise<void> {
+  await safeFetch(`${d.issuer}/account/keys/${enc(name)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${accountBearer}` },
+  }).catch(() => {});
+}
+
+export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | boolean> = {
+  /** An admin's `tools/list` at the vault names `add-attachment`. */
+  "add-attachment": async (ctx) => {
+    const adminToken = await ctx.vaultAdminToken();
+    if (!adminToken) return false;
+    const tools = await mcpListTools(`${ctx.door.vaultOrigin}/vault/${enc(ctx.door.vault)}/mcp`, adminToken);
+    return !!tools?.includes("add-attachment");
+  },
+
+  /** `POST /account/keys` with a `vaults` map answers 201, and that key opens `/account/mcp`. */
+  "account-door-key": async (ctx) => (await ctx.multiVaultWriteTools()) !== null,
+
+  /** The plain account credential (`POST /account/token`) opens `/account/mcp`. */
+  "account-door-account-credential": async (ctx) => {
+    const tools = await mcpListTools(`${ctx.door.issuer}/account/mcp`, await ctx.accountBearer());
+    return tools !== null;
+  },
+
+  /** A write session's `tools/list` at the account door names `manage-types`. */
+  "account-manage-types": async (ctx) => {
+    const tools = await ctx.multiVaultWriteTools();
+    return !!tools?.includes("manage-types");
+  },
+
+  /** A key with only the export scope can be minted and `GET /api/export` takes it (with `?since=` so no stamp moves). */
+  "export-key": async (ctx) => {
+    const bearer = await ctx.accountBearer();
+    const name = `probe-exp-${randomBytes(4).toString("hex")}`;
+    const made = await safeFetch(`${ctx.door.issuer}/account/keys`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, vault: ctx.door.vault, can: "export" }),
+    });
+    const j: any = await made.json().catch(() => ({}));
+    if (made.status !== 201 || typeof j.token !== "string") {
+      refusedOrThrow("POST /account/keys {can: export}", made.status);
+      return false;
+    }
+    try {
+      // A door that takes `can: "export"` but mints something broader doesn't have the export-only key.
+      if (j.can !== "export") return false;
+      const r = await safeFetch(`${ctx.door.vaultOrigin}/vault/${enc(ctx.door.vault)}/api/export?since=2999-01-01T00:00:00Z`, {
+        headers: { authorization: `Bearer ${j.token}` },
+      });
+      await r.arrayBuffer().catch(() => {});
+      if (r.status === 200) return true;
+      refusedOrThrow("GET /api/export with an export key", r.status);
+      return false;
+    } finally {
+      await revokeProbeKey(ctx.door, bearer, name);
+    }
+  },
+
+  /** The account door lists `invite-to-vault` to the owner. */
+  "share-a-vault": async (ctx) => {
+    if (!ctx.door.ownerKey) return false;
+    const tools = await nip98ListTools(`${ctx.door.issuer}/account/mcp`, ctx.door.ownerKey);
+    return !!tools?.includes("invite-to-vault");
+  },
+
+  /** `POST /account/vaults/<v>/invites` is a route (not 404). */
+  "share-by-email": async (ctx) => {
+    const r = await safeFetch(`${ctx.door.issuer}/account/vaults/${enc(ctx.door.vault)}/invites`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${await ctx.accountBearer()}`, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    await r.arrayBuffer().catch(() => {});
+    // Served: it takes the request, or refuses the empty body as invalid. A 401/403 is a door refusing the route
+    // (a personal door before its gate), a 404/405/501 a door without it.
+    if (r.ok || r.status === 400 || r.status === 422) return true;
+    refusedOrThrow(`POST /account/vaults/${ctx.door.vault}/invites`, r.status);
+    return false;
+  },
+
+  /** `GET /account/pubkeys` with the account credential is a route. */
+  "sign-in-keys-on-the-account-door": async (ctx) => {
+    const r = await safeFetch(`${ctx.door.issuer}/account/pubkeys`, {
+      headers: { authorization: `Bearer ${await ctx.accountBearer()}` },
+    });
+    await r.arrayBuffer().catch(() => {});
+    if (r.ok) return true;
+    refusedOrThrow("GET /account/pubkeys", r.status);
+    return false;
+  },
+
+  /** Discovery names an authorization endpoint and the consent page renders for a signed-in browser session. */
+  "oauth-approval": async (ctx) => {
+    const d = ctx.door;
+    if (d.signIn.how !== "cookie") return false;
+    const disc = await safeFetch(`${d.issuer}/.well-known/oauth-authorization-server`);
+    if (!disc.ok) {
+      refusedOrThrow("GET /.well-known/oauth-authorization-server", disc.status);
+      return false;
+    }
+    const as: any = await disc.json();
+    if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
+    const reg = await safeFetch(as.registration_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: `Door probe ${randomBytes(3).toString("hex")}`,
+        redirect_uris: [PROBE_REDIRECT],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    if (reg.status !== 200 && reg.status !== 201) {
+      refusedOrThrow("POST to the registration endpoint", reg.status);
+      return false;
+    }
+    const regBody: any = await reg.json();
+    if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+    const verifier = randomBytes(32).toString("base64url");
+    const params = new URLSearchParams({
+      client_id: regBody.client_id,
+      redirect_uri: PROBE_REDIRECT,
+      response_type: "code",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      scope: `vault:${d.vault}:read`,
+      state: randomBytes(6).toString("hex"),
+      resource: `${d.vaultOrigin}/vault/${enc(d.vault)}/mcp`,
+    });
+    const auth = await safeFetch(`${as.authorization_endpoint}?${params}`, { headers: { cookie: d.signIn.cookie } });
+    if (auth.status >= 300 && auth.status < 400) {
+      // Straight back to the app with a code: already approved. `access_denied` is a refusal; any other error is no
+      // answer. A redirect anywhere else (a sign-in page) shows this session no consent screen.
+      const back = new URL(auth.headers.get("location") ?? "", as.authorization_endpoint);
+      if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) return false;
+      const error = back.searchParams.get("error");
+      if (error === "access_denied") return false;
+      if (error) throw new Error(`probe: the authorization endpoint sent the app back with error=${error}`);
+      return back.searchParams.has("code");
+    }
+    if (auth.status !== 200) {
+      refusedOrThrow("GET the authorization endpoint", auth.status);
+      return false;
+    }
+    const html = await auth.text();
+    return /name="__action"\s+value="consent"/.test(html);
+  },
+
+  /** The door file's `app` is not null. */
+  "app-links-no-web-app": (ctx) => ctx.door.app !== null,
+};
+
+/** Run every live probe once against `door` and return `{ [id]: true | false }`. */
+export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
+  const d = resolveCredentials(door);
+  let accountPromise: Promise<string> | null = null;
+  let adminPromise: Promise<string | null> | null = null;
+  let mvToolsPromise: Promise<string[] | null> | null = null;
+
+  const ctx: ProbeContext = {
+    door: d,
+    accountBearer: () => (accountPromise ??= fetchAccountBearer(d)),
+    vaultAdminToken: () => (adminPromise ??= ctx.accountBearer().then((b) => fetchVaultAdminToken(d, b))),
+    multiVaultWriteTools: () =>
+      (mvToolsPromise ??= (async () => {
+        const bearer = await ctx.accountBearer();
+        const name = `probe-mv-${randomBytes(4).toString("hex")}`;
+        const made = await safeFetch(`${d.issuer}/account/keys`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+          body: JSON.stringify({ name, vaults: { [d.vault]: "write" } }),
+        });
+        const j: any = await made.json().catch(() => ({}));
+        if (made.status !== 201 || typeof j.token !== "string") {
+          refusedOrThrow("POST /account/keys {vaults}", made.status);
+          return null;
+        }
+        try {
+          return await mcpListTools(`${d.issuer}/account/mcp`, j.token);
+        } finally {
+          await revokeProbeKey(d, bearer, name);
+        }
+      })()),
+  };
+
+  const out = {} as Record<ProbeId, boolean>;
+  for (const id of PROBE_IDS) {
+    out[id] = await PROBES[id](ctx);
+  }
+  return out;
+}

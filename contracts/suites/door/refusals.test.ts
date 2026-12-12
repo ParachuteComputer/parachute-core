@@ -113,10 +113,9 @@ describe("one way to refuse", () => {
   });
 
   // The box's 2026-07-28 door is its own code (mcp-modern.ts, SDK v2) beside the 2025 one, and it is the door Claude
-  // Code reaches for skills. It refuses as the 2025 door does, word for word. It comes with the Skills extension, so a
-  // door without that isn't asked here (Cloud's own 2026-07-28 handler serves it since parachute-cloud #449); the 2025
-  // test above holds every door. No fingerprints: the 2025 door's are the record, and this one must equal them.
-  test.skipIf(lacks("skills-extension"))("the vault door on a 2026-07-28 connection: the same refusals, the same words", async () => {
+  // Code reaches for skills. It refuses as the 2025 door does, word for word (Cloud's own 2026-07-28 handler serves it
+  // since parachute-cloud #449). No fingerprints: the 2025 door's are the record, and this one must equal them.
+  test("the vault door on a 2026-07-28 connection: the same refusals, the same words", async () => {
     const url = `${door().vaultOrigin}/vault/${door().vault}/mcp`;
     const w = await token("write");
     const c = await mcp("write");
@@ -147,9 +146,9 @@ describe("one way to refuse", () => {
     }
   });
 
-  // The account door with the account credential: a cloud-style door's account door doesn't take it for tools yet
-  // (deliberate.json multi-vault-door, as annotations.test.ts); its own refusals are held by its own tests there.
-  test.skipIf(lacks("multi-vault-door"))("the account door: an unknown tool and a vault's refusal through it", async () => {
+  // The account door with the account credential: a cloud-style door's account door doesn't take it for tools
+  // (deliberate.json account-door-account-credential, as annotations.test.ts); its own refusals are held by its own tests there.
+  test.skipIf(lacks("account-door-account-credential"))("the account door: an unknown tool and a vault's refusal through it", async () => {
     const url = `${door().issuer}/account/mcp`;
     const bearer = await accountToken();
     oneShape("account.unknown-tool", await call(url, bearer, "no-such-tool", {}), "unknown_tool");
