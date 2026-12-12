@@ -7,10 +7,10 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ## [Unreleased]
 
 ### Fixed (T-700 round 3)
-- `core/src/rest/notes.ts` PATCH and MCP `update-note`: an update that also adds/removes tags, types or links runs in
-  one serialized transaction (`withSkillsPrecondition(..., atomic)`); `store.updateNote`'s deferred `updated` dispatch
-  reads the note after commit. One event, final state (R3-P1-01/02). `src/subscriptions.ts` drops its macrotask wait
-  and second read.
+- `core/src/rest/notes.ts` PATCH and MCP `update-note`: the note's `updated` event is held while the update and its
+  tag/type/link writes run (`store.holdUpdated(ids, fn)`, per note, no transaction held), then fired once with the note
+  read after commit (R3-P1-01/02). `src/subscriptions.ts` drops its macrotask wait and second read. The transcription
+  and embedding workers skip a vault whose `vault.db` is missing or damaged instead of stopping at it.
 - `core/src/rest/notes.ts`: `tags`/`types` (lists of strings, or `{add, remove}` of them on PATCH) and `metadata` (a
   plain object) are checked on POST (each batch item) and PATCH: `400 invalid_request` with `field` (R3-P2-10..13).
 - `src/vault-store.ts`: `VaultDataUnreadableError` (`503 vault_data_unreadable`, `vault`, `file`, `hint`) for a

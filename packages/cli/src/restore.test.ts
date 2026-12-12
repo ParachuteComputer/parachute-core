@@ -41,15 +41,15 @@ function makeHome() {
   const base = join(root, `h${++seq}`);
   const home = join(base, ".parachute");
   mkdirSync(base, { recursive: true });
-  const made = core(home, ["vault", "create", "notes", "--no-mirror", "--json"]);
+  const made = core(home, ["vault", "create", "journal", "--no-mirror", "--json"]);
   expect(made.code, made.stderr).toBe(0);
   // A port of its own: the vault's import refuses while a server answers on the home's port (1940 may be a real box's).
   const cfg = join(home, "vault", "config.yaml");
   writeFileSync(cfg, `${readFileSync(cfg, "utf8").replace(/^port:.*\n?/m, "")}port: ${20000 + Math.floor(Math.random() * 20000)}\n`);
   expect(core(home, ["auth", "set-password", "--username", "owner", "--password", "pw-made-up-123456"]).code).toBe(0);
-  note(home, "notes", "n1", "first made-up note");
-  attach(home, "notes", "n1", "2026-12-01/photo.png", "made-up image bytes");
-  const mint = core(home, ["auth", "mint-token", "--scope", "vault:notes:read", "--ephemeral"]);
+  note(home, "journal", "n1", "first made-up note");
+  attach(home, "journal", "n1", "2026-12-01/photo.png", "made-up image bytes");
+  const mint = core(home, ["auth", "mint-token", "--scope", "vault:journal:read", "--ephemeral"]);
   expect(mint.code, mint.stderr).toBe(0);
   const token = mint.stdout.trim().split("\n").pop()!;
   const jti = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).jti as string;
@@ -73,7 +73,7 @@ describe("parachute backup verify", () => {
     expect(JSON.parse(ok.out)).toMatchObject({ ok: true, snapshot: h.snapshot, databases: 2, attachments: 1, problems: [] });
 
     // One byte of the vault's database, flipped in the middle of a page.
-    const dbPath = join(h.dir, "snapshots", h.snapshot, "home", "vault", "data", "notes", "vault.db");
+    const dbPath = join(h.dir, "snapshots", h.snapshot, "home", "vault", "data", "journal", "vault.db");
     const bytes = readFileSync(dbPath);
     const mid = Math.floor(bytes.length / 2);
     bytes[mid] = bytes[mid]! ^ 0xff;
@@ -83,18 +83,18 @@ describe("parachute backup verify", () => {
     expect(bad.code).toBe(1);
     const v = JSON.parse(bad.out);
     expect(v.ok).toBe(false);
-    expect(v.problems.map((p: { path: string }) => p.path)).toContain("vault/data/notes/vault.db");
+    expect(v.problems.map((p: { path: string }) => p.path)).toContain("vault/data/journal/vault.db");
 
     // A fresh backup, then its attachment copy tampered with, then removed.
     const h2 = makeHome();
     const snap = findSnapshot(h2.home, {}, h2.snapshot);
-    const file = join(h2.dir, "files", "notes", "2026-12-01", "photo.png");
+    const file = join(h2.dir, "files", "journal", "2026-12-01", "photo.png");
     writeFileSync(file, "other bytes");
-    expect(verifySnapshot(snap).problems).toEqual([{ path: "files/notes/2026-12-01/photo.png", problem: expect.stringContaining("sha256") }]);
+    expect(verifySnapshot(snap).problems).toEqual([{ path: "files/journal/2026-12-01/photo.png", problem: expect.stringContaining("sha256") }]);
     rmSync(file);
     const gone = run((o, e) => backupCommand(["verify"], h2.home, {}, o, e));
     expect(gone.code).toBe(1);
-    expect(gone.err).toContain("files/notes/2026-12-01/photo.png: missing");
+    expect(gone.err).toContain("files/journal/2026-12-01/photo.png: missing");
   }, 60_000);
 });
 
@@ -104,7 +104,7 @@ describe("parachute restore", () => {
     const r = run((o, e) => restoreCommand(["--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
     const l = JSON.parse(r.out);
-    expect(l.snapshots).toEqual([expect.objectContaining({ name: h.snapshot, vaults: ["notes"], attachments: 1, attachments_absent: 0, manifest_version: 2, complete: true })]);
+    expect(l.snapshots).toEqual([expect.objectContaining({ name: h.snapshot, vaults: ["journal"], attachments: 1, attachments_absent: 0, manifest_version: 2, complete: true })]);
     expect(l.snapshots[0].bytes).toBeGreaterThan(0);
   }, 60_000);
 
@@ -113,9 +113,9 @@ describe("parachute restore", () => {
     // After the snapshot: the token is revoked, a note is edited and one added, a vault file changed.
     const revoked = core(h.home, ["auth", "revoke-token", h.jti, "--break-glass"]);
     expect(revoked.code, revoked.stderr).toBe(0);
-    note(h.home, "notes", "n1", "edited after the snapshot");
-    note(h.home, "notes", "n2", "written after the snapshot");
-    writeFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "changed after");
+    note(h.home, "journal", "n1", "edited after the snapshot");
+    note(h.home, "journal", "n2", "written after the snapshot");
+    writeFileSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), "changed after");
 
     // Without --yes and no one to ask: refused, nothing changed.
     const asked = run((o, e) => restoreCommand([h.snapshot], h.home, {}, o, e, () => null));
@@ -147,18 +147,18 @@ describe("parachute restore", () => {
     expect((hub.query("SELECT username FROM users").all() as { username: string }[]).map((u) => u.username)).toContain("owner");
     hub.close();
     // The vault is the snapshot's: the edit and the new note are gone from it, and its file is the snapshot's.
-    const v = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    const v = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
     expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content).toBe("first made-up note");
     expect(v.query("SELECT 1 FROM notes WHERE id = 'n2'").get()).toBeNull();
     expect((v.query("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check).toBe("ok");
     v.close();
-    expect(readFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    expect(readFileSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
     // What was edited since is rescued, beside the home.
-    const rescued = JSON.parse(readFileSync(join(out.rescue_dir, "notes.json"), "utf8"));
+    const rescued = JSON.parse(readFileSync(join(out.rescue_dir, "journal.json"), "utf8"));
     expect(rescued.changed.map((n: { id: string; content: string }) => [n.id, n.content]).sort()).toEqual([["n1", "edited after the snapshot"], ["n2", "written after the snapshot"]]);
     expect(dirname(out.rescue_dir)).toBe(h.base);
     // The live home moved aside whole, never deleted; the restored home is 0700 and its files 0600.
-    expect(readFileSync(join(out.moved_aside, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("changed after");
+    expect(readFileSync(join(out.moved_aside, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("changed after");
     expect(existsSync(join(out.moved_aside, "hub.db"))).toBe(true);
     expect(statSync(h.home).mode & 0o777).toBe(0o700);
     expect(statSync(join(h.home, "hub.db")).mode & 0o777).toBe(0o600);
@@ -169,22 +169,22 @@ describe("parachute restore", () => {
     const h = makeHome();
     const old = join(h.base, "parachute-upgrade", "0.8-to-test");
     upgradeBackup(h.home, old, "0.8"); // the upgrade's own database backup: manifest without a version, no files/
-    note(h.home, "notes", "n3", "after the old backup");
+    note(h.home, "journal", "n3", "after the old backup");
     const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
     expect(r.out).toContain("Attachment files were not backed up in it");
-    const v = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    const v = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
     expect(v.query("SELECT 1 FROM notes WHERE id = 'n3'").get()).toBeNull();
     expect(v.query("SELECT 1 FROM notes WHERE id = 'n1'").get()).not.toBeNull();
     v.close();
-    expect(readFileSync(join(h.home, "vault", "data", "notes", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
-    expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.yaml"), "utf8")).toContain("name: notes");
+    expect(readFileSync(join(h.home, "vault", "data", "journal", "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
+    expect(readFileSync(join(h.home, "vault", "data", "journal", "vault.yaml"), "utf8")).toContain("name: journal");
     expect(existsSync(join(h.home, "vault", "config.yaml"))).toBe(true);
     // One vault from it too: its database under a new name, and it says the files weren't in the snapshot.
-    const one = run((o, e) => restoreCommand([old, "--vault", "notes", "--as", "notes-old"], h.home, {}, o, e));
+    const one = run((o, e) => restoreCommand([old, "--vault", "journal", "--as", "journal-old"], h.home, {}, o, e));
     expect(one.code, one.err).toBe(0);
     expect(one.out).toContain("were not backed up in it");
-    expect(readFileSync(join(h.home, "vault", "data", "notes-old", "vault.yaml"), "utf8")).toMatch(/^name: notes-old$/m);
+    expect(readFileSync(join(h.home, "vault", "data", "journal-old", "vault.yaml"), "utf8")).toMatch(/^name: journal-old$/m);
   }, 60_000);
 
   test("an older snapshot that skipped a database (unreadable then): the live one is kept, not lost", () => {
@@ -204,7 +204,7 @@ describe("parachute restore", () => {
   test("an older snapshot that skipped a vault in an older folder (vaults/<name>): the live one is carried whole", () => {
     const h = makeHome();
     mkdirSync(join(h.home, "vaults", "legacy"), { recursive: true });
-    const src = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
+    const src = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
     src.run("VACUUM INTO ?", [join(h.home, "vaults", "legacy", "vault.db")]);
     src.close();
     writeFileSync(join(h.home, "vaults", "legacy", "vault.yaml"), "name: legacy\n");
@@ -233,12 +233,12 @@ describe("parachute restore", () => {
   test("an older snapshot keeps a vault in another folder than the home now does: refused, nothing changed", () => {
     const h = makeHome();
     const old = join(h.base, "parachute-upgrade", "moved");
-    mkdirSync(join(old, "home", "vaults", "notes"), { recursive: true });
-    const src = new Database(join(h.home, "vault", "data", "notes", "vault.db"), { readonly: true });
-    src.run("VACUUM INTO ?", [join(old, "home", "vaults", "notes", "vault.db")]);
+    mkdirSync(join(old, "home", "vaults", "journal"), { recursive: true });
+    const src = new Database(join(h.home, "vault", "data", "journal", "vault.db"), { readonly: true });
+    src.run("VACUUM INTO ?", [join(old, "home", "vaults", "journal", "vault.db")]);
     src.close();
-    const hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(old, "home", "vaults", "notes", "vault.db"))).digest("hex");
-    writeFileSync(join(old, "manifest.json"), JSON.stringify({ from: "0.8", files: { "vaults/notes/vault.db": hash }, schemas: {} }));
+    const hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(old, "home", "vaults", "journal", "vault.db"))).digest("hex");
+    writeFileSync(join(old, "manifest.json"), JSON.stringify({ from: "0.8", files: { "vaults/journal/vault.db": hash }, schemas: {} }));
     const r = run((o, e) => restoreCommand([old, "--yes"], h.home, {}, o, e));
     expect(r.code).toBe(1);
     expect(r.err).toContain("two copies");
@@ -285,40 +285,40 @@ describe("parachute restore", () => {
     // (T-700 P1-3: before, verify passed it and only the restore refused it).
     delete manifest.files["../planted"];
     writeFileSync(join(h.dir, "snapshots", h.snapshot, "home", "x"), "payload");
-    manifest.files["vault/data/notes/../../../x"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
+    manifest.files["vault/data/journal/../../../x"] = new Bun.CryptoHasher("sha256").update("payload").digest("hex");
     writeFileSync(m, JSON.stringify(manifest));
     const v2 = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
     expect(v2.code).toBe(1);
-    expect(JSON.parse(v2.out).problems).toContainEqual({ path: "vault/data/notes/../../../x", problem: expect.stringContaining("leaves") });
-    const one = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-x"], h.home, {}, o, e));
+    expect(JSON.parse(v2.out).problems).toContainEqual({ path: "vault/data/journal/../../../x", problem: expect.stringContaining("leaves") });
+    const one = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-x"], h.home, {}, o, e));
     expect(one.code).toBe(1);
     expect(one.err).toContain("leaves");
     expect(existsSync(join(h.home, "x"))).toBe(false);
-    expect(existsSync(join(h.home, "vault", "data", "notes-x"))).toBe(false);
+    expect(existsSync(join(h.home, "vault", "data", "journal-x"))).toBe(false);
   }, 60_000);
 
   test("an attachment whose place would leave the vault's assets folder: verify refuses it, as restore does (T-700 P1-3)", () => {
     const h = makeHome();
     const m = join(h.dir, "snapshots", h.snapshot, "manifest.json");
     const manifest = JSON.parse(readFileSync(m, "utf8"));
-    const good = manifest.vaults.notes.attachments["2026-12-01/photo.png"];
-    manifest.vaults.notes.attachments["../../../../escaped.png"] = good; // its copy in files/ is real and checks out
+    const good = manifest.vaults.journal.attachments["2026-12-01/photo.png"];
+    manifest.vaults.journal.attachments["../../../../escaped.png"] = good; // its copy in files/ is real and checks out
     writeFileSync(m, JSON.stringify(manifest));
     const v = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
     expect(v.code).toBe(1);
-    expect(JSON.parse(v.out).problems).toContainEqual({ path: "notes/../../../../escaped.png", problem: expect.stringContaining("leaves the vault's assets folder") });
-    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-y"], h.home, {}, o, e));
+    expect(JSON.parse(v.out).problems).toContainEqual({ path: "journal/../../../../escaped.png", problem: expect.stringContaining("leaves the vault's assets folder") });
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-y"], h.home, {}, o, e));
     expect(r.code).toBe(1);
-    expect(existsSync(join(h.home, "vault", "data", "notes-y"))).toBe(false);
+    expect(existsSync(join(h.home, "vault", "data", "journal-y"))).toBe(false);
     // A backslash is an ordinary character in a file name: a place holding one is no fault.
-    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
-    manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"] = good;
+    delete manifest.vaults.journal.attachments["../../../../escaped.png"];
+    manifest.vaults.journal.attachments["2026-12-01/back\\slash.png"] = good;
     writeFileSync(m, JSON.stringify(manifest));
     const bs = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
     expect(bs.code, bs.out).toBe(0);
-    delete manifest.vaults.notes.attachments["2026-12-01/back\\slash.png"];
+    delete manifest.vaults.journal.attachments["2026-12-01/back\\slash.png"];
     // A vault named by a path, in the vaults block: refused too.
-    delete manifest.vaults.notes.attachments["../../../../escaped.png"];
+    delete manifest.vaults.journal.attachments["../../../../escaped.png"];
     manifest.vaults[".."] = { attachments: {}, released: 0, missing: [] };
     writeFileSync(m, JSON.stringify(manifest));
     const n = run((o, e) => backupCommand(["verify", h.snapshot, "--json"], h.home, {}, o, e));
@@ -328,7 +328,7 @@ describe("parachute restore", () => {
 
   test("vault.yaml under a new name: the text kept but the name and api_keys; checked by the vault's own reader", () => {
     const yaml = [
-      "name: notes",
+      "name: journal",
       "description: >", // folded: the vault doesn't model it, so it is kept as written
       "  hello",
       'created_at: "2026-12-01T00:00:00.000Z"',
@@ -348,8 +348,8 @@ describe("parachute restore", () => {
       '"quoted": 1',
       "",
     ].join("\n");
-    const out = renamedVaultYaml(yaml, "notes-back");
-    expect(out).toBe('name: notes-back\ndescription: >\n  hello\ncreated_at: "2026-12-01T00:00:00.000Z"\n# a comment\nprivate_tags:\n  - secret\nfuture_setting: on\n"quoted": 1\n');
+    const out = renamedVaultYaml(yaml, "journal-back");
+    expect(out).toBe('name: journal-back\ndescription: >\n  hello\ncreated_at: "2026-12-01T00:00:00.000Z"\n# a comment\nprivate_tags:\n  - secret\nfuture_setting: on\n"quoted": 1\n');
     // A flow list is no key to the vault (it reads `- id:` blocks only); it goes all the same.
     expect(renamedVaultYaml("name: a\ncreated_at: \"t\"\napi_keys: [{id: k1, key_hash: h}]\nother: 1\n", "b")).toBe("name: b\ncreated_at: \"t\"\nother: 1\n");
     // A key block the vault would read outside api_keys: refused, never written into the copy.
@@ -389,24 +389,24 @@ describe("parachute restore", () => {
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
     const h = makeHome();
-    note(h.home, "notes", "n1", "live edit, kept");
-    const liveDb = readFileSync(join(h.home, "vault", "data", "notes", "vault.db"));
-    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-back", "--json"], h.home, {}, o, e));
+    note(h.home, "journal", "n1", "live edit, kept");
+    const liveDb = readFileSync(join(h.home, "vault", "data", "journal", "vault.db"));
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
-    expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "notes", as: "notes-back", attachments: { restored: 1 } });
-    const back = join(h.home, "vault", "data", "notes-back");
+    expect(JSON.parse(r.out)).toMatchObject({ restored: true, vault: "journal", as: "journal-back", attachments: { restored: 1 } });
+    const back = join(h.home, "vault", "data", "journal-back");
     const v = new Database(join(back, "vault.db"), { readonly: true });
     expect((v.query("SELECT content FROM notes WHERE id = 'n1'").get() as { content: string }).content).toBe("first made-up note");
     v.close();
     expect(readFileSync(join(back, "assets", "2026-12-01", "photo.png"), "utf8")).toBe("made-up image bytes");
-    expect(readFileSync(join(back, "vault.yaml"), "utf8")).toMatch(/^name: notes-back$/m);
-    expect(readFileSync(join(h.home, "vault", "data", "notes", "vault.db")).equals(liveDb)).toBe(true);
+    expect(readFileSync(join(back, "vault.yaml"), "utf8")).toMatch(/^name: journal-back$/m);
+    expect(readFileSync(join(h.home, "vault", "data", "journal", "vault.db")).equals(liveDb)).toBe(true);
     // Registered as `vault create` registers one: the hub routes /vault/<name> by services.json.
-    expect(readFileSync(join(h.home, "services.json"), "utf8")).toContain("/vault/notes-back");
+    expect(readFileSync(join(h.home, "services.json"), "utf8")).toContain("/vault/journal-back");
     // The vault's own program lists it.
-    expect(core(h.home, ["vault", "list"]).stdout).toContain("notes-back");
+    expect(core(h.home, ["vault", "list"]).stdout).toContain("journal-back");
 
-    const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "notes", "--as", "notes-back"], h.home, {}, o, e));
+    const again = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back"], h.home, {}, o, e));
     expect(again.code).toBe(1);
     expect(again.err).toContain("already exists");
     const none = run((o, e) => restoreCommand([h.snapshot, "--vault", "nope", "--as", "other"], h.home, {}, o, e));
@@ -418,8 +418,8 @@ describe("parachute restore", () => {
   test("a portable export (a tar) into a new vault, with the import's report", () => {
     const h = makeHome();
     // `vault export` writes a folder; the door's download is the same folder as a tar (pax headers for long names).
-    const folder = join(h.base, "notes-export");
-    const f = core(h.home, ["vault", "export", folder, "--vault", "notes"]);
+    const folder = join(h.base, "journal-export");
+    const f = core(h.home, ["vault", "export", folder, "--vault", "journal"]);
     expect(f.code, f.stderr).toBe(0);
     const tar = join(h.base, "notes.tar");
     expect(Bun.spawnSync(["tar", "--format=pax", "-cf", tar, "-C", folder, "."]).exitCode).toBe(0);

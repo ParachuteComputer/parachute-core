@@ -62,7 +62,7 @@ beforeEach(() => {
   const manifestPath = join(dir, "services.json");
   // `ch-3ff68a58` is the name `defaultChannelVaultName(CHANNEL)` proposes; it
   // is installed here so the default-name path has something to bind to.
-  writeFileSync(manifestPath, manifestWithVaults("existing", "ch-3ff68a58"));
+  writeFileSync(manifestPath, manifestWithVaults("existing", "ch-3ff68a58", "notes"));
   h = {
     db: openHubDb(hubDbPath(dir)),
     dir,
@@ -276,6 +276,16 @@ describe("POST /api/channel-vaults — attach", () => {
     expect(((await res.json()) as { error: string }).error).toBe("vault_not_found");
     // Fail-closed: no binding pointing at a name that resolves to nothing.
     expect(getChannelVault(h.db, RELAY, CHANNEL)).toBeNull();
+  });
+
+  test("an installed vault made before Cloud's names were reserved (`notes`) still binds (R3-P2-09)", async () => {
+    const bearer = await bearerWith([HOST_ADMIN_SCOPE]);
+    const res = await handleAttachChannelVault(
+      jsonReq("/api/channel-vaults", bearer, "POST", { relay: RELAY, channel: CHANNEL, vault: "notes" }),
+      deps(),
+    );
+    expect(res.status).toBe(201);
+    expect(getChannelVault(h.db, RELAY, CHANNEL)?.vault).toBe("notes");
   });
 
   test("the relay is stored lower-cased and scheme-free", async () => {

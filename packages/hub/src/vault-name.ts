@@ -62,6 +62,8 @@ const VAULT_NAME_MAX_LEN = 32;
  * DELETE /vaults/<name> deliberately does NOT consult this set — a squatted
  * reserved-name vault (created before the reservation) must be removable.
  */
+export const ROUTE_RESERVED_VAULT_NAMES: ReadonlySet<string> = new Set(["list", "new", "assets", "admin"]);
+
 /**
  * Portability (R3-P2-09): Cloud (parachute-cloud `workers/identity/src/vaults.ts`) refuses these names at creation,
  * so Box refuses them too: a vault made here keeps its name when it moves to Cloud. Box adds its own route names
@@ -85,11 +87,23 @@ export const RESERVED_VAULT_NAMES: ReadonlySet<string> = new Set([
 export type VaultNameValidation = { ok: true; name: string } | { ok: false; error: string };
 
 /**
- * Validate a vault name against vault's strict contract. Trims
- * surrounding whitespace before checking. Returns the trimmed name on
- * success so callers don't double-trim.
+ * For a name that refers to a vault that may already exist (binding a channel, an agent connection): the same rule,
+ * but of the reserved names only the route names Box itself shadows. Cloud's names (R3-P2-09) bind creation only, so
+ * a vault made under one before they were reserved keeps working everywhere.
+ */
+export function validateExistingVaultName(raw: string): VaultNameValidation {
+  return checkVaultName(raw, ROUTE_RESERVED_VAULT_NAMES);
+}
+
+/**
+ * Validate a vault name for a new vault against vault's strict contract (every reserved name). Trims surrounding
+ * whitespace before checking. Returns the trimmed name on success so callers don't double-trim.
  */
 export function validateVaultName(raw: string): VaultNameValidation {
+  return checkVaultName(raw, RESERVED_VAULT_NAMES);
+}
+
+function checkVaultName(raw: string, reserved: ReadonlySet<string>): VaultNameValidation {
   const name = raw.trim();
   if (!name) {
     return { ok: false, error: "vault name cannot be empty." };
@@ -106,7 +120,7 @@ export function validateVaultName(raw: string): VaultNameValidation {
       error: "vault names must be lowercase alphanumeric with hyphens or underscores.",
     };
   }
-  if (RESERVED_VAULT_NAMES.has(name)) {
+  if (reserved.has(name)) {
     return { ok: false, error: `"${name}" is a reserved vault name.` };
   }
   return { ok: true, name };

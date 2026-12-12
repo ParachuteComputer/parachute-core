@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_VAULT_NAME, RESERVED_VAULT_NAMES, validateVaultName } from "../vault-name.ts";
+import { DEFAULT_VAULT_NAME, RESERVED_VAULT_NAMES, validateExistingVaultName, validateVaultName } from "../vault-name.ts";
 
 describe("validateVaultName", () => {
   test("accepts lowercase alphanumeric + hyphens/underscores", () => {
@@ -84,6 +84,13 @@ describe("validateVaultName", () => {
   test("RESERVED_VAULT_NAMES carries Box's four route names and Cloud's names, `notes` among them (R3-P2-09)", () => {
     for (const n of ["admin", "assets", "list", "new", "notes", "api", "account", "oauth"]) expect(RESERVED_VAULT_NAMES.has(n)).toBe(true);
     expect(validateVaultName("notes").ok).toBe(false);
+  });
+
+  test("an existing vault under one of Cloud's names still validates for binding and connecting; Box's route names don't", () => {
+    expect(validateExistingVaultName("notes")).toEqual({ ok: true, name: "notes" });
+    expect(validateExistingVaultName("admin").ok).toBe(false);
+    expect(validateExistingVaultName("Not Valid").ok).toBe(false);
+    expect(validateExistingVaultName("u").ok).toBe(false); // too short, whatever the list says
   });
 
   test("DEFAULT_VAULT_NAME is 'default'", () => {

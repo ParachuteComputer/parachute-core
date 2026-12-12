@@ -11,8 +11,9 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 ### Fixed (T-700 round 3)
 - `POST /account/vaults/<v>/token` with `scoped_tags` in the body: `400 scoped_tags_unsupported` (was a whole-vault
   token) (R3-P2-04).
-- `RESERVED_VAULT_NAMES` adds Cloud's reserved names (`notes` among them); `POST /vaults/<old>/rename` checks the old
-  name's characters only, so a vault under a newly reserved name can be renamed away (R3-P2-09).
+- `RESERVED_VAULT_NAMES` adds Cloud's reserved names (`notes` among them) for creation. Paths that name an existing
+  vault check only Box's route names (`ROUTE_RESERVED_VAULT_NAMES`, `validateExistingVaultName`): channel binding and
+  agent connections; `POST /vaults/<old>/rename` checks the old name's characters only (R3-P2-09).
 - `parachute status` runs doctor's read-only database check and prints `DAMAGED` (exit 1) for a damaged `vault.db` or
   `hub.db` (R3-P2-14).
 

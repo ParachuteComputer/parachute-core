@@ -201,6 +201,14 @@ function loadTriggersFor(vaultName: string): number {
 }
 
 /** What start-up did for each vault, for one that appeared while the server runs. Failures are logged, never thrown. */
+/**
+ * The vaults background work may open: not one whose vault.db is missing (T-700 P0-1) or damaged (R3-P1-15). A worker
+ * that met such a vault mid-loop threw out of its whole tick, and the vaults listed after it waited forever.
+ */
+function servableVaults(): string[] {
+  return listVaults().filter((n) => !vaultDataMissing(n) && vaultUnreadable(n) === null);
+}
+
 async function bootNewVault(name: string, startMirror: (name: string) => void, stillHere: () => boolean): Promise<void> {
   try {
     console.log(`[vaults] "${name}" is new: setting it up (no restart)`);
@@ -351,7 +359,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       console.warn("[transcribe] TRANSCRIPTION_CLEANUP_URL is not an http(s) URL; transcript cleanup stays off");
     }
     const commonWorkerOpts = {
-      vaultList: () => listVaults(),
+      vaultList: () => servableVaults(),
       getStore: (name: string) => getVaultStore(name),
       resolveAssetsDir: (vault: string) => assetsDir(vault),
       getAudioRetention: (vault: string) => readVaultConfig(vault)?.audio_retention ?? "keep",
@@ -653,7 +661,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // backfill for pre-existing notes.
     embeddingWorker = new EmbeddingWorker({
       provider: getSharedEmbeddingProvider(),
-      vaultList: () => listVaults(),
+      vaultList: () => servableVaults(),
       getStore: (name: string) => getVaultStore(name),
     });
     undo.push(registerEmbeddingHook(defaultHookRegistry, embeddingWorker, (store) => getVaultNameForStore(store as never)));
@@ -872,8 +880,13 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           if (id !== null && dataMissing.delete(name)) void bootNewVault(name, startMirrorFor, () => known.has(name));
           // Its vault.db damaged at boot and repaired in place since (the file changed): set it up as boot would have.
           if (unreadableAtBoot.has(name) && vaultUnreadable(name) === null) {
-            unreadableAtBoot.delete(name);
-            void bootNewVault(name, startMirrorFor, () => known.has(name));
+            // Opened now: still damaged, it is marked again (and stays here for the next change); else set it up.
+            let readable = true;
+            try { getVaultStore(name); } catch (err) { if (err instanceof VaultDataUnreadableError) readable = false; }
+            if (readable) {
+              unreadableAtBoot.delete(name);
+              void bootNewVault(name, startMirrorFor, () => known.has(name));
+            }
           }
           continue;
         }

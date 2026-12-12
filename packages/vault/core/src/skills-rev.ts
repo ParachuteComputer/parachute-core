@@ -498,14 +498,8 @@ export async function withSkillsPrecondition<T>(
   ifSkillsRev: string | undefined,
   touchesSkill: boolean,
   fn: () => Promise<T>,
-  /** The write is several store calls that must land together (a PATCH's update + tag/untag + links): one serialized
-   *  transaction even when no skill is touched, so its single `updated` event fires after all of them (R3-P1-01/02). */
-  atomic = false,
 ): Promise<{ result: T; skills_rev_after?: string }> {
-  if (ifSkillsRev === undefined && !touchesSkill) {
-    if (!atomic) return { result: await fn() };
-    return { result: await withSerializedAsyncTxn(db, fn) };
-  }
+  if (ifSkillsRev === undefined && !touchesSkill) return { result: await fn() };
   return withSerializedAsyncTxn(db, async () => {
     if (ifSkillsRev !== undefined) assertSkillsPrecondition(db, ifSkillsRev);
     const result = await fn();

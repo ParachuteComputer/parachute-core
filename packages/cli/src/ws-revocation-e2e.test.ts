@@ -4,7 +4,7 @@
  *
  *   1. Real `parachute serve --embedded` (real hub + real separate-process
  *      vault on random loopback ports):
- *      - P1-6: `GET /vault/demo/api/subscribe?snapshot=bogus` with
+ *      - P1-6: `GET /vault/garden/api/subscribe?snapshot=bogus` with
  *        `Upgrade: websocket` through the hub returns HTTP `400` with
  *        `error_type: "invalid_query"` and `field: "snapshot"` (never `101` +
  *        `1011`).
@@ -215,7 +215,7 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
 
     const r1 = cli(home, ["user", "password", "--username", "alice", "--password", TEST_PASSWORD], env);
     expect(r1.code, r1.stderr).toBe(0);
-    const r2 = cli(home, ["vault", "new", "demo", "--no-mirror"], { ...env, PORT: String(vaultPort) });
+    const r2 = cli(home, ["vault", "new", "garden", "--no-mirror"], { ...env, PORT: String(vaultPort) });
     expect(r2.code, r2.stderr).toBe(0);
     await Bun.write(
       join(home, "services.json"),
@@ -225,7 +225,7 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
             {
               name: "parachute-vault",
               port: vaultPort,
-              paths: ["/vault/demo", "/vault/admin", "/.well-known/oauth-protected-resource"],
+              paths: ["/vault/garden", "/vault/admin", "/.well-known/oauth-protected-resource"],
               health: "/health",
               version: "0.9.1",
               websocket: true,
@@ -277,7 +277,7 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
       await waitForHealth(`${issuer}/api/ready`);
 
       // --- P1-6: refused WS upgrade passes through vault's 400 invalid_query ---
-      const r400 = await rawUpgrade(hubPort, "/vault/demo/api/subscribe?snapshot=bogus");
+      const r400 = await rawUpgrade(hubPort, "/vault/garden/api/subscribe?snapshot=bogus");
       expect(r400.upgraded).toBe(false);
       expect(r400.status).toBe(400);
       const errBody = JSON.parse(r400.body) as Record<string, unknown>;
@@ -286,12 +286,12 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
 
       const operatorToken = readFileSync(join(home, "operator.token"), "utf8").trim();
       const mintKey = (name: string, can: "read" | "write" = "read") => {
-        const r = cli(home, ["keys", "new", name, "--vault", "demo", "--can", can, "--json"], env);
+        const r = cli(home, ["keys", "new", name, "--vault", "garden", "--can", can, "--json"], env);
         expect(r.code, r.stderr).toBe(0);
         return JSON.parse(r.stdout) as { token: string; jti: string };
       };
       const writeNote = async (writerToken: string, content: string) => {
-        const res = await fetch(`${issuer}/vault/demo/api/notes`, {
+        const res = await fetch(`${issuer}/vault/garden/api/notes`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${writerToken}`,
@@ -306,7 +306,7 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
 
       // --- P1-7 (HTTP revoke): connect WS → POST /api/auth/revoke-token → immediate write ---
       const readerHttp = mintKey("reader-http", "read");
-      const sub1 = await openSub(`ws://127.0.0.1:${hubPort}/vault/demo/api/subscribe?tag=watch`, readerHttp.token);
+      const sub1 = await openSub(`ws://127.0.0.1:${hubPort}/vault/garden/api/subscribe?tag=watch`, readerHttp.token);
       await writeNote(writer.token, "before-http-revoke");
       await sub1.waitFor((f) => f.type === "upsert" && f.note?.content === "before-http-revoke", "pre-revoke note");
 
@@ -333,7 +333,7 @@ describe("P1-6 + P1-7 end-to-end through real `parachute serve --embedded`", () 
 
       // --- P1-7 (CLI revoke): connect WS → `parachute keys revoke` → immediate write ---
       const readerCli = mintKey("reader-cli", "read");
-      const sub2 = await openSub(`ws://127.0.0.1:${hubPort}/vault/demo/api/subscribe?tag=watch`, readerCli.token);
+      const sub2 = await openSub(`ws://127.0.0.1:${hubPort}/vault/garden/api/subscribe?tag=watch`, readerCli.token);
       await writeNote(writer.token, "before-cli-revoke");
       await sub2.waitFor((f) => f.type === "upsert" && f.note?.content === "before-cli-revoke", "pre-cli-revoke note");
 

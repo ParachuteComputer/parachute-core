@@ -17,14 +17,15 @@ the wire-level detail.
   the rescue folder) and goes on; the damaged file stays in the home moved aside.
 - **A PATCH that takes a record out of a live socket's scope sends `remove`.** Changing the body and dropping the
   watched tag (or retyping a record out of a typed key's types) in one PATCH sent an `upsert` carrying the new body
-  and the half-applied tags, and never `remove`. A PATCH (and MCP `update-note`) now lands as one transaction and
-  fires one event after it.
+  and the half-applied tags, and never `remove`. A PATCH (and MCP `update-note`) now fires one event, after its last
+  write, with the record as it then stands.
 - **Wrong-shaped writes are 400s.** `tags`/`types` that aren't lists of names (`"a,b"`) and `fields`/`metadata` that
   aren't an object (`"amount=3"`, `[1,2]`) were stored or reached a 500.
 - **`POST /account/vaults/<v>/token` refuses `scoped_tags`** with `400 scoped_tags_unsupported` instead of minting a
   whole-vault token; use a typed key.
 - **Vault names Cloud reserves are reserved here too** (`notes`, `api`, `account`, `test`, …), so a vault keeps its name
-  when it moves. Existing vaults under such a name keep working and can be renamed.
+  when it moves. Only new vaults are refused: an existing vault under such a name keeps working, binds to a channel,
+  connects an agent, and can be renamed.
 - **A voice memo whose long recording failed part-way keeps the words it got** in its body, with a note that they stop
   short; a retry replaces them whole. A transcript write-back that names no engine records `external`.
 

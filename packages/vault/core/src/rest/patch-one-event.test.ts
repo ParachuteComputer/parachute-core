@@ -115,4 +115,18 @@ describe("a PATCH that leaves a subscriber's scope fires one event, after it all
     expect(seen).toEqual([{ tags: ["beta"], content: "the new words", dbTags: ["beta"] }]);
     expect(watcher.frames.map((f) => f.type)).toEqual(["remove"]);
   });
+
+  test("the hold is per note: another note's update during it is announced at once; the held note gets one event, final", async () => {
+    const a = await store.createNote("a", { tags: ["alpha"], skillAuthority: "caller-may" });
+    const b = await store.createNote("b", { skillAuthority: "caller-may" });
+    const order: string[] = [];
+    store.hooks.onNote({ name: "test:order", event: "updated", when: (n) => (order.push((n as Note).content), false) });
+    await store.holdUpdated([a.id], async () => {
+      await store.updateNote(a.id, { content: "a1", skillAuthority: "caller-may" });
+      await store.updateNote(b.id, { content: "b1", skillAuthority: "caller-may" });
+      expect(order).toEqual(["b1"]); // b at once; a waits
+      await store.updateNote(a.id, { content: "a2", skillAuthority: "caller-may" });
+    });
+    expect(order).toEqual(["b1", "a2"]); // a once, final
+  });
 });

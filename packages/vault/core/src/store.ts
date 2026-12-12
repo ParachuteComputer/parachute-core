@@ -161,6 +161,14 @@ function setsEqual(a: Set<string>, b: Set<string>): boolean {
 /** Notes per checkpoint in {@link BunSqliteStore.syncAllWikilinks}. */
 export const SYNC_ALL_WIKILINKS_CHECKPOINT = 200;
 
+/**
+ * {@link BunSqliteStore.holdUpdated} for code that holds a `Store`: a store without it (a test double) runs `fn` as is.
+ */
+export function holdUpdated<T>(store: Store, ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+  const s = store as Store & { holdUpdated?: BunSqliteStore["holdUpdated"] };
+  return typeof s.holdUpdated === "function" ? s.holdUpdated(ids, fn) : fn();
+}
+
 export class BunSqliteStore implements Store {
   public readonly hooks: HookRegistry;
   private readonly historyPolicy: HistoryPolicy;
@@ -916,6 +924,54 @@ export class BunSqliteStore implements Store {
     return noteOps.getNotes(this.db, ids);
   }
 
+  /** Notes whose `updated` event waits (R3-P1-01/02): id → how many holds are open on it. */
+  private readonly updatedHolds = new Map<string, number>();
+  /** Held notes that were updated meanwhile: each gets one event when its last hold ends. */
+  private readonly updatedPending = new Set<string>();
+
+  /** Fire `updated` for a note, read as committed now; or note it for later while a hold is open on it. */
+  private dispatchUpdated(id: string, fallback: Note): void {
+    if (this.updatedHolds.has(id)) {
+      this.updatedPending.add(id);
+      return;
+    }
+    this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? fallback, this);
+  }
+
+  /**
+   * Run `fn` (several writes to these notes: an update, then tag/type add and remove, links) with their `updated`
+   * events held, then fire one per note that changed, with the note as it then stands (R3-P1-01/02). No transaction is
+   * held, so nothing another request writes meanwhile is tied to this one; only these notes' events wait. If `fn`
+   * fails part-way, what it committed is still announced.
+   */
+  async holdUpdated<T>(ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+    const held = [...new Set(ids)];
+    for (const id of held) this.updatedHolds.set(id, (this.updatedHolds.get(id) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const release: string[] = [];
+      for (const id of held) {
+        const n = (this.updatedHolds.get(id) ?? 1) - 1;
+        if (n > 0) {
+          this.updatedHolds.set(id, n);
+        } else {
+          this.updatedHolds.delete(id);
+          if (this.updatedPending.delete(id)) release.push(id);
+        }
+      }
+      // Inside an outer transaction, after it commits (and never if it rolls back), like every other event.
+      if (release.length) {
+        afterCommit(this.db, () => {
+          for (const id of release) {
+            const fresh = noteOps.getNote(this.db, id);
+            if (fresh) this.hooks.dispatch("updated", fresh, this);
+          }
+        });
+      }
+    }
+  }
+
   async updateNote(
     id: string,
     updates: {
@@ -1106,12 +1162,12 @@ export class BunSqliteStore implements Store {
       // Read after commit (R3-P1-01/02): a REST PATCH or MCP update-note runs this update, then its tag/type
       // add/remove, inside one transaction; the event must carry the note as it stands once all of them landed,
       // never the half-applied row this update returned.
-      this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? note, this);
+      this.dispatchUpdated(id, note);
       for (const otherId of rewritten) {
         if (otherId === id) continue;
         // Read after commit: a note both cascades touched dispatches once, final state.
         const other = noteOps.getNote(this.db, otherId);
-        if (other) this.hooks.dispatch("updated", other, this);
+        if (other) this.dispatchUpdated(otherId, other);
       }
     });
 

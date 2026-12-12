@@ -62,6 +62,7 @@ import {
   validateBuiltinRecord,
 } from "./builtin-types.js";
 import type { BuiltinWriteStanding } from "./store.js";
+import { holdUpdated } from "./store.js";
 import {
   expandContent,
   DEFAULT_EXPAND_DEPTH,
@@ -3180,11 +3181,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         // checks the precondition and computes skills_rev_after before it commits. Decided before the write runs.
         const skillTypesBeforeUpdate = skillTypeNames(db);
         let touchedSkill = ifSkillsRev !== undefined;
+        const heldIds: string[] = [];
         for (const item of items) {
           const ref = item?.id as string | undefined;
           if (typeof ref === "string") {
             try {
               const existing = resolveNote(db, ref, resolveVisibility);
+              if (existing) heldIds.push(existing.id);
               if (existing && isSkillTags(existing.tags, skillTypesBeforeUpdate)) touchedSkill = true;
             } catch { /* runBatch reports an ambiguous or missing reference */ }
           }
@@ -3201,10 +3204,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           await runBatch();
           if (touchedSkill && !hideSkills) skillsRevAfter = computeSkillsRev(db);
         };
-        // An item that changes tags/types or links is several store writes (update, then tag, untag, links): run them
-        // as one transaction so the single `updated` event fires once all landed (R3-P1-01/02), never between.
-        const multiStep = items.some((i: any) => i?.tags?.add?.length || i?.tags?.remove?.length || (Array.isArray(i?.tags) && i.tags.length) || i?.links !== undefined);
-        await (touchedSkill || multiStep ? withSerializedAsyncTxn(db, runUpdateAll) : batched ? transactionAsync(db, runUpdateAll) : runUpdateAll());
+        // An item that changes tags/types or links is several store writes (update, then tag, untag, links): its
+        // `updated` event waits for the last and fires once with the final note (R3-P1-01/02, store.holdUpdated).
+        await holdUpdated(store, heldIds, () => (touchedSkill ? withSerializedAsyncTxn(db, runUpdateAll) : batched ? transactionAsync(db, runUpdateAll) : runUpdateAll()));
 
         // Response shape: full Note (back-compat default) or lean NoteIndex
         // (#285 friction point 2.response — opt-out for callers making

@@ -9,6 +9,7 @@
  */
 
 import type { Note, Store } from "../types.js";
+import { holdUpdated } from "../store.js";
 import { BuiltinRecordError, BuiltinTypeLockedError, reshape } from "../builtin-types.js";
 import { applyContentRange } from "../content-range.js";
 import { expandContent } from "../expand.js";
@@ -3181,7 +3182,11 @@ async function handleNotesInner(
         isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.remove, skillTypesBeforePatch);
       refuseNotificationSideChanges(note, { tags: body.tags, links: body.links });
-      const { result: linkWarnings, skills_rev_after: patchRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
+      // R3-P1-01/02: the update, its tag/type changes and its links are several store writes; the `updated` event
+      // waits for the last of them and fires once, carrying the note as it then stands (store.holdUpdated). Without
+      // this a subscriber heard the new body with the old tags and, when a watched tag or type was removed, never
+      // a `remove`.
+      const { result: linkWarnings, skills_rev_after: patchRevAfter } = await holdUpdated(store, [note.id], () => withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
         if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
           // Write-attribution (vault#298) — REST update. Stamp the most-recent-
           // write columns on the same UPDATE that bumps updated_at. `updates`
@@ -3223,7 +3228,7 @@ async function handleNotesInner(
           }
         }
         return warnings;
-      }, hasTagMutation || hasLinkMutation);
+      }));
 
       // Response shape: full Note (back-compat default) or lean NoteIndex
       // (vault#285 friction point 2.response — opt-out for callers making
