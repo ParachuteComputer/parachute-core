@@ -33,9 +33,8 @@ export interface FaithfulnessResult {
 /**
  * Pure spoken-hesitation fillers that cleanup is allowed to remove (never add).
  *
- * Deliberately excludes words that also function as content words: `mm` (millimetres), `er` (German "he"), and (e.g.
- * `"like"`, `"so"`, `"well"`, `"right"`, `"actually"`, `"just"`, `"you know"`)
- * so the guard never silently accepts content deletion.
+ * Deliberately excludes words that are also content words, so the guard never accepts a lost word: `mm`
+ * (millimetres), `er` (German "he"), `like`, `so`, `well`, `right`, `actually`, `just`, `you know`.
  */
 export const ALLOWED_FILLER_WORDS: ReadonlySet<string> = new Set([
   "um",
@@ -54,6 +53,7 @@ export const ALLOWED_FILLER_WORDS: ReadonlySet<string> = new Set([
   "hm",
   "hmm",
   "hmmm",
+  "mmm",
 ]);
 
 /**
@@ -281,28 +281,30 @@ function rawContext(text: string): RawToken[] {
     out.push({
       before: s.slice(0, start).replace(/[ \t]+$/, "").slice(-1),
       after: s.slice(end).replace(/^[ \t]+/, "").slice(0, 1),
-      hyphened: s[start - 1] === "-" || s[end] === "-",
+      // A hyphen joining it to another word (`uh-huh`), not a trailing stutter (`uh- we`).
+      hyphened: (s[start - 1] === "-" && /[\p{L}\p{N}]/u.test(s[start - 2] ?? "")) ||
+        (s[end] === "-" && /[\p{L}\p{N}]/u.test(s[end + 1] ?? "")),
     });
   }
   return out;
 }
 
 /**
- * A filler may go unless dropping it would change what is said: next to a number (`um 5 Uhr`, `5 uh`, a unit), half
- * of a hyphened word (`uh-huh`, `uh-oh`), or a word in another language not set off by punctuation (German `um`).
+ * A filler may go unless dropping it would change what is said: next to a number in the same sentence (`um 5 Uhr`,
+ * `5 uh`, a unit), half of a hyphened word (`uh-huh`, `uh-oh`), or a word in another language that punctuation
+ * doesn't close off after it (German `um die Ecke`; `um,` or a final `um` may go).
  */
 function droppableFiller(tokens: string[], i: number, ctx: RawToken[]): boolean {
   const t = tokens[i]!;
   if (!ALLOWED_FILLER_WORDS.has(t)) return false;
-  const isNumber = (x: string | undefined) => x !== undefined && /^\p{N}/u.test(x);
-  if (isNumber(tokens[i - 1]) || isNumber(tokens[i + 1])) return false;
   const c = ctx[i];
   if (!c) return false;
+  const isNumber = (x: string | undefined) => x !== undefined && /^\p{N}/u.test(x);
+  const sentenceEnd = (ch: string) => /[.!?…]/u.test(ch);
+  if (isNumber(tokens[i - 1]) && !sentenceEnd(c.before)) return false;
+  if (isNumber(tokens[i + 1]) && !sentenceEnd(c.after)) return false;
   if (c.hyphened) return false;
-  if (SET_OFF_ONLY.has(t)) {
-    const edge = (ch: string) => ch === "" || ch === "\n" || /[\p{P}]/u.test(ch);
-    return edge(c.before) || edge(c.after);
-  }
+  if (SET_OFF_ONLY.has(t)) return c.after === "" || c.after === "\n" || /\p{P}/u.test(c.after);
   return true;
 }
 

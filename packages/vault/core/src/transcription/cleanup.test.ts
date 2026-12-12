@@ -56,7 +56,7 @@ describe("cleanupTranscript", () => {
       );
     }) as typeof fetch;
 
-    const res = await cleanupTranscript("um i think uh we should ship it today", {
+    const res = await cleanupTranscript("um, i think uh we should ship it today", {
       url: "https://llm.example.test/v1",
       token: "sk-test-token",
       model: "gpt-4o-mini",
@@ -70,12 +70,12 @@ describe("cleanupTranscript", () => {
     expect(seenBody.messages).toHaveLength(2);
     expect(seenBody.messages[1]).toEqual({
       role: "user",
-      content: "um i think uh we should ship it today",
+      content: "um, i think uh we should ship it today",
     });
 
     expect(res.cleaned).toBe(true);
     expect(res.text).toBe("I think we should ship it today.");
-    expect(res.raw).toBe("um i think uh we should ship it today");
+    expect(res.raw).toBe("um, i think uh we should ship it today");
     expect(res.faithfulness?.ok).toBe(true);
     expect(res.faithfulness?.removedFillers).toEqual(["um", "uh"]);
   });
@@ -163,6 +163,6 @@ describe("cleanupTranscript", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(res.cleaned).toBe(false);
     expect(res.text).toBe("um hello world");
-    expect(res.fallbackReason).toBe("network_error");
+    expect(res.fallbackReason).toBe("aborted");
   });
 });

@@ -2209,7 +2209,7 @@ describe("T-701 C4 — unified attachment metadata contract & optional cleanup p
       scribeUrl: "http://asr.test",
       fetchImpl: (async () =>
         new Response(
-          JSON.stringify({ text: "um i think uh we should ship it today", duration: 6.5 }),
+          JSON.stringify({ text: "um, i think uh we should ship it today", duration: 6.5 }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         )) as typeof fetch,
       cleanup: {
@@ -2231,7 +2231,7 @@ describe("T-701 C4 — unified attachment metadata contract & optional cleanup p
     const legacyNote = await store.getNote("c4-clean-legacy");
     expect(legacyNote!.content).toBe("# Voice memo\n\nI think we should ship it today.\n");
     const [legacyAtt] = await store.getAttachments("c4-clean-legacy");
-    expect(legacyAtt!.metadata?.transcript).toBe("um i think uh we should ship it today");
+    expect(legacyAtt!.metadata?.transcript).toBe("um, i think uh we should ship it today");
     expect(legacyAtt!.metadata?.transcribe_cleaned).toBe(true);
     expect(legacyAtt!.metadata?.transcribe_audio_seconds).toBe(6.5);
     expect(legacyAtt!.metadata?.transcribe_engine).toBe("http");
@@ -2241,7 +2241,7 @@ describe("T-701 C4 — unified attachment metadata contract & optional cleanup p
     const autoTranscript = await store.getNoteByPath("memos/c4-clean-auto.webm.transcript");
     expect(autoTranscript!.content).toBe("I think we should ship it today.");
     const [autoAtt] = await store.getAttachments("c4-clean-auto");
-    expect(autoAtt!.metadata?.transcript).toBe("um i think uh we should ship it today");
+    expect(autoAtt!.metadata?.transcript).toBe("um, i think uh we should ship it today");
     expect(autoAtt!.metadata?.transcribe_cleaned).toBe(true);
   });
 

@@ -57,6 +57,7 @@ export type CleanupFallbackReason =
   | "empty_input"
   | "http_error"
   | "network_error"
+  | "aborted"
   | "invalid_response"
   | "faithfulness_rejected";
 
@@ -203,6 +204,8 @@ export async function cleanupTranscript(
       faithfulness,
     };
   } catch (err) {
+    // The caller is stopping: not a failure worth a warning.
+    if (config?.signal?.aborted) return { text: raw, raw, cleaned: false, fallbackReason: "aborted" };
     config?.logger?.warn?.(
       `[transcribe-cleanup] request failed (${err instanceof Error ? err.message : String(err)}); falling back to raw transcript`,
     );

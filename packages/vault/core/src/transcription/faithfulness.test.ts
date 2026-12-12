@@ -17,7 +17,7 @@ describe("checkTranscriptFaithfulness", () => {
   });
 
   test("allows dropping pure hesitation fillers while keeping every content word", () => {
-    const raw = "um i think uh we should erm deploy the release ah tomorrow hmm";
+    const raw = "um, i think uh we should erm deploy the release ah tomorrow hmm";
     const cleaned = "I think we should deploy the release tomorrow.";
     const res = checkTranscriptFaithfulness(raw, cleaned);
     expect(res.ok).toBe(true);
@@ -196,7 +196,7 @@ describe("checkTranscriptFaithfulness", () => {
     expect(checkTranscriptFaithfulness("treffen um 5 uhr er kommt", "Treffen 5 Uhr, er kommt.").ok).toBe(false);
     expect(checkTranscriptFaithfulness("treffen um 5 uhr er kommt", "Treffen um 5 Uhr, kommt.").ok).toBe(false);
     // A filler away from numbers still goes.
-    expect(checkTranscriptFaithfulness("um so we meet at 5", "So we meet at 5.").ok).toBe(true);
+    expect(checkTranscriptFaithfulness("um, so we meet at 5", "So we meet at 5.").ok).toBe(true);
   });
 
   test("keeps German um unless set off, and both halves of uh-huh / uh-oh", () => {
@@ -206,6 +206,10 @@ describe("checkTranscriptFaithfulness", () => {
     expect(checkTranscriptFaithfulness("uh-huh that works", "Huh, that works.").ok).toBe(false);
     expect(checkTranscriptFaithfulness("uh-oh we missed it", "Oh, we missed it.").ok).toBe(false);
     expect(checkTranscriptFaithfulness("uh-huh that works", "Uh-huh, that works.").ok).toBe(true);
+    expect(checkTranscriptFaithfulness("wir gehen los. um die ecke ist es", "Wir gehen los. Die Ecke ist es.").ok).toBe(false);
+    // A stutter's trailing hyphen isn't a hyphened word, and a sentence end parts a filler from a number.
+    expect(checkTranscriptFaithfulness("so uh- we should go", "So we should go.").ok).toBe(true);
+    expect(checkTranscriptFaithfulness("it costs 5. uh anyway lets go", "It costs 5. Anyway lets go.").ok).toBe(true);
     // A spaced dash isn't a hyphen.
     expect(checkTranscriptFaithfulness("we should - uh - go", "We should go.").ok).toBe(true);
   });

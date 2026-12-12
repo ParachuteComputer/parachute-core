@@ -465,7 +465,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
                 return {
                   ok: false,
                   code: "missing_provider",
-                  reason: `The ${nextBin ? "model" : "transcription engine binary"} is missing.`,
+                  reason: `Missing: ${[nextBin ? null : "the transcription engine binary", existsSync(modelPath) ? null : "the model"].filter(Boolean).join(" and ")}.`,
                   fixCommand: "parachute-vault transcription install",
                 };
               }

@@ -95,6 +95,8 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
         // A wildcard bind is reached on loopback; any other non-loopback address isn't followed (see isLoopback).
         const url = normalizeHttpOrigin(ready.vault_listen.replace(/^(?:0\.0\.0\.0|\[::\])(?=:)/, "127.0.0.1"));
         if (url && isLoopback(url)) return url;
+        // Live, but not on loopback: services.json would name some other port, so look no further.
+        if (url) return undefined;
       }
     } catch {
       // Malformed or racing ready.json — fall through to services.json.

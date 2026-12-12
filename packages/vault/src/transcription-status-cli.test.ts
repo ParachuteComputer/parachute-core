@@ -280,12 +280,13 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
 
-    // A non-loopback listen address in ready.json isn't followed; a wildcard bind is reached on loopback.
+    // A live ready.json on a non-loopback address isn't followed, nor services.json past it; a wildcard bind is
+    // reached on loopback.
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "192.168.1.5:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "0.0.0.0:2940" }),
