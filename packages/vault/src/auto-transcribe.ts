@@ -12,6 +12,7 @@ import type { Note, Store } from "../core/src/types.ts";
 import { readGlobalConfig } from "./config.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
 import { getTranscriptionWorker, getTranscriptionWorkerProvider } from "./transcription-registry.ts";
+import { normalizeTranscriptionEngine } from "./transcription/select.ts";
 
 export type TranscriptionReadiness =
   | { kind: "ready" }
@@ -22,6 +23,8 @@ export type TranscriptionReadiness =
       reason: string;
       localProvider: string | null;
       fixCommand?: string;
+      /** The operator turned transcription off (`transcription.engine: off`): auto uploads skip, not fail. */
+      off?: boolean;
     };
 
 /**
@@ -40,12 +43,14 @@ export function classifyTranscriptionReadiness(): TranscriptionReadiness {
         kind: "unavailable",
         code: "engine_broken",
         reason: snapshot.reason ?? "transcription engine is broken — run `parachute setup transcription`",
-        localProvider: snapshot.provider === "whisper-cpp" && snapshot.binary.path
+        localProvider: snapshot.provider === "local" && snapshot.binary.path
           ? snapshot.provider : null,
         fixCommand: snapshot.fix_command ?? "parachute setup transcription",
       };
     }
-    const workerMatches = getTranscriptionWorkerProvider() === snapshot.provider;
+    const rawWorkerProvider = getTranscriptionWorkerProvider();
+    const workerProvider = rawWorkerProvider ? (normalizeTranscriptionEngine(rawWorkerProvider) ?? rawWorkerProvider) : null;
+    const workerMatches = workerProvider === snapshot.provider;
     if (snapshot.status === "starting" && workerMatches) {
       return {
         kind: "starting",
@@ -56,9 +61,18 @@ export function classifyTranscriptionReadiness(): TranscriptionReadiness {
       return { kind: "ready" };
     }
     // The snapshot's binary field describes whisper.cpp tools, not every
-    // provider. Do not use it to claim another provider is installed.
-    const localProvider = snapshot.provider === "whisper-cpp" && snapshot.binary.path
+    // engine. Do not use it to claim another engine is installed.
+    const localProvider = snapshot.provider === "local" && snapshot.binary.path
       ? snapshot.provider : null;
+    if (snapshot.provider === "off") {
+      return {
+        kind: "unavailable",
+        code: "missing_provider",
+        reason: snapshot.reason ?? "Transcription is turned off (transcription.engine=off).",
+        localProvider: null,
+        off: true,
+      };
+    }
     return {
       kind: "unavailable",
       code: "missing_provider",
@@ -177,6 +191,8 @@ export function decideAttachmentTranscription(opts: {
   const readiness = getReadiness();
   if (readiness.kind === "ready") return { action: "enqueue", origin: "auto" };
   if (readiness.kind === "starting") return { action: "enqueue", origin: "auto", starting: true };
+  // Turned off on purpose: an unasked-for upload is not a failure to record.
+  if (readiness.off) return { action: "skip" };
   return {
     action: "fail",
     origin: "auto",
@@ -239,8 +255,8 @@ export async function markNotePendingMarkerUnavailable(
 
 export const NO_PROVIDER_ERROR =
   "no transcription provider configured or ready — check `parachute-vault transcription status` " +
-  "and TRANSCRIPTION_PROVIDER. For local transcription use `parachute-vault transcription install`. " +
-  "For an explicitly selected legacy remote provider, check its SCRIBE_URL and worker status. " +
+  "and TRANSCRIPTION_ENGINE (or legacy TRANSCRIPTION_PROVIDER). For local transcription use `parachute-vault transcription install`. " +
+  "For the `http` engine, check TRANSCRIPTION_URL (or legacy SCRIBE_URL) and worker status. " +
   "The standalone Scribe service is retired.";
 export function noProviderErrorFor(localProvider: string | null): string {
   if (!localProvider) return NO_PROVIDER_ERROR;

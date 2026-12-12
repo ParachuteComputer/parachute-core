@@ -411,42 +411,57 @@ Webhook servers (scribe, narrate) are stateless — they don't need vault's API 
 Two paths feed the same transcription worker; they differ in how the
 result surfaces.
 
-**Auto-transcribe (vault#353).** When the operator flips
-`auto_transcribe.enabled: true` in vault's config AND scribe is
-reachable (registered in `~/.parachute/services.json`, or pointed at
-via `SCRIBE_URL`), any audio attachment uploaded to the vault is
-automatically queued for transcription. The worker writes a sibling
-`<attachment-path>.transcript.md` note with the transcript text +
-frontmatter linking back to the audio (`transcript_of`,
-`transcript_status`, `transcript_duration_ms`, etc.). Failures land as
-the same note with `transcript_status: failed` and the cause in
-`transcript_error`; the original audio is preserved. Operators can
-retry a failed transcript via `POST /vault/<name>/api/notes/<note-id>/retry-transcription`.
+**Auto-transcribe.** When `auto_transcribe.enabled` is true (default) and a
+transcription engine is ready (`local` or `http`), any audio attachment
+uploaded to the vault is automatically queued for transcription. The worker
+writes a sibling `<attachment-path>.transcript.md` note with the transcript
+text + frontmatter linking back to the audio (`transcript_of`,
+`transcript_status`, `transcript_duration_ms`, etc.). Failures land as the
+same note with `transcript_status: failed` and the cause in
+`transcript_error`; the original audio is preserved. Operators can retry a
+failed transcript via
+`POST /vault/<name>/api/notes/<note-id>/retry-transcription`.
 
-**Explicit `transcribe: true` (legacy, Lens flow).** Callers that already
-know at upload time that an audio file should be transcribed pass
-`transcribe: true` to `POST /api/notes/{id}/attachments`. The vault
-stamps the attachment with `transcribe_status: "pending"` and the note
-with `transcribe_stub: true`. The worker replaces the literal
-`_Transcript pending._` placeholder in the note body with the transcript
-on success (or the whole body if no placeholder is present).
+**Explicit `transcribe: true` (voice memo flow).** Callers that want the
+transcript in the note body pass `transcribe: true` to
+`POST /api/notes/{id}/attachments` (or on an upload ticket). The vault stamps
+the attachment with `transcribe_status: "pending"` and the note with
+`transcribe_stub: true`. The worker replaces the literal `_Transcript pending._`
+placeholder in the note body with the transcript on success (or appends if the
+user edited the note while pending).
 
-Service discovery is automatic — when scribe lands in
-`~/.parachute/services.json` (the canonical hub-maintained registry),
-vault picks up its URL on next restart. The `SCRIBE_URL` env var still
-wins when set. The shared bearer for vault→scribe auth is generated
-once at first boot and persisted to `~/.parachute/vault/.env` as
-`SCRIBE_AUTH_TOKEN`; mirror that value into scribe's
-`SCRIBE_AUTH_TOKEN` env so scribe accepts the Authorization header.
+**Engines and configuration (`parachute.yaml` / env):**
 
-The worker POSTs audio as multipart to
-`${SCRIBE_URL}/v1/audio/transcriptions` and expects `{ text: string }`
-back. On success it records `transcript` + `transcribe_done_at` +
-`transcribe_duration_ms` on the attachment row regardless of the
-result-surface path. Failures retry with exponential backoff up to three
-attempts before flipping `transcribe_status` to `"failed"`; 4xx
-responses carrying `error_code` (e.g. `missing_provider`) are treated as
-terminal on the first failure.
+- `transcription.engine` (`TRANSCRIPTION_ENGINE`): `local` (default; whisper.cpp
+  via `parachute-vault transcription install`), `http` (any OpenAI-compatible
+  `/v1/audio/transcriptions` server), or `off`. Legacy `TRANSCRIPTION_PROVIDER`
+  (`whisper-cpp` → `local`, `scribe-http` → `http`) is accepted for one release.
+- `transcription.model` (`TRANSCRIPTION_MODEL`): model id (catalog default for
+  `local`; forwarded as the `model` multipart field for `http` when set, unless
+  it is a local whisper.cpp catalog id; for Groq use `whisper-large-v3`).
+- `transcription.url` (`TRANSCRIPTION_URL`): base URL for the `http` engine
+  (a trailing `/v1` is fine; falls back to legacy `SCRIBE_URL` for one release).
+- `TRANSCRIPTION_TOKEN` (`.env` secret): optional Bearer token for the `http`
+  engine (falls back to legacy `SCRIBE_AUTH_TOKEN` for one release).
+- `transcription.http_extensions` (`TRANSCRIPTION_HTTP_EXTENSIONS`, default
+  `true` on a box): sends Parachute extension form parts (`diarize`, `context`)
+  on `http` requests. Set `false` for strict third-party OpenAI-compatible APIs.
+
+The `http` engine POSTs multipart audio with `response_format=verbose_json` to
+`${TRANSCRIPTION_URL}/v1/audio/transcriptions` and accepts both `verbose_json`
+(`{ text, duration?, language?, segments?, speakers? }`) and plain `{ text }`.
+A box that still has a `parachute-scribe` row in `services.json` is migrated
+once, at `parachute serve`: `TRANSCRIPTION_ENGINE=http`, `TRANSCRIPTION_URL` and
+(from `SCRIBE_AUTH_TOKEN`) `TRANSCRIPTION_TOKEN` are written to
+`~/.parachute/vault/.env`, unless an engine is already chosen; `parachute
+uninstall scribe` removes them again. With `transcription.engine: off`, uploads
+are not transcribed and no failed transcript notes are written.
+
+Request timeouts scale with audio duration (the upload's `duration_ms`: `max(120 s, 2 × duration)`, capped
+at 60 min). On success the worker records `transcript` + `transcribe_done_at` +
+`transcribe_duration_ms` on the attachment row. Failures retry 5xx / network
+errors with exponential backoff up to three attempts before flipping
+`transcribe_status` to `"failed"`; 4xx responses are treated as terminal.
 
 Per-vault `audio_retention` controls what happens to the audio file on disk once the worker reaches a terminal state. It's readable and mutable at runtime via `GET` / `PATCH /api/vault` (under `config.audio_retention`), or by hand-editing `vault.yaml`.
 

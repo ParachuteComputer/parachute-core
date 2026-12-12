@@ -84,8 +84,8 @@ Usage:
   parachute install all       [--channel rc|latest] [--tag <name>] [--no-start]
 
 Services:
-  ${knownServices().join(", ")}
-  all                               install every known service in turn
+  ${knownServices().filter(isInstallableShort).join(", ")}
+  all                               install every installable service in turn
 
 What it does:
   1. bun add -g @openparachute/<service>[@<tag>]
@@ -97,8 +97,7 @@ What it does:
      \`~/.parachute/services.json\` — the single source of truth at boot
      (services follow a 4-tier resolvePort ladder; services.json wins).
   4. verify the service registered itself in ~/.parachute/services.json
-  5. for scribe in a TTY: prompt for transcription provider + API key
-  6. start the service in the background (idempotent — no-op if already up)
+  5. start the service in the background (idempotent — no-op if already up)
 
 Flags:
   --channel rc|latest       npm dist-tag channel for the install. Defaults to
@@ -121,26 +120,19 @@ Flags:
                             crash-loop, #580) — prefer the light default + manage
                             from the admin UI unless you specifically want the
                             old interview.
-                            Known: parakeet-mlx (default), onnx-asr, whisper, groq, openai.
-                            Skips the interactive picker.
-                            Stored in ~/.parachute/scribe/.env. Only meaningful for
-                            cloud providers (groq → GROQ_API_KEY, openai → OPENAI_API_KEY).
 
 Environment:
   PARACHUTE_INSTALL_CHANNEL=rc|latest
                             cluster-wide default channel. Lets a Render deploy
-                            running the hub at \`@rc\` cascade rc to vault / surface /
-                            scribe installed via the admin SPA — without
-                            an explicit \`--channel\` per call. Loses to \`--channel\`
-                            and \`--tag\`. Defaults to \`latest\` when unset.
+                            running the hub at \`@rc\` cascade rc to vault / surface
+                            installed via the admin SPA — without an explicit
+                            \`--channel\` per call. Loses to \`--channel\` and
+                            \`--tag\`. Defaults to \`latest\` when unset.
 
 Examples:
   parachute install vault                                   # light: installs + starts vault, points you at the admin UI
   parachute install vault --interactive                     # full interactive vault init (name / MCP / token prompts)
   parachute install surface                                 # installs surface (auto-bootstraps Notes)
-  parachute install notes                                   # legacy notes-daemon — deprecated; use \`parachute install surface\` instead
-  parachute install scribe                                  # installs, prompts for provider, starts scribe
-                                                            # non-interactive scribe setup
   parachute install vault --channel rc                      # pin to rc dist-tag
   PARACHUTE_INSTALL_CHANNEL=rc parachute install vault      # same, env-driven
   parachute install vault --tag 0.3.0-rc.1                  # pin to an exact version (wins over --channel)
@@ -169,7 +161,7 @@ What it does:
   Fresh-install front door, one command for both laptops AND remote
   servers (EC2, DigitalOcean, Hetzner, any VPS). The admin SPA already
   walks operators through the rest (install vault, set up the admin
-  user, install scribe / surface); this command's only job is to
+  user, install surface); this command's only job is to
   get you to that wizard.
 
   Idempotent — every re-run is safe:
@@ -203,7 +195,7 @@ Flags:
                             vault below the hub. Also honors PARACHUTE_CHANNEL /
                             PARACHUTE_INSTALL_CHANNEL env when the flag is absent.
   --hub-origin <url>        set the canonical public origin (OAuth issuer) BEFORE
-                            the hub + modules start, so vault/scribe come up
+                            the hub + modules start, so vault comes up
                             accepting it in one pass. For reverse-proxy /
                             Caddy-direct boxes that bind loopback but are reached
                             over a public HTTPS URL (e.g. https://<ip>.sslip.io).
@@ -310,14 +302,13 @@ What it does:
   1. surveys ~/.parachute/services.json — already-installed services are
      reported, then skipped from the picker
   2. shows a numbered multi-select for the remaining first-party services
-     (vault, app, scribe; channel is exploratory and only offered by name)
+     (vault, app, surface)
   3. pre-collects all interactive answers up front so the installs can run
      without further prompting:
        - vault: vault name (default \`default\`)
-       - scribe: transcription provider + API key for cloud providers
   4. iterates \`parachute install <svc>\` per pick, threading the collected
      answers and the shared --tag / --no-start flags
-  5. prints a summary banner with the running URLs (hub, vault, app, scribe)
+  5. prints a summary banner with the running URLs (hub, vault, app)
      and a hint for connecting Claude Code
 
 Behavior:
@@ -588,7 +579,6 @@ Examples:
 
 Module start commands (run by the supervisor under \`serve\`):
   vault     parachute-vault serve
-  scribe    parachute-scribe serve
   surface   parachute-surface serve
   app       bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]> --package @openparachute/app
   notes     bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]>   # back-compat: legacy notes-daemon

@@ -1,15 +1,10 @@
 /**
- * `whisper-cpp` — the local, no-Python transcription provider.
+ * `local` (`whisper-cpp`) — the local, no-Python transcription engine.
  *
  * Drives whisper.cpp's prebuilt CLIs as a subprocess: `parakeet-cli` for
  * Parakeet models, `whisper-cli` for Whisper ones. Which binary runs is derived
  * from the chosen model's `engine` (see `../models.ts`), so an operator picks a
  * MODEL and never has to think about binaries.
- *
- * Replaces the `transcribe-cpp` provider, whose CLI never shipped — see the
- * `models.ts` header for that history. Structurally this is the same shape:
- * transcode → subprocess → parse → map errors. What changed is that the binary
- * on the other end actually exists.
  *
  * ## The audio path — ffmpeg is still required
  *
@@ -31,7 +26,7 @@
  * whisper.cpp 1.9.1: stdout is the transcript with leading whitespace and
  * nothing else, so parsing is a trim.
  *
- * ## Error mapping (same terminal-vs-retriable contract as scribe-http)
+ * ## Error mapping (same terminal-vs-retriable contract as `http`)
  *
  *   - binary / model missing → non-retriable `missing_provider`; never spawns.
  *   - ffmpeg not found → non-retriable `ffmpeg_missing`.
@@ -40,7 +35,7 @@
  *   - CLI non-zero → RETRIABLE `whisper_cli_error` (could be a transient
  *     resource blip; a deterministic failure still terminates after
  *     maxAttempts).
- *   - empty stdout → plain `Error` (retriable), matching scribe-http's
+ *   - empty stdout → plain `Error` (retriable), matching `http`'s
  *     "missing text field".
  */
 
@@ -160,7 +155,7 @@ export function parseCliOutput(stdout: string): string {
 }
 
 export class WhisperCppProvider implements TranscriptionProvider {
-  readonly name = "whisper-cpp";
+  readonly name = "local";
 
   private readonly binPath: string | undefined;
   private readonly engine: TranscriptionEngine;

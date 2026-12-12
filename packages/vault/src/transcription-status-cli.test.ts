@@ -31,8 +31,9 @@ describe("every provider the CLI can resolve is one status knows about", () => {
     // provider while nothing computed its readiness. Any future provider added
     // to TRANSCRIPTION_PROVIDERS has to be handled too.
     const handled = new Set([
-      "scribe-http",
-      "whisper-cpp",
+      "local",
+      "http",
+      "off",
     ]);
     for (const p of TRANSCRIPTION_PROVIDERS) {
       expect(handled.has(p)).toBe(true);
@@ -66,7 +67,7 @@ describe("the snapshot is the single source of truth", () => {
         resolveFfmpegImpl: () => "/opt/homebrew/bin/ffmpeg",
         existsImpl: () => true,
       });
-      expect(snap.provider).toBe("whisper-cpp");
+      expect(snap.provider).toBe("local");
       expect(snap.ready).toBe(true);
       expect(snap.reason).toBeNull();
       // These are exactly what the CLI prints — a ready snapshot must carry
@@ -165,8 +166,10 @@ describe("`transcription status` reads ~/.parachute/vault/.env", () => {
     // parent's environment — the file is the only source in play.
     const env: Record<string, string | undefined> = { ...process.env, PARACHUTE_HOME: home };
     for (const k of [
+      "TRANSCRIPTION_ENGINE",
       "TRANSCRIPTION_PROVIDER",
       "TRANSCRIPTION_MODEL",
+      "TRANSCRIPTION_URL",
       "WHISPER_CPP_BIN_DIR",
       "SCRIBE_URL",
       "PARACHUTE_HUB_ORIGIN",
@@ -182,13 +185,10 @@ describe("`transcription status` reads ~/.parachute/vault/.env", () => {
     return new TextDecoder().decode(proc.stdout);
   }
 
-  test("the provider comes from the file, not the fallback default", () => {
-    // `scribe-http` is never the fallback on a box with no scribe in
-    // services.json — the default there is whisper-cpp. So this asserts the
-    // file was read rather than that two paths coincided.
+  test("the engine comes from the file, not the fallback default", () => {
     const out = status(homeWithEnv(["TRANSCRIPTION_PROVIDER=scribe-http", "SCRIBE_URL=http://127.0.0.1:1943"]));
-    expect(out).toContain("scribe-http");
-    expect(out).not.toContain("(whisper-cpp)");
+    expect(out).toContain("http");
+    expect(out).not.toContain("(local)");
   });
 
   test("the model comes from the file", () => {
@@ -229,8 +229,8 @@ describe("`transcription status` reads ~/.parachute/vault/.env", () => {
       const err = new TextDecoder().decode(proc.stderr);
       expect(err).toContain(removed);
       expect(err).toContain("removed");
-      expect(err).toContain("whisper-cpp");
-      expect(err).toContain("scribe-http");
+      expect(err).toContain("local");
+      expect(err).toContain("http");
     });
   }
 });

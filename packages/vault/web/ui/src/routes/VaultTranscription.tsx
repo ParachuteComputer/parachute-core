@@ -302,7 +302,7 @@ export function VaultTranscription({ vaultName }: { vaultName?: string } = {}) {
                 value={m.id}
                 checked={m.id === s.model_id}
                 disabled={saving}
-                onChange={() => void save({ model_id: m.id, provider: "whisper-cpp" })}
+                onChange={() => void save({ model_id: m.id, provider: "local" })}
                 style={{ width: "auto", marginTop: "0.25rem" }}
               />
               <span>

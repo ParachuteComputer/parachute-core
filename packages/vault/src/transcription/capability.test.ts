@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { tmpdir } from "os";
 import { join } from "path";
 import { resolveTranscriptionCapability, defaultTranscriptionProvider } from "./capability.ts";
-import { ScribeHttpProvider } from "./providers/scribe-http.ts";
+import { HttpTranscriptionProvider } from "./providers/http.ts";
 import { WhisperCppProvider } from "./providers/whisper-cpp.ts";
 import { setTranscriptionReadiness } from "../transcription-registry.ts";
 import type { TranscriptionProvider } from "../../core/src/transcription/provider.ts";
@@ -25,8 +25,8 @@ function fakeProvider(available: boolean, name = "fake"): TranscriptionProvider 
 
 describe("resolveTranscriptionCapability", () => {
   test("enabled:true + provider name when the provider is available", async () => {
-    const cap = await resolveTranscriptionCapability(fakeProvider(true, "scribe-http"));
-    expect(cap).toEqual({ enabled: true, provider: "scribe-http" });
+    const cap = await resolveTranscriptionCapability(fakeProvider(true, "http"));
+    expect(cap).toEqual({ enabled: true, provider: "http" });
   });
 
   test("enabled:false + no provider name when the provider is unavailable", async () => {
@@ -35,18 +35,15 @@ describe("resolveTranscriptionCapability", () => {
     expect(cap.provider).toBeUndefined();
   });
 
-  test("no provider configured (scribe-http with no URL) resolves to disabled, no throw", async () => {
-    // The "no provider configured" path: a scribe-http provider whose URL is
-    // undefined reports unavailable rather than throwing, so the landing never
-    // crashes when scribe is absent.
-    const cap = await resolveTranscriptionCapability(new ScribeHttpProvider({ url: undefined }));
+  test("no provider configured (http with no URL) resolves to disabled, no throw", async () => {
+    const cap = await resolveTranscriptionCapability(new HttpTranscriptionProvider({ url: undefined }));
     expect(cap.enabled).toBe(false);
     expect(cap.provider).toBeUndefined();
   });
 
-  test("a configured scribe-http provider resolves to enabled: scribe-http", async () => {
-    const cap = await resolveTranscriptionCapability(new ScribeHttpProvider({ url: "http://scribe.test" }));
-    expect(cap).toEqual({ enabled: true, provider: "scribe-http" });
+  test("a configured http provider resolves to enabled: http", async () => {
+    const cap = await resolveTranscriptionCapability(new HttpTranscriptionProvider({ url: "http://asr.test" }));
+    expect(cap).toEqual({ enabled: true, provider: "http" });
   });
 
   test("never omits minutes_remaining as an unmetered self-host concern", async () => {
@@ -54,7 +51,7 @@ describe("resolveTranscriptionCapability", () => {
     expect("minutes_remaining" in cap).toBe(false);
   });
 
-  test("a whisper-cpp provider (installed) resolves to enabled: whisper-cpp", async () => {
+  test("a local whisper-cpp provider (installed) resolves to enabled: local", async () => {
     const p = new WhisperCppProvider({
       binPath: "/bin/parakeet-cli",
       engine: "parakeet",
@@ -63,7 +60,7 @@ describe("resolveTranscriptionCapability", () => {
       whichImpl: () => "/usr/bin/ffmpeg",
     });
     const cap = await resolveTranscriptionCapability(p);
-    expect(cap).toEqual({ enabled: true, provider: "whisper-cpp" });
+    expect(cap).toEqual({ enabled: true, provider: "local" });
   });
 
   test("a whisper-cpp provider (not installed) resolves to disabled", async () => {
@@ -100,54 +97,55 @@ describe("resolveTranscriptionCapability", () => {
  */
 describe("defaultTranscriptionProvider — provider selection", () => {
   const saved = process.env.TRANSCRIPTION_PROVIDER;
-  afterEach(() => {
-    if (saved === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
-    else process.env.TRANSCRIPTION_PROVIDER = saved;
-  });
-
+  const savedEngine = process.env.TRANSCRIPTION_ENGINE;
+  const savedUrl = process.env.TRANSCRIPTION_URL;
   const savedScribe = process.env.SCRIBE_URL;
   const savedHome = process.env.PARACHUTE_HOME;
   afterEach(() => {
-    if (savedScribe === undefined) delete process.env.SCRIBE_URL;
-    else process.env.SCRIBE_URL = savedScribe;
-    if (savedHome === undefined) delete process.env.PARACHUTE_HOME;
-    else process.env.PARACHUTE_HOME = savedHome;
+    for (const [k, v] of [
+      ["TRANSCRIPTION_PROVIDER", saved],
+      ["TRANSCRIPTION_ENGINE", savedEngine],
+      ["TRANSCRIPTION_URL", savedUrl],
+      ["SCRIBE_URL", savedScribe],
+      ["PARACHUTE_HOME", savedHome],
+    ] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   });
 
-  test("default (unset) with a reachable scribe → the scribe-http provider", () => {
+  test("default (unset) with a reachable URL / legacy SCRIBE_URL → the http provider", () => {
+    delete process.env.TRANSCRIPTION_ENGINE;
     delete process.env.TRANSCRIPTION_PROVIDER;
+    delete process.env.TRANSCRIPTION_URL;
     process.env.SCRIBE_URL = "http://scribe.test";
-    expect(defaultTranscriptionProvider().name).toBe("scribe-http");
+    expect(defaultTranscriptionProvider().name).toBe("http");
   });
 
-  // REGRESSION (Aaron's box, 2026-08-07): `select.ts` defaults an un-scribed
-  // box to `whisper-cpp`, but this factory had no `whisper-cpp` branch and fell
-  // through to ScribeHttpProvider — which reports unavailable, so the landing
-  // said `transcription: {enabled:false}` and the app hid the mic while the
-  // WORKER (server.ts) was happily running whisper-cpp. The capability flag and
-  // the thing that actually transcribes must name the same provider.
-  test("default (unset) with no scribe → the whisper-cpp provider, not scribe-http", () => {
+  test("default (unset) with no HTTP URL → the local provider, not http", () => {
+    delete process.env.TRANSCRIPTION_ENGINE;
     delete process.env.TRANSCRIPTION_PROVIDER;
+    delete process.env.TRANSCRIPTION_URL;
     delete process.env.SCRIBE_URL;
-    // Unsetting SCRIBE_URL is not enough to mean "no scribe": resolution falls
-    // back to the real `~/.parachute/services.json`, so on a box that still has
-    // a `parachute-scribe` entry this would resolve scribe-http and fail on
-    // correct code. Point PARACHUTE_HOME at an empty dir so "no scribe" is
-    // actually true here.
     process.env.PARACHUTE_HOME = join(tmpdir(), `pv-cap-${randomUUID()}`);
-    expect(defaultTranscriptionProvider().name).toBe("whisper-cpp");
+    expect(defaultTranscriptionProvider().name).toBe("local");
   });
 
-  test("TRANSCRIPTION_PROVIDER=whisper-cpp → the whisper-cpp provider", () => {
-    process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
-    expect(defaultTranscriptionProvider().name).toBe("whisper-cpp");
+  test("TRANSCRIPTION_ENGINE=off → off provider (unavailable)", async () => {
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    const p = defaultTranscriptionProvider();
+    expect(p.name).toBe("off");
+    expect(await resolveTranscriptionCapability(p)).toEqual({ enabled: false });
   });
 
-  test("whisper-cpp with no installed model resolves to disabled (no throw)", async () => {
-    // Point PARACHUTE_HOME at a dir with no managed model. `available()` gates
-    // on the model file existing, so this stays hermetic even on a dev box
-    // that has `brew install whisper-cpp` on PATH.
+  test("TRANSCRIPTION_PROVIDER=whisper-cpp (legacy alias) → local provider", () => {
+    delete process.env.TRANSCRIPTION_ENGINE;
     process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+    expect(defaultTranscriptionProvider().name).toBe("local");
+  });
+
+  test("local with no installed model resolves to disabled (no throw)", async () => {
+    process.env.TRANSCRIPTION_ENGINE = "local";
     process.env.PARACHUTE_HOME = join(tmpdir(), `pv-cap-${randomUUID()}`);
     const cap = await resolveTranscriptionCapability(defaultTranscriptionProvider());
     expect(cap.enabled).toBe(false);
@@ -155,6 +153,8 @@ describe("defaultTranscriptionProvider — provider selection", () => {
   });
 
   test("removed provider name in TRANSCRIPTION_PROVIDER falls back cleanly without throwing", () => {
+    delete process.env.TRANSCRIPTION_ENGINE;
+    delete process.env.TRANSCRIPTION_URL;
     delete process.env.SCRIBE_URL;
     process.env.PARACHUTE_HOME = join(tmpdir(), `pv-cap-${randomUUID()}`);
     const origWarn = console.warn;
@@ -163,13 +163,13 @@ describe("defaultTranscriptionProvider — provider selection", () => {
     try {
       for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
         process.env.TRANSCRIPTION_PROVIDER = removed;
-        expect(defaultTranscriptionProvider().name).toBe("whisper-cpp");
+        expect(defaultTranscriptionProvider().name).toBe("local");
       }
       expect(warnings.length).toBe(3);
       for (const w of warnings) {
         expect(w).toContain("removed");
-        expect(w).toContain("whisper-cpp");
-        expect(w).toContain("scribe-http");
+        expect(w).toContain("local");
+        expect(w).toContain("http");
       }
     } finally {
       console.warn = origWarn;

@@ -524,45 +524,25 @@ export const KNOWN_MODULES: Record<string, KnownModule> = {
     canonicalHealth: "/scribe/health",
     canonicalStripPrefix: true,
     // Retired 2026-07-30. Scribe's job — turning vault recordings into text —
-    // moved INTO vault: `TRANSCRIPTION_PROVIDER=whisper-cpp` runs whisper.cpp
-    // locally, installed and verified end-to-end by `parachute-vault
-    // transcription install` (vault#635/#636), and it is vault's default on any
-    // box without a reachable scribe (vault#640). A separate transcription
-    // service is a second process, a second port, and a second thing to break
-    // for something the vault now does in-process.
-    //
-    // Graceful, exactly like notes: an existing row keeps being supervised and
-    // vault keeps resolving it, because a box that transcribes today must not
-    // stop transcribing on upgrade. Only NEW installs are refused.
+    // moved into vault (`transcription.engine: local` for whisper.cpp, or
+    // `transcription.engine: http` + `transcription.url` for any OpenAI-compatible
+    // HTTP server). Kept resolvable here while existing boxes (and lifecycle
+    // takeover/uninstall contracts) may still carry a `parachute-scribe` row;
+    // NEW installs are refused.
     retired: {
       note:
         "The `scribe` module is retired and is no longer offered or installable. " +
-        "Vault transcribes locally now — run `parachute-vault transcription install` " +
-        "to set up whisper.cpp, then check the Transcription page in the vault admin " +
-        "UI. An existing scribe keeps working and keeps being used until you remove " +
-        "it with `parachute uninstall scribe`.",
+        "Vault transcribes locally now (`parachute-vault transcription install`) " +
+        "or against any OpenAI-compatible HTTP server (`transcription.engine: http` + " +
+        "`transcription.url` in parachute.yaml). Remove a legacy scribe row with " +
+        "`parachute uninstall scribe`.",
     },
     extras: {
-      // Backward-compat startCmd for rows without installDir (legacy
-      // services.json from pre-installDir-stamping, or test fixtures).
-      // Once the module has self-registered with installDir, lifecycle reads
-      // the same startCmd out of module.json instead.
+      // Backward-compat startCmd for legacy rows without installDir (pinned by
+      // lifecycle takeover contracts while existing boxes migrate off scribe).
       startCmd: () => ["parachute-scribe", "serve"],
-      // No auth gate today. Scribe's launch PR adds optional SCRIBE_AUTH_TOKEN;
-      // once it lands and scribe writes `publicExposure: "allowed"` when a
-      // token is configured, that explicit declaration overrides this default.
       hasAuth: false,
-      // Scribe's API is at the root, not under `/scribe`. The path prefix only
-      // shows up in the health endpoint; clients hit the bare port.
       urlForEntry: (entry) => `http://127.0.0.1:${entry.port}`,
-      postInstallFooter: () => [
-        "",
-        "Scribe is listening on http://127.0.0.1:1943.",
-        "Vault will auto-call this for transcription (SCRIBE_URL has been wired to the vault env).",
-        "Provider config lives at ~/.parachute/scribe/config.json (key: transcribe.provider);",
-        "API keys live at ~/.parachute/scribe/.env. Available: parakeet-mlx (default), onnx-asr,",
-        "whisper, groq, openai.",
-      ],
     },
   },
   // NOTE (2026-07-01): `runner` was REMOVED from this registry (decision:
@@ -758,9 +738,8 @@ const FOCUS_DEFAULTS: Record<string, ModuleFocus> = {
   hub: "core",
   app: "core",
   surface: "core",
-  scribe: "core",
 
-  // notes is RETIRED (hub#788) — it doesn't appear here because it doesn't
+  // notes and scribe are RETIRED — they don't appear in the catalog.
   // appear in the catalog at all. `focus: "deprecated"` was the old, softer
   // treatment: still listed, still installable, just sorted last. That wasn't
   // enough — a retired module showing up in a list of things to install reads

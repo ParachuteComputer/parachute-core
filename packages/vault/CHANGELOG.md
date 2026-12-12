@@ -6,6 +6,30 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-701 C3: the `http` engine and one transcription vocabulary)
+- **Engines are `local`, `http` and `off`.** `scribe-http` is now `http`: any OpenAI-compatible
+  `/v1/audio/transcriptions` server. It asks for `verbose_json` and keeps `duration`, `language`, `segments` (with
+  `speaker`) and `speakers`; a plain `{ text }` answer still works. `diarize` and `context` are sent only while
+  `transcription.http_extensions` is true (the default); set it false for a strict third-party API. The request
+  timeout is `max(120 s, 2 × the recording's length)`, capped at 60 min. A `TRANSCRIPTION_MODEL` that is a local
+  whisper.cpp id is not sent to an http server (it warns once); for Groq set `whisper-large-v3`.
+- **New keys** in `parachute.yaml` or the env: `transcription.engine` (`TRANSCRIPTION_ENGINE`), `transcription.model`,
+  `transcription.url` (`TRANSCRIPTION_URL`), `transcription.http_extensions`, and the `TRANSCRIPTION_TOKEN` secret in
+  `.env`. The old `TRANSCRIPTION_PROVIDER` (`whisper-cpp`, `scribe-http`), `SCRIBE_URL` and `SCRIBE_AUTH_TOKEN` are
+  still read for one release.
+- **Wire values change:** `provider` on the capability flag and the transcription settings (and
+  `available_providers`) now reads `local` / `http` / `off`, not `whisper-cpp` / `scribe-http`. Writes still accept
+  the old names.
+- **A scribe box is migrated once** at `parachute serve`: its `services.json` row becomes `TRANSCRIPTION_ENGINE=http`,
+  `TRANSCRIPTION_URL` and `TRANSCRIPTION_TOKEN` in `vault/.env`, unless an engine is already chosen. `parachute
+  uninstall scribe` takes them back out.
+- **`transcription.engine: off`** no longer writes a failed transcript note for every audio upload.
+
+### Removed (T-701 C3)
+- `SCRIBE_TOKEN` is no longer read (its warning promised this). The vault no longer mints a scribe bearer at boot.
+- The hub's scribe leftovers: the boot-time scribe auth self-heal, the scribe tile, `--transcribe-key`, and scribe
+  help and scope text.
+
 ### Fixed (T-700 K-2: the JSON body cap holds without a Content-Length)
 - **A JSON body over 10 MiB is refused while it streams in.** A body with no `Content-Length` (chunked) or a
   `Content-Length` smaller than the body used to be read and parsed whole before its size was checked. The vault now

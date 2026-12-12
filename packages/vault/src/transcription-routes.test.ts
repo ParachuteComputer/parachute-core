@@ -47,14 +47,25 @@ beforeEach(() => {
   // means nothing resolves unless a test puts it there.
   process.env.PATH = "";
   delete process.env.WHISPER_CPP_BIN_DIR;
+  delete process.env.TRANSCRIPTION_ENGINE;
   delete process.env.TRANSCRIPTION_PROVIDER;
+  delete process.env.TRANSCRIPTION_URL;
   delete process.env.SCRIBE_URL;
   delete process.env.TRANSCRIPTION_MODEL;
 });
 
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
-  for (const k of ["PARACHUTE_HOME", "PATH", "WHISPER_CPP_BIN_DIR", "TRANSCRIPTION_PROVIDER", "TRANSCRIPTION_MODEL", "SCRIBE_URL"]) {
+  for (const k of [
+    "PARACHUTE_HOME",
+    "PATH",
+    "WHISPER_CPP_BIN_DIR",
+    "TRANSCRIPTION_ENGINE",
+    "TRANSCRIPTION_PROVIDER",
+    "TRANSCRIPTION_MODEL",
+    "TRANSCRIPTION_URL",
+    "SCRIBE_URL",
+  ]) {
     if (ORIG[k] === undefined) delete process.env[k];
     else process.env[k] = ORIG[k];
   }
@@ -73,39 +84,40 @@ function installFfmpeg() {
   present.add(join(home, "ff", "ffmpeg"));
 }
 
-describe("snapshot — the default provider on a fresh box", () => {
-  test("nothing configured → whisper-cpp, and it reports what's missing", () => {
-    // The fresh-install state. This used to resolve to `scribe-http` with no
-    // scribe anywhere — a provider that could never run, which is how audio was
-    // accepted and silently never transcribed. The default is now the local
-    // provider, so "not ready" is a list of things `transcription install`
-    // fixes rather than a dead end.
+describe("snapshot — the default engine on a fresh box", () => {
+  test("nothing configured → local, and it reports what's missing", () => {
     const s = buildTranscriptionSnapshot(deps(false));
-    expect(s.provider).toBe("whisper-cpp");
+    expect(s.provider).toBe("local");
     expect(s.ready).toBe(false);
     expect(s.reason).toMatch(/parakeet-cli|model file|ffmpeg/);
     expect(s.fix_command).toBe("parachute-vault transcription install");
   });
 
-  test("a box with a reachable scribe still resolves to scribe-http", () => {
-    // The flip's safety property, asserted at the snapshot level: an operator
-    // running scribe today configured it by NOT setting TRANSCRIPTION_PROVIDER,
-    // so the flip must not move them off it.
+  test("a box with a legacy SCRIBE_URL still resolves to http", () => {
     process.env.SCRIBE_URL = "http://127.0.0.1:1943";
     const s = buildTranscriptionSnapshot(deps(true));
-    expect(s.provider).toBe("scribe-http");
-    // ...and with a worker live, it reports as working rather than as broken.
+    expect(s.provider).toBe("http");
     expect(s.ready).toBe(true);
   });
 
-  test("an explicitly-pinned scribe-http with nothing behind it still says why", () => {
+  test("an explicitly-pinned http (or legacy scribe-http) with nothing behind it still says why", () => {
     process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
     const s = buildTranscriptionSnapshot(deps(false));
-    expect(s.provider).toBe("scribe-http");
+    expect(s.provider).toBe("http");
     expect(s.ready).toBe(false);
     expect(s.reason).toMatch(/no reachable backend/);
-    expect(s.reason).toMatch(/whisper-cpp/);
+    expect(s.reason).toMatch(/local/);
     expect(s.fix_command).toBeTruthy();
+  });
+
+  test("TRANSCRIPTION_ENGINE=off reports unavailable and not active", () => {
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    const s = buildTranscriptionSnapshot(deps(false));
+    expect(s.provider).toBe("off");
+    expect(s.ready).toBe(false);
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.reason).toContain("off");
   });
 });
 
@@ -332,9 +344,9 @@ describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
   });
 });
 
-describe("PUT /.parachute/transcription — removed providers fail cleanly", () => {
+describe("PUT /.parachute/transcription — removed providers fail cleanly, legacy aliases normalize", () => {
   for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
-    test(`rejects removed provider "${removed}" with 400 naming supported providers`, async () => {
+    test(`rejects removed provider "${removed}" with 400 naming supported engines`, async () => {
       const res = await handleTranscriptionPut(
         new Request("http://localhost/vault/default/.parachute/transcription", {
           method: "PUT",
@@ -347,8 +359,27 @@ describe("PUT /.parachute/transcription — removed providers fail cleanly", () 
       expect(body.error).toBe("provider removed");
       expect(body.field).toBe("provider");
       expect(body.message).toContain(removed);
-      expect(body.message).toContain("whisper-cpp");
-      expect(body.message).toContain("scribe-http");
+      expect(body.message).toContain("local");
+      expect(body.message).toContain("http");
     });
   }
+
+  test("accepts legacy aliases (scribe-http → http, whisper-cpp → local) and canonical off", async () => {
+    for (const [input, expected] of [
+      ["scribe-http", "http"],
+      ["whisper-cpp", "local"],
+      ["off", "off"],
+    ] as const) {
+      const res = await handleTranscriptionPut(
+        new Request("http://localhost/vault/default/.parachute/transcription", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: input }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { provider: string };
+      expect(body.provider).toBe(expected);
+    }
+  });
 });

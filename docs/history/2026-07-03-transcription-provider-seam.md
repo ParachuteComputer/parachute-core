@@ -1,7 +1,8 @@
 # Transcription provider seam — the scribe-fold (Phase 1)
 
 > **Historical.** Superseded: `transcribe-cpp`, `parakeet-mlx` and `onnx-asr` were removed in T-701 C2. Vault's
-> providers are now `whisper-cpp` (local) and `scribe-http` (legacy remote).
+> engines are now `local` (whisper.cpp), `http` (any OpenAI-compatible server; was `scribe-http`, renamed in T-701
+> C3) and `off`.
 
 **Status:** Phase 1 shipped (vault#529). Phase 2a shipped (vault#530); provider contract corrected against a live v0.1.1 run (vault#532). **Build-transcribe-cli-at-install shipped (this PR)** — the v0.1.1 library→CLI gap is now closed by an install-time source compile (live-verified on macOS arm64). Phase 3 planned.
 **Ratified:** 2026-07-03 (Aaron) — scribe folds into vault as a built-in transcription feature; adopt transcribe.cpp (subprocess) as the recommended local provider; "build the CLI ourselves if it's easy" — it is.
