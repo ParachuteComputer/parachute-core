@@ -11,14 +11,13 @@
 // grant. A vault's own admin credential may do all three for that vault, which is how the app's Sharing screen does it.
 //
 // Written red first in suites/door-v1 (a box refused `types` with 400 and a vault admin credential with 403), and
-// moved here by the change that made them pass. A door without typed keys names that in deliberate.json (`typed-keys`).
+// moved here by the change that made them pass.
 import { describe, expect, test } from "bun:test";
 import { declareType, ids, must, records, statements } from "../door-v1/_grants.ts";
 import { randomBytes } from "node:crypto";
 import { accountToken, door, enc, lacks, mcp, rest, runId, safeFetch, token, vaultUrl, type Reply } from "./_door.ts";
 import { connect } from "./_connect.ts";
 
-const without = lacks("typed-keys");
 const owner = records("write");
 
 async function reply(r: Response): Promise<Reply> {
@@ -75,7 +74,7 @@ function theWorld(): Promise<World> {
   return world;
 }
 
-describe.skipIf(without)("setup holds today", () => {
+describe("setup holds today", () => {
   test("the owner reads the journal entry by id, path and search, its history, and the links between it and the recipe", async () => {
     const w = await theWorld();
     expect((await owner.get(w.j1)).status).toBe(200);
@@ -97,7 +96,7 @@ describe.skipIf(without)("setup holds today", () => {
   });
 });
 
-describe.skipIf(without)("a key for an AI that reads and adds recipes", () => {
+describe("a key for an AI that reads and adds recipes", () => {
   test("at the REST door it adds and reads recipes, and the journal is as if it didn't exist", async () => {
     const w = await theWorld();
     const key = await typedKey([w.R]);
@@ -199,7 +198,7 @@ describe.skipIf(without)("a key for an AI that reads and adds recipes", () => {
   });
 });
 
-describe.skipIf(without)("who reaches the vault, and ending it", () => {
+describe("who reaches the vault, and ending it", () => {
   test("the list names the key, what it may do, to which types, and when it ends", async () => {
     const w = await theWorld();
     const key = await typedKey([w.R]);

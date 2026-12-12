@@ -1,0 +1,268 @@
+// Self-tests for suites/door/_probes.ts and suites/door/_door.ts `lacks()`:
+//   - every live probe answers true/false from real HTTP/MCP responses against a local throwaway server;
+//   - temporary probe keys are revoked immediately after probing;
+//   - `lacks(id)` reads `!door().has[id]` synchronously and throws for any unprobed id.
+import { afterAll, describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { allowOrigins } from "../guard.ts";
+import { lacks, type Door } from "../../suites/door/_door.ts";
+import { PROBE_IDS, probeDoor } from "../../suites/door/_probes.ts";
+
+interface FakeFeatures {
+  addAttachment: boolean;
+  accountDoorKey: boolean;
+  accountDoorAccountCred: boolean;
+  accountManageTypes: boolean;
+  exportKey: boolean;
+  shareAVault: boolean;
+  shareByEmail: boolean;
+  signInKeysOnAccountDoor: boolean;
+  oauthConsent: boolean;
+}
+
+const ALL_ON: FakeFeatures = {
+  addAttachment: true,
+  accountDoorKey: true,
+  accountDoorAccountCred: true,
+  accountManageTypes: true,
+  exportKey: true,
+  shareAVault: true,
+  shareByEmail: true,
+  signInKeysOnAccountDoor: true,
+  oauthConsent: true,
+};
+
+let features: FakeFeatures = { ...ALL_ON };
+const mintedKeys = new Map<string, { kind: "mv" | "export"; token: string }>();
+const revokedKeys = new Set<string>();
+let lastExportQuery = "";
+let failPath = "";
+let forbidPath = "";
+
+function jsonRpc(id: unknown, result: unknown) {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+let origin = "";
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(req): Promise<Response> {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    const auth = req.headers.get("authorization") ?? "";
+    if (p === failPath) return new Response("unavailable", { status: 503 });
+    if (p === forbidPath) return Response.json({ error: "forbidden" }, { status: 403 });
+
+    if (p === "/account/token" && req.method === "POST") {
+      return Response.json({ token: "acct-bearer" });
+    }
+    if (p === "/account/vaults/v1/token" && req.method === "POST") {
+      return Response.json({ vault_token: "vault-admin-bearer" });
+    }
+    if (p === "/account/keys" && req.method === "POST") {
+      const body = (await req.json()) as { name: string; vaults?: Record<string, string>; can?: string };
+      if (body.vaults) {
+        if (!features.accountDoorKey) return Response.json({ error: "unsupported" }, { status: 400 });
+        const tok = `mv-${body.name}`;
+        mintedKeys.set(body.name, { kind: "mv", token: tok });
+        return Response.json({ name: body.name, token: tok }, { status: 201 });
+      }
+      if (body.can === "export") {
+        if (!features.exportKey) return Response.json({ error: "invalid_scope" }, { status: 400 });
+        const tok = `exp-${body.name}`;
+        mintedKeys.set(body.name, { kind: "export", token: tok });
+        return Response.json({ name: body.name, token: tok, can: "export" }, { status: 201 });
+      }
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    if (p.startsWith("/account/keys/") && req.method === "DELETE") {
+      const name = decodeURIComponent(p.slice("/account/keys/".length));
+      revokedKeys.add(name);
+      return Response.json({ name, revoked_at: new Date().toISOString() });
+    }
+    if (p === "/vault/v1/api/export" && req.method === "GET") {
+      lastExportQuery = url.search;
+      const isExportTok = [...mintedKeys.values()].some((k) => k.kind === "export" && auth === `Bearer ${k.token}`);
+      return isExportTok && features.exportKey ? new Response(new Uint8Array([0, 0]), { status: 200 }) : new Response("forbidden", { status: 403 });
+    }
+    if (p === "/vault/v1/mcp" && req.method === "POST") {
+      if (auth !== "Bearer vault-admin-bearer") return new Response("unauthorized", { status: 401 });
+      const rpc = (await req.json()) as { id?: unknown; method: string };
+      if (rpc.method === "initialize") {
+        return jsonRpc(rpc.id, { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "fake-vault", version: "0" } });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        const tools = [{ name: "query-records", inputSchema: { type: "object" } }];
+        if (features.addAttachment) tools.push({ name: "add-attachment", inputSchema: { type: "object" } });
+        return jsonRpc(rpc.id, { tools });
+      }
+    }
+    if (p === "/account/mcp" && req.method === "POST") {
+      const isAcct = auth === "Bearer acct-bearer";
+      const isMv = [...mintedKeys.values()].some((k) => k.kind === "mv" && auth === `Bearer ${k.token}`);
+      const isNostr = auth.startsWith("Nostr ");
+      if (isAcct && !features.accountDoorAccountCred) return new Response("unauthorized", { status: 401 });
+      if (!isAcct && !isMv && !isNostr) return new Response("unauthorized", { status: 401 });
+      const rpc = (await req.json()) as { id?: unknown; method: string };
+      if (rpc.method === "initialize") {
+        return jsonRpc(rpc.id, { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "fake-account", version: "0" } });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        const tools: { name: string; inputSchema: Record<string, unknown> }[] = [{ name: "list-vaults", inputSchema: { type: "object" } }];
+        if (isMv && features.accountManageTypes) tools.push({ name: "manage-types", inputSchema: { type: "object" } });
+        if (isNostr && features.shareAVault) tools.push({ name: "invite-to-vault", inputSchema: { type: "object" } });
+        return jsonRpc(rpc.id, { tools });
+      }
+    }
+    if (p === "/account/vaults/v1/invites" && req.method === "POST") {
+      return features.shareByEmail ? Response.json({ error: "email_required" }, { status: 400 }) : new Response("not found", { status: 404 });
+    }
+    if (p === "/account/pubkeys" && req.method === "GET") {
+      return features.signInKeysOnAccountDoor ? Response.json({ pubkeys: [] }) : new Response("not found", { status: 404 });
+    }
+    if (p === "/.well-known/oauth-authorization-server" && req.method === "GET") {
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/oauth/authorize`,
+        registration_endpoint: `${origin}/oauth/register`,
+      });
+    }
+    if (p === "/oauth/register" && req.method === "POST") {
+      return Response.json({ client_id: "probe-client" }, { status: 201 });
+    }
+    if (p === "/oauth/authorize" && req.method === "GET") {
+      if (!features.oauthConsent) return Response.redirect(`${origin}/login`, 302);
+      return new Response('<form><input type="hidden" name="__action" value="consent"></form>', {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  },
+});
+
+origin = `http://127.0.0.1:${server.port}`;
+allowOrigins(origin);
+
+afterAll(() => {
+  server.stop(true);
+});
+
+const baseDoor = (overrides: Partial<Door> = {}): Door => ({
+  kind: "box",
+  label: "box-0.9.1",
+  release: "0.9.1",
+  issuer: origin,
+  vaultOrigin: origin,
+  app: "https://app.example",
+  vault: "v1",
+  otherVault: "v2",
+  signIn: { how: "cookie", cookie: "session=abc", csrf: "tok" },
+  ownerKey: "22".repeat(32),
+  ...overrides,
+});
+
+describe("live door probes (_probes.ts)", () => {
+  test("every probe answers true when its surface is served, and minted probe keys are revoked", async () => {
+    features = { ...ALL_ON };
+    mintedKeys.clear();
+    revokedKeys.clear();
+    lastExportQuery = "";
+
+    const got = await probeDoor(baseDoor());
+    expect(Object.keys(got).sort()).toEqual([...PROBE_IDS].sort());
+    for (const id of PROBE_IDS) expect({ id, value: got[id] }).toEqual({ id, value: true });
+
+    // Every temporary key minted during probing was cleaned up, and export-key used ?since= to avoid moving last_export_at.
+    expect([...mintedKeys.keys()].sort()).toEqual([...revokedKeys].sort());
+    expect(mintedKeys.size).toBe(2);
+    expect(lastExportQuery).toContain("since=");
+  });
+
+  test("every probe answers false when its surface is absent", async () => {
+    features = {
+      addAttachment: false,
+      accountDoorKey: false,
+      accountDoorAccountCred: false,
+      accountManageTypes: false,
+      exportKey: false,
+      shareAVault: false,
+      shareByEmail: false,
+      signInKeysOnAccountDoor: false,
+      oauthConsent: false,
+    };
+    const got = await probeDoor(baseDoor({ app: null, signIn: { how: "nostr", secretKey: "22".repeat(32) } }));
+    for (const id of PROBE_IDS) expect({ id, value: got[id] }).toEqual({ id, value: false });
+  });
+
+  test("oauth-approval answers false when consent fails to render even with a cookie session", async () => {
+    features = { ...ALL_ON, oauthConsent: false };
+    const got = await probeDoor(baseDoor());
+    expect(got["oauth-approval"]).toBe(false);
+  });
+});
+
+describe("a probe that gets no clear answer fails the run", () => {
+  test("a 5xx from the door throws instead of recording the surface as absent", async () => {
+    features = { ...ALL_ON };
+    failPath = "/account/pubkeys";
+    try {
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/GET \/account\/pubkeys gave 503/);
+    } finally {
+      failPath = "";
+    }
+  });
+
+  test("a 5xx on OAuth discovery throws instead of skipping the consent contracts", async () => {
+    features = { ...ALL_ON };
+    failPath = "/.well-known/oauth-authorization-server";
+    try {
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/oauth-authorization-server gave 503/);
+    } finally {
+      failPath = "";
+    }
+  });
+
+  test("a door that refuses the route with 403 does not have it", async () => {
+    features = { ...ALL_ON };
+    forbidPath = "/account/vaults/v1/invites";
+    try {
+      expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+    } finally {
+      forbidPath = "";
+    }
+  });
+});
+
+describe("lacks() reads door().has and throws on unknown ids", () => {
+  test("reads boolean answers synchronously and throws on an unprobed id", () => {
+    const file = join(tmpdir(), `door-probe-test-${randomBytes(4).toString("hex")}.json`);
+    const prev = process.env.CONTRACT_DOOR;
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...baseDoor(),
+        has: { "export-key": true, "share-by-email": false },
+      }),
+    );
+    process.env.CONTRACT_DOOR = file;
+    try {
+      expect(lacks("export-key")).toBe(false);
+      expect(lacks("share-by-email")).toBe(true);
+      expect(() => lacks("unknown-id")).toThrow(/no probe answer for "unknown-id"/);
+    } finally {
+      if (prev === undefined) delete process.env.CONTRACT_DOOR;
+      else process.env.CONTRACT_DOOR = prev;
+      rmSync(file, { force: true });
+    }
+  });
+});

@@ -18,7 +18,7 @@ const claimsOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "ba
 const mint = async (body: unknown) =>
   safeFetch(`${d.issuer}/account/keys`, { method: "POST", headers: await bearer(), body: JSON.stringify(body) });
 
-describe.skipIf(!is091 || lacks("multi-vault-door"))("one multi-vault door", () => {
+describe.skipIf(!is091 || lacks("account-door-key"))("one multi-vault door", () => {
   // `d.vault` read, `d.otherVault` write: one key, two levels.
   const read = d.vault;
   const write = d.otherVault;
@@ -102,7 +102,7 @@ describe.skipIf(!is091 || lacks("multi-vault-door"))("one multi-vault door", () 
       const id = (await rest("read", write).get(`/notes/${encodeURIComponent(path)}`)).body.id;
       const versions = (await rest("read", write).get(`/notes/${encodeURIComponent(id)}/versions`)).body.versions as any[];
       expect(versions[0]?.via, "the revision the update made").toBe(`key:${name}`);
-      if (!lacks("revision-key-kind")) expect(versions[0]?.via_kind).toBe("app");
+      expect(versions[0]?.via_kind).toBe("app");
       fp("multivault/write-stamp.via", { created: String(stamped.createdVia).replace(name, "<name>"), revision: String(versions[0]?.via).replace(name, "<name>") });
 
       // A query with no vault reads every covered vault, each at read.

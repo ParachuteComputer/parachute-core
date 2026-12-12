@@ -158,9 +158,12 @@ bun run moves                                    # a made-up vault through all t
   branch on without any contract noticing. That is every MCP tool, its input schema and its words, the discovery
   documents, the status, error code and hint of each refusal, the keys and value types of each reply, the exported
   files of a fixed made-up note. `harness/doors/compare.ts` compares doors on the same release line fact by fact.
-- **A difference passes only if `suites/door/deliberate.json` names it**, with why and who decides. `deliberate`
-  means meant; `drift` means not meant and not yet fixed. An entry that excuses nothing fails the run, so the list
-  can't outlive the differences. A contract skips itself only through an entry (`lacks`).
+- **A difference passes only if `suites/door/deliberate.json` names it**, with why, who decides, and how it ends
+  (`decided` on `deliberate`; `review_by` ISO date on `drift`). Before the suites run, `suites/door/_probes.ts` asks
+  each door directly what it serves (`has/<id>`). An entry that excuses nothing — or whose `lacks` door now probes
+  `has/<id>: true` — fails the run as stale, so the list can't outlive the differences. A contract skips itself only
+  through a live probe (`lacks(id)`). `bun run doors:expired` (or `--fail-expired`) fails on a `drift` entry past its
+  `review_by` date; CI runs it nightly and by hand, never on a pull request.
 - **Across repos**, the box's fingerprint is kept in `suites/door/golden/`, one file per release line. CI here builds
   the box from this branch and fails when it no longer matches its file (`box-0.9.jsonl` on `next`; after a meant
   change, `bun run doors:keep box-0.9` and commit the diff). parachute-cloud's CI runs its own door from its pin of

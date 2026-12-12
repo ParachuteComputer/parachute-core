@@ -7,7 +7,7 @@
 // Written red first: before the rule a write key made, changed and unmade skills on both doors.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { door, fp, lacks, mcp, mcpUrl, refusal, rest, runId, safeFetch, token } from "./_door.ts";
+import { door, fp, mcp, mcpUrl, refusal, rest, runId, safeFetch, token } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const one = (r: any) => (Array.isArray(r) ? r[0] : r);
@@ -42,7 +42,7 @@ afterAll(async () => {
   }
 });
 
-describe.skipIf(!is09 || lacks("skill-guard"))("skills: only an admin key adds or changes one", () => {
+describe.skipIf(!is09)("skills: only an admin key adds or changes one", () => {
   test("over MCP: a write key can't make, change or unmake a skill, and the refusal says why; admin can; anyone reads", async () => {
     const admin = await mcp("admin");
     const writer = await mcp("write");
@@ -254,7 +254,7 @@ async function modern(level: "read" | "write" | "admin", method: string, params:
   return r.json();
 }
 
-describe.skipIf(!is09 || lacks("skills-extension"))("skills over MCP 2026-07-28: the Skills extension", () => {
+describe.skipIf(!is09)("skills over MCP 2026-07-28: the Skills extension", () => {
   test("a key lists the server's skills and the vault's, and every file reads back as its digest says", async () => {
     const admin = await mcp("admin");
     const path = `Skills/${runId("Field Notes")}`;

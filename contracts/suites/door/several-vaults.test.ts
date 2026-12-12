@@ -32,7 +32,7 @@ async function key(vaults: Record<string, "read" | "write">): Promise<{ token: s
   return { token: k.token, end: async () => void (await safeFetch(`${d.issuer}/account/keys/${enc(name)}`, { method: "DELETE", headers })) };
 }
 
-describe.skipIf(!is091 || lacks("multi-vault-door"))("several vaults: what an AI is told on the one address", () => {
+describe.skipIf(!is091 || lacks("account-door-key"))("several vaults: what an AI is told on the one address", () => {
   const main = d.vault;
   const other = d.otherVault;
   const LINE = "Made-up notes for the door contracts: a journal, some lists";

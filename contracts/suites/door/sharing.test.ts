@@ -155,7 +155,7 @@ async function theirToken(secret: string, scope = `vault:${d.vault}:read vault:$
 
 // One list (T-476, spec §5.1 and §7.1): a member is one row in who reaches the vault, `by self`, named as invited, never
 // also one row per credential of theirs; ending that row ends their membership, so they can't sign in again.
-describe.skipIf(lacks("share-a-vault") || lacks("typed-keys") || !d.ownerKey)("a person in the list of who reaches the vault", () => {
+describe.skipIf(lacks("share-a-vault") || !d.ownerKey)("a person in the list of who reaches the vault", () => {
   test("a member is one row, by self; ending it ends the membership, not one sign-in", async () => {
     const owner = d.ownerKey!;
     const made = await tool(owner, "invite-to-vault", { vault: d.vault, name: "Dee", from: "Aaron" });

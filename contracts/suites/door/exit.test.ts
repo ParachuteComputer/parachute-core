@@ -57,7 +57,7 @@ describe("the exit", () => {
     expect((await api.get(`/notes/${FIXTURE}%2Fplan`)).status).toBe(200);
   });
 
-  test.skipIf(lacks("export-over-http"))("the whole vault comes out as one tar over HTTP: notes, types and files", async () => {
+  test("the whole vault comes out as one tar over HTTP: notes, types and files", async () => {
     await writeFixture();
     const r = await safeFetch(`${vaultUrl()}/api/export`, { headers: { authorization: `Bearer ${await token("read")}` } });
     expect(r.status).toBe(200);

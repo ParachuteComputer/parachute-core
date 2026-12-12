@@ -15,7 +15,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { LANE, NO_GRANTS, declareType, enc, file, granted, ids, linkEvent, newKey, records, red, runId, tokenAs } from "./_grants.ts";
-import { lacks } from "../door/_door.ts";
 import { noLinks } from "../_links.ts";
 
 const owner = records("write");
@@ -263,8 +262,8 @@ describe("a grant that reads A learns nothing of B", () => {
     expect(missing.status).toBe(404);
     expect(await answer(w.b1Path)).toEqual(missing);
     expect(await answer(w.b1)).toEqual(await answer(`${w.b1}x`));
-    // The export would hand over B whole: export is never granted (§4.4). Only where the door exports over HTTP.
-    if (!lacks("export-over-http")) expect((await bo.call("GET", "/export")).status).toBe(403);
+    // The export would hand over B whole: export is never granted (§4.4).
+    expect((await bo.call("GET", "/export")).status).toBe(403);
   });
 
   red("a link the grantee writes to a hidden record's path is taken, and reads back as a link to a name that doesn't exist", { reason: NO_GRANTS, lane: LANE }, async () => {

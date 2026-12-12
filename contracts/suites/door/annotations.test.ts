@@ -132,8 +132,8 @@ describe.skipIf(!is091)("tools say what they do", () => {
   });
 
   // The box's account door (`/account/mcp` with an account credential, the five tools below): a door without it is
-  // named in deliberate.json (multi-vault-door). Cloud's own account door carries hints too, held by its own tests.
-  test.skipIf(lacks("multi-vault-door"))("the account door's tools carry them too, and a vault tool keeps the vault's own", async () => {
+  // named in deliberate.json (account-door-account-credential). Cloud's own account door carries hints too, held by its own tests.
+  test.skipIf(lacks("account-door-account-credential"))("the account door's tools carry them too, and a vault tool keeps the vault's own", async () => {
     const d = door();
     const tools = await listed("admin", { url: `${d.issuer}/account/mcp`, bearer: await accountToken() });
     expect(tools.length).toBeGreaterThan(0);
