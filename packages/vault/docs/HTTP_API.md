@@ -2189,7 +2189,9 @@ configured, upstream down, timeout) the same note is written with
 `transcript_status: failed`, empty body, and the cause in
 `transcript_error`. A long recording that fails part-way keeps the words
 transcribed so far in the body, with `transcribe_partial: true` on the
-attachment; a later retry that fails keeps them too. The original audio attachment is never deleted by this
+attachment and `transcribe_partial_seconds` (the audio the words cover). A
+later retry that fails leaves them alone; one that ends partial replaces them
+only if it covers at least as much audio. The original audio attachment is never deleted by this
 path — operators can retry via `/retry-transcription` below.
 
 Across both paths, `attachment.metadata.transcribe_status` becomes `"done"`

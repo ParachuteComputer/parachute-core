@@ -2469,6 +2469,7 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
             partialErrorCode: "whisper_cli_error",
             windowsCompleted: 2,
             windowsTotal: 3,
+            partialSeconds: 1200,
           };
         },
       },
@@ -2561,6 +2562,7 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
           partialErrorCode: "whisper_cli_error",
           windowsCompleted: 1,
           windowsTotal: 3,
+          partialSeconds: 600,
         }),
       },
       pollIntervalMs: 10_000_000,
@@ -2576,7 +2578,7 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     const [shorterAtt] = await store.getAttachments("c5-partial-auto");
     expect(shorterAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
     expect(shorterAtt!.metadata?.transcribe_error).toContain("window 2/3");
-    expect(shorterAtt!.metadata?.transcribe_partial_windows).toBe(2);
+    expect(shorterAtt!.metadata?.transcribe_partial_seconds).toBe(1200);
 
     // A retry that gets further wins even with fewer characters (a terser engine), and records its windows.
     const { transcribe_error: _e3, transcribe_error_code: _c3, transcribe_attempts: _a3, ...retryMeta3 } =
@@ -2597,6 +2599,7 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
           partialErrorCode: "whisper_cli_error",
           windowsCompleted: 2,
           windowsTotal: 3,
+          partialSeconds: 1200,
         }),
       },
       pollIntervalMs: 10_000_000,
@@ -2607,7 +2610,7 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     } finally {
       await furtherWorker.stop();
     }
-    // Equal windows (2 vs 2) is not "less far": the newer run's words replace the saved ones.
+    // Equal coverage (1200 s vs 1200 s) is not "less": the newer run's words replace the saved ones.
     const [furtherAtt] = await store.getAttachments("c5-partial-auto");
     expect(furtherAtt!.metadata?.transcript).toBe("Terse A. Terse B.");
     expect((await store.getNoteByPath("memos/c5-partial-auto.webm.transcript"))!.content).toBe("Terse A. Terse B.");

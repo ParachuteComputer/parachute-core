@@ -713,6 +713,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
             partial: true,
             partialError: message,
             partialErrorCode: err instanceof TranscriptionError && err.code ? err.code : "whisper_cli_error",
+            partialSeconds: win.startSec,
             windowsCompleted: i,
             windowsTotal: windows.length,
           };

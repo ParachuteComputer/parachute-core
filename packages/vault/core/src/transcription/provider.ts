@@ -131,6 +131,8 @@ export interface TranscribeResult {
   partialError?: string;
   /** Stable machine error code for the window failure when `partial` is true. */
   partialErrorCode?: string;
+  /** Seconds of audio the words cover when `partial` is true (where the failed window starts). */
+  partialSeconds?: number;
   /** Number of windows completed when `partial` is true. */
   windowsCompleted?: number;
   /** Total windows planned when `partial` is true. */

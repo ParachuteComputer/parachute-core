@@ -748,6 +748,7 @@ describe("WhisperCppProvider — path-based input & server windowing (T-701 C5)"
       expect(res.text).toBe("Words from win-0. Words from win-1.");
       expect(res.windowsCompleted).toBe(2);
       expect(res.windowsTotal).toBe(3);
+      expect(res.partialSeconds).toBe(12);
       expect(res.partialErrorCode).toBe("whisper_cli_error");
       expect(res.partialError).toContain("window 3/3: parakeet-cli exited 124 after 3 attempts");
       expect(attemptsByWin.get("win-0")).toBe(1);
