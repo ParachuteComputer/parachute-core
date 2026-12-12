@@ -1286,18 +1286,48 @@ export function oldBackupArgs(args: string[]): string[] {
     // One schedule now, daily: the old hourly and weekly become it (CHANGELOG), manual is off.
     return ["schedule", v === "manual" ? "off" : v === "daily" || v === "hourly" || v === "weekly" ? "on" : (v ?? "")];
   }
-  return ["now", ...args];
+  // The old command ignored arguments it didn't know (`--vault <name>` in old cron lines); keep doing so here, so a
+  // scheduled backup doesn't stop now that `backup now` refuses unknown flags.
+  return ["now", ...args.filter((a) => NOW_FLAGS.has(a))];
 }
+
+const NOW_FLAGS = new Set(["--json", "--scheduled", "--help", "-h"]);
+const JSON_ONLY_FLAGS = new Set(["--json", "--help", "-h"]);
+const HELP_ONLY_FLAGS = new Set(["--help", "-h"]);
 
 /** `parachute backup …`. Returns the exit code: 0 ok, 1 the backup failed (or `verify` found a fault), 2 usage, 75 another backup is running. */
 export function backupCommand(args: string[], home: string, env: NodeJS.ProcessEnv = process.env, out = console.log, err = console.error): number {
-  const [verb = "now", ...rest] = args;
-  const json = rest.includes("--json");
-  if (verb === "help" || verb === "--help" || verb === "-h") {
+  let verb: string;
+  let rest: string[];
+  if (args.length === 0) {
+    verb = "now";
+    rest = [];
+  } else if (args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
     out(USAGE);
     return 0;
+  } else if (args[0]!.startsWith("-")) {
+    // Allow `parachute backup --json` / `--scheduled` as shorthand for `now`, while rejecting unknown flags cleanly.
+    const unknown = args.find((a) => !NOW_FLAGS.has(a));
+    if (unknown) {
+      err(`parachute backup: unknown ${unknown.startsWith("-") ? "flag" : "argument"} "${unknown}"\n${USAGE}`);
+      return 2;
+    }
+    verb = "now";
+    rest = args;
+  } else {
+    [verb, ...rest] = args as [string, ...string[]];
   }
+  const json = rest.includes("--json");
   if (verb === "now") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(USAGE);
+      return 0;
+    }
+    const unknown = rest.find((a) => !NOW_FLAGS.has(a));
+    if (unknown) {
+      err(`parachute backup now: unknown ${unknown.startsWith("-") ? "flag" : "argument"} "${unknown}"\n${USAGE}`);
+      return 2;
+    }
     const scheduled = rest.includes("--scheduled");
     const s = backupSettings(home, env);
     if (!scheduled && !json) out(`Backing up ${home} to ${s.dir}`);
@@ -1314,6 +1344,15 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     return r.result === "ok" ? 0 : r.busy ? EXIT_BUSY : 1;
   }
   if (verb === "status") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(USAGE);
+      return 0;
+    }
+    const unknown = rest.find((a) => !JSON_ONLY_FLAGS.has(a));
+    if (unknown) {
+      err(`parachute backup status: unknown ${unknown.startsWith("-") ? "flag" : "argument"} "${unknown}"\n${USAGE}`);
+      return 2;
+    }
     const h = backupHealth(home, env);
     if (json) out(JSON.stringify(h, null, 1));
     else {
@@ -1326,6 +1365,15 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     return 0;
   }
   if (verb === "list") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(USAGE);
+      return 0;
+    }
+    const unknown = rest.find((a) => !JSON_ONLY_FLAGS.has(a));
+    if (unknown) {
+      err(`parachute backup list: unknown ${unknown.startsWith("-") ? "flag" : "argument"} "${unknown}"\n${USAGE}`);
+      return 2;
+    }
     const s = backupSettings(home, env);
     const names = listSnapshots(s.dir);
     if (json) {
@@ -1336,9 +1384,29 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     for (const n of names) out(`  ${n}`);
     return 0;
   }
-  if (verb === "verify") return verifyCommand(rest, home, env, out, err);
+  if (verb === "verify") {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(USAGE);
+      return 0;
+    }
+    return verifyCommand(rest, home, env, out, err);
+  }
   if (verb === "schedule") {
-    const v = (rest.find((a) => !a.startsWith("-")) ?? "").trim().toLowerCase();
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(USAGE);
+      return 0;
+    }
+    const unknownFlag = rest.find((a) => a.startsWith("-") && !HELP_ONLY_FLAGS.has(a));
+    if (unknownFlag) {
+      err(`parachute backup schedule: unknown flag "${unknownFlag}"\n${USAGE}`);
+      return 2;
+    }
+    const positionals = rest.filter((a) => !a.startsWith("-"));
+    if (positionals.length > 1) {
+      err(`parachute backup schedule: unexpected argument "${positionals[1]}"\n${USAGE}`);
+      return 2;
+    }
+    const v = (positionals[0] ?? "").trim().toLowerCase();
     if (!v) {
       const s = backupSettings(home, env);
       out(s.schedule === "off" ? "off" : `daily at ${s.schedule}`);

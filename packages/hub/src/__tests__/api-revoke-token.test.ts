@@ -755,7 +755,7 @@ describe("POST /api/auth/revoke-token — live operator token + actor (hub#931)"
         // The refusal NAMES the reason, not just "forbidden".
         expect(body.error_description).toContain("live operator token");
         expect(body.error_description).toContain("module-ops");
-        expect(body.error_description).toContain("rotate-operator");
+        expect(body.error_description).toContain("parachute user password");
         // And the row is genuinely untouched.
         expect(findTokenRowByJti(db, victim)?.revokedAt).toBeNull();
       } finally {

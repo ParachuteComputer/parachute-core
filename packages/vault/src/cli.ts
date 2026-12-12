@@ -1182,7 +1182,7 @@ async function cmdCreate(args: string[]) {
   console.log();
   console.log(`Connect your AI: claude mcp add --transport http parachute-${name} ${endpoint}`);
   console.log(`  (no token needed — you'll sign in on first use)`);
-  console.log(`Need a header-auth token for a script? parachute auth mint-token --scope vault:${name}:read`);
+  console.log(`Need a header-auth key for a script? parachute keys new <name> --vault ${name} --can read`);
 }
 
 function cmdList() {
@@ -1481,7 +1481,7 @@ async function cmdMcpConfig(args: string[]): Promise<void> {
   const bearer = tokenArg.value ?? process.env.PARACHUTE_VAULT_TOKEN;
   if (!bearer) {
     console.error("No bearer token provided. Pass --token <bearer> or set PARACHUTE_VAULT_TOKEN.");
-    console.error("  Mint a hub JWT with: parachute-vault mcp-install --vault " + vaultName + "   (or `parachute auth mint-token`)");
+    console.error("  Mint a key with: parachute setup mcp --vault " + vaultName + "   (or `parachute keys new <name> --vault " + vaultName + " --can read`)");
     console.error("  Or use --env-vars to emit the template form (safe to commit; expands at runtime).");
     process.exit(1);
   }
@@ -1608,7 +1608,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
       console.error(
         "No operator token found at ~/.parachute/operator.token. The default install path " +
           "(--mint) requires a hub-issued operator token to mint scope-narrow JWTs.\n" +
-          "  Fix: run `parachute auth rotate-operator` to create one, then re-run.\n" +
+          "  Fix: run `parachute user password` to create one, then re-run.\n" +
           "  Or:  use `--token <bearer>` to paste an existing token, or set VAULT_AUTH_TOKEN.",
       );
       process.exit(1);
@@ -1896,7 +1896,7 @@ function cmdTokens(args: string[]) {
       "`parachute-vault tokens create` was removed at 0.5.0 — vault no longer mints its own tokens.\n" +
         "  Mint a hub-issued JWT instead:\n" +
         "    parachute-vault mcp-install --scope vault:<verb>   # wire an MCP client\n" +
-        "    parachute auth mint-token --scope vault:<name>:<verb>   # for scripts\n" +
+        "    parachute keys new <name> --vault <vault> --can read|write   # for scripts\n" +
         "  See UPGRADING.md (pvt_* token removal, vault#282).",
     );
     process.exit(1);
@@ -4273,7 +4273,7 @@ async function createVault(
     guidance:
       "No token minted — this vault uses per-user OAuth (sign in on first connect). " +
       "Need a header-auth token for a script? Run " +
-      `\`parachute auth mint-token --scope vault:${name}:read\` (or \`:write\`).`,
+      `\`parachute keys new <name> --vault ${name} --can read\` (or \`--can write\`).`,
   };
 }
 
@@ -4620,7 +4620,7 @@ Vaults:
 
 Tokens (vault#282 Stage 2 — vault is a pure hub resource-server; it no longer
 mints its own tokens. Mint a hub-issued JWT with \`parachute-vault mcp-install\`
-or \`parachute auth mint-token --scope vault:<name>:<verb>\`. \`list\` / \`revoke\`
+or \`parachute keys new <name> --vault <vault> --can read|write\`. \`list\` / \`revoke\`
 below operate on any vestigial pre-0.5.0 rows for cleanup.):
   parachute-vault tokens                          List vault-DB tokens (every vault)
   parachute-vault tokens list --vault <name>      List tokens for one vault only

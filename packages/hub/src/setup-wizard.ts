@@ -1326,7 +1326,7 @@ function renderMcpTile(vaultName: string, hubOrigin: string): string {
       grant. The per-vault URL is the narrower option. For headless
       clients that can't do the browser flow, mint a hub token at
       <a href="/admin/tokens"><code>/admin/tokens</code></a> (or with
-      <code>parachute auth mint-token</code>) and append
+      <code>parachute keys new &lt;name&gt; --vault &lt;vault&gt; --can read</code>) and append
       <code>--header "Authorization: Bearer &lt;token&gt;"</code>.</p>
   </div>`;
 }

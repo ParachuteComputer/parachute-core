@@ -65,7 +65,7 @@ export class NoOperatorTokenError extends Error {
   override name = "NoOperatorTokenError";
   constructor() {
     super(
-      "no operator token — run `parachute auth rotate-operator` to mint one (looked for ~/.parachute/operator.token)",
+      "no operator token — run `parachute user password` to mint one (looked for ~/.parachute/operator.token)",
     );
   }
 }

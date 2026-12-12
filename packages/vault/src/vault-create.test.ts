@@ -229,8 +229,9 @@ describe("vault create — OAuth-first auth (vault#442)", () => {
     );
     expect(stdout).toContain("no token needed");
     // Scope-narrow opt-in pointer, never admin.
-    expect(stdout).toContain("parachute auth mint-token --scope vault:connectme:read");
+    expect(stdout).toContain("parachute keys new <name> --vault connectme --can read");
     expect(stdout).not.toContain("vault:connectme:admin");
+    expect(stdout).not.toContain("--can admin");
   });
 
   test("--scope admin is rejected from the create flow (admin never mintable here)", () => {

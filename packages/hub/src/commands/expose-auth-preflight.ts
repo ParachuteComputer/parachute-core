@@ -153,7 +153,7 @@ function printTokenGuidance(r: Resolved): void {
   r.log("");
   r.log("For programmatic / headless clients (scripts, CI), mint a hub token:");
   r.log("  • Admin → Vaults → Connect  (mints a scope-narrow token + copy-paste header)");
-  r.log(`  • parachute auth mint-token --scope vault:${name}:read   # or :write`);
+  r.log(`  • parachute keys new <name> --vault ${name} --can read   # or --can write`);
   r.log("    → attach the printed JWT as  Authorization: Bearer <hub-jwt>");
 }
 

@@ -193,6 +193,18 @@ export function announce(n: Notice, home: string, now = new Date()): void {
   }
 }
 
+/** `parachute user --help`: the people who sign in. */
+export function userHelp(): string {
+  return [
+    "parachute user — manage the people who sign in",
+    "",
+    "  parachute user list [--json]            list hub accounts",
+    "  parachute user password                 set or change an account password",
+    "  parachute user 2fa <status|enroll|disenroll>   manage two-factor authentication",
+    "  parachute user pubkey add <pubkey>      link a Nostr pubkey to an account",
+  ].join("\n");
+}
+
 /** `parachute help`: the front door, in four groups. `help --all` adds every command today's names still answer. */
 export function frontHelp(): string {
   return [

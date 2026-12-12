@@ -691,7 +691,7 @@ describe("parachute auth rotate-operator", () => {
       };
       const { code, stderr } = await captureOutput(() => auth(["rotate-operator"], deps));
       expect(code).toBe(1);
-      expect(stderr).toContain("set-password");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -1386,7 +1386,7 @@ describe("parachute auth mint-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("operator.token");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -1567,7 +1567,7 @@ describe("parachute auth mint-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("lacks parachute:host:auth scope");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
       expect(stdout).toBe("");
     } finally {
       tmp.cleanup();
@@ -2438,7 +2438,7 @@ describe("parachute auth revoke-token", () => {
       const { code, stderr } = await captureOutput(() => auth(["revoke-token", "any-jti"], deps));
       expect(code).toBe(1);
       expect(stderr).toContain("lacks parachute:host:auth scope");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -2452,7 +2452,7 @@ describe("parachute auth revoke-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("operator.token");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -2488,7 +2488,7 @@ describe("parachute auth revoke-token", () => {
       // The error NAMES the reason, and the remedy.
       expect(stderr).toContain("live operator token");
       expect(stderr).toContain("module-ops");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
       expect(stderr).toContain("--break-glass");
 
       // The row is untouched — the guard refuses, it doesn't half-revoke.

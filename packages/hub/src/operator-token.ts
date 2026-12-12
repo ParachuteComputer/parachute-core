@@ -174,7 +174,7 @@ export function readOperatorTokenJti(dir: string = configDir()): string | null {
  * takes module-ops down with it, and `rotate-operator` is the safe path.
  */
 export function liveOperatorTokenRevokeRefusal(jti: string, dir: string = configDir()): string {
-  return `jti ${jti} is the live operator token at ${operatorTokenPath(dir)} — revoking it would break module-ops (start/stop/restart/upgrade) on this box. Run \`parachute auth rotate-operator\` to replace it first`;
+  return `jti ${jti} is the live operator token at ${operatorTokenPath(dir)} — revoking it would break module-ops (start/stop/restart/upgrade) on this box. Run \`parachute user password\` to replace it first`;
 }
 
 export interface MintOperatorTokenOpts {
@@ -564,7 +564,7 @@ export async function useOperatorTokenWithAutoRotate(
   // re-call this with a hand-rolled payload would land here.
   if (remaining <= 0) {
     throw new OperatorTokenExpiredError(
-      "your operator token has expired; run `parachute auth rotate-operator` to re-mint",
+      "your operator token has expired; run `parachute user password` to refresh it",
     );
   }
 

@@ -177,7 +177,7 @@ describe("attach-channel", () => {
       t.deps,
     );
     expect(code).toBe(1);
-    expect(t.sinks.errText()).toContain("rotate-operator");
+    expect(t.sinks.errText()).toContain("parachute user password");
   });
 
   test("missing --relay / --channel fails before any request", async () => {

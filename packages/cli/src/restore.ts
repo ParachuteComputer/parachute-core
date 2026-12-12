@@ -280,8 +280,18 @@ export function verifySnapshot(snap: Snapshot, only?: { prefix: string; vault: s
 }
 
 export function verifyCommand(args: string[], home: string, env: NodeJS.ProcessEnv, out: (s: string) => void, err: (s: string) => void): number {
+  const unknownFlag = args.find((a) => a.startsWith("-") && a !== "--json");
+  if (unknownFlag) {
+    err(`parachute backup verify: unknown flag "${unknownFlag}"\nusage: parachute backup verify [<snapshot>] [--json]`);
+    return EXIT.usage;
+  }
+  const positionals = args.filter((a) => !a.startsWith("-"));
+  if (positionals.length > 1) {
+    err(`parachute backup verify: unexpected argument "${positionals[1]}"\nusage: parachute backup verify [<snapshot>] [--json]`);
+    return EXIT.usage;
+  }
   const json = args.includes("--json");
-  const name = args.find((a) => !a.startsWith("-"));
+  const name = positionals[0];
   let snap: Snapshot;
   try {
     snap = findSnapshot(home, env, name);

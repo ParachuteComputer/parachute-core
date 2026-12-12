@@ -1079,7 +1079,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "fail",
       detail: `operator.token at ${path} is not a decodable JWT`,
-      fix: "parachute auth rotate-operator",
+      fix: "parachute user password",
     };
   }
   if (!iss) {
@@ -1088,7 +1088,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "fail",
       detail: "operator.token has no `iss` claim",
-      fix: "parachute auth rotate-operator",
+      fix: "parachute user password",
     };
   }
 
@@ -1103,7 +1103,7 @@ function checkOperatorToken(
         title: "operator.token valid + issuer matches",
         status: "fail",
         detail: `operator.token (jti=${jti}) was REVOKED at ${revokedAt} — the JWT still parses and its issuer may still match, but the hub rejects it, so module-ops (start/stop/restart/upgrade) will 401`,
-        fix: "parachute auth rotate-operator",
+        fix: "parachute user password",
       };
     }
   }
@@ -1131,7 +1131,7 @@ function checkOperatorToken(
     title: "operator.token valid + issuer matches",
     status: "fail",
     detail: `operator.token issuer (${iss}) doesn't match any origin this hub answers on — the "not signed in to the hub" class. Expected one of: ${knownIssuers.join(", ")}`,
-    fix: "parachute start hub  # self-heals the issuer; or `parachute auth rotate-operator`",
+    fix: "parachute start hub  # self-heals the issuer; or `parachute user password`",
   };
 }
 

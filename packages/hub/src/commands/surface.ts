@@ -117,14 +117,14 @@ async function requireOperatorHostAuth(
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`${label}: operator token invalid — ${msg}`);
     console.error(
-      "run `parachute auth rotate-operator` to mint a fresh one, or check that the hub origin matches",
+      "run `parachute user password` to refresh it, or check that the hub origin matches",
     );
     return 1;
   }
   if (!used) {
     console.error(`${label}: no operator token found at ~/.parachute/operator.token`);
     console.error(
-      "run `parachute auth set-password` (first run) or `parachute auth rotate-operator` to mint one",
+      "run `parachute user password` to create an admin and mint an operator credential",
     );
     return 1;
   }
@@ -145,7 +145,7 @@ async function requireOperatorHostAuth(
   if (!tokenScope.includes("parachute:host:auth")) {
     console.error(`${label}: operator token lacks parachute:host:auth scope`);
     console.error(
-      "narrowed scope-sets without `auth` (install/start/expose/vault) can't manage deploy tokens — run `parachute auth rotate-operator --scope-set auth` (or `admin`)",
+      "narrowed scope-sets without `auth` (install/start/expose/vault) can't manage deploy tokens — run `parachute user password` to refresh the operator credential with full admin scope",
     );
     return 1;
   }
@@ -427,7 +427,7 @@ async function runTokenRevoke(args: readonly string[], deps: SurfaceDeps): Promi
         console.error(
           `${label}: jti ${jti} is not a surface deploy token (it is a ${result.createdVia} token)`,
         );
-        console.error("use `parachute auth revoke-token` to revoke non-surface tokens");
+        console.error("use `parachute keys revoke <name|jti>` to revoke non-surface keys");
         return 1;
     }
   } finally {

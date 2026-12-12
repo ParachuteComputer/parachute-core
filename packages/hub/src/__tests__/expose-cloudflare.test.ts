@@ -219,7 +219,7 @@ describe("exposeCloudflareUp", () => {
       expect(joined).toContain("parachute auth set-password");
       // Scripts/machines path points at the hub-JWT mint (vault#412 / hub#466
       // DROPped `vault tokens create`), not the removed pvt_* command.
-      expect(joined).toContain("parachute auth mint-token --scope vault:");
+      expect(joined).toContain("parachute keys new <name> --vault <vault> --can read");
       expect(joined).toContain("Bearer <hub-jwt>");
       expect(joined).not.toContain("vault tokens create");
       expect(joined).not.toContain("pvt_");

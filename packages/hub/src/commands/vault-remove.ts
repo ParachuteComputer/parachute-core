@@ -320,7 +320,7 @@ export async function vaultRemove(args: string[], deps: VaultRemoveDeps = {}): P
     // The operator token was rejected by the hub — guide to re-mint rather than
     // dumping the raw status (matches module-ops-client's posture).
     logError(`parachute vault remove: the hub rejected the operator token (${error_description}).`);
-    logError("Run `parachute auth rotate-operator` to mint a fresh one, then retry.");
+    logError("Run `parachute user password` to refresh the operator credential, then retry.");
     return 1;
   }
 
