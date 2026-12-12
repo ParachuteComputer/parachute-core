@@ -17,8 +17,8 @@ the wire-level detail.
 - **Retention never prunes the last good copy of a vault.** A backup taken after a vault was deleted or emptied used
   to prune the earlier, good snapshot (the same day's included). Manifests now record each vault's record count. When
   the newest snapshot has lost a vault (its `vault.db` missing, sharply fewer records, or its folder gone: that one for
-  30 days), the newest earlier snapshot holding it and the fullest one are kept, and the run says so
-  (docs/BACKUPS.md, "Kept").
+  30 days from the backup that found it gone), the newest earlier snapshot holding it and the fullest one are kept,
+  and the run says so (docs/BACKUPS.md, "Kept").
 - **`parachute backup verify` refuses what `restore` refuses.** It used to pass a snapshot whose manifest held a path
   that leaves its vault's folder (or an attachment place with `../`), which the restore then refused. One rule now.
 - **`parachute doctor` checks hub.db and each vault.db by itself** (read-only, `PRAGMA quick_check`). A missing or

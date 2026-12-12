@@ -77,7 +77,8 @@ the home's own disk.
   newest that holds it (the latest work) and the one holding most of its records (a vault lost over several backups).
   Lost means: its `vault.db` is missing; it holds sharply fewer records (none, or half or fewer having lost at least 5);
   or it is gone from the home entirely (its folder deleted, or `vault/data` unreadable). The last looks the same as a
-  vault removed or renamed on purpose, so it is kept for 30 days after the vault was last backed up, then lets go. A
+  vault removed or renamed on purpose, so it is kept for 30 days from the first backup that found it gone (that
+  snapshot, and the last one listing the vault, are kept too, so the 30 days don't slide), then lets go. A
   vault that held no records keeps nothing. The run says which snapshots it kept and why (`held` in last-backup.json,
   and a `WARNING` line), and warns about each registered vault whose `vault.db` is missing. Kept snapshots age out
   normally once a backup holds the vault whole again. If the loss was on purpose (a vault you emptied or removed),

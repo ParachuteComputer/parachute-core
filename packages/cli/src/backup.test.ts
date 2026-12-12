@@ -612,7 +612,7 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     db3.close();
     const none = runBackup(h.home, { now: at(0, 11), env: h.env });
     expect(none.held?.map((x) => x.snapshot)).toEqual([four.snapshot!]);
-    expect(none.held![0]!.why).toContain("had 4 records in it and has 0");
+    expect(none.held![0]!.why).toContain("is in it (4 records), and has 0");
     expect(ten.snapshot).toBeDefined();
   });
 
@@ -656,6 +656,24 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     const after = runBackup(h.home, { now: at(41, 8), env: h.env });
     expect(after.held?.map((x) => x.snapshot)).toContain(good.snapshot!);
     expect(listSnapshots(h.dir)).toContain(good.snapshot!);
+    // Daily backups go on. Retention prunes the snapshots in between, but the 30 days still count from day 41.
+    for (let d = 42; d <= 70; d++) runBackup(h.home, { now: at(d, 8), env: h.env });
+    expect(listSnapshots(h.dir)).toContain(good.snapshot!);
+    const done = runBackup(h.home, { now: at(72, 8), env: h.env });
+    expect(done.held).toBeUndefined();
+    expect(listSnapshots(h.dir)).not.toContain(good.snapshot!);
+  });
+
+  test("a vault removed while backups were off is still held 30 days from the first backup that found it gone", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(h.vault, { recursive: true });
+    runBackup(h.home, { now: at(35, 8), env: h.env }); // the box was off for five weeks
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(35, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held); // a policy that keeps only today
+    expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(held[0]!.why).toContain("30 days after it was found gone");
+    expect(listSnapshots(h.dir)).toEqual([good.snapshot!, snapshotName(at(35, 8))]);
   });
 
   test("days of backups without the vault keep one good copy, not every snapshot", () => {

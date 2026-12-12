@@ -987,26 +987,25 @@ export const VANISHED_GRACE_DAYS = 30;
  * is gone from the home entirely (its folder deleted, or vault/data unreadable: `vanished`, held only for
  * VANISHED_GRACE_DAYS, as a vault removed on purpose looks the same), or one it holds sharply fewer records of.
  */
-export function lossSince(dir: string, older: string, newest: string): { vault: string; records: number | null; vanished: boolean; why: string }[] {
+export function lossSince(dir: string, older: string, newest: string): { vault: string; records: number | null; vanished: boolean; why: string; reason: string }[] {
   const was = vaultRecords(dir, older);
   const now = vaultRecords(dir, newest);
   if (!was || !now) return [];
-  const lost: { vault: string; records: number | null; vanished: boolean; why: string }[] = [];
+  const lost: { vault: string; records: number | null; vanished: boolean; why: string; reason: string }[] = [];
   for (const [v, before] of was.counts) {
     const had = before ? ` (${plural(before, "record")})` : "";
     if (!now.counts.has(v)) {
       if (before === 0) continue; // a vault that held nothing loses nothing
-      lost.push(
-        now.missing.has(v)
-          ? { vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, and its vault.db was missing at ${newest}` }
-          : { vault: v, records: before, vanished: true, why: `the vault ${v} is in it${had} and gone from the home at ${newest}` },
-      );
+      const vanished = !now.missing.has(v);
+      const reason = vanished ? `and gone from the home at ${newest}` : `and its vault.db was missing at ${newest}`;
+      lost.push({ vault: v, records: before, vanished, why: `the vault ${v} is in it${had}, ${reason}`, reason });
       continue;
     }
     const after = now.counts.get(v);
     if (before == null || after == null) continue;
     if (before > 0 && (after === 0 || (before - after >= SHRINK_MIN_LOST && after * 2 <= before))) {
-      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} had ${plural(before, "record")} in it and has ${after} in ${newest}` });
+      const reason = `and has ${after} in ${newest}`;
+      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, ${reason}`, reason });
     }
   }
   return lost;
@@ -1014,8 +1013,8 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
 
 /**
  * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So are,
- * for each vault the newest lost (lossSince), the newest earlier snapshot holding it and the one holding most of its
- * records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
+ * for each vault the newest lost (lossSince), the newest earlier snapshot showing the loss and the one holding most of
+ * its records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
  */
 export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION, held: Held[] = []): number {
   const all = listSnapshots(dir);
@@ -1028,33 +1027,56 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     return m?.version === 2 && !m.unreadable?.length;
   });
   if (complete) keep.add(complete);
-  // For each lost vault, two copies at most: the newest earlier snapshot holding it (the latest work) and the one
-  // holding most of its records (a vault lost over several backups, 100 then 40 then 0, keeps the 100 too).
+  // For each lost vault, two copies at most: the newest earlier snapshot that shows the loss (the latest work) and the
+  // one holding most of its records (a vault lost over several backups, 100 then 40 then 0, keeps the 100 too).
   const newest = all[all.length - 1];
   if (newest) {
     const newestAt = snapshotDate(newest)!.getTime();
-    const lost = new Map<string, { why: string; vanished: boolean }>();
+    const lost = new Map<string, { reason: string; vanished: boolean }>();
     const latest = new Map<string, string>();
-    const fullest = new Map<string, { snapshot: string; records: number }>();
-    const seen = new Map<string, number>(); // when each vault was last in a snapshot (held or missing), newest first
+    const fullest = new Map<string, { snapshot: string; records: number | null }>();
+    const records = new Map<string, Map<string, number | null>>(); // snapshot → vault → its records
+    // A vanished vault: the last snapshot listing it (held or missing) and the first after it that doesn't, when it
+    // was found gone. Both are pinned while it is held, so its 30 days count from the removal and don't slide.
+    const lastSeen = new Map<string, string>();
+    const foundGone = new Map<string, string>();
+    let later = newest;
     for (const name of [...all].reverse()) {
       if (name === newest) continue;
       const r = vaultRecords(dir, name);
-      for (const v of [...(r?.counts.keys() ?? []), ...(r?.missing ?? [])]) if (!seen.has(v)) seen.set(v, snapshotDate(name)!.getTime());
-      for (const [v, records] of r?.counts ?? []) {
-        if (!latest.has(v)) latest.set(v, name);
-        const f = fullest.get(v);
-        if (!f || (records ?? -1) > f.records) fullest.set(v, { snapshot: name, records: records ?? -1 });
+      if (r) records.set(name, r.counts);
+      for (const v of [...(r?.counts.keys() ?? []), ...(r?.missing ?? [])]) {
+        if (!lastSeen.has(v)) (lastSeen.set(v, name), foundGone.set(v, later));
       }
-      for (const l of lossSince(dir, name, newest)) if (!lost.has(l.vault)) lost.set(l.vault, { why: l.why, vanished: l.vanished });
+      for (const [v, n] of r?.counts ?? []) {
+        const f = fullest.get(v);
+        if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
+      }
+      for (const l of lossSince(dir, name, newest)) {
+        if (!latest.has(l.vault)) latest.set(l.vault, name);
+        if (!lost.has(l.vault)) lost.set(l.vault, { reason: l.reason, vanished: l.vanished });
+      }
+      later = name;
     }
     const whys = new Map<string, Set<string>>();
+    const hold = (snap: string | undefined, why: string) => {
+      if (snap && snap !== newest) whys.set(snap, (whys.get(snap) ?? new Set()).add(why));
+    };
+    const grace = VANISHED_GRACE_DAYS * 86_400_000;
     for (const [v, l] of lost) {
-      // Gone from the home entirely looks the same as removed on purpose: held 30 days from when it was last seen.
-      if (l.vanished && newestAt - (seen.get(v) ?? 0) > VANISHED_GRACE_DAYS * 86_400_000) continue;
-      const until = l.vanished ? `kept until ${VANISHED_GRACE_DAYS} days after the vault was last backed up` : "kept until a backup holds the vault whole again";
+      // Gone from the home entirely looks the same as removed on purpose: held 30 days from when it was found gone.
+      const gone = foundGone.get(v);
+      if (l.vanished && (!gone || newestAt - snapshotDate(gone)!.getTime() > grace)) continue;
+      const reason = l.vanished ? `and gone from the home at ${gone}` : l.reason;
+      const until = l.vanished ? `kept until ${VANISHED_GRACE_DAYS} days after it was found gone` : "kept until a backup holds the vault whole again";
       for (const snap of new Set([latest.get(v), fullest.get(v)?.snapshot])) {
-        if (snap) whys.set(snap, (whys.get(snap) ?? new Set()).add(`${l.why} (${until})`));
+        if (!snap) continue;
+        const n = records.get(snap)?.get(v);
+        hold(snap, `the vault ${v} is in it${n ? ` (${plural(n, "record")})` : ""}, ${reason} (${until})`);
+      }
+      if (l.vanished) {
+        hold(lastSeen.get(v), `the last snapshot listing the vault ${v}, which was gone from the home at ${gone} (kept while the snapshots holding it are)`);
+        hold(gone, `when the vault ${v} was found gone from the home (its ${VANISHED_GRACE_DAYS} days count from here)`);
       }
     }
     for (const [name, why] of whys) {
