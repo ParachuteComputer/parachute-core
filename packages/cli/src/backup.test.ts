@@ -668,6 +668,24 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(listSnapshots(h.dir)).toEqual([full.snapshot!, newer.snapshot!, snapshotName(at(3, 8))]);
   });
 
+  test("a newest copy that can't be read keeps the last readable one", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const bad = runBackup(h.home, { now: at(1, 8), env: h.env }).snapshot!;
+    // Damage the newest snapshot's copy: no count in its manifest, and a vault.db that isn't a database.
+    const mPath = join(h.dir, "snapshots", bad, "manifest.json");
+    const m = JSON.parse(readFileSync(mPath, "utf8"));
+    delete m.vaults.notes.records;
+    writeFileSync(mPath, JSON.stringify(m));
+    const db = join(h.dir, "snapshots", bad, "home", "vault", "data", "notes", "vault.db");
+    rmSync(db);
+    writeFileSync(db, "not a database, made up");
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(1, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(held[0]!.why).toContain("can't be read");
+  });
+
   test("on the first backup after the loss, the copy just before it is the latest work", () => {
     const h = makeHome();
     addNotes(h.vault, 99); // 100 records

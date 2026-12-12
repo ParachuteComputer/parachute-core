@@ -1002,7 +1002,14 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
       continue;
     }
     const after = now.counts.get(v);
-    if (before == null || after == null) continue;
+    if (before == null) continue;
+    if (after == null) {
+      // The newest copy can't be read (a damaged vault.db): treated like a missing one.
+      if (before === 0) continue;
+      const reason = `and its records can't be read in ${newest}`;
+      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, ${reason}`, reason });
+      continue;
+    }
     if (before > 0 && (after === 0 || (before - after >= SHRINK_MIN_LOST && after * 2 <= before))) {
       const reason = `and has ${after} in ${newest}`;
       lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, ${reason}`, reason });
@@ -1051,10 +1058,9 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
       }
       for (const [v, n] of r?.counts ?? []) {
         // The latest work: the newest copy with more records than the newest snapshot has (one as empty adds nothing).
-        // Counts only: a copy with as many records as the newest, but different ones, isn't told apart. An unknown
-        // count in the newest never makes a loss (lossSince), so it isn't compared.
-        const after = newestRecords?.counts.get(v);
-        if (!latest.has(v) && after !== null && (n == null || n > (after ?? 0))) latest.set(v, name);
+        // Counts only: a copy with as many records as the newest, but different ones, isn't told apart. An unreadable
+        // copy is passed over; an unreadable newest counts as empty.
+        if (!latest.has(v) && n != null && n > (newestRecords?.counts.get(v) ?? 0)) latest.set(v, name);
         const f = fullest.get(v);
         if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
       }
