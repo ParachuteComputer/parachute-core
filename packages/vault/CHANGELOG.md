@@ -14,8 +14,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `transcription_error`).
 - **Optional transcript cleanup, off by default:** `transcription.cleanup.url` (`TRANSCRIPTION_CLEANUP_URL`, any
   OpenAI-compatible chat-completions server), `transcription.cleanup.model`, and the `TRANSCRIPTION_CLEANUP_TOKEN`
-  secret. Cleanup may fix punctuation and casing and drop hesitations (`uh`, `erm`, `hmm`; `um` only at the start or
-  where punctuation follows it, since German `um` is a word; none next to a number or inside `uh-huh`). A word-by-word
+  secret. Cleanup may fix punctuation and casing and drop hesitations (`uh`, `erm`, `hmm`; `um` only where
+  punctuation follows it, since German `um` is a word; none next to a number or inside `uh-huh`). A word-by-word
   guard (`core/src/transcription/faithfulness.ts`, no Node or Bun, so Cloud can import it) refuses any added,
   dropped, changed or reordered word, a changed number, sign, currency or `%`, an apostrophe that makes a different
   word (`were` → `we're`), and markdown the raw text didn't have. Refused or failed cleanup keeps the raw words in the

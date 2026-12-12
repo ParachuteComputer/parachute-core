@@ -169,6 +169,8 @@ export async function fetchLiveTranscriptionStatus(
     const resp = await fetchImpl(`${vaultUrl}/health`, {
       method: "GET",
       headers,
+      // Never follow a redirect: the token is meant for this loopback server alone.
+      redirect: "manual",
       signal: controller.signal,
     });
     if (!resp.ok) return null;

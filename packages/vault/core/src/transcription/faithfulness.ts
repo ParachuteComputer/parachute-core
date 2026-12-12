@@ -256,8 +256,8 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
 }
 
 /**
- * Fillers that are also words in another language (German `um`: "um halb fünf"). Cleanup may drop one only at the
- * very start of the text, or where punctuation or the text's end follows it (`Um, so…`, `…and um.`).
+ * Fillers that are also words in another language (German `um`: "Um halb fünf"). Cleanup may drop one only where
+ * punctuation or the text's end follows it (`Um, so…`, `…and um.`), even at the start of the text.
  */
 const SET_OFF_ONLY: ReadonlySet<string> = new Set(["um"]);
 
@@ -285,7 +285,8 @@ function rawContext(text: string): RawToken[] {
       before: s.slice(0, start).replace(/[ \t]+$/, "").slice(-1),
       after: s.slice(end).replace(/^[ \t]+/, "").slice(0, 1),
       // A hyphen joining it to another word (`uh-huh`), not a trailing stutter (`uh- we`).
-      hyphened: /[\p{L}\p{N}]-+$/u.test(s.slice(Math.max(0, start - 4), start)) || /^-+[\p{L}\p{N}]/u.test(s.slice(end, end + 4)),
+      // One hyphen between it and a word (`uh-huh`); `--` is a dash, and a trailing `uh-` a stutter.
+      hyphened: /[\p{L}\p{N}]-$/u.test(s.slice(Math.max(0, start - 2), start)) || /^-[\p{L}\p{N}]/u.test(s.slice(end, end + 2)),
     });
   }
   return out;
@@ -306,7 +307,7 @@ function droppableFiller(tokens: string[], i: number, ctx: RawToken[]): boolean 
   if (isNumber(tokens[i - 1]) && !sentenceEnd(c.before)) return false;
   if (isNumber(tokens[i + 1]) && !sentenceEnd(c.after)) return false;
   if (c.hyphened) return false;
-  if (SET_OFF_ONLY.has(t)) return i === 0 || c.after === "" || c.after === "\n" || /\p{P}/u.test(c.after);
+  if (SET_OFF_ONLY.has(t)) return c.after === "" || c.after === "\n" || /\p{P}/u.test(c.after);
   return true;
 }
 
