@@ -277,7 +277,7 @@ export function upsertPlainTag(db: Database, name: string, patch: { description?
  * silently succeeded pre-#552. `cycle` is the offending path, e.g.
  * `["A", "B", "A"]` for a direct A↔B cycle, or the longer chain for a
  * transitive one; the SERVER layer scope-scrubs out-of-scope names in it
- * for a tag-scoped caller (`scrubParentCycleError` in src/tag-scope.ts),
+ * for a tag-scoped caller (`scrubParentCycleError` in core/src/rest/scope.ts),
  * same posture as `TagFieldConflictError`.
  */
 /**
@@ -989,7 +989,7 @@ export interface TagFieldViolation {
    * (scope-unaware by architecture); the SERVER layers scrub it — and
    * generalize `message` — when the declarer is outside a tag-scoped
    * caller's allowlist (`scrubTagFieldViolationsByScope` in
-   * src/tag-scope.ts), so a scoped session learns THAT a conflict exists
+   * core/src/rest/scope.ts), so a scoped session learns THAT a conflict exists
    * (the write is still rejected — integrity is scope-independent) but not
    * WHICH out-of-scope tag it conflicts with or what that tag declares.
    */

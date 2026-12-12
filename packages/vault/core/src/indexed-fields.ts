@@ -67,7 +67,7 @@ export class IndexedFieldError extends Error {
    * by `declareField` (vault#554 auth-and-scope fold): the message names
    * the other declarer tag(s), which a tag-scoped caller must not learn
    * when they're outside its allowlist. `declarer_tags` lets the server
-   * layer (`scrubIndexedFieldConflictError` in src/tag-scope.ts) detect
+   * layer (`scrubIndexedFieldConflictError` in core/src/rest/scope.ts) detect
    * that case and generalize the message. Absent on the solo own-field
    * throws (invalid name, unsupported type), whose messages name no other
    * tag.

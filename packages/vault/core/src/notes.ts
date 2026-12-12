@@ -2594,7 +2594,7 @@ let visibleSearchSeq = 0;
  * seen) and `denies` (a note carrying it is hidden, whatever else it carries). Then the predicate is exactly
  * "has a tag that admits and none that denies" (no tags: not visible), which SQL can state over note_tags.
  * `byTag` MUST agree with the function it is attached to; the tag-scope builders attach it
- * (src/tag-scope.ts) and a property test compares the two.
+ * (core/src/rest/scope.ts) and a property test compares the two.
  */
 export type NoteVisible = ((note: Note) => boolean) & { byTag?: (tag: string) => { admits: boolean; denies: boolean } };
 
