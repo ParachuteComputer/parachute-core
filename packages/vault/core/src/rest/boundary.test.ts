@@ -249,6 +249,13 @@ describe("core/src/rest/ import boundary (workerd safety)", () => {
     expect(violations).toEqual([]);
   });
 
+  // T-700 K-8: the MCP tag-scope wrappers (deny by default) live outside rest/ but are shared with Cloud the same way.
+  test("core/src/mcp-scope.ts imports only from inside core/src/ with zero Node/Bun built-ins", () => {
+    const file = join(CORE_SRC_DIR, "mcp-scope.ts");
+    const source = readFileSync(file, "utf8");
+    expect([...auditSourceImports(file, source, { checkTargetExists: true }), ...auditSourceGlobals(file, source)]).toEqual([]);
+  });
+
   test("audit rejects Node/Bun built-ins, external packages, and imports escaping core/src/", () => {
     const fakeFile = join(REST_DIR, "example.ts");
     const cases: Array<{ name: string; code: string; expectedSpec: string }> = [

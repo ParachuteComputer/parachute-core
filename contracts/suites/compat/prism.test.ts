@@ -249,10 +249,19 @@ describe("compat/prism: MCP tools per scope", () => {
     expect(ADMIN_ONLY_TOOLS.filter((t) => names.includes(t))).toEqual([]);
   });
 
-  test("an admin pass sees the vault-rw allowlist and the admin-only tools", async () => {
+  // Benjamin's suite only notes whether an admin token sees the admin verbs (an INFO line, run.mjs); Prism keeps them
+  // from a write token by name. Since T-700 K-8 they are off tools/list (manage-types and manage-keys are listed) and
+  // still answer an admin pass by name.
+  test("an admin pass sees the vault-rw allowlist, and the admin-only tools still answer it", async () => {
     const names = await toolsFor("admin");
     expect(PRISM_VAULT_RW.filter((t) => !names.includes(t))).toEqual([]);
-    expect(ADMIN_ONLY_TOOLS.filter((t) => !names.includes(t))).toEqual([]);
+    const c = await mcp(`${s.vaultViaHub}/mcp`, tokens.admin);
+    try {
+      expect((await c.call("prune-schema", {})).dry_run).toBe(true);
+      expect(Array.isArray((await c.call("manage-token", { action: "list" })).tokens)).toBe(true);
+    } finally {
+      await c.close();
+    }
   });
 });
 

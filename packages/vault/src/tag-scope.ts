@@ -57,7 +57,7 @@ export {
   type PrivateTagsResolution,
 } from "../core/src/rest/scope.ts";
 
-function boxPrivateTagsHost(store: Store): PrivateTagsHost {
+export function boxPrivateTagsHost(store: Store): PrivateTagsHost {
   const name = getVaultNameForStore(store);
   return {
     vaultName: name,

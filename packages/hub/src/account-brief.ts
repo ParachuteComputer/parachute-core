@@ -222,7 +222,7 @@ function render(all: readonly BriefVault[], fit: number): string {
 
   out.push(
     (vaults.length === 1 ? "This person keeps notes in Parachute, in a vault other people read too." : `This person keeps their notes in Parachute, in ${vaults.length} vaults.`) +
-      " A vault is a notebook with its own set of people." +
+      " Each vault is a separate space with its own set of people." +
       (shared.length ? ' Everyone in a vault reads all of it; a tag like "private" hides nothing from them.' : ""),
   );
   for (const v of shown) out.push(line(v, labelMax));

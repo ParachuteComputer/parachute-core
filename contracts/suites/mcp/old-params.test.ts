@@ -32,6 +32,8 @@ const WRITE_TOOLS: Record<string, string[]> = {
 // Back in the short write tools on purpose (#232, T-592: a strict client sends only listed parameters, and an applet
 // needs `extension: "tsx"`). Still checked in the full reference and for being honoured; listed on all four names.
 const WRITE_LISTED_AGAIN = ["extension"];
+// Old names no longer on tools/list (T-700 K-8), still callable.
+const UNLISTED_OLD = ["delete-tag", "rename-tag", "request-attachment-upload"];
 
 async function admin() {
   const s = services();
@@ -186,6 +188,11 @@ describe("mcp/old-params", () => {
       const help = await c.call("vault-info", { help: tool });
       const wanted = params;
       expect(Object.keys(help.parameters.properties)).toEqual(expect.arrayContaining(wanted));
+      // T-700 K-8: an old name Prism's allowlists don't name is off tools/list; its parameters stay in vault-info {help}.
+      if (UNLISTED_OLD.includes(tool)) {
+        expect(listed[tool]).toBeUndefined();
+        continue;
+      }
       // If one comes back into the short list, its row of changes-0.9.json is out of date: update both.
       expect(listed[tool]).toBeDefined();
       expect(wanted.filter((p) => !WRITE_LISTED_AGAIN.includes(p) && listed[tool]!.includes(p))).toEqual([]);

@@ -158,6 +158,25 @@ describe("PATCH /api/vault: description is admin, config stays write, tag-scoped
     must(!listed, "a tag-scoped admin session saw update-vault in tools/list");
     must(updateRefused && infoRefused && (await vaultNow()).description === before.description, "a tag-scoped admin session changed the vault description over MCP");
   });
+
+  // T-700 K-8: a tag-scoped key reaches only the tools the engine narrows (deny by default). Dropping indexed-field
+  // columns and making a tag a type act on the whole vault; before K-8 a tag-scoped admin session could do both.
+  test("MCP: a tag-scoped admin session can't prune the schema or make a tag a type, by the 0.9 name or the old one", async () => {
+    const c = await mcp(`${s.vaultViaHub}/mcp`, await scopedAdmin([MINE]));
+    const ran: string[] = [];
+    try {
+      for (const [name, args] of [
+        ["manage-types", { action: "prune", apply: true }],
+        ["prune-schema", { apply: true }],
+        ["manage-types", { action: "promote", name: MINE }],
+      ] as const) {
+        if ((await c.refused(name, args)) === null) ran.push(`${name} ${JSON.stringify(args)}`);
+      }
+    } finally {
+      await c.close();
+    }
+    must(ran.length === 0, `a tag-scoped admin session ran a whole-vault tool: ${ran.join("; ")}`);
+  });
 });
 
 describe("a tag-scoped reader learns nothing about hidden notes from the truncated warning (L3-10 #2)", () => {

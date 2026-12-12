@@ -52,6 +52,7 @@ import {
 } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
 import { MIGRATE_AS_WRITE } from "./migrate-tag-field.js";
+import { tagScopeCovers } from "./mcp-scope.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
 export type Verb = "read" | "write" | "admin";
@@ -92,6 +93,59 @@ export interface RecordSurfaceOpts {
 }
 
 const VERB_RANK: Record<Verb, number> = { read: 0, write: 1, admin: 2 };
+
+/**
+ * Every name 1.0 removes, with what to use instead: the nine short aliases (mcp-short.ts TOOL_ALIASES) and the five
+ * note-named tools (mcp-records.ts RECORD_TOOL_NAMES). One list for every door (T-700 K-8, design §8): none is listed
+ * on tools/list, and each stays callable until 1.0, with its deprecation note and its use counted.
+ */
+export const OLD_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({ ...TOOL_ALIASES, ...RECORD_TOOL_NAMES });
+
+/**
+ * The old names Prism's agent allowlists still name (Benjamin's prism apps/server/src/agent-profiles.ts; his compat
+ * suite checks them on tools/list, contracts/harness/prism-compat.ts). Prism hands its agents the tools/list entries
+ * its allowlists name, so unlisting these would take them away from its agents: they stay listed until Prism names the
+ * record tools, then this set goes (T-700 K-8, design §8.4). Every other old name is unlisted.
+ */
+export const OLD_NAMES_PRISM_LISTS: ReadonlySet<string> = new Set([
+  "query-notes", "create-note", "update-note", "delete-note", "list-tags", "find-path", "request-attachment-download",
+]);
+
+/** Who is calling, as the door settled it: what {@link listedTools} and {@link callableTool} decide by. */
+export interface McpCaller {
+  /** Does the caller hold `verb` on this vault? */
+  hasVerb: (verb: Verb) => boolean;
+  /** The key carries a tag scope (`scoped_tags`, or a grant narrowed to its types): deny by default (mcp-scope.ts). A
+   *  skills pin alone is not a tag scope. */
+  tagScoped: boolean;
+  /** A member of a shared vault (T-476): never the vault's description. */
+  member?: boolean;
+}
+
+/**
+ * The tool this caller may call by `name`, or undefined (the door answers that as an unknown tool, so a tool the
+ * caller can't reach and one that doesn't exist read the same). Old names count: they stay callable until 1.0. A
+ * tag-scoped caller reaches only the tools mcp-scope.ts covers.
+ */
+export function callableTool<T extends { name: string; requiredVerb?: string }>(surface: readonly T[], caller: McpCaller, name: string): T | undefined {
+  const tool = surface.find((t) => t.name === name);
+  if (!tool) return undefined;
+  if (!caller.hasVerb((tool.requiredVerb ?? "write") as Verb)) return undefined;
+  // T-573: the vault's description is set by an unscoped admin that isn't a member.
+  if (tool.name === "update-vault" && (caller.tagScoped || caller.member === true)) return undefined;
+  if (caller.tagScoped && !tagScopeCovers(tool.name)) return undefined;
+  return tool;
+}
+
+/**
+ * What tools/list shows this caller: what it may call, less {@link OLD_TOOL_NAMES} (but for
+ * {@link OLD_NAMES_PRISM_LISTS}), in the surface's order.
+ */
+export function listedTools<T extends { name: string; requiredVerb?: string }>(surface: readonly T[], caller: McpCaller): T[] {
+  return surface.filter(
+    (t) => (!Object.hasOwn(OLD_TOOL_NAMES, t.name) || OLD_NAMES_PRISM_LISTS.has(t.name)) && callableTool(surface, caller, t.name) === t,
+  );
+}
 
 /**
  * The engine's tools (vault-info already given its door's projection) → the 0.9 surface, in tools/list order. Each

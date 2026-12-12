@@ -76,7 +76,10 @@ describe("files", () => {
     const c = await mcp("write");
     try {
       const names = (await c.tools()).map((t) => t.name);
-      expect(names).toContain("request-attachment-upload");
+      // T-700 K-8: request-attachment-upload is attachment-url's old name: not listed, still callable. Prism's
+      // allowlist names request-attachment-download, which stays listed until Prism names attachment-url.
+      expect(names).toContain("attachment-url");
+      expect(names).not.toContain("request-attachment-upload");
       expect(names).toContain("request-attachment-download");
       const bytes = png();
       const note = await api.post("/notes", { content: "ticketed", path: `${runId("files")}/t` });

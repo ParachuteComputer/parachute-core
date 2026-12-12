@@ -8651,8 +8651,8 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     return names;
   }
 
-  // T-318 §4: the eleven-tool shape, then the old names still listed as aliases through 0.9.
-  // T-407: the record tools lead; the note-named tools follow as aliases through 0.9.
+  // T-318 §4: the eleven-tool shape. T-407: the record tools lead. T-700 K-8: of the old names, only the ones Prism's
+  // agent allowlists name stay listed (core mcp-surface.ts OLD_NAMES_PRISM_LISTS); every old name stays callable.
   test("vault:read sees the 7 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
     const names = await listToolNames(["vault:read"]);
     expect(names).toEqual([
@@ -8670,7 +8670,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     ]);
   });
 
-  test("vault:read + vault:write sees the 12 writer tools, then the aliases a writer may call", async () => {
+  test("vault:read + vault:write sees the 12 writer tools, then the old names Prism lists", async () => {
     const names = await listToolNames(["vault:read", "vault:write"]);
     expect(names).toEqual([
       "query-records",
@@ -8692,9 +8692,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
       "delete-note",
       "list-tags",
       "find-path",
-      "request-attachment-upload",
       "request-attachment-download",
     ]);
+    // T-700 K-8: unlisted, still callable (attachment-url {action: "upload"} replaces it).
+    expect(names).not.toContain("request-attachment-upload");
     expect(names).not.toContain("manage-token");
     // Re-tier (this PR): update-tag/delete-tag/rename-tag/merge-tags are now
     // admin-tier — structure/taxonomy curation, not content authorship.
@@ -8706,24 +8707,21 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("delete-note");
   });
 
-  test("vault:admin sees all 28 (14 tools + 14 aliases) including update-vault + manage-token + prune-schema + the tag-schema tools + all four attachment tools", async () => {
+  test("vault:admin sees all 14 tools and the 7 old names Prism lists (21), including update-vault + manage-keys + all attachment tools", async () => {
     const names = await listToolNames(["vault:read", "vault:write", "vault:admin"]);
     expect(names).toContain("update-vault");
-    expect(names).toContain("manage-token");
-    expect(names).toContain("prune-schema");
     expect(names).toContain("doctor");
-    expect(names).toContain("update-tag");
-    expect(names).toContain("delete-tag");
-    expect(names).toContain("rename-tag");
-    expect(names).toContain("merge-tags");
-    expect(names).toContain("request-attachment-upload");
+    // T-700 K-8: the old names Prism doesn't list are unlisted, still callable.
+    for (const old of ["manage-token", "prune-schema", "update-tag", "delete-tag", "rename-tag", "merge-tags", "request-attachment-upload"]) {
+      expect(names).not.toContain(old);
+    }
     expect(names).toContain("request-attachment-download");
     expect(names).toContain("read-attachment");
     expect(names).toContain("add-attachment");
     expect(names).toContain("manage-types");
     expect(names).toContain("manage-keys");
     expect(names).toContain("docs");
-    expect(names.length).toBe(28); // 14 tools + 14 aliases (T-407: five note-named; T-476: add-attachment, docs; T-573: update-vault)
+    expect(names.length).toBe(21); // 14 tools + the 7 old names Prism lists (T-700 K-8)
   });
 
   test("legacy-derived full token sees all 28 (back-compat)", async () => {
@@ -8761,9 +8759,9 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     const names: string[] = body.result.tools.map((t: any) => t.name);
     expect(names).toContain("docs");
     expect(names).toContain("update-vault");
-    expect(names.length).toBe(28); // 14 tools + 14 aliases (T-407: five note-named; T-476: add-attachment, docs; T-573: update-vault)
-    expect(names).toContain("manage-token");
-    expect(names).toContain("prune-schema");
+    expect(names.length).toBe(21); // 14 tools + the 7 old names Prism lists (T-700 K-8)
+    expect(names).toContain("manage-keys");
+    expect(names).not.toContain("prune-schema");
     expect(names).toContain("doctor");
     closeAllStores();
   });

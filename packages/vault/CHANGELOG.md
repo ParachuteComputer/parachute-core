@@ -6,6 +6,18 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-700 K-8: one MCP tool list; tag scope deny by default)
+- `core/src/mcp-surface.ts` exports `OLD_TOOL_NAMES` (the nine short aliases and the five note-named tools),
+  `listedTools(surface, caller)` and `callableTool(surface, caller, name)`; the box's MCP door (`src/mcp-http.ts`) lists
+  and dispatches through them. Old names are unlisted, except `OLD_NAMES_PRISM_LISTS` (the seven Prism's allowlists
+  name, until Prism moves), and stay callable with their deprecation note and use count.
+- `core/src/mcp-scope.ts` holds the MCP tag-scope wrappers (moved from `src/mcp-tools.ts`, unchanged) and `TAG_SCOPE`,
+  every tool a tag-scoped key may reach and how it is narrowed. Deny by default: a tool with no entry is neither
+  listed nor callable for such a key, and its execute refuses with `tag_scope_violation`. Newly refused to a
+  tag-scoped key: `prune-schema`, `manage-types {action: "prune"}` and `{action: "promote"}`. Web-standard imports only
+  (`core/src/rest/boundary.test.ts` checks the file).
+- The account brief: "Each vault is a separate space with its own set of people" (was "A vault is a notebook…").
+
 ### Added (T-701 C6: transcription enrichment seam — `transcription.diarize`, segments attachment + `?include=derived`, `attachment.transcribed` event & transcript write-back)
 - **Diarization hint on attach & upload-ticket routes + vault config:** `POST /api/notes/:id/attachments` (and
   `/api/records/:id/attachments`), upload-ticket creation (`request-attachment-upload` / `attachment-url`), and inline
