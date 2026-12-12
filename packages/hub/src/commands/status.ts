@@ -2,7 +2,7 @@ import { backupHealth } from "../backup-health.ts";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { servingCoreVaultDir } from "../core-host.ts";
-import { readHubPort } from "../hub-control.ts";
+import { hubPort, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { type SelfProbeState, readHubInstanceFile } from "../hub-instance.ts";
 import {
@@ -583,7 +583,7 @@ interface BuildSupervisorRowsArgs {
  */
 async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<StatusRow[]> {
   const { manifest, configDir, installSourceDeps, servedResolutionDeps, hubSrcDir, sup } = args;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = hubPort(configDir);
 
   // Probe the hub once: it's both the hub row's liveness signal AND the gate for
   // whether the supervisor (module states) is reachable. Bounded; never throws.
