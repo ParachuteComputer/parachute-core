@@ -50,7 +50,6 @@ export const ALLOWED_FILLER_WORDS: ReadonlySet<string> = new Set([
   "ah",
   "ahh",
   "ahhh",
-  "hm",
   "hmm",
   "hmmm",
   "mmm",
@@ -257,8 +256,8 @@ export function checkTranscriptFaithfulness(raw: string, cleaned: string): Faith
 }
 
 /**
- * Fillers that are also words in another language (German `um`: "um halb fünf"). Cleanup may drop one only where the
- * raw text sets it off: at the start or end, or next to punctuation (`Um, so…`).
+ * Fillers that are also words in another language (German `um`: "um halb fünf"). Cleanup may drop one only at the
+ * very start of the text, or where punctuation or the text's end follows it (`Um, so…`, `…and um.`).
  */
 const SET_OFF_ONLY: ReadonlySet<string> = new Set(["um"]);
 
@@ -272,7 +271,11 @@ interface RawToken {
 }
 
 function rawContext(text: string): RawToken[] {
-  const s = text.normalize("NFKC").toLowerCase().replace(/([\p{L}\p{N}])’(?=[\p{L}\p{N}])/gu, "$1'");
+  const s = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/([\p{L}\p{N}])’(?=[\p{L}\p{N}])/gu, "$1'")
+    .replace(/[\u2010\u2011]/g, "-");
   const re = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)*/gu;
   const out: RawToken[] = [];
   for (const m of s.matchAll(re)) {
@@ -282,8 +285,7 @@ function rawContext(text: string): RawToken[] {
       before: s.slice(0, start).replace(/[ \t]+$/, "").slice(-1),
       after: s.slice(end).replace(/^[ \t]+/, "").slice(0, 1),
       // A hyphen joining it to another word (`uh-huh`), not a trailing stutter (`uh- we`).
-      hyphened: (s[start - 1] === "-" && /[\p{L}\p{N}]/u.test(s[start - 2] ?? "")) ||
-        (s[end] === "-" && /[\p{L}\p{N}]/u.test(s[end + 1] ?? "")),
+      hyphened: /[\p{L}\p{N}]-+$/u.test(s.slice(Math.max(0, start - 4), start)) || /^-+[\p{L}\p{N}]/u.test(s.slice(end, end + 4)),
     });
   }
   return out;
@@ -304,7 +306,7 @@ function droppableFiller(tokens: string[], i: number, ctx: RawToken[]): boolean 
   if (isNumber(tokens[i - 1]) && !sentenceEnd(c.before)) return false;
   if (isNumber(tokens[i + 1]) && !sentenceEnd(c.after)) return false;
   if (c.hyphened) return false;
-  if (SET_OFF_ONLY.has(t)) return c.after === "" || c.after === "\n" || /\p{P}/u.test(c.after);
+  if (SET_OFF_ONLY.has(t)) return i === 0 || c.after === "" || c.after === "\n" || /\p{P}/u.test(c.after);
   return true;
 }
 

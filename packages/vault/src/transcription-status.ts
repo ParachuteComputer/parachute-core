@@ -92,11 +92,9 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
       };
       // A ready.json left by an unclean stop names a port another program may hold now.
       if (typeof ready.vault_listen === "string" && !(typeof ready.pid === "number" && !processAlive(ready.pid))) {
-        // A wildcard bind is reached on loopback; any other non-loopback address isn't followed (see isLoopback).
+        // A wildcard bind is reached on loopback. Another address is followed too (the token isn't sent there).
         const url = normalizeHttpOrigin(ready.vault_listen.replace(/^(?:0\.0\.0\.0|\[::\])(?=:)/, "127.0.0.1"));
-        if (url && isLoopback(url)) return url;
-        // Live, but not on loopback: services.json would name some other port, so look no further.
-        if (url) return undefined;
+        if (url) return url;
       }
     } catch {
       // Malformed or racing ready.json — fall through to services.json.
@@ -118,7 +116,7 @@ export function discoverRunningVaultUrl(opts: DiscoverVaultUrlOpts = {}): string
         ? manifest.services.find((s) => s && s.name === "parachute-vault")
         : undefined;
       if (entry) {
-        // Only a loopback origin: the request may carry VAULT_AUTH_TOKEN, which must never leave this machine.
+        // Only a loopback origin: a row's origin can be anything, and its port is what this home's vault listens on.
         if (typeof entry.origin === "string" && entry.origin.trim()) {
           const url = normalizeHttpOrigin(entry.origin);
           if (url && isLoopback(url)) return url;
@@ -164,8 +162,9 @@ export async function fetchLiveTranscriptionStatus(
 
   try {
     const headers: Record<string, string> = {};
+    // The token never leaves this machine: off loopback the server gives its anonymous view.
     const authToken = env.VAULT_AUTH_TOKEN?.trim();
-    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    if (authToken && isLoopback(vaultUrl)) headers["Authorization"] = `Bearer ${authToken}`;
 
     const resp = await fetchImpl(`${vaultUrl}/health`, {
       method: "GET",

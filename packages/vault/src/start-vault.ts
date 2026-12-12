@@ -461,11 +461,12 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
               }
               // Taken away rather than replaced: nothing to probe, and not broken either. The latch stays on the old
               // files, so the next retry after an install probes the new ones.
-              if (!nextBin || !existsSync(modelPath)) {
+              const haveModel = existsSync(modelPath);
+              if (!nextBin || !haveModel) {
                 return {
                   ok: false,
                   code: "missing_provider",
-                  reason: `Missing: ${[nextBin ? null : "the transcription engine binary", existsSync(modelPath) ? null : "the model"].filter(Boolean).join(" and ")}.`,
+                  reason: `Missing: ${[nextBin ? null : "the transcription engine binary", haveModel ? null : "the model"].filter(Boolean).join(" and ")}.`,
                   fixCommand: "parachute-vault transcription install",
                 };
               }

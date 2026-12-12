@@ -280,13 +280,13 @@ describe("P1-8 — `transcription status` reflects running server's live state",
     );
     expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
 
-    // A live ready.json on a non-loopback address isn't followed, nor services.json past it; a wildcard bind is
+    // A live ready.json is followed wherever it listens (the token goes only to loopback); a wildcard bind is
     // reached on loopback.
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "192.168.1.5:2940" }),
     );
-    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://192.168.1.5:2940");
     writeFileSync(
       join(home, "run", "ready.json"),
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "0.0.0.0:2940" }),
@@ -315,6 +315,18 @@ describe("P1-8 — `transcription status` reflects running server's live state",
       JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
     );
 
+  });
+
+  test("fetchLiveTranscriptionStatus sends VAULT_AUTH_TOKEN only to a loopback server", async () => {
+    const seen: Array<string | null> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      seen.push(new Headers(init.headers).get("authorization"));
+      return Response.json({ transcription: { status: "ready", ready: true, active: true, provider: "local" } });
+    }) as unknown as typeof fetch;
+    const env = { VAULT_AUTH_TOKEN: "made-up-token" };
+    await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://127.0.0.1:2940", fetchImpl });
+    await fetchLiveTranscriptionStatus({ env, vaultUrl: "http://192.168.1.5:2940", fetchImpl });
+    expect(seen).toEqual(["Bearer made-up-token", null]);
   });
 
   test("formatTranscriptionStatusLines surfaces live engine_broken even when local files look ready on disk", () => {

@@ -210,6 +210,10 @@ describe("checkTranscriptFaithfulness", () => {
     // A stutter's trailing hyphen isn't a hyphened word, and a sentence end parts a filler from a number.
     expect(checkTranscriptFaithfulness("so uh- we should go", "So we should go.").ok).toBe(true);
     expect(checkTranscriptFaithfulness("it costs 5. uh anyway lets go", "It costs 5. Anyway lets go.").ok).toBe(true);
+    // At the very start of the text, um goes; a Unicode hyphen still joins uh‐huh.
+    expect(checkTranscriptFaithfulness("um i think we should ship it", "I think we should ship it.").ok).toBe(true);
+    expect(checkTranscriptFaithfulness("uh\u2010huh that works", "Huh, that works.").ok).toBe(false);
+    expect(checkTranscriptFaithfulness("uh--huh that works", "Huh, that works.").ok).toBe(false);
     // A spaced dash isn't a hyphen.
     expect(checkTranscriptFaithfulness("we should - uh - go", "We should go.").ok).toBe(true);
   });
