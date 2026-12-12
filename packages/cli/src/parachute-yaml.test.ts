@@ -215,3 +215,59 @@ describe("review round 1", () => {
     expect(t).toBe("server:\n    bind: 0.0.0.0\n    port: 47000\n");
   });
 });
+
+describe("transcription.* settings in parachute.yaml (T-701 C3)", () => {
+  test("checkValue validates engine (with legacy aliases), model, url, and http_extensions", () => {
+    expect(checkValue("transcription.engine", "local")).toBe("local");
+    expect(checkValue("transcription.engine", "http")).toBe("http");
+    expect(checkValue("transcription.engine", "off")).toBe("off");
+    expect(checkValue("transcription.engine", "whisper-cpp")).toBe("local");
+    expect(checkValue("transcription.engine", "scribe-http")).toBe("http");
+    expect(() => checkValue("transcription.engine", "bogus")).toThrow(/local, http, off/);
+
+    expect(checkValue("transcription.url", "http://127.0.0.1:8080/")).toBe("http://127.0.0.1:8080");
+    expect(checkValue("transcription.url", "https://api.openai.com/custom/")).toBe("https://api.openai.com/custom");
+    expect(() => checkValue("transcription.url", "ftp://bad.test")).toThrow(/http or https/);
+
+    expect(checkValue("transcription.http_extensions", "true")).toBe("true");
+    expect(checkValue("transcription.http_extensions", "FALSE")).toBe("false");
+    expect(() => checkValue("transcription.http_extensions", "maybe")).toThrow(/true or false/);
+  });
+
+  test("round-trips transcription.* keys through parachute.yaml and applies them even when server: false", () => {
+    setSetting(home, "transcription.engine", "http");
+    setSetting(home, "transcription.model", "whisper-1");
+    setSetting(home, "transcription.url", "https://asr.example.test/");
+    setSetting(home, "transcription.http_extensions", "false");
+
+    expect(getSetting(home, "transcription.engine")).toBe("http");
+    expect(getSetting(home, "transcription.model")).toBe("whisper-1");
+    expect(getSetting(home, "transcription.url")).toBe("https://asr.example.test");
+    expect(getSetting(home, "transcription.http_extensions")).toBe("false");
+
+    const env: NodeJS.ProcessEnv = {};
+    applyParachuteYaml(home, { env, server: false });
+    expect(env.TRANSCRIPTION_ENGINE).toBe("http");
+    expect(env.TRANSCRIPTION_MODEL).toBe("whisper-1");
+    expect(env.TRANSCRIPTION_URL).toBe("https://asr.example.test");
+    expect(env.TRANSCRIPTION_HTTP_EXTENSIONS).toBe("false");
+  });
+
+  test("effective reports canonical env over parachute.yaml over legacy env fallback", () => {
+    expect(effective(home, "transcription.url", { SCRIBE_URL: "http://127.0.0.1:1943" })).toMatchObject({
+      value: "http://127.0.0.1:1943",
+      source: "env",
+      from: "env SCRIBE_URL",
+    });
+    setSetting(home, "transcription.url", "http://127.0.0.1:8080");
+    expect(effective(home, "transcription.url", { SCRIBE_URL: "http://127.0.0.1:1943" })).toMatchObject({
+      value: "http://127.0.0.1:8080",
+      source: "parachute.yaml",
+    });
+    expect(effective(home, "transcription.url", { TRANSCRIPTION_URL: "http://override.test" })).toMatchObject({
+      value: "http://override.test",
+      source: "env",
+      from: "env TRANSCRIPTION_URL",
+    });
+  });
+});

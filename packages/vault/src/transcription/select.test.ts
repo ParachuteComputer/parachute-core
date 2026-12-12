@@ -1,74 +1,90 @@
 import { describe, test, expect } from "bun:test";
 import {
   REMOVED_TRANSCRIPTION_PROVIDERS,
+  TRANSCRIPTION_ENGINES,
   TRANSCRIPTION_PROVIDERS,
   isRemovedTranscriptionProvider,
+  normalizeTranscriptionEngine,
+  resolveExplicitTranscriptionModel,
+  resolveTranscriptionEngine,
+  resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
   resolveTranscriptionProviderName,
 } from "./select.ts";
 import { DEFAULT_MODEL_ID } from "./models.ts";
 
-/**
- * Provider- and model-selection tests. All env is passed explicitly so the
- * shared bun-test process isn't polluted.
- */
-
 const silent = { warn: () => {} };
 
-describe("resolveTranscriptionProviderName", () => {
-  // Scribe presence is injected in every case. Left to production resolution it
-  // would read the developer's real ~/.parachute/services.json, so "unset" would
-  // resolve differently on a box that happens to have scribe installed.
-  const noScribe = { scribeConfiguredImpl: () => false };
-  const withScribe = { scribeConfiguredImpl: () => true };
+describe("resolveTranscriptionEngine / resolveTranscriptionProviderName", () => {
+  const noHttp = { scribeConfiguredImpl: () => false };
+  const withHttp = { scribeConfiguredImpl: () => true };
 
-  test("only whisper-cpp and scribe-http are supported providers", () => {
-    expect(TRANSCRIPTION_PROVIDERS).toEqual(["whisper-cpp", "scribe-http"]);
+  test("canonical supported engines are local, http, off", () => {
+    expect(TRANSCRIPTION_ENGINES).toEqual(["local", "http", "off"]);
+    expect(TRANSCRIPTION_PROVIDERS).toEqual(["local", "http", "off"]);
   });
 
-  test("unset + no scribe → whisper-cpp (the local default)", () => {
-    expect(resolveTranscriptionProviderName({}, silent, noScribe)).toBe("whisper-cpp");
+  test("unset + no HTTP URL → local (the local default)", () => {
+    expect(resolveTranscriptionEngine({}, silent, noHttp)).toBe("local");
+    expect(resolveTranscriptionProviderName({}, silent, noHttp)).toBe("local");
   });
 
-  test("unset + a reachable scribe → scribe-http (a working box keeps working)", () => {
-    expect(resolveTranscriptionProviderName({}, silent, withScribe)).toBe("scribe-http");
+  test("unset + configured HTTP URL / scribe row → http (a working box keeps working)", () => {
+    expect(resolveTranscriptionEngine({}, silent, withHttp)).toBe("http");
   });
 
   test("blank → same default resolution as unset", () => {
-    expect(resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "  " }, silent, noScribe)).toBe(
-      "whisper-cpp",
-    );
-    expect(resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "  " }, silent, withScribe)).toBe(
-      "scribe-http",
-    );
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "  " }, silent, noHttp)).toBe("local");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_PROVIDER: "  " }, silent, withHttp)).toBe("http");
   });
 
-  test("an EXPLICIT scribe-http is honored even with no scribe reachable", () => {
-    expect(
-      resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "scribe-http" }, silent, noScribe),
-    ).toBe("scribe-http");
+  test("canonical TRANSCRIPTION_ENGINE values (local | http | off) are honored", () => {
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "http" }, silent, noHttp)).toBe("http");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "local" }, silent, withHttp)).toBe("local");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "off" }, silent, withHttp)).toBe("off");
   });
 
-  test("an EXPLICIT whisper-cpp is honored even when scribe IS reachable", () => {
+  test("legacy aliases whisper-cpp → local and scribe-http → http accepted in both TRANSCRIPTION_ENGINE and TRANSCRIPTION_PROVIDER", () => {
+    expect(normalizeTranscriptionEngine("whisper-cpp")).toBe("local");
+    expect(normalizeTranscriptionEngine("scribe-http")).toBe("http");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_PROVIDER: "whisper-cpp" }, silent, withHttp)).toBe("local");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_PROVIDER: "scribe-http" }, silent, noHttp)).toBe("http");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "scribe-http" }, silent, noHttp)).toBe("http");
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "whisper-cpp" }, silent, withHttp)).toBe("local");
+  });
+
+  test("TRANSCRIPTION_ENGINE wins over legacy TRANSCRIPTION_PROVIDER when both are set", () => {
     expect(
-      resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "whisper-cpp" }, silent, withScribe),
-    ).toBe("whisper-cpp");
+      resolveTranscriptionEngine(
+        { TRANSCRIPTION_ENGINE: "local", TRANSCRIPTION_PROVIDER: "scribe-http" },
+        silent,
+        withHttp,
+      ),
+    ).toBe("local");
+    expect(
+      resolveTranscriptionEngine(
+        { TRANSCRIPTION_ENGINE: "off", TRANSCRIPTION_PROVIDER: "whisper-cpp" },
+        silent,
+        noHttp,
+      ),
+    ).toBe("off");
   });
 
   for (const removed of REMOVED_TRANSCRIPTION_PROVIDERS) {
-    test(`removed provider "${removed}" warns clearly naming supported providers and falls back`, () => {
+    test(`removed provider "${removed}" warns clearly naming supported engines and falls back`, () => {
       expect(isRemovedTranscriptionProvider(removed)).toBe(true);
       let warned = "";
-      const name = resolveTranscriptionProviderName(
+      const name = resolveTranscriptionEngine(
         { TRANSCRIPTION_PROVIDER: removed },
         { warn: (...a: unknown[]) => (warned = a.join(" ")) },
-        noScribe,
+        noHttp,
       );
-      expect(name).toBe("whisper-cpp");
+      expect(name).toBe("local");
       expect(warned).toContain(removed);
       expect(warned).toContain("removed");
-      expect(warned).toContain("whisper-cpp");
-      expect(warned).toContain("scribe-http");
+      expect(warned).toContain("local");
+      expect(warned).toContain("http");
+      expect(warned).toContain("off");
     });
   }
 
@@ -76,55 +92,88 @@ describe("resolveTranscriptionProviderName", () => {
     const warnings: string[] = [];
     const logger = { warn: (...a: unknown[]) => warnings.push(a.join(" ")) };
     for (let i = 0; i < 3; i++) {
-      expect(resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "parakeet-mlx" }, logger, noScribe)).toBe(
-        "whisper-cpp",
-      );
+      expect(resolveTranscriptionEngine({ TRANSCRIPTION_PROVIDER: "parakeet-mlx" }, logger, noHttp)).toBe("local");
     }
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("parachute-vault transcription install");
   });
 
-  test("unknown value → warns + falls back to the DEFAULT, not to scribe-http", () => {
+  test("unknown value → warns + falls back to the DEFAULT", () => {
     let warned = "";
-    const name = resolveTranscriptionProviderName(
-      { TRANSCRIPTION_PROVIDER: "whisper-magic" },
+    const name = resolveTranscriptionEngine(
+      { TRANSCRIPTION_ENGINE: "whisper-magic" },
       { warn: (...a: unknown[]) => (warned = a.join(" ")) },
-      noScribe,
+      noHttp,
     );
-    expect(name).toBe("whisper-cpp");
+    expect(name).toBe("local");
     expect(warned).toContain("whisper-magic");
-    expect(warned).toContain("whisper-cpp");
-    expect(warned).toContain("scribe-http");
+    expect(warned).toContain("local");
+    expect(warned).toContain("http");
   });
 
-  test("unknown value on a scribe box falls back to scribe-http", () => {
+  test("unknown value on a box with HTTP URL falls back to http", () => {
     let warned = "";
-    const name = resolveTranscriptionProviderName(
+    const name = resolveTranscriptionEngine(
       { TRANSCRIPTION_PROVIDER: "whisper-magic" },
       { warn: (...a: unknown[]) => (warned = a.join(" ")) },
-      withScribe,
+      withHttp,
     );
-    expect(name).toBe("scribe-http");
-    expect(warned).toContain("scribe-http");
+    expect(name).toBe("http");
+    expect(warned).toContain("http");
   });
 
-  test("the scribe probe is consulted ONLY when there's no explicit provider", () => {
+  test("the HTTP URL probe is consulted ONLY when there is no explicit engine", () => {
     let probes = 0;
     const counting = { scribeConfiguredImpl: () => (probes++, false) };
-    resolveTranscriptionProviderName({ TRANSCRIPTION_PROVIDER: "whisper-cpp" }, silent, counting);
+    resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "local" }, silent, counting);
     expect(probes).toBe(0);
-    resolveTranscriptionProviderName({}, silent, counting);
+    resolveTranscriptionEngine({}, silent, counting);
     expect(probes).toBe(1);
   });
 });
 
-describe("resolveTranscriptionModelId", () => {
-  test("unset or blank → catalog default", () => {
+describe("resolveTranscriptionModelId & resolveExplicitTranscriptionModel", () => {
+  test("unset or blank → catalog default for local, undefined for explicit", () => {
     expect(resolveTranscriptionModelId({})).toBe(DEFAULT_MODEL_ID);
     expect(resolveTranscriptionModelId({ TRANSCRIPTION_MODEL: "   " })).toBe(DEFAULT_MODEL_ID);
+    expect(resolveExplicitTranscriptionModel({})).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "   " })).toBeUndefined();
   });
 
   test("explicit value is returned trimmed", () => {
     expect(resolveTranscriptionModelId({ TRANSCRIPTION_MODEL: " whisper-base.en " })).toBe("whisper-base.en");
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: " whisper-1 " })).toBe("whisper-1");
+  });
+});
+
+describe("resolveTranscriptionHttpExtensions", () => {
+  test("defaults to true when unset", () => {
+    expect(resolveTranscriptionHttpExtensions({})).toBe(true);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "true" })).toBe(true);
+  });
+
+  test("returns false when explicitly disabled", () => {
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "false" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "0" })).toBe(false);
+    expect(resolveTranscriptionHttpExtensions({ TRANSCRIPTION_HTTP_EXTENSIONS: "off" })).toBe(false);
+  });
+});
+
+describe("T-701 C3 review fixes", () => {
+  test("the http engine never sends a local whisper.cpp catalog id as its model", () => {
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3" })).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-base.en" })).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-1" })).toBe("whisper-1");
+    // Groq serves this id too: an operator who sets it for http means it.
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" })).toBe("whisper-large-v3-turbo");
+  });
+
+  test("engine names are case-insensitive, and a bad TRANSCRIPTION_ENGINE falls back to a good legacy TRANSCRIPTION_PROVIDER", () => {
+    const quiet = { warn: () => {} };
+    const none = { scribeConfiguredImpl: () => false };
+    expect(resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "HTTP" }, quiet, none)).toBe("http");
+    expect(
+      resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "bogus", TRANSCRIPTION_PROVIDER: "scribe-http" }, quiet, none),
+    ).toBe("http");
   });
 });

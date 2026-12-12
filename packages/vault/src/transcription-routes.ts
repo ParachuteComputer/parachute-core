@@ -60,11 +60,13 @@ import {
   resolveFfmpeg,
   type BinaryArchCheckResult,
 } from "./transcription/resolve-binary.ts";
+import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import {
   isRemovedTranscriptionProvider,
+  normalizeTranscriptionEngine,
+  resolveTranscriptionEngine,
   resolveTranscriptionModelId,
-  resolveTranscriptionProviderName,
-  TRANSCRIPTION_PROVIDERS,
+  TRANSCRIPTION_ENGINES,
 } from "./transcription/select.ts";
 
 /** One entry in the model picker. */
@@ -80,11 +82,11 @@ export interface TranscriptionModelOption {
 }
 
 export interface TranscriptionSnapshot {
-  /** Resolved provider name (`whisper-cpp`, `scribe-http`, …). */
+  /** Resolved engine name (`local`, `http`, `off`). */
   provider: string;
-  /** Every provider the build knows about, for the picker. */
+  /** Every engine the build knows about, for the picker. */
   available_providers: readonly string[];
-  /** Configured model id (only meaningful for `whisper-cpp`). */
+  /** Configured model id (for `local`, defaults to the catalog default). */
   model_id: string;
   /** The resolved model, or `null` when `model_id` names nothing known. */
   model: TranscriptionModelOption | null;
@@ -183,7 +185,7 @@ export function buildTranscriptionSnapshot(
   const fingerprintOf = deps.fingerprintImpl ?? engineFingerprint;
   const runtimeReadiness = deps.readiness !== undefined ? deps.readiness : getTranscriptionReadiness();
 
-  const provider = resolveTranscriptionProviderName();
+  const provider = resolveTranscriptionEngine();
   const modelId = resolveTranscriptionModelId();
   const model = findModel(modelId);
   const modelDir = managedModelDir();
@@ -193,9 +195,9 @@ export function buildTranscriptionSnapshot(
   const ffmpegPath = resolveFf() ?? null;
   const modelInstalled = model ? exists(join(modelDir, model.filename)) : false;
 
-  // Readiness is provider-specific. `whisper-cpp` needs a host-compatible
-  // binary + model + ffmpeg (plus a passing boot probe when running); the
-  // remote provider needs a URL, which the worker resolves itself.
+  // Readiness is engine-specific: `local` needs a host-compatible binary +
+  // model + ffmpeg (plus a passing boot probe when running); `http` needs a
+  // configured URL and running worker; `off` is explicitly disabled.
   let ready: boolean;
   let status: "ready" | "starting" | "engine_broken" | "unavailable";
   let errorCode: "engine_broken" | "missing_provider" | null = null;
@@ -207,9 +209,13 @@ export function buildTranscriptionSnapshot(
   // is needed to try them, instead of repeating the old reason.
   let repairedOnDisk = false;
 
-  if (provider === "whisper-cpp") {
-    const runtimeBroken = runtimeReadiness?.provider === provider && runtimeReadiness.status === "engine_broken"
-      ? runtimeReadiness : null;
+  if (provider === "local") {
+    const runtimeBroken =
+      runtimeReadiness &&
+      normalizeTranscriptionEngine(runtimeReadiness.provider) === provider &&
+      runtimeReadiness.status === "engine_broken"
+        ? runtimeReadiness
+        : null;
     repairedOnDisk = Boolean(
       runtimeBroken?.fingerprint &&
         runtimeBroken.fingerprint !== fingerprintOf(binPath ?? undefined, model ? join(modelDir, model.filename) : undefined),
@@ -251,7 +257,11 @@ export function buildTranscriptionSnapshot(
         errorCode = "engine_broken";
         reason = "The transcription engine's files changed since it failed. Restart the vault to try them.";
         fix = "parachute restart";
-      } else if (runtimeReadiness && runtimeReadiness.provider === provider && runtimeReadiness.status === "starting") {
+      } else if (
+        runtimeReadiness &&
+        normalizeTranscriptionEngine(runtimeReadiness.provider) === provider &&
+        runtimeReadiness.status === "starting"
+      ) {
         ready = false;
         status = "starting";
         errorCode = null;
@@ -263,18 +273,28 @@ export function buildTranscriptionSnapshot(
         errorCode = null;
       }
     }
+  } else if (provider === "off") {
+    ready = false;
+    status = "unavailable";
+    errorCode = "missing_provider";
+    reason = "Transcription is turned off (transcription.engine=off).";
+    fix = "parachute config set transcription.engine local";
   } else {
-    // Any other provider: we can't introspect it from here, so defer to
-    // whether the server actually started a worker. Saying "ready" about a
-    // provider we haven't checked is how the silent-no-op bug happened.
-    ready = activeOverride ?? getTranscriptionWorker() !== null;
+    // `http` engine: needs a configured URL and an active worker.
+    const httpUrl = getCachedTranscriptionUrl();
+    ready = Boolean(httpUrl) && (activeOverride ?? getTranscriptionWorker() !== null);
     status = ready ? "ready" : "unavailable";
     errorCode = ready ? null : "missing_provider";
     if (!ready) {
-      reason =
-        `Provider "${provider}" has no reachable backend. Local transcription needs ` +
-        `TRANSCRIPTION_PROVIDER=whisper-cpp.`;
-      fix = "parachute-vault transcription install";
+      if (!httpUrl) {
+        reason =
+          `Engine "${provider}" has no reachable backend (set transcription.url or TRANSCRIPTION_URL). ` +
+          `Local transcription needs transcription.engine=local.`;
+        fix = "parachute-vault transcription install";
+      } else {
+        reason = `Engine "${provider}" (${httpUrl}) is configured, but the worker is not running. Restart the vault to apply.`;
+        fix = "parachute restart vault";
+      }
     }
   }
 
@@ -282,14 +302,16 @@ export function buildTranscriptionSnapshot(
   // embeddings snapshot reads its provider state. Defaulting to `false` here
   // would report "not active" on a perfectly working box.
   const workerLive = activeOverride ?? getTranscriptionWorker() !== null;
-  const active = status === "engine_broken" ? false : workerLive;
+  const active = status === "engine_broken" || provider === "off" ? false : workerLive;
   const restart_required = repairedOnDisk
     ? true
-    : status === "starting" || status === "engine_broken" ? false : ready !== active;
+    : status === "starting" || status === "engine_broken" || provider === "off"
+      ? false
+      : ready !== active;
 
   return {
     provider,
-    available_providers: TRANSCRIPTION_PROVIDERS,
+    available_providers: TRANSCRIPTION_ENGINES,
     model_id: modelId,
     model: model ? toOption(model, modelDir, exists) : null,
     available_models: TRANSCRIPTION_MODELS.map((m) => toOption(m, modelDir, exists)),
@@ -329,9 +351,9 @@ export async function handleTranscriptionPut(
   req: Request,
   activeOverride?: boolean,
 ): Promise<Response> {
-  let body: { provider?: unknown; model_id?: unknown };
+  let body: { provider?: unknown; engine?: unknown; model_id?: unknown };
   try {
-    body = (await req.json()) as { provider?: unknown; model_id?: unknown };
+    body = (await req.json()) as { provider?: unknown; engine?: unknown; model_id?: unknown };
   } catch (err) {
     return Response.json(
       {
@@ -343,20 +365,26 @@ export async function handleTranscriptionPut(
     );
   }
 
-  if (body.provider !== undefined) {
-    if (
-      typeof body.provider !== "string" ||
-      !(TRANSCRIPTION_PROVIDERS as readonly string[]).includes(body.provider)
-    ) {
-      const removed = typeof body.provider === "string" && isRemovedTranscriptionProvider(body.provider);
+  const requestedProvider = body.engine !== undefined ? body.engine : body.provider;
+  const providerField = body.engine !== undefined ? "engine" : "provider";
+  let normalizedEngine: string | undefined;
+
+  if (requestedProvider !== undefined) {
+    normalizedEngine =
+      typeof requestedProvider === "string"
+        ? normalizeTranscriptionEngine(requestedProvider)
+        : undefined;
+    if (!normalizedEngine) {
+      const removed =
+        typeof requestedProvider === "string" && isRemovedTranscriptionProvider(requestedProvider);
       return Response.json(
         {
           error: removed ? "provider removed" : "provider invalid",
           error_type: "validation",
-          field: "provider",
+          field: providerField,
           message: removed
-            ? `provider "${body.provider}" has been removed. Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`
-            : `provider must be one of: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
+            ? `provider "${requestedProvider}" has been removed. Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`
+            : `provider must be one of: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
         },
         { status: 400 },
       );
@@ -379,27 +407,27 @@ export async function handleTranscriptionPut(
     }
   }
 
-  if (body.provider === undefined && body.model_id === undefined) {
+  if (requestedProvider === undefined && body.model_id === undefined) {
     return Response.json(
       {
         error: "nothing to set",
         error_type: "validation",
-        message: "Provide `provider` and/or `model_id`.",
+        message: "Provide `provider` (or `engine`) and/or `model_id`.",
       },
       { status: 400 },
     );
   }
 
   // Touch the env file only for keys actually supplied, so setting a model
-  // doesn't silently pin a provider the operator didn't choose.
-  if (typeof body.provider === "string") setEnvVar("TRANSCRIPTION_PROVIDER", body.provider);
+  // doesn't silently pin an engine the operator didn't choose.
+  if (normalizedEngine !== undefined) setEnvVar("TRANSCRIPTION_ENGINE", normalizedEngine);
   if (typeof body.model_id === "string") setEnvVar("TRANSCRIPTION_MODEL", body.model_id);
 
   // `setEnvVar` writes the file; the running process's `process.env` is what
   // `resolve*` reads, so mirror the write in-process or the snapshot we return
   // would describe the OLD preference and look like the write failed.
   const env = readEnvFile();
-  if (env.TRANSCRIPTION_PROVIDER) process.env.TRANSCRIPTION_PROVIDER = env.TRANSCRIPTION_PROVIDER;
+  if (env.TRANSCRIPTION_ENGINE) process.env.TRANSCRIPTION_ENGINE = env.TRANSCRIPTION_ENGINE;
   if (env.TRANSCRIPTION_MODEL) process.env.TRANSCRIPTION_MODEL = env.TRANSCRIPTION_MODEL;
 
   return Response.json(buildTranscriptionSnapshot(activeOverride), {

@@ -2962,13 +2962,7 @@ const INSTALL_TILE_PROPS: ReadonlyArray<{
   short: CuratedModuleShort;
   displayName: string;
   tagline: string;
-}> = [
-  {
-    short: "scribe",
-    displayName: "Scribe",
-    tagline: "Local audio transcription for vault recordings.",
-  },
-];
+}> = [];
 
 /**
  * Construct the install-tile state array for the done step. Reads the
@@ -3578,7 +3572,7 @@ const STYLES = `
     /* Install logs spit long lines (npm package names with paths, JSON
        dumps, stack traces). Without these constraints the <li> contents
        overflow the card horizontally — caught Aaron mid-install (hub#342):
-       clicking Install App / Install Scribe blew up the entire wizard
+       clicking a module install tile blew up the entire wizard
        layout, font size jumped, the page stretched off-screen. The
        triple of overflow-x:auto + white-space:pre-wrap + min-width:0
        keeps the log inside its container regardless of line length:

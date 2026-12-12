@@ -29,8 +29,8 @@
  *
  * Deliberately NOT exposed here (daemon-global → operator-only surface):
  *   - port:                 GlobalConfig.port (deployment-wide listen port).
- *   - autoTranscribe.scribeUrl / scribe_url: discovery-resolved per-process.
- *   - autoTranscribe.scribeBearer / scribe_token: shared SCRIBE_AUTH_TOKEN.
+ *   - transcription.url / TRANSCRIPTION_URL: operator-configured endpoint.
+ *   - TRANSCRIPTION_TOKEN:  operator secret in `.env`.
  */
 
 import type { VaultConfig, GlobalConfig } from "./config.ts";
@@ -63,14 +63,14 @@ export function buildConfigSchema(): ModuleConfigSchema {
         type: "object",
         title: "Auto-transcribe voice uploads",
         description:
-          "When enabled, audio attachments (mime-type prefix `audio/`) are automatically sent to scribe and the resulting transcript lands as a sibling `<attachment-path>.transcript.md` note. Scribe must be reachable for transcription to succeed; failures are recorded as a transcript note with `transcript_status: failed`.",
+          "When enabled, audio attachments (mime-type prefix `audio/`) are automatically transcribed by the active transcription engine (`local` or `http`) and the resulting transcript lands as a sibling `<attachment-path>.transcript.md` note. Failures are recorded as a transcript note with `transcript_status: failed`.",
         properties: {
           enabled: {
             type: "boolean",
             default: true,
             title: "Enable auto-transcription",
             description:
-              "Per-vault toggle. Default on — audio uploads transcribe automatically when scribe is reachable. Set to false to disable for THIS vault. Resolves per-vault override → server default → on, so leaving it unset inherits the deployment default.",
+              "Per-vault toggle. Default on — audio uploads transcribe automatically when a transcription engine is ready. Set to false to disable for THIS vault. Resolves per-vault override → server default → on, so leaving it unset inherits the deployment default.",
           },
         },
       },

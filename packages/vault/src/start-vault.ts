@@ -39,13 +39,15 @@ import {
   type RuntimeTranscriptionReadiness,
 } from "./transcription-registry.ts";
 import { assetsDir, MAX_REQUEST_BODY_BYTES } from "./routes.ts";
-import { resolveScribeAuthToken, ensureScribeBearer } from "./scribe-env.ts";
-import { getCachedScribeUrl } from "./scribe-discovery.ts";
+import { resolveTranscriptionToken } from "./scribe-env.ts";
+import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import {
+  resolveExplicitTranscriptionModel,
+  resolveTranscriptionEngine,
+  resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
-  resolveTranscriptionProviderName,
 } from "./transcription/select.ts";
-import { readEnvFile, setEnvVar } from "./config.ts";
+import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
 import { resolveBindHostname } from "./bind.ts";
 import { MirrorManager } from "./mirror-manager.ts";
 import {
@@ -89,30 +91,7 @@ function registerConfiguredTriggers(): () => void {
   }
   const unregister = registerTriggers(defaultHookRegistry, config.triggers);
   console.log(`[triggers] registered ${config.triggers.length} trigger(s)`);
-
-  // Soft-deprecation warning: if the dedicated transcription worker is
-  // enabled AND a trigger points at what looks like the same scribe endpoint,
-  // both will process the same attachments. The trigger's `missing_metadata`
-  // guard keeps it idempotent once the worker marks `transcript` on the
-  // attachment, but the noise is worth flagging.
-  const probedScribeUrl = getCachedScribeUrl();
-  if (probedScribeUrl) {
-    const scribeHost = safeHost(probedScribeUrl);
-    for (const t of config.triggers) {
-      if (t.action.send !== "attachment") continue;
-      if (scribeHost && safeHost(t.action.webhook) === scribeHost) {
-        console.warn(
-          `[triggers] "${t.name}" points at scribe (${t.action.webhook}) and the dedicated worker is also enabled; ` +
-          `these may double-fire. Prefer the dedicated worker for /v1/audio/transcriptions and remove this trigger.`,
-        );
-      }
-    }
-  }
   return unregister;
-}
-
-function safeHost(url: string): string | null {
-  try { return new URL(url).host; } catch { return null; }
 }
 
 export interface StartVaultOptions {
@@ -327,34 +306,19 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     })());
 
   try {
-    // Load .env before anything reads process.env — otherwise SCRIBE_URL and
-    // friends configured in ~/.parachute/vault/.env are invisible to the
-    // transcription-worker check and the trigger double-fire warning below.
+    // Load .env before anything reads process.env so transcription and auth
+    // settings in ~/.parachute/vault/.env are visible to startup checks.
     ensureConfigDirSync();
     loadEnvFile();
 
     undo.push(registerConfiguredTriggers());
 
-    /**
-     * Start the transcription worker if scribe is discoverable. Scribe URL
-     * resolution order (per `scribe-discovery.ts`): `SCRIBE_URL` env var, then
-     * `~/.parachute/services.json` `parachute-scribe` entry, then nothing.
-     *
-     * Bearer generation (vault#353): if neither `SCRIBE_AUTH_TOKEN` nor the
-     * legacy `SCRIBE_TOKEN` is set, generate a fresh 32-byte base64url bearer
-     * and persist it to vault's `.env` so subsequent restarts use the same
-     * value. Idempotent — calls after the first see the existing token. The
-     * operator (or hub install) is expected to mirror this bearer to scribe's
-     * `SCRIBE_AUTH_TOKEN`; without that mirror, scribe will reject the
-     * Authorization header on a 401 and transcription fails with a friendly
-     * error captured on the transcript note.
-     */
-    // Provider selection uses the shared resolver (local whisper-cpp by default
-    // without legacy remote discovery). Bind this identity when wiring the worker.
-    const providerName = resolveTranscriptionProviderName();
+    // Resolve the transcription engine (`local` | `http` | `off`, honoring
+    // `TRANSCRIPTION_ENGINE` and legacy `TRANSCRIPTION_PROVIDER`).
+    const providerName = resolveTranscriptionEngine();
 
     // Shared worker wiring: the event-driven `attachment:created` hot path + the
-    // REST-retry registry. Same for whichever provider the worker was built with.
+    // REST-retry registry. Same for whichever engine the worker was built with.
     const wireTranscriptionWorker = (
       worker: TranscriptionWorker,
       readiness?: ReadinessSource,
@@ -368,7 +332,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       undo.push(() => setTranscriptionWorker(null));
     };
 
-    // Fields the worker needs regardless of provider (queue/retention/context).
+    // Fields the worker needs regardless of engine (queue/retention/context).
     const commonWorkerOpts = {
       vaultList: () => listVaults(),
       getStore: (name: string) => getVaultStore(name),
@@ -377,15 +341,13 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       getContextPredicates: (vault: string) => readVaultConfig(vault)?.transcription?.context,
     };
 
-    if (providerName === "whisper-cpp") {
-      // whisper.cpp's prebuilt CLIs — the local, no-Python path that actually
-      // ships binaries on both macOS (brew bottle) and Linux (release tarball).
-      // The model decides which CLI runs: parakeet-cli or whisper-cli.
-      //
+    if (providerName === "off") {
+      console.log("[transcribe] engine is off (transcription.engine=off)");
+    } else if (providerName === "local") {
+      // Local whisper.cpp CLIs (`parakeet-cli` / `whisper-cli`).
       // Binaries are resolved through the ladder in `resolve-binary.ts` rather
       // than PATH alone, because a launchd-supervised vault does not inherit a
-      // login shell's PATH — on a Mac, `brew install whisper-cpp` otherwise looks
-      // installed to the operator and invisible to us.
+      // login shell's PATH.
       const model = findModel(resolveTranscriptionModelId());
       if (!model) {
         console.warn(
@@ -403,7 +365,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           // without ever spawning it or advertising readiness.
           setTranscriptionReadiness({
             status: "engine_broken",
-            provider: "whisper-cpp",
+            provider: "local",
             reason: archCheck.reason,
             fixCommand: archCheck.fixCommand,
             // The files as they were found broken; a status read compares
@@ -425,9 +387,9 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             runBootProbe: true,
             onBootProbeSettled: (res) => {
               if (res.ok && res.unproven) {
-                console.warn(`[transcribe] boot probe inconclusive (${res.unproven}); whisper-cpp will be judged at first use`);
+                console.warn(`[transcribe] boot probe inconclusive (${res.unproven}); local engine will be judged at first use`);
               } else if (res.ok) {
-                console.log(`[transcribe] boot probe passed → whisper-cpp ready (${model.label}, ${binPath})`);
+                console.log(`[transcribe] boot probe passed → local ready (${model.label}, ${binPath})`);
               } else {
                 console.warn(`[transcribe] engine_broken (boot probe failed): ${res.reason}`);
               }
@@ -438,23 +400,23 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             if (st.status === "starting") {
               return {
                 status: "starting",
-                provider: "whisper-cpp",
-                reason: "whisper-cpp is starting up (boot probe in progress)",
+                provider: "local",
+                reason: "local transcription engine is starting up (boot probe in progress)",
               };
             }
             if (st.status === "engine_broken") {
               return {
                 status: "engine_broken",
-                provider: "whisper-cpp",
+                provider: "local",
                 reason: st.reason,
                 fixCommand: st.fixCommand,
                 fingerprint: st.fingerprint,
               };
             }
-            return { status: "ready", provider: "whisper-cpp" };
+            return { status: "ready", provider: "local" };
           };
           wireTranscriptionWorker(transcriptionWorker, liveReadiness);
-          console.log(`[transcribe] worker started → whisper-cpp (${model.label}, ${binPath}); running boot probe`);
+          console.log(`[transcribe] worker started → local (${model.label}, ${binPath}); running boot probe`);
           if (!ffmpegPath) {
             console.warn(
               "[transcribe] ffmpeg was not found — audio still has to be transcoded to 16 kHz mono " +
@@ -462,59 +424,43 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             );
           }
         } else {
-          // Say WHICH piece is missing and where we looked. "Not installed" with
-          // two possible meanings and different fixes for each is not actionable.
+          // Say WHICH piece is missing and where we looked.
           const missing = [
             binPath ? null : `the ${model.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} binary`,
             existsSync(modelPath) ? null : `the model (${model.label}, ${model.sizeMb} MB)`,
           ].filter(Boolean);
           console.warn(
-            `[transcribe] TRANSCRIPTION_PROVIDER=whisper-cpp but ${missing.join(" and ")} ` +
+            `[transcribe] transcription.engine=local but ${missing.join(" and ")} ` +
               `${missing.length > 1 ? "are" : "is"} missing — run \`parachute-vault transcription install\`. ` +
               `Searched for binaries in: ${candidateBinDirs().slice(0, 4).join(", ")}…`,
           );
         }
       }
     } else {
-      // Legacy scribe-http path — start the worker if scribe is discoverable;
-      // otherwise transcription is a no-op.
-      //
-      // Scribe URL resolution order (per `scribe-discovery.ts`): `SCRIBE_URL` env
-      // var, then `~/.parachute/services.json` `parachute-scribe` entry, then none.
-      //
-      // Bearer generation (vault#353): if neither `SCRIBE_AUTH_TOKEN` nor the
-      // legacy `SCRIBE_TOKEN` is set, generate a fresh 32-byte base64url bearer
-      // and persist it to vault's `.env` so subsequent restarts use the same
-      // value. The operator (or hub install) mirrors this bearer to scribe.
-      const scribeUrl = getCachedScribeUrl();
-      if (scribeUrl) {
-        const { created, token } = ensureScribeBearer(readEnvFile, setEnvVar);
-        if (created) {
-          process.env.SCRIBE_AUTH_TOKEN = token;
-          console.log("[transcribe] generated SCRIBE_AUTH_TOKEN (32 bytes, base64url) — mirror this value into scribe's config");
-        }
+      // `http` engine — OpenAI-compatible HTTP transcription server.
+      // URL resolution: TRANSCRIPTION_URL → legacy SCRIBE_URL → services.json
+      // `parachute-scribe`. Token: TRANSCRIPTION_TOKEN → legacy SCRIBE_AUTH_TOKEN.
+      const httpUrl = getCachedTranscriptionUrl();
+      if (httpUrl) {
+        const httpProvider = new HttpTranscriptionProvider({
+          url: httpUrl,
+          token: resolveTranscriptionToken(),
+          model: resolveExplicitTranscriptionModel(),
+          httpExtensions: resolveTranscriptionHttpExtensions(),
+        });
         transcriptionWorker = startTranscriptionWorker({
           ...commonWorkerOpts,
-          scribeUrl,
-          scribeToken: resolveScribeAuthToken(),
+          provider: httpProvider,
         });
         wireTranscriptionWorker(transcriptionWorker);
-        console.log(`[transcribe] worker started → ${scribeUrl}`);
+        console.log(`[transcribe] worker started → http (${httpUrl})`);
       } else {
-        // vault#643: was a console.log reading "worker disabled", which states a
-        // fact about the worker and says nothing about the CONSEQUENCE. On a fresh
-        // box the provider resolves to `scribe-http` by default and nothing sets
-        // SCRIBE_URL, so this is the DEFAULT state — and audio silently never
-        // transcribes. Name the consequence, and warn rather than log, because the
-        // box is misconfigured for a feature that is on by default.
         console.warn(
-          "[transcribe] NO transcription provider is reachable — audio attachments " +
+          "[transcribe] NO transcription endpoint is configured — audio attachments " +
             "will be accepted but never transcribed. " +
-            `Provider resolved to "${providerName}". The standalone Scribe service is retired. ` +
-            "For explicit transcription, use `parachute-vault transcription install` and " +
-            "check `parachute-vault transcription status`. Automatic uploads require " +
-            "the selected worker to be active and ready. " +
-            "Set `auto_transcribe.enabled: false` to silence this if you don't want transcription.",
+            `Engine resolved to "${providerName}". Set transcription.url (or TRANSCRIPTION_URL), ` +
+            "switch to local transcription with `parachute-vault transcription install`, " +
+            "or set `transcription.engine: off` / `auto_transcribe.enabled: false`.",
         );
       }
     }

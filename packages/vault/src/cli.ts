@@ -128,8 +128,12 @@ import {
 } from "./two-factor.ts";
 import {
   isRemovedTranscriptionProvider,
-  TRANSCRIPTION_PROVIDERS,
+  normalizeTranscriptionEngine,
+  TRANSCRIPTION_ENGINES,
 } from "./transcription/select.ts";
+import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
+import { resolveTranscriptionToken } from "./scribe-env.ts";
+import { httpBaseUrl, probeHttpHealth } from "./transcription/providers/http.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
 import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import {
@@ -3493,25 +3497,24 @@ function printHistoryUsage(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Transcription — `parachute-vault transcription <subcommand>` (scribe-fold 2a)
+// Transcription — `parachute-vault transcription <subcommand>`
 // ---------------------------------------------------------------------------
 
 /**
  * `parachute-vault transcription install` — set up local transcription
- * (`whisper-cpp` with `parakeet-cli`/`whisper-cli`, or switch to the legacy
- * remote `scribe-http` provider). Activation is honest: `TRANSCRIPTION_PROVIDER`
- * flips only after a real CLI transcribes a real WAV clip. `--dry-run`/`--plan`
- * prints the plan without downloading.
+ * (`local` with `parakeet-cli`/`whisper-cli`, or select `http` / `off`).
+ * Activation is honest: `TRANSCRIPTION_ENGINE` flips to `local` only after a
+ * real CLI transcribes a real WAV clip. `--dry-run`/`--plan` prints the plan
+ * without downloading.
  *
- * `parachute-vault transcription status` — show the configured provider and
- * local binary/model/ffmpeg readiness.
+ * `parachute-vault transcription status` — show the configured engine and
+ * local binary/model/ffmpeg or HTTP `/health` readiness.
  */
 async function cmdTranscription(args: string[]) {
   // Read the config this command REPORTS ON. Every transcription setting lives
   // in `~/.parachute/vault/.env`, and the resolvers underneath read
   // `process.env`. `loadEnvFile` only fills keys that are `undefined`, so a var
-  // passed explicitly on the command line still wins — same precedence the
-  // daemon has.
+  // passed explicitly on the command line (or from parachute.yaml) still wins.
   loadEnvFile();
 
   const sub = args[0];
@@ -3525,7 +3528,7 @@ async function cmdTranscription(args: string[]) {
   }
   console.error(`Unknown transcription subcommand: ${sub}`);
   console.error(
-    `Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_PROVIDERS.join("|")}>] [--force] [--yes]`,
+    `Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_ENGINES.join("|")}>] [--force] [--yes]`,
   );
   console.error("       parachute-vault transcription status");
   process.exit(1);
@@ -3620,9 +3623,9 @@ async function runWhisperCppInstall(opts: {
     process.exit(1);
   }
 
-  setEnvVar("TRANSCRIPTION_PROVIDER", "whisper-cpp");
+  setEnvVar("TRANSCRIPTION_ENGINE", "local");
   setEnvVar("TRANSCRIPTION_MODEL", plan.model.id);
-  console.log(`\n✓ Activated: whisper-cpp with ${plan.model.label}.`);
+  console.log(`\n✓ Activated: local with ${plan.model.label}.`);
 
   if (!resolveFfmpeg()) {
     console.log(
@@ -3642,31 +3645,42 @@ async function cmdTranscriptionInstall(args: string[]) {
   const overrideModel = takeArgValue(args, "--model").value;
   const providerArg = takeArgValue(args, "--provider").value;
 
-  if (!providerArg || providerArg === "whisper-cpp") {
+  const normalized = providerArg ? normalizeTranscriptionEngine(providerArg) : "local";
+
+  if (normalized === "local") {
     await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes, force });
     return;
   }
 
-  if (providerArg === "scribe-http") {
-    // Flip config to the legacy remote provider — no download.
+  if (normalized === "http") {
     if (dryRun) {
-      console.log("Would set TRANSCRIPTION_PROVIDER=scribe-http in the vault .env (remote provider; no download).");
+      console.log("Would set TRANSCRIPTION_ENGINE=http in the vault .env (HTTP engine; no download).");
       return;
     }
-    setEnvVar("TRANSCRIPTION_PROVIDER", "scribe-http");
-    console.log("Set TRANSCRIPTION_PROVIDER=scribe-http. Restart vault to apply. (Remote provider — no local binary/model needed.)");
+    setEnvVar("TRANSCRIPTION_ENGINE", "http");
+    console.log("Set TRANSCRIPTION_ENGINE=http. Set TRANSCRIPTION_URL (or transcription.url) and restart vault to apply.");
     return;
   }
 
-  if (isRemovedTranscriptionProvider(providerArg)) {
+  if (normalized === "off") {
+    if (dryRun) {
+      console.log("Would set TRANSCRIPTION_ENGINE=off in the vault .env (transcription disabled).");
+      return;
+    }
+    setEnvVar("TRANSCRIPTION_ENGINE", "off");
+    console.log("Set TRANSCRIPTION_ENGINE=off. Restart vault to apply.");
+    return;
+  }
+
+  if (providerArg && isRemovedTranscriptionProvider(providerArg)) {
     console.error(
-      `Provider "${providerArg}" has been removed. Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
+      `Provider "${providerArg}" has been removed. Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
     );
     process.exit(1);
   }
 
   console.error(
-    `Unknown --provider "${providerArg}". Supported providers: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
+    `Unknown --provider "${providerArg}". Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
   );
   process.exit(1);
 }
@@ -3679,14 +3693,39 @@ async function cmdTranscriptionStatus(): Promise<void> {
   const snap = buildTranscriptionSnapshot();
   const active = snap.provider;
 
-  // The headline: one line, answering the question that brought them here.
-  //
-  // Deliberately reports READINESS only, never `snap.active`. `active` reads
-  // the in-process transcription worker registry, which a one-shot CLI process
-  // never has — so keying on it would print "ready, but the worker isn't
-  // running yet" on every healthy box. Liveness is a question only the running
-  // daemon can answer, which is why the admin UI (served from that process)
-  // shows it and this command doesn't pretend to.
+  if (active === "http") {
+    const url = getCachedTranscriptionUrl();
+    if (!url) {
+      console.log(`Transcription: NOT configured (${active})`);
+      console.log("  No transcription URL configured. Set transcription.url or TRANSCRIPTION_URL.");
+    } else {
+      const health = await probeHttpHealth(url, { token: resolveTranscriptionToken() });
+      if (health.ok) {
+        console.log(`Transcription: ready (${active} → ${url})`);
+      } else if (health.status === 401 || health.status === 403) {
+        console.log(`Transcription: refused (${active} → ${url})`);
+        console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}: check TRANSCRIPTION_TOKEN.`);
+      } else if (health.status !== undefined) {
+        // It answered: up, just without a /health route (hosted OpenAI-compatible APIs have none).
+        console.log(`Transcription: reachable (${active} → ${url})`);
+        console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}; transcription goes to /v1/audio/transcriptions.`);
+      } else {
+        console.log(`Transcription: unreachable (${active} → ${url})`);
+        if (health.error) console.log(`  GET ${httpBaseUrl(url)}/health failed: ${health.error}`);
+      }
+    }
+    console.log(
+      `\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
+    );
+    return;
+  }
+
+  if (active === "off") {
+    console.log("Transcription: off");
+    console.log("  Enable with `parachute config set transcription.engine local` or `parachute-vault transcription install`.");
+    return;
+  }
+
   if (snap.ready) {
     console.log(`Transcription: ready (${active})`);
   } else if (snap.status === "engine_broken") {
@@ -3699,8 +3738,8 @@ async function cmdTranscriptionStatus(): Promise<void> {
     if (snap.fix_command) console.log(`  fix:  ${snap.fix_command}`);
   }
 
-  // What's actually on this machine, for the active local provider.
-  if (snap.provider === "whisper-cpp") {
+  // What's actually on this machine, for the active local engine.
+  if (snap.provider === "local") {
     console.log("");
     console.log(`  ${snap.binary.name.padEnd(14)} ${snap.binary.path ?? "not found"}`);
     console.log(`  ${"ffmpeg".padEnd(14)} ${snap.ffmpeg.path ?? "not found"}`);
@@ -3719,9 +3758,9 @@ async function cmdTranscriptionStatus(): Promise<void> {
   }
 
   // The model catalog is what `--model` accepts, so it belongs with the
-  // provider that actually uses it.
+  // engine that actually uses it.
   console.log(
-    `\nModels for whisper-cpp (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
+    `\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
   );
 }
 
@@ -4694,16 +4733,16 @@ Schema maintenance:
 
 Transcription:
   parachute-vault transcription install [--dry-run] [--model <id>] [--force] [--yes]
-                                           Install local transcription (whisper-cpp: parakeet-cli /
+                                           Install local transcription (whisper.cpp: parakeet-cli /
                                            whisper-cli + GGUF model) and verify a real clip before
-                                           activating TRANSCRIPTION_PROVIDER=whisper-cpp. Idempotent;
+                                           activating TRANSCRIPTION_ENGINE=local. Idempotent;
                                            --dry-run prints the plan without downloading; --force
                                            reinstalls; --yes skips confirmation.
-  parachute-vault transcription install --provider <whisper-cpp|scribe-http>
-                                           Select the provider explicitly (scribe-http switches to
-                                           the legacy remote HTTP provider with no download).
-  parachute-vault transcription status     Show the configured provider and local binary, ffmpeg,
-                                           and model readiness.
+  parachute-vault transcription install --provider <local|http|off>
+                                           Select the engine explicitly (http uses an OpenAI-compatible
+                                           server at TRANSCRIPTION_URL; off disables transcription).
+  parachute-vault transcription status     Show the configured engine and local binary/ffmpeg/model
+                                           or HTTP /health readiness.
 
 ── Advanced / standalone ──────────────────────────────────────────────
 

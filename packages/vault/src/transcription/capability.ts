@@ -1,62 +1,71 @@
 /**
- * Transcription capability flag (scribe-fold Phase 1).
+ * Transcription capability flag.
  *
  * The vault landing (`GET /vault/<name>/api/vault`) surfaces a `transcription`
  * capability so a surface (Notes) can gate its microphone affordance on
  * whether transcription is actually possible — distinct from the
- * `auto_transcribe.enabled` POLICY toggle (which defaults on even when no
- * provider is reachable). `enabled` is true only when a provider is configured
+ * `auto_transcribe.enabled` policy toggle (which defaults on even when no
+ * engine is reachable). `enabled` is true only when an engine is configured
  * AND its `available()` probe passes.
  *
  * `minutes_remaining` is deliberately omitted: it's a cloud/plan concern, and
- * self-host is unmetered. The cloud voice build, whose Workers-AI provider
- * implements the same `TranscriptionProvider` interface, will add metering at
- * that layer.
+ * self-host is unmetered.
  */
 
 import type { TranscriptionProvider } from "../../core/src/transcription/provider.ts";
-import { ScribeHttpProvider } from "./providers/scribe-http.ts";
+import { TranscriptionError } from "../../core/src/transcription/provider.ts";
+import { HttpTranscriptionProvider } from "./providers/http.ts";
 import { WhisperCppProvider } from "./providers/whisper-cpp.ts";
-import { getCachedScribeUrl } from "../scribe-discovery.ts";
-import { resolveScribeAuthToken } from "../scribe-env.ts";
+import { getCachedTranscriptionUrl } from "../scribe-discovery.ts";
+import { resolveTranscriptionToken } from "../scribe-env.ts";
 import { getTranscriptionReadiness } from "../transcription-registry.ts";
 import { findModel } from "./models.ts";
 import { managedModelDir, resolveCliBinary, resolveFfmpeg } from "./resolve-binary.ts";
 import { join } from "path";
 import {
-  resolveTranscriptionProviderName,
+  resolveExplicitTranscriptionModel,
+  resolveTranscriptionEngine,
+  resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
 } from "./select.ts";
 
 export interface TranscriptionCapability {
-  /** True when a provider is configured AND available. Notes gates the mic on this. */
+  /** True when an engine is configured AND available. Surfaces gate the mic on this. */
   enabled: boolean;
-  /** The active provider's name (e.g. "scribe-http"). Omitted when disabled. */
+  /** The active engine's name (e.g. "local", "http"). Omitted when disabled. */
   provider?: string;
 }
 
+const OFF_PROVIDER: TranscriptionProvider = {
+  name: "off",
+  async available() {
+    return { ok: false, code: "missing_provider", reason: "transcription is disabled (engine=off)" };
+  },
+  async transcribe() {
+    throw new TranscriptionError("transcription is disabled (engine=off)", {
+      code: "missing_provider",
+      retriable: false,
+    });
+  },
+};
+
 /**
  * Build the default provider from live per-process config, honoring
- * `TRANSCRIPTION_PROVIDER` (scribe-fold Phase 2a) so the capability flag
- * reflects whichever provider is actually configured:
+ * `TRANSCRIPTION_ENGINE` (and legacy `TRANSCRIPTION_PROVIDER`):
  *
- *   - `whisper-cpp` → the local whisper.cpp CLIs and the DEFAULT provider on a
- *     box with no reachable scribe. The model id decides which CLI
- *     (`parakeet-cli` / `whisper-cli`); `available()` is `false` until
- *     `transcription install` has put both a binary and the model in place.
- *   - `scribe-http` → the legacy remote provider (URL from
- *     `SCRIBE_URL`/services.json, bearer from `SCRIBE_AUTH_TOKEN`). When scribe
- *     isn't discoverable the URL is undefined and it reports itself unavailable
- *     rather than throwing.
+ *   - `local` (legacy `whisper-cpp`) → local whisper.cpp CLIs (`parakeet-cli` /
+ *     `whisper-cli`). Default on a box with no configured HTTP endpoint.
+ *   - `http` (legacy `scribe-http`) → OpenAI-compatible HTTP endpoint
+ *     (`TRANSCRIPTION_URL` / legacy `SCRIBE_URL` / `services.json`, bearer from
+ *     `TRANSCRIPTION_TOKEN` / legacy `SCRIBE_AUTH_TOKEN`).
+ *   - `off` → transcription explicitly disabled.
  */
 export function defaultTranscriptionProvider(): TranscriptionProvider {
-  const name = resolveTranscriptionProviderName();
-  if (name === "whisper-cpp") {
-    // Mirrors the worker's construction in `start-vault.ts` so the capability flag
-    // and the thing that actually transcribes agree. An unknown model id, a
-    // missing binary or a missing model file all resolve to `undefined` here,
-    // and `WhisperCppProvider.available()` reports not-ok for each — the flag
-    // goes false without throwing, which is the landing's contract.
+  const engine = resolveTranscriptionEngine();
+  if (engine === "off") {
+    return OFF_PROVIDER;
+  }
+  if (engine === "local") {
     const model = findModel(resolveTranscriptionModelId());
     return new WhisperCppProvider({
       binPath: model ? resolveCliBinary(model.engine) : undefined,
@@ -65,21 +74,19 @@ export function defaultTranscriptionProvider(): TranscriptionProvider {
       ffmpegPath: resolveFfmpeg(),
     });
   }
-  return new ScribeHttpProvider({
-    url: getCachedScribeUrl(),
-    token: resolveScribeAuthToken(),
+  return new HttpTranscriptionProvider({
+    url: getCachedTranscriptionUrl(),
+    token: resolveTranscriptionToken(),
+    model: resolveExplicitTranscriptionModel(),
+    httpExtensions: resolveTranscriptionHttpExtensions(),
   });
 }
 
 /**
  * Resolve the transcription capability for the vault landing. `enabled` is the
- * provider's `available()` result; `provider` is its name when enabled. A
- * "no provider configured" deployment resolves cleanly to `{ enabled: false }`
- * (no throw), so the landing never crashes when scribe is absent.
- *
- * The `provider` arg is an injection seam for tests + a future explicit
- * provider selection; production omits it and uses the default scribe-http
- * provider built from live config.
+ * engine's `available()` result; `provider` is its name when enabled. A
+ * "no engine configured" deployment resolves cleanly to `{ enabled: false }`
+ * (no throw).
  */
 export async function resolveTranscriptionCapability(
   provider?: TranscriptionProvider,

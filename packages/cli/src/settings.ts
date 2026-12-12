@@ -39,7 +39,7 @@ export function applyParachuteYaml(home: string, opts: { env?: NodeJS.ProcessEnv
     const info = keyInfo(key)!;
     if (info.live) continue; // read where used (backup.ts), so an edit reaches a running server
     if (info.env) {
-      if (opts.server === false || !unset(env[info.env])) continue;
+      if ((opts.server === false && key.startsWith("server.")) || !unset(env[info.env])) continue;
       env[info.env] = Array.isArray(value) ? value.join(",") : value;
       applied.push(key);
     } else {
@@ -80,11 +80,13 @@ export function effective(home: string, key: string, env: NodeJS.ProcessEnv = pr
   const yaml = loadSettings(home).get(key);
   const old = oldFileValue(key);
   const envValue = info.env && !unset(env[info.env]) ? env[info.env]! : undefined;
+  const legacyEnvValue = !envValue && info.legacyEnv && !unset(env[info.legacyEnv]) ? env[info.legacyEnv]! : undefined;
   const lower: string[] = [];
   if (yaml !== undefined) lower.push(`parachute.yaml ${list(yaml)}`);
   if (old) lower.push(`${old.file} ${old.value}`);
   if (envValue !== undefined) return { key, value: envValue, source: "env", from: `env ${info.env}`, overrides: lower.length ? lower.join(", ") : undefined };
   if (yaml !== undefined) return { key, value: list(yaml), source: "parachute.yaml", from: "parachute.yaml", overrides: old ? `${old.file} ${old.value}` : undefined };
+  if (legacyEnvValue !== undefined) return { key, value: legacyEnvValue, source: "env", from: `env ${info.legacyEnv}`, overrides: old ? `${old.file} ${old.value}` : undefined };
   if (old) return { key, value: old.value, source: "old file", from: `old file ${old.file}` };
   return { key, value: info.default, source: "default", from: "default" };
 }

@@ -968,24 +968,18 @@ Service-info card the hub fans out to render module tiles.
 Module-tile icon.
 
 #### `GET /vault/{name}/.parachute/config/schema` — no auth
-JSON Schema (draft-07) describing this vault's configurable shape — what
-the hub admin SPA renders as a form. Includes `audio_retention`,
-`autoTranscribe.*`, `port`, and the deprecated `scribe_url` / `scribe_token`
-aliases.
+JSON Schema (draft-07) describing this vault's per-vault configurable shape —
+what the hub admin SPA renders as a form (`audio_retention`, `autoTranscribe.enabled`).
 
 #### `GET /vault/{name}/.parachute/config` — `vault:<name>:admin`
-Current effective config values, with `writeOnly` fields (`scribeBearer`,
-`scribe_token`) stripped. Shape mirrors the schema.
+Current effective per-vault config values. Shape mirrors the schema.
 
 ```json
 {
   "audio_retention": "keep",
   "autoTranscribe": {
-    "enabled": false,
-    "scribeUrl": "http://127.0.0.1:1941"
-  },
-  "scribe_url": "http://127.0.0.1:1941",
-  "port": 1940
+    "enabled": true
+  }
 }
 ```
 
@@ -2164,11 +2158,12 @@ vault restarted. The same applies to an upload ticket minted with
 `status`: `ready`, `starting`, `engine_broken` or `unavailable`, with
 `error_code`.
 
-**Path B — auto-transcribe (vault#353, shipped 0.4.8-rc.1).** When
+**Path B — auto-transcribe.** When
 `mimeType` starts with `audio/` AND `autoTranscribe.enabled === true` AND
-scribe is discoverable, the attachment is queued automatically — no caller
-flag needed. Instead of patching the source note, the worker materializes
-a sibling `<attachment-path>.transcript.md` note with frontmatter:
+a transcription engine (`local` or `http`) is ready, the attachment is queued
+automatically — no caller flag needed. Instead of patching the source note,
+the worker materializes a sibling `<attachment-path>.transcript.md` note with
+frontmatter:
 
 ```yaml
 title: Transcript of <filename>
@@ -2180,8 +2175,8 @@ transcript_duration_ms: <ms>
 transcript_error: <cause — failed only>
 ```
 
-On success the transcript text is the note body. On failure (no provider
-configured, scribe down, timeout) the same note is written with
+On success the transcript text is the note body. On failure (no engine
+configured, upstream down, timeout) the same note is written with
 `transcript_status: failed`, empty body, and the cause in
 `transcript_error`. The original audio attachment is never deleted by this
 path — operators can retry via `/retry-transcription` below.
