@@ -137,7 +137,7 @@
         "personal"
       ],
       "status": "deliberate",
-      "owner": "spec §8 (keys): on cloud a key is an approved OAuth app, managed in the account",
+      "owner": "spec \u00a78 (keys): on cloud a key is an approved OAuth app, managed in the account",
       "why": "A box's admin sees `manage-token` (and from 0.9 `manage-keys`) for the hub's own key store. Cloud-style doors have no hub key store: connections and named keys are listed and revoked through the account door."
     },
     {
@@ -267,23 +267,6 @@
       "status": "drift",
       "owner": "core 0.9.1 keys (T-414)",
       "why": "A revoked app key gets 401 at once on both doors. The body differs: a box's hub answers `{error: \"invalid_token\", error_description}`, a cloud-style door's vault answers `{error: \"Unauthorized\", message}`; and the revoke reply carries `refused_now` on a cloud-style door only. Branch on the 401."
-    },
-    {
-      "id": "typed-record-read-validation-status",
-      "keys": [
-        "records/rest.get.shape"
-      ],
-      "between": [
-        "box",
-        "cloud",
-        "personal"
-      ],
-      "releases": [
-        "0.9.1"
-      ],
-      "status": "drift",
-      "owner": "parachute-cloud 0.9.1: the vault worker's REST read (it drops its own records copy for the engine's `rest-records` then)",
-      "why": "A box attaches `validation_status` to a typed record when it is read over REST, as both doors do on create and on MCP. A cloud-style door's hand-ported REST read leaves it out. The box's `/api/records` made the difference visible; `/api/notes` has had it since 0.8. Read `validation_status` as optional on a get."
     },
     {
       "id": "oauth-app-is-a-key",
@@ -464,26 +447,6 @@
       "status": "drift",
       "owner": "parachute-cloud's pin of core (T-592)",
       "why": "A write session on the box's account door lists `manage-types`, as a vault's own address does since owner write evolves types, and for its 4,000-token budget leaves the 0.8 alias names out of its list (a call naming one still reaches the vault). The cloud doors list what their pinned core lists until they pin the core commit that made the change."
-    },
-    {
-      "id": "export-format-2",
-      "keys": [
-        "exit/file.exit-fixture/plan.md",
-        "exit/file.exit-fixture/target.md",
-        "exit/file.pathless"
-      ],
-      "between": [
-        "box",
-        "cloud",
-        "personal"
-      ],
-      "releases": [
-        "0.9.1"
-      ],
-      "status": "drift",
-      "owner": "parachute-cloud's pin of core (T-700 C-2)",
-      "why": "A cloud-style door on door/0.9 exports a whole vault in format 2 (T-700 B1): a record's fields sit flat in the frontmatter and Parachute's own (`id`, `path`, `attachments`, times) under `parachute:`, so nested lists such as signed applet approvals come back intact. A box exports the format its engine writes: format 1 (fields under `metadata:`, Parachute's own at the top) at core e215b4ae, a later one on `next`. Read `export_format_version` in the export's `.parachute/vault.yaml` before reading a file's frontmatter; a box imports format 1 and format 2 alike.",
-      "note": "Delete this entry once cloud and the box it is compared with export the same `export_format_version` (cloud's engine pin move, T-700 C-2). If they still differ after that move, rename the entry for the formats it then covers."
     }
   ]
 }
