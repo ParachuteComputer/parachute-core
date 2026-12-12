@@ -6,6 +6,28 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-701 C4: one attachment metadata shape, optional cleanup, honest status and retry)
+- **Every finished transcription writes the same attachment metadata:** `transcript` (always the raw words),
+  `transcribe_cleaned`, `transcribe_audio_seconds` (`null` unless the engine reports a length),
+  `transcribe_duration_ms`, `transcribe_engine` (`local` / `http`), `transcribe_model` (`null` when unknown), and on
+  a failure `transcribe_error_code` (now always set: the engine's code, `http_<status>`, `audio_missing` or
+  `transcription_error`).
+- **Optional transcript cleanup, off by default:** `transcription.cleanup.url` (`TRANSCRIPTION_CLEANUP_URL`, any
+  OpenAI-compatible chat-completions server), `transcription.cleanup.model`, and the `TRANSCRIPTION_CLEANUP_TOKEN`
+  secret. Cleanup may fix punctuation and casing and drop `um`/`uh`; a word-by-word guard (`core/src/transcription/
+  faithfulness.ts`, no Node or Bun, so Cloud can import it) refuses any added, dropped, changed or reordered word, a
+  changed number, sign, currency or `%`, an apostrophe that makes a different word (`were` → `we're`), and markdown
+  the raw text didn't have. Refused or failed cleanup keeps the raw words in the note and sets `transcribe_cleaned:
+  false`.
+- **`GET /health` carries the running server's transcription state** (`status`, `ready`, `active`, `provider`,
+  `error_code`, `fix_command`; an admin also gets `reason`). `parachute-vault transcription status` reads it, so a
+  box that latched `engine_broken` no longer prints "ready" from the files on disk. With no server running it checks
+  the files as before.
+- **`POST /notes/:id/retry-transcription` no longer answers `202 queued` when nothing can run it.** A latched
+  `engine_broken` engine whose files changed since is probed again first; if that passes, the engine is back and the
+  retry queues. Otherwise the answer is `409 engine_broken` or `409 missing_provider` (engine off or not installed),
+  with a `fix_command`.
+
 ### Fixed (T-700 P0-1, P1-5: data safety)
 - **A registered vault whose `vault.db` is gone is never made again empty.** `getVaultStore` throws
   `VaultDataMissingError` unless this process is making the vault (it wrote the first `vault.yaml`); every door answers

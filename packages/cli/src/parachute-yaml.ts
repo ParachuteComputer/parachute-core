@@ -14,6 +14,8 @@
 //   transcription.model         model id for local or http engine             env TRANSCRIPTION_MODEL
 //   transcription.url           base URL for the http engine                  env TRANSCRIPTION_URL (legacy SCRIBE_URL)
 //   transcription.http_extensions send Parachute diarize/context form parts   env TRANSCRIPTION_HTTP_EXTENSIONS (default true)
+//   transcription.cleanup.url   OpenAI-compatible chat-completions URL        env TRANSCRIPTION_CLEANUP_URL (default off)
+//   transcription.cleanup.model model id for the optional cleanup pass        env TRANSCRIPTION_CLEANUP_MODEL
 //
 // Precedence: an env var, then parachute.yaml, then the old files (vault.yaml), then the default.
 //
@@ -67,6 +69,8 @@ const FIXED: Record<string, KeyInfo> = {
   "transcription.model": { pattern: "transcription.model", kind: "text", env: "TRANSCRIPTION_MODEL", default: "(not set: default local model)" },
   "transcription.url": { pattern: "transcription.url", kind: "http-url", env: "TRANSCRIPTION_URL", legacyEnv: "SCRIBE_URL", default: "(not set)" },
   "transcription.http_extensions": { pattern: "transcription.http_extensions", kind: "boolean", env: "TRANSCRIPTION_HTTP_EXTENSIONS", default: "true" },
+  "transcription.cleanup.url": { pattern: "transcription.cleanup.url", kind: "http-url", env: "TRANSCRIPTION_CLEANUP_URL", default: "(not set: cleanup off)" },
+  "transcription.cleanup.model": { pattern: "transcription.cleanup.model", kind: "text", env: "TRANSCRIPTION_CLEANUP_MODEL", default: "(not set)" },
 };
 const VAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const FIXED_KEYS = Object.keys(FIXED);
@@ -512,7 +516,11 @@ export function fileWarnings(text: string): string[] {
   const out: string[] = [];
   for (const [path, sp] of p.spans) {
     const segs = path.split(".");
-    const leafLevel = ((segs[0] === "server" || segs[0] === "backup" || segs[0] === "transcription") && segs.length === 2) || (segs[0] === "vaults" && segs.length === 3);
+    const isKnownParent = path === "transcription.cleanup" && sp.frame;
+    const leafLevel =
+      (!isKnownParent && (segs[0] === "server" || segs[0] === "backup" || segs[0] === "transcription") && segs.length === 2) ||
+      (segs[0] === "transcription" && segs[1] === "cleanup" && segs.length === 3) ||
+      (segs[0] === "vaults" && segs.length === 3);
     if (!leafLevel || keyInfo(path)) continue;
     const msg = unknownKey(path).message.replace(/ Known settings:.*$/, "");
     out.push(`${FILE_NAME}: line ${sp.start + 1}: ${msg}; ignored`);

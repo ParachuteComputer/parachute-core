@@ -6,6 +6,7 @@ import {
   isRemovedTranscriptionProvider,
   normalizeTranscriptionEngine,
   resolveExplicitTranscriptionModel,
+  resolveTranscriptionCleanupConfig,
   resolveTranscriptionEngine,
   resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
@@ -181,5 +182,41 @@ describe("T-701 C3 review fixes", () => {
     expect(
       resolveTranscriptionEngine({ TRANSCRIPTION_ENGINE: "bogus", TRANSCRIPTION_PROVIDER: "scribe-http" }, quiet, none),
     ).toBe("http");
+  });
+});
+
+describe("resolveTranscriptionCleanupConfig (T-701 C4)", () => {
+  test("defaults OFF when TRANSCRIPTION_CLEANUP_URL is unset or blank", () => {
+    expect(resolveTranscriptionCleanupConfig({})).toBeUndefined();
+    expect(resolveTranscriptionCleanupConfig({ TRANSCRIPTION_CLEANUP_URL: "   " })).toBeUndefined();
+    expect(resolveTranscriptionCleanupConfig({ TRANSCRIPTION_CLEANUP_MODEL: "gpt-4o-mini" })).toBeUndefined();
+  });
+
+  test("resolves url, optional token, and optional model when configured", () => {
+    expect(
+      resolveTranscriptionCleanupConfig({
+        TRANSCRIPTION_CLEANUP_URL: " https://api.openai.com/v1 ",
+        TRANSCRIPTION_CLEANUP_TOKEN: " sk-abc ",
+        TRANSCRIPTION_CLEANUP_MODEL: " gpt-4o-mini ",
+      }),
+    ).toEqual({
+      url: "https://api.openai.com/v1",
+      token: "sk-abc",
+      model: "gpt-4o-mini",
+    });
+
+    expect(
+      resolveTranscriptionCleanupConfig({
+        TRANSCRIPTION_CLEANUP_URL: "http://127.0.0.1:11434",
+      }),
+    ).toEqual({
+      url: "http://127.0.0.1:11434",
+    });
+  });
+
+  test("leaves cleanup off for a URL that isn't http(s) or carries credentials", () => {
+    for (const bad of ["localhost:11434", "ftp://host/v1", "https://user:pw@host/v1", "not a url"]) {
+      expect(resolveTranscriptionCleanupConfig({ TRANSCRIPTION_CLEANUP_URL: bad }), bad).toBeUndefined();
+    }
   });
 });

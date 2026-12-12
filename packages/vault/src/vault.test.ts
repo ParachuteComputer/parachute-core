@@ -21,8 +21,10 @@ import {
   getTranscriptionWorker,
   getTranscriptionWorkerProvider,
   setTranscriptionReadiness,
+  setTranscriptionReprobe,
   setTranscriptionWorker,
 } from "./transcription-registry.ts";
+import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import { clearScribeUrlCache } from "./scribe-discovery.ts";
 import type { Store } from "../core/src/types.ts";
 
@@ -5117,6 +5119,211 @@ describe("HTTP /notes", async () => {
       const after = await store.getNote(noteId);
       expect((after!.metadata as any)?.transcribe_stub).toBe(true);
       delete process.env.ASSETS_DIR;
+    });
+
+    // ---- P1-9: retry-transcription refuses 409 on latched broken/unavailable engine,
+    // and auto-re-probes when engine files changed on disk -----------------
+    test("P1-9: refuses with 409 engine_broken (both legacy & auto) when engine stays broken, leaving attachment failed", async () => {
+      const { noteId: legacyId, attachmentId: legacyAttId } = await seedLegacyFailedMemo({ noteId: "p19-legacy-broken" });
+      const { transcriptId: autoId, attachmentId: autoAttId } = await seedFailedTranscript({
+        noteId: "p19-auto-src",
+        transcriptId: "p19-auto-broken",
+        audioPath: "p19-auto/voice.webm",
+      });
+
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "local",
+        reason: "parakeet-cli failed startup probe (exit 132): Illegal instruction",
+        fixCommand: "parachute setup transcription",
+      });
+      setTranscriptionReprobe(null);
+
+      try {
+        // Legacy in-body memo retry → 409 engine_broken, attachment untouched, stub NOT re-armed.
+        const legacyRes = await handleNotes(
+          mkReq("POST", `/notes/${legacyId}/retry-transcription`),
+          store,
+          `/${legacyId}/retry-transcription`,
+          "default",
+        );
+        expect(legacyRes.status).toBe(409);
+        const legacyBody = await legacyRes.json() as any;
+        expect(legacyBody.error).toBe("engine_broken");
+        expect(legacyBody.code).toBe("engine_broken");
+        expect(legacyBody.fix_command).toBe("parachute setup transcription");
+        expect(legacyBody.message).toContain("Illegal instruction");
+        const legacyAtt = await store.getAttachment(legacyAttId);
+        expect(legacyAtt?.metadata?.transcribe_status).toBe("failed");
+        const legacyNote = await store.getNote(legacyId);
+        expect((legacyNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+
+        // Auto-origin transcript note retry → 409 engine_broken, attachment stays failed.
+        const autoRes = await handleNotes(
+          mkReq("POST", `/notes/${autoId}/retry-transcription`),
+          store,
+          `/${autoId}/retry-transcription`,
+          "default",
+        );
+        expect(autoRes.status).toBe(409);
+        const autoBody = await autoRes.json() as any;
+        expect(autoBody.error).toBe("engine_broken");
+        expect(autoBody.code).toBe("engine_broken");
+        const autoAtt = await store.getAttachment(autoAttId);
+        expect(autoAtt?.metadata?.transcribe_status).toBe("failed");
+      } finally {
+        setTranscriptionReadiness(null);
+        setTranscriptionReprobe(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("P1-9: refuses with 409 missing_provider when running server has unavailable engine", async () => {
+      const { noteId, attachmentId } = await seedLegacyFailedMemo({ noteId: "p19-missing" });
+      setTranscriptionReadiness({
+        status: "unavailable",
+        provider: "off",
+        code: "missing_provider",
+        reason: "Transcription is turned off (transcription.engine=off).",
+        fixCommand: "parachute config set transcription.engine local",
+      });
+      try {
+        const res = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(res.status).toBe(409);
+        const body = await res.json() as any;
+        expect(body.error).toBe("missing_provider");
+        expect(body.code).toBe("missing_provider");
+        expect(body.message).toContain("transcription.engine=off");
+        const att = await store.getAttachment(attachmentId);
+        expect(att?.metadata?.transcribe_status).toBe("failed");
+      } finally {
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("P1-9: when binary is fixed on disk, retry-transcription re-probes automatically, clears engine_broken, and enqueues (202)", async () => {
+      const { noteId, attachmentId } = await seedLegacyFailedMemo({ noteId: "p19-recover" });
+      let fp = "broken-bin-v1";
+      let fixed = false;
+      let probeSpawns = 0;
+
+      const provider = new WhisperCppProvider({
+        binPath: "/bin/parakeet-cli",
+        engine: "parakeet",
+        modelId: "parakeet-tdt-0.6b-v3",
+        modelPath: "/models/parakeet.bin",
+        existsImpl: () => true,
+        whichImpl: () => "/usr/bin/ffmpeg",
+        readHeaderImpl: () => null,
+        fingerprintImpl: () => fp,
+        spawn: async (cmd) => {
+          if (cmd[0] === "ffmpeg") return { exitCode: 0, stdout: "", stderr: "" };
+          if (cmd.some((a) => a.includes("parachute-boot-probe-"))) {
+            probeSpawns++;
+            return fixed
+              ? { exitCode: 0, stdout: "", stderr: "" }
+              : { exitCode: 132, stdout: "", stderr: "Illegal instruction" };
+          }
+          return { exitCode: 0, stdout: "Recovered after binary replacement!\n", stderr: "" };
+        },
+        tmpDir,
+      });
+
+      // Initial boot probe fails and latches engine_broken.
+      const bootRes = await provider.startBootProbe();
+      expect(bootRes.ok).toBe(false);
+      expect(provider.getProbeState().status).toBe("engine_broken");
+      expect(probeSpawns).toBe(1);
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        resolveAssetsDir: () => process.env.ASSETS_DIR!,
+        provider,
+        pollIntervalMs: 10_000_000,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      const liveReadiness = () => {
+        const st = provider.getProbeState();
+        if (st.status === "engine_broken") {
+          return {
+            status: "engine_broken" as const,
+            provider: "local",
+            reason: st.reason,
+            fixCommand: st.fixCommand,
+            fingerprint: st.fingerprint,
+          };
+        }
+        return { status: "ready" as const, provider: "local" };
+      };
+
+      setTranscriptionWorker(worker, "local", liveReadiness, async () => {
+        const res = await provider.reprobeIfChanged();
+        if (!res.ok) {
+          return { ok: false, code: "engine_broken", reason: res.reason, fixCommand: res.fixCommand };
+        }
+        return { ok: true };
+      });
+
+      try {
+        // 1. Retry while binary is still unchanged → 409, no extra probe spawn!
+        const r1 = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(r1.status).toBe(409);
+        expect((await r1.json() as any).code).toBe("engine_broken");
+        expect(probeSpawns).toBe(1);
+
+        // 2. Operator replaces binary on disk (fingerprint changes) → retry re-probes automatically,
+        // clears engine_broken, returns 202 queued, and transcribes cleanly!
+        fp = "fixed-bin-v2";
+        fixed = true;
+        const r2 = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(r2.status).toBe(202);
+        const body2 = await r2.json() as any;
+        expect(body2.status).toBe("queued");
+        expect(body2.worker).toBe("kicked");
+        expect(probeSpawns).toBe(2);
+        expect(provider.getProbeState().status).toBe("ready");
+
+        // Wait briefly for the kicked worker (or run tick) and confirm recovery.
+        await worker.tick();
+        const attAfter = await store.getAttachment(attachmentId);
+        // Wait until in-flight kick completes if still running.
+        for (let i = 0; i < 20 && (await store.getAttachment(attachmentId))?.metadata?.transcribe_status !== "done"; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const finalAtt = await store.getAttachment(attachmentId);
+        expect(finalAtt?.metadata?.transcribe_status).toBe("done");
+        expect(finalAtt?.metadata?.transcript).toBe("Recovered after binary replacement!");
+        expect(finalAtt?.metadata?.transcribe_engine).toBe("local");
+        expect(finalAtt?.metadata?.transcribe_model).toBe("parakeet-tdt-0.6b-v3");
+        const finalNote = await store.getNote(noteId);
+        expect(finalNote!.content).toContain("Recovered after binary replacement!");
+        expect(finalNote!.content).not.toContain("_Transcription unavailable._");
+        void attAfter;
+      } finally {
+        await worker.stop();
+        setTranscriptionWorker(null);
+        setTranscriptionReadiness(null);
+        setTranscriptionReprobe(null);
+        delete process.env.ASSETS_DIR;
+      }
     });
   });
 });

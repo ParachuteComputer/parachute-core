@@ -183,3 +183,38 @@ export function resolveTranscriptionHttpExtensions(env: NodeJS.ProcessEnv = proc
   if (raw === "false" || raw === "0" || raw === "no" || raw === "off") return false;
   return true;
 }
+
+/** Resolved optional transcript-cleanup endpoint settings (default OFF on a box). */
+export interface ResolvedTranscriptionCleanupConfig {
+  url: string;
+  token?: string;
+  model?: string;
+}
+
+/**
+ * Resolve optional post-transcription cleanup settings (`transcription.cleanup.url` /
+ * `TRANSCRIPTION_CLEANUP_URL`, optional `TRANSCRIPTION_CLEANUP_TOKEN` and
+ * `transcription.cleanup.model` / `TRANSCRIPTION_CLEANUP_MODEL`).
+ *
+ * Returns `undefined` when no cleanup URL is configured (default OFF on a box) or it isn't an http(s) URL.
+ */
+export function resolveTranscriptionCleanupConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedTranscriptionCleanupConfig | undefined {
+  const url = env.TRANSCRIPTION_CLEANUP_URL?.trim();
+  if (!url) return undefined;
+  // An http(s) URL, as parachute.yaml requires of `transcription.cleanup.url`; anything else leaves cleanup off.
+  try {
+    const u = new URL(url);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return undefined;
+  } catch {
+    return undefined;
+  }
+  const token = env.TRANSCRIPTION_CLEANUP_TOKEN?.trim() || undefined;
+  const model = env.TRANSCRIPTION_CLEANUP_MODEL?.trim() || undefined;
+  return {
+    url,
+    ...(token ? { token } : {}),
+    ...(model ? { model } : {}),
+  };
+}

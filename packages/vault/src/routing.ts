@@ -138,6 +138,7 @@ import {
 } from "./mirror-routes.ts";
 import { handleEmbeddingsGet, handleEmbeddingsPut } from "./embeddings-routes.ts";
 import {
+  buildTranscriptionSnapshot,
   handleTranscriptionGet,
   handleTranscriptionPut,
 } from "./transcription-routes.ts";
@@ -427,6 +428,25 @@ export function filterVaultListForBinding(
   return names.filter((name) => name === vaultName);
 }
 
+/**
+ * The live transcription state on the home's `/health` (P1-8: `parachute-vault transcription status` reads it, so a
+ * latched `engine_broken` isn't masked by a disk-only check). As with embeddings, anyone gets the state (and the engine
+ * name, which the CLI reads it by); an admin also gets the reason, which can name install paths and a crash's stderr.
+ * Box only (Cloud's door has no `/health`); it costs a few stats, as `transcription status` does.
+ */
+function transcriptionHealth(admin: boolean) {
+  let snap: ReturnType<typeof buildTranscriptionSnapshot>;
+  try {
+    snap = buildTranscriptionSnapshot();
+  } catch {
+    // A liveness probe never fails over the transcription engine's files: leave the block out.
+    return undefined;
+  }
+  const base = { status: snap.status, ready: snap.ready, active: snap.active, provider: snap.provider, error_code: snap.error_code };
+  if (admin) return { ...base, reason: snap.reason, fix_command: snap.fix_command, restart_required: snap.restart_required };
+  return { ...base, fix_command: snap.fix_command };
+}
+
 export async function route(
   req: Request,
   path: string,
@@ -498,13 +518,14 @@ export async function route(
     const embeddings = { enabled, state };
     const auth = await authenticateGlobalRequest(req);
     if ("error" in auth) {
-      return Response.json({ status: "ok", embeddings });
+      return Response.json({ status: "ok", embeddings, transcription: transcriptionHealth(false) });
     }
     // The home's backup (T-700 F6, §5.5): its status and last run, for an admin (of any vault, as at
     // /vault/<name>/api/health), never a reader. Never the folder's path.
     const admin = auth.scopes.includes(SCOPE_ADMIN) || listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
     const backup = admin ? backupHealthForHttp() : null;
-    return Response.json({ status: "ok", vaults: listVaults(), embeddings, ...(backup ? { backup } : {}) });
+    const transcription = transcriptionHealth(admin);
+    return Response.json({ status: "ok", vaults: listVaults(), embeddings, transcription, ...(backup ? { backup } : {}) });
   }
 
   // Public vault-name discovery. Lets unauthenticated clients (e.g. the

@@ -34,15 +34,19 @@ import { notesDeprecationHeaders } from "../core/src/rest-records.ts";
 import { startTranscriptionWorker, registerTranscriptionHook, type TranscriptionWorker } from "./transcription-worker.ts";
 import {
   setTranscriptionReadiness,
+  setTranscriptionReprobe,
   setTranscriptionWorker,
   type ReadinessSource,
   type RuntimeTranscriptionReadiness,
+  type TranscriptionReprobeFn,
+  type TranscriptionReprobeResult,
 } from "./transcription-registry.ts";
 import { assetsDir, MAX_REQUEST_BODY_BYTES } from "./routes.ts";
 import { resolveTranscriptionToken } from "./scribe-env.ts";
 import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import {
   resolveExplicitTranscriptionModel,
+  resolveTranscriptionCleanupConfig,
   resolveTranscriptionEngine,
   resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
@@ -78,6 +82,7 @@ import {
 import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import { createSubscribeWsBinding, isWebSocketUpgrade } from "./ws-server.ts";
 import { warnLegacyGlobalApiKeys } from "./auth.ts";
+import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
 import pkg from "../package.json" with { type: "json" };
 
 // Register webhook triggers from global config. Replaces the old hardcoded
@@ -322,26 +327,40 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     const wireTranscriptionWorker = (
       worker: TranscriptionWorker,
       readiness?: ReadinessSource,
+      reprobe?: TranscriptionReprobeFn | null,
     ): void => {
       undo.push(registerTranscriptionHook(
         defaultHookRegistry,
         worker,
         (store) => getVaultNameForStore(store as never),
       ));
-      setTranscriptionWorker(worker, providerName, readiness);
+      setTranscriptionWorker(worker, providerName, readiness, reprobe);
       undo.push(() => setTranscriptionWorker(null));
     };
 
-    // Fields the worker needs regardless of engine (queue/retention/context).
+    // Fields the worker needs regardless of engine (queue/retention/context/cleanup).
+    const cleanupConfig = resolveTranscriptionCleanupConfig();
+    if (!cleanupConfig && process.env.TRANSCRIPTION_CLEANUP_URL?.trim()) {
+      console.warn("[transcribe] TRANSCRIPTION_CLEANUP_URL is not an http(s) URL; transcript cleanup stays off");
+    }
     const commonWorkerOpts = {
       vaultList: () => listVaults(),
       getStore: (name: string) => getVaultStore(name),
       resolveAssetsDir: (vault: string) => assetsDir(vault),
       getAudioRetention: (vault: string) => readVaultConfig(vault)?.audio_retention ?? "keep",
       getContextPredicates: (vault: string) => readVaultConfig(vault)?.transcription?.context,
+      ...(cleanupConfig ? { cleanup: cleanupConfig } : {}),
     };
 
     if (providerName === "off") {
+      setTranscriptionReadiness({
+        status: "unavailable",
+        provider: "off",
+        code: "missing_provider",
+        reason: "Transcription is turned off (transcription.engine=off).",
+        fixCommand: "parachute config set transcription.engine local",
+      });
+      undo.push(() => setTranscriptionReadiness(null));
       console.log("[transcribe] engine is off (transcription.engine=off)");
     } else if (providerName === "local") {
       // Local whisper.cpp CLIs (`parakeet-cli` / `whisper-cli`).
@@ -350,36 +369,171 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       // login shell's PATH.
       const model = findModel(resolveTranscriptionModelId());
       if (!model) {
-        console.warn(
-          `[transcribe] TRANSCRIPTION_MODEL="${resolveTranscriptionModelId()}" is not a known model — ` +
-            `valid ids: ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
-        );
+        const msg =
+          `TRANSCRIPTION_MODEL="${resolveTranscriptionModelId()}" is not a known model — ` +
+          `valid ids: ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`;
+        setTranscriptionReadiness({
+          status: "unavailable",
+          provider: "local",
+          code: "missing_provider",
+          reason: msg,
+          fixCommand: "parachute-vault transcription install",
+        });
+        undo.push(() => setTranscriptionReadiness(null));
+        console.warn(`[transcribe] ${msg}`);
       } else {
         const binPath = resolveCliBinary(model.engine);
         const modelPath = join(managedModelDir(), model.filename);
         const ffmpegPath = resolveFfmpeg();
         const archCheck = binPath ? checkBinaryArch(binPath) : null;
 
+        const makeLocalReadiness = (wp: WhisperCppProvider): (() => RuntimeTranscriptionReadiness) => () => {
+          const st = wp.getProbeState();
+          if (st.status === "starting") {
+            return {
+              status: "starting",
+              provider: "local",
+              reason: "local transcription engine is starting up (boot probe in progress)",
+            };
+          }
+          if (st.status === "engine_broken") {
+            return {
+              status: "engine_broken",
+              provider: "local",
+              reason: st.reason,
+              fixCommand: st.fixCommand,
+              fingerprint: st.fingerprint,
+            };
+          }
+          return { status: "ready", provider: "local" };
+        };
+
+        // A retry's re-probe runs a subprocess in the request; stop() kills it (P1-9).
+        const reprobeScope: TranscriptionScope = { cancelled: false };
+        undo.push(() => cancelTranscriptionScope(reprobeScope));
+
+        const makeProviderReprobe = (wp: WhisperCppProvider): TranscriptionReprobeFn => async () => {
+          const res = await runInTranscriptionScope(reprobeScope, () => wp.reprobeIfChanged());
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: "engine_broken",
+              reason: res.reason,
+              fixCommand: res.fixCommand,
+            };
+          }
+          const avail = await wp.available();
+          if (!avail.ok) {
+            return {
+              ok: false,
+              code: avail.code === "engine_broken" ? "engine_broken" : "missing_provider",
+              reason: avail.reason ?? "local transcription engine is not ready",
+              fixCommand: avail.fixCommand ?? "parachute setup transcription",
+            };
+          }
+          return { ok: true };
+        };
+
         if (archCheck && !archCheck.ok) {
           // Wrong-architecture or corrupt binary on disk: fail honestly at boot
           // without ever spawning it or advertising readiness.
+          let latchedFingerprint = engineFingerprint(binPath, modelPath);
+          let latchedReason = archCheck.reason;
+          let latchedFix = archCheck.fixCommand;
           setTranscriptionReadiness({
             status: "engine_broken",
             provider: "local",
-            reason: archCheck.reason,
-            fixCommand: archCheck.fixCommand,
+            reason: latchedReason,
+            fixCommand: latchedFix,
             // The files as they were found broken; a status read compares
             // against it to tell "still broken" from "changed since".
-            fingerprint: engineFingerprint(binPath, modelPath),
+            fingerprint: latchedFingerprint,
           });
           undo.push(() => setTranscriptionReadiness(null));
+          let reprobeInflight: Promise<TranscriptionReprobeResult> | null = null;
+          setTranscriptionReprobe(() => {
+            if (reprobeInflight) return reprobeInflight;
+            const run = (async (): Promise<TranscriptionReprobeResult> => {
+              const nextBin = resolveCliBinary(model.engine);
+              const currentFp = engineFingerprint(nextBin, modelPath);
+              if (currentFp === latchedFingerprint) {
+                return { ok: false, code: "engine_broken", reason: latchedReason, fixCommand: latchedFix };
+              }
+              const nextFfmpeg = resolveFfmpeg();
+              const candidate = new WhisperCppProvider({
+                binPath: nextBin,
+                engine: model.engine,
+                modelId: model.id,
+                modelPath,
+                ffmpegPath: nextFfmpeg,
+                resolveBinPath: () => resolveCliBinary(model.engine),
+              });
+              const probeRes = await runInTranscriptionScope(reprobeScope, () => candidate.startBootProbe());
+              // Stopped while the probe ran (stop() killed it): latch nothing, start nothing; undo already ran.
+              if (stopping) {
+                return { ok: false, code: "missing_provider", reason: "Parachute is stopping." };
+              }
+              if (!probeRes.ok) {
+                latchedFingerprint = currentFp;
+                latchedReason = probeRes.reason;
+                latchedFix = probeRes.fixCommand;
+                setTranscriptionReadiness({
+                  status: "engine_broken",
+                  provider: "local",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                  fingerprint: latchedFingerprint,
+                });
+                return { ok: false, code: "engine_broken", reason: latchedReason, fixCommand: latchedFix };
+              }
+              const avail = await candidate.available();
+              if (stopping) {
+                return { ok: false, code: "missing_provider", reason: "Parachute is stopping." };
+              }
+              if (!avail.ok) {
+                // Latch these files too, so the next retry doesn't probe them again.
+                latchedFingerprint = currentFp;
+                latchedReason = avail.reason ?? "local transcription engine is not ready";
+                latchedFix = avail.fixCommand ?? "parachute setup transcription";
+                setTranscriptionReadiness({
+                  status: "engine_broken",
+                  provider: "local",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                  fingerprint: latchedFingerprint,
+                });
+                return {
+                  ok: false,
+                  code: avail.code === "engine_broken" ? "engine_broken" : "missing_provider",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                };
+              }
+              // Probe passed after operator replaced the binary/model on disk:
+              // stand up the worker live and clear `engine_broken`.
+              transcriptionWorker = startTranscriptionWorker({
+                ...commonWorkerOpts,
+                provider: candidate,
+              });
+              wireTranscriptionWorker(transcriptionWorker, makeLocalReadiness(candidate), makeProviderReprobe(candidate));
+              console.log(`[transcribe] retry re-probe passed → local ready (${model.label}, ${nextBin})`);
+              return { ok: true };
+            })().finally(() => {
+              reprobeInflight = null;
+            });
+            reprobeInflight = run;
+            return run;
+          });
+          undo.push(() => setTranscriptionReprobe(null));
           console.warn(`[transcribe] engine_broken: ${archCheck.reason}`);
         } else if (binPath && existsSync(modelPath)) {
           const whisperProvider = new WhisperCppProvider({
             binPath,
             engine: model.engine,
+            modelId: model.id,
             modelPath,
             ffmpegPath,
+            resolveBinPath: () => resolveCliBinary(model.engine),
           });
           transcriptionWorker = startTranscriptionWorker({
             ...commonWorkerOpts,
@@ -395,27 +549,11 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
               }
             },
           });
-          const liveReadiness = (): RuntimeTranscriptionReadiness => {
-            const st = whisperProvider.getProbeState();
-            if (st.status === "starting") {
-              return {
-                status: "starting",
-                provider: "local",
-                reason: "local transcription engine is starting up (boot probe in progress)",
-              };
-            }
-            if (st.status === "engine_broken") {
-              return {
-                status: "engine_broken",
-                provider: "local",
-                reason: st.reason,
-                fixCommand: st.fixCommand,
-                fingerprint: st.fingerprint,
-              };
-            }
-            return { status: "ready", provider: "local" };
-          };
-          wireTranscriptionWorker(transcriptionWorker, liveReadiness);
+          wireTranscriptionWorker(
+            transcriptionWorker,
+            makeLocalReadiness(whisperProvider),
+            makeProviderReprobe(whisperProvider),
+          );
           console.log(`[transcribe] worker started → local (${model.label}, ${binPath}); running boot probe`);
           if (!ffmpegPath) {
             console.warn(
@@ -429,9 +567,19 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             binPath ? null : `the ${model.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} binary`,
             existsSync(modelPath) ? null : `the model (${model.label}, ${model.sizeMb} MB)`,
           ].filter(Boolean);
+          const reason =
+            `transcription.engine=local but ${missing.join(" and ")} ` +
+            `${missing.length > 1 ? "are" : "is"} missing — run \`parachute-vault transcription install\`.`;
+          setTranscriptionReadiness({
+            status: "unavailable",
+            provider: "local",
+            code: "missing_provider",
+            reason,
+            fixCommand: "parachute-vault transcription install",
+          });
+          undo.push(() => setTranscriptionReadiness(null));
           console.warn(
-            `[transcribe] transcription.engine=local but ${missing.join(" and ")} ` +
-              `${missing.length > 1 ? "are" : "is"} missing — run \`parachute-vault transcription install\`. ` +
+            `[transcribe] ${reason} ` +
               `Searched for binaries in: ${candidateBinDirs().slice(0, 4).join(", ")}…`,
           );
         }
@@ -455,6 +603,15 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
         wireTranscriptionWorker(transcriptionWorker);
         console.log(`[transcribe] worker started → http (${httpUrl})`);
       } else {
+        setTranscriptionReadiness({
+          status: "unavailable",
+          provider: "http",
+          code: "missing_provider",
+          reason:
+            `Engine "${providerName}" has no reachable backend (set transcription.url or TRANSCRIPTION_URL).`,
+          fixCommand: "parachute config set transcription.url <url>",
+        });
+        undo.push(() => setTranscriptionReadiness(null));
         console.warn(
           "[transcribe] NO transcription endpoint is configured — audio attachments " +
             "will be accepted but never transcribed. " +

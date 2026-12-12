@@ -23,6 +23,14 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
+import { DEFAULT_MODEL_ID, findModel } from "./transcription/models.ts";
+import { setTranscriptionReadiness } from "./transcription-registry.ts";
+import { route } from "./routing.ts";
+import {
+  discoverRunningVaultUrl,
+  fetchLiveTranscriptionStatus,
+  formatTranscriptionStatusLines,
+} from "./transcription-status.ts";
 import { TRANSCRIPTION_PROVIDERS } from "./transcription/select.ts";
 
 describe("every provider the CLI can resolve is one status knows about", () => {
@@ -233,4 +241,238 @@ describe("`transcription status` reads ~/.parachute/vault/.env", () => {
       expect(err).toContain("http");
     });
   }
+});
+
+describe("P1-8 — `transcription status` reflects running server's live state", () => {
+  const CLI = resolve(import.meta.dir, "cli.ts");
+  const homes: string[] = [];
+
+  afterEach(() => {
+    setTranscriptionReadiness(null);
+    for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true });
+  });
+
+  test("discoverRunningVaultUrl checks run/ready.json, then services.json", () => {
+    const home = mkdtempSync(join(tmpdir(), "pv-discover-"));
+    homes.push(home);
+
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+
+    // services.json fallback
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({ services: [{ name: "parachute-vault", port: 1945 }] }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+
+    // run/ready.json wins over services.json
+    mkdirSync(join(home, "run"), { recursive: true });
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, listen: "127.0.0.1:1939", vault_listen: "127.0.0.1:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:2940");
+
+    // A ready.json whose pid is gone (unclean stop) is skipped for services.json.
+    const deadPid = Bun.spawnSync(["true"]).pid;
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: deadPid, vault_listen: "127.0.0.1:2940" }),
+    );
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBe("http://127.0.0.1:1945");
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
+    );
+
+    // An embedded home is found only through a live ready.json: never its services.json row.
+    writeFileSync(join(home, "embedded.json"), "{}");
+    rmSync(join(home, "run", "ready.json"));
+    expect(discoverRunningVaultUrl({ env: {}, homeDir: home })).toBeUndefined();
+    rmSync(join(home, "embedded.json"));
+    writeFileSync(
+      join(home, "run", "ready.json"),
+      JSON.stringify({ ready: true, pid: process.pid, vault_listen: "127.0.0.1:2940" }),
+    );
+
+  });
+
+  test("formatTranscriptionStatusLines surfaces live engine_broken even when local files look ready on disk", () => {
+    const prev = process.env.TRANSCRIPTION_ENGINE;
+    process.env.TRANSCRIPTION_ENGINE = "local";
+    try {
+      const diskReadySnap = buildTranscriptionSnapshot({
+        active: false,
+        resolveBinaryImpl: () => "/opt/homebrew/bin/parakeet-cli",
+        resolveFfmpegImpl: () => "/opt/homebrew/bin/ffmpeg",
+        existsImpl: () => true,
+        readiness: null,
+      });
+      expect(diskReadySnap.ready).toBe(true);
+
+      const lines = formatTranscriptionStatusLines({
+        snap: diskReadySnap,
+        live: {
+          url: "http://127.0.0.1:1940",
+          status: "engine_broken",
+          ready: false,
+          active: false,
+          provider: "local",
+          error_code: "engine_broken",
+          reason: "parakeet-cli failed startup probe (exit 132): Illegal instruction — run `parachute setup transcription` to repair.",
+          fix_command: "parachute setup transcription",
+        },
+      });
+      const out = lines.join("\n");
+      expect(out).toContain("BROKEN (local, engine_broken)");
+      expect(out).toContain("live server: http://127.0.0.1:1940");
+      expect(out).toContain("Illegal instruction");
+      expect(out).toContain("parachute setup transcription");
+      expect(out).not.toContain("Transcription: ready");
+    } finally {
+      if (prev === undefined) delete process.env.TRANSCRIPTION_ENGINE;
+      else process.env.TRANSCRIPTION_ENGINE = prev;
+    }
+  });
+
+  test("formatTranscriptionStatusLines trusts a live http engine even when this shell has no transcription URL", () => {
+    const prev = process.env.TRANSCRIPTION_ENGINE;
+    process.env.TRANSCRIPTION_ENGINE = "http";
+    try {
+      const snap = buildTranscriptionSnapshot({ active: false, readiness: null });
+      const live = {
+        url: "http://127.0.0.1:1940",
+        status: "ready" as const,
+        ready: true,
+        active: true,
+        provider: "http",
+        error_code: null,
+        reason: null,
+        fix_command: null,
+      };
+      const out = formatTranscriptionStatusLines({ snap, live, httpUrl: undefined, httpHealth: null }).join("\n");
+      expect(out).toContain("Transcription: ready (http) [live server: http://127.0.0.1:1940, active]");
+      expect(out).not.toContain("NOT configured");
+    } finally {
+      if (prev === undefined) delete process.env.TRANSCRIPTION_ENGINE;
+      else process.env.TRANSCRIPTION_ENGINE = prev;
+    }
+  });
+
+  test("end-to-end CLI subprocess: queries running vault via run/ready.json and surfaces latched engine_broken (not fake 'ready')", async () => {
+    const home = mkdtempSync(join(tmpdir(), "pv-live-status-"));
+    homes.push(home);
+
+    // Create a valid-looking script binary, ffmpeg, and model file on disk so a
+    // disk-only check would falsely print "Transcription: ready (local)".
+    const binDir = join(home, "fakebin");
+    const modelDir = join(home, "transcription", "models");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(modelDir, { recursive: true });
+    mkdirSync(join(home, "vault"), { recursive: true });
+    mkdirSync(join(home, "run"), { recursive: true });
+
+    const binPath = join(binDir, "parakeet-cli");
+    const ffmpegPath = join(binDir, "ffmpeg");
+    writeFileSync(binPath, "#!/bin/sh\nexit 0\n");
+    writeFileSync(ffmpegPath, "#!/bin/sh\nexit 0\n");
+    chmodSync(binPath, 0o755);
+    chmodSync(ffmpegPath, 0o755);
+    const defaultModel = findModel(DEFAULT_MODEL_ID)!;
+    writeFileSync(join(modelDir, defaultModel.filename), "fake-model");
+    writeFileSync(
+      join(home, "vault", ".env"),
+      `TRANSCRIPTION_ENGINE=local\nWHISPER_CPP_BIN_DIR=${binDir}\n`,
+    );
+
+    // Latch engine_broken on the running in-process vault router.
+    setTranscriptionReadiness({
+      status: "engine_broken",
+      provider: "local",
+      reason: "parakeet-cli failed startup probe (exit 134): ggml assert failed — run `parachute setup transcription` to repair.",
+      fixCommand: "parachute setup transcription",
+    });
+
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        return route(req, new URL(req.url).pathname);
+      },
+    });
+
+    try {
+      // Publish run/ready.json pointing at our live server.
+      writeFileSync(
+        join(home, "run", "ready.json"),
+        JSON.stringify({
+          ready: true,
+          pid: process.pid,
+          listen: "127.0.0.1:1939",
+          vault_listen: `127.0.0.1:${srv.port}`,
+        }),
+      );
+
+      // Direct helper check too.
+      const live = await fetchLiveTranscriptionStatus({ env: {}, homeDir: home });
+      expect(live).not.toBeNull();
+      expect(live!.status).toBe("engine_broken");
+      // Anonymous: the state and the fix, not the reason (it can name paths and a crash's stderr).
+      expect(live!.reason).toBeNull();
+      expect(live!.fix_command).toBe("parachute setup transcription");
+
+      // Spawn the real CLI asynchronously (so parent Bun.serve stays responsive).
+      const env: Record<string, string | undefined> = { ...process.env, PARACHUTE_HOME: home };
+      for (const k of [
+        "TRANSCRIPTION_ENGINE",
+        "TRANSCRIPTION_PROVIDER",
+        "TRANSCRIPTION_MODEL",
+        "TRANSCRIPTION_URL",
+        "WHISPER_CPP_BIN_DIR",
+        "SCRIBE_URL",
+      ]) {
+        delete env[k];
+      }
+      const proc = Bun.spawn({
+        cmd: ["bun", CLI, "transcription", "status"],
+        stdout: "pipe",
+        stderr: "pipe",
+        env,
+      });
+      const exitCode = await proc.exited;
+      const out = await new Response(proc.stdout).text();
+
+      expect(exitCode).toBe(0);
+      expect(out).toContain("BROKEN (local, engine_broken)");
+      expect(out).toContain("`parachute logs` has the reason");
+      expect(out).toContain("fix:  parachute setup transcription");
+      expect(out).toContain(`live server: http://127.0.0.1:${srv.port}`);
+      expect(out).not.toContain("Transcription: ready");
+    } finally {
+      srv.stop(true);
+    }
+
+    // Once the server is stopped, the CLI falls back cleanly to the local file check.
+    const envStopped: Record<string, string | undefined> = { ...process.env, PARACHUTE_HOME: home };
+    for (const k of [
+      "TRANSCRIPTION_ENGINE",
+      "TRANSCRIPTION_PROVIDER",
+      "TRANSCRIPTION_MODEL",
+      "TRANSCRIPTION_URL",
+      "WHISPER_CPP_BIN_DIR",
+      "SCRIBE_URL",
+    ]) {
+      delete envStopped[k];
+    }
+    const procStopped = Bun.spawn({
+      cmd: ["bun", CLI, "transcription", "status"],
+      stdout: "pipe",
+      stderr: "pipe",
+      env: envStopped,
+    });
+    expect(await procStopped.exited).toBe(0);
+    const outStopped = await new Response(procStopped.stdout).text();
+    expect(outStopped).toContain("Transcription: ready (local)");
+    expect(outStopped).not.toContain("live server:");
+  });
 });

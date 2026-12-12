@@ -437,6 +437,98 @@ ${rendered}
 // ---------------------------------------------------------------------------
 
 /**
+ * P1-9: verify the transcription engine before accepting a retry.
+ *
+ * When the engine is latched `engine_broken`, first run the registered
+ * re-probe callback (which checks whether binary/model files on disk changed
+ * since latching and automatically re-runs the 1-second silence probe). If
+ * the re-probe passes, `engine_broken` clears and the retry proceeds normally
+ * (`null`). If the engine is still broken, unchanged, or unavailable on a
+ * running server, refuse cleanly with `409` instead of falsely returning
+ * `202 queued`.
+ */
+async function ensureRetryEngineReady(): Promise<Response | null> {
+  const {
+    getTranscriptionReadiness,
+    getTranscriptionReprobe,
+  } = await import("./transcription-registry.ts");
+  const readiness = getTranscriptionReadiness();
+
+  if (readiness?.status === "engine_broken") {
+    const reprobe = getTranscriptionReprobe();
+    if (reprobe) {
+      const res = await reprobe();
+      if (res.ok) return null;
+      return json(
+        {
+          error: res.code,
+          error_type: res.code,
+          code: res.code,
+          message: `${res.reason} Fix the transcription engine or restart Parachute, then retry.`,
+          ...(res.fixCommand ? { fix_command: res.fixCommand } : {}),
+          hint: res.fixCommand
+            ? `run \`${res.fixCommand}\` or restart Parachute, then retry`
+            : "fix the transcription engine or restart Parachute, then retry",
+        },
+        409,
+      );
+    }
+    return json(
+      {
+        error: "engine_broken",
+        error_type: "engine_broken",
+        code: "engine_broken",
+        message: `${readiness.reason} Fix the transcription engine or restart Parachute, then retry.`,
+        fix_command: readiness.fixCommand,
+        hint: `run \`${readiness.fixCommand}\` or restart Parachute, then retry`,
+      },
+      409,
+    );
+  }
+
+  if (readiness?.status === "unavailable") {
+    const code = readiness.code;
+    return json(
+      {
+        error: code,
+        error_type: code,
+        code,
+        message: `${readiness.reason} Fix or configure transcription and restart Parachute, then retry.`,
+        ...(readiness.fixCommand ? { fix_command: readiness.fixCommand } : {}),
+        hint: readiness.fixCommand
+          ? `run \`${readiness.fixCommand}\` and restart Parachute, then retry`
+          : "configure a transcription engine and restart Parachute, then retry",
+      },
+      409,
+    );
+  }
+
+  // Even without an explicit runtime readiness state, refuse if disk header
+  // inspection detects a wrong-architecture or corrupt binary.
+  if (readiness === null) {
+    const { buildTranscriptionSnapshot } = await import("./transcription-routes.ts");
+    const snap = buildTranscriptionSnapshot();
+    if (snap.status === "engine_broken") {
+      return json(
+        {
+          error: "engine_broken",
+          error_type: "engine_broken",
+          code: "engine_broken",
+          message: `${snap.reason ?? "Transcription engine is broken."} Fix the transcription engine or restart Parachute, then retry.`,
+          ...(snap.fix_command ? { fix_command: snap.fix_command } : {}),
+          hint: snap.fix_command
+            ? `run \`${snap.fix_command}\` or restart Parachute, then retry`
+            : "fix the transcription engine or restart Parachute, then retry",
+        },
+        409,
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
  * Re-enqueue the original audio attachment for a failed transcription.
  *
  * Two target shapes are accepted:
@@ -531,6 +623,9 @@ async function handleRetryTranscription(
     );
   }
 
+  const engineRefusal = await ensureRetryEngineReady();
+  if (engineRefusal) return engineRefusal;
+
   // Reset transcribe_status. Worker reads this row, sees "pending", processes
   // it. Preserve `transcribe_origin: "auto"` so the worker materializes the
   // transcript note (overwriting this failed note in place).
@@ -548,10 +643,10 @@ async function handleRetryTranscription(
   await store.setAttachmentMetadata(attachment.id, attMeta, { skillAuthority });
 
   // Kick the worker for an event-driven re-run (no 30s sweep wait). The
-  // worker re-reads the row + processes immediately. If the worker isn't
-  // registered (scribe not configured this boot), we still reset the row;
-  // the next boot's sweep will pick it up. The 503 path is for callers that
-  // want certainty — but for v0.6 the sweep guarantee is enough.
+  // worker re-reads the row + processes immediately. A missing or broken
+  // engine was refused with 409 above (P1-9); if no worker is registered
+  // anyway (this process knows nothing of the engine), we still reset the
+  // row and the next boot's sweep picks it up.
   const { getTranscriptionWorker } = await import("./transcription-registry.ts");
   const worker = getTranscriptionWorker();
   if (worker) {
@@ -631,6 +726,9 @@ async function handleRetryLegacyInBody(
       404,
     );
   }
+
+  const engineRefusal = await ensureRetryEngineReady();
+  if (engineRefusal) return engineRefusal;
 
   // Reset the attachment back to pending. Preserve `transcribe_origin:
   // "legacy"` (a default of `undefined` is also legacy, but make it explicit

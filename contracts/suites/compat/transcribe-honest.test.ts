@@ -33,6 +33,13 @@ test("asked to transcribe, a vault that can't says so at once: no recording is l
     expect(["missing_provider", "engine_broken"], how).toContain(meta.transcribe_error_code);
     expect(String(meta.transcribe_error ?? ""), how).not.toBe("");
     expect((await api.get(`/notes/${noteId}`)).body?.content ?? "", how).not.toContain("_Transcript pending._");
+    // T-701 P1-9: asking again doesn't pretend. A retry the engine can't run is refused, not "202 queued".
+    const retry = await api.post(`/notes/${noteId}/retry-transcription`, {});
+    expect(retry.status, `${how} retry: ${JSON.stringify(retry.body)}`).toBe(409);
+    expect(["missing_provider", "engine_broken"], `${how} retry`).toContain(retry.body?.code);
+    const after = await api.get(`/notes/${noteId}/attachments`);
+    const [again] = (Array.isArray(after.body) ? after.body : after.body.attachments) as any[];
+    expect(again?.metadata?.transcribe_status, `${how} retry`).toBe("failed");
   };
 
   const note = await api.post("/notes", { content: "_Transcript pending._", path: `${runId("transcribe")}/memo` });

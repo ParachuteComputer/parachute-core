@@ -133,9 +133,12 @@ import {
 } from "./transcription/select.ts";
 import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import { resolveTranscriptionToken } from "./scribe-env.ts";
-import { httpBaseUrl, probeHttpHealth } from "./transcription/providers/http.ts";
+import { probeHttpHealth } from "./transcription/providers/http.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
-import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
+import {
+  fetchLiveTranscriptionStatus,
+  formatTranscriptionStatusLines,
+} from "./transcription-status.ts";
 import {
   describeWhisperPlan,
   planWhisperInstall,
@@ -3708,81 +3711,22 @@ async function cmdTranscriptionInstall(args: string[]) {
 
 /**
  * `parachute-vault transcription status` — is transcription working, and if
- * not, what do I run.
+ * not, what do I run. Queries the running server's live state when reachable
+ * (P1-8) so a latched `engine_broken` is never masked by a disk-only check.
  */
 async function cmdTranscriptionStatus(): Promise<void> {
   const snap = buildTranscriptionSnapshot();
-  const active = snap.provider;
+  const live = await fetchLiveTranscriptionStatus();
+  const effectiveEngine = live?.provider ?? snap.provider;
+  const httpUrl = effectiveEngine === "http" ? getCachedTranscriptionUrl() : undefined;
+  const httpHealth =
+    effectiveEngine === "http" && httpUrl
+      ? await probeHttpHealth(httpUrl, { token: resolveTranscriptionToken() })
+      : null;
 
-  if (active === "http") {
-    const url = getCachedTranscriptionUrl();
-    if (!url) {
-      console.log(`Transcription: NOT configured (${active})`);
-      console.log("  No transcription URL configured. Set transcription.url or TRANSCRIPTION_URL.");
-    } else {
-      const health = await probeHttpHealth(url, { token: resolveTranscriptionToken() });
-      if (health.ok) {
-        console.log(`Transcription: ready (${active} → ${url})`);
-      } else if (health.status === 401 || health.status === 403) {
-        console.log(`Transcription: refused (${active} → ${url})`);
-        console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}: check TRANSCRIPTION_TOKEN.`);
-      } else if (health.status !== undefined && health.status < 500) {
-        // It answered: up, just without a /health route (hosted OpenAI-compatible APIs have none).
-        console.log(`Transcription: reachable (${active} → ${url})`);
-        console.log(`  GET ${httpBaseUrl(url)}/health answered HTTP ${health.status}; transcription goes to /v1/audio/transcriptions.`);
-      } else {
-        console.log(`Transcription: ${health.status !== undefined ? "unhealthy" : "unreachable"} (${active} → ${url})`);
-        if (health.error) console.log(`  GET ${httpBaseUrl(url)}/health failed: ${health.error}`);
-      }
-    }
-    console.log(
-      `\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
-    );
-    return;
+  for (const line of formatTranscriptionStatusLines({ snap, live, httpUrl, httpHealth })) {
+    console.log(line);
   }
-
-  if (active === "off") {
-    console.log("Transcription: off");
-    console.log("  Enable with `parachute config set transcription.engine local` or `parachute-vault transcription install`.");
-    return;
-  }
-
-  if (snap.ready) {
-    console.log(`Transcription: ready (${active})`);
-  } else if (snap.status === "engine_broken") {
-    console.log(`Transcription: BROKEN (${active}, engine_broken)`);
-    if (snap.reason) console.log(`  ${snap.reason}`);
-    if (snap.fix_command) console.log(`  fix:  ${snap.fix_command}`);
-  } else {
-    console.log(`Transcription: NOT running (${active})`);
-    if (snap.reason) console.log(`  ${snap.reason}`);
-    if (snap.fix_command) console.log(`  fix:  ${snap.fix_command}`);
-  }
-
-  // What's actually on this machine, for the active local engine.
-  if (snap.provider === "local") {
-    console.log("");
-    console.log(`  ${snap.binary.name.padEnd(14)} ${snap.binary.path ?? "not found"}`);
-    console.log(`  ${"ffmpeg".padEnd(14)} ${snap.ffmpeg.path ?? "not found"}`);
-    if (snap.model) {
-      console.log(
-        `  ${"model".padEnd(14)} ${snap.model.label} (${snap.model.size_mb} MB, ${snap.model.installed ? "downloaded" : "not downloaded"})`,
-      );
-    } else {
-      console.log(`  ${"model".padEnd(14)} ${snap.model_id} — not in the catalog`);
-    }
-    if (!snap.binary.path) {
-      // The macOS launchd trap: installed but invisible to a supervised vault.
-      console.log(`  searched:      ${snap.binary.searched.join(", ")}`);
-      console.log("  (installed elsewhere? set WHISPER_CPP_BIN_DIR to that directory)");
-    }
-  }
-
-  // The model catalog is what `--model` accepts, so it belongs with the
-  // engine that actually uses it.
-  console.log(
-    `\nModels for local (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
-  );
 }
 
 // ---------------------------------------------------------------------------

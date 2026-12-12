@@ -21,6 +21,13 @@ export type RuntimeTranscriptionReadiness =
       fixCommand: string;
       /** `engineFingerprint()` of the binary + model this process loaded (see transcription-routes.ts). */
       fingerprint?: string;
+    }
+  | {
+      status: "unavailable";
+      provider: string;
+      code: "missing_provider";
+      reason: string;
+      fixCommand?: string;
     };
 
 export type ReadinessSource =
@@ -28,18 +35,32 @@ export type ReadinessSource =
   | (() => RuntimeTranscriptionReadiness | null)
   | null;
 
+export type TranscriptionReprobeResult =
+  | { ok: true }
+  | {
+      ok: false;
+      code: "engine_broken" | "missing_provider";
+      reason: string;
+      fixCommand?: string;
+    };
+
+export type TranscriptionReprobeFn = () => Promise<TranscriptionReprobeResult>;
+
 let activeWorker: TranscriptionWorker | null = null;
 let activeProvider: string | null = null;
 let activeReadiness: ReadinessSource = null;
+let activeReprobe: TranscriptionReprobeFn | null = null;
 
 export function setTranscriptionWorker(
   worker: TranscriptionWorker | null,
   provider: string | null = null,
   readiness?: ReadinessSource,
+  reprobe?: TranscriptionReprobeFn | null,
 ): void {
   activeWorker = worker;
   activeProvider = worker ? provider : null;
   activeReadiness = worker ? (readiness ?? null) : null;
+  activeReprobe = worker ? (reprobe ?? null) : null;
 }
 
 /**
@@ -53,6 +74,16 @@ export function setTranscriptionReadiness(readiness: ReadinessSource): void {
 /** Live runtime readiness of the process's transcription engine, or `null` when unset. */
 export function getTranscriptionReadiness(): RuntimeTranscriptionReadiness | null {
   return typeof activeReadiness === "function" ? activeReadiness() : activeReadiness;
+}
+
+/** Register (or clear) the P1-9 retry re-probe callback for a latched broken engine. */
+export function setTranscriptionReprobe(reprobe: TranscriptionReprobeFn | null): void {
+  activeReprobe = reprobe;
+}
+
+/** Return the registered P1-9 retry re-probe callback, or `null` when none is set. */
+export function getTranscriptionReprobe(): TranscriptionReprobeFn | null {
+  return activeReprobe;
 }
 
 /** Provider bound at worker startup, not a newly edited environment value. */

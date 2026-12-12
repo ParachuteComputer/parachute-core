@@ -97,6 +97,8 @@ export interface TranscribeResult {
   segments?: TranscriptSegment[];
   /** Distinct speaker labels reported by the engine (e.g. `verbose_json` `speakers`). */
   speakers?: string[];
+  /** Model id reported or used by the engine, when known. */
+  model?: string;
 }
 
 /** Provider readiness probe result. */
@@ -122,6 +124,8 @@ export interface ProviderAvailability {
 export interface TranscriptionProvider {
   /** Stable provider/engine identifier, surfaced on the capability flag (e.g. "local", "http"). */
   readonly name: string;
+  /** Configured model id, when known by this provider instance. */
+  readonly model?: string;
   /** Turn audio into text (or throw — see `TranscriptionError` for the retry contract). */
   transcribe(input: TranscribeInput): Promise<TranscribeResult>;
   /**

@@ -469,6 +469,67 @@ describe("Spark arch-mismatch regression & boot probe (T-701 C1)", () => {
     expect(p.getProbeState().status).toBe("engine_broken");
     expect((await p.available()).code).toBe("engine_broken");
   });
+
+  test("P1-9 reprobeIfChanged: unchanged files refuse without spawning; changed binary re-probes and clears engine_broken when fixed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wcpp-reprobe-"));
+    try {
+      let currentBin = "/old/bin/parakeet-cli";
+      let fp = "v1-broken";
+      let spawnCount = 0;
+      let shouldPass = false;
+
+      const p = new WhisperCppProvider({
+        binPath: currentBin,
+        engine: "parakeet",
+        modelId: "parakeet-tdt-0.6b-v3",
+        modelPath: "/models/parakeet.bin",
+        existsImpl: () => true,
+        whichImpl: () => "/usr/bin/ffmpeg",
+        readHeaderImpl: () => null,
+        resolveBinPath: () => currentBin,
+        fingerprintImpl: () => fp,
+        spawn: async () => {
+          spawnCount++;
+          if (!shouldPass) {
+            return { exitCode: 132, stdout: "", stderr: "Illegal instruction" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+        tmpDir: dir,
+      });
+
+      // Initial boot probe fails → latches engine_broken.
+      const first = await p.startBootProbe();
+      expect(first.ok).toBe(false);
+      expect(p.getProbeState().status).toBe("engine_broken");
+      expect(spawnCount).toBe(1);
+
+      // Re-probe while files are UNCHANGED → refuses immediately with ZERO spawns.
+      const unchanged = await p.reprobeIfChanged();
+      expect(unchanged.ok).toBe(false);
+      expect(spawnCount).toBe(1);
+      expect(p.getProbeState().status).toBe("engine_broken");
+
+      // Files change on disk, but new binary still fails → re-probes once and stays engine_broken.
+      fp = "v2-still-bad";
+      const stillBad = await p.reprobeIfChanged();
+      expect(stillBad.ok).toBe(false);
+      expect(spawnCount).toBe(2);
+      expect(p.getProbeState().status).toBe("engine_broken");
+
+      // Operator installs working binary (path & fingerprint change) → re-probes and clears engine_broken!
+      currentBin = "/new/bin/parakeet-cli";
+      fp = "v3-fixed";
+      shouldPass = true;
+      const fixed = await p.reprobeIfChanged();
+      expect(fixed.ok).toBe(true);
+      expect(spawnCount).toBe(3);
+      expect(p.getProbeState().status).toBe("ready");
+      expect((await p.available()).ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
