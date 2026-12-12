@@ -724,6 +724,17 @@ async function parseScopesBody(req: Request, vaultName: string): Promise<ScopesB
     return { ok: true, scopes: defaultScopes };
   }
   if (!raw || typeof raw !== "object") return { ok: true, scopes: defaultScopes };
+  // R3-P2-04 (parity with Cloud R2-P2-13): this mint makes no tag-scoped token. Silently minting an unscoped one
+  // would hand out more than was asked for, so a body naming `scoped_tags` is refused, with where to go instead.
+  if ("scoped_tags" in (raw as Record<string, unknown>)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "scoped_tags_unsupported",
+      message:
+        "This route mints whole-vault tokens and does not take scoped_tags. For a key that reaches only some records, make a typed key (POST /account/keys with \"types\") or a scoped vault key.",
+    };
+  }
   const requested = (raw as Record<string, unknown>).scopes;
 
   const result = validateVaultScopes(requested, vaultName);

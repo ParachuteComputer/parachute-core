@@ -4734,7 +4734,7 @@ describe("vault step semantic-search opt-in (hub#966)", () => {
   test("ticked → after the vault is created, enables it with a vault-admin JWT", async () => {
     const calls: Array<{ vaultName: string; vaultPort: number; bearerToken: string }> = [];
     const { post, op } = await postCreate(
-      { mode: "create", vault_name: "notes", semantic_search: "on" },
+      { mode: "create", vault_name: "journal", semantic_search: "on" },
       async (args) => {
         calls.push(args);
         return { ok: true, restarted: true, message: "semantic search on — vault restarted" };
@@ -4742,24 +4742,24 @@ describe("vault step semantic-search opt-in (hub#966)", () => {
     );
     expect(post.status).toBe(303);
     expect(calls.length).toBe(1);
-    expect(calls[0]?.vaultName).toBe("notes");
+    expect(calls[0]?.vaultName).toBe("journal");
     expect(calls[0]?.vaultPort).toBe(1940);
     // The Bearer is the same shape the import follow-up mints: per-vault
     // admin scope, audience vault.<name>.
     const payload = JSON.parse(
       Buffer.from(calls[0]?.bearerToken.split(".")[1] ?? "", "base64url").toString(),
     );
-    expect(payload.aud).toBe("vault.notes");
-    expect(String(payload.scope)).toContain("vault:notes:admin");
+    expect(payload.aud).toBe("vault.journal");
+    expect(String(payload.scope)).toContain("vault:journal:admin");
     expect(op?.status).toBe("succeeded");
     const log = op?.log.join("\n") ?? "";
-    expect(log).toContain('vault "notes" created');
+    expect(log).toContain('vault "journal" created');
     expect(log).toContain("semantic search on");
   });
 
   test("unticked → never touches the embeddings setting", async () => {
     let called = false;
-    const { op } = await postCreate({ mode: "create", vault_name: "notes" }, async () => {
+    const { op } = await postCreate({ mode: "create", vault_name: "journal" }, async () => {
       called = true;
       return { ok: true, restarted: false, message: "" };
     });
@@ -4770,7 +4770,7 @@ describe("vault step semantic-search opt-in (hub#966)", () => {
 
   test("a semantic-search failure never fails the vault op", async () => {
     const { op } = await postCreate(
-      { mode: "create", vault_name: "notes", semantic_search: "on" },
+      { mode: "create", vault_name: "journal", semantic_search: "on" },
       async () => {
         throw new Error("vault unreachable");
       },
@@ -4782,7 +4782,7 @@ describe("vault step semantic-search opt-in (hub#966)", () => {
   test("a failed vault create skips the follow-up entirely", async () => {
     let called = false;
     const { op } = await postCreate(
-      { mode: "create", vault_name: "notes", semantic_search: "on" },
+      { mode: "create", vault_name: "journal", semantic_search: "on" },
       async () => {
         called = true;
         return { ok: true, restarted: false, message: "" };

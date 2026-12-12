@@ -1162,11 +1162,12 @@ export async function handleRenameVault(
     body && typeof body === "object" ? (body as Record<string, unknown>).new_name : undefined;
   if (typeof rawNew !== "string")
     return jsonError(400, "invalid_request", "new_name must be a string");
-  const oldValidation = validateVaultName(rawName);
+  // The old name may be one reserved since it was made (R3-P2-09 widened the set): it must stay renamable away, so
+  // it is checked for its characters only (never traversal). The new name passes the full rule.
+  const oldName = rawName.trim();
   const newValidation = validateVaultName(rawNew);
-  if (!oldValidation.ok) return jsonError(400, "invalid_request", oldValidation.error);
+  if (!VAULT_NAME_CHARSET_RE.test(oldName)) return jsonError(400, "invalid_request", "vault names must be lowercase alphanumeric with hyphens or underscores.");
   if (!newValidation.ok) return jsonError(400, "invalid_request", newValidation.error);
-  const oldName = oldValidation.name;
   const newName = newValidation.name;
   const manifestPath = deps.manifestPath ?? SERVICES_MANIFEST_PATH;
   const now = deps.now?.() ?? new Date();

@@ -10,7 +10,7 @@
  *
  *   * lowercase alphanumeric + hyphens or underscores
  *   * 2–32 chars
- *   * `list` / `new` / `assets` / `admin` are reserved (see
+ *   * `list` / `new` / `assets` / `admin` and Cloud's names are reserved (see
  *     `RESERVED_VAULT_NAMES` below — one consolidated set for every hub
  *     edge, per the 2026-06-09 hub-module-boundary migration B2)
  *
@@ -62,11 +62,24 @@ const VAULT_NAME_MAX_LEN = 32;
  * DELETE /vaults/<name> deliberately does NOT consult this set — a squatted
  * reserved-name vault (created before the reservation) must be removable.
  */
+/**
+ * Portability (R3-P2-09): Cloud (parachute-cloud `workers/identity/src/vaults.ts`) refuses these names at creation,
+ * so Box refuses them too: a vault made here keeps its name when it moves to Cloud. Box adds its own route names
+ * (`list`, `new`, `assets`, `admin`). Creation-only: an existing vault under one of these names keeps working, and
+ * can be renamed away or deleted.
+ */
 export const RESERVED_VAULT_NAMES: ReadonlySet<string> = new Set([
   "list",
   "new",
   "assets",
   "admin",
+  // Cloud's reserved names (R3-P2-09)
+  "www", "api", "cloud", "identity", "id", "hub", "vault", "vaults",
+  "mail", "smtp", "email", "dev", "demo", "u", "app", "apps", "help", "support",
+  "status", "docs", "doc", "blog", "notes", "static", "cdn", "test",
+  "staging", "prod", "production", "billing", "account", "accounts", "login",
+  "logout", "signup", "signin", "console", "oauth", "auth", "well-known",
+  "settings", "me", "root", "system",
 ]);
 
 export type VaultNameValidation = { ok: true; name: string } | { ok: false; error: string };

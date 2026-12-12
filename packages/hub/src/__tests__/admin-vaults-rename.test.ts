@@ -289,7 +289,11 @@ describe("POST /vaults/<name>/rename", () => {
     expect((await rename("a_b", "ab")).status).toBe(409);
     for (const name of ["admin", "Bad", "a", "a/b", "", 12, null, "x".repeat(33)])
       expect((await rename("a_b", name)).status).toBe(400);
-    expect((await rename("admin")).status).toBe(400);
+    // A source under a reserved name stays renamable away (R3-P2-09 widened the set; the vault CLI already allows
+    // it): it is looked up, not refused. `admin` isn't a vault here, so 404. Traversal is still refused.
+    expect((await rename("admin")).status).toBe(404);
+    expect((await rename("notes")).status).toBe(404);
+    expect((await rename("a..b")).status).toBe(400);
     expect(commands).toHaveLength(0);
     expect(events).toEqual([]);
   });

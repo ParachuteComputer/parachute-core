@@ -81,8 +81,9 @@ describe("validateVaultName", () => {
     }
   });
 
-  test("RESERVED_VAULT_NAMES is the consolidated four-name set", () => {
-    expect([...RESERVED_VAULT_NAMES].sort()).toEqual(["admin", "assets", "list", "new"]);
+  test("RESERVED_VAULT_NAMES carries Box's four route names and Cloud's names, `notes` among them (R3-P2-09)", () => {
+    for (const n of ["admin", "assets", "list", "new", "notes", "api", "account", "oauth"]) expect(RESERVED_VAULT_NAMES.has(n)).toBe(true);
+    expect(validateVaultName("notes").ok).toBe(false);
   });
 
   test("DEFAULT_VAULT_NAME is 'default'", () => {
