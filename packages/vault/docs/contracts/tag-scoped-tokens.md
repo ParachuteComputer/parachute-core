@@ -186,7 +186,7 @@ private_tags:
 - **Fail closed.** If configuration is unreadable, the key is present but cannot be parsed, or the store is not bound to a vault name, a scoped token sees nothing in that vault (and a warning is logged). A readable configuration without the key has no private-tag deny side. Unscoped tokens are never affected.
 - A scoped `doctor` run applies the same deny, so its findings never describe a hidden note. (A doctor finding for notes that carry both a private tag and a shareable one, proposed in #766, is not built yet.)
 
-Implementation reference: `src/tag-scope.ts` (`TagScopeSet.privateTags`, `tagDeniedByPrivateTags`, `noteWithinTagScope`).
+Implementation reference: `core/src/rest/scope.ts` (box wrapper: `src/tag-scope.ts`) (`TagScopeSet.privateTags`, `tagDeniedByPrivateTags`, `noteWithinTagScope`).
 
 ## Lifecycle
 

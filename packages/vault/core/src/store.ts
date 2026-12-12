@@ -222,18 +222,36 @@ export class BunSqliteStore implements Store {
   /**
    * T-684 0.2 file seam: called after a delete commits, once for each attachment path that no attachment row
    * references any more (a record's permanent delete, its erase, a notification's purge, or removing one
-   * attachment). The door removes the bytes: bun unlinks the file under the vault's assets folder. Core never
-   * touches files itself. A throw is logged, never undoes the delete. Unset: the bytes stay, as before.
+   * attachment). The door removes the bytes: bun unlinks the file under the vault's assets folder; Cloud deletes
+   * the object in R2 asynchronously. Core never touches files itself. A sync throw or rejected promise is logged,
+   * never undoes the delete. When the hook returns a promise, it is handed to {@link afterResponse} (e.g. a
+   * Durable Object's `ctx.waitUntil`). Unset: the bytes stay, as before.
    */
-  public releaseAttachmentFile?: (path: string) => void;
+  public releaseAttachmentFile?: (path: string) => void | Promise<void>;
+
+  /**
+   * Optional background-work registration hook (e.g. Cloudflare Durable Object `ctx.waitUntil`).
+   * Used when an async post-commit hook such as {@link releaseAttachmentFile} returns a promise so the host
+   * keeps the runtime alive until the cleanup settles. Unset on the box (no behaviour change).
+   */
+  public afterResponse?: (p: Promise<unknown>) => void;
 
   constructor(
     public readonly db: Database,
-    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string; onNotification?: NotificationOutbox; releaseAttachmentFile?: (path: string) => void },
+    opts?: {
+      history?: Partial<HistoryPolicy>;
+      hooks?: HookRegistry;
+      embeddingProvider?: EmbeddingProvider;
+      embeddingDisabledReason?: string;
+      onNotification?: NotificationOutbox;
+      releaseAttachmentFile?: (path: string) => void | Promise<void>;
+      afterResponse?: (p: Promise<unknown>) => void;
+    },
   ) {
     initSchema(db);
     this.onNotification = opts?.onNotification;
     this.releaseAttachmentFile = opts?.releaseAttachmentFile;
+    this.afterResponse = opts?.afterResponse;
     this.historyPolicy = resolveHistoryPolicy(opts?.history);
     this.hooks = opts?.hooks ?? new HookRegistry();
     this.embeddingProvider = opts?.embeddingProvider;
@@ -1590,7 +1608,17 @@ export class BunSqliteStore implements Store {
     for (const path of new Set(paths)) {
       if (stillReferenced.get(path)) continue;
       try {
-        release(path);
+        const result = release(path);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          const handled = Promise.resolve(result).catch((err) => {
+            console.warn(`[vault] could not remove attachment file ${path}:`, err);
+          });
+          try {
+            this.afterResponse?.(handled);
+          } catch (err) {
+            console.warn(`[vault] afterResponse could not take the removal of ${path}:`, err);
+          }
+        }
       } catch (err) {
         console.warn(`[vault] could not remove attachment file ${path}:`, err);
       }
