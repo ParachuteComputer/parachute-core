@@ -257,3 +257,69 @@ describe("keys that are not plain YAML words", () => {
     expect(out).toContain("@bare");
   });
 });
+
+// R4-P0-03: a typed link's title in an export is its record's first line. One holding `]` (a wikilink, a markdown
+// link, a task box) was written as it stood, and the importer, which read a title only up to the first `]`, brought
+// the link back as a waiting link to the whole string: its record lost, its fields hung on nothing. The importer now
+// reads any title up to the closing `]]` (so exports already on disk restore) and the exporter writes titles without
+// brackets (so an importer from before the fix reads new exports). Through the box's own export and import.
+describe("a typed link to a record whose first line holds brackets or a bar", () => {
+  const FIRST = ["South field. Next to [[Other]].", "[md](https://example.com) notes", "- [ ] todo", "a | b"];
+  const base = `${R}/brk`;
+  let made: { plan: string; targets: string[] };
+  beforeAll(async () => {
+    const op = operator();
+    const targets: string[] = [];
+    for (const [i, first] of FIRST.entries()) {
+      const t = await op.post("/notes", { path: `${base}/t${i}`, content: `${first}\nMore made-up text.` });
+      if (t.status !== 201) throw new Error(`setup: a target gave ${t.status}`);
+      targets.push(t.body.id);
+    }
+    const plan = await op.post("/notes", { path: `${base}/plan`, content: "A made-up plan." });
+    if (plan.status !== 201) throw new Error(`setup: the plan gave ${plan.status}`);
+    const add = targets.map((target, i) => ({ target, relationship: "covers", metadata: { order: i, role: `r${i}` } }));
+    const l = await op.patch(`/notes/${plan.body.id}`, { links: { add }, if_updated_at: plan.body.updatedAt });
+    if (l.status !== 200) throw new Error(`setup: the links gave ${l.status}: ${JSON.stringify(l.body).slice(0, 300)}`);
+    made = { plan: plan.body.id, targets };
+  });
+
+  /** The plan's direct links in a vault's file: relationship, state, the record they reach, their fields. */
+  function links(home: string, vault: string) {
+    const db = new Database(dbFile(home, vault), { readonly: true });
+    try {
+      return (db.query("SELECT relationship, state, target_id, metadata FROM links WHERE source_id = ? AND via = 'direct' ORDER BY target_id").all(made.plan) as any[])
+        .map((r) => ({ relationship: r.relationship, state: r.state, target: r.target_id, fields: JSON.parse(r.metadata ?? "{}") }));
+    } finally {
+      db.close();
+    }
+  }
+  const expected = () => made.targets.map((target, i) => ({ relationship: "covers", state: "bound", target, fields: { order: i, role: `r${i}` } }))
+    .sort((a, b) => a.target.localeCompare(b.target));
+
+  test("export then import: every link comes back bound to its record, with its fields", async () => {
+    const dir = join(SCRATCH, "brackets");
+    await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    expect(links(s.home, s.vaultName)).toEqual(expected());
+    const target = await restoreTarget("rt-brk");
+    await run(target.home, ["import", dir, "--vault", target.vault, "--blow-away", "--yes"]);
+    expect(links(target.home, target.vault)).toEqual(expected());
+  });
+
+  test("an export already on disk, its titles written with brackets, restores every link to its record", async () => {
+    const dir = join(SCRATCH, "brackets-old");
+    await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    const file = join(dir, `${base}/plan.md`);
+    let md = readFileSync(file, "utf8");
+    // Exactly what the exporter wrote before the fix: the record's first line as it stood.
+    for (const [i, first] of FIRST.entries()) {
+      const rx = new RegExp(`\\[\\[${`${base}/t${i}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|[^']*\\]\\]`);
+      expect(md, `t${i}`).toMatch(rx);
+      md = md.replace(rx, `[[${base}/t${i}|${first.replaceAll("'", "''")}]]`);
+    }
+    expect(md).toContain(`[[${base}/t0|South field. Next to [[Other]].]]`);
+    writeFileSync(file, md);
+    const target = await restoreTarget("rt-brk-old");
+    await run(target.home, ["import", dir, "--vault", target.vault, "--blow-away", "--yes"]);
+    expect(links(target.home, target.vault)).toEqual(expected());
+  });
+});

@@ -351,8 +351,12 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(notes.body.message).toContain(reclaim[0]);
       expect(notes.body.message).toContain(reclaim[1]);
       expect(check.detail).toContain(reclaim[1]);
+      // Run beside the hub (in its namespace). This home's operator token was made before serve, for the default
+      // address, and serve answers on a test port: rotate it, as the CLI's own refusal says to.
+      const rot = await s.cli(["auth", "rotate-operator"]);
+      expect(rot.code, tail(rot.stdout + rot.stderr)).toBe(0);
       for (const c of reclaim) {
-        const r = await cli(h, c.split(" ").slice(1), { env: { PORT: String(port) } });
+        const r = await s.cli(c.split(" ").slice(1));
         expect(r.code, `${c}: ${tail(r.stdout + r.stderr)}`).toBe(0);
       }
       const home = await until(async () => (await s.ask(`${origin}/vault/${name}/api/notes/n0`, operator)).status === 200, 15_000);

@@ -23,6 +23,8 @@ export interface NsServe {
   proc: ReturnType<typeof Bun.spawn>;
   log(): string;
   ask(url: string, token?: string): Promise<{ status: number; body: any }>;
+  /** `parachute <args>` on the same home, inside the namespace: a command that talks to the running hub. */
+  cli(args: string[], env?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }>;
   stop(): Promise<void>;
 }
 
@@ -55,6 +57,16 @@ export function serveInNs(h: string, env: Record<string, string> = {}): NsServe 
       } catch {
         return { status: 0, body: out };
       }
+    },
+    async cli(args, extra = {}) {
+      const p = Bun.spawn([NSENTER, `--net=/proc/${proc.pid}/ns/net`, "--", c.bin, ...args], {
+        env: candidateEnv(c, h, { EMBEDDINGS_ENABLED: "false", ...env, ...extra }),
+        cwd: dirname(h),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+      return { code, stdout, stderr };
     },
     async stop() {
       if (proc.exitCode === null) proc.kill("SIGTERM");

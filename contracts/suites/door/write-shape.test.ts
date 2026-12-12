@@ -5,6 +5,8 @@
 //   R3-P2-04      the per-vault token mint makes whole-vault tokens: a body naming `scoped_tags` is a 400
 //                 (`scoped_tags_unsupported`), never a token wider than was asked for.
 //   R3-P2-09      a vault can't be named `notes` (Cloud reserves it; a box vault keeps its name when it moves).
+//   R4-P2-05/06   a type's `fields` (PUT /api/types/:name) is a map of field declarations: a string, a list, a number
+//                 or an entry that isn't a declaration is a 400 naming `fields`, and nothing is stored.
 //
 // Written red against 9edfd5a on the box (the wrong shapes were stored, scoped_tags minted an unscoped token, and
 // `notes` was a fine name), green with the change that adds them.
@@ -45,6 +47,22 @@ describe("a wrong-shaped record write is a 400 naming the field", () => {
     expect(after.body.content).toBe("kept");
     expect(after.body.metadata).toEqual({ amount: 1 });
   });
+});
+
+// R4-P2-05/06: a type's `fields` is a map from field name to its declaration. A string or a list was spread into the
+// type as {"0":"n","1":"o",...} with a 200; a map whose entry isn't a declaration was stored as given.
+describe("a type's fields that aren't a map of declarations are a 400 naming fields", () => {
+  const admin = rest("admin");
+  for (const [what, fields] of [["a string", "nope"], ["an array", [1, 2]], ["a number", 42], ["an entry that isn't a declaration", { a: "x" }]] as const) {
+    test(`PUT /api/types/:name with fields as ${what}`, async () => {
+      const name = runId("shape").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const r = await admin.put(`/types/${name}`, { description: "made up", fields });
+      expect(r.status, r.text.slice(0, 200)).toBe(400);
+      expect(r.body).toMatchObject({ error_type: "invalid_request", field: "fields" });
+      const got = await admin.get(`/types/${name}`);
+      expect(got.status === 404 || got.body?.fields == null, `nothing was stored: ${got.text.slice(0, 200)}`).toBe(true);
+    });
+  }
 });
 
 test("the per-vault token mint refuses scoped_tags with 400 scoped_tags_unsupported", async () => {
