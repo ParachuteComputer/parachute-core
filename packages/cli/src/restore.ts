@@ -628,25 +628,33 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
         if (/^\s*[[{]/.test(line)) throw refuse("api_keys as a flow list over several lines");
         continue;
       }
-      if (quiet(line)) continue;
-      if (/^[\]}]/.test(line)) throw refuse("api_keys as a flow list over several lines");
+      if (quiet(line)) {
+        // Blank lines and comments: the block's when more of it follows. After its last item they stay, unless
+        // they hold a commented-out key.
+        let j = i + 1;
+        while (j < lines.length && quiet(lines[j]!)) j++;
+        if (j < lines.length && indented(lines[j]!)) continue;
+        if (lines.slice(i, j).some((l) => /key_hash/.test(l))) {
+          i = j - 1;
+          continue;
+        }
+      } else if (!/^(---|\.\.\.|[^\s#\-[\]{}][^:]*:)/.test(line)) throw refuse("api_keys in a form it doesn't read");
       inKeys = false;
     }
     if (/^api_keys:/.test(line)) {
       // The vault writes a block list; a flow list is taken only whole on its one line.
       if (!/^api_keys:\s*(\[.*\]|null|~)?\s*(#.*)?$/.test(line)) throw refuse("api_keys in a form it doesn't read");
-      inKeys = true;
+      inKeys = /^api_keys:\s*(#.*)?$/.test(line); // a block follows; the one-line forms are whole
       continue;
     }
     out.push(/^name:/.test(line) ? `name: ${name}` : line);
   }
   if (!out.some((l) => /^name:/.test(l))) out.splice(out[0] === "---" ? 1 : 0, 0, `name: ${name}`);
-  const hasAt = /^created_at:[ \t]*\S/m.test(text); // a value on its own line, kept as written
-  const at = out.findIndex((l) => /^created_at:/.test(l));
-  if (!hasAt && at >= 0 && at + 1 < out.length && indented(out[at + 1]!)) throw refuse("its created_at runs over several lines");
-  if (!hasAt && at >= 0) out[at] = stamp;
-  else if (!hasAt) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
+  const hasAt = /^created_at:/m.test(text); // kept as written, and checked below
+  if (hasAt && !/^created_at:[ \t]*[^\s#]/m.test(text)) throw refuse("its created_at has no value on its line");
+  if (!hasAt) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
   const edited = `${out.join("\n").replace(/\n+$/, "")}\n`;
+  if (/key_hash/.test(edited)) throw refuse("a key would stay in the copy"); // whatever the layout, no key leaves with it
 
   const was$ = process.env.PARACHUTE_HOME;
   const scratch = mkdtempSync(join(home ? join(home, "vault", "data") : tmpdir(), ".restoring-yaml-"));

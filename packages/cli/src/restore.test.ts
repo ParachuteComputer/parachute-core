@@ -327,14 +327,16 @@ describe("parachute restore", () => {
     // A flow list over several lines is refused, whatever is quoted inside it.
     expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys: [\n  {id: k1, label: "team #1"}, {id: k2, key_hash: h}\n]\nother: 1\n', "b")).toThrow(/api_keys in a form/);
     expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  [\n  {id: k1}\n]\nother: 1\n', "b")).toThrow(/flow list/);
-    // Comments inside the block go with it, a commented-out key whole; a stray closing bracket is refused.
-    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n    key_hash: h\n#  - id: old\n#    label: laptop\n#    key_hash: sha256:x\n\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\nsearch:\n  auto_hybrid: true\n');
-    expect(() => renamedVaultYaml("name: a\napi_keys:\n  - {id: k1,\n    key_hash: h\n}\nother: 1\n", "b")).toThrow(/flow list/);
+    // Comments after the block stay, but a commented-out key goes whole; a stray line ending the block is refused.
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - id: k1\n    key_hash: h\n#  - id: old\n#    label: laptop\n#    key_hash: sha256:x\nsearch:\n  auto_hybrid: true\n', "b")).toBe('name: b\ncreated_at: "t"\nsearch:\n  auto_hybrid: true\n');
+    expect(renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys: []\n\n# Search\nsearch:\n  auto_hybrid: true\n# backup:\n#   every: 1d\n', "b")).toBe('name: b\ncreated_at: "t"\n\n# Search\nsearch:\n  auto_hybrid: true\n# backup:\n#   every: 1d\n');
+    expect(() => renamedVaultYaml("name: a\napi_keys:\n  - {id: k1,\n    key_hash: h\n}\nother: 1\n", "b")).toThrow(/api_keys in a form/);
+    expect(() => renamedVaultYaml('name: a\ncreated_at: "t"\napi_keys:\n  - {id: k1,\nkey_hash: h}\nother: 1\n', "b")).toThrow(/a key would stay/);
     // No key at all, however written, is fine.
     for (const none of ["[]  # none", "null", "~"]) expect(renamedVaultYaml(`name: a\ncreated_at: "t"\napi_keys: ${none}\nother: 1\n`, "b")).toBe('name: b\ncreated_at: "t"\nother: 1\n');
-    // An empty created_at is stamped; one over two lines, or one the vault can't read back, is refused.
-    expect(renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toMatch(/^name: b\nother: 1\ncreated_at: "\d{4}-/);
-    expect(() => renamedVaultYaml('name: a\ncreated_at:\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toThrow(/created_at/);
+    // A created_at without a value on its line, or one the vault can't read back, is refused.
+    expect(() => renamedVaultYaml("name: a\nother: 1\ncreated_at:\n", "b")).toThrow(/created_at/);
+    expect(() => renamedVaultYaml('name: a\ncreated_at:\n\n  "2020-01-01T00:00:00Z"\nother: 1\n', "b")).toThrow(/created_at/);
     expect(() => renamedVaultYaml('name: a\ncreated_at: ""\nother: 1\n', "b")).toThrow(/created_at/);
     expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
     expect(renamedVaultYaml('---\ncreated_at: "t"\ndescription: hi\n', "b")).toBe('---\nname: b\ncreated_at: "t"\ndescription: hi\n');
