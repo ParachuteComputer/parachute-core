@@ -1613,7 +1613,11 @@ export class BunSqliteStore implements Store {
           const handled = Promise.resolve(result).catch((err) => {
             console.warn(`[vault] could not remove attachment file ${path}:`, err);
           });
-          this.afterResponse?.(handled);
+          try {
+            this.afterResponse?.(handled);
+          } catch (err) {
+            console.warn(`[vault] afterResponse could not take the removal of ${path}:`, err);
+          }
         }
       } catch (err) {
         console.warn(`[vault] could not remove attachment file ${path}:`, err);

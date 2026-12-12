@@ -211,6 +211,18 @@ export function auditSourceImports(
   return violations;
 }
 
+/** Node/Bun globals that exist on the box but not on workerd (comments stripped; string contents still scanned). */
+const HOST_GLOBALS = [/\bBuffer\b/, /\bBun\./, /\bprocess\./, /\b__dirname\b/, /\brequire\s*\(/];
+
+export function auditSourceGlobals(filePath: string, source: string): BoundaryViolation[] {
+  const clean = stripComments(source);
+  return HOST_GLOBALS.filter((re) => re.test(clean)).map((re) => ({
+    file: relative(CORE_SRC_DIR, filePath),
+    specifier: re.source,
+    reason: "Node/Bun global is forbidden in workerd-safe core/src/rest/",
+  }));
+}
+
 describe("core/src/rest/ import boundary (workerd safety)", () => {
   test("every non-test .ts file under core/src/rest/ imports only from inside core/src/ with zero Node/Bun built-ins", () => {
     const files = walkTsFiles(REST_DIR);
@@ -220,6 +232,7 @@ describe("core/src/rest/ import boundary (workerd safety)", () => {
     for (const file of files) {
       const source = readFileSync(file, "utf8");
       violations.push(...auditSourceImports(file, source, { checkTargetExists: true }));
+      violations.push(...auditSourceGlobals(file, source));
     }
 
     expect(violations).toEqual([]);
@@ -254,5 +267,9 @@ describe("core/src/rest/ import boundary (workerd safety)", () => {
       export const x = "http://localhost/fs";
     `;
     expect(auditSourceImports(fakeFile, okCode)).toEqual([]);
+
+    expect(auditSourceGlobals(fakeFile, `const n = Buffer.byteLength(s, "utf8");`).length).toBe(1);
+    expect(auditSourceGlobals(fakeFile, `const v = process.env.X;`).length).toBe(1);
+    expect(auditSourceGlobals(fakeFile, `// Buffer.byteLength used to be here\nconst n = 1;`)).toEqual([]);
   });
 });

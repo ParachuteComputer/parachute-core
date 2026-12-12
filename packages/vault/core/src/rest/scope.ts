@@ -97,7 +97,8 @@ function warnFailClosed(vault: string, reason: string): void {
  *
  * `hostOrPrivateTags` is a `PrivateTagsHost` (the vault's configured
  * `private_tags`, vault#766) or an explicit list (tests, stores not opened
- * via `getVaultStore`). Absent fails closed, as an unbound store did.
+ * via `getVaultStore`). Required: the box wrapper in `src/tag-scope.ts`
+ * supplies the vault.yaml reader.
  */
 function expandLegacyScopeAliases(names: readonly string[], opts?: { expandParachuteRoot?: boolean; ownType?: (name: string) => boolean }): string[] {
   const out = new Set<string>();
@@ -118,20 +119,21 @@ function isPrivateTagsHost(value: unknown): value is PrivateTagsHost {
   return value !== null && typeof value === "object" && !Array.isArray(value) && typeof (value as PrivateTagsHost).privateTags === "function";
 }
 
-function resolvePrivInput(hostOrPrivateTags?: PrivateTagsHost | readonly string[] | null): readonly string[] | null {
+function resolvePrivInput(hostOrPrivateTags: PrivateTagsHost | readonly string[]): readonly string[] | null {
   if (Array.isArray(hostOrPrivateTags)) return hostOrPrivateTags;
   if (isPrivateTagsHost(hostOrPrivateTags)) {
     const res = resolvePrivateTags(hostOrPrivateTags);
     return res.ok ? res.tags : null;
   }
-  warnFailClosed("(unknown)", "store is not bound to a vault name");
+  // Untyped callers only: no host and no list means private tags are unknown, so fail closed.
+  warnFailClosed("(unknown)", "no private_tags host or list was given");
   return null;
 }
 
 export async function expandTokenTagScope(
   store: Store,
   scoped_tags: string[] | null,
-  hostOrPrivateTags?: PrivateTagsHost | readonly string[] | null,
+  hostOrPrivateTags: PrivateTagsHost | readonly string[],
 ): Promise<TagScopeSet | null> {
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
@@ -151,7 +153,7 @@ export async function expandTokenTagScope(
 export function expandTokenTagScopeNow(
   store: Store,
   scoped_tags: string[] | null,
-  hostOrPrivateTags?: PrivateTagsHost | readonly string[] | null,
+  hostOrPrivateTags: PrivateTagsHost | readonly string[],
 ): TagScopeSet | null {
   if (!scoped_tags || scoped_tags.length === 0) return null;
   const priv = resolvePrivInput(hostOrPrivateTags);
