@@ -1700,8 +1700,8 @@ function checkBackup(): CheckResult[] {
       ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
       : b.status === "off"
         ? "parachute backup schedule on"
-        : b.status === "degraded"
-          ? (b.vaults_missing ?? ["<name>"]).map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
+        : b.vaults_missing?.length
+          ? b.vaults_missing.map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
           : b.status === "ok"
           ? undefined
           : "parachute backup now";

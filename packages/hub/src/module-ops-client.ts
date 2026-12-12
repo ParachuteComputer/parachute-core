@@ -107,7 +107,7 @@ export interface DriveModuleOpDeps {
   readonly db: Database;
   /** Hub issuer (origin) the operator token's `iss` is validated against. */
   readonly issuer: string;
-  /** Loopback hub base URL. Defaults to {@link resolveHubBaseUrl} (the running hub's port, else PORT / parachute.yaml, else 1939). */
+  /** Loopback hub base URL. Defaults to {@link resolveHubBaseUrl} (the running hub's port, else parachute.yaml's server.port, else 1939). */
   readonly baseUrl?: string;
   /** configDir override (where operator.token lives). Defaults to `configDir()`. */
   readonly configDir?: string;

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { rethrowIfMissing } from "@openparachute/depcheck";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { readExposeState } from "../expose-state.ts";
-import { HUB_SVC, hubPort, recordedHubPort, readHubPort } from "../hub-control.ts";
+import { HUB_SVC, recordedHubPort, readHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { deriveHubOrigin } from "../hub-origin.ts";
 import {

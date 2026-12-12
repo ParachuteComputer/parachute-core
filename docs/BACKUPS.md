@@ -15,8 +15,8 @@ parachute backup schedule on          daily at 03:00 again
 parachute backup schedule 04:30       daily at 04:30
 ```
 
-`backup status` says `degraded` and exits 1 while a registered vault's `vault.db` is missing on disk (whatever else it
-would say: a data problem, as `parachute status` exits 1 for one), with a `WARNING` line naming each one and the
+`backup status` exits 1 while a registered vault's `vault.db` is missing on disk (a data problem, as `parachute status`
+exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
 `parachute restore` that brings it back.
 
 `parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,

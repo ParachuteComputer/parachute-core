@@ -1159,7 +1159,6 @@ const KNOWN_TOP_LEVEL_COMMANDS = [
   "changes",
   "version",
   "help",
-  "init",
   "jobs",
 ] as const;
 

@@ -512,7 +512,7 @@ accounts and keys, and the settings, into a folder beside the home (`~/.parachut
 
 ```bash
 parachute backup now          # back up now
-parachute backup status       # ok, never, stale, failed, off or same-disk
+parachute backup status       # ok, never, stale, failed, off, same-disk or degraded
 parachute backup schedule off # or on, or a time such as 04:30
 ```
 
