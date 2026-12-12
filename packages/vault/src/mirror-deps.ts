@@ -55,11 +55,12 @@ export function buildMirrorDeps(vaultName: string): MirrorDeps {
       // note body is loaded (T-700 K-5). One snapshot, not a cursor walk: a walk
       // ordered by update time misses a note written mid-walk with an older
       // timestamp (an import), and the sweep would delete its fresh file.
-      const idsOf = (table: "notes" | "attachments") =>
-        new Set(store.db.query<{ id: string }, []>(`SELECT id FROM ${table}`).all().map((r) => r.id));
-      const validNoteIds = idsOf("notes");
-      // Attachment rows cascade with their note, so every row is a live note's.
-      const validAttachmentIds = idsOf("attachments");
+      const ids = (sql: string) => new Set(store.db.query<{ id: string }, []>(sql).all().map((r) => r.id));
+      const { validNoteIds, validAttachmentIds } = store.db.transaction(() => ({
+        validNoteIds: ids("SELECT id FROM notes"),
+        // Only a live note's attachments, without relying on the cascade having run.
+        validAttachmentIds: ids("SELECT a.id FROM attachments a JOIN notes n ON n.id = a.note_id"),
+      })).deferred();
       // The mirror exports in the default format (4; definitions as in 3): every type the vault defines gets `.parachute/types/<name>.yaml`
       // (a built-in only when a person added fields to it), and a plain tag with a description gets
       // `.parachute/tags/<name>.yaml`. The keep-lists name exactly those, or every mirror run would write a sidecar and
