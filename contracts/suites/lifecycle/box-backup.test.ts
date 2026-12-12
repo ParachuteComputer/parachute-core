@@ -8,7 +8,8 @@
 // since and rescuing the notes changed since, with the live home moved aside; `--vault <name> --as <new>` adds one vault
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 // A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
-// vault, and the next backup keeps the earlier good snapshot, which still verifies.
+// vault, and the next backup keeps the earlier good snapshot, which still verifies. The restore beside it says how the
+// copy takes back the vault's name (`vault rm`, then `vault rename`; R4-P2-01), and those commands do it.
 // A vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16): serve starts and serves the other vaults, answers
 // 503 vault_data_unreadable for it, `status` flags it, and `restore <snapshot> --yes` puts it back byte for byte,
 // recording it "unreadable, not rescued".
@@ -341,6 +342,22 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
       expect(back.code, tail(back.stderr)).toBe(0);
       const n0 = await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000);
       expect(n0).toBe(true);
+
+      // R4-P2-01: the restore says how the copy takes back the vault's own name, and that its keys must be issued
+      // again; the 503 and doctor say it too. Those two commands, run as given, put the vault back under its name.
+      const reclaim = [`parachute vault rm ${name} --yes`, `parachute vault rename ${name}-recovered ${name} --yes`];
+      expect(JSON.parse(back.stdout).reclaim).toEqual(reclaim);
+      expect(back.stderr + back.stdout).toContain("issue new ones");
+      expect(notes.body.message).toContain(reclaim[0]);
+      expect(notes.body.message).toContain(reclaim[1]);
+      expect(check.detail).toContain(reclaim[1]);
+      for (const c of reclaim) {
+        const r = await cli(h, c.split(" ").slice(1), { env: { PORT: String(port) } });
+        expect(r.code, `${c}: ${tail(r.stdout + r.stderr)}`).toBe(0);
+      }
+      const home = await until(async () => (await s.ask(`${origin}/vault/${name}/api/notes/n0`, operator)).status === 200, 15_000);
+      expect(home, tail(s.log())).toBe(true);
+      expect((await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status).not.toBe(200);
     } finally {
       await s.stop();
     }

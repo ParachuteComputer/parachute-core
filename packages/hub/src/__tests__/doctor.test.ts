@@ -1461,6 +1461,9 @@ describe("doctor — each database checked by itself (T-700 P1-4)", () => {
       expect(lost?.status).toBe("fail");
       expect(lost?.detail).toContain(`${join(data, "lost", "vault.db")} is missing`);
       expect(lost?.fix).toBe("parachute restore <snapshot> --vault lost --as lost-recovered");
+      // R4-P2-01: the detail says how the restored copy takes back the name, and that its keys must be issued again.
+      expect(lost?.detail).toContain("`parachute vault rm lost --yes`, then `parachute vault rename lost-recovered lost --yes`");
+      expect(lost?.detail).toContain("issued again");
       // Not "the hub is not running" alone, and not "an older hub database": the damaged file is the cause given.
       const hub = byName(checks, "hub-reachable");
       expect(hub?.detail).toContain("is damaged");

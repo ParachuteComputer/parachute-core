@@ -91,6 +91,9 @@ describe("a registered vault whose vault.db is gone (T-700 P0-1)", () => {
     expect(JSON.stringify(body)).not.toContain(vaultDbPath("lost"));
     expect(body.message).toContain("parachute backup verify");
     expect(body.message).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+    // R4-P2-01: and how the restored copy takes back the name, and that its keys must be issued again.
+    expect(body.message).toContain("`parachute vault rm lost --yes`, then `parachute vault rename lost-recovered lost --yes`");
+    expect(body.message).toContain("must then be issued again");
   });
 
   test("the process making a vault (it wrote the first vault.yaml) still creates its vault.db", () => {
@@ -126,6 +129,7 @@ describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
     expect(body.file).toBe("vault/data/hurt/vault.db");
     expect(JSON.stringify(body)).not.toContain(vaultDbPath("hurt"));
     expect(body.hint).toBe("parachute restore <snapshot> --vault hurt --as hurt-recovered");
+    expect(body.message).toContain("`parachute vault rename hurt-recovered hurt --yes`");
 
     // Put back (the file changes): opened again, the note there.
     copyFileSync(good, vaultDbPath("hurt"));

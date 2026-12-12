@@ -286,7 +286,8 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   const warnings = vaultsMissing.map(
     (v) =>
       `vault ${v}: vault/data/${v}/vault.db is missing${inSnapshot.has(v) ? ", and the newest snapshot has no copy of it" : ""}. ` +
-      `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover.`,
+      `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
+      `then \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`,
   );
   const missingMeta = vaultsMissing.length ? { vaults_missing: vaultsMissing, warnings } : {};
   const base = {

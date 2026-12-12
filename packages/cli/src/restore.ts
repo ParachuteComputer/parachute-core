@@ -646,6 +646,8 @@ export interface VaultRestored {
   path: string;
   attachments_backed_up: boolean;
   attachments: FilesBack;
+  /** The two commands that give the copy the vault's own name, replacing it (R4-P2-01). */
+  reclaim: string[];
 }
 
 /** The new name, checked: valid, and no vault (or folder) has it. */
@@ -814,7 +816,11 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (!snap.v2) say("  This snapshot is from before manifest version 2: it held the database only, so the vault's attachment files were not backed up in it.");
   say(`  ${name} has no git mirror, no triggers and no vault-local keys; the box's admins reach it at /vault/${name}. Share it like any vault.`);
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
-  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got };
+  // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault).
+  const reclaim = [`parachute vault rm ${vault} --yes`, `parachute vault rename ${name} ${vault} --yes`];
+  say(`  To replace ${vault} with it and take back the name: \`${reclaim[0]}\`, then \`${reclaim[1]}\`.`);
+  say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
+  return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
 
 /** The home's vaults into services.json (the vault's own selfRegister, as `vault create` runs it): null, or why not. */

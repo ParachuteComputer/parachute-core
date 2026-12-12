@@ -163,7 +163,8 @@ export class VaultDataMissingError extends Error {
     super(
       `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
         `Check the backups (\`parachute backup verify\`), then restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` ` +
-        `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute.`,
+        `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute. ` +
+        reclaimHint(vault),
     );
     this.name = "VaultDataMissingError";
     this.path = vaultDbPath(vault);
@@ -176,6 +177,15 @@ export class VaultDataMissingError extends Error {
  * corrupted. It isn't opened again and nothing is made in its place; the other vaults, the hub and MCP serve as
  * usual, and this one answers 503 naming it and the way back until its file changes (a restore, a file put back).
  */
+/**
+ * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
+ * made for the old vault don't carry over (a restored copy holds no keys).
+ */
+export function reclaimHint(vault: string): string {
+  return `To give the restored copy back the name ${vault}: \`parachute vault rm ${vault} --yes\`, then ` +
+    `\`parachute vault rename ${vault}-recovered ${vault} --yes\`; keys and app connections made for ${vault} must then be issued again.`;
+}
+
 export class VaultDataUnreadableError extends Error {
   readonly error_type = "vault_data_unreadable";
   readonly status = 503;
@@ -187,7 +197,8 @@ export class VaultDataUnreadableError extends Error {
       `vault "${vault}" can't be read: its database (${file} in the Parachute home) is damaged (${reason}). ` +
         `The other vaults are unaffected. Restore it from a snapshot (\`parachute restore\` lists them): ` +
         `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
-        `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. \`parachute doctor\` checks every vault.`,
+        `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. \`parachute doctor\` checks every vault. ` +
+        reclaimHint(vault),
     );
     this.name = "VaultDataUnreadableError";
     this.file = file;

@@ -2373,7 +2373,8 @@ the broken and ambiguous links the existing filters and listings report.
   `{relationship, via, count, more?, items}`: `count` counts up to 100 (`more: true` past that), `items` shows 5.
   At most 12 groups each way; `also` says how many groups and links the rest hold. The read stops at 2,000 index rows
   (`more: true`). An item is `{id, path, types?, metadata?}` for a record or `{href, label?, metadata?}` for a link
-  out of the vault.
+  out of the vault. `metadata` is the link's own fields (`links.add`'s `metadata`); the record door
+  (`/api/records`) and the MCP record tools name it `fields`, as they name a record's.
 - `true` on a list page: `{out: [item], in: [item]}`, at most 5 each way, each item with `relationship` and `via`.
 - An object (or its JSON in a query string): `{direction: "out" | "in", relationship?, via?, limit?, offset?,
   context?}` reads one page of a record's links (of each record's, on a list): `{direction, items, next_offset?}` (`limit` 20 by default, at most 100).
