@@ -356,6 +356,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       resolveAssetsDir: (vault: string) => assetsDir(vault),
       getAudioRetention: (vault: string) => readVaultConfig(vault)?.audio_retention ?? "keep",
       getContextPredicates: (vault: string) => readVaultConfig(vault)?.transcription?.context,
+      getTranscriptionDiarize: (vault: string) => readVaultConfig(vault)?.transcription?.diarize,
       ...(cleanupConfig ? { cleanup: cleanupConfig } : {}),
     };
 

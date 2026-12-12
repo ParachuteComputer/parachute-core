@@ -3,6 +3,7 @@ import type { ResultDeprecation } from "./mcp-result.js";
 import { getImportedVersion, parseHistorySelector, projectHistoryRow } from "./history-import.js";
 import { Database } from "bun:sqlite";
 import type { Store, Note, QueryOpts, Attachment } from "./types.js";
+import { filterAttachmentsForDisplay, parseTranscriptionAttachOptions } from "./transcription/segments.js";
 import { transactionAsync } from "./txn.js";
 import * as noteOps from "./notes.js";
 import { filterMetadata, MAX_BATCH_SIZE, validateExtension, ExtensionValidationError, validatePath } from "./notes.js";
@@ -1294,7 +1295,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             result.ambiguous_links = getAmbiguousLinksForNote(db, note.id, ambiguityVisible);
           }
           if (params.include_attachments) {
-            result.attachments = await store.getAttachments(note.id);
+            result.attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id));
           }
           // linkCount injected after filterMetadata on purpose — same as
           // links/attachments above; filterMetadata only touches `metadata`.
@@ -2004,7 +2005,9 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             if (linksByNote) enriched.links = linksByNote.get(n.id) ?? { out: [], in: [] };
             if (brokenLinksByNote) enriched.broken_links = brokenLinksByNote.get(n.id) ?? [];
             if (ambiguousLinksByNote) enriched.ambiguous_links = ambiguousLinksByNote.get(n.id) ?? [];
-            if (params.include_attachments) enriched.attachments = await store.getAttachments(n.id);
+            if (params.include_attachments) {
+              enriched.attachments = filterAttachmentsForDisplay(await store.getAttachments(n.id));
+            }
             enrichedOut.push(enriched);
           }
           // Cursor mode wraps the list in `{notes, next_cursor}` so callers can
@@ -3951,6 +3954,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // back to the un-segmented bare markers rather than erroring the mint.
           const segIdx = params.segment_index;
           const validSegment = typeof segIdx === "number" && Number.isInteger(segIdx) && segIdx >= 0;
+          const parsedTxOpts = parseTranscriptionAttachOptions(params.transcription);
+          if (!parsedTxOpts.ok) {
+            throw structuredError(parsedTxOpts.message, {
+              error_type: "invalid_query",
+              field: parsedTxOpts.field,
+            });
+          }
 
           const now = Date.now();
           const expiresAt = now + computeTicketTtlMs(sizeBytes ?? MAX_TICKET_UPLOAD_BYTES);
@@ -3967,6 +3977,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             sizeBytes: sizeBytes ?? MAX_TICKET_UPLOAD_BYTES,
             ...(sizeBytes === undefined ? { sizeUndeclared: true } : {}),
             transcribe: params.transcribe === true,
+            ...(parsedTxOpts.diarize !== undefined ? { diarize: parsedTxOpts.diarize } : {}),
             ...(validSegment ? { segmentIndex: segIdx } : {}),
             ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
             ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
@@ -4104,6 +4115,13 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             how_to: "rename with a non-executable extension, or store the content as record text instead",
           });
         }
+        const parsedTxOpts = parseTranscriptionAttachOptions(params.transcription);
+        if (!parsedTxOpts.ok) {
+          throw structuredError(parsedTxOpts.message, {
+            error_type: "invalid_query",
+            field: parsedTxOpts.field,
+          });
+        }
         // A curated extension's own type wins (as at the REST upload); otherwise the type the caller gave.
         const mimeType = ATTACHMENT_MIME_TYPES[ext] ?? (typed === "" ? mimeForAttachmentExtension(ext) : file.mimeType);
         const now = Date.now();
@@ -4118,6 +4136,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           mimeType,
           sizeBytes: file.bytes.length,
           transcribe: params.transcribe === true,
+          ...(parsedTxOpts.diarize !== undefined ? { diarize: parsedTxOpts.diarize } : {}),
           ...(ticketSeam.scopedTags ? { scopedTags: [...ticketSeam.scopedTags] } : {}),
           ...(ticketSeam.grant ? { grant: ticketSeam.grant } : {}),
           skillAuthority: callerSkillAuthority,

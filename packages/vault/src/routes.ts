@@ -14,7 +14,8 @@
 
 import { join, extname } from "path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "fs";
-import type { Note, Store } from "../core/src/types.ts";
+import type { Attachment, Note, Store } from "../core/src/types.ts";
+import type { ValidatedTranscriptWriteback } from "../core/src/transcription/segments.ts";
 import {
   listUnresolvedWikilinks,
   listZeroVisibleAmbiguousAsUnresolved,
@@ -66,6 +67,7 @@ import {
   tagScopedVaultWideForbidden,
 } from "./tag-scope.ts";
 import { createBoxDoorHost, type VaultConfigLike } from "./box-door-host.ts";
+import { applyTranscriptWriteback } from "./transcript-segments.ts";
 
 // Re-export portable REST primitives and helpers moved to `core/src/rest/`
 // (T-700 Pass 2 K-1a / K-1b) so existing box callers and tests stay untouched.
@@ -109,6 +111,7 @@ export async function handleNotes(
   const host = createBoxDoorHost(store, {
     vault,
     retryTranscription: handleRetryTranscription,
+    writeTranscript: handleWriteTranscript,
   });
   return handleNotesCore(req, subpath, { store, host, tagScope, writeCtx });
 }
@@ -669,6 +672,28 @@ async function handleRetryTranscription(
     },
     202,
   );
+}
+
+async function handleWriteTranscript(
+  store: Store,
+  note: Note,
+  attachment: Attachment,
+  vault: string,
+  payload: ValidatedTranscriptWriteback,
+  skillAuthority: SkillAuthority,
+  inScope: (note: Note | null) => boolean,
+): Promise<Response> {
+  const updated = await applyTranscriptWriteback({
+    inScope,
+    store,
+    vault,
+    assetsRoot: assetsDir(vault),
+    note,
+    attachment,
+    payload,
+    skillAuthority,
+  });
+  return json(updated);
 }
 
 /**

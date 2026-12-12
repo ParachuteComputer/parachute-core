@@ -1786,7 +1786,9 @@ The first message is `{"type":"auth","token":"..."}`. Then:
   are not sent; read the list again after it (or with a `cursor`) if you can't miss one. A tag-scoped or skills-pinned
   token still gets `remove` when a note leaves its scope. Any other `snapshot` value answers `400 invalid_query`
   with `field: "snapshot"`.
-- Then live frames: `{"type":"upsert","note":{...}}` and `{"type":"remove","id":"..."}`.
+- Then live frames: `{"type":"upsert","note":{...}}`, `{"type":"remove","id":"..."}`, and
+  `{"type":"attachment.transcribed","vault":"...","note_id":"...","note_path":null|"...","attachment_id":"...","path":"...","mime_type":"...","status":"done"|"failed","transcribe_diarize":null|"...","audio_seconds":null|number,"source":"worker"|"attach"|"writeback"}`
+  (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
 
 `include_content=false` makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
 unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
@@ -2113,8 +2115,10 @@ client linked from a body without attaching it) is never touched. A replace impo
 it restores rows to the same paths.
 
 #### `POST /vault/{name}/api/notes/{idOrPath}/attachments` — `vault:write`
-Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, "original_name"?: string,
+Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, "transcription"?: {"diarize"?: boolean | "auto"}, "original_name"?: string,
 "size"?: number, "width"?: number, "height"?: number, "duration_ms"?: number}`.
+
+`transcription.diarize` (T-701 C6, default `"auto"`) resolves against the vault's `transcription.diarize` setting (`boolean | "auto"`, default `false`, configurable via `vault.yaml` or `PATCH /api/vault` `config.transcription.diarize`; `null` clears it). When diarization is requested and the active engine supports it (`http` with `http_extensions: true`, advertised as `transcription.diarize: true` on `GET /api/vault`), the worker passes `diarize: true` and records `transcribe_diarize: "done"` once speakers come back (an engine that returns none leaves `"wanted"`; a retry of a `"done"` row asks again). When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the worker transcribes plainly and leaves `transcribe_diarize: "wanted"` so an after-the-fact enricher can locate it. Passing `diarize: false` records `transcribe_diarize: "off"` and never requests diarization. The same `transcription.diarize` option is accepted on upload-ticket creation and inline `add-attachment`.
 
 What the file is goes on the attachment's `metadata`, with the same keys an upload ticket records (T-684):
 `original_name` (or send it as `name`), `size` (the file's own size when it is in the assets folder, else the one sent),
@@ -2197,15 +2201,64 @@ path — operators can retry via `/retry-transcription` below.
 Across both paths, `attachment.metadata.transcribe_status` becomes `"done"`
 and `transcript`, `transcribe_done_at`, `transcribe_duration_ms` are
 recorded on the attachment row, so the transcript is always addressable
-from the attachment side too. The worker retries 5xx / network errors with
-exponential backoff (up to three attempts); 4xx errors with structured
-`error_code` (e.g. `missing_provider`) are treated as terminal.
+from the attachment side too. When an engine (or write-back) returns timed
+`segments`, they are saved as a derived attachment on the same note at
+`<audio path>.transcript.json` (`mime_type: "application/json"`, metadata
+`{ role: "transcript-segments", transcript_of: <audioAttachmentId> }`) holding
+`{ version: 1, engine, model, text, duration, language, segments, speakers }`,
+with a compact `transcript_segments: { path, count, speakers }` pointer on the
+audio attachment. When segments carry speakers, the note body is formatted with
+one paragraph per speaker turn while raw words stay in `metadata.transcript`.
+Every terminal `done` or `failed` outcome emits `attachment.transcribed` over
+live WebSocket subscriptions and box webhook triggers (supported alongside
+`created` and `updated` in trigger `events`; such a trigger always posts JSON,
+so `send` must be `json` or absent). The event's `source` says what reached the
+terminal state (`worker`, `attach` refusal, or `writeback`). A trigger skips
+`source: "writeback"` events, so an enricher's own write-back does not wake it
+again; name `event.source` in the trigger's `when.metadata` to receive them. In
+such a trigger's `when.metadata`, the event's fields are `event.status`,
+`event.source`, `event.transcribe_diarize`, `event.mime_type` and
+`event.audio_seconds`; other keys test the note's own metadata. The worker retries 5xx / network
+errors with exponential backoff (up to three attempts); 4xx errors with
+structured `error_code` (e.g. `missing_provider`) are treated as terminal.
 
 The queue lives in the DB (`attachments` table), so a server restart
 resumes pending work without replay.
 
 #### `GET /vault/{name}/api/notes/{idOrPath}/attachments` — `vault:read`
-Returns `Attachment[]`.
+Returns `Attachment[]`. Derived attachments (rows the vault made from another
+attachment; today `metadata.role: "transcript-segments"`) are omitted by default across attachment list
+and `include_attachments=true` responses (REST and MCP); pass `?include=derived`
+on REST to include them. Internal deletion, storage accounting, and portable
+export always include derived attachments automatically, and deleting an
+attachment deletes the derived rows made from it.
+
+#### `PUT /vault/{name}/api/notes/{idOrPath}/attachments/{attId}/transcript` — `vault:write`
+Also available at `PUT /vault/{name}/api/records/{idOrPath}/attachments/{attId}/transcript`.
+Writes or enriches a transcript externally using the `http` transcription
+response shape:
+`{ "text"?: string, "duration"?: number, "language"?: string, "segments"?: [{ "start": number, "end": number, "text": string, "speaker"?: string }], "speakers"?: string[], "engine"?: string, "model"?: string | null }`.
+Requires a non-empty `text` or a non-empty `segments` array, on an audio or
+video attachment or one already in the transcription flow (`400` on invalid
+shape or another kind of file, `404` on unknown or out-of-scope note/attachment, `403` without
+`vault:write` or on a skill note without admin standing). Creates or replaces
+the `<audio path>.transcript.json` derived attachment when `segments` are
+supplied (cleaning up any duplicate rows), updates `transcript_segments`,
+`metadata.transcript`, and the note (or sibling transcript note) body, records
+`transcribe_engine` / `transcribe_model` / `transcribe_status: "done"` (clearing
+`transcribe_diarize: "wanted"` to `"done"` when speakers are provided), emits
+`attachment.transcribed` (`source: "writeback"`), and returns the updated
+`Attachment`. In the note body it replaces what an earlier run wrote (speaker
+turns or the plain transcript); if the body no longer holds either, it is left
+as is rather than given a second copy. A write-back without `segments` removes
+the earlier segments attachment and pointer, since its timings no longer match
+the words (a worker run that returns no segments does the same). While the
+attachment is still `pending`, the route answers `409 transcription_pending`:
+the box's own run would overwrite the write-back. A tag-scoped token whose scope
+does not cover the sibling transcript note (auto-transcribed audio) leaves that
+note alone; the words still land on the attachment. When another attachment row
+already holds `<audio path>.transcript.json` (two rows sharing one audio file),
+the segments go to `<audio path>.<attId>.transcript.json`.
 
 #### `DELETE /vault/{name}/api/notes/{idOrPath}/attachments/{attId}` — `vault:write`
 Returns `204 No Content`. The attachment record is removed and the

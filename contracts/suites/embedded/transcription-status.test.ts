@@ -70,6 +70,7 @@ describe("embedded/transcription-status", () => {
         enabled: true,
         provider: "http",
         long_audio: true,
+        diarize: true,
       });
     } finally {
       await e2.stop();

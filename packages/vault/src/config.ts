@@ -232,13 +232,15 @@ export interface VaultConfig {
    */
   audio_retention?: "keep" | "until_transcribed" | "never";
   /**
-   * Transcription worker settings for this vault. Today only `context` is
-   * honored — a list of context predicates the worker attaches to each
-   * transcription POST so scribe sees person/project context alongside the
-   * audio. Same shape as triggers' `action.include_context`.
+   * Transcription worker settings for this vault.
+   * - `context`: context predicates the worker attaches to each HTTP
+   *   transcription POST (same shape as triggers' `action.include_context`).
+   * - `diarize` (T-701 C6): per-vault speaker diarization default
+   *   (`true | false | "auto"`, default `false` when unset).
    */
   transcription?: {
     context?: TriggerIncludeContext[];
+    diarize?: boolean | "auto";
   };
   /**
    * Per-vault auto-transcribe override (vault#353 follow-up). When set, this
@@ -367,11 +369,14 @@ export interface TriggerAuth {
   bearer?: string;
 }
 
+/** Supported webhook trigger event names. */
+export type TriggerEventName = "created" | "updated" | "attachment.transcribed";
+
 export interface TriggerConfig {
   /** Human-readable name, also used as the metadata prefix for markers. */
   name: string;
   /** Which hook events to listen for. Default ["created", "updated"]. */
-  events?: Array<"created" | "updated">;
+  events?: TriggerEventName[];
   /** Predicate — all conditions must be true. */
   when: TriggerWhen;
   /** What to do when the predicate matches. */
@@ -619,16 +624,21 @@ function serializeVaultConfig(config: VaultConfig): string {
     lines.push(`  auto_hybrid: ${config.search.auto_hybrid}`);
   }
 
-  if (config.transcription?.context?.length) {
+  if (config.transcription?.diarize !== undefined || config.transcription?.context?.length) {
     lines.push("transcription:");
-    lines.push("  context:");
-    for (const entry of config.transcription.context) {
-      lines.push(`    - tag: ${entry.tag}`);
-      if (entry.exclude_tag) {
-        lines.push(`      exclude_tag: ${entry.exclude_tag}`);
-      }
-      if (entry.include_metadata?.length) {
-        lines.push(`      include_metadata: [${entry.include_metadata.map((v) => `"${v}"`).join(", ")}]`);
+    if (config.transcription.diarize !== undefined) {
+      lines.push(`  diarize: ${config.transcription.diarize}`);
+    }
+    if (config.transcription.context?.length) {
+      lines.push("  context:");
+      for (const entry of config.transcription.context) {
+        lines.push(`    - tag: ${entry.tag}`);
+        if (entry.exclude_tag) {
+          lines.push(`      exclude_tag: ${entry.exclude_tag}`);
+        }
+        if (entry.include_metadata?.length) {
+          lines.push(`      include_metadata: [${entry.include_metadata.map((v) => `"${v}"`).join(", ")}]`);
+        }
       }
     }
   }
@@ -908,10 +918,10 @@ function parseVaultConfig(yaml: string, name: string): VaultConfig {
   // Parse tag_schemas
   config.tag_schemas = parseTagSchemas(yaml);
 
-  // Parse transcription.context (same shape as triggers' include_context)
-  const transcriptionContext = parseTranscriptionContext(yaml);
-  if (transcriptionContext) {
-    config.transcription = { context: transcriptionContext };
+  // Parse transcription section (`diarize` + `context`)
+  const transcription = parseTranscriptionSection(yaml);
+  if (transcription) {
+    config.transcription = transcription;
   }
 
   // Parse the per-vault auto_transcribe block — currently single boolean
@@ -971,11 +981,11 @@ function parseVaultConfig(yaml: string, name: string): VaultConfig {
 }
 
 /**
- * Parse the `transcription: { context: [...] }` section from vault.yaml.
- * Shape matches triggers' `action.include_context` so callers can reuse the
- * same `ContextPredicate` helpers from src/context.ts.
+ * Parse the `transcription: { diarize?, context?: [...] }` section from vault.yaml.
+ * `context` shape matches triggers' `action.include_context` so callers can reuse
+ * the same `ContextPredicate` helpers from src/context.ts.
  */
-function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | undefined {
+function parseTranscriptionSection(yaml: string): VaultConfig["transcription"] | undefined {
   const startMatch = yaml.match(/^transcription:\s*$/m);
   if (!startMatch) return undefined;
 
@@ -983,7 +993,9 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
   const lines = yaml.slice(startIdx).split("\n");
 
   const entries: TriggerIncludeContext[] = [];
+  let diarize: boolean | "auto" | undefined;
   let inContext = false;
+  let contextIndent = 0;
   let current: TriggerIncludeContext | null = null;
 
   const pushCurrent = () => {
@@ -997,8 +1009,28 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
     if (line.trim().length === 0) continue;
 
     const trimmed = line.trim();
+    const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
 
-    if (trimmed === "context:") { inContext = true; continue; }
+    if (trimmed.startsWith("#")) continue;
+    // A section key (`context:`, `diarize:`, ...) is any non-list line outside
+    // `context:` or at/left of its indent; list items may sit at the same indent.
+    if (!inContext || (indent <= contextIndent && !trimmed.startsWith("-"))) {
+      if (trimmed === "context:") {
+        inContext = true;
+        contextIndent = indent;
+        continue;
+      }
+      const diarizeMatch = trimmed.match(/^diarize:\s*["']?(true|false|auto)["']?\s*(?:#.*)?$/);
+      if (diarizeMatch) {
+        inContext = false;
+        const val = diarizeMatch[1]!;
+        diarize = val === "true" ? true : val === "false" ? false : "auto";
+        continue;
+      }
+      inContext = false;
+      continue;
+    }
+
     if (!inContext) continue;
 
     const itemStart = trimmed.match(/^-\s+(\w+):\s*(.*)$/);
@@ -1016,7 +1048,11 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
   }
 
   pushCurrent();
-  return entries.length > 0 ? entries : undefined;
+  if (diarize === undefined && entries.length === 0) return undefined;
+  return {
+    ...(diarize !== undefined ? { diarize } : {}),
+    ...(entries.length > 0 ? { context: entries } : {}),
+  };
 }
 
 /**
@@ -1185,7 +1221,7 @@ function parseTriggers(yaml: string): TriggerConfig[] | undefined {
     // Top-level trigger field
     const eventsMatch = trimmed.match(/^events:\s*\[([^\]]*)\]/);
     if (eventsMatch) {
-      current.events = parseYamlList(eventsMatch[1]!) as Array<"created" | "updated">;
+      current.events = parseYamlList(eventsMatch[1]!) as TriggerEventName[];
       continue;
     }
 

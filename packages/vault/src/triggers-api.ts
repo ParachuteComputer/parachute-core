@@ -136,16 +136,19 @@ function validateInput(body: unknown):
   }
 
   // events — optional; default applied at the store. When present, must be a
-  // subset of {created, updated}.
-  let events: Array<"created" | "updated"> | undefined;
+  // subset of {created, updated, attachment.transcribed}.
+  let events: Array<"created" | "updated" | "attachment.transcribed"> | undefined;
   if (b.events !== undefined) {
     if (
       !Array.isArray(b.events) ||
-      !b.events.every((e) => e === "created" || e === "updated")
+      !b.events.every((e) => e === "created" || e === "updated" || e === "attachment.transcribed")
     ) {
-      return { ok: false, message: "`events` must be an array of 'created'/'updated'" };
+      return {
+        ok: false,
+        message: "`events` must be an array of 'created', 'updated', or 'attachment.transcribed'",
+      };
     }
-    events = b.events as Array<"created" | "updated">;
+    events = b.events as Array<"created" | "updated" | "attachment.transcribed">;
   }
 
   if (typeof b.when !== "object" || b.when === null || Array.isArray(b.when)) {
@@ -179,6 +182,16 @@ function validateInput(body: unknown):
     return { ok: false, message: "`action` is required and must be an object" };
   }
   const action = b.action as Record<string, unknown>;
+  if (
+    events?.includes("attachment.transcribed") &&
+    action.send !== undefined &&
+    action.send !== "json"
+  ) {
+    return {
+      ok: false,
+      message: "`attachment.transcribed` posts the event as JSON; drop `action.send` or set it to 'json'",
+    };
+  }
   if (typeof action.webhook !== "string" || action.webhook.length === 0) {
     return { ok: false, message: "`action.webhook` is required and must be a string URL" };
   }

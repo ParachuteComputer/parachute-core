@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { HookRegistry } from "./hooks.js";
 import type { TagFieldSchema, TagRelationship, TagRelationshipMap, TagRecord } from "./tag-schemas.js";
 import type { PrunedField } from "./indexed-fields.js";
 import type { TagExpandMode, TagHierarchy } from "./tag-hierarchy.js";
@@ -842,6 +843,7 @@ export interface Store {
   validateNoteAgainstSchemas(note: { path?: string | null; tags?: string[]; metadata?: Record<string, unknown> }, opts?: { isVisible?: (note: Note) => boolean }): ValidationStatus | null;
 
   // Attachments
+  readonly hooks?: HookRegistry;
   addAttachment(noteId: string, path: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority }): Promise<Attachment>;
   getAttachments(noteId: string): Promise<Attachment[]>;
   getAttachment(attachmentId: string): Promise<Attachment | null>;

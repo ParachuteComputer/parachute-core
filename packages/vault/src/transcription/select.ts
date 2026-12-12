@@ -37,6 +37,21 @@ export function engineSupportsLongAudio(engine: string): boolean {
   return name === "local" || name === "http";
 }
 
+/**
+ * Engines that can perform speaker diarization inline (T-701 C6): only `http`
+ * when Parachute extensions (`transcription.http_extensions`, default `true`)
+ * are enabled. `local` (whisper.cpp) and strict OpenAI-compatible HTTP
+ * endpoints cannot diarize inline and instead record `transcribe_diarize:
+ * "wanted"` when diarization was requested.
+ */
+export function engineSupportsDiarize(
+  engine: string,
+  httpExtensions: boolean = resolveTranscriptionHttpExtensions(),
+): boolean {
+  const name = normalizeTranscriptionEngine(engine);
+  return name === "http" && httpExtensions;
+}
+
 /** Legacy provider names accepted for one release and normalized to canonical engine names. */
 export const LEGACY_ENGINE_ALIASES: Readonly<Record<string, TranscriptionEngineName>> = {
   "whisper-cpp": "local",

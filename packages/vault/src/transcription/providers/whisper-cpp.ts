@@ -192,6 +192,7 @@ export function parseCliOutput(stdout: string): string {
 export class WhisperCppProvider implements TranscriptionProvider {
   readonly name = "local";
   readonly model: string | undefined;
+  readonly supportsDiarize = false;
 
   private binPath: string | undefined;
   private readonly engine: TranscriptionEngine;

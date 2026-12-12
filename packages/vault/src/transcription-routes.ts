@@ -62,6 +62,7 @@ import {
 } from "./transcription/resolve-binary.ts";
 import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import {
+  engineSupportsDiarize,
   engineSupportsLongAudio,
   isRemovedTranscriptionProvider,
   normalizeTranscriptionEngine,
@@ -130,6 +131,11 @@ export interface TranscriptionSnapshot {
    * timeouts); `false` when `off`, unavailable, or `engine_broken`.
    */
   long_audio: boolean;
+  /**
+   * True when the active engine is ready and supports speaker diarization
+   * inline (`http` with `http_extensions: true`); `false` otherwise.
+   */
+  diarize: boolean;
 }
 
 function toOption(
@@ -339,6 +345,7 @@ export function buildTranscriptionSnapshot(
     reason,
     fix_command: fix,
     long_audio: ready && engineSupportsLongAudio(provider),
+    diarize: ready && engineSupportsDiarize(provider),
   };
 }
 

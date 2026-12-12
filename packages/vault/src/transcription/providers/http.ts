@@ -211,6 +211,11 @@ export class HttpTranscriptionProvider implements TranscriptionProvider {
   private readonly maxTimeoutMs: number | undefined;
   private readonly fetchImpl: typeof fetch;
 
+  /** True when Parachute HTTP extensions (`diarize`, `context`) are enabled. */
+  get supportsDiarize(): boolean {
+    return this.httpExtensions;
+  }
+
   constructor(opts: HttpTranscriptionProviderOpts = {}) {
     this.url = httpBaseUrl(opts.url) || undefined;
     this.token = opts.token?.trim() || undefined;

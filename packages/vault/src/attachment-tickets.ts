@@ -30,6 +30,7 @@ import {
   markNotePendingMarkerUnavailable,
   warnNoTranscriptionProvider,
 } from "./auto-transcribe.ts";
+import { emitAttachmentTranscribedEvent } from "./transcript-segments.ts";
 import { invalidateUsageCache } from "./usage.ts";
 import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope } from "./tag-scope.ts";
 
@@ -395,10 +396,17 @@ export async function storeTicketUpload(
     original_name: originalName,
     size: bytes.length,
   };
+  const diarizeMeta =
+    ticket.diarize === true
+      ? { transcribe_diarize: "wanted" as const }
+      : ticket.diarize === false
+        ? { transcribe_diarize: "off" as const }
+        : {};
   if (decision.action === "enqueue") {
     attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = decision.origin;
+    Object.assign(attMeta, diarizeMeta);
     if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     // Per-segment slots (voice W2) — already validated at mint (the ticket
     // only carries `segmentIndex` when it passed the integer->=0 check), so
@@ -412,6 +420,7 @@ export async function storeTicketUpload(
     attMeta.transcribe_error = decision.reason;
     attMeta.transcribe_requested_at = new Date().toISOString();
     attMeta.transcribe_origin = decision.origin;
+    Object.assign(attMeta, diarizeMeta);
     if (ticket.segmentIndex !== undefined) {
       attMeta.segment_index = ticket.segmentIndex;
     }
@@ -443,6 +452,16 @@ export async function storeTicketUpload(
     if (note && !isSkillTags(note.tags, skillTypeNames(store.db))) {
       await markNotePendingMarkerUnavailable(store, note, ticket.segmentIndex);
     }
+  }
+  if (decision.action === "fail") {
+    await emitAttachmentTranscribedEvent({
+      store,
+      vault: vaultName,
+      attachment,
+      meta: attMeta,
+      status: "failed",
+      source: "attach",
+    });
   }
 
   return attachment;

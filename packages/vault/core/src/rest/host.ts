@@ -8,11 +8,13 @@
  * `DoorHost` seam and share one REST engine.
  */
 
-import type { Note, Store } from "../types.js";
+import type { Attachment, Note, Store } from "../types.js";
 import type { BuiltinWriteStanding } from "../store.js";
 import type { TagHolders } from "../tag-change-guard.js";
 import type { ValidationWarning } from "../schema-defaults.js";
 import type { SkillAuthority } from "../skills.js";
+import type { DiarizeHint } from "../transcription/provider.js";
+import type { ValidatedTranscriptWriteback } from "../transcription/segments.js";
 
 /**
  * Result of reading a vault's configured `private_tags`.
@@ -122,6 +124,7 @@ export interface TranscriptionCapability {
   enabled: boolean;
   provider?: string;
   long_audio?: boolean;
+  diarize?: boolean;
 }
 
 /** Embeddings availability reported on `GET /api/vault`. */
@@ -141,6 +144,8 @@ export interface VaultConfigPatch {
   description?: string | null;
   audio_retention?: AudioRetention;
   auto_transcribe?: { enabled: boolean };
+  /** `diarize: null` clears the vault's own setting (follow the default). */
+  transcription?: { diarize: DiarizeHint | null };
   search?: { auto_hybrid: boolean } | null;
 }
 
@@ -151,6 +156,7 @@ export interface VaultInfoState {
   created_at?: string;
   audio_retention?: AudioRetention;
   auto_transcribe?: { enabled?: boolean };
+  transcription?: { diarize?: DiarizeHint };
   search?: { auto_hybrid?: boolean };
   published_tag?: string;
 }
@@ -262,6 +268,16 @@ export interface DoorHost extends PrivateTagsHost {
 
   /** Host-specific `POST /notes/:idOrPath/retry-transcription` handler (stays host-side until Phase 3). */
   retryTranscription?(note: Note, skillAuthority: SkillAuthority): Promise<Response>;
+
+  /** Host-specific `PUT /notes/:idOrPath/attachments/:attachmentId/transcript` write-back handler (T-701 C6). */
+  writeTranscript?(
+    note: Note,
+    attachment: Attachment,
+    payload: ValidatedTranscriptWriteback,
+    skillAuthority: SkillAuthority,
+    /** Whether the caller's scope covers a note this write would touch (`null`: a new transcript note). */
+    inScope: (note: Note | null) => boolean,
+  ): Promise<Response>;
 
   /** Whether built-in `shell`/`trust` writes require the `shell` claim on this door. */
   readonly requireShellClaim?: boolean;

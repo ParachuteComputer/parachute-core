@@ -16,6 +16,7 @@
  */
 
 import type { SkillAuthority } from "../skills.js";
+import type { DiarizeHint } from "../transcription/provider.js";
 
 export type AttachmentTicketKind = "upload" | "download";
 
@@ -45,6 +46,8 @@ export interface AttachmentTicket {
   noteId?: string;
   filename?: string;
   transcribe?: boolean;
+  /** Upload only (T-701 C6): optional diarization hint (`true | false | "auto"`). */
+  diarize?: DiarizeHint;
   /**
    * Upload only, voice W2 parity with the REST path's `segment_index`
    * (`src/routes.ts` POST `/notes/:id/attachments`) — an integer >= 0 lets

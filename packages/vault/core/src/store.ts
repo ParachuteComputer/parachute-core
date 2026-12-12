@@ -2718,6 +2718,12 @@ export class BunSqliteStore implements Store {
     // T-684 0.2: the file goes with its last row (the door's releaseAttachmentFile; was an unlink in the REST route).
     if (!other) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles([row.path]));
 
+    // T-701 C6: a derived row (e.g. `<audio>.transcript.json`, `metadata.transcript_of`) goes with its source.
+    const derived = this.db.prepare(
+      "SELECT id FROM attachments WHERE note_id = ? AND json_valid(metadata) AND json_extract(metadata, '$.role') = 'transcript-segments' AND json_extract(metadata, '$.transcript_of') = ?",
+    ).all(noteId, attachmentId) as { id: string }[];
+    for (const d of derived) await this.deleteAttachment(noteId, d.id, opts);
+
     return { deleted: true, path: row.path, orphaned: !other };
   }
 

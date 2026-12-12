@@ -23,6 +23,7 @@ import { findModel } from "./models.ts";
 import { managedModelDir, resolveCliBinary, resolveFfmpeg } from "./resolve-binary.ts";
 import { join } from "path";
 import {
+  engineSupportsDiarize,
   engineSupportsLongAudio,
   resolveExplicitTranscriptionModel,
   resolveTranscriptionEngine,
@@ -42,10 +43,17 @@ export interface TranscriptionCapability {
    * `{ enabled: false }` shape pinned by `contracts/suites/door/golden/box-0.9.1.jsonl`).
    */
   long_audio?: boolean;
+  /**
+   * True when the active engine supports speaker diarization inline (`http`
+   * with `http_extensions: true`), false otherwise. Omitted when disabled
+   * (keeping the `{ enabled: false }` shape pinned by `box-0.9.1.jsonl`).
+   */
+  diarize?: boolean;
 }
 
 const OFF_PROVIDER: TranscriptionProvider = {
   name: "off",
+  supportsDiarize: false,
   async available() {
     return { ok: false, code: "missing_provider", reason: "transcription is disabled (engine=off)" };
   },
@@ -113,5 +121,14 @@ export async function resolveTranscriptionCapability(
   const active = provider ?? defaultTranscriptionProvider();
   const avail = await active.available();
   if (!avail.ok) return { enabled: false };
-  return { enabled: true, provider: active.name, long_audio: engineSupportsLongAudio(active.name) };
+  const diarize =
+    typeof active.supportsDiarize === "boolean"
+      ? active.supportsDiarize
+      : engineSupportsDiarize(active.name);
+  return {
+    enabled: true,
+    provider: active.name,
+    long_audio: engineSupportsLongAudio(active.name),
+    diarize,
+  };
 }

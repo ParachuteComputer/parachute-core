@@ -885,6 +885,13 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           },
           mime_type: { type: "string", description: "MIME type to store on the attachment row. Inferred from `filename`'s extension when omitted (`application/octet-stream` for an uncurated extension)." },
           transcribe: { type: "boolean", description: "Opt into transcription for an audio attachment — mirrors the REST `POST /notes/:id/attachments` `transcribe` flag." },
+          transcription: {
+            type: "object",
+            description: "Optional transcription hints (e.g. `{ diarize: true | false | \"auto\" }`).",
+            properties: {
+              diarize: { oneOf: [{ type: "boolean" }, { const: "auto" }] },
+            },
+          },
           segment_index: {
             type: "number",
             description: "Only meaningful alongside `transcribe: true`. An integer >= 0 that marks this attachment as one part of a multi-part recording linked to the same note — each part resolves into its own `_Transcript pending (part N)._` marker (N = segment_index + 1) instead of overwriting a shared bare marker. A malformed value (non-integer, negative, non-number) is silently ignored, falling back to the un-segmented bare marker.",
@@ -918,6 +925,13 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           record: { type: "string", description: "The record's id or path" },
           file: FILE_INPUT,
           transcribe: { type: "boolean", description: "Transcribe an audio file, as attachment-url's upload does" },
+          transcription: {
+            type: "object",
+            description: "Optional transcription hints (e.g. `{ diarize: true | false | \"auto\" }`).",
+            properties: {
+              diarize: { oneOf: [{ type: "boolean" }, { const: "auto" }] },
+            },
+          },
         },
         required: ["record", "file"],
       },

@@ -6,6 +6,43 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-701 C6: transcription enrichment seam — `transcription.diarize`, segments attachment + `?include=derived`, `attachment.transcribed` event & transcript write-back)
+- **Diarization hint on attach & upload-ticket routes + vault config:** `POST /api/notes/:id/attachments` (and
+  `/api/records/:id/attachments`), upload-ticket creation (`request-attachment-upload` / `attachment-url`), and inline
+  `add-attachment` accept optional `transcription?: { diarize?: boolean | "auto" }`, resolved against the per-vault
+  `transcription.diarize` setting (`vault.yaml` / `PATCH /api/vault`, default `false`). When diarization is requested
+  and the active engine supports it (`http` with `http_extensions: true`), the worker sends `diarize: true` and sets
+  `transcribe_diarize: "done"` once speakers come back. `PATCH /api/vault` with `config.transcription.diarize: null`
+  clears the vault setting. When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the
+  worker transcribes plainly and records `transcribe_diarize: "wanted"` so an after-the-fact enricher can pick it up.
+  `GET /api/vault` advertises `transcription.diarize` when enabled (omitted when disabled to preserve the disabled
+  golden shape), and `GET /.parachute/transcription` reports `diarize`.
+- **Derived segments attachment + `?include=derived` hiding:** when an engine or write-back produces timed `segments`,
+  they are stored as a real attachment on the same note at `<audio path>.transcript.json` (`mime_type:
+  "application/json"`, metadata `{ role: "transcript-segments", transcript_of: <audioAttachmentId> }`) containing
+  `{ version: 1, engine, model, text, duration, language, segments, speakers }`, with a compact
+  `transcript_segments: { path, count, speakers }` pointer on the audio attachment. Speaker-attributed segments format
+  the note body as one paragraph per speaker turn while raw words stay in `metadata.transcript`. Default attachment
+  listings (`GET /api/notes/:id/attachments`, `include_attachments=true` in REST/MCP) hide rows with a vault-made `role`
+  unless `?include=derived` is requested on REST; deletion, storage accounting, and portable export still include them,
+  and deleting an attachment deletes the derived rows made from it.
+- **`attachment.transcribed` event:** emitted whenever an attachment reaches terminal `done` or `failed` with
+  `{ vault, note_id, note_path, attachment_id, path, mime_type, status, transcribe_diarize, audio_seconds, source }`
+  (`source`: `worker`, `attach` or `writeback`; triggers skip `writeback` unless `when.metadata` names `event.source`; a trigger's `when.metadata` sees the
+  event's fields as `event.*` beside the note's own metadata), delivered
+  over BOTH live WebSocket subscriptions (scope- and filter-checked against the owning note) AND box webhook triggers
+  (`events: ["attachment.transcribed"]` alongside `created` and `updated`; JSON only, so `send` must be `json`).
+- **Transcript write-back route:** `PUT /api/notes/:id/attachments/:attachmentId/transcript` (and
+  `/api/records/:id/attachments/:attachmentId/transcript`, `vault:write`, respecting tag-scope and skill-standing
+  checks) accepts the `http` transcription response shape, creates/replaces `<audio path>.transcript.json` without
+  leaving duplicate rows, updates `transcript_segments`, `metadata.transcript`, and the note/transcript-note body,
+  clears `transcribe_diarize: "wanted"` to `"done"` when speakers are provided, and emits `attachment.transcribed`.
+  It replaces the earlier transcript (or speaker turns) in the body and never appends a second copy; without
+  `segments` it removes the earlier segments attachment; it answers `409 transcription_pending` while the box's own
+  run is pending. `transcribe_diarize` is `"done"` only when speakers actually came back. It takes only audio/video
+  (or a row already in the transcription flow), needs non-empty `text` or `segments`, and leaves a sibling transcript
+  note outside a tag-scoped token's scope alone.
+
 ### Added (T-701 C5: server windowing for `local`, path-based provider input, `transcribe_progress` and `long_audio`)
 - **The worker hands the provider the stored file's path, not its bytes** (`TranscribeInput.audioPath`; `audio` is
   now optional). `local` gives the path straight to `ffmpeg`; `http` streams it with `Bun.file`. A multi-hour
