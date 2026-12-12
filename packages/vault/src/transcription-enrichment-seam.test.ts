@@ -1097,6 +1097,28 @@ describe("T-701 C6 §4.3: PUT /api/notes/:id/attachments/:attachmentId/transcrip
     expect((await store.getNote(crlf.id))?.content).toBe("![[c.m4a]]\r\n\r\nNew words.\r\n");
   });
 
+  test("a write-back that names no engine records 'external', not the earlier run's engine (R3-P2-08); it replaces a partial run's kept words whole (R3-P2-05)", async () => {
+    const { store, assetsRoot } = setupVault();
+    writeAudioFile(assetsRoot, "2026-12-12/e.m4a");
+    const kept = "First words.\n\n_Transcription incomplete: earlier words kept; retry to finish._";
+    const note = await store.createNote(`![[e.m4a]]\n\n${kept}`, { path: "memos/engine" });
+    const att = await store.addAttachment(note.id, "2026-12-12/e.m4a", "audio/mp4", {
+      transcribe_status: "failed", transcribe_partial: true, transcript: "First words.", transcribe_engine: "http", transcribe_partial_body: "First words.",
+    }, OWNER);
+    const res = await handleRoute(
+      authedReq(`/api/notes/${note.id}/attachments/${att.id}/transcript`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "First words. And the rest." }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const meta = ((await res.json()) as { metadata: Record<string, unknown> }).metadata;
+    expect(meta.transcribe_engine).toBe("external");
+    expect(meta.transcribe_partial_body).toBeUndefined();
+    expect((await store.getNote(note.id))?.content).toBe("![[e.m4a]]\n\nFirst words. And the rest.");
+  });
+
   test("refuses non-recordings and empty text; a shared audio file gets its own segments path; delete spares client rows", async () => {
     const { store, assetsRoot } = setupVault();
     const noteA = await store.createNote("A", { path: "memos/shared-a" });

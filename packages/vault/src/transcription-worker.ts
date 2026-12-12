@@ -82,6 +82,8 @@ import { engineSupportsDiarize, normalizeTranscriptionEngine } from "./transcrip
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 import {
   emitAttachmentTranscribedEvent,
+  markersFor,
+  partialBlock,
   removeSegmentsAttachment,
   upsertSegmentsAttachment,
 } from "./transcript-segments.ts";
@@ -100,31 +102,14 @@ import {
  *
  * Owning the failure marker here (it used to be written by Lens's now-removed
  * scribe client) means a failed upload stops reading "Transcript pending"
- * forever regardless of which client uploaded the audio.
+ * forever regardless of which client uploaded the audio. The markers are
+ * defined once, in transcript-segments.ts (`markersFor`), for this worker and
+ * the external write-back alike.
  */
-const BARE_PENDING = "_Transcript pending._";
-const BARE_UNAVAILABLE = "_Transcription unavailable._";
 
 /** Escape a literal string for safe embedding in a `RegExp`. */
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * The pending + terminal-failure markers for an attachment, honoring
- * `segment_index` (voice W2 — segmented recordings). `undefined` yields the
- * bare markers (fully backward compatible — un-segmented flows are byte-
- * unchanged). An integer ≥ 0 yields this part's markers, with the human-
- * facing part number N = segment_index + 1 (1-based, decimal):
- *   `_Transcript pending (part N)._` / `_Transcription unavailable (part N)._`
- */
-function markersFor(segmentIndex: number | undefined): { pending: string; unavailable: string } {
-  if (segmentIndex === undefined) return { pending: BARE_PENDING, unavailable: BARE_UNAVAILABLE };
-  const n = segmentIndex + 1;
-  return {
-    pending: `_Transcript pending (part ${n})._`,
-    unavailable: `_Transcription unavailable (part ${n})._`,
-  };
 }
 
 /**
@@ -238,6 +223,8 @@ interface PendingMeta {
   transcribe_partial?: boolean;
   /** Seconds of audio a partial run's words cover (T-701 C5); a retry's partial replaces them unless it covers less. */
   transcribe_partial_seconds?: number;
+  /** The words a partial run wrote into an in-body memo's body, before its "incomplete" note (R3-P2-05). */
+  transcribe_partial_body?: string;
   transcript?: string;
   transcribe_cleaned?: boolean;
   transcribe_audio_seconds?: number | null;
@@ -459,7 +446,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // attachment carries a `segment_index` (voice W2). String-search replace
     // targets the FIRST occurrence (a canonical body holds exactly one), and
     // the includes-guard below keeps a repeated terminal failure from stacking.
-    const { pending, unavailable } = markersFor(segmentIndex);
+    const { pending, unavailable, incomplete } = markersFor(segmentIndex);
     // OC-guarded (vault#435): the read-transform-write below is re-run against
     // fresh content on a conflict so a concurrent user edit isn't clobbered.
     // The transform is pure w.r.t. the note it's handed; the stub-set and
@@ -477,9 +464,10 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           // Function replacer so the search string is treated literally and the
           // (fixed) failure marker is inserted verbatim.
           body = note.content.replace(pending, () => unavailable);
-        } else if (note.content.includes(unavailable)) {
-          // Marker already present — nothing to do. Clear the stub and
-          // return without rewriting the body so we don't stack markers.
+        } else if (note.content.includes(unavailable) || note.content.includes(incomplete)) {
+          // Marker already present (or a partial run's kept words, which say
+          // they're incomplete) — nothing to do. Clear the stub and return
+          // without rewriting the body so we don't stack markers.
           body = note.content;
         } else {
           body = note.content.length > 0
@@ -498,6 +486,44 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // still carries the stub opt-in. If a racing edit cleared it, the user
       // opted out — skip rather than re-stamp the marker. The body transform
       // itself is non-destructive (surgical replace / no-op / append).
+      (note) => ((note.metadata as Record<string, unknown> | undefined)?.transcribe_stub === true),
+    );
+  }
+
+  /**
+   * A partial run on an in-body memo (R3-P2-05): put the words so far in the body, followed by the note that they
+   * stop short, in place of the marker (or of the block an earlier partial run wrote, `prior`). A retry's success
+   * replaces the whole block with the full text, so nothing is duplicated. Same stub rules as the failure marker.
+   */
+  async function applyPartialBody(
+    store: Store,
+    noteId: string,
+    segmentIndex: number | undefined,
+    words: string,
+    prior: string | undefined,
+  ): Promise<void> {
+    const { pending, unavailable, incomplete } = markersFor(segmentIndex);
+    const block = partialBlock(words, incomplete);
+    const priorBlock = prior !== undefined ? partialBlock(prior, incomplete) : undefined;
+    await applyNoteTransformWithOC(
+      store,
+      noteId,
+      "apply-partial-transcript",
+      (note) => {
+        const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+        if (noteMeta.transcribe_stub !== true) return null;
+        let body: string;
+        if (note.content.includes(block)) body = note.content;
+        else if (priorBlock !== undefined && note.content.includes(priorBlock)) body = note.content.replace(priorBlock, () => block);
+        else if (note.content.includes(pending)) body = note.content.replace(pending, () => block);
+        else if (note.content.includes(unavailable)) body = note.content.replace(unavailable, () => block);
+        // Kept words the user has since edited: leave them be.
+        else if (note.content.includes(incomplete)) body = note.content;
+        else body = note.content.length > 0 ? `${note.content}\n\n${block}` : block;
+        if (segmentIndex !== undefined) return { content: body };
+        const { transcribe_stub: _drop, ...restMeta } = noteMeta;
+        return { content: body, metadata: restMeta };
+      },
       (note) => ((note.metadata as Record<string, unknown> | undefined)?.transcribe_stub === true),
     );
   }
@@ -876,6 +902,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // last window failed. Keeps status "failed" so audio_retention=until_transcribed
     // retains the audio and the user can retry later.
     if (partial) {
+      let partialBodyWords: string | undefined;
       const errMsg = partialError ?? "transcription ended partially after window failure";
       const errCode = partialErrorCode ?? "partial_transcription";
       logger.error(`[transcribe] attachment ${attachment.id} ended partially (${errCode}):`, errMsg);
@@ -909,10 +936,14 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           );
         }
       } else {
-        // An in-body memo gets the usual failure marker; the words so far stay
-        // on the attachment (`transcript`). Writing them into the body would
-        // duplicate them when a retry replaces the marker with the full text.
-        await applyFailureMarker(store, attachment.noteId, segmentIndex);
+        // An in-body memo keeps the words so far in its body, with a note that
+        // they stop short (R3-P2-05). The block written is remembered
+        // (`transcribe_partial_body`) so a retry replaces it whole, never
+        // duplicating it. A shorter retry leaves the earlier block as it is.
+        const priorWords = typeof meta.transcribe_partial_body === "string" ? meta.transcribe_partial_body : undefined;
+        const words = keepSaved ? (priorWords ?? (meta.transcript as string)) : noteBodyText;
+        await applyPartialBody(store, attachment.noteId, segmentIndex, words, priorWords);
+        partialBodyWords = words;
       }
 
       const partialMeta: PendingMeta = {
@@ -936,6 +967,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
       };
       if (!keepSaved && partialSeconds === undefined) delete partialMeta.transcribe_partial_seconds;
+      if (partialBodyWords !== undefined) partialMeta.transcribe_partial_body = partialBodyWords;
       if (!keepSaved) {
         // These words replace the saved ones; an earlier run's timings no longer match them.
         delete partialMeta.transcript_segments;
@@ -994,8 +1026,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // (a retried success replaces the failure marker where a first-try
       // success replaced the pending one) so byte-for-byte matching today's
       // un-segmented behavior.
-      const { pending, unavailable } = markersFor(segmentIndex);
-      const successTarget = new RegExp(`${escapeRegExp(pending)}|${escapeRegExp(unavailable)}`);
+      const { pending, unavailable, incomplete } = markersFor(segmentIndex);
+      // A partial run's kept words (R3-P2-05) are replaced whole: the block first, then the bare note if the words
+      // were edited since (the note no longer holds once the full text is in).
+      const priorPartial = typeof meta.transcribe_partial_body === "string" ? partialBlock(meta.transcribe_partial_body, incomplete) : null;
+      const successTarget = new RegExp(
+        [...(priorPartial ? [priorPartial] : []), pending, unavailable, incomplete].map(escapeRegExp).join("|"),
+      );
       await applyNoteTransformWithOC(
         store,
         attachment.noteId,
@@ -1114,6 +1151,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     delete doneMeta.transcribe_progress;
     delete doneMeta.transcribe_partial;
     delete doneMeta.transcribe_partial_seconds;
+    delete doneMeta.transcribe_partial_body;
     await store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
 
     // Retention: drop the file but keep the row so the transcript stays
