@@ -104,6 +104,7 @@ import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
 import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
 import { restoreLinkScope, scopeView } from "./wikilinks.js";
+import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
 // Format constants
@@ -1874,10 +1875,15 @@ export async function exportVault(
 
   // Pathless markdown notes are named after their title (T-318 #16). The
   // reserved names are every pathed note under `_unpathed/` (not
-  // since-filtered: an unchanged one still owns its file).
-  const reservedUnpathed = (await store.queryNotes({ pathPrefix: `${UNPATHED_DIR}/`, limit: 1_000_000 }))
-    .filter((n) => !excludeNote?.(n))
-    .map((n) => ({ relPath: `${n.path}.${n.extension ?? "md"}`, id: n.id }));
+  // since-filtered: an unchanged one still owns its file). Paged so a huge
+  // `_unpathed/` folder never materializes at once (T-700 K-5).
+  const reservedUnpathed: { relPath: string; id: string }[] = [];
+  for await (const batch of walkNotesPaged(store, { pathPrefix: `${UNPATHED_DIR}/` }, undefined, EXPORT_BATCH_SIZE)) {
+    for (const n of batch) {
+      if (excludeNote?.(n)) continue;
+      reservedUnpathed.push({ relPath: `${n.path}.${n.extension ?? "md"}`, id: n.id });
+    }
+  }
   const unpathedNames = new UnpathedNames(sink.listNoteFiles?.(UNPATHED_DIR) ?? [], reservedUnpathed);
 
   // One note's files. Called for each note the walk exports, then for a

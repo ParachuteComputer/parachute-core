@@ -1451,35 +1451,34 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           if (!aggregateVisibility) {
             return await store.aggregateNotes({ ...aggFilterOpts, aggregate: aggregateSpec });
           }
-          // Tag-scoped: filter to visible notes FIRST — fetch every note the
-          // OTHER filters match (unpaginated, same `limit: 1000000` "get
-          // everything" convention `syncAllWikilinks` uses), narrow to what
-          // the injected predicate accepts, THEN aggregate over just that id
-          // set (reusing the `ids` semijoin `near` already pushes into SQL).
+          // Tag-scoped: page through matching visible notes in bounded batches
+          // (T-700 K-5 — no million-row read in memory), narrow each page on
+          // the reader's view of link predicates, and keep only surviving ids
+          // for the rollup (reusing the `ids` semijoin `near` pushes into SQL).
           // Core stays scope-unaware — it only invokes the plain closure.
-          const aggAllMatches = await store.queryNotes({ ...aggFilterOpts, limit: 1000000 });
-          // vault#581 auth review: a rollup over `has_ambiguous_links` is the
-          // same oracle as the note-level filter (a non-zero count still
-          // reveals the collision), so narrow the visible id set by the
-          // reader's own view of each row before aggregating.
-          // vault#239: the `has_broken_links` rollup is the same oracle for
-          // the same reason — re-decide brokenness on the sub-vault too.
-          const aggVisibleIds = linkOps.narrowByVisibleLinks(
-            db,
-            narrowByVisibleBrokenness(
+          // vault#581 / vault#239: rollups over `has_ambiguous_links` /
+          // `has_broken_links` are the same oracle as the note-level filter, so
+          // narrow each batch on the reader's sub-vault before collecting ids.
+          const aggVisibleIds: string[] = [];
+          for await (const batch of noteOps.walkNotesPaged(store, aggFilterOpts, aggregateVisibility)) {
+            const narrowed = linkOps.narrowByVisibleLinks(
               db,
-              narrowByVisibleAmbiguity(
+              narrowByVisibleBrokenness(
                 db,
-                aggAllMatches.filter(aggregateVisibility),
-                requestedHasAmbiguous,
+                narrowByVisibleAmbiguity(
+                  db,
+                  batch,
+                  requestedHasAmbiguous,
+                  ambiguityVisible,
+                ),
+                requestedHasBroken,
                 ambiguityVisible,
               ),
-              requestedHasBroken,
+              requestedHasLinks,
               ambiguityVisible,
-            ),
-            requestedHasLinks,
-            ambiguityVisible,
-          ).map((n) => n.id);
+            );
+            for (const n of narrowed) aggVisibleIds.push(n.id);
+          }
           // Always run the rollup, even on an empty visible set: ungrouped
           // count (vault#626) must return `[{group:null,value:0}]`, not `[]`.
           return await store.aggregateNotes({ ids: aggVisibleIds, aggregate: aggregateSpec });

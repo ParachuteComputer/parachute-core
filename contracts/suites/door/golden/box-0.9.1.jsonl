@@ -160,6 +160,9 @@
 {"key":"links/find-path.shape","value":{"edges":[{"relationship":"string","source":"string","sourcePath":"string","target":"string","targetPath":"string"}],"nodes":[{"id":"string","path":"string"}],"path":["string"],"relationships":["string"]}}
 {"key":"links/link.shape","value":{"in":[],"out":[{"count":"number","items":[{"id":"string","path":"string"}],"relationship":"string","via":"string"}]}}
 {"key":"links/unresolved.warning","value":[{"code":"string","message":"string","relationship":"string","target":"string"}]}
+{"key":"list-limit/mcp.clamped","value":{"clamped":{"limit":1000,"mentionsCursor":true,"requested":1000000},"count":1000,"warnings":["limit_clamped","truncated"]}}
+{"key":"list-limit/rest.clamped","value":{"clamped":{"limit":1000,"mentionsCursor":true,"requested":1000000},"count":1000,"status":200,"warnings":["limit_clamped","truncated"]}}
+{"key":"list-limit/rest.cursor-walk","value":{"duplicates":0,"endCursorStable":true,"endEmpty":true,"missing":0,"pageSizes":[1000,1000,500],"total":2500}}
 {"key":"mcp/admin.capabilities","value":["resources","tools"]}
 {"key":"mcp/admin.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/admin.server.name","value":"parachute-vault/<v>"}
