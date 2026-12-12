@@ -27,6 +27,16 @@ export type TranscriptionEngineName = (typeof TRANSCRIPTION_ENGINES)[number];
 export const TRANSCRIPTION_PROVIDERS = TRANSCRIPTION_ENGINES;
 export type TranscriptionProviderName = TranscriptionEngineName;
 
+/**
+ * Engines that take a long recording whole, without the client slicing it (T-701 C5): `local` cuts it into
+ * windows on the server, `http` sends the whole file with a timeout scaled to its length. The one source for the
+ * `long_audio` flag on `GET /api/vault` and on the transcription snapshot.
+ */
+export function engineSupportsLongAudio(engine: string): boolean {
+  const name = normalizeTranscriptionEngine(engine);
+  return name === "local" || name === "http";
+}
+
 /** Legacy provider names accepted for one release and normalized to canonical engine names. */
 export const LEGACY_ENGINE_ALIASES: Readonly<Record<string, TranscriptionEngineName>> = {
   "whisper-cpp": "local",

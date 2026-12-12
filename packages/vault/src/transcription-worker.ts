@@ -53,7 +53,7 @@
  */
 
 import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
 import type { SkillAuthority } from "../core/src/skills.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
@@ -220,6 +220,8 @@ interface PendingMeta {
   transcribe_requested_at?: string;
   transcribe_error?: string;
   transcribe_error_code?: string;
+  transcribe_progress?: { done: number; of: number };
+  transcribe_partial?: boolean;
   transcript?: string;
   transcribe_cleaned?: boolean;
   transcribe_audio_seconds?: number | null;
@@ -495,6 +497,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     errMsg: string,
     errorCode: string | undefined,
     durationMs: number | undefined,
+    partialText?: string,
   ): Promise<void> {
     try {
       await upsertTranscriptNote(store, {
@@ -502,6 +505,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         attachmentId: attachment.id,
         attachmentNoteId: attachment.noteId,
         status: "failed",
+        // A retry of a partial run that fails keeps the words the earlier run saved.
+        ...(partialText ? { text: partialText } : {}),
         error: errorCode ? `${errorCode}: ${errMsg}` : errMsg,
         durationMs,
       });
@@ -596,15 +601,16 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       durationMs: number;
       audioSeconds: number | null;
       model: string | null;
+      partial?: boolean;
+      partialError?: string;
+      partialErrorCode?: string;
     };
     try {
-      // Read the audio + call the provider inside this try so a read failure
-      // (a race deleting the file between existsSync and read) is handled the
-      // same way as a transcription failure — as a retriable error — exactly
-      // as the former `callScribe` (which read the file internally) did. The
-      // worker owns the wall-clock timing (`durationMs`); the provider owns
-      // only the audio→text step.
-      const audio = readFileSync(filePath);
+      // Pass the stored audio file path directly to the provider (T-701 C5) so
+      // multi-hour recordings are never buffered twice in RAM (ffmpeg reads
+      // from disk; HTTP streams via `Bun.file`). Any race deleting the file
+      // between existsSync and provider open is handled as a retriable error.
+      // The worker owns wall-clock timing (`durationMs`) and metadata updates.
       const startedAt = Date.now();
       // Uploads record the length as `duration_ms` (routes.ts attachment metadata); it scales the http timeout.
       const durationMs = meta.duration_ms;
@@ -614,11 +620,30 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           : undefined;
       const result = await runInTranscriptionScope(scope, () =>
         provider.transcribe({
-          audio,
+          audioPath: filePath,
           filename: attachment.path.split("/").pop() ?? "audio",
           mimeType: attachment.mimeType,
           context,
           ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
+          onProgress: async (progress) => {
+            if (stopped) return;
+            try {
+              const latest = await store.getAttachment(attachment.id);
+              const latestMeta: PendingMeta = {
+                ...((latest?.metadata as PendingMeta | undefined) ?? meta),
+              };
+              if (latestMeta.transcribe_status !== "pending") return;
+              latestMeta.transcribe_progress = { done: progress.done, of: progress.of };
+              await store.setAttachmentMetadata(attachment.id, latestMeta, {
+                skillAuthority: attSkillAuthority,
+              });
+            } catch (err) {
+              logger.error(
+                `[transcribe] failed to persist progress for attachment ${attachment.id}:`,
+                err,
+              );
+            }
+          },
         }),
       );
       const rawAudioSeconds = result.audioSeconds ?? result.duration;
@@ -632,6 +657,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         durationMs: Date.now() - startedAt,
         audioSeconds,
         model: reportedModel,
+        ...(result.partial
+          ? {
+              partial: true,
+              partialError: result.partialError,
+              partialErrorCode: result.partialErrorCode,
+            }
+          : {}),
       };
     } catch (err) {
       // Stopped while the provider worked (its subprocess killed by stop()): write nothing, the attachment stays
@@ -656,16 +688,24 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         } else {
           logger.error(`[transcribe] giving up on attachment ${attachment.id} after ${nextAttempts} attempts:`, errMsg);
         }
-        const failedMeta = {
+        const failedMeta: PendingMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
           transcribe_error_code: errorCode,
         };
+        delete failedMeta.transcribe_progress;
         await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
-          await writeFailureTranscriptNote(store, attachment, errMsg, apiErr?.code, undefined);
+          await writeFailureTranscriptNote(
+            store,
+            attachment,
+            errMsg,
+            apiErr?.code,
+            undefined,
+            meta.transcribe_partial === true && typeof meta.transcript === "string" ? meta.transcript : undefined,
+          );
         } else {
           await applyFailureMarker(store, attachment.noteId, segmentIndex);
         }
@@ -681,19 +721,29 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       const backoffMs = 30_000 * Math.pow(4, nextAttempts - 1);
       const backoffUntil = new Date(Date.now() + backoffMs).toISOString();
       logger.error(`[transcribe] attachment ${attachment.id} attempt ${nextAttempts} failed; retrying at ${backoffUntil}:`, errMsg);
-      await store.setAttachmentMetadata(attachment.id, {
+      const retryMeta: PendingMeta = {
         ...meta,
         transcribe_status: "pending",
         transcribe_attempts: nextAttempts,
         transcribe_backoff_until: backoffUntil,
         transcribe_error: errMsg,
         transcribe_error_code: errorCode,
-      }, { skillAuthority: attSkillAuthority });
+      };
+      delete retryMeta.transcribe_progress;
+      await store.setAttachmentMetadata(attachment.id, retryMeta, { skillAuthority: attSkillAuthority });
       return;
     }
 
     if (stopped) return; // as above: no write after stop()
-    const { text: rawTranscript, durationMs, audioSeconds, model: modelId } = scribeResult;
+    const {
+      text: rawTranscript,
+      durationMs,
+      audioSeconds,
+      model: modelId,
+      partial,
+      partialError,
+      partialErrorCode,
+    } = scribeResult;
 
     // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
     // Cleaned text is verified by the deterministic faithfulness guard and
@@ -711,6 +761,63 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     const noteBodyText = cleanupOutcome.text;
     const transcribeCleaned = cleanupOutcome.cleaned;
     const transcribeEngine = normalizeTranscriptionEngine(provider.name) ?? provider.name;
+
+    // Partial transcription (T-701 C5): a later window failed all retry attempts
+    // after earlier windows succeeded. End the job cleanly while preserving the
+    // words transcribed so far — never discard an hour of words because the
+    // last window failed. Keeps status "failed" so audio_retention=until_transcribed
+    // retains the audio and the user can retry later.
+    if (partial) {
+      const errMsg = partialError ?? "transcription ended partially after window failure";
+      const errCode = partialErrorCode ?? "partial_transcription";
+      logger.error(`[transcribe] attachment ${attachment.id} ended partially (${errCode}):`, errMsg);
+
+      if (isAutoOrigin) {
+        try {
+          await upsertTranscriptNote(store, {
+            attachmentPath: attachment.path,
+            attachmentId: attachment.id,
+            attachmentNoteId: attachment.noteId,
+            status: "failed",
+            text: noteBodyText,
+            error: `${errCode}: ${errMsg}`,
+            durationMs,
+          });
+        } catch (err) {
+          logger.error(
+            `[transcribe] failed to write partial transcript note for attachment ${attachment.id}:`,
+            err,
+          );
+        }
+      } else {
+        // An in-body memo gets the usual failure marker; the words so far stay
+        // on the attachment (`transcript`). Writing them into the body would
+        // duplicate them when a retry replaces the marker with the full text.
+        await applyFailureMarker(store, attachment.noteId, segmentIndex);
+      }
+
+      const partialMeta: PendingMeta = {
+        ...meta,
+        transcribe_status: "failed",
+        transcribe_partial: true,
+        transcribe_attempts: attempts + 1,
+        transcribe_duration_ms: durationMs,
+        transcribe_audio_seconds: audioSeconds,
+        transcribe_engine: transcribeEngine,
+        transcribe_model: modelId,
+        transcribe_cleaned: transcribeCleaned,
+        transcript: rawTranscript,
+        transcribe_error: errMsg,
+        transcribe_error_code: errCode,
+      };
+      delete partialMeta.transcribe_backoff_until;
+      delete partialMeta.transcribe_progress;
+      await store.setAttachmentMetadata(attachment.id, partialMeta, { skillAuthority: attSkillAuthority });
+      if (retentionFor(vault) === "never") {
+        await releaseRetainedAudio(store, attachment, partialMeta, attSkillAuthority, assetsRoot, logger);
+      }
+      return;
+    }
 
     // Auto-origin success: materialize the transcript note (vault#353). The
     // note's path is `<attachment-path>.transcript.md`, its frontmatter links
@@ -806,6 +913,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
+    delete doneMeta.transcribe_progress;
+    delete doneMeta.transcribe_partial;
     await store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
 
     // Retention: drop the file but keep the row so the transcript stays

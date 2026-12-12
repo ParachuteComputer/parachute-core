@@ -62,6 +62,7 @@ import {
 } from "./transcription/resolve-binary.ts";
 import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
 import {
+  engineSupportsLongAudio,
   isRemovedTranscriptionProvider,
   normalizeTranscriptionEngine,
   resolveTranscriptionEngine,
@@ -123,6 +124,12 @@ export interface TranscriptionSnapshot {
   reason: string | null;
   /** The exact command that fixes a not-ready state; `null` when ready. */
   fix_command: string | null;
+  /**
+   * True when the active engine is ready and supports long recordings without
+   * client slicing (`local` with server windowing or `http` with scaled
+   * timeouts); `false` when `off`, unavailable, or `engine_broken`.
+   */
+  long_audio: boolean;
 }
 
 function toOption(
@@ -331,6 +338,7 @@ export function buildTranscriptionSnapshot(
     restart_required,
     reason,
     fix_command: fix,
+    long_audio: ready && engineSupportsLongAudio(provider),
   };
 }
 

@@ -640,6 +640,8 @@ async function handleRetryTranscription(
   delete attMeta.transcribe_error;
   delete attMeta.transcribe_error_code;
   delete attMeta.transcribe_attempts;
+  delete attMeta.transcribe_progress;
+  // `transcribe_partial` and `transcript` stay until the retry succeeds, so a failed retry keeps the words so far.
   await store.setAttachmentMetadata(attachment.id, attMeta, { skillAuthority });
 
   // Kick the worker for an event-driven re-run (no 30s sweep wait). The
@@ -746,6 +748,8 @@ async function handleRetryLegacyInBody(
   delete attMeta.transcribe_error;
   delete attMeta.transcribe_error_code;
   delete attMeta.transcribe_attempts;
+  delete attMeta.transcribe_progress;
+  // `transcribe_partial` and `transcript` stay until the retry succeeds, so a failed retry keeps the words so far.
   await store.setAttachmentMetadata(failed.id, attMeta, { skillAuthority });
 
   // Re-arm the stub on the note. The worker's legacy success path gates on

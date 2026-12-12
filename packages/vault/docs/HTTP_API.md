@@ -2187,7 +2187,9 @@ transcript_error: <cause — failed only>
 On success the transcript text is the note body. On failure (no engine
 configured, upstream down, timeout) the same note is written with
 `transcript_status: failed`, empty body, and the cause in
-`transcript_error`. The original audio attachment is never deleted by this
+`transcript_error`. A long recording that fails part-way keeps the words
+transcribed so far in the body, with `transcribe_partial: true` on the
+attachment; a later retry that fails keeps them too. The original audio attachment is never deleted by this
 path — operators can retry via `/retry-transcription` below.
 
 Across both paths, `attachment.metadata.transcribe_status` becomes `"done"`

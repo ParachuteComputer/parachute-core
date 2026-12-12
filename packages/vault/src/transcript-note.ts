@@ -122,7 +122,7 @@ export function buildTranscriptNote(input: TranscriptNoteInput): {
   if (input.status === "failed") {
     metadata.transcript_error = input.error ?? "unknown error";
   }
-  const body = input.status === "complete" ? (input.text ?? "") : "";
+  const body = input.text ?? "";
   return {
     path: transcriptPathFor(input.attachmentPath),
     content: body,

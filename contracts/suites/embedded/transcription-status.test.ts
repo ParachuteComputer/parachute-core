@@ -6,9 +6,21 @@
 //   - the box's /health carries the live engine state;
 //   - `transcription status` finds the running box from run/ready.json and reports its state, naming it;
 //   - with the box stopped it falls back to the files on disk, and says nothing about a live server.
+// T-701 C5: the vault's info says whether the box takes a long recording whole (`transcription.long_audio`), so a
+// client knows it need not slice: absent while transcription is off or unavailable, true with an `http` engine
+// configured (the engine's URL is a closed local port; nothing is transcribed, so nothing calls it).
 import { describe, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { cli, newHome, safeFetch } from "../candidate-lib.ts";
-import { embeddedHome, must, tail } from "./_lib.ts";
+import { embeddedHome, mint, must, ports, tail } from "./_lib.ts";
+
+async function vaultInfo(home: string, origin: string, vault: string, env?: Record<string, string>): Promise<any> {
+  const { token } = await mint(home, `vault:${vault}:read`, [], env);
+  const r = await safeFetch(`${origin}/vault/${vault}/api/vault`, { headers: { authorization: `Bearer ${token}` } });
+  const text = await r.text();
+  must(r.status === 200, `GET /api/vault answered ${r.status}: ${text.slice(0, 300)}`);
+  return JSON.parse(text);
+}
 
 describe("embedded/transcription-status", () => {
   test("transcription status reports the running box's live engine state, and the files on disk once it stops", async () => {
@@ -34,5 +46,33 @@ describe("embedded/transcription-status", () => {
     must(after.code === 0, `transcription status (stopped) exited ${after.code}: ${tail(after.stderr || after.stdout)}`);
     expect(after.stdout, after.stdout).toContain("Transcription:");
     expect(after.stdout, after.stdout).not.toContain("live server:");
+  }, 120_000);
+
+  test("the vault's info says long_audio only when an engine that takes long recordings is ready", async () => {
+    const home = newHome("txlong-off");
+    const vault = `tl${randomBytes(3).toString("hex")}`;
+    const e = await embeddedHome(home, { vault });
+    try {
+      const info = await vaultInfo(home, e.vault, vault);
+      expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({ enabled: false });
+    } finally {
+      await e.stop();
+    }
+
+    const [closed] = await ports(1);
+    const env = { TRANSCRIPTION_ENGINE: "http", TRANSCRIPTION_URL: `http://127.0.0.1:${closed}` };
+    const home2 = newHome("txlong-http");
+    const vault2 = `th${randomBytes(3).toString("hex")}`;
+    const e2 = await embeddedHome(home2, { vault: vault2, env });
+    try {
+      const info = await vaultInfo(home2, e2.vault, vault2, env);
+      expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({
+        enabled: true,
+        provider: "http",
+        long_audio: true,
+      });
+    } finally {
+      await e2.stop();
+    }
   }, 120_000);
 });

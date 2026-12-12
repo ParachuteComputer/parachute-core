@@ -476,6 +476,12 @@ at 60 min). On success the worker records the unified attachment metadata contra
 network errors with exponential backoff up to three attempts before flipping `transcribe_status` to `"failed"`
 with `transcribe_error` and `transcribe_error_code`; 4xx responses are treated as terminal.
 
+The `local` engine transcribes a recording longer than 10 minutes in windows cut at a pause, one at a time; while it
+runs, the attachment carries `transcribe_progress: { done, of }`. A window that keeps failing ends the job `failed`
+with `transcribe_partial: true` and the words so far in `transcript` (and in the transcript note's body); a retry
+keeps them until it succeeds. `GET /api/vault` reports `transcription.long_audio: true` when the ready engine takes
+a long recording whole (`local` or `http`), so a client need not slice it.
+
 Per-vault `audio_retention` controls what happens to the audio file on disk once the worker reaches a terminal state. It's readable and mutable at runtime via `GET` / `PATCH /api/vault` (under `config.audio_retention`), or by hand-editing `vault.yaml`.
 
 - `keep` (default) — leave the file on disk indefinitely.
