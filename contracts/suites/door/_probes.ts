@@ -24,6 +24,7 @@ const PROBE_REDIRECT = "https://probe-app.example/oauth/callback";
 
 export const PROBE_IDS = [
   "account-door-account-credential",
+  "account-door-admin",
   "account-door-key",
   "account-manage-types",
   "add-attachment",
@@ -42,6 +43,8 @@ export interface ProbeContext {
   accountBearer: () => Promise<string>;
   vaultAdminToken: () => Promise<string | null>;
   multiVaultWriteTools: () => Promise<string[] | null>;
+  /** The `oauth-approval` answer, asked once per run. */
+  oauthApproval: () => Promise<boolean>;
 }
 
 /** Resolve file-backed remote credentials into a shallow copy without mutating the door object written to disk. */
@@ -139,6 +142,63 @@ async function nip98ListTools(url: string, secretKey: string): Promise<string[] 
   return json.result.tools.map((t: { name: string }) => t.name);
 }
 
+/** Register a throwaway public client at the door's registration endpoint: its client_id, or null if refused. */
+async function registerProbeClient(as: { registration_endpoint: string }): Promise<string | null> {
+  const reg = await safeFetch(as.registration_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: `Door probe ${randomBytes(3).toString("hex")}`,
+      redirect_uris: [PROBE_REDIRECT],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    }),
+  });
+  if (reg.status !== 200 && reg.status !== 201) {
+    refusedOrThrow("POST to the registration endpoint", reg.status);
+    return null;
+  }
+  const regBody: any = await reg.json();
+  if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+  return regBody.client_id;
+}
+
+/** Exchange a probe's code and revoke what it gave; a grant it can't take back fails the probe, loudly. */
+async function revokeProbeGrant(as: { token_endpoint?: string; revocation_endpoint?: string }, clientId: string, code: string, verifier: string, resource: string): Promise<void> {
+  const left = `probe: the door approved the whole account for probe client ${clientId}`;
+  if (typeof as.token_endpoint !== "string") throw new Error(`${left} and names no token endpoint to take it back; revoke that app by hand`);
+  const tok = await safeFetch(as.token_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: clientId, redirect_uri: PROBE_REDIRECT, code_verifier: verifier, resource }),
+  });
+  const j: any = await tok.json().catch(() => ({}));
+  if (!tok.ok || (typeof j.access_token !== "string" && typeof j.refresh_token !== "string")) {
+    throw new Error(`${left}, and exchanging its code gave ${tok.status}; revoke that app by hand`);
+  }
+  if (typeof as.revocation_endpoint !== "string") throw new Error(`${left} and names no revocation endpoint; revoke that app by hand`);
+  // Try every token, then say what didn't go.
+  const failed: string[] = [];
+  for (const [token, hint] of [[j?.refresh_token, "refresh_token"], [j?.access_token, "access_token"]] as const) {
+    if (typeof token !== "string") continue;
+    try {
+      const r = await safeFetch(as.revocation_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token, token_type_hint: hint, client_id: clientId }),
+      });
+      await r.arrayBuffer().catch(() => {});
+      if (!r.ok) failed.push(`${hint}: ${r.status}`);
+    } catch (e) {
+      // the harness's own guard, not the door: say so, and still say what is left to revoke
+      if ((e as Error).message.startsWith("refused:")) throw new Error(`${left}; the harness refused its revocation endpoint (${(e as Error).message}); revoke that app by hand`);
+      failed.push(`${hint}: ${(e as Error).message}`);
+    }
+  }
+  if (failed.length) throw new Error(`${left}, and revoking it failed (${failed.join("; ")}); revoke that app by hand`);
+}
+
 async function revokeProbeKey(d: Door, accountBearer: string, name: string): Promise<void> {
   await safeFetch(`${d.issuer}/account/keys/${enc(name)}`, {
     method: "DELETE",
@@ -206,7 +266,12 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     return !!tools?.includes("invite-to-vault");
   },
 
-  /** `POST /account/vaults/<v>/invites` is a route (not 404). */
+  /**
+   * `POST /account/vaults/<v>/invites` is a route (not 404), and `POST /account/invites/join` mails the invited address
+   * its code: asked with a made-up invite code, it answers that there is no such invite, not `409 no_mail`. A door that
+   * sends no mail (a personal door) serves the invite route too, to pass an invite on as a link and a code, but
+   * shares nothing by email.
+   */
   "share-by-email": async (ctx) => {
     const r = await safeFetch(`${ctx.door.issuer}/account/vaults/${enc(ctx.door.vault)}/invites`, {
       method: "POST",
@@ -216,9 +281,24 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     await r.arrayBuffer().catch(() => {});
     // Served: it takes the request, or refuses the empty body as invalid. A 401/403 is a door refusing the route
     // (a personal door before its gate), a 404/405/501 a door without it.
-    if (r.ok || r.status === 400 || r.status === 422) return true;
-    refusedOrThrow(`POST /account/vaults/${ctx.door.vault}/invites`, r.status);
-    return false;
+    if (!(r.ok || r.status === 400 || r.status === 422)) {
+      refusedOrThrow(`POST /account/vaults/${ctx.door.vault}/invites`, r.status);
+      return false;
+    }
+    const j = await safeFetch(`${ctx.door.issuer}/account/invites/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: `probe-${randomBytes(16).toString("hex")}` }),
+    });
+    const body: any = await j.json().catch(() => ({}));
+    if (j.status === 409 && body?.error === "no_mail") return false;
+    // The route is there and would mail a real invite's address: it refuses the made-up code as no invite.
+    if (j.status === 404 && body?.error === "no_invite") return true;
+    // No join route at all (a 404/405/501 that says nothing of invites): invites are not mailed here. One that names an
+    // invite some other way is an answer this probe can't read, and fails the run below.
+    if ((j.status === 404 || j.status === 405 || j.status === 501) && !/invite/i.test(String(body?.error ?? ""))) return false;
+    // Any other answer says neither: no clear answer fails the run.
+    throw new Error(`probe: POST /account/invites/join with a made-up code gave ${j.status} ${JSON.stringify(body).slice(0, 200)}`);
   },
 
   /** `GET /account/pubkeys` with the account credential is a route. */
@@ -232,6 +312,81 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     return false;
   },
 
+  /**
+   * The owner can hold an admin session on the account door, by the way `accountSession({levels: {<v>: "admin"}})`
+   * opens one: on a cloud-style door with OAuth approval, the consent screen approves the level-less `account:vaults`
+   * grant (the whole account) and sends the app back with a code; elsewhere, the plain account credential opens
+   * `door.accountMcp` and lists `create-vault`. A cloud-style door refuses that grant (400) so no third-party app gains
+   * account-wide admin over OAuth; a key-only door has no consent screen and its account credential doesn't open the
+   * account door. A box is asked by its account credential (its consent form isn't posted here); its admin contracts
+   * still run over OAuth, so a box that stops approving the whole account fails them.
+   */
+  "account-door-admin": async (ctx) => {
+    const d = ctx.door;
+    if (d.kind === "box" || !(await ctx.oauthApproval())) {
+      const tools = await mcpListTools(d.accountMcp, await ctx.accountBearer());
+      return !!tools?.includes("create-vault");
+    }
+    if (d.signIn.how !== "cookie") return false;
+    const disc = await safeFetch(`${d.issuer}/.well-known/oauth-authorization-server`);
+    if (!disc.ok) {
+      refusedOrThrow("GET /.well-known/oauth-authorization-server", disc.status);
+      return false;
+    }
+    const as: any = await disc.json();
+    // The door has OAuth approval (asked above): from here, anything but a clear refusal or a code is no answer.
+    if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") {
+      throw new Error("probe: the door approves apps but its discovery names no authorization or registration endpoint");
+    }
+    const clientId = await registerProbeClient(as);
+    if (!clientId) throw new Error("probe: the door approves apps but refused to register one");
+    const verifier = randomBytes(32).toString("base64url");
+    const params = {
+      client_id: clientId,
+      redirect_uri: PROBE_REDIRECT,
+      response_type: "code",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      scope: "account:vaults",
+      state: randomBytes(6).toString("hex"),
+      resource: d.accountMcp,
+    };
+    // As _connect.ts approve() does it on a cloud-style door: the consent page first, then the form with no per-vault
+    // levels, so the whole account.
+    const first = await safeFetch(`${as.authorization_endpoint}?${new URLSearchParams(params)}`, { headers: { cookie: d.signIn.cookie } });
+    let loc = first.status >= 300 && first.status < 400 ? (first.headers.get("location") ?? "") : "";
+    await first.arrayBuffer().catch(() => {});
+    if (!loc) {
+      if (first.status !== 200) {
+        refusedOrThrow("GET the account door's consent page", first.status);
+        return false;
+      }
+      const consent = await safeFetch(as.authorization_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: d.issuer, cookie: d.signIn.cookie },
+        body: new URLSearchParams({ ...params, __action: "consent", __csrf: d.signIn.csrf, decision: "approve" }),
+      });
+      const body = await consent.text();
+      const bridged = body.match(/location\.replace\((.*)\);<\/script>/)?.[1];
+      loc = consent.headers.get("location") ?? (bridged ? (JSON.parse(bridged) as string) : "");
+      if (!loc) {
+        // Cloud refuses the whole-account grant with 400.
+        refusedOrThrow("POST the account door's consent for the whole account", consent.status);
+        return false;
+      }
+    }
+    const back = new URL(loc, as.authorization_endpoint);
+    if (`${back.origin}${back.pathname}` !== PROBE_REDIRECT) throw new Error(`probe: the account door's consent went to ${back.origin}${back.pathname}, not back to the app`);
+    const error = back.searchParams.get("error");
+    if (error === "access_denied" || error === "invalid_scope") return false;
+    if (error) throw new Error(`probe: the account door's consent sent the app back with error=${error}`);
+    const code = back.searchParams.get("code");
+    if (!code) throw new Error("probe: the account door's consent sent the app back with neither a code nor an error");
+    // Approved: take the grant back, so a probe leaves no app holding the whole account.
+    await revokeProbeGrant(as, clientId, code, verifier, d.accountMcp);
+    return true;
+  },
+
   /** Discovery names an authorization endpoint and the consent page renders for a signed-in browser session. */
   "oauth-approval": async (ctx) => {
     const d = ctx.door;
@@ -243,26 +398,11 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     }
     const as: any = await disc.json();
     if (typeof as.authorization_endpoint !== "string" || typeof as.registration_endpoint !== "string") return false;
-    const reg = await safeFetch(as.registration_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        client_name: `Door probe ${randomBytes(3).toString("hex")}`,
-        redirect_uris: [PROBE_REDIRECT],
-        token_endpoint_auth_method: "none",
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-      }),
-    });
-    if (reg.status !== 200 && reg.status !== 201) {
-      refusedOrThrow("POST to the registration endpoint", reg.status);
-      return false;
-    }
-    const regBody: any = await reg.json();
-    if (typeof regBody.client_id !== "string") throw new Error(`probe: registration gave no client_id: ${JSON.stringify(regBody).slice(0, 200)}`);
+    const clientId = await registerProbeClient(as);
+    if (!clientId) return false;
     const verifier = randomBytes(32).toString("base64url");
     const params = new URLSearchParams({
-      client_id: regBody.client_id,
+      client_id: clientId,
       redirect_uri: PROBE_REDIRECT,
       response_type: "code",
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
@@ -300,11 +440,13 @@ export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
   let accountPromise: Promise<string> | null = null;
   let adminPromise: Promise<string | null> | null = null;
   let mvToolsPromise: Promise<string[] | null> | null = null;
+  let oauthPromise: Promise<boolean> | null = null;
 
   const ctx: ProbeContext = {
     door: d,
     accountBearer: () => (accountPromise ??= fetchAccountBearer(d)),
     vaultAdminToken: () => (adminPromise ??= ctx.accountBearer().then((b) => fetchVaultAdminToken(d, b))),
+    oauthApproval: () => (oauthPromise ??= Promise.resolve(PROBES["oauth-approval"](ctx))),
     multiVaultWriteTools: () =>
       (mvToolsPromise ??= (async () => {
         const bearer = await ctx.accountBearer();
@@ -329,7 +471,7 @@ export async function probeDoor(door: Door): Promise<Record<ProbeId, boolean>> {
 
   const out = {} as Record<ProbeId, boolean>;
   for (const id of PROBE_IDS) {
-    out[id] = await PROBES[id](ctx);
+    out[id] = id === "oauth-approval" ? await ctx.oauthApproval() : await PROBES[id](ctx);
   }
   return out;
 }

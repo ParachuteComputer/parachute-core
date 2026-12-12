@@ -111,7 +111,8 @@ describe.skipIf(!is091)("the account door over MCP", () => {
         const tools = await s.tools();
         const coreTools = tools.filter((t) => !SHARING_TOOLS.has(t.name));
         expect(coreTools.length).toBeGreaterThan(0);
-        fp(`account-door/tools.${level}`, coreTools.map((t) => t.name));
+        // add-attachment is recorded on its own below (deliberate.json `account-door-add-attachment`)
+        fp(`account-door/tools.${level}`, coreTools.map((t) => t.name).filter((n) => n !== "add-attachment"));
         for (const t of coreTools) {
           fp(`account-door/${level}.tool.${t.name}.present`, true);
           fp(`account-door/${level}.tool.${t.name}.schema`, sha(t.inputSchema));
@@ -131,7 +132,7 @@ describe.skipIf(!is091)("the account door over MCP", () => {
     });
   }
 
-  test.skipIf(lacks("oauth-approval") && lacks("account-door-account-credential"))("an admin session fingerprints the account door's tools, schemas, words and brief", async () => {
+  test.skipIf(lacks("account-door-admin"))("an admin session fingerprints the account door's tools, schemas, words and brief", async () => {
     const s = await accountSession({ levels: { [d.vault]: "admin" } });
     try {
       const tools = await s.tools();

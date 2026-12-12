@@ -155,7 +155,9 @@ describe.skipIf(!is091)("tools say what they do", () => {
       await s.close();
     }
 
-    if (!lacks("oauth-approval")) {
+    // An admin session on the account door: a box's owner holds one; a cloud-style door gives no app the whole account
+    // (deliberate.json `account-door-admin`).
+    if (!lacks("account-door-admin")) {
       const admin = await accountSession({ levels: { [d.vault]: "admin" } });
       try {
         const tools = (await admin.tools()) as Tool[];

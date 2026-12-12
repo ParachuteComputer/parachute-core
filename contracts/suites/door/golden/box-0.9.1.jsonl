@@ -288,6 +288,7 @@
 {"key":"grow/refusal.rest-description-replace","value":{"error":"Forbidden","hint":null,"keys":["error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}
 {"key":"grow/reply.fields-declared","value":{"keys":["code","fields","message","type"]}}
 {"key":"has/account-door-account-credential","value":true}
+{"key":"has/account-door-admin","value":true}
 {"key":"has/account-door-key","value":true}
 {"key":"has/account-manage-types","value":true}
 {"key":"has/add-attachment","value":true}
@@ -604,6 +605,8 @@
 {"key":"mcp/write.tool.vault-info.words","value":"c54c645e22aebb49"}
 {"key":"multivault/consent.scope","value":["account:self:vaults:<A>:read","account:self:vaults:<B>:write"]}
 {"key":"multivault/key.mint.keys","value":["created_at","expires_at","last_used_at","name","revoked_at","scopes","status","token","vaults"]}
+{"key":"multivault/key.scope","value":["account:self:vaults:<A>:read","account:self:vaults:<B>:write"]}
+{"key":"multivault/old-name.call","value":"reaches the vault"}
 {"key":"multivault/query.fan-out.keys","value":["results","vaults_queried"]}
 {"key":"multivault/refusals","value":[400,404,400]}
 {"key":"multivault/write-stamp.via","value":{"created":"key:<name>","revision":"key:<name>"}}

@@ -67,9 +67,7 @@ describe.skipIf(!is091 || lacks("account-door-key"))("several vaults: what an AI
         fp("several/list.row", shape({ level: row(main).level, main: row(main).main, shared: row(main).shared, for: row(main).for }));
 
         // create-vault says the rule before anything else (a connection that may create sees it; this key may not)
-        const owner = !lacks("oauth-approval") || !lacks("account-door-account-credential")
-          ? await accountSession({ levels: { [main]: "admin" } }).catch(() => null)
-          : null;
+        const owner = !lacks("account-door-admin") ? await accountSession({ levels: { [main]: "admin" } }) : null;
         if (owner) {
           try {
             const create = (await owner.tools()).find((t) => t.name === "create-vault");

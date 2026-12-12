@@ -256,6 +256,7 @@ export interface AccountSession {
  *   without OAuth approval, a multi-vault key (`POST /account/keys {vaults}`).
  * - admin (any level is `admin`): the level-less OAuth `account:vaults` grant, the owner's whole account; on a door
  *   without OAuth approval, the plain account credential if it opens the account door.
+ *   Ask for one only where `!lacks("account-door-admin")`: a cloud-style door refuses the whole-account grant.
  * `close()` closes the client and revokes what it made (the OAuth grant or the key).
  */
 export async function accountSession(opts: { levels?: Record<string, Level> } = {}): Promise<AccountSession> {

@@ -145,7 +145,14 @@ describe("deliberate.json schema validation and review_by expiry", () => {
     expect(ids.has("add-attachment")).toBe(false);
     expect(ids.has("account-manage-types")).toBe(false);
     expect(ids.has("multi-vault-door")).toBe(false);
-    expect(entries.find((e) => e.id === "account-door-key")?.status).toBe("drift");
+    // Gone once every door took the multi-vault key (T-700 pass 2); the admin session is its own entry.
+    expect(ids.has("account-door-key")).toBe(false);
+    const admin = entries.find((e) => e.id === "account-door-admin");
+    expect(admin?.status).toBe("deliberate");
+    expect(admin?.lacks).toEqual(["cloud", "personal"]);
+    // oauth-approval excuses only what needs the consent screen: the account door's own facts run with a key.
+    const oauth = entries.find((e) => e.id === "oauth-approval")!;
+    for (const k of ["account-door/admin.*", "account-door/read.*", "account-door/write.*", "annotations/account.*", "refusals/account.*"]) expect(oauth.keys).not.toContain(k);
     expect(entries.find((e) => e.id === "account-door-account-credential")?.status).toBe("deliberate");
     expect(entries.find((e) => e.id === "account-door-account-credential")?.keys).toEqual([
       "has/account-door-account-credential",

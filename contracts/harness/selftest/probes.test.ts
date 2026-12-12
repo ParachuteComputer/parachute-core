@@ -21,6 +21,12 @@ interface FakeFeatures {
   shareByEmail: boolean;
   signInKeysOnAccountDoor: boolean;
   oauthConsent: boolean;
+  /** The account credential's session lists the account tools (`create-vault`): an admin session on the account door. */
+  accountAdminTools: boolean;
+  /** The consent screen approves the level-less `account:vaults` grant (the whole account). */
+  accountAdminOAuth: boolean;
+  /** `POST /account/invites/join` mails the address a code (else `409 no_mail`, a door that sends no mail). */
+  inviteMail: boolean;
 }
 
 const ALL_ON: FakeFeatures = {
@@ -33,7 +39,11 @@ const ALL_ON: FakeFeatures = {
   shareByEmail: true,
   signInKeysOnAccountDoor: true,
   oauthConsent: true,
+  accountAdminTools: true,
+  accountAdminOAuth: true,
+  inviteMail: true,
 };
+const ALL_OFF: FakeFeatures = Object.fromEntries(Object.keys(ALL_ON).map((k) => [k, false])) as unknown as FakeFeatures;
 
 let features: FakeFeatures = { ...ALL_ON };
 const mintedKeys = new Map<string, { kind: "mv" | "export"; token: string }>();
@@ -42,6 +52,9 @@ let lastExportQuery = "";
 let failPath = "";
 let forbidPath = "";
 let accountMcpPaths: string[] = [];
+let revokedGrants: string[] = [];
+let revokeStatus = 200;
+let joinReply: { status: number; body?: unknown } | null = null;
 
 function jsonRpc(id: unknown, result: unknown) {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -122,11 +135,19 @@ const server = Bun.serve({
         const tools: { name: string; inputSchema: Record<string, unknown> }[] = [{ name: "list-vaults", inputSchema: { type: "object" } }];
         if (isMv && features.accountManageTypes) tools.push({ name: "manage-types", inputSchema: { type: "object" } });
         if (isNostr && features.shareAVault) tools.push({ name: "invite-to-vault", inputSchema: { type: "object" } });
+        if (isAcct && features.accountAdminTools) tools.push({ name: "create-vault", inputSchema: { type: "object" } });
         return jsonRpc(rpc.id, { tools });
       }
     }
     if (p === "/account/vaults/v1/invites" && req.method === "POST") {
       return features.shareByEmail ? Response.json({ error: "email_required" }, { status: 400 }) : new Response("not found", { status: 404 });
+    }
+    if (p === "/account/invites/join" && req.method === "POST") {
+      if (joinReply) return joinReply.body === undefined ? new Response("not found", { status: joinReply.status }) : Response.json(joinReply.body, { status: joinReply.status });
+      if (!features.shareByEmail) return new Response("not found", { status: 404 });
+      return features.inviteMail
+        ? Response.json({ error: "no_invite" }, { status: 404 })
+        : Response.json({ error: "no_mail" }, { status: 409 });
     }
     if (p === "/account/pubkeys" && req.method === "GET") {
       return features.signInKeysOnAccountDoor ? Response.json({ pubkeys: [] }) : new Response("not found", { status: 404 });
@@ -136,6 +157,8 @@ const server = Bun.serve({
         issuer: origin,
         authorization_endpoint: `${origin}/oauth/authorize`,
         registration_endpoint: `${origin}/oauth/register`,
+        token_endpoint: `${origin}/oauth/token`,
+        revocation_endpoint: `${origin}/oauth/revoke`,
       });
     }
     if (p === "/oauth/register" && req.method === "POST") {
@@ -147,6 +170,22 @@ const server = Bun.serve({
         status: 200,
         headers: { "content-type": "text/html" },
       });
+    }
+    if (p === "/oauth/authorize" && req.method === "POST") {
+      const form = new URLSearchParams(await req.text());
+      // A cloud-style door's consent: the whole account (no per-vault levels) is refused with 400 unless allowed.
+      if (form.get("scope") !== "account:vaults" || form.has("account_vault_levels")) return new Response("bad", { status: 400 });
+      if (!features.accountAdminOAuth) return new Response("<title>Invalid request</title>", { status: 400, headers: { "content-type": "text/html" } });
+      return Response.redirect(`${form.get("redirect_uri")}?code=probe-code&state=${form.get("state")}`, 302);
+    }
+    if (p === "/oauth/token" && req.method === "POST") {
+      const form = new URLSearchParams(await req.text());
+      if (form.get("code") !== "probe-code" || !form.get("code_verifier")) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      return Response.json({ access_token: "probe-access", refresh_token: "probe-refresh", token_type: "Bearer" });
+    }
+    if (p === "/oauth/revoke" && req.method === "POST") {
+      revokedGrants.push(new URLSearchParams(await req.text()).get("token") ?? "");
+      return new Response(null, { status: revokeStatus });
     }
     return new Response("not found", { status: 404 });
   },
@@ -192,17 +231,7 @@ describe("live door probes (_probes.ts)", () => {
   });
 
   test("every probe answers false when its surface is absent", async () => {
-    features = {
-      addAttachment: false,
-      accountDoorKey: false,
-      accountDoorAccountCred: false,
-      accountManageTypes: false,
-      exportKey: false,
-      shareAVault: false,
-      shareByEmail: false,
-      signInKeysOnAccountDoor: false,
-      oauthConsent: false,
-    };
+    features = { ...ALL_OFF };
     const got = await probeDoor(baseDoor({ app: null, signIn: { how: "nostr", secretKey: "22".repeat(32) } }));
     for (const id of PROBE_IDS) expect({ id, value: got[id] }).toEqual({ id, value: false });
   });
@@ -211,6 +240,65 @@ describe("live door probes (_probes.ts)", () => {
     features = { ...ALL_ON, oauthConsent: false };
     const got = await probeDoor(baseDoor());
     expect(got["oauth-approval"]).toBe(false);
+  });
+
+  test("account-door-admin: a cloud-style door that refuses the whole-account grant has no admin session; one that approves it has", async () => {
+    const cloud = baseDoor({ kind: "cloud", label: "cloud-0.9.1", accountMcp: `${origin}/mcp` });
+    features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: false };
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
+    // Approved: true, and the probe takes the grant back.
+    features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: true };
+    revokedGrants = [];
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
+    expect(revokedGrants.sort()).toEqual(["probe-access", "probe-refresh"]);
+    // A door with OAuth approval is asked the way accountSession asks it: its account credential doesn't count.
+    features = { ...ALL_ON, accountAdminOAuth: false };
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(false);
+    // Without OAuth approval the account credential answers, as in accountSession.
+    features = { ...ALL_ON, oauthConsent: false, accountAdminOAuth: false };
+    expect((await probeDoor(cloud))["account-door-admin"]).toBe(true);
+    // A box whose account credential opens the account door but lists no account tools: not an admin session (a box's
+    // consent form is not posted; its golden fingerprint holds `has/account-door-admin`).
+    features = { ...ALL_ON, accountAdminTools: false };
+    expect((await probeDoor(baseDoor()))["account-door-admin"]).toBe(false);
+    // A key-only door has no consent screen to ask.
+    features = { ...ALL_ON, accountDoorAccountCred: false };
+    expect((await probeDoor(baseDoor({ kind: "personal", label: "personal-0.9.1", app: null, signIn: { how: "nostr", secretKey: "22".repeat(32) } })))["account-door-admin"]).toBe(false);
+  });
+
+  test("share-by-email: a door that takes an invite but sends no mail (409 no_mail on join) doesn't share by email", async () => {
+    features = { ...ALL_ON, inviteMail: false };
+    expect((await probeDoor(baseDoor()))["share-by-email"]).toBe(false);
+  });
+
+  test("share-by-email: no join route is false; an answer that is neither no_mail nor no_invite fails the run", async () => {
+    features = { ...ALL_ON };
+    try {
+      for (const reply of [{ status: 404 }, { status: 405 }, { status: 404, body: { error: "not_found" } }]) {
+        joinReply = reply;
+        expect((await probeDoor(baseDoor()))["share-by-email"], JSON.stringify(reply)).toBe(false);
+      }
+      joinReply = { status: 404, body: { error: "invite_not_found" } };
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 404/);
+      joinReply = { status: 400, body: { error: "invalid_code" } };
+      await expect(probeDoor(baseDoor())).rejects.toThrow(/invites\/join with a made-up code gave 400/);
+    } finally {
+      joinReply = null;
+    }
+  });
+
+  test("account-door-admin: an approved whole-account grant it can't take back fails the run", async () => {
+    const cloud = baseDoor({ kind: "cloud", label: "cloud-0.9.1", accountMcp: `${origin}/mcp` });
+    features = { ...ALL_ON, accountDoorAccountCred: false, accountAdminOAuth: true };
+    try {
+      revokeStatus = 503;
+      revokedGrants = [];
+      await expect(probeDoor(cloud)).rejects.toThrow(/revoke that app by hand/);
+      // both tokens were still tried
+      expect(revokedGrants.sort()).toEqual(["probe-access", "probe-refresh"]);
+    } finally {
+      revokeStatus = 200;
+    }
   });
 
   test("probes use door.accountMcp rather than hardcoding /account/mcp", async () => {
