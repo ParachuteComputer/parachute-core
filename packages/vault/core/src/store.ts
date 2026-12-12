@@ -937,8 +937,8 @@ export class BunSqliteStore implements Store {
       this.updatedPending.add(id);
       return;
     }
-    this.updatedWaiting.delete(id);
     this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? fallback, this);
+    this.updatedWaiting.delete(id); // after: if that read or dispatch throws, the waiting release still fires
   }
 
   /**
