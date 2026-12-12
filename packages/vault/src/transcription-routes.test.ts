@@ -305,5 +305,25 @@ describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
     expect(fixed.restart_required).toBe(true);
     expect(fixed.reason).toContain("Restart");
     expect(fixed.fix_command).toBe("parachute restart");
+
+    // Files changed, but the binary on disk is still for another machine: a restart wouldn't help.
+    const stillWrong = buildTranscriptionSnapshot({
+      ...deps(false),
+      readiness: broken,
+      fingerprintImpl: () => "new-files",
+      checkBinaryArchImpl: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "built for linux/x86-64",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(stillWrong.status).toBe("engine_broken");
+    expect(stillWrong.restart_required).toBe(false);
+    expect(stillWrong.fix_command).toBe("parachute setup transcription");
   });
 });

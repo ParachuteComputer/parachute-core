@@ -60,6 +60,7 @@ import type { TranscriptionEngine } from "../models.ts";
 import { silentWav16kMono } from "../install-whisper-exec.ts";
 import {
   checkBinaryArch,
+  ENGINE_CRASH_EXIT_CODES,
   engineFingerprint,
   isPermanentEngineFailure,
   TRANSIENT_SPAWN_FAILURE_RE,
@@ -305,7 +306,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
         // shutdown (143) or the OOM killer (137). Neither says the engine is
         // broken; go back to idle. A crash (SIGILL, SIGABRT, SIGSEGV, SIGBUS)
         // falls through and latches below.
-        if (res.exitCode > 128 && !isPermanentEngineFailure(res.exitCode, res.stderr)) {
+        if (res.exitCode > 128 && !ENGINE_CRASH_EXIT_CODES.has(res.exitCode)) {
           this.probeState = { status: "idle" };
           return { ok: true, unproven: `probe killed by a signal (exit ${res.exitCode})` };
         }

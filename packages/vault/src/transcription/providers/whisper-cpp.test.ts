@@ -420,6 +420,17 @@ describe("Spark arch-mismatch regression & boot probe (T-701 C1)", () => {
       expect(crashed.getProbeState().status).toBe("engine_broken");
     }
 
+    // On real audio, one odd file can crash the engine: that fails the file, not the engine.
+    const oneBadFile = makeProvider(scripted({}, { exitCode: 139, stderr: "" }));
+    let crashErr: TranscriptionError | undefined;
+    try {
+      await oneBadFile.transcribe({ audio: AUDIO, mimeType: "audio/webm", filename: "a.webm" });
+    } catch (e) {
+      crashErr = e as TranscriptionError;
+    }
+    expect(crashErr?.retriable).toBe(true);
+    expect(oneBadFile.getProbeState().status).not.toBe("engine_broken");
+
     // A transient 127 during transcribe stays retriable too.
     const blip = makeProvider(scripted({}, { exitCode: 127, stderr: "EAGAIN: resource temporarily unavailable" }));
     let caught: TranscriptionError | undefined;

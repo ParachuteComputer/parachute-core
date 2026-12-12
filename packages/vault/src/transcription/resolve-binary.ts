@@ -30,6 +30,11 @@ import { homedir } from "os";
 import { basename, delimiter, join } from "path";
 import type { TranscriptionEngine } from "./models.ts";
 
+/** True when `p` sits under a Homebrew prefix (where `brew reinstall` writes in place). */
+export function isUnderBrewPrefix(p: string): boolean {
+  return BREW_PREFIXES.some((prefix) => p.startsWith(`${prefix}/`));
+}
+
 /** Binary name for an engine. */
 export function binaryNameFor(engine: TranscriptionEngine): string {
   return engine === "whisper" ? "whisper-cli" : "parakeet-cli";
@@ -486,7 +491,6 @@ export const PERMANENT_ENGINE_FAILURE_RE =
  */
 export const TRANSIENT_SPAWN_FAILURE_RE = /EMFILE|ENFILE|EAGAIN|ENOMEM|EBUSY|ETXTBSY/;
 
-/** True when a CLI exit means the engine itself can't run (not a blip, not slowness). */
 /**
  * Crash signals (128 + n) that mean the engine itself can't run here: SIGILL
  * (built for CPU features this box lacks), SIGABRT (a ggml assert on a bad
@@ -495,9 +499,15 @@ export const TRANSIENT_SPAWN_FAILURE_RE = /EMFILE|ENFILE|EAGAIN|ENOMEM|EBUSY|ETX
  */
 export const ENGINE_CRASH_EXIT_CODES = new Set([132, 134, 135, 139]);
 
+/**
+ * True when a CLI exit means the binary itself can't run here (not a blip, not
+ * slowness): it can't execute, or a library or symbol is missing. Crash signals
+ * are NOT counted here: on real audio one odd file can crash the engine, which
+ * must fail that file, not the engine. The boot probe (a fixed second of
+ * silence) checks `ENGINE_CRASH_EXIT_CODES` itself.
+ */
 export function isPermanentEngineFailure(exitCode: number, stderr: string): boolean {
   if (PERMANENT_ENGINE_FAILURE_RE.test(stderr)) return true;
-  if (ENGINE_CRASH_EXIT_CODES.has(exitCode)) return true;
   if (exitCode === 126) return true;
   if (exitCode === 127) return !TRANSIENT_SPAWN_FAILURE_RE.test(stderr);
   return false;

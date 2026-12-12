@@ -10,7 +10,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { planWhisperInstall } from "./install-whisper-cpp.ts";
@@ -280,8 +280,8 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
       },
       spawn: async (cmd) => {
         if (cmd[0] === "tar") {
-          // Simulate tar extracting the correct ARM64 ELF binary.
-          writeFileSync(marker, elfHeader(183));
+          // Simulate tar extracting the correct ARM64 ELF binary into its -C dir.
+          writeFileSync(join(cmd[4]!, "parakeet-cli"), elfHeader(183));
         }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
@@ -306,7 +306,7 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
     const r = await ensureBinaries(plan, {
       download: async () => {},
       spawn: async (cmd) => {
-        if (cmd[0] === "tar") writeFileSync(marker, elfHeader(62)); // wrong arch!
+        if (cmd[0] === "tar") writeFileSync(join(cmd[4]!, "parakeet-cli"), elfHeader(62)); // wrong arch!
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     });
@@ -341,7 +341,7 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
       spawn: async (cmd) => {
         if (cmd[0] === "tar") {
           tarCalls++;
-          writeFileSync(marker, elfHeader(183));
+          writeFileSync(join(cmd[4]!, "parakeet-cli"), elfHeader(183));
           return { exitCode: 0, stdout: "", stderr: "" };
         }
         if (cmd[0] === marker) {
@@ -358,6 +358,36 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
     expect(res.replaced).toBe(true);
     expect(tarCalls).toBe(1);
     expect(verifyCalls).toBe(2);
+  });
+
+  test("a brew reinstall in place is re-verified, not reported as shadowed", async () => {
+    const binPath = "/opt/homebrew/bin/parakeet-cli";
+    const plan = planWhisperInstall(undefined, {
+      platform: "darwin",
+      arch: "arm64",
+      totalRamBytes: 16 * GB,
+      env,
+      resolveExisting: () => binPath,
+      checkBinaryArch: () => ({ ok: true, header: { format: "unknown" } }),
+    });
+    expect(plan.binary.kind).toBe("already-present");
+    let verifies = 0;
+    const res = await verifyOrReplaceBinary(plan, binPath, {
+      env,
+      resolveBinary: () => binPath,
+      spawn: async (cmd) => {
+        if (cmd[0] === binPath) {
+          verifies++;
+          return verifies === 1
+            ? { exitCode: 1, stdout: "", stderr: "dyld: Library not loaded: libwhisper.1.dylib" }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" }; // brew --version, brew reinstall
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.replaced).toBe(true);
+    expect(verifies).toBe(2);
   });
 
   test("a verify that times out or trips on the model never reinstalls a working binary; a failed download keeps it", async () => {
@@ -420,7 +450,23 @@ describe("T-701 C1: installer replaces wrong-arch / broken binaries & verifies m
     });
     expect(r.ok).toBe(false);
     expect(existsSync(marker)).toBe(true);
-    expect(existsSync(`${marker}.old`)).toBe(false);
+    expect(readdirSync(binDir).filter((n) => n.startsWith("."))).toEqual([]);
+
+    // A half-written extract overwrote nothing: the old binary and its library stay byte-identical.
+    writeFileSync(join(binDir, "libwhisper.so"), "old-lib");
+    const before = readFileSync(marker);
+    const half = await ensureBinaries(tarballPlan, {
+      forceReplace: true,
+      download: async (_url, dest) => { writeFileSync(dest, "tarball"); },
+      spawn: async (cmd) => {
+        if (cmd[0] !== "tar") return { exitCode: 0, stdout: "", stderr: "" };
+        writeFileSync(join(cmd[4]!, "libwhisper.so"), "half-new-lib");
+        return { exitCode: 2, stdout: "", stderr: "tar: Unexpected EOF in archive" };
+      },
+    });
+    expect(half.ok).toBe(false);
+    expect(readFileSync(join(binDir, "libwhisper.so"), "utf8")).toBe("old-lib");
+    expect(readFileSync(marker)).toEqual(before);
   });
 
   test("ensureModel rejects 0-byte existing model, rejects 0-byte download, and verifies sha256", async () => {

@@ -20,7 +20,7 @@
  * operator's first voice memo.
  */
 
-import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -35,6 +35,7 @@ import {
   binaryNameFor,
   checkBinaryArch,
   isPermanentEngineFailure,
+  isUnderBrewPrefix,
   type BinaryArchCheckResult,
   type CheckBinaryArchOpts,
 } from "./resolve-binary.ts";
@@ -145,54 +146,44 @@ export async function ensureBinaries(
         rmSync(tmp, { force: true });
         throw err;
       }
-      // Only now, with the replacement on disk, move the old binaries aside
-      // (so a wrong-arch one can't survive in place or trigger ETXTBSY on
-      // extract), and put them back if the new ones don't extract or check
-      // out. A failed reinstall never leaves the box with less than it had.
-      const aside: [string, string][] = [];
-      for (const binName of ["whisper-cli", "parakeet-cli"]) {
-        const p = join(plan.binDir, binName);
-        if (!existsSync(p)) continue;
-        const old = `${p}.old`;
-        rmSync(old, { force: true });
-        renameSync(p, old);
-        aside.push([p, old]);
-      }
-      const restore = (): void => {
-        // A bad new binary never stays, even when there was none before it.
-        rmSync(marker, { force: true });
-        for (const [p, old] of aside) {
-          rmSync(p, { force: true });
-          renameSync(old, p);
+      // Extract into a staging dir beside binDir and check it there. Only a
+      // good extract is moved into place, file by file (binaries and their
+      // shared libraries alike), each rename replacing the old file at once.
+      // A failed or wrong reinstall leaves binDir exactly as it was.
+      const staging = join(plan.binDir, `.staging-${process.pid}`);
+      rmSync(staging, { recursive: true, force: true });
+      mkdirSync(staging, { recursive: true });
+      try {
+        // --strip-components=1: the tarball nests everything under
+        // `whisper-bin-ubuntu-<arch>/`, and we want the binaries and their
+        // shared objects side by side so the loader finds them.
+        const res = await spawn(["tar", "xzf", tmp, "-C", staging, "--strip-components=1"], {
+          timeoutMs: 300_000,
+        });
+        if (res.exitCode !== 0) {
+          return { ok: false, message: `extracting ${plan.binary.assetName} failed: ${tail(res.stderr)}` };
         }
-      };
-      // Extract with --strip-components=1: the tarball nests everything under
-      // `whisper-bin-ubuntu-<arch>/`, and we want the binaries and their
-      // shared objects side by side in binDir so the loader finds them.
-      const res = await spawn(["tar", "xzf", tmp, "-C", plan.binDir, "--strip-components=1"], {
-        timeoutMs: 300_000,
-      });
-      rmSync(tmp, { force: true });
-      if (res.exitCode !== 0) {
-        restore();
-        return { ok: false, message: `extracting ${plan.binary.assetName} failed: ${tail(res.stderr)}` };
+        const staged = join(staging, binaryNameFor(plan.model.engine));
+        if (!exists(staged)) {
+          return {
+            ok: false,
+            message: `${plan.binary.assetName} extracted but ${binaryNameFor(plan.model.engine)} isn't in it`,
+          };
+        }
+        const postArch = checkArch(staged, { platform: plan.platform, arch: plan.arch });
+        if (!postArch.ok) {
+          return {
+            ok: false,
+            message: `extracted ${binaryNameFor(plan.model.engine)} failed architecture check: ${postArch.reason}`,
+          };
+        }
+        for (const name of readdirSync(staging)) {
+          renameSync(join(staging, name), join(plan.binDir, name));
+        }
+      } finally {
+        rmSync(tmp, { force: true });
+        rmSync(staging, { recursive: true, force: true });
       }
-      if (!exists(marker)) {
-        restore();
-        return {
-          ok: false,
-          message: `${plan.binary.assetName} extracted but ${binaryNameFor(plan.model.engine)} isn't in ${plan.binDir}`,
-        };
-      }
-      const postArch = checkArch(marker, { platform: plan.platform, arch: plan.arch });
-      if (!postArch.ok) {
-        restore();
-        return {
-          ok: false,
-          message: `extracted ${binaryNameFor(plan.model.engine)} failed architecture check: ${postArch.reason}`,
-        };
-      }
-      for (const [, old] of aside) rmSync(old, { force: true });
       await spawn(["chmod", "+x", marker], { timeoutMs: 30_000 });
       return {
         ok: true,
@@ -341,11 +332,10 @@ export async function verifyOrReplaceBinary(
   // Brew reinstalls in place (its own prefix), so the same path is the new
   // binary there; elsewhere, the same path outside the dir we installed into
   // means an earlier entry on the search path still wins.
-  if (
-    reinstallPlan.binary.kind !== "homebrew" &&
-    freshBin === binPath &&
-    !binPath.startsWith(`${reinstallPlan.binDir}/`)
-  ) {
+  const reinstalledHere =
+    binPath.startsWith(`${reinstallPlan.binDir}/`) ||
+    (reinstallPlan.binary.kind === "homebrew" && isUnderBrewPrefix(binPath));
+  if (freshBin === binPath && !reinstalledHere) {
     return {
       ok: false,
       message:
@@ -392,7 +382,10 @@ export async function verifyTranscription(
         message:
           `${binaryNameFor(plan.model.engine)} could not run the model (exit ${res.exitCode}). ` +
           `This usually means a truncated download or a model/binary mismatch: ${tail(res.stderr)}`,
-        binaryBroken: isPermanentEngineFailure(res.exitCode, res.stderr),
+        // SIGILL (132) is the binary built for CPU features this box lacks.
+        // SIGABRT/SIGSEGV on the silent WAV are as likely a bad model, which
+        // must not get a working binary replaced.
+        binaryBroken: isPermanentEngineFailure(res.exitCode, res.stderr) || res.exitCode === 132,
       };
     }
     return { ok: true, message: "Verified — the model loads and transcribes." };
