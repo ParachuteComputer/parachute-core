@@ -1040,7 +1040,7 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     // was found gone. Both are pinned while it is held, so its 30 days count from the removal and don't slide.
     const lastSeen = new Map<string, string>();
     const foundGone = new Map<string, string>();
-    const now = vaultRecords(dir, newest);
+    const newestRecords = vaultRecords(dir, newest);
     let later = newest;
     for (const name of [...all].reverse()) {
       if (name === newest) continue;
@@ -1051,7 +1051,10 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
       }
       for (const [v, n] of r?.counts ?? []) {
         // The latest work: the newest copy with more records than the newest snapshot has (one as empty adds nothing).
-        if (!latest.has(v) && (n == null || n > (now?.counts.get(v) ?? 0))) latest.set(v, name);
+        // Counts only: a copy with as many records as the newest, but different ones, isn't told apart. An unknown
+        // count in the newest never makes a loss (lossSince), so it isn't compared.
+        const after = newestRecords?.counts.get(v);
+        if (!latest.has(v) && after !== null && (n == null || n > (after ?? 0))) latest.set(v, name);
         const f = fullest.get(v);
         if (!f || (n ?? -1) > (f.records ?? -1)) fullest.set(v, { snapshot: name, records: n });
       }

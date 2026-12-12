@@ -75,8 +75,8 @@ the home's own disk.
   whose `vault.db` was missing (`vaults_missing`). When the newest snapshot has lost a vault an earlier one holds,
   retention keeps two earlier snapshots for it, even ones the rules above would remove (the same day's included): the
   newest holding more of its records than the newest snapshot does (the latest work) and the one holding most of them
-  (a vault lost over several backups).
-  Lost means: its `vault.db` is missing; it holds sharply fewer records (none, or half or fewer having lost at least 5);
+  (a vault lost over several backups). It goes by record counts: a copy with no more records than the newest, even
+  different ones, isn't held. Lost means: its `vault.db` is missing; it holds sharply fewer records (none, or half or fewer having lost at least 5);
   or it is gone from the home entirely (its folder deleted, or `vault/data` unreadable). The last looks the same as a
   vault removed or renamed on purpose, so it is kept for 30 days from the first backup that found it gone (that
   snapshot, and the last one listing the vault, are kept too, so the 30 days don't slide), then lets go. A

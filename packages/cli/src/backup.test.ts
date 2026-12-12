@@ -665,6 +665,24 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     prune(h.dir, at(3, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
     expect(held.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, newer.snapshot!]);
     expect(held.find((x) => x.snapshot === newer.snapshot)!.why).toContain("(60 records)");
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, newer.snapshot!, snapshotName(at(3, 8))]);
+  });
+
+  test("on the first backup after the loss, the copy just before it is the latest work", () => {
+    const h = makeHome();
+    addNotes(h.vault, 99); // 100 records
+    const full = runBackup(h.home, { now: at(0, 8), env: h.env });
+    const db = new Database(join(h.vault, "vault.db"));
+    db.run("DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY id LIMIT 60)"); // 60
+    db.close();
+    const newer = runBackup(h.home, { now: at(1, 8), env: h.env });
+    const db2 = new Database(join(h.vault, "vault.db"));
+    db2.run("DELETE FROM notes"); // 0
+    db2.close();
+    runBackup(h.home, { now: at(2, 8), env: h.env });
+    const held: { snapshot: string; why: string }[] = [];
+    prune(h.dir, at(2, 8), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, newer.snapshot!]);
   });
 
   test("a vault gone from the home entirely (its folder too) is kept 30 days, then lets go", () => {
