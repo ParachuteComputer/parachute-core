@@ -838,13 +838,13 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   return [keep, `parachute vault rm ${vault} --yes`, rename];
 }
 
-/** Whether SQLite can read a database's schema (a damaged file can't be opened as one). */
+/** Whether a database passes PRAGMA quick_check, as doctor asks: a damaged page anywhere stops a backup's VACUUM INTO. */
 function readableDb(path: string): boolean {
   try {
     const db = new Database(path, { readonly: true });
     try {
-      db.query("SELECT count(*) FROM sqlite_master").get();
-      return true;
+      const rows = db.query("PRAGMA quick_check").all() as { quick_check: string }[];
+      return rows.length === 1 && rows[0]!.quick_check === "ok";
     } finally {
       db.close();
     }

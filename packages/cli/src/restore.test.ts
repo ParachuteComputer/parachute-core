@@ -419,6 +419,30 @@ describe("parachute restore", () => {
     expect(existsSync(join(h.home, "vault", "data", "other"))).toBe(false);
   }, 60_000);
 
+  // R4-P2-01: the reclaim steps keep what the old folder holds before `vault rm`. A backup can't read a damaged
+  // vault.db (one bad page anywhere stops VACUUM INTO), so then the first step copies the folder aside instead.
+  test("one vault beside a damaged live one: the reclaim steps copy the old folder aside, not back it up", () => {
+    const h = makeHome();
+    const live = join(h.home, "vault", "data", "journal", "vault.db");
+    const db = new Database(live);
+    db.run("BEGIN");
+    for (let i = 0; i < 400; i++) db.run("INSERT INTO notes (id, content, created_at, updated_at) VALUES (?, ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')", [`bulk${i}`, "made up ".repeat(60)]);
+    db.run("COMMIT");
+    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    const pageSize = (db.query("PRAGMA page_size").get() as { page_size: number }).page_size;
+    db.close();
+    // One page well inside the file overwritten: the header and schema still read, quick_check doesn't.
+    const bytes = readFileSync(live);
+    expect(bytes.length).toBeGreaterThan(pageSize * 40);
+    bytes.fill(0x41, pageSize * 30, pageSize * 31);
+    writeFileSync(live, bytes);
+    const r = run((o, e) => restoreCommand([h.snapshot, "--vault", "journal", "--as", "journal-back", "--json"], h.home, {}, o, e));
+    expect(r.code, r.err).toBe(0);
+    const reclaim: string[] = JSON.parse(r.out).reclaim;
+    expect(reclaim[0]).toStartWith(`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(reclaim.slice(1)).toEqual(["parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
+  }, 60_000);
+
   test("a portable export (a tar) into a new vault, with the import's report", () => {
     const h = makeHome();
     // `vault export` writes a folder; the door's download is the same folder as a tar (pax headers for long names).
