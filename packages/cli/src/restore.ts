@@ -204,14 +204,10 @@ const plainName = (v: string) => v !== "" && v !== "." && v !== ".." && !/[/\\\0
 /**
  * A path as the backup writes one: relative, `/` between parts, no empty, `.` or `..` part, no NUL. Any other spelling
  * could lead out of the folder it is read against (the home, a vault's folder, its assets, files/), so it is refused.
- * A backslash is an ordinary character in a file name (as the backup keeps it), but a separator on Windows.
+ * A backslash is an ordinary character in a file name, as the backup keeps it (Windows is not a platform Parachute runs on).
  */
 const canonical = (rel: unknown): boolean =>
-  typeof rel === "string" &&
-  rel !== "" &&
-  !rel.includes("\0") &&
-  (process.platform !== "win32" || !rel.includes("\\")) && // a separator there
-  rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
+  typeof rel === "string" && rel !== "" && !rel.includes("\0") && rel.split("/").every((p) => p !== "" && p !== "." && p !== "..");
 
 /**
  * Every path in a manifest a restore would refuse to follow (T-700 P1-3), read once over the whole manifest, so

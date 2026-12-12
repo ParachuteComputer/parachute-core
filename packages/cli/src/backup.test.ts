@@ -647,6 +647,17 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(listSnapshots(h.dir)).toEqual([snapshotName(at(31, 9))]);
   });
 
+  test("a vault missing its data for weeks, then removed: its good copy is still kept, counted from the removal", () => {
+    const h = makeHome();
+    const good = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(join(h.vault, "vault.db"));
+    for (let d = 1; d <= 40; d++) runBackup(h.home, { now: at(d, 8), env: h.env }); // DATA MISSING all along: held
+    rmSync(h.vault, { recursive: true }); // then the folder goes too
+    const after = runBackup(h.home, { now: at(41, 8), env: h.env });
+    expect(after.held?.map((x) => x.snapshot)).toContain(good.snapshot!);
+    expect(listSnapshots(h.dir)).toContain(good.snapshot!);
+  });
+
   test("days of backups without the vault keep one good copy, not every snapshot", () => {
     const h = makeHome();
     const good = runBackup(h.home, { now: at(0, 8), env: h.env });
