@@ -616,30 +616,35 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(ten.snapshot).toBeDefined();
   });
 
-  test("a vault lost over several backups keeps its fullest copy, not the last partial one", () => {
+  test("a vault lost over several backups keeps its newest copy and its fullest one", () => {
     const h = makeHome();
     addNotes(h.vault, 99); // 100 records
     const full = runBackup(h.home, { now: at(0, 8), env: h.env });
     const db = new Database(join(h.vault, "vault.db"));
     db.run("DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY id LIMIT 40)"); // 40: a sharp loss
     db.close();
-    runBackup(h.home, { now: at(0, 9), env: h.env });
+    const partial = runBackup(h.home, { now: at(0, 9), env: h.env });
     const db2 = new Database(join(h.vault, "vault.db"));
     db2.run("DELETE FROM notes"); // 0
     db2.close();
     const last = runBackup(h.home, { now: at(0, 10), env: h.env });
-    expect(last.held?.map((x) => x.snapshot)).toEqual([full.snapshot!]);
-    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, last.snapshot!]);
+    expect(last.held?.map((x) => x.snapshot).sort()).toEqual([full.snapshot!, partial.snapshot!]);
+    expect(listSnapshots(h.dir)).toEqual([full.snapshot!, partial.snapshot!, last.snapshot!]);
   });
 
-  test("a vault removed on purpose (no vault.yaml left) holds nothing", () => {
+  test("a vault gone from the home entirely (its folder too) is kept 30 days, then lets go", () => {
     const h = makeHome();
-    runBackup(h.home, { now: at(0, 8), env: h.env });
-    rmSync(h.vault, { recursive: true }); // `vault remove`: the whole folder goes
+    const last = runBackup(h.home, { now: at(0, 8), env: h.env });
+    rmSync(h.vault, { recursive: true }); // `vault remove`, or a folder deleted by mistake: the same on disk
     const after = runBackup(h.home, { now: at(0, 9), env: h.env });
-    expect(after.held).toBeUndefined();
-    expect(after.vaults_missing).toBeUndefined();
-    expect(listSnapshots(h.dir)).toEqual([after.snapshot!]);
+    expect(after.vaults_missing).toBeUndefined(); // no vault.yaml: not registered any more
+    expect(after.held?.map((x) => x.snapshot)).toEqual([last.snapshot!]);
+    expect(after.held![0]!.why).toContain("gone from the home");
+    const held: { snapshot: string; why: string }[] = [];
+    runBackup(h.home, { now: at(31, 9), env: h.env });
+    prune(h.dir, at(31, 9), { daily: 1, weekly: 0, monthly: 0, yearly: 0 }, held);
+    expect(held).toEqual([]);
+    expect(listSnapshots(h.dir)).toEqual([snapshotName(at(31, 9))]);
   });
 
   test("days of backups without the vault keep one good copy, not every snapshot", () => {

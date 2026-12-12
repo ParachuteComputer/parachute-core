@@ -979,34 +979,42 @@ function vaultRecords(dir: string, name: string): { counts: Map<string, number |
   return { counts, missing: new Set(Array.isArray(m.vaults_missing) ? m.vaults_missing : []) };
 }
 
+/** How long a vault gone from the home entirely (its folder too) keeps a snapshot: its removal may have been a mistake. */
+export const VANISHED_GRACE_DAYS = 30;
+
 /**
- * Each vault `older` holds that `newest` lost: one still registered whose vault.db was missing then (its
- * `vaults_missing`), or one it holds sharply fewer records of. A vault the home no longer has at all (removed or
- * renamed on purpose) is no loss: nothing is kept for it.
+ * Each vault `older` holds that `newest` lost: one whose vault.db was missing at `newest` (`vaults_missing`), one that
+ * is gone from the home entirely (its folder deleted, or vault/data unreadable: `vanished`, held only for
+ * VANISHED_GRACE_DAYS, as a vault removed on purpose looks the same), or one it holds sharply fewer records of.
  */
-export function lossSince(dir: string, older: string, newest: string): { vault: string; records: number | null; why: string }[] {
+export function lossSince(dir: string, older: string, newest: string): { vault: string; records: number | null; vanished: boolean; why: string }[] {
   const was = vaultRecords(dir, older);
   const now = vaultRecords(dir, newest);
   if (!was || !now) return [];
-  const lost: { vault: string; records: number | null; why: string }[] = [];
+  const lost: { vault: string; records: number | null; vanished: boolean; why: string }[] = [];
   for (const [v, before] of was.counts) {
+    const had = before ? ` (${plural(before, "record")})` : "";
     if (!now.counts.has(v)) {
-      if (now.missing.has(v)) lost.push({ vault: v, records: before, why: `the vault ${v} is in it${before ? ` (${plural(before, "record")})` : ""}, and its vault.db was missing at ${newest}` });
+      lost.push(
+        now.missing.has(v)
+          ? { vault: v, records: before, vanished: false, why: `the vault ${v} is in it${had}, and its vault.db was missing at ${newest}` }
+          : { vault: v, records: before, vanished: true, why: `the vault ${v} is in it${had} and gone from the home at ${newest}; kept ${VANISHED_GRACE_DAYS} days in case that was a mistake` },
+      );
       continue;
     }
     const after = now.counts.get(v);
     if (before == null || after == null) continue;
     if (before > 0 && (after === 0 || (before - after >= SHRINK_MIN_LOST && after * 2 <= before))) {
-      lost.push({ vault: v, records: before, why: `the vault ${v} had ${plural(before, "record")} in it and has ${after} in ${newest}` });
+      lost.push({ vault: v, records: before, vanished: false, why: `the vault ${v} had ${plural(before, "record")} in it and has ${after} in ${newest}` });
     }
   }
   return lost;
 }
 
 /**
- * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So is,
- * for each vault the newest lost or shrank sharply in, the earlier snapshot holding most of its records (the newest
- * of equals), when the policy doesn't keep it anyway (each pushed to `held`). Returns how many went.
+ * Remove the snapshots the retention policy doesn't keep; the newest, and the newest complete, are always kept. So are,
+ * for each vault the newest lost (lossSince), the newest earlier snapshot holding it and the one holding most of its
+ * records, when the policy doesn't keep them anyway (each pushed to `held`). Returns how many went.
  */
 export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION, held: Held[] = []): number {
   const all = listSnapshots(dir);
@@ -1019,24 +1027,28 @@ export function prune(dir: string, _now = new Date(), policy: Policy = RETENTION
     return m?.version === 2 && !m.unreadable?.length;
   });
   if (complete) keep.add(complete);
-  // For each lost vault, its best copy: most records, then newest. One snapshot per vault, not every one since; and
-  // the best, so a vault lost over several backups (100, then 40, then 0) keeps the 100, not the 40.
+  // For each lost vault, two copies at most: its newest (the latest work) and its fullest (a vault lost over several
+  // backups, 100 then 40 then 0, keeps the 100 too). Not every snapshot since.
   const newest = all[all.length - 1];
-  const best = new Map<string, { snapshot: string; records: number; why: string }>();
+  const newestAt = newest ? snapshotDate(newest)!.getTime() : 0;
+  const latest = new Map<string, { snapshot: string; why: string }>();
+  const fullest = new Map<string, { snapshot: string; records: number; why: string }>();
   for (const name of [...all].reverse()) {
     if (name === newest) continue;
     for (const l of lossSince(dir, name, newest!)) {
+      if (l.vanished && newestAt - snapshotDate(name)!.getTime() > VANISHED_GRACE_DAYS * 86_400_000) continue;
+      if (!latest.has(l.vault)) latest.set(l.vault, { snapshot: name, why: l.why });
       const score = l.records ?? -1;
-      const had = best.get(l.vault);
-      if (!had || score > had.records) best.set(l.vault, { snapshot: name, records: score, why: l.why });
+      const f = fullest.get(l.vault);
+      if (!f || score > f.records) fullest.set(l.vault, { snapshot: name, records: score, why: l.why });
     }
   }
-  const whys = new Map<string, string[]>();
-  for (const b of best.values()) whys.set(b.snapshot, [...(whys.get(b.snapshot) ?? []), b.why]);
+  const whys = new Map<string, Set<string>>();
+  for (const b of [...latest.values(), ...fullest.values()]) whys.set(b.snapshot, (whys.get(b.snapshot) ?? new Set()).add(b.why));
   for (const [name, why] of whys) {
     if (keep.has(name)) continue;
     keep.add(name);
-    held.push({ snapshot: name, why: `${why.join("; ")}. Kept as the best copy left; it ages out once a backup holds the vault whole again` });
+    held.push({ snapshot: name, why: `${[...why].join("; ")}. Kept; it ages out once a backup holds the vault whole again` });
   }
   let n = 0;
   for (const name of all) {

@@ -742,12 +742,14 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           continue;
         }
         known.delete(name);
+        dataMissing.delete(name); // gone: whatever comes under this name later is a new vault
         forgetVault(name, (n) => subscribeWs.closeVault(n));
       }
       for (const name of present) {
         if (known.has(name)) continue;
         // Its vault.yaml written, its vault.db not yet (a `vault new` mid-way): set up at a later look, once it is.
         if (vaultIdentity(name) === null) continue;
+        dataMissing.delete(name);
         known.set(name, vaultIdentity(name));
         void bootNewVault(name, startMirrorFor, () => known.has(name));
       }
@@ -756,6 +758,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // triggers, mirror and sockets before the new store is handed out, then set the new vault up.
     setVaultReplacedHandler((name) => {
       known.delete(name);
+      dataMissing.delete(name);
       forgetVault(name, (n) => subscribeWs.closeVault(n));
       known.set(name, null);
       void Promise.resolve().then(() => {

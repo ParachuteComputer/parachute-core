@@ -16,8 +16,9 @@ the wire-level detail.
   error. `parachute status` prints a `DATA MISSING` line for it (and exits 1), and `parachute doctor` fails it.
 - **Retention never prunes the last good copy of a vault.** A backup taken after a vault was deleted or emptied used
   to prune the earlier, good snapshot (the same day's included). Manifests now record each vault's record count. When
-  the newest snapshot lacks a vault, or holds sharply fewer of its records (none, or half or fewer having lost at least
-  5), the newest earlier snapshot still holding it is kept, and the run says so (docs/BACKUPS.md, "Kept").
+  the newest snapshot has lost a vault (its `vault.db` missing, sharply fewer records, or its folder gone: that one for
+  30 days), the newest earlier snapshot holding it and the fullest one are kept, and the run says so
+  (docs/BACKUPS.md, "Kept").
 - **`parachute backup verify` refuses what `restore` refuses.** It used to pass a snapshot whose manifest held a path
   that leaves its vault's folder (or an attachment place with `../`), which the restore then refused. One rule now.
 - **`parachute doctor` checks hub.db and each vault.db by itself** (read-only, `PRAGMA quick_check`). A missing or
