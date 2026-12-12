@@ -4,7 +4,7 @@
 // Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
@@ -210,6 +210,8 @@ describe("parachute restore", () => {
     mkdirSync(join(h.base, "elsewhere"));
     writeFileSync(join(h.base, "elsewhere", "vault.yaml"), "name: linked\n");
     symlinkSync(join(h.base, "elsewhere"), join(h.home, "vaults", "linked"));
+    symlinkSync(join(h.base, "unmounted"), join(h.home, "vaults", "dangling")); // its disk isn't mounted
+    symlinkSync("loop", join(h.home, "vaults", "loop")); // can't be read: must not hide the others
     writeFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "name: bare\n");
     const r = run((o, e) => restoreCommand([old, "--yes", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
@@ -219,6 +221,7 @@ describe("parachute restore", () => {
     expect(JSON.parse(r.out).rescued_notes).toBe(0);
     expect(readFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "utf8")).toBe("name: bare\n");
     expect(readFileSync(join(h.home, "vaults", "linked", "vault.yaml"), "utf8")).toBe("name: linked\n");
+    expect(lstatSync(join(h.home, "vaults", "dangling")).isSymbolicLink()).toBe(true);
   }, 60_000);
 
   test("an older snapshot keeps a vault in another folder than the home now does: refused, nothing changed", () => {
@@ -293,6 +296,7 @@ describe("parachute restore", () => {
     expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
     // A flow list's closing bracket is the block's too.
     expect(renamedVaultYaml("name: a\napi_keys: [\n  {id: k1, key_hash: h},\n]\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    expect(renamedVaultYaml("name: a\napi_keys: [\n{id: k1, key_hash: h},\n] # keys\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
     // Any other top-level line ends it: a quoted key keeps its place.
     expect(renamedVaultYaml('name: a\napi_keys:\n  - id: k1\n"private_tags": [x]\n', "b")).toBe('name: b\n"private_tags": [x]\n');
   });

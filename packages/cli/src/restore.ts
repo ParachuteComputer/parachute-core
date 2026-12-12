@@ -32,6 +32,7 @@ import {
   constants as fsc,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -67,13 +68,32 @@ const readJson = (path: string): any => {
 };
 /** What the installed program brings back, so a restore moves it into the restored home as it is (backup.ts HOME_SKIP_TOP). */
 const INSTALLED = ["core", "bin", "transcription", ".bun"];
+/** Whether a path is there, a link that leads nowhere included (existsSync follows links). */
+function there(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Every vault folder of a home, in any layout (`vault/data/<name>`, `vaults/<name>`, `vault/vaults/<name>`). */
 function vaultFolders(home: string): string[] {
   return ["vault/data", "vaults", "vault/vaults"].flatMap((folder) => {
     try {
-      // A folder, or a link to one (a vault on another disk); every name but a one-vault restore's own staging.
+      // A folder, or any link (a vault on another disk, mounted or not): every name but a one-vault restore's own
+      // staging and plain files. Each entry on its own, so one that can't be read never hides the others.
       return readdirSync(join(home, folder))
-        .filter((n) => !n.startsWith(".restoring-") && statSync(join(home, folder, n), { throwIfNoEntry: false })?.isDirectory())
+        .filter((n) => {
+          if (n.startsWith(".restoring-")) return false;
+          try {
+            const st = lstatSync(join(home, folder, n));
+            return st.isDirectory() || st.isSymbolicLink();
+          } catch {
+            return true; // can't tell: carried with the rest, never left behind
+          }
+        })
         .map((n) => `${folder}/${n}`);
     } catch {
       return [];
@@ -479,7 +499,7 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
         carry.push(...notHeld);
       }
       for (const rel of new Set(carry)) {
-        if (!existsSync(join(home, rel)) || existsSync(join(staged, rel))) continue;
+        if (!there(join(home, rel)) || there(join(staged, rel))) continue;
         mkdir(dirname(join(staged, rel)));
         renameSync(join(home, rel), join(staged, rel));
         carried.push(rel);
@@ -513,10 +533,10 @@ function putBack(err: unknown, w: { home: string; staged: string; aside: string;
   if (w.asideDone && !existsSync(w.home)) attempt(() => renameSync(w.aside, w.home));
   if (w.live && existsSync(w.home)) {
     for (const rel of [...w.carried].reverse()) {
-      if (existsSync(join(w.staged, rel)) && !existsSync(join(w.home, rel))) attempt(() => renameSync(join(w.staged, rel), join(w.home, rel)));
+      if (there(join(w.staged, rel)) && !there(join(w.home, rel))) attempt(() => renameSync(join(w.staged, rel), join(w.home, rel)));
     }
   }
-  const allBack = !failures.length && (!w.live || (existsSync(w.home) && w.carried.every((rel) => !existsSync(join(w.staged, rel)))));
+  const allBack = !failures.length && (!w.live || (existsSync(w.home) && w.carried.every((rel) => !there(join(w.staged, rel)))));
   const first = err instanceof Error ? err.message : String(err);
   if (allBack) {
     // The home is back as it was. The staged copy goes, then the rescue export (a copy of the live notes, back in place).
@@ -577,15 +597,22 @@ function newVaultName(home: string, as: string | undefined): string {
 export function renamedVaultYaml(text: string, name: string): string {
   const out: string[] = [];
   let inKeys = false;
+  let depth = 0; // open [ and { of a flow-style api_keys
   let named = false;
   for (const line of text.split(/\r?\n/)) {
     // The api_keys block runs to the next line at column 0 that is neither a comment nor a `- ` list item: indented
     // lines, list items, blanks and comments are its.
-    const ends = (/^[^\s#-]/.test(line) || /^-[^\s]/.test(line)) && !/^[\]}],?\s*$/.test(line); // `]`/`}` close a flow list
+    const brackets = (l: string) => [...l.replace(/#.*$/, "")].reduce((n, c) => n + (c === "[" || c === "{" ? 1 : c === "]" || c === "}" ? -1 : 0), 0);
+    if (inKeys && depth > 0) {
+      depth += brackets(line); // inside a flow list or map: everything up to its closing bracket is the block's
+      continue;
+    }
+    const ends = /^[^\s#-]/.test(line) || /^-[^\s]/.test(line);
     if (inKeys && !ends) continue;
     inKeys = false;
     if (/^api_keys:/.test(line)) {
       inKeys = true;
+      depth = Math.max(0, brackets(line));
       continue;
     }
     if (/^name:/.test(line)) {
