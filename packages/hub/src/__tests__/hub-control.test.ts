@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearHubPort, hubPort, hubPortPath, readHubPort, stopHub, writeHubPort } from "../hub-control.ts";
+import { clearHubPort, hubPort, hubPortPath, readHubPort, runningHubPort, stopHub, writeHubPort } from "../hub-control.ts";
 import { writeHubInstanceFile } from "../hub-instance.ts";
 import { pidPath, readPid, writePid } from "../process-state.ts";
 
@@ -41,11 +41,12 @@ describe("the running hub's port when hub.port isn't written (core serve, T-700 
       expect(hubPort(h.configDir, {})).toBe(1939);
       expect(hubPort(h.configDir, { PORT: "19391" })).toBe(19391); // parachute.yaml's server.port lands in PORT
       writeHubInstanceFile({ instance: "made-up", pid: process.pid, port: 19392, startedAt: new Date().toISOString() }, { configDir: h.configDir });
-      expect(readHubPort(h.configDir)).toBe(19392);
+      expect(runningHubPort(h.configDir)).toBe(19392);
       expect(hubPort(h.configDir, { PORT: "19391" })).toBe(19392); // the running hub's own record wins
-      expect(readHubPort(h.configDir, () => false)).toBeUndefined(); // its pid gone: a stale record
+      expect(runningHubPort(h.configDir, () => false)).toBeUndefined(); // its pid gone: a stale record
+      expect(readHubPort(h.configDir)).toBeUndefined(); // the issuer's reading is unchanged: hub.port only
       writeHubPort(1942, h.configDir);
-      expect(readHubPort(h.configDir)).toBe(1942); // hub.port, where written, first
+      expect(runningHubPort(h.configDir)).toBe(1942); // hub.port, where written, first
     } finally {
       h.cleanup();
     }

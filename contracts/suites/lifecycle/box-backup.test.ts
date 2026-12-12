@@ -7,12 +7,14 @@
 // file; `parachute restore <snapshot>` refuses while serve runs, then puts the whole home back carrying a revocation made
 // since and rescuing the notes changed since, with the live home moved aside; `--vault <name> --as <new>` adds one vault
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
+// A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
+// vault, and the next backup keeps the earlier good snapshot, which still verifies.
 //
 // Runs on the candidate (`TMPDIR=/tmp bun run candidate -- suites/lifecycle/box-backup.test.ts`), made-up data only.
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cli, freePort, newHome, until } from "../candidate-lib.ts";
 import { serveInNs } from "./_ns-serve.ts";
@@ -285,4 +287,58 @@ describe("parachute backup verify and parachute restore", () => {
     v.close();
     expect((await cli(h, ["restore", tar, "--as", "from-tar"])).code).toBe(1);
   }, 180_000);
+});
+
+describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
+  test("serve answers 503, never an empty vault; the next backup keeps the earlier good snapshot, and it verifies", async () => {
+    const { h, name, dir } = await home("data-missing");
+    for (let i = 0; i < 6; i++) seed(h, name, `n${i}`, `made-up note ${i}`);
+    const good = await cli(h, ["backup", "now", "--json"]);
+    expect(good.code, tail(good.stderr)).toBe(0);
+    const goodSnap = JSON.parse(good.stdout).snapshot as string;
+    expect(JSON.parse(readFileSync(join(dir, "snapshots", goodSnap, "manifest.json"), "utf8")).vaults[name].records).toBe(6);
+
+    // Stopped (nothing serves yet): the database goes, its folder and vault.yaml stay.
+    for (const f of ["vault.db", "vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true);
+      const notes = await s.ask(`${origin}/vault/${name}/api/notes`, operator);
+      expect(notes.status, JSON.stringify(notes.body)).toBe(503); // not 200 []
+      expect(notes.body).toMatchObject({ error_type: "vault_data_missing", vault: name, missing: join(h, "vault", "data", name, "vault.db") });
+      expect(notes.body.message).toContain("parachute backup verify");
+      expect(notes.body.message).toContain(`parachute restore <snapshot> --vault ${name} --as ${name}-recovered`);
+      expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(false); // nothing made in its place
+      const st = await cli(h, ["status"], { env: { PORT: String(port) } });
+      expect(st.stdout).toContain(`vault ${name}: DATA MISSING`);
+      const doc = await cli(h, ["doctor", "--json"], { env: { PORT: String(port) } });
+      const check = JSON.parse(doc.stdout).checks.find((c: { name: string }) => c.name === `database:vault:${name}`);
+      expect(check, doc.stdout).toMatchObject({ status: "fail", fix: `parachute restore <snapshot> --vault ${name} --as ${name}-recovered` });
+
+      // The next backup (the same day, so retention alone would keep only it): the good snapshot stays, and says why.
+      const after = await cli(h, ["backup", "now"]);
+      expect(after.code, tail(after.stderr)).toBe(0);
+      expect(after.stderr).toContain(`vault/data/${name}/vault.db is missing`);
+      expect(after.stderr).toContain(`kept ${goodSnap}`);
+      const list: string[] = JSON.parse((await cli(h, ["backup", "list", "--json"])).stdout).snapshots;
+      expect(list).toContain(goodSnap);
+      const verified = await cli(h, ["backup", "verify", goodSnap, "--json"]);
+      expect(verified.code, tail(verified.stderr)).toBe(0);
+      expect(JSON.parse(verified.stdout)).toMatchObject({ ok: true, snapshot: goodSnap });
+      expect(existsSync(join(h, "vault", "data", name, "vault.db"))).toBe(false);
+
+      // And the way back: the vault from that snapshot, beside, under a new name, served at once.
+      const back = await cli(h, ["restore", goodSnap, "--vault", name, "--as", `${name}-recovered`, "--json"]);
+      expect(back.code, tail(back.stderr)).toBe(0);
+      const n0 = await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000);
+      expect(n0).toBe(true);
+    } finally {
+      await s.stop();
+    }
+  }, 240_000);
 });
