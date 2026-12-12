@@ -909,12 +909,8 @@ async function main(argv: string[]): Promise<number> {
         console.log(logsHelp());
         return 0;
       }
-      const svc = rest[0];
-      if (!svc) {
-        console.error("usage: parachute logs <service> [-f]");
-        console.error(`services: ${[HUB_SVC, ...knownServices()].join(", ")}`);
-        return 1;
-      }
+      // No service: the whole hub log, every module interleaved (what `logs hub` prints; 0.9's `parachute logs [-f]`).
+      const svc = rest.find((a) => !a.startsWith("-")) ?? HUB_SVC;
       const follow = rest.includes("-f") || rest.includes("--follow");
       const mod = await loadCommand("logs", () => import("./commands/lifecycle.ts"));
       if (!mod) return 1;
@@ -1137,15 +1133,102 @@ async function main(argv: string[]): Promise<number> {
     }
 
     default:
-      console.error(`parachute: unknown command "${command}"`);
-      console.error("");
-      console.error("If this is a fresh install, start here:");
-      console.error("  parachute init        # get the admin wizard going");
-      console.error("");
-      console.error("Or see all commands:");
-      console.error("  parachute --help");
+      printUnknownCommandError(command);
       return 1;
   }
+}
+
+/** Top-level 0.9 commands used for "did you mean" typo suggestions. */
+const KNOWN_TOP_LEVEL_COMMANDS = [
+  "status",
+  "logs",
+  "vault",
+  "keys",
+  "tokens",
+  "setup",
+  "serve",
+  "start",
+  "stop",
+  "restart",
+  "upgrade",
+  "config",
+  "backup",
+  "restore",
+  "doctor",
+  "user",
+  "changes",
+  "version",
+  "help",
+  "jobs",
+] as const;
+
+/** Common non-top-level verbs people type first, mapped to their 0.9 command. */
+const COMMAND_POINTERS: Record<string, string> = {
+  export: "To export a vault: parachute vault export <dir> --vault <name>",
+  import:
+    "To import an export archive: parachute restore <file> --as <name> (or `parachute vault import <dir> --vault <name>` for a directory)",
+  login:
+    "To manage accounts or passwords: parachute user password (or `parachute keys new <name> --vault <vault>` for a key)",
+  signin:
+    "To manage accounts or passwords: parachute user password (or `parachute keys new <name> --vault <vault>` for a key)",
+  settings: "To read or change settings: parachute config get|set|unset",
+  token: "did you mean `parachute keys`? (Run `parachute keys --help`)",
+  users: "did you mean `parachute user`? (Run `parachute user --help`)",
+  vaults: "did you mean `parachute vault`? (Run `parachute vault list`)",
+  backups: "did you mean `parachute backup`? (Run `parachute backup --help`)",
+};
+
+/** Optimal string alignment (Damerau-Levenshtein) distance with adjacent swaps costing 1. */
+function damerauDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const d: number[][] = Array.from({ length: m + 1 }, (_, i) =>
+    Array.from({ length: n + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
+  );
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let best = Math.min(
+        d[i - 1]![j]! + 1,
+        d[i]![j - 1]! + 1,
+        d[i - 1]![j - 1]! + cost,
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        best = Math.min(best, d[i - 2]![j - 2]! + 1);
+      }
+      d[i]![j] = best;
+    }
+  }
+  return d[m]![n]!;
+}
+
+function nearestTopLevelCommand(input: string): string | undefined {
+  const lower = input.toLowerCase();
+  let bestCmd: string | undefined;
+  let bestDist = 3; // threshold: edit distance <= 2
+  for (const cmd of KNOWN_TOP_LEVEL_COMMANDS) {
+    const dist = damerauDistance(lower, cmd);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestCmd = cmd;
+    }
+  }
+  return bestCmd;
+}
+
+function printUnknownCommandError(command: string): void {
+  console.error(`parachute: unknown command "${command}"`);
+  const key = command.toLowerCase();
+  const pointer = Object.hasOwn(COMMAND_POINTERS, key) ? COMMAND_POINTERS[key] : undefined;
+  if (pointer) {
+    console.error(pointer);
+  } else {
+    const nearest = nearestTopLevelCommand(command);
+    if (nearest) {
+      console.error(`did you mean \`parachute ${nearest}\`?`);
+    }
+  }
+  console.error("Run `parachute --help` to see all commands.");
 }
 
 async function run(argv: string[]): Promise<number> {

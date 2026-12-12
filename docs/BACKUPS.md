@@ -7,13 +7,17 @@ container.
 
 ```
 parachute backup now                  back up now
-parachute backup status [--json]      ok, never, stale, failed, off or same-disk, and why
+parachute backup status [--json]      ok, never, stale, failed, off, same-disk or degraded, and why
 parachute backup list [--json]        the snapshots kept
 parachute backup verify [<snapshot>]  check one (the newest by default): hashes, integrity, attachment files
 parachute backup schedule off         no scheduled backups (`backup now` still works)
 parachute backup schedule on          daily at 03:00 again
 parachute backup schedule 04:30       daily at 04:30
 ```
+
+`backup status` exits 1 while a registered vault's `vault.db` is missing on disk (a data problem, as `parachute status`
+exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
+`parachute restore` that brings it back.
 
 `parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,
 `GET /vault/<name>/api/health` (and the root `GET /health` with an admin key) answers `backup: { status, last_at }`.

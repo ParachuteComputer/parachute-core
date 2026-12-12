@@ -10,11 +10,12 @@
  *      command names in CLI hints and error messages.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { backupCommand } from "./backup.ts";
+import { CHANGES } from "./front.ts";
 
 const PARACHUTE = fileURLToPath(new URL("../bin/parachute", import.meta.url));
 const BIN_DIR = fileURLToPath(new URL("../bin", import.meta.url));
@@ -134,5 +135,205 @@ describe("P2 CLI ergonomics — deprecated CLI hints updated to 0.9 names", () =
     const text = probeHelp.stdout.toString();
     expect(text).toContain("parachute keys new");
     expect(text).not.toContain("auth mint-token");
+  });
+});
+
+describe("R2-P2-04 — keys new validates vault existence", () => {
+  test("`parachute keys new <name> --vault <missing>` refuses cleanly and lists existing vaults", () => {
+    const home = join(root, "keys-vault-exists");
+    const pw = runCli(home, ["user", "password", "--username", "alice", "--password", "Test-Password-700!"]);
+    expect(pw.code, pw.stderr).toBe(0);
+
+    // No vaults exist yet.
+    const noVaults = runCli(home, ["keys", "new", "bot", "--vault", "typo", "--can", "read"]);
+    expect(noVaults.code).toBe(1);
+    expect(noVaults.stderr).toContain("typo");
+    expect(noVaults.stderr).toContain("parachute vault new");
+
+    // Create a vault `demo`, then try to mint for a typo `dem0`.
+    const created = runCli(home, ["vault", "new", "demo", "--no-mirror"]);
+    expect(created.code, created.stderr).toBe(0);
+
+    const typo = runCli(home, ["keys", "new", "bot", "--vault", "dem0", "--can", "read"]);
+    expect(typo.code).toBe(1);
+    expect(typo.stderr).toContain("dem0");
+    expect(typo.stderr).toContain("demo");
+    expect(typo.stdout.trim()).toBe("");
+
+    // Confirm no key was minted for the typo.
+    const listed = runCli(home, ["keys", "list", "--all", "--json"]);
+    expect(listed.code, listed.stderr).toBe(0);
+    expect(JSON.parse(listed.stdout).some((k: { name: string }) => k.name === "bot")).toBe(false);
+
+    // Valid vault succeeds.
+    const ok = runCli(home, ["keys", "new", "bot", "--vault", "demo", "--can", "read"]);
+    expect(ok.code, ok.stderr).toBe(0);
+    expect(ok.stdout.trim().split("\n").pop()!.split(".").length).toBe(3);
+  });
+});
+
+describe("R2-P2-02 & R2-P2-03 — vault export/import --help & vault import <bad-file>", () => {
+  test("`parachute vault export --help|-h` and `parachute vault import --help|-h` exit 0 with clean usage", () => {
+    const home = join(root, "vault-exp-imp-help");
+    for (const args of [
+      ["vault", "export", "--help"],
+      ["vault", "export", "-h"],
+      ["vault", "import", "--help"],
+      ["vault", "import", "-h"],
+    ]) {
+      const r = runCli(home, args);
+      expect(r.code, `args=${args.join(" ")} stderr=${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain(`parachute vault ${args[1]}`);
+      expect(r.stdout).not.toContain(`parachute-vault ${args[1]}`);
+      expect(r.stderr).not.toContain("Path not found");
+    }
+  });
+
+  test("`parachute vault import <bad-file>` checks file existence/readability/type before complaining Vault 'default' not found", () => {
+    const home = join(root, "vault-import-bad-file");
+    // 1. Nonexistent path
+    const missing = runCli(home, ["vault", "import", join(root, "does-not-exist")]);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toMatch(/not found/i);
+    expect(missing.stderr).not.toContain('Vault "default" not found');
+
+    // 2. Existing regular file (e.g. a .tar archive or corrupt file) when no default vault exists
+    const tarFile = join(root, "corrupt-export.tar");
+    writeFileSync(tarFile, "not a directory");
+    const badFile = runCli(home, ["vault", "import", tarFile]);
+    expect(badFile.code).toBe(1);
+    expect(badFile.stderr).toMatch(/not a directory|parachute restore/i);
+    expect(badFile.stderr).not.toContain('Vault "default" not found');
+
+    // 3. Unreadable path (skip permission test if running as root)
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const unreadable = join(root, "unreadable-export");
+      writeFileSync(unreadable, "secret");
+      chmodSync(unreadable, 0o000);
+      try {
+        const res = runCli(home, ["vault", "import", unreadable]);
+        expect(res.code).toBe(1);
+        expect(res.stderr).toMatch(/not readable|permission/i);
+        expect(res.stderr).not.toContain('Vault "default" not found');
+      } finally {
+        chmodSync(unreadable, 0o600);
+      }
+    }
+  });
+});
+
+describe("R2-P2-07 — unknown top-level commands suggest nearest match and map common aliases", () => {
+  test("typo `statsu` suggests `parachute status` and never tells users to run `parachute init`", () => {
+    const home = join(root, "unknown-typo");
+    const r = runCli(home, ["statsu"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("did you mean `parachute status`?");
+    expect(r.stderr).not.toContain("parachute init");
+  });
+
+  test("common aliases `export` and `import` point to `parachute vault export` and `parachute restore`", () => {
+    const home = join(root, "unknown-alias");
+    const exp = runCli(home, ["export"]);
+    expect(exp.code).toBe(1);
+    expect(exp.stderr).toContain("parachute vault export");
+    expect(exp.stderr).not.toContain("parachute init");
+
+    const imp = runCli(home, ["import"]);
+    expect(imp.code).toBe(1);
+    expect(imp.stderr).toContain("parachute restore");
+    expect(imp.stderr).not.toContain("parachute init");
+  });
+
+  test("distant unknown command gives clean error without bogus suggestion or `parachute init`", () => {
+    const home = join(root, "unknown-distant");
+    const r = runCli(home, ["zzznosuchcommand"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('unknown command "zzznosuchcommand"');
+    expect(r.stderr).not.toContain("did you mean");
+    expect(r.stderr).not.toContain("parachute init");
+  });
+});
+
+describe("`parachute logs` with no service prints the hub log (the hints name it bare)", () => {
+  test("bare `logs` exits 0 without a usage error", () => {
+    const home = join(root, "logs-bare");
+    const r = runCli(home, ["logs"]);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stderr).not.toContain("usage:");
+  });
+});
+
+describe("R2-P2-01 & R2-P2-06 — regression guardrail: no stale pre-0.9 command names in CLI help/usage", () => {
+  test("CLI help surfaces never recommend live deprecated command names from changes-0.9.json", () => {
+    const home = join(root, "help-guardrail");
+    // The forbidden names come from changes-0.9.json: every live rename/move/merge/drop's old command, cut to its
+    // command words ("parachute auth set-password [--username …]" → "parachute auth set-password"), unless the new
+    // form keeps those words. A name added to the change map is guarded here with no edit to this test.
+    const liveDeprecated = CHANGES.changes.filter(
+      (c) => c.kind === "command" && c.state === "live" && c.action !== "keep" && c.new !== c.old,
+    );
+    const fromChangeMap = liveDeprecated
+      .map((c) => ({ old: c.old.split(/\s+[[<(]|\||,|\s+--|\s+…/)[0]!.trim(), now: c.new ?? "" }))
+      .filter(({ old, now }) => old.split(" ").length > 1 && !now.includes(old))
+      .map(({ old }) => old)
+      // Kept on purpose: 0.9 reuses `install` for installing the program itself (`parachute install [--prefix]`), and
+      // `bootstrap --embedded` is the embedding host's v1 contract name, and `migrate` is going away with nothing in its
+      // place yet (front.ts: now null), so the hub-unit hints still name it.
+      .filter((old) => !["parachute install", "parachute bootstrap", "parachute migrate"].includes(old));
+    expect(fromChangeMap.length).toBeGreaterThan(10);
+    // Pre-0.9 names the change map files under a broader entry, named here as they were typed.
+    const handNamed = [
+      "parachute-vault init",
+      "parachute-vault mcp-install",
+      "parachute auth mint-token",
+      "parachute install app",
+      "parachute start vault",
+      "parachute logs hub",
+      "parachute vault create",
+    ];
+    const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const forbidden = [...new Set([...fromChangeMap, ...handNamed])].map((label) => ({
+      label,
+      re: new RegExp(`(^|[^\\w-])${escape(label)}${label.endsWith("-") ? "" : "(?![\\w-])"}`),
+    }));
+
+    // Strip intentional compatibility notices before scanning: "Old names (...)" lines, "(was `...`)" asides, and the
+    // 0.7 hub reference `help --all` appends ("The hub's commands, for reference:").
+    const stripCompatNotices = (text: string) =>
+      text
+        .split("The hub's commands, for reference:")[0]!
+        .split("\n")
+        .filter((line) => !/Old names \(/.test(line))
+        .map((line) => line.replace(/\(was `[^`]+`\)/g, ""))
+        .join("\n");
+
+    const helpInvocations: string[][] = [
+      ["--help"],
+      ["help", "--all"],
+      ["vault", "--help"],
+      ["vault", "export", "--help"],
+      ["vault", "import", "--help"],
+      ["keys", "--help"],
+      ["user", "--help"],
+      ["backup", "--help"],
+      ["doctor", "--help"],
+      ["logs", "--help"],
+      ["start", "--help"],
+      ["stop", "--help"],
+      ["serve", "--help"],
+      ["vault", "channel", "list", "--help"],
+    ];
+
+    for (const args of helpInvocations) {
+      const r = runCli(home, args);
+      expect(r.code, `help args=${args.join(" ")} stderr=${r.stderr}`).toBe(0);
+      const cleaned = stripCompatNotices(`${r.stdout}\n${r.stderr}`);
+      for (const { label, re } of forbidden) {
+        expect(
+          re.test(cleaned),
+          `stale pre-0.9 command "${label}" found in \`parachute ${args.join(" ")}\`:\n${cleaned}`,
+        ).toBe(false);
+      }
+    }
   });
 });

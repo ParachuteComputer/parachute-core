@@ -1,5 +1,5 @@
 import { CONFIG_DIR } from "../config.ts";
-import { DEFAULT_HUB_BASE_URL } from "../module-ops-client.ts";
+import { resolveHubBaseUrl } from "../hub-control.ts";
 import { type VaultRemoveDeps, defaultResolveBearer } from "./vault-remove.ts";
 
 /** Drive the running hub's identity cascade, using the same operator bearer
@@ -7,8 +7,9 @@ import { type VaultRemoveDeps, defaultResolveBearer } from "./vault-remove.ts";
 export async function vaultRename(args: string[], deps: VaultRemoveDeps = {}): Promise<number> {
   const log = deps.log ?? console.log;
   const logError = deps.logError ?? console.error;
+  const configDir = deps.configDir ?? CONFIG_DIR;
   const names: string[] = [];
-  let baseUrl = deps.baseUrl ?? DEFAULT_HUB_BASE_URL;
+  let baseUrl = deps.baseUrl ?? resolveHubBaseUrl(configDir);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--yes" || arg === "-y") continue;
@@ -31,7 +32,7 @@ export async function vaultRename(args: string[], deps: VaultRemoveDeps = {}): P
     return 1;
   }
   try {
-    const bearer = await (deps.resolveBearer?.() ?? defaultResolveBearer(CONFIG_DIR));
+    const bearer = await (deps.resolveBearer?.() ?? defaultResolveBearer(configDir));
     const response = await (deps.fetch ?? fetch)(
       `${baseUrl.replace(/\/+$/, "")}/vaults/${encodeURIComponent(names[0]!)}/rename`,
       {
@@ -48,8 +49,11 @@ export async function vaultRename(args: string[], deps: VaultRemoveDeps = {}): P
     log(JSON.stringify(body, null, 2));
     return 0;
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Only a failed connection means the hub is down; a token problem already says what to do.
+    const down = err instanceof TypeError || /ECONNREFUSED|Unable to connect|fetch failed/i.test(msg);
     logError(
-      `parachute vault rename: ${String(err)}. The hub must be running; run parachute start if it is stopped.`,
+      `parachute vault rename: ${msg}${down ? ". The hub must be running; run `parachute start` if it is stopped." : ""}`,
     );
     return 1;
   }

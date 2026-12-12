@@ -38,11 +38,9 @@
 
 import { CONFIG_DIR } from "../config.ts";
 import { readExposeState } from "../expose-state.ts";
-import { readHubPort } from "../hub-control.ts";
+import { recordedHubPort, resolveHubBaseUrl } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
-import { HUB_UNIT_DEFAULT_PORT } from "../hub-unit.ts";
 import {
-  DEFAULT_HUB_BASE_URL,
   NoOperatorTokenError,
   OperatorTokenExpiredError,
   resolveOperatorBearer,
@@ -70,19 +68,20 @@ export interface VaultChannelsDeps {
   readonly resolveBearer?: () => Promise<string>;
   readonly fetch?: typeof fetch;
   readonly baseUrl?: string;
+  readonly configDir?: string;
   readonly log?: (line: string) => void;
   readonly logError?: (line: string) => void;
 }
 
 const USAGE = [
   "usage:",
-  "  parachute vault attach-channel --relay <host> --channel <uuid> [--vault <name>]",
-  "  parachute vault detach-channel --relay <host> --channel <uuid>",
-  "  parachute vault list-channels [--vault <name>]",
-  "  parachute vault sync-channels",
+  "  parachute vault channel attach --relay <host> --channel <uuid> [--vault <name>]",
+  "  parachute vault channel detach --relay <host> --channel <uuid>",
+  "  parachute vault channel list [--vault <name>]",
+  "  parachute vault channel sync",
   "",
   "  --vault      vault instance name, which must already exist. Defaults to",
-  "               ch-<first-8-of-channel>. Create it first with `parachute vault create`.",
+  "               ch-<first-8-of-channel>. Create it first with `parachute vault new`.",
   "  --hub-origin <url>   talk to a hub other than the loopback default.",
 ].join("\n");
 
@@ -93,8 +92,7 @@ const USAGE = [
 function resolveOperatorTokenIssuer(configDir: string): string {
   const state = readExposeState(`${configDir}/expose-state.json`);
   if (state?.hubOrigin) return state.hubOrigin;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 /** Read + auto-rotate the operator token. Read-never-mint. */
@@ -319,6 +317,7 @@ export async function vaultChannels(
 ): Promise<number> {
   const log = deps.log ?? ((line: string) => console.log(line));
   const logError = deps.logError ?? ((line: string) => console.error(line));
+  const configDir = deps.configDir ?? CONFIG_DIR;
 
   if (args.includes("--help") || args.includes("-h")) {
     log(USAGE);
@@ -327,7 +326,7 @@ export async function vaultChannels(
 
   const parsed = parseFlags(sub, args);
   if (!parsed.ok) {
-    logError(`parachute vault ${sub}: ${parsed.message}`);
+    logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: ${parsed.message}`);
     logError(USAGE);
     return 1;
   }
@@ -337,18 +336,21 @@ export async function vaultChannels(
   try {
     bearer = deps.resolveBearer
       ? await deps.resolveBearer()
-      : await defaultResolveBearer(CONFIG_DIR);
+      : await defaultResolveBearer(configDir);
   } catch (err) {
     if (err instanceof NoOperatorTokenError || err instanceof OperatorTokenExpiredError) {
-      logError(`parachute vault ${sub}: ${err.message}`);
+      logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: ${err.message}`);
       return 1;
     }
-    logError(`parachute vault ${sub}: ${err instanceof Error ? err.message : String(err)}`);
+    logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 
   const doFetch = deps.fetch ?? fetch;
-  const baseUrl = (flags.hubOrigin ?? deps.baseUrl ?? DEFAULT_HUB_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = (flags.hubOrigin ?? deps.baseUrl ?? resolveHubBaseUrl(configDir)).replace(
+    /\/+$/,
+    "",
+  );
 
   let url = `${baseUrl}/api/channel-vaults`;
   let method = "POST";
@@ -385,11 +387,11 @@ export async function vaultChannels(
     const msg = err instanceof Error ? err.message : String(err);
     const refused = /econnrefused|connection refused|failed to fetch|unable to connect/i.test(msg);
     if (refused) {
-      logError(`parachute vault ${sub}: the hub must be running to manage channel bindings.`);
+      logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: the hub must be running to manage channel bindings.`);
       logError("Run `parachute start`, then retry.");
       return 1;
     }
-    logError(`parachute vault ${sub}: request failed: ${msg}`);
+    logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: request failed: ${msg}`);
     return 1;
   }
 
@@ -417,7 +419,7 @@ export async function vaultChannels(
         log(
           `Detached channel ${str(wire.channel_id, flags.channel ?? "")} on ${str(wire.relay_host, flags.relay ?? "")} from vault "${str(wire.vault)}".`,
         );
-        log("The vault itself is untouched — use `parachute vault remove` to destroy it.");
+        log("The vault itself is untouched — use `parachute vault rm` to destroy it.");
       } else {
         log("That channel was not attached to a vault on this hub. Nothing to do.");
       }
@@ -442,15 +444,15 @@ export async function vaultChannels(
   const { error, description } = asErrorBody(payload, res.status);
 
   if (res.status === 401 || res.status === 403) {
-    logError(`parachute vault ${sub}: the hub rejected the operator token (${description}).`);
+    logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: the hub rejected the operator token (${description}).`);
     logError("Run `parachute user password` to refresh the operator credential, then retry.");
     return 1;
   }
   if (error === "vault_not_found") {
-    logError(`parachute vault ${sub}: ${description}`);
+    logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: ${description}`);
     return 1;
   }
-  logError(`parachute vault ${sub}: ${error}: ${description}`);
+  logError(`parachute vault channel ${sub.replace(/-channels?$/, "")}: ${error}: ${description}`);
   return 1;
 }
 

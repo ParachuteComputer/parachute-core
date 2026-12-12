@@ -36,9 +36,10 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { resolveHubBaseUrl } from "./hub-control.ts";
 import { OperatorTokenExpiredError, useOperatorTokenWithAutoRotate } from "./operator-token.ts";
 
-/** Loopback hub base URL when none is injected. The hub pins 1939 (canonical-ports). */
+/** The canonical loopback hub base URL (1939). Callers resolve the real one with `resolveHubBaseUrl`. */
 export const DEFAULT_HUB_BASE_URL = "http://127.0.0.1:1939";
 
 /** Default poll interval + ceiling for async operations. */
@@ -106,7 +107,7 @@ export interface DriveModuleOpDeps {
   readonly db: Database;
   /** Hub issuer (origin) the operator token's `iss` is validated against. */
   readonly issuer: string;
-  /** Loopback hub base URL. Defaults to {@link DEFAULT_HUB_BASE_URL}. */
+  /** Loopback hub base URL. Defaults to {@link resolveHubBaseUrl} (the running hub's port, else parachute.yaml's server.port, else 1939). */
   readonly baseUrl?: string;
   /** configDir override (where operator.token lives). Defaults to `configDir()`. */
   readonly configDir?: string;
@@ -168,7 +169,7 @@ export async function driveModuleOp(
   deps: DriveModuleOpDeps,
 ): Promise<ModuleOpResult> {
   const doFetch = deps.fetch ?? fetch;
-  const baseUrl = (deps.baseUrl ?? DEFAULT_HUB_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = (deps.baseUrl ?? resolveHubBaseUrl(deps.configDir)).replace(/\/+$/, "");
 
   const bearer = await resolveOperatorBearer(deps);
 
@@ -279,7 +280,7 @@ export async function fetchModuleLogs(
   deps: DriveModuleOpDeps,
 ): Promise<ModuleLogsResult> {
   const doFetch = deps.fetch ?? fetch;
-  const baseUrl = (deps.baseUrl ?? DEFAULT_HUB_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = (deps.baseUrl ?? resolveHubBaseUrl(deps.configDir)).replace(/\/+$/, "");
   const bearer = await resolveOperatorBearer(deps);
 
   const res = await doFetch(`${baseUrl}/api/modules/${short}/logs`, {
@@ -368,7 +369,7 @@ export interface ModuleStatesResult {
  */
 export async function fetchModuleStates(deps: DriveModuleOpDeps): Promise<ModuleStatesResult> {
   const doFetch = deps.fetch ?? fetch;
-  const baseUrl = (deps.baseUrl ?? DEFAULT_HUB_BASE_URL).replace(/\/+$/, "");
+  const baseUrl = (deps.baseUrl ?? resolveHubBaseUrl(deps.configDir)).replace(/\/+$/, "");
   const timeoutMs = deps.statesFetchTimeoutMs ?? DEFAULT_STATES_FETCH_TIMEOUT_MS;
   const bearer = await resolveOperatorBearer(deps);
 

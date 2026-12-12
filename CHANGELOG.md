@@ -6,6 +6,28 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a hub on another port is reachable, and the first five minutes read as 0.9 (T-700 round 2; no schema change) [#PR]
+
+- **`vault rename`, `vault rm`, `vault channel …` and module operations find a hub on another port.** They called
+  127.0.0.1:1939 whatever the port, so with `server.port` set they failed with "The hub must be running" while it
+  ran. They now ask the running hub (`run/ready.json`, then its port file), then `parachute.yaml`'s `server.port`,
+  then 1939; never a `PORT` the shell happens to carry, so the operator token can't go to another server.
+  `start`/`stop`/`restart <module>` find the hub the same way. An operator token minted with `server.port` set now
+  names that port as its issuer (it named 1939, which the hub refused). One minted earlier names 1939; the error now
+  says so and that `parachute auth rotate-operator` makes a new one.
+- **`parachute backup status` says `degraded` and exits 1 while a vault's `vault.db` is missing**, with a `WARNING`
+  line per vault and the `parachute restore` that brings it back. `doctor` gives that restore as the fix.
+- **`parachute keys new --vault <name>` refuses a vault that doesn't exist**, naming the vaults there are, instead of
+  minting a key for a typo.
+- **An expired token gets a plain answer:** "this token expired; sign in again, or make a new key with
+  `parachute keys new`".
+- **Help and hints use the 0.9 names.** `vault export --help` and `vault import --help` print their usage;
+  `vault import` checks the path before the vault; an unknown command suggests the nearest one (`statsu` → `status`)
+  and `export` / `import` point at `vault export` / `restore`; bare `parachute logs` prints the hub log;
+  `vault pack add <name>` takes the named starter packs `add-pack` took. A test fails when a help text names a
+  command `changes-0.9.json` has replaced.
+- **Export → import keeps a note's body byte for byte.** Formats 2 to 4 no longer add a newline to a body without one.
+  A full re-export rewrites, once, each such note's file without its added newline (with `--git-commit`, one commit).
 ## Unreleased: one MCP tool list, and a tag-scoped key reaches only what is narrowed for it (T-700 K-8; no schema change) [#PR]
 
 - **A tag-scoped key reaches only the MCP tools the engine narrows for it (deny by default).** The tag-scope wrappers

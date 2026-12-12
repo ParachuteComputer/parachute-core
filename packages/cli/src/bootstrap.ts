@@ -53,7 +53,7 @@ Flags:
   --password-file <path>  read the account's password from a file
   --password-fd <n>       read the account's password from an open file descriptor
                           With neither, the account has no password: no web sign-in until
-                          \`parachute auth set-password\` is run.
+                          \`parachute user password\` is run.
   --vault <name>          the vault to create (default ${DEFAULT_VAULT}), with no git mirror
   --json                  print {created, admin, vault, operator_token_file, …} on stdout
 
@@ -340,7 +340,7 @@ export async function bootstrap(args: string[]): Promise<number> {
       console.log(`  account:        ${user.username}${accountCreated ? " (new)" : ""}`);
       console.log(`  vault:          ${vault}${vaultCreated ? " (new, no git mirror)" : ""}`);
       console.log(`  operator token: ${tokenFile} (${tokenIssued ? "written" : "kept"}, mode 0600)`);
-      if (accountCreated && password === undefined) console.log("  web sign-in:    off until `parachute auth set-password`");
+      if (accountCreated && password === undefined) console.log("  web sign-in:    off until `parachute user password`");
     }
     return EXIT.ok;
   } catch (err) {

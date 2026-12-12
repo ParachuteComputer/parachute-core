@@ -19,7 +19,7 @@
 
 import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync, statSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync, statSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -2727,5 +2727,70 @@ describe("pathless markdown notes export under their title (T-318 #16)", async (
 
     await exportVaultToDir(store, { outDir, exportedAt });
     expect(unpathedFiles(outDir)).toEqual(["Old jot.md"]);
+  });
+});
+
+describe("trailing-newline byte-for-byte preservation on export → import round-trip", () => {
+  const cases: Array<{ label: string; path: string; content: string }> = [
+    { label: "empty body", path: "NL/empty", content: "" },
+    { label: "no trailing newline", path: "NL/no-nl", content: "exact body without newline" },
+    { label: "one trailing newline", path: "NL/one-nl", content: "exact body with one newline\n" },
+    { label: "two trailing newlines", path: "NL/two-nl", content: "exact body with two newlines\n\n" },
+    { label: "single newline only", path: "NL/only-nl", content: "\n" },
+    {
+      label: "multi-line code without trailing newline",
+      path: "NL/applet-code",
+      content: 'import { Page } from "parachute";\nexport default function App() { return <Page title="Hi" />; }',
+    },
+  ];
+
+  it("toPortableMarkdown → parseFrontmatter preserves exact trailing newlines in formats 2, 3, and 4", () => {
+    for (const format of [2, 3, 4] as const) {
+      for (const c of cases) {
+        const md = toPortableMarkdown(
+          { id: `id-${c.path}`, path: c.path, content: c.content, created_at: "2026-05-12T00:00:00.000Z" },
+          format,
+        );
+        const parsed = parseFrontmatter(md, "export", undefined, { verbatimBody: true });
+        expect(parsed.content, `format=${format} case=${c.label}`).toBe(c.content);
+      }
+    }
+  });
+
+  it("exportVaultToDir → importPortableVault preserves exact note bodies byte-for-byte with zero trailing-newline drift", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "portable-md-nl-"));
+    try {
+      const store = new SqliteStore(new Database(":memory:"));
+      const ids = new Map<string, string>();
+      for (const c of cases) {
+        const n = await store.createNote(c.content, { path: c.path });
+        ids.set(c.label, n.id);
+      }
+
+      const outDir = join(tmpBase, "export");
+      await exportVaultToDir(store, { outDir, exportedAt: "2026-05-13T00:00:00.000Z" });
+
+      const freshStore = new SqliteStore(new Database(":memory:"));
+      const stats = await importPortableVault(freshStore, { inDir: outDir });
+      expect(stats.notes_created).toBe(cases.length);
+
+      for (const c of cases) {
+        const restored = await freshStore.getNote(ids.get(c.label)!);
+        expect(restored, c.label).toBeTruthy();
+        expect(restored!.content, `case=${c.label}`).toBe(c.content);
+      }
+
+      // Second round-trip (Box → Cloud → Box equivalent): still byte-for-byte identical.
+      const outDir2 = join(tmpBase, "export2");
+      await exportVaultToDir(freshStore, { outDir: outDir2, exportedAt: "2026-05-13T00:00:00.000Z" });
+      const thirdStore = new SqliteStore(new Database(":memory:"));
+      await importPortableVault(thirdStore, { inDir: outDir2 });
+      for (const c of cases) {
+        const restored = await thirdStore.getNote(ids.get(c.label)!);
+        expect(restored!.content, `second-hop case=${c.label}`).toBe(c.content);
+      }
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

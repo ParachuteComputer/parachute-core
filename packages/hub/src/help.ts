@@ -38,15 +38,15 @@ Usage:
                                     (a git-native PAT for pushing to a surface)
   parachute hub set-origin <url>    set the canonical public hub origin (OAuth issuer)
                                     — for reverse-proxy / Caddy-direct boxes
-  parachute vault <args...>         vault-specific ops (tokens, 2fa, config, init,
-                                    etc.) — forwards to parachute-vault.
-                                    For lifecycle, use \`parachute start|stop|restart|logs vault\`.
-                                    \`vault remove <name>\` is routed through the hub's
+  parachute vault <args...>         vault-specific ops (list, new, rename, rm, import,
+                                    export, history, schema, pack, channel).
+                                    For lifecycle, use \`parachute start|stop|restart|logs\`.
+                                    \`vault rm <name>\` is routed through the hub's
                                     identity cascade (revokes the vault's tokens/grants),
                                     not the raw mechanics-only delete.
-                                    \`vault attach-channel|detach-channel|list-channels\`
-                                    are hub-side: they bind a Buzz channel to a vault.
-                                    \`vault sync-channels\` runs one membership reconcile pass now.
+                                    \`vault channel attach|detach|list|sync\`
+                                    are hub-side: they bind a Buzz channel to a vault and
+                                    reconcile membership.
 
 Flags:
   --help, -h                        show this help (also per-subcommand: \`parachute <cmd> --help\`)
@@ -92,7 +92,7 @@ What it does:
   2. register + start the module under the hub supervisor (LIGHT by default —
      no interactive interview; for vault: no vault-name / MCP / token prompts
      and no competing standalone daemon). Pass \`--interactive\` to run the
-     service's own full setup (e.g. \`parachute-vault init\`) instead.
+     service's own full setup instead.
   3. assign a canonical port (1939–1949) and reflect it in
      \`~/.parachute/services.json\` — the single source of truth at boot
      (services follow a 4-tier resolvePort ladder; services.json wins).
@@ -200,11 +200,11 @@ Flags:
                             Caddy-direct boxes that bind loopback but are reached
                             over a public HTTPS URL (e.g. https://<ip>.sslip.io).
   --vault-name <name>       create the first vault in one shot (#478 Part 2).
-                            Runs \`parachute-vault create <name>\` after the hub
-                            is up. Non-fatal on re-run — \`create\` exits
-                            non-zero if the vault already exists, and that's
-                            tolerated. Must be a valid vault name: lowercase
-                            alphanumeric + hyphens/underscores, 2–32 chars.
+                            Runs \`parachute vault new <name>\` after the hub
+                            is up. Non-fatal on re-run — exits non-zero if the
+                            vault already exists, and that's tolerated. Must be
+                            a valid vault name: lowercase alphanumeric +
+                            hyphens/underscores, 2–32 chars.
                             Without this flag, the wizard owns vault creation
                             (the default experience is unchanged).
   --cli-wizard              skip the "browser or CLI?" prompt and walk the wizard
@@ -432,10 +432,9 @@ What it does:
 Flags:
   --json     emit a single JSON object instead of the human report
   --fix      repair canonical-port drift in services.json, rebuild stale
-             history hints of a vault (was \`parachute-vault history
-             rebuild-state\`) and delete OAuth clients nothing uses (was
-             \`parachute auth reap-clients\`) — and ONLY those. It is NOT a
-             "fix everything" flag; every other check stays report-only.
+             history hints of a vault, and delete unused OAuth clients — and
+             ONLY those. It is NOT a "fix everything" flag; every other check
+             stays report-only.
              Shows what changes first, then confirms before writing (a TTY
              prompts; --yes skips the prompt; a non-TTY without --yes lists
              what it would do and changes nothing). Idempotent.
@@ -574,11 +573,10 @@ Flags:
 
 Examples:
   parachute start                   bring everything up
-  parachute start vault             just vault, via the supervisor
-  parachute logs vault              watch what just started
+  parachute logs                    watch what just started
 
 Module start commands (run by the supervisor under \`serve\`):
-  vault     parachute-vault serve
+  vault     runs inside \`parachute serve\` itself (no separate process)
   surface   parachute-surface serve
   app       bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]> --package @openparachute/app
   notes     bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]>   # back-compat: legacy notes-daemon
@@ -692,9 +690,8 @@ export function logsHelp(): string {
   return `parachute logs — print service logs
 
 Usage:
-  parachute logs <service>          print the last 200 lines
-  parachute logs <service> -f       tail the log (like \`tail -f\`)
-  parachute logs hub                the full hub log (every module interleaved)
+  parachute logs [-f]               print the last 200 lines (-f to tail)
+  parachute logs <service> [-f]     filter logs to one service
 
 Where logs live:
   Supervised modules (the normal shape — hub-as-supervisor) write through
@@ -702,11 +699,11 @@ Where logs live:
   ~/.parachute/hub/logs/hub.log with a \`[<service>]\` line prefix.
   \`parachute logs <service>\` reads that stream filtered to the service's
   lines, prefix stripped (-n caps the MATCHING lines, not raw hub-log
-  lines; \`logs hub\` is unfiltered). A legacy per-service file
+  lines; \`parachute logs\` is unfiltered). A legacy per-service file
   (~/.parachute/<service>/logs/<service>.log) is read instead when it is
   fresher than the hub log — the pre-supervised install shape.
 
-If no log lines exist yet, prints a hint to \`parachute start <service>\`.
+If no log lines exist yet, prints a hint to \`parachute start\`.
 `;
 }
 
@@ -734,7 +731,7 @@ Flags:
                                     process with its vault, in the host's home,
                                     on 127.0.0.1 only, offline, managed by the
                                     host. Set it up with
-                                    \`parachute bootstrap --embedded\`.
+                                    \`parachute setup --embedded\`.
   --vault-listen 127.0.0.1:<port>   (embedded) the vault's port (default the
                                     home's vault/config.yaml, then 1940)
 

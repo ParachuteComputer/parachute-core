@@ -79,7 +79,7 @@ describe("import daemon-busy guard (vault#323)", () => {
       );
       expect(res.exitCode).toBe(1);
       expect(res.stderr).toMatch(/vault daemon is running on port/);
-      expect(res.stderr).toMatch(/parachute stop vault/);
+      expect(res.stderr).toMatch(/parachute stop/);
     } finally {
       server.stop(true);
     }

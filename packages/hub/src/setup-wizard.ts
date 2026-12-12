@@ -2188,7 +2188,7 @@ function renderClaimAlreadyHappenedPage(): string {
       <p class="subtitle">If you're the legitimate operator, sign in at
         <a href="/login"><code>/login</code></a>. If you've lost the
         password, restart the hub (which mints a fresh token) and use
-        <code>parachute auth set-password</code> from a shell with
+        <code>parachute user password</code> from a shell with
         access to the hub's PARACHUTE_HOME.</p>
       <p><a class="btn btn-primary" href="/login">Go to sign-in</a></p>
     </div>`;

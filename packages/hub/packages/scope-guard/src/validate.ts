@@ -462,8 +462,12 @@ export function createScopeGuard(opts: CreateScopeGuardOptions): ScopeGuard {
    * as the throwing tail of a try/catch without TS losing definite-assignment
    * narrowing on the value they were trying to compute. */
   function throwWrapped(err: unknown): never {
+    const code = classifyJoseError(err);
+    if (code === "expired") {
+      throw new HubJwtError(code, "this token expired; sign in again, or make a new key with `parachute keys new`");
+    }
     const msg = err instanceof Error ? err.message : String(err);
-    throw new HubJwtError(classifyJoseError(err), `hub JWT verification failed: ${msg}`);
+    throw new HubJwtError(code, `hub JWT verification failed: ${msg}`);
   }
 
   /**
@@ -743,7 +747,9 @@ export function createScopeGuard(opts: CreateScopeGuardOptions): ScopeGuard {
 function classifyJoseError(err: unknown): HubJwtErrorCode {
   if (!(err instanceof Error)) return "signature";
   const name = err.name;
-  if (name === "JWTExpired") return "expired";
+  if (name === "JWTExpired" || /"exp" claim timestamp check failed/i.test(err.message)) {
+    return "expired";
+  }
   if (name === "JWKSNoMatchingKey") return "kid";
   if (name === "JWKSInvalid" || name === "JWKSTimeout" || name === "JWKSMultipleMatchingKeys") {
     return "jwks";

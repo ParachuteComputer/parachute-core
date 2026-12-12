@@ -11,7 +11,7 @@ import { existsSync, rmSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
-export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk";
+export type BackupStatus = "ok" | "never" | "stale" | "failed" | "off" | "same-disk" | "degraded";
 
 let probe: (() => { status: BackupStatus; last_at?: string }) | null = null;
 

@@ -179,7 +179,7 @@ export function dataChecks(f: DataFindings): DataCheck[] {
       title: "No unused OAuth clients",
       status: "warn",
       detail: "could not check: hub.db exists but can't be read",
-      fix: "parachute auth reap-clients",
+      fix: "parachute doctor --fix",
     });
     return out;
   }
