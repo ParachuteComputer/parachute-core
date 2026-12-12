@@ -87,11 +87,20 @@ function vaultFolders(home: string): string[] {
       return readdirSync(join(home, folder))
         .filter((n) => {
           if (n.startsWith(".restoring-")) return false;
+          const p = join(home, folder, n);
+          let link = false;
           try {
-            const st = lstatSync(join(home, folder, n));
-            return st.isDirectory() || st.isSymbolicLink();
+            const st = lstatSync(p);
+            if (st.isDirectory()) return true;
+            link = st.isSymbolicLink();
           } catch {
-            return true; // can't tell: carried with the rest, never left behind
+            return false; // gone since it was listed
+          }
+          if (!link) return false;
+          try {
+            return statSync(p).isDirectory(); // a link to a file is no vault
+          } catch {
+            return true; // a link that leads nowhere now (a disk not mounted): carried as the link
           }
         })
         .map((n) => `${folder}/${n}`);
@@ -595,6 +604,27 @@ function newVaultName(home: string, as: string | undefined): string {
 
 /** vault.yaml under a new name, without the copy's own api_keys (it starts with no vault-local credentials). */
 export function renamedVaultYaml(text: string, name: string): string {
+  // Lines dropped as they are, so comments and layout stay; then checked with a YAML parser against what it must say
+  // (the original's settings, its name changed, no api_keys). Where it doesn't, the settings are written out afresh.
+  const trimmed = trimVaultYaml(text, name);
+  let was: unknown;
+  try {
+    was = Bun.YAML.parse(text);
+  } catch {
+    was = undefined;
+  }
+  // A file no YAML parser reads can't be checked: refused rather than guessed at (a guess could keep a key, or drop
+  // private_tags and show what was private).
+  if (!was || typeof was !== "object" || Array.isArray(was)) throw new RestoreError(EXIT.failed, "the snapshot's vault.yaml can't be read as YAML, so its keys can't be safely left out; nothing was changed");
+  const { api_keys: _dropped, name: _old, ...rest } = was as Record<string, unknown>;
+  const want = { name, ...rest };
+  try {
+    if (Bun.deepEquals(Bun.YAML.parse(trimmed), want)) return trimmed;
+  } catch {}
+  return `${Bun.YAML.stringify(want, null, 2).replace(/\n+$/, "")}\n`;
+}
+
+function trimVaultYaml(text: string, name: string): string {
   const out: string[] = [];
   let inKeys = false;
   let depth = 0; // open [ and { of a flow-style api_keys

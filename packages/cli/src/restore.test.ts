@@ -211,7 +211,7 @@ describe("parachute restore", () => {
     writeFileSync(join(h.base, "elsewhere", "vault.yaml"), "name: linked\n");
     symlinkSync(join(h.base, "elsewhere"), join(h.home, "vaults", "linked"));
     symlinkSync(join(h.base, "unmounted"), join(h.home, "vaults", "dangling")); // its disk isn't mounted
-    symlinkSync("loop", join(h.home, "vaults", "loop")); // can't be read: must not hide the others
+    symlinkSync("loop", join(h.home, "vaults", "loop")); // a link that can't be followed: must not hide the others
     writeFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "name: bare\n");
     const r = run((o, e) => restoreCommand([old, "--yes", "--json"], h.home, {}, o, e));
     expect(r.code, r.err).toBe(0);
@@ -222,6 +222,7 @@ describe("parachute restore", () => {
     expect(readFileSync(join(h.home, "vaults", "bare", "vault.yaml"), "utf8")).toBe("name: bare\n");
     expect(readFileSync(join(h.home, "vaults", "linked", "vault.yaml"), "utf8")).toBe("name: linked\n");
     expect(lstatSync(join(h.home, "vaults", "dangling")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(h.home, "vaults", "loop")).isSymbolicLink()).toBe(true);
   }, 60_000);
 
   test("an older snapshot keeps a vault in another folder than the home now does: refused, nothing changed", () => {
@@ -292,11 +293,24 @@ describe("parachute restore", () => {
     const yaml = 'name: notes\ncreated_at: "2026-12-01"\napi_keys:\n  - id: k1\n    key_hash: sha256:made-up\n  - id: k2\n    key_hash: sha256:also\ndescription: |\n  kept\n';
     expect(renamedVaultYaml(yaml, "notes-back")).toBe('name: notes-back\ncreated_at: "2026-12-01"\ndescription: |\n  kept\n');
     expect(renamedVaultYaml("api_keys:\n", "x")).toBe("name: x\n");
-    // A comment or a blank line inside the block, and an unindented list, don't end it.
-    expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    // A comment or a blank line inside the block doesn't end it; a file that isn't YAML is refused.
+    expect(renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    expect(() => renamedVaultYaml("name: a\napi_keys:\n  - id: k1\n# old\n\n  - id: k2\n    key_hash: h\n- id: k3\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
     // A flow list's closing bracket is the block's too.
     expect(renamedVaultYaml("name: a\napi_keys: [\n  {id: k1, key_hash: h},\n]\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
-    expect(renamedVaultYaml("name: a\napi_keys: [\n{id: k1, key_hash: h},\n] # keys\nother: 1\n", "b")).toBe("name: b\nother: 1\n");
+    expect(() => renamedVaultYaml("name: a\napi_keys: [\n{id: k1, key_hash: h},\n] # keys\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
+    // Quoted text with # or [ inside, a flow list opened a line later, a flow map continued at column 0: the
+    // settings after it survive and no key does, whatever the layout.
+    const parse = (y: string) => Bun.YAML.parse(y) as Record<string, unknown>;
+    for (const y of [
+      'name: a\napi_keys: [{id: k1, label: "laptop #2"}]\ndescription: x\nprivate_tags: [y]\n',
+      'name: a\napi_keys: [{id: k1, label: "a [b"}]\nprivate_tags: [y]\n',
+    ]) {
+      const { api_keys: _k, ...rest } = parse(y);
+      expect(parse(renamedVaultYaml(y, "b"))).toEqual({ ...rest, name: "b" });
+    }
+    // Not YAML at all (a flow list broken across column 0): refused, never guessed at.
+    expect(() => renamedVaultYaml("name: a\napi_keys:\n  [\n{id: k1, key_hash: h},\n]\nother: 1\n", "b")).toThrow(/can't be read as YAML/);
     // Any other top-level line ends it: a quoted key keeps its place.
     expect(renamedVaultYaml('name: a\napi_keys:\n  - id: k1\n"private_tags": [x]\n', "b")).toBe('name: b\n"private_tags": [x]\n');
   });
