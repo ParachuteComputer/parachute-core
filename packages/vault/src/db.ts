@@ -22,6 +22,12 @@ export function openVaultDb(name: string): Database {
   const dir = vaultDir(name);
   mkdirSync(dir, { recursive: true });
   const db = new Database(vaultDbPath(name));
-  applyConnectionPragmas(db);
+  try {
+    applyConnectionPragmas(db);
+  } catch (err) {
+    // A damaged file fails here first (R3-P1-15): don't leave the handle open.
+    db.close();
+    throw err;
+  }
   return db;
 }

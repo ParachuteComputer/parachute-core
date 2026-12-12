@@ -484,8 +484,9 @@ with `transcribe_error` and `transcribe_error_code`; 4xx responses are treated a
 
 The `local` engine transcribes a recording longer than 10 minutes in windows cut at a pause, one at a time; while it
 runs, the attachment carries `transcribe_progress: { done, of }`. A window that keeps failing ends the job `failed`
-with `transcribe_partial: true`, the words so far in `transcript` (and in the transcript note's body) and
-`transcribe_partial_seconds`, how much audio they cover. Until a retry succeeds, a failed retry leaves them and the
+with `transcribe_partial: true`, the words so far in `transcript` (and in the transcript note's body, or for a voice
+memo in its own body, followed by `_Transcription incomplete: earlier words kept; retry to finish._`) and
+`transcribe_partial_seconds`, how much audio they cover. A successful retry replaces that block whole. Until a retry succeeds, a failed retry leaves them and the
 note's body alone; a retry that ends partial replaces them only if it covers at least as much audio. `GET /api/vault` reports `transcription.long_audio: true` when the ready engine takes
 a long recording whole (`local` or `http`), so a client need not slice it.
 

@@ -9,6 +9,7 @@
  */
 
 import type { Note, Store } from "../types.js";
+import { holdUpdated } from "../store.js";
 import { BuiltinRecordError, BuiltinTypeLockedError, reshape } from "../builtin-types.js";
 import { applyContentRange } from "../content-range.js";
 import { expandContent } from "../expand.js";
@@ -454,6 +455,51 @@ function foldRestTypes(
       { status: 422 },
     );
   }
+}
+
+/**
+ * R3-P2-10..13: the shape of a write's `tags`, `types` and `metadata` (`fields` on /api/records), checked before
+ * anything reads them. `tags`/`types` are lists of names (on update also `{add, remove}` of lists); `metadata` is a
+ * plain object. A wrong shape is a 400 naming the field, never a 500 and never stored. Batch items too.
+ */
+function writeShapeRefusal(body: unknown, mode: "create" | "update"): Response | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const refuse = (field: string, want: string) =>
+    json({ error: `\`${field}\` must be ${want}`, error_type: "invalid_request", field, hint: `send \`${field}\` as ${want}` }, 400);
+  const names = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  const one = (item: Record<string, unknown>, at: string): Response | null => {
+    for (const key of ["tags", "types"] as const) {
+      const v = item[key];
+      if (v === undefined || v === null || names(v)) continue;
+      const list = key === "tags" ? 'a list of names, e.g. ["work"]' : 'a list of type names, e.g. ["task"]';
+      if (mode === "update" && typeof v === "object" && !Array.isArray(v)) {
+        const ops = v as Record<string, unknown>;
+        for (const op of ["add", "remove"] as const) {
+          if (ops[op] !== undefined && ops[op] !== null && !names(ops[op])) return refuse(`${at}${key}.${op}`, list);
+        }
+        continue;
+      }
+      return refuse(`${at}${key}`, mode === "update" ? `${list}, or {add: [...], remove: [...]}` : list);
+    }
+    const m = item.metadata;
+    if (m !== undefined && m !== null && (typeof m !== "object" || Array.isArray(m))) {
+      return refuse(`${at}metadata`, 'an object of named fields, e.g. {"amount": 3} (`fields` on /api/records)');
+    }
+    return null;
+  };
+  const top = body as Record<string, unknown>;
+  const refused = one(top, "");
+  if (refused) return refused;
+  if (mode === "create" && Array.isArray(top.notes)) {
+    for (let i = 0; i < top.notes.length; i++) {
+      const item = top.notes[i];
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const r = one(item as Record<string, unknown>, `notes[${i}].`);
+        if (r) return r;
+      }
+    }
+  }
+  return null;
 }
 
 function parseIncludeDerived(url: URL): boolean {
@@ -1508,6 +1554,8 @@ async function handleNotesInner(
     if (method === "POST") {
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
+      const badShape = writeShapeRefusal(parsedBody.body, "create");
+      if (badShape) return badShape;
       // T-318 §8a: `types` land in the one membership store with the tags.
       const folded = foldRestTypes(store.db, req, parsedBody.body, "create", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), false, writeCtx.member === true);
       if (folded instanceof Response) return folded;
@@ -2647,6 +2695,8 @@ async function handleNotesInner(
       // shape parsed the body only after the not-found check.
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
+      const badPatchShape = writeShapeRefusal(parsedBody.body, "update");
+      if (badPatchShape) return badPatchShape;
       // A tags array on PATCH is ignored on an existing note (and the if_missing create path takes {add} as well),
       // so types go with tags: {add, remove}, or alone, on every branch; mixing them is refused, never dropped.
       if ((parsedBody.body as any)?.types !== undefined && Array.isArray((parsedBody.body as any)?.tags)) {
@@ -3132,7 +3182,11 @@ async function handleNotesInner(
         isSkillTags(body.tags?.add, skillTypesBeforePatch) ||
         isSkillTags(body.tags?.remove, skillTypesBeforePatch);
       refuseNotificationSideChanges(note, { tags: body.tags, links: body.links });
-      const { result: linkWarnings, skills_rev_after: patchRevAfter } = await withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
+      // R3-P1-01/02: the update, its tag/type changes and its links are several store writes; the `updated` event
+      // waits for the last of them and fires once, carrying the note as it then stands (store.holdUpdated). Without
+      // this a subscriber heard the new body with the old tags and, when a watched tag or type was removed, never
+      // a `remove`.
+      const { result: linkWarnings, skills_rev_after: patchRevAfter } = await holdUpdated(store, [note.id], () => withSkillsPrecondition(db, patchIfSkillsRev, patchTouchedSkill, async () => {
         if (Object.keys(updates).length > 0 || hasTagMutation || hasLinkMutation) {
           // Write-attribution (vault#298) — REST update. Stamp the most-recent-
           // write columns on the same UPDATE that bumps updated_at. `updates`
@@ -3174,7 +3228,7 @@ async function handleNotesInner(
           }
         }
         return warnings;
-      });
+      }));
 
       // Response shape: full Note (back-compat default) or lean NoteIndex
       // (vault#285 friction point 2.response — opt-out for callers making

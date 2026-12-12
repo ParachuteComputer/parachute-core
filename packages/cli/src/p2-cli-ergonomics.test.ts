@@ -121,9 +121,9 @@ describe("P2 CLI ergonomics — deprecated CLI hints updated to 0.9 names", () =
 
   test("`parachute vault new` and `parachute-core probe --help` recommend `parachute keys new`, never `auth mint-token`", () => {
     const home = join(root, "vault-new-hint");
-    const created = runCli(home, ["vault", "new", "demo", "--no-mirror"]);
+    const created = runCli(home, ["vault", "new", "garden", "--no-mirror"]);
     expect(created.code, created.stderr).toBe(0);
-    expect(created.stdout).toContain("parachute keys new <name> --vault demo --can read");
+    expect(created.stdout).toContain("parachute keys new <name> --vault garden --can read");
     expect(created.stdout).not.toContain("auth mint-token");
 
     const probeHelp = Bun.spawnSync([process.execPath, fileURLToPath(new URL("./parachute-core.ts", import.meta.url)), "probe", "--help"], {
@@ -150,14 +150,14 @@ describe("R2-P2-04 — keys new validates vault existence", () => {
     expect(noVaults.stderr).toContain("typo");
     expect(noVaults.stderr).toContain("parachute vault new");
 
-    // Create a vault `demo`, then try to mint for a typo `dem0`.
-    const created = runCli(home, ["vault", "new", "demo", "--no-mirror"]);
+    // Create a vault `garden`, then try to mint for a typo `garde`.
+    const created = runCli(home, ["vault", "new", "garden", "--no-mirror"]);
     expect(created.code, created.stderr).toBe(0);
 
-    const typo = runCli(home, ["keys", "new", "bot", "--vault", "dem0", "--can", "read"]);
+    const typo = runCli(home, ["keys", "new", "bot", "--vault", "garde", "--can", "read"]);
     expect(typo.code).toBe(1);
-    expect(typo.stderr).toContain("dem0");
-    expect(typo.stderr).toContain("demo");
+    expect(typo.stderr).toContain("garde");
+    expect(typo.stderr).toContain("garden");
     expect(typo.stdout.trim()).toBe("");
 
     // Confirm no key was minted for the typo.
@@ -166,7 +166,7 @@ describe("R2-P2-04 — keys new validates vault existence", () => {
     expect(JSON.parse(listed.stdout).some((k: { name: string }) => k.name === "bot")).toBe(false);
 
     // Valid vault succeeds.
-    const ok = runCli(home, ["keys", "new", "bot", "--vault", "demo", "--can", "read"]);
+    const ok = runCli(home, ["keys", "new", "bot", "--vault", "garden", "--can", "read"]);
     expect(ok.code, ok.stderr).toBe(0);
     expect(ok.stdout.trim().split("\n").pop()!.split(".").length).toBe(3);
   });

@@ -6,6 +6,22 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-700 round 3)
+- `core/src/rest/notes.ts` PATCH and MCP `update-note`: the note's `updated` event is held while the update and its
+  tag/type/link writes run (`store.holdUpdated(ids, fn)`, per note, no transaction held), then fired once with the note
+  read after commit (R3-P1-01/02). `src/subscriptions.ts` drops its macrotask wait and second read. The transcription
+  and embedding workers skip a vault whose `vault.db` is missing or damaged instead of stopping at it.
+- `core/src/rest/notes.ts`: `tags`/`types` (lists of strings, or `{add, remove}` of them on PATCH) and `metadata` (a
+  plain object) are checked on POST (each batch item) and PATCH: `400 invalid_request` with `field` (R3-P2-10..13).
+- `src/vault-store.ts`: `VaultDataUnreadableError` (`503 vault_data_unreadable`, `vault`, `file`, `hint`) for a
+  `vault.db` SQLite can't read (`SQLITE_NOTADB`/`SQLITE_CORRUPT`); boot skips it, the router answers it, and the mark
+  clears when the file changes (R3-P1-15).
+- `src/transcription-worker.ts`: a partial run on an in-body memo writes the words so far plus
+  `_Transcription incomplete: earlier words kept; retry to finish._`, remembered as `transcribe_partial_body`; success
+  and write-back replace the block whole. `src/transcript-segments.ts`: a write-back without `engine` records
+  `transcribe_engine: "external"`. Markers are defined once there (R3-P2-05/08).
+- `src/vault-name.ts`: `RESERVED_VAULT_NAMES` adds Cloud's reserved names (`notes` among them) (R3-P2-09).
+
 ### Changed (T-700 K-8: one MCP tool list; tag scope deny by default)
 - `core/src/mcp-surface.ts` exports `OLD_TOOL_NAMES` (the nine short aliases and the five note-named tools),
   `listedTools(surface, caller)` and `callableTool(surface, caller, name)`; the box's MCP door (`src/mcp-http.ts`) lists

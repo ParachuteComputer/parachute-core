@@ -9,6 +9,9 @@
 // beside the live one while serve runs, and serve answers for it; `restore <export.tar> --as <new>` imports an export.
 // A vault whose vault.db is deleted (T-700 P0-1, P0-2): serve answers 503 vault_data_missing for it, never an empty
 // vault, and the next backup keeps the earlier good snapshot, which still verifies.
+// A vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16): serve starts and serves the other vaults, answers
+// 503 vault_data_unreadable for it, `status` flags it, and `restore <snapshot> --yes` puts it back byte for byte,
+// recording it "unreadable, not rescued".
 //
 // Runs on the candidate (`TMPDIR=/tmp bun run candidate -- suites/lifecycle/box-backup.test.ts`), made-up data only.
 import { describe, expect, test } from "bun:test";
@@ -341,5 +344,69 @@ describe("a vault whose vault.db is deleted (T-700 P0-1, P0-2)", () => {
     } finally {
       await s.stop();
     }
+  }, 240_000);
+});
+
+describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () => {
+  test("serve starts and serves the healthy vault, 503 for the damaged one; status flags it; restore --yes puts it back byte for byte", async () => {
+    const { h, name, dir } = await home("data-damaged");
+    const other = `${name}-ok`;
+    const made = await cli(h, ["create", other, "--no-mirror", "--json"], { vault: true });
+    expect(made.code, tail(made.stderr)).toBe(0);
+    for (let i = 0; i < 4; i++) seed(h, name, `n${i}`, `made-up note ${i}`);
+    seed(h, other, "k1", "the healthy vault's note");
+    const good = await cli(h, ["backup", "now", "--json"]);
+    expect(good.code, tail(good.stderr)).toBe(0);
+    const snap = JSON.parse(good.stdout).snapshot as string;
+    const snapDb = join(dir, "snapshots", snap, "home", "vault", "data", name, "vault.db");
+    const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+
+    // Stopped: the damaged vault's first 8 KiB overwritten (its header and first pages gone).
+    const dbPath = join(h, "vault", "data", name, "vault.db");
+    for (const f of ["vault.db-wal", "vault.db-shm"]) rmSync(join(h, "vault", "data", name, f), { force: true });
+    const bytes = readFileSync(dbPath);
+    bytes.fill(0x41, 0, 8192);
+    writeFileSync(dbPath, bytes);
+    const damagedSha = sha(dbPath);
+
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const operator = `op-${randomBytes(16).toString("hex")}`;
+    const s = serveInNs(h, { PORT: String(port), PARACHUTE_BIND_HOST: "127.0.0.1", PARACHUTE_HUB_ORIGIN: origin, VAULT_AUTH_TOKEN: operator, PARACHUTE_BACKUP_SCHEDULE: "off" });
+    try {
+      const up = await until(async () => s.proc.exitCode !== null || (await s.ask(`${origin}/health`)).status === 200, 45_000);
+      expect(up && s.proc.exitCode === null, tail(s.log())).toBe(true); // not exit 75
+      const ok = await s.ask(`${origin}/vault/${other}/api/notes/k1`, operator);
+      expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+      const bad = await s.ask(`${origin}/vault/${name}/api/notes`, operator);
+      expect(bad.status, JSON.stringify(bad.body)).toBe(503);
+      expect(bad.body).toMatchObject({ error_type: "vault_data_unreadable", vault: name, file: `vault/data/${name}/vault.db` });
+      expect(JSON.stringify(bad.body)).not.toContain(h); // never the home's absolute path
+      expect(bad.body.message).toContain(`parachute restore <snapshot> --vault ${name} --as ${name}-recovered`);
+      expect(bad.body.message).toContain("parachute doctor");
+      expect(sha(dbPath)).toBe(damagedSha); // left as it was: nothing made or written in its place
+      const st = await cli(h, ["status"], { env: { PORT: String(port) } });
+      expect(st.code).not.toBe(0);
+      expect(st.stdout).toContain(`vault ${name}: DAMAGED`);
+      expect(st.stdout).not.toContain(`vault ${other}: DAMAGED`);
+      // The way back while serving: the vault from the snapshot beside the live ones, served at once.
+      const beside = await cli(h, ["restore", snap, "--vault", name, "--as", `${name}-recovered`, "--json"]);
+      expect(beside.code, tail(beside.stderr)).toBe(0);
+      expect(await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000)).toBe(true);
+    } finally {
+      await s.stop();
+    }
+
+    // Stopped: the whole home back. The damaged vault can't be rescued: it says so, and the restore goes on.
+    const r = await cli(h, ["restore", snap, "--yes", "--json"]);
+    expect(r.code, tail(r.stderr)).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.not_rescued).toEqual([expect.objectContaining({ vault: name, status: "unreadable, not rescued" })]);
+    expect(JSON.parse(readFileSync(join(out.rescue_dir, `${name}.json`), "utf8")).status).toBe("unreadable, not rescued");
+    expect(sha(join(out.moved_aside, "vault", "data", name, "vault.db"))).toBe(damagedSha); // the damaged file kept aside
+    expect(sha(dbPath)).toBe(sha(snapDb)); // the vault as backed up, byte for byte
+    const v = new Database(dbPath, { readonly: true });
+    expect((v.query("SELECT count(*) AS n FROM notes WHERE id LIKE 'n%'").get() as { n: number }).n).toBe(4);
+    v.close();
   }, 240_000);
 });

@@ -1,0 +1,69 @@
+// Refusals a door owes a caller who sent the wrong thing (pre-beta round 3): every door answers them the same.
+//
+//   R3-P2-10..13  a record's `tags`/`types` are lists of names and its `fields` (`metadata` on /api/notes) an object:
+//                 "a,b", "amount=3" or [1,2] is a 400 naming the field, never a 500 and never stored.
+//   R3-P2-04      the per-vault token mint makes whole-vault tokens: a body naming `scoped_tags` is a 400
+//                 (`scoped_tags_unsupported`), never a token wider than was asked for.
+//   R3-P2-09      a vault can't be named `notes` (Cloud reserves it; a box vault keeps its name when it moves).
+//
+// Written red against 9edfd5a on the box (the wrong shapes were stored, scoped_tags minted an unscoped token, and
+// `notes` was a fine name), green with the change that adds them.
+import { describe, expect, test } from "bun:test";
+import { accountToken, door, enc, rest, runId, safeFetch } from "./_door.ts";
+
+const owner = rest("write");
+
+describe("a wrong-shaped record write is a 400 naming the field", () => {
+  const cases: Array<[string, string, Record<string, unknown>, string]> = [
+    ["records: types as a string", "/records", { body: "x", types: "a,b" }, "types"],
+    ["records: tags as a string", "/records", { body: "x", tags: "a,b" }, "tags"],
+    ["records: fields as a string", "/records", { body: "x", fields: "amount=3" }, "fields"],
+    ["records: fields as an array", "/records", { body: "x", fields: [1, 2] }, "fields"],
+    ["notes: tags as a string", "/notes", { content: "x", tags: "a,b" }, "tags"],
+    ["notes: metadata as a string", "/notes", { content: "x", metadata: "amount=3" }, "metadata"],
+    ["notes: metadata as an array", "/notes", { content: "x", metadata: [1, 2] }, "metadata"],
+  ];
+  for (const [what, route, body, field] of cases) {
+    test(what, async () => {
+      const path = `${runId("shape")}/${runId("r")}`;
+      const r = await owner.post(route, { ...body, path });
+      expect(r.status, r.text.slice(0, 200)).toBe(400);
+      // the field the caller sent is named, in its own words or the twin's
+      expect(JSON.stringify(r.body)).toContain(field);
+      expect((await owner.get(`/notes/${enc(path)}`)).status, "nothing was stored").toBe(404);
+    });
+  }
+
+  test("a PATCH with tags.remove naming a number, or metadata as a string, is a 400 and changes nothing", async () => {
+    const made = await owner.post("/notes", { content: "kept", tags: [`keep-${runId("t")}`], metadata: { amount: 1 } });
+    expect(made.status).toBe(201);
+    for (const change of [{ tags: { remove: [42] } }, { metadata: "amount=3" }, { tags: { add: "a,b" } }]) {
+      const r = await owner.patch(`/notes/${enc(made.body.id)}`, { content: "never", force: true, ...change });
+      expect(r.status, r.text.slice(0, 200)).toBe(400);
+    }
+    const after = await owner.get(`/notes/${enc(made.body.id)}`);
+    expect(after.body.content).toBe("kept");
+    expect(after.body.metadata).toEqual({ amount: 1 });
+  });
+});
+
+test("the per-vault token mint refuses scoped_tags with 400 scoped_tags_unsupported", async () => {
+  const r = await safeFetch(`${door().issuer}/account/vaults/${enc(door().vault)}/token`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" },
+    body: JSON.stringify({ scopes: [`vault:${door().vault}:read`], scoped_tags: ["work"] }),
+  });
+  const body: any = await r.json().catch(() => ({}));
+  expect(r.status, JSON.stringify(body).slice(0, 200)).toBe(400);
+  expect(body.error).toBe("scoped_tags_unsupported");
+  expect(body.vault_token).toBeUndefined();
+});
+
+test("a vault can't be named `notes`", async () => {
+  const r = await safeFetch(`${door().issuer}/account/vaults`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" },
+    body: JSON.stringify({ name: "notes" }),
+  });
+  expect(r.status, (await r.text()).slice(0, 200)).toBe(400);
+});

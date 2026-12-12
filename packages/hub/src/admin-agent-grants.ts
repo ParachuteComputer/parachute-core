@@ -87,7 +87,7 @@ import { type PendingFlow, deleteFlow, getFlowByState, putFlow } from "./oauth-f
 import { isSafeHubReturnTo } from "./oauth-handlers.ts";
 import { findSession, parseSessionCookie } from "./sessions.ts";
 import { isHubAdmin } from "./users.ts";
-import { validateVaultName } from "./vault-name.ts";
+import { validateExistingVaultName } from "./vault-name.ts";
 
 /**
  * TTL of a minted vault grant token. 90 days — matches the Connections
@@ -387,10 +387,11 @@ function parseConnectionSpec(raw: unknown): { spec: ConnectionSpec } | { error: 
   }
 
   if (kind === "vault") {
-    // Full vault-name validation (reviewer N4) — length + charset + reserved
-    // names (`admin`, `list`, `new`, `assets`). Rejecting reserved names here
-    // stops a phantom pending row that could never be approved.
-    const v = validateVaultName(target);
+    // Full vault-name validation (reviewer N4) — length + charset + the route
+    // names Box shadows (`admin`, `list`, `new`, `assets`), which stops a phantom
+    // pending row that could never be approved. Cloud's reserved names bind
+    // creation only (R3-P2-09): an existing vault under one can still connect.
+    const v = validateExistingVaultName(target);
     if (!v.ok) {
       return { error: `connection.target ${v.error}` };
     }

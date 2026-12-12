@@ -7,7 +7,8 @@
  * rejected up front.
  *
  * Rule: lowercase alphanumeric + hyphens or underscores, 2–32 chars, with
- * `list` / `new` / `assets` / `admin` reserved. Used by the `init` prompt,
+ * `list` / `new` / `assets` / `admin` and Cloud's names reserved
+ * (`RESERVED_VAULT_NAMES`). Used by the `init` prompt,
  * the `--vault-name` flag, the `PARACHUTE_VAULT_NAME` env var at server
  * first-boot, and (since the 2026-06-09 hub-module-boundary migration B2)
  * `cmdCreate` — every name-minting edge shares this one validator.
@@ -33,11 +34,24 @@ const VAULT_NAME_MAX_LEN = 32;
  *     this daemon's own routing dispatch `/vault/admin/*` before the
  *     per-vault branch, so a vault named `admin` would be fully shadowed.
  */
+/**
+ * Portability (R3-P2-09): Cloud (parachute-cloud `workers/identity/src/vaults.ts`) refuses these names at creation,
+ * so Box refuses them too: a vault made here keeps its name when it moves to Cloud. Box adds its own route names
+ * (`list`, `new`, `assets`, `admin`). Creation-only: an existing vault under one of these names keeps working, and
+ * can be renamed away or deleted.
+ */
 export const RESERVED_VAULT_NAMES: ReadonlySet<string> = new Set([
   "list",
   "new",
   "assets",
   "admin",
+  // Cloud's reserved names (R3-P2-09)
+  "www", "api", "cloud", "identity", "id", "hub", "vault", "vaults",
+  "mail", "smtp", "email", "dev", "demo", "u", "app", "apps", "help", "support",
+  "status", "docs", "doc", "blog", "notes", "static", "cdn", "test",
+  "staging", "prod", "production", "billing", "account", "accounts", "login",
+  "logout", "signup", "signin", "console", "oauth", "auth", "well-known",
+  "settings", "me", "root", "system",
 ]);
 
 /**

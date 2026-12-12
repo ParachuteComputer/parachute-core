@@ -2484,10 +2484,12 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
 
     expect(calls).toBe(2);
 
-    // Legacy memo: the body gets only the failure marker (a retry replaces it with the full text, so writing the
-    // partial words there would duplicate them); the words so far stay on the attachment.
+    // Legacy memo (R3-P2-05): the body keeps the words so far, with a note that they stop short; the attachment
+    // remembers the block so a retry replaces it whole (below, at the end of this test).
     const legacyNote = await store.getNote("c5-partial-legacy");
-    expect(legacyNote!.content).toBe("# Long talk\n\n_Transcription unavailable._\n");
+    expect(legacyNote!.content).toBe(
+      "# Long talk\n\nFirst hour words. Second window words.\n\n_Transcription incomplete: earlier words kept; retry to finish._\n",
+    );
     const [legacyAtt] = await store.getAttachments("c5-partial-legacy");
     expect(legacyAtt!.metadata?.transcribe_status).toBe("failed");
     expect(legacyAtt!.metadata?.transcribe_partial).toBe(true);
@@ -2495,6 +2497,35 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     expect(legacyAtt!.metadata?.transcribe_error_code).toBe("whisper_cli_error");
     expect(legacyAtt!.metadata?.transcribe_progress).toBeUndefined();
     expect(existsSync(join(assetsRoot, "memos/c5-partial-legacy.webm"))).toBe(true);
+
+    // The retry route re-stamps the stub and resets status; a full success replaces the kept block whole: no words
+    // twice, no stale "incomplete" note.
+    {
+      const legacyRow = (await store.getNote("c5-partial-legacy"))!;
+      await store.updateNote(legacyRow.id, { metadata: { ...(legacyRow.metadata as object), transcribe_stub: true } });
+      const { transcribe_error: _le, transcribe_error_code: _lc, transcribe_attempts: _la, ...legacyRetry } =
+        legacyAtt!.metadata as Record<string, unknown>;
+      await store.setAttachmentMetadata(legacyAtt!.id, { ...legacyRetry, transcribe_status: "pending" });
+      const fullWorker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        resolveAssetsDir: () => assetsRoot,
+        getAudioRetention: () => "keep",
+        provider: { name: "local", available: async () => ({ ok: true }), transcribe: async () => ({ text: "First hour words. Second window words. Third window words." }) },
+        pollIntervalMs: 10_000_000,
+        logger: silentLogger,
+      });
+      // Only the legacy memo is pending again; the auto one stays failed until its own retry below.
+      try {
+        expect(await fullWorker.tick()).toBe(1);
+      } finally {
+        await fullWorker.stop();
+      }
+      expect((await store.getNote("c5-partial-legacy"))!.content).toBe("# Long talk\n\nFirst hour words. Second window words. Third window words.\n");
+      const [doneAtt] = await store.getAttachments("c5-partial-legacy");
+      expect(doneAtt!.metadata?.transcribe_status).toBe("done");
+      expect(doneAtt!.metadata?.transcribe_partial_body).toBeUndefined();
+    }
 
     // Auto sidecar note preserves the transcribed words even while status is failed for retry.
     const autoTranscript = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");

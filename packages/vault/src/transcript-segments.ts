@@ -203,15 +203,30 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function markersFor(segmentIndex: number | undefined): { pending: string; unavailable: string } {
-  if (segmentIndex === undefined) {
-    return { pending: "_Transcript pending._", unavailable: "_Transcription unavailable._" };
-  }
+const BARE_PENDING = "_Transcript pending._";
+const BARE_UNAVAILABLE = "_Transcription unavailable._";
+const BARE_INCOMPLETE = "_Transcription incomplete: earlier words kept; retry to finish._";
+
+/**
+ * The in-body markers for an attachment, honoring `segment_index` (voice W2, segmented recordings). `undefined`
+ * yields the bare markers; an integer ≥ 0 yields this part's, with part number N = segment_index + 1:
+ *   `_Transcript pending (part N)._` / `_Transcription unavailable (part N)._` /
+ *   `_Transcription incomplete (part N): earlier words kept; retry to finish._`
+ * One definition for the worker and the write-back.
+ */
+export function markersFor(segmentIndex: number | undefined): { pending: string; unavailable: string; incomplete: string } {
+  if (segmentIndex === undefined) return { pending: BARE_PENDING, unavailable: BARE_UNAVAILABLE, incomplete: BARE_INCOMPLETE };
   const n = segmentIndex + 1;
   return {
     pending: `_Transcript pending (part ${n})._`,
     unavailable: `_Transcription unavailable (part ${n})._`,
+    incomplete: `_Transcription incomplete (part ${n}): earlier words kept; retry to finish._`,
   };
+}
+
+/** The body block a partial run writes: the words so far, then the note that says they stop short (R3-P2-05). */
+export function partialBlock(words: string, incomplete: string): string {
+  return words.length > 0 ? `${words}\n\n${incomplete}` : incomplete;
 }
 
 /**
@@ -253,11 +268,8 @@ export async function applyTranscriptWriteback(opts: {
   const speakerBody = diarizeOff ? null : formatSpeakerTurns(segments);
   const noteBodyText = speakerBody ?? rawText;
 
-  const engine = payload.engine
-    ? (normalizeTranscriptionEngine(payload.engine) ?? payload.engine)
-    : typeof prevMeta.transcribe_engine === "string"
-      ? prevMeta.transcribe_engine
-      : "external";
+  // A write-back that names no engine came from outside: "external", never the engine of an earlier run (R3-P2-08).
+  const engine = payload.engine ? (normalizeTranscriptionEngine(payload.engine) ?? payload.engine) : "external";
 
   const model =
     payload.model !== undefined
@@ -349,6 +361,7 @@ export async function applyTranscriptWriteback(opts: {
   delete nextMeta.transcribe_progress;
   delete nextMeta.transcribe_partial;
   delete nextMeta.transcribe_partial_seconds;
+  delete nextMeta.transcribe_partial_body;
 
   await store.setAttachmentMetadata(attachment.id, nextMeta, { skillAuthority });
 
@@ -376,8 +389,10 @@ export async function applyTranscriptWriteback(opts: {
         prevMeta.segment_index >= 0
           ? prevMeta.segment_index
           : undefined;
-      const { pending, unavailable } = markersFor(segIdx);
-      const markerRe = new RegExp(`${escapeRegExp(pending)}|${escapeRegExp(unavailable)}`);
+      const { pending, unavailable, incomplete } = markersFor(segIdx);
+      // A partial run's kept words (R3-P2-05) are replaced whole, block first.
+      const priorPartial = typeof prevMeta.transcribe_partial_body === "string" ? partialBlock(prevMeta.transcribe_partial_body, incomplete) : null;
+      const markerRe = new RegExp([...(priorPartial ? [priorPartial] : []), pending, unavailable, incomplete].map(escapeRegExp).join("|"));
 
       const transform = (fresh: Note): { content?: string; metadata?: Record<string, unknown> } | null => {
         const noteMeta = (fresh.metadata as Record<string, unknown> | undefined) ?? {};

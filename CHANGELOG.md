@@ -6,6 +6,29 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: one damaged vault no longer takes the box down, and live sockets hear a record leave (T-700 round 3; no schema change) [#PR]
+
+- **A damaged `vault.db` no longer stops `parachute serve`.** One vault whose database SQLite can't read (overwritten,
+  corrupted) made serve exit 75, taking every healthy vault, the hub and MCP down. Now the others start; that vault
+  is left as it is and answers `503 vault_data_unreadable`, naming `parachute restore <snapshot> --vault <v> --as
+  <v>-recovered` and `parachute doctor`, until its file changes. `parachute status` flags it (`DAMAGED`) and exits 1.
+- **`parachute restore <snapshot> --yes` restores over a damaged `vault.db`.** Its rescue export aborted on that file
+  ("file is not a database"). It now records the vault as `unreadable, not rescued` (in the reply's `not_rescued` and
+  the rescue folder) and goes on; the damaged file stays in the home moved aside.
+- **A PATCH that takes a record out of a live socket's scope sends `remove`.** Changing the body and dropping the
+  watched tag (or retyping a record out of a typed key's types) in one PATCH sent an `upsert` carrying the new body
+  and the half-applied tags, and never `remove`. A PATCH (and MCP `update-note`) now fires one event, after its last
+  write, with the record as it then stands.
+- **Wrong-shaped writes are 400s.** `tags`/`types` that aren't lists of names (`"a,b"`) and `fields`/`metadata` that
+  aren't an object (`"amount=3"`, `[1,2]`) were stored or reached a 500.
+- **`POST /account/vaults/<v>/token` refuses `scoped_tags`** with `400 scoped_tags_unsupported` instead of minting a
+  whole-vault token; use a typed key.
+- **Vault names Cloud reserves are reserved here too** (`notes`, `api`, `account`, `test`, …), so a vault keeps its name
+  when it moves. Only new vaults are refused: an existing vault under such a name keeps working, binds to a channel,
+  connects an agent, and can be renamed.
+- **A voice memo whose long recording failed part-way keeps the words it got** in its body, with a note that they stop
+  short; a retry replaces them whole. A transcript write-back that names no engine records `external`.
+
 ## Unreleased: a hub on another port is reachable, and the first five minutes read as 0.9 (T-700 round 2; no schema change) [#PR]
 
 - **`vault rename`, `vault rm`, `vault channel …` and module operations find a hub on another port.** They called

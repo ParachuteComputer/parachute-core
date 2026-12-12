@@ -58,7 +58,7 @@ import {
   upsertChannelVault,
 } from "./channel-vaults.ts";
 import { SERVICES_MANIFEST_PATH } from "./config.ts";
-import { RESERVED_VAULT_NAMES, VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
+import { ROUTE_RESERVED_VAULT_NAMES, VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
 
 export interface ChannelVaultsDeps {
   db: Database;
@@ -130,7 +130,9 @@ function vaultNameProblem(name: string): string | null {
   if (!VAULT_NAME_CHARSET_RE.test(name)) {
     return "vault name must contain only lowercase letters, numbers, hyphens, and underscores";
   }
-  if (RESERVED_VAULT_NAMES.has(name)) return `"${name}" is a reserved vault name`;
+  // The vault must already be installed (checked below), so only the route names Box shadows are refused here:
+  // Cloud's reserved names bind creation only (R3-P2-09), and a vault made under one before still binds.
+  if (ROUTE_RESERVED_VAULT_NAMES.has(name)) return `"${name}" is a reserved vault name`;
   return null;
 }
 

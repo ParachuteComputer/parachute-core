@@ -648,13 +648,13 @@ describe("handleAccountCreateVault", () => {
         const runCommand = async (cmd: readonly string[]): Promise<RunResult> => {
           seen.push([...cmd]);
           upsertService(
-            { name: "parachute-vault", port: 4101, paths: ["/vault/default", "/vault/app"], health: "/health", version: "0.4.2" },
+            { name: "parachute-vault", port: 4101, paths: ["/vault/default", "/vault/bare-one"], health: "/health", version: "0.4.2" },
             h.manifestPath,
           );
-          const out = JSON.parse(vaultCreateJson("app", "hubjwt.app.access"));
+          const out = JSON.parse(vaultCreateJson("bare-one", "hubjwt.bare-one.access"));
           return { exitCode: 0, stdout: JSON.stringify(confirms ? { ...out, bare: true } : out), stderr: "" };
         };
-        const res = await handleAccountCreateVault(jsonReq("/account/vaults", token, "POST", { name: "app", bare: true }), deps(h, { runCommand }));
+        const res = await handleAccountCreateVault(jsonReq("/account/vaults", token, "POST", { name: "bare-one", bare: true }), deps(h, { runCommand }));
         expect(seen[0]).toContain("--bare");
         expect(res.status).toBe(confirms ? 201 : 409);
       } finally {

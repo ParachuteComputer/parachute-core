@@ -6,7 +6,8 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, vaultUnavailableResponse } from "./vault-store.ts";
+import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, VaultDataUnreadableError, vaultUnavailableResponse } from "./vault-store.ts";
+import { copyFileSync, readFileSync, writeFileSync } from "fs";
 import { existsSync } from "fs";
 import { writeVaultConfig } from "./config.ts";
 import { vaultDir, vaultDbPath } from "./config.ts";
@@ -96,5 +97,39 @@ describe("a registered vault whose vault.db is gone (T-700 P0-1)", () => {
     writeVaultConfig({ name: "fresh", api_keys: [], created_at: new Date().toISOString() } as never);
     getVaultStore("fresh");
     expect(existsSync(vaultDbPath("fresh"))).toBe(true);
+  });
+});
+
+describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
+  test("is never opened again or replaced: served as 503 naming the restore, until the file changes", async () => {
+    writeVaultConfig({ name: "hurt", api_keys: [], created_at: new Date().toISOString() } as never);
+    const store = getVaultStore("hurt");
+    await store.createNote("made-up: kept", { path: "kept" });
+    store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    clearVaultStoreCache(); // a restart
+    const good = join(tmpdir(), `hurt-good-${process.pid}.db`);
+    copyFileSync(vaultDbPath("hurt"), good);
+    const bytes = readFileSync(vaultDbPath("hurt"));
+    bytes.fill(0x41, 0, 8192);
+    writeFileSync(vaultDbPath("hurt"), bytes);
+
+    let caught: unknown;
+    try { getVaultStore("hurt"); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(VaultDataUnreadableError);
+    expect(readFileSync(vaultDbPath("hurt")).equals(bytes)).toBe(true); // left exactly as it was
+    // Marked: the next call doesn't touch the file again.
+    expect(() => getVaultStore("hurt")).toThrow(VaultDataUnreadableError);
+    const res = vaultUnavailableResponse(caught)!;
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error_type: string; message: string; file: string; hint: string };
+    expect(body.error_type).toBe("vault_data_unreadable");
+    expect(body.file).toBe("vault/data/hurt/vault.db");
+    expect(JSON.stringify(body)).not.toContain(vaultDbPath("hurt"));
+    expect(body.hint).toBe("parachute restore <snapshot> --vault hurt --as hurt-recovered");
+
+    // Put back (the file changes): opened again, the note there.
+    copyFileSync(good, vaultDbPath("hurt"));
+    rmSync(good);
+    expect((await getVaultStore("hurt").queryNotes({})).map((n) => n.path)).toEqual(["kept"]);
   });
 });
