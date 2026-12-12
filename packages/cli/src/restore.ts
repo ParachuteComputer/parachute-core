@@ -607,7 +607,8 @@ function newVaultName(home: string, as: string | undefined): string {
  * kept as it is (comments, settings this release doesn't know) but for the name line and the api_keys block. Then the
  * vault's own reader (readVaultConfig) checks the result: it must find no key, and every other setting as in the
  * original. Where it doesn't, the restore is refused rather than write a vault.yaml that keeps a key or loses a setting.
- * The check runs in a scratch home inside `scratchIn` (the home's own vault/data, private to it).
+ * The check runs in a scratch home inside `home`'s vault/data (private to it), or the temp folder when no home is given.
+ * Comments and blank lines inside the api_keys block go with it: a commented-out key is still a key.
  */
 export function renamedVaultYaml(raw: string, name: string, home?: string): string {
   const refuse = (why: string) =>
@@ -627,26 +628,24 @@ export function renamedVaultYaml(raw: string, name: string, home?: string): stri
         if (/^\s*[[{]/.test(line)) throw refuse("api_keys as a flow list over several lines");
         continue;
       }
-      if (quiet(line)) {
-        // A blank line or comment is the block's when more of the block follows it, or when it names a key.
-        let j = i + 1;
-        while (j < lines.length && quiet(lines[j]!)) j++;
-        if (j < lines.length && indented(lines[j]!)) continue;
-        if (/key_hash|\bid:/.test(line)) continue;
-      }
+      if (quiet(line)) continue;
+      if (/^[\]}]/.test(line)) throw refuse("api_keys as a flow list over several lines");
       inKeys = false;
     }
     if (/^api_keys:/.test(line)) {
       // The vault writes a block list; a flow list is taken only whole on its one line.
-      if (!/^api_keys:\s*(#.*)?$/.test(line) && !/^api_keys:\s*\[.*\]\s*$/.test(line)) throw refuse("api_keys as a flow list over several lines");
+      if (!/^api_keys:\s*(\[.*\]|null|~)?\s*(#.*)?$/.test(line)) throw refuse("api_keys in a form it doesn't read");
       inKeys = true;
       continue;
     }
     out.push(/^name:/.test(line) ? `name: ${name}` : line);
   }
   if (!out.some((l) => /^name:/.test(l))) out.splice(out[0] === "---" ? 1 : 0, 0, `name: ${name}`);
-  const hasAt = /^created_at:/m.test(text);
-  if (!hasAt) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
+  const hasAt = /^created_at:[ \t]*\S/m.test(text); // a value on its own line, kept as written
+  const at = out.findIndex((l) => /^created_at:/.test(l));
+  if (!hasAt && at >= 0 && at + 1 < out.length && indented(out[at + 1]!)) throw refuse("its created_at runs over several lines");
+  if (!hasAt && at >= 0) out[at] = stamp;
+  else if (!hasAt) out.splice(out.findIndex((l) => /^name:/.test(l)) + 1, 0, stamp);
   const edited = `${out.join("\n").replace(/\n+$/, "")}\n`;
 
   const was$ = process.env.PARACHUTE_HOME;
