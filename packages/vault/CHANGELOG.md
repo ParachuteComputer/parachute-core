@@ -9,12 +9,12 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Removed (T-701 C2: dead transcription providers)
 - **`transcribe-cpp`, `parakeet-mlx` and `onnx-asr` are gone**, with their installers (the RAM-tier table, the Python
   venv install, the transcribe-cli source build) and the `TRANSCRIBE_CPP_*`, `PARAKEET_MLX_*` and `ONNX_ASR_*` env
-  vars. transcribe.cpp never shipped a CLI, and nothing routed to the Python ones by default. Providers are now `whisper-cpp` (local, the default) and `scribe-http` (legacy remote). Naming a removed
-  one fails plainly and lists those two: `transcription install --provider <name>` exits 1, `PUT` transcription
+  vars. transcribe.cpp never shipped a CLI, and nothing routed to the Python ones by default. Providers are now
+  `whisper-cpp` (local, the default) and `scribe-http` (legacy remote). Naming a removed one fails plainly and lists those two: `transcription install --provider <name>` exits 1, `PUT` transcription
   settings returns 400 `provider removed`, and `TRANSCRIPTION_PROVIDER=<name>` warns once and falls back to the
   default. **A box that opted into `parakeet-mlx` or `onnx-asr` stops transcribing until it runs `parachute-vault
   transcription install`** (whisper-cpp) and drops the old `TRANSCRIPTION_PROVIDER` line; the old venv under
-  `~/.parachute/transcription/venv/` can then be deleted. The hub's dependency check no longer lists `parakeet-mlx`, `whisper-ctranslate2` or `onnx-asr`.
+  `~/.parachute/transcription/venv/` can then be deleted.
 
 ### Changed (T-700 F5, F10, F11: lossless import, fast unwritten links, bounded lists; no schema change)
 - **Import keeps shell and held records** (F5). A merge import (the default) skipped every shell record (settings,

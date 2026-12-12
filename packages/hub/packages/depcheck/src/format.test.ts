@@ -212,13 +212,7 @@ describe("toMissingDependencyWire", () => {
 describe("lookupDep", () => {
   test("returns the spec for a registered binary", () => {
     expect(lookupDep("git")?.binary).toBe("git");
-    expect(lookupDep("claude")?.optional).toBe(true);
-  });
-
-  test("removed legacy transcription deps are no longer registered", () => {
-    expect(lookupDep("parakeet-mlx")).toBeUndefined();
-    expect(lookupDep("whisper-ctranslate2")).toBeUndefined();
-    expect(lookupDep("onnx-asr")).toBeUndefined();
+    expect(lookupDep("parakeet-mlx")?.optional).toBe(true);
   });
 
   test("returns undefined for an unregistered binary (never fabricates)", () => {
