@@ -7,7 +7,14 @@
  */
 
 import { describe, test, expect, beforeEach } from "bun:test";
-import { resolveScribeUrl, getCachedScribeUrl, clearScribeUrlCache } from "./scribe-discovery.ts";
+import {
+  resolveTranscriptionUrl,
+  resolveScribeUrl,
+  getCachedTranscriptionUrl,
+  getCachedScribeUrl,
+  clearTranscriptionUrlCache,
+  clearScribeUrlCache,
+} from "./scribe-discovery.ts";
 
 function mkManifest(services: Array<{ name: string; port: number; origin?: string }>): typeof import("./services-manifest.ts").readManifest {
   return () => ({
@@ -26,8 +33,19 @@ beforeEach(() => {
   clearScribeUrlCache();
 });
 
-describe("resolveScribeUrl", () => {
-  test("returns SCRIBE_URL env var (overrides services.json)", () => {
+describe("resolveTranscriptionUrl / resolveScribeUrl", () => {
+  test("prefers TRANSCRIPTION_URL over SCRIBE_URL and services.json", () => {
+    const env = {
+      TRANSCRIPTION_URL: "http://new-asr.test:8080/",
+      SCRIBE_URL: "http://old-scribe.test:1943",
+    } as NodeJS.ProcessEnv;
+    const manifest = mkManifest([{ name: "parachute-scribe", port: 1943 }]);
+    expect(resolveTranscriptionUrl(env, manifest)).toBe("http://new-asr.test:8080");
+    expect(getCachedTranscriptionUrl(env, manifest)).toBe("http://new-asr.test:8080");
+    clearTranscriptionUrlCache();
+  });
+
+  test("falls back to legacy SCRIBE_URL env var (overrides services.json)", () => {
     const env = { SCRIBE_URL: "http://example.test:9999" } as NodeJS.ProcessEnv;
     const manifest = mkManifest([{ name: "parachute-scribe", port: 1943 }]);
     expect(resolveScribeUrl(env, manifest)).toBe("http://example.test:9999");

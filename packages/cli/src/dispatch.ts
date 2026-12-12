@@ -431,6 +431,17 @@ export async function dispatch(role: Role, notice?: Notice): Promise<void> {
       if (serving) process.exit(2);
       console.error(`${name}: going on without ${"parachute.yaml"}`);
     }
+    // A box still carrying a `parachute-scribe` row moves to the http engine once (vault/.env), before any serve
+    // (in-process, child, or a standalone vault) starts the vault. After the yaml, so an engine chosen there wins.
+    if (serving) {
+      const { migrateScribeRowToHttpEngine } = await import("./scribe-migration.ts");
+      try {
+        migrateScribeRowToHttpEngine(home, { env: process.env, log: (line) => console.log(`${name}: ${line}`) });
+      } catch (err) {
+        // Best effort: the legacy SCRIBE_URL / services.json fallbacks still work, so never block a start on it.
+        console.error(`${name}: scribe migration skipped (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
   }
   if (r.cli === "hub" && r.argv[0] === "serve") {
     if (r.argv.includes("--offline")) process.env.PARACHUTE_OFFLINE = "1";

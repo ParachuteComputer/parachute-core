@@ -245,7 +245,7 @@ operator can opt into without breaking anyone.
 
 mint-token issues a single scope-narrow JWT against the operator's
 identity, signed with the same key as OAuth-issued tokens. Pipeable:
-\`parachute auth mint-token --scope scribe:transcribe | pbcopy\`. The
+\`parachute auth mint-token --scope vault:default:read | pbcopy\`. The
 audience defaults via the same inference rule the OAuth flow uses
 (named \`vault:<name>:<verb>\` → \`vault.<name>\`, otherwise the first
 colon-prefixed scope's namespace, fallback \`hub\`). Lifetime defaults
@@ -282,7 +282,7 @@ truth for revocation, admin UI introspection). Requires a valid
 revoke-token flips \`revoked_at\` on a registry row by jti. The
 revocation list endpoint
 (\`/.well-known/parachute-revocation.json\`) picks the change up on
-its next 60s poll; resource servers (vault / scribe / agent) on
+its next 60s poll; resource servers (vault / surface) on
 scope-guard 0.2.0+ then reject the JWT. Idempotent: re-revoking an
 already-revoked jti prints the existing revoked_at and exits 0.
 Requires \`parachute:host:auth\` on the operator token (the \`auth\`

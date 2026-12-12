@@ -1317,12 +1317,8 @@ export async function install(input: string, opts: InstallOpts = {}): Promise<nu
     }
   }
 
-  // The vault↔scribe auto-wire is gone with scribe's retirement (hub#809).
-  // `selfHealScribeAuth` still runs on every `parachute serve` boot, which is
-  // what keeps an EXISTING supervised scribe's auth aligned — the constituency
-  // the graceful retirement exists to protect. `unwireScribeAuth` still runs on
-  // uninstall. What's removed is the token-MINTING write path for a module we
-  // no longer install.
+  // The vault↔scribe auto-wire and boot self-heal are gone (hub#809, T-701 C3).
+  // `unwireScribeAuth` still runs on `parachute uninstall scribe`.
 
   const notice = migrateNotice(configDir, now());
   if (notice) log(notice);

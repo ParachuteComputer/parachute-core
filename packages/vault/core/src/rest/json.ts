@@ -2,13 +2,12 @@
  * Portable JSON response and request-body parsing helpers for the REST layer
  * (moved from `packages/vault/src/routes.ts` in T-700 Pass 2 K-1a).
  *
- * Pure Web APIs only (`Response.json`, `TextEncoder`) — zero Node/Bun imports
- * or globals so the same helpers run on both Bun (box) and Cloudflare `workerd`.
+ * Pure Web APIs only (`Response.json`, `TextDecoder`, `ReadableStream`) — zero
+ * Node/Bun imports or globals so the same helpers run on both Bun (box) and
+ * Cloudflare `workerd`.
  */
 
 import type { QueryWarning } from "../query-warnings.js";
-
-const textEncoder = new TextEncoder();
 
 export function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -75,14 +74,16 @@ export function payloadTooLargeResponse(bytes: number): Response {
  * access as `undefined` and create a blank note/no-op update):
  *
  *   1. **Oversize** — `Content-Length` over {@link MAX_JSON_BODY_BYTES}
- *      rejects BEFORE `req.json()` even buffers/parses the body (the cheap
- *      path). When the header is absent or understates the true size
- *      (chunked transfer, a lying client), the parsed body's own
- *      JSON-serialized size is checked as a backstop — one extra parse, but
- *      still cheaper than letting the oversized value reach the store and
- *      get re-processed (wikilink scan, indexing, etc.).
- *   2. **Malformed JSON** — `req.json()` rejects; caught here rather than
- *      propagating to the top-level handler.
+ *      rejects BEFORE reading the body (the cheap fast path). Otherwise the
+ *      body stream is read chunk-by-chunk with a byte counter and cancelled as
+ *      soon as accumulated bytes exceed {@link MAX_JSON_BODY_BYTES}, so a
+ *      body read through this helper with an absent, chunked, or forged
+ *      `Content-Length` is never buffered past the cap (T-700 Pass 2 K-2).
+ *      Routes that read the body themselves (`req.text()`/`req.json()`)
+ *      are not covered.
+ *   2. **Malformed JSON** — `JSON.parse` throws (or the body is empty /
+ *      unreadable); caught here rather than propagating to the top-level
+ *      handler.
  *   3. **Wrong shape** — valid JSON, but not a plain object (`null`, an
  *      array, or a bare primitive). Gated by `requireObject` (default
  *      `true`); every current caller wants this — the parameter exists so a
@@ -105,17 +106,53 @@ export async function parseJsonBody(
     }
   }
 
-  const INVALID_JSON = Symbol("invalid-json");
-  const parsed = await req.json().catch(() => INVALID_JSON);
-  if (parsed === INVALID_JSON) {
+  if (!req.body) {
     return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
   }
 
-  if (!contentLengthHeader) {
-    const approxBytes = textEncoder.encode(JSON.stringify(parsed) ?? "").byteLength;
-    if (approxBytes > MAX_JSON_BODY_BYTES) {
-      return { ok: false, response: payloadTooLargeResponse(approxBytes) };
+  const reader = (() => {
+    try {
+      return req.body.getReader();
+    } catch {
+      return null;
     }
+  })();
+  if (!reader) {
+    return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
+  }
+
+  const decoder = new TextDecoder();
+  let text = "";
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, response: payloadTooLargeResponse(totalBytes) };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock may already be released after cancellation.
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
   }
 
   const requireObject = opts?.requireObject ?? true;

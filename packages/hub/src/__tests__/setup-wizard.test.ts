@@ -2862,14 +2862,7 @@ describe("done screen install tiles (hub#272 Item B)", () => {
   });
   afterEach(() => h.cleanup());
 
-  // TODO(surface-rename): tile ordering assertion fails — "Install Surface"
-  // appears AFTER "Install Scribe" in rendered HTML, opposite of
-  // INSTALL_TILE_PROPS order. Likely a renderer quirk introduced when both
-  // tiles got similar display names. Skipping to land the rename PR; will
-  // diagnose in a follow-up. The substantive coverage (tile presence,
-  // install POST action targets) is preserved by the other tests in this
-  // describe block.
-  test.skip("done screen renders Install Surface + Install Scribe tiles when neither is installed", async () => {
+  test("done screen omits retired scribe install tile even when scribe is not installed", async () => {
     const db = openHubDb(hubDbPath(h.dir));
     try {
       const user = await createUser(db, "owner", "pw");
@@ -2904,151 +2897,17 @@ describe("done screen install tiles (hub#272 Item B)", () => {
         },
       );
       const html = await res.text();
-      expect(html).toContain("What's next?");
-      // hub#323: App replaces Notes as the first install tile. App auto-bootstraps
-      // Notes (parachute-app §17 Phase 2.1) so operators don't need to install
-      // notes-daemon directly; the tagline telegraphs that Notes comes with App.
-      expect(html).toContain("Install Surface");
-      expect(html).toContain("Install Scribe");
-      expect(html).toContain('action="/admin/setup/install/surface"');
-      expect(html).toContain('action="/admin/setup/install/scribe"');
-      // App tile sits first in the render order — verified by both tiles
-      // appearing AND app's index in the rendered HTML preceding scribe's.
-      expect(html.indexOf("Install Surface")).toBeLessThan(html.indexOf("Install Scribe"));
-      // Notes is no longer a wizard tile; notes-daemon still installable
-      // via /api/modules/notes/install for back-compat, but the wizard
-      // doesn't surface it.
-      expect(html).not.toContain("Install Notes");
-      expect(html).not.toContain('action="/admin/setup/install/notes"');
-    } finally {
-      db.close();
-    }
-  });
-
-  test("tile shows 'Already installed' when a curated module is in services.json", async () => {
-    const db = openHubDb(hubDbPath(h.dir));
-    try {
-      const user = await createUser(db, "owner", "pw");
-      // Seed services.json with `parachute-scribe` so the wizard's scribe
-      // install tile renders the already-installed shape. Post-2026-05-27
-      // CURATED trim scribe is the only non-vault install tile.
-      writeManifest(
-        {
-          services: [
-            {
-              name: "parachute-vault",
-              version: "0.1.0",
-              port: 1940,
-              paths: ["/vault/default"],
-              health: "/health",
-            },
-            {
-              name: "parachute-scribe",
-              version: "0.4.4",
-              port: 1943,
-              paths: ["/scribe"],
-              health: "/scribe/health",
-            },
-          ],
-        },
-        h.manifestPath,
-      );
-      setSetting(db, "setup_expose_mode", "localhost");
-      const { createSession } = await import("../sessions.ts");
-      const session = createSession(db, { userId: user.id });
-      const res = handleSetupGet(
-        req("/admin/setup?just_finished=1", {
-          headers: { cookie: `${SESSION_COOKIE_NAME}=${session.id}` },
-        }),
-        {
-          db,
-          manifestPath: h.manifestPath,
-          configDir: h.dir,
-          readExposeStateFn: h.readExposeStateFn,
-          issuer: "https://hub.example",
-          registry: getDefaultOperationsRegistry(),
-        },
-      );
-      const html = await res.text();
-      expect(html).toContain("Already installed");
-      // The scribe tile rendered the installed shape, not the install form.
       expect(html).not.toContain('action="/admin/setup/install/scribe"');
-      // "Manage in admin" is the secondary link on the already-installed tile.
-      expect(html).toContain("Manage in admin");
+      expect(html).not.toContain("Install Scribe");
     } finally {
       db.close();
     }
   });
 
-  test("done screen renders op-poll panel when ?op_scribe=<id> matches a registry op", async () => {
+  test("install POST rejects retired 'scribe' short (removed from CURATED_MODULES)", async () => {
     const db = openHubDb(hubDbPath(h.dir));
     try {
       const user = await createUser(db, "owner", "pw");
-      writeManifest(
-        {
-          services: [
-            {
-              name: "parachute-vault",
-              version: "0.1.0",
-              port: 1940,
-              paths: ["/vault/default"],
-              health: "/health",
-            },
-          ],
-        },
-        h.manifestPath,
-      );
-      setSetting(db, "setup_expose_mode", "localhost");
-      const reg = getDefaultOperationsRegistry();
-      // Post-2026-05-27 CURATED trim, scribe is the only non-vault wizard
-      // install tile, so it carries the op-poll panel. Same shape as the
-      // prior `op_app=<id>` / `op_notes=<id>` flows — the rendering code
-      // is per-`?op_<short>=<id>` query and tile-row agnostic.
-      const op = reg.create("install", "scribe");
-      reg.update(op.id, { status: "running" }, "running bun add -g @openparachute/scribe@latest");
-      const { createSession } = await import("../sessions.ts");
-      const session = createSession(db, { userId: user.id });
-      const res = handleSetupGet(
-        req(`/admin/setup?just_finished=1&op_scribe=${op.id}`, {
-          headers: { cookie: `${SESSION_COOKIE_NAME}=${session.id}` },
-        }),
-        {
-          db,
-          manifestPath: h.manifestPath,
-          configDir: h.dir,
-          readExposeStateFn: h.readExposeStateFn,
-          issuer: "https://hub.example",
-          registry: reg,
-        },
-      );
-      const html = await res.text();
-      expect(html).toContain("status: running");
-      expect(html).toContain("running bun add");
-      // Auto-refresh wired so the next tick re-fetches.
-      expect(html).toContain('http-equiv="refresh"');
-    } finally {
-      db.close();
-    }
-  });
-
-  test("install POST enqueues an op + redirects to ?op_<short>=<id>", async () => {
-    const db = openHubDb(hubDbPath(h.dir));
-    try {
-      const user = await createUser(db, "owner", "pw");
-      writeManifest(
-        {
-          services: [
-            {
-              name: "parachute-vault",
-              version: "0.1.0",
-              port: 1940,
-              paths: ["/vault/default"],
-              health: "/health",
-            },
-          ],
-        },
-        h.manifestPath,
-      );
       setSetting(db, "setup_expose_mode", "localhost");
       const { createSession } = await import("../sessions.ts");
       const session = createSession(db, { userId: user.id });
@@ -3061,11 +2920,6 @@ describe("done screen install tiles (hub#272 Item B)", () => {
         registry: getDefaultOperationsRegistry(),
       });
       const csrf = setCookie(get, CSRF_COOKIE_NAME) ?? "";
-      const runCalls: string[][] = [];
-      const stubbedRun = async (cmd: readonly string[]) => {
-        runCalls.push([...cmd]);
-        return 0;
-      };
       const post = await handleSetupInstallPost(
         req("/admin/setup/install/scribe", {
           method: "POST",
@@ -3084,17 +2938,11 @@ describe("done screen install tiles (hub#272 Item B)", () => {
           issuer: "https://hub.example",
           supervisor: makeSupervisor(),
           registry: getDefaultOperationsRegistry(),
-          run: stubbedRun,
-          isLinked: () => false,
         },
       );
-      expect(post.status).toBe(303);
-      const location = post.headers.get("location") ?? "";
-      expect(location).toMatch(/^\/admin\/setup\?just_finished=1&op_scribe=/);
-      await new Promise((r) => setTimeout(r, 50));
-      // The op is still enqueued (the POST accepts, the refusal is async), but
-      // no install command runs — runInstall refuses retired shorts.
-      expect(runCalls.length).toBe(0);
+      expect(post.status).toBe(400);
+      const html = await post.text();
+      expect(html).toContain("not an installable wizard module");
     } finally {
       db.close();
     }
@@ -3166,47 +3014,6 @@ describe("done screen install tiles (hub#272 Item B)", () => {
       expect(post.status).toBe(400);
       const html = await post.text();
       expect(html).toContain("not an installable wizard module");
-    } finally {
-      db.close();
-    }
-  });
-
-  test("install POST without admin session is rejected", async () => {
-    const db = openHubDb(hubDbPath(h.dir));
-    try {
-      await createUser(db, "owner", "pw");
-      const get = handleSetupGet(req("/admin/setup"), {
-        db,
-        manifestPath: h.manifestPath,
-        configDir: h.dir,
-        readExposeStateFn: h.readExposeStateFn,
-        issuer: "https://hub.example",
-        registry: getDefaultOperationsRegistry(),
-      });
-      const csrf = setCookie(get, CSRF_COOKIE_NAME) ?? "";
-      const post = await handleSetupInstallPost(
-        req("/admin/setup/install/scribe", {
-          method: "POST",
-          body: new URLSearchParams({ [CSRF_FIELD_NAME]: csrf }).toString(),
-          headers: {
-            "content-type": "application/x-www-form-urlencoded",
-            cookie: `${CSRF_COOKIE_NAME}=${csrf}`,
-          },
-        }),
-        "scribe",
-        {
-          db,
-          manifestPath: h.manifestPath,
-          configDir: h.dir,
-          readExposeStateFn: h.readExposeStateFn,
-          issuer: "https://hub.example",
-          supervisor: makeSupervisor(),
-          registry: getDefaultOperationsRegistry(),
-        },
-      );
-      expect(post.status).toBe(400);
-      const html = await post.text();
-      expect(html).toContain("No admin session");
     } finally {
       db.close();
     }
@@ -4139,8 +3946,8 @@ describe("done screen — the lead tile: the Parachute app and your AI (T-476)",
     const fold = html.indexOf('data-testid="for-developers"');
     expect(lead).toBeGreaterThan(-1);
     expect(fold).toBeGreaterThan(lead);
-    // The Claude Code commands, the custom-UI prompt and the module installs are inside the fold.
-    for (const dev of ['data-testid="mcp-house-command"', "Build a custom UI", "What's next?", 'href="/admin/modules"']) {
+    // The Claude Code commands, the custom-UI prompt and the admin modules link are inside the fold.
+    for (const dev of ['data-testid="mcp-house-command"', "Build a custom UI", 'href="/admin/modules"']) {
       expect(html.indexOf(dev)).toBeGreaterThan(fold);
     }
     expect(html).not.toContain("JWKS");
@@ -4223,123 +4030,6 @@ describe("done screen — the lead tile: the Parachute app and your AI (T-476)",
     expect(html).toContain("In Claude: Customize → Connectors → Add custom connector.");
     expect(html).not.toContain("need a public address");
     expect(html).toContain("From anywhere.");
-  });
-
-  test("succeeded install op renders 'Manage modules' link (no 'Use it now' for modules without a hosted surface)", async () => {
-    // Pre-2026-05-27 the surface module had a USE_IT_NOW_URLS entry
-    // pointing at `/surface/notes/`, so a succeeded surface install tile
-    // rendered a primary "Use it now" link. Post-trim only scribe + vault
-    // are curated; vault has its own lead tile (above the install row);
-    // scribe doesn't ship a user-facing landing surface today
-    // (scribe#53 tracks the eventual admin SPA), so USE_IT_NOW_URLS is
-    // empty and a succeeded scribe install renders only the "Manage
-    // modules" secondary affordance. Future per-module surfaces can
-    // re-add an entry to that map.
-    const db = openHubDb(hubDbPath(h.dir));
-    try {
-      const user = await createUser(db, "owner", "pw");
-      writeManifest(
-        {
-          services: [
-            {
-              name: "parachute-vault",
-              version: "0.1.0",
-              port: 1940,
-              paths: ["/vault/default"],
-              health: "/health",
-            },
-          ],
-        },
-        h.manifestPath,
-      );
-      setSetting(db, "setup_expose_mode", "localhost");
-      const reg = getDefaultOperationsRegistry();
-      const op = reg.create("install", "scribe");
-      reg.update(op.id, { status: "succeeded" }, "installed @openparachute/scribe");
-      const { createSession } = await import("../sessions.ts");
-      const session = createSession(db, { userId: user.id });
-      const res = handleSetupGet(
-        req(`/admin/setup?just_finished=1&op_scribe=${op.id}`, {
-          headers: { cookie: `${SESSION_COOKIE_NAME}=${session.id}` },
-        }),
-        {
-          db,
-          manifestPath: h.manifestPath,
-          configDir: h.dir,
-          readExposeStateFn: h.readExposeStateFn,
-          issuer: "https://hub.example",
-          registry: reg,
-        },
-      );
-      const html = await res.text();
-      expect(html).toContain("status: succeeded");
-      // No "Use it now" — scribe has no entry in USE_IT_NOW_URLS today.
-      expect(html).not.toContain(">Use it now<");
-      // "Manage modules" secondary link is always present on a terminal-
-      // succeeded install tile.
-      expect(html).toContain(">Manage modules<");
-    } finally {
-      db.close();
-    }
-  });
-
-  test("'Already installed' tile renders without a 'Use it now' link when the module has no hosted surface", async () => {
-    // Post-2026-05-27 CURATED trim, USE_IT_NOW_URLS is empty (scribe has
-    // no first-class user-facing landing surface yet; vault gets its
-    // own lead tile, not an install tile). The already-installed tile
-    // therefore renders only the "Manage in admin" secondary link. Pre-
-    // trim the surface module had a USE_IT_NOW_URLS entry that drove
-    // this surface, so the test now pins the absence rather than the
-    // presence.
-    const db = openHubDb(hubDbPath(h.dir));
-    try {
-      const user = await createUser(db, "owner", "pw");
-      writeManifest(
-        {
-          services: [
-            {
-              name: "parachute-vault",
-              version: "0.1.0",
-              port: 1940,
-              paths: ["/vault/default"],
-              health: "/health",
-            },
-            {
-              name: "parachute-scribe",
-              version: "0.4.4",
-              port: 1943,
-              paths: ["/scribe"],
-              health: "/scribe/health",
-            },
-          ],
-        },
-        h.manifestPath,
-      );
-      setSetting(db, "setup_expose_mode", "localhost");
-      const { createSession } = await import("../sessions.ts");
-      const session = createSession(db, { userId: user.id });
-      const res = handleSetupGet(
-        req("/admin/setup?just_finished=1", {
-          headers: { cookie: `${SESSION_COOKIE_NAME}=${session.id}` },
-        }),
-        {
-          db,
-          manifestPath: h.manifestPath,
-          configDir: h.dir,
-          readExposeStateFn: h.readExposeStateFn,
-          issuer: "https://hub.example",
-          registry: getDefaultOperationsRegistry(),
-        },
-      );
-      const html = await res.text();
-      expect(html).toContain("Already installed");
-      // No "Use it now" on the scribe already-installed tile.
-      expect(html).not.toContain(">Use it now<");
-      // Secondary affordance still present.
-      expect(html).toContain("Manage in admin");
-    } finally {
-      db.close();
-    }
   });
 
   test("install-log CSS includes overflow-wrap so long lines wrap in the card", async () => {

@@ -10,7 +10,7 @@
  * `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` env trio, mirroring the existing
  * `PARACHUTE_GITHUB_*` bring-your-own pattern in `.env`.
  *
- * Structurally a sibling of `scribe-http.ts` (same AbortController+timeout
+ * Structurally a sibling of `http.ts` (same AbortController+timeout
  * shape, same "no URL configured → available()=false, cheap, no network
  * probe" contract, same 4xx-terminal/5xx-retriable error mapping) — the
  * embedding seam clones the transcription seam's provider shape, not just

@@ -21,8 +21,9 @@
  * ## What the worker does per pending attachment
  *
  * 1. Read the audio file from the vault's assets dir.
- * 2. POST it as multipart/form-data to `SCRIBE_URL/v1/audio/transcriptions`
- *    (Whisper API shape). Response is `{ text: string }`.
+ * 2. Hand the audio + optional vault context to the configured
+ *    `TranscriptionProvider` (`local` whisper.cpp or `http` OpenAI-compatible
+ *    endpoint).
  * 3. On success:
  *    - If `note.metadata.transcribe_stub === true`, replace the
  *      `_Transcript pending._` placeholder (or a prior `_Transcription
@@ -65,7 +66,7 @@ import {
   TranscriptionError,
   type TranscriptionProvider,
 } from "../core/src/transcription/provider.ts";
-import { ScribeHttpProvider } from "./transcription/providers/scribe-http.ts";
+import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 
 /**
@@ -134,7 +135,6 @@ function segmentIndexOf(meta: { segment_index?: unknown }): number | undefined {
  */
 const DEFAULT_POLL_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_TIMEOUT_MS = 120_000;
 
 export type AudioRetention = "keep" | "until_transcribed" | "never";
 
@@ -144,12 +144,11 @@ export interface TranscriptionWorkerOpts {
   /** Get a store for a vault name. */
   getStore: (name: string) => Store;
   /**
-   * Scribe base URL (no trailing slash). Only used to build the default
-   * `scribe-http` provider when no `provider` is injected — a `whisper-cpp`
-   * (or any injected) provider needs no scribe URL, so this is optional.
+   * HTTP transcription base URL (no trailing slash). Only used to build the
+   * default `http` provider when no `provider` is injected.
    */
   scribeUrl?: string;
-  /** Optional bearer token for scribe. */
+  /** Optional bearer token for the HTTP transcription server. */
   scribeToken?: string;
   /** Resolve the assets root for a vault name. */
   resolveAssetsDir: (vault: string) => string;
@@ -168,11 +167,8 @@ export interface TranscriptionWorkerOpts {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   /**
-   * Transcription provider (scribe-fold Phase 1). When omitted, a behavior-
-   * preserving `scribe-http` provider is built from the same
-   * scribeUrl/token/timeout/fetch the worker was already constructed with —
-   * so existing installs transcribe byte-identically. Callers may inject a
-   * different provider without touching any of the queue/retry logic below.
+   * Transcription provider. When omitted, an `http` provider is built from
+   * scribeUrl/scribeToken/timeoutMs/fetchImpl.
    */
   provider?: TranscriptionProvider;
   /**
@@ -244,23 +240,20 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   const fetchImpl = opts.fetchImpl ?? fetch;
   // Precedence: opts.pollIntervalMs > TRANSCRIPTION_SWEEP_MS env > DEFAULT_POLL_MS.
   // Reading env here (not at module scope) means `~/.parachute/vault/.env`
-  // values loaded by server.ts still apply, matching how SCRIBE_URL works.
+  // values loaded by start-vault.ts still apply.
   const envPoll = Number(process.env.TRANSCRIPTION_SWEEP_MS);
   const defaultPollMs = Number.isFinite(envPoll) && envPoll > 0 ? envPoll : DEFAULT_POLL_MS;
   const pollMs = opts.pollIntervalMs ?? defaultPollMs;
   const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const retentionFor = opts.getAudioRetention ?? (() => "keep" as const);
 
-  // Resolve the transcription provider (scribe-fold Phase 1). Default: the
-  // behavior-preserving `scribe-http` provider built from the same
-  // scribeUrl/token/timeout/fetch the worker was already constructed with —
-  // so existing installs transcribe byte-identically. Callers may inject a
-  // different provider without touching any of the queue/retry logic below.
-  const provider: TranscriptionProvider = opts.provider ?? new ScribeHttpProvider({
+  // Resolve the transcription provider. When omitted, build the `http`
+  // provider from the supplied URL/token/fetch (scaled timeout unless
+  // opts.timeoutMs is explicitly set).
+  const provider: TranscriptionProvider = opts.provider ?? new HttpTranscriptionProvider({
     url: opts.scribeUrl,
     token: opts.scribeToken,
-    timeoutMs,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     fetchImpl,
   });
 
@@ -587,12 +580,19 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // only the audio→text step.
       const audio = readFileSync(filePath);
       const startedAt = Date.now();
+      // Uploads record the length as `duration_ms` (routes.ts attachment metadata); it scales the http timeout.
+      const durationMs = meta.duration_ms;
+      const audioDurationSec =
+        typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+          ? durationMs / 1000
+          : undefined;
       const result = await runInTranscriptionScope(scope, () =>
         provider.transcribe({
           audio,
           filename: attachment.path.split("/").pop() ?? "audio",
           mimeType: attachment.mimeType,
           context,
+          ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
         }),
       );
       scribeResult = { text: result.text, durationMs: Date.now() - startedAt };
@@ -921,8 +921,7 @@ export function registerTranscriptionHook(
 
 /**
  * Re-export the structured provider error so tests + callers can
- * `instanceof`-check for terminal-failure semantics. The scribe HTTP call
- * itself now lives in `src/transcription/providers/scribe-http.ts` behind the
- * `TranscriptionProvider` seam (scribe-fold Phase 1).
+ * `instanceof`-check for terminal-failure semantics. The HTTP engine lives in
+ * `src/transcription/providers/http.ts` behind the `TranscriptionProvider` seam.
  */
 export { TranscriptionError };

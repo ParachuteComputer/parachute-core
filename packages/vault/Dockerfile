@@ -27,7 +27,9 @@
 #                           token" path for sibling services on Render.
 #                           When unset, vault falls back to its existing
 #                           per-vault tokens + hub JWT validation paths.
-#   SCRIBE_URL            — opt-in scribe endpoint for transcription worker.
+#   TRANSCRIPTION_ENGINE  — local | http | off (legacy TRANSCRIPTION_PROVIDER supported).
+#   TRANSCRIPTION_URL     — OpenAI-compatible HTTP transcription endpoint (legacy SCRIBE_URL).
+#   TRANSCRIPTION_TOKEN   — optional Bearer token for the HTTP transcription endpoint.
 
 ARG BUN_VERSION=1.4
 FROM oven/bun:${BUN_VERSION}-alpine AS builder

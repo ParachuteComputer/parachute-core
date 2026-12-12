@@ -186,6 +186,37 @@ describe("transcription worker", () => {
     expect(updated!.content).toBe("# 🎙️ Voice memo\n\nlocal transcript\n");
   });
 
+  test("hands the provider the upload's duration_ms as audioDurationSec (scales the http timeout)", async () => {
+    const note = await store.createNote("memo", { id: "n1dur" });
+    seedAudio("memos/long.webm");
+    await store.addAttachment(note.id, "memos/long.webm", "audio/webm", {
+      transcribe_status: "pending",
+      duration_ms: 1_200_000,
+    });
+    const seen: Array<number | undefined> = [];
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "http",
+        available: async () => ({ ok: true }),
+        transcribe: async (input) => {
+          seen.push(input.audioDurationSec);
+          return { text: "t" };
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      await worker.tick();
+    } finally {
+      await worker.stop();
+    }
+    expect(seen).toEqual([1200]);
+  });
+
   test("no-clobber: stub flag absent → does not touch note content", async () => {
     await store.createNote("my own edit", { id: "n2" });
     seedAudio("memos/b.webm");

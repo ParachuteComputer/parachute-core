@@ -49,6 +49,31 @@ describe("links", () => {
     const none = await api.get(`/find-path?source=${c!.body.id}&target=${a!.body.id}&direction=outbound`);
     fp("links/find-path.none", { status: none.status, shape: shape(none.body) });
   });
+
+  test("link metadata supplied on note create round-trips back via GET", async () => {
+    const r = runId("linkmeta");
+    const target = await api.post("/notes", { content: "referenced source", path: `${r}/target` });
+    expect(target.status).toBe(201);
+
+    const linkMeta = { page: 12, role: "primary", verified: true };
+    const source = await api.post("/notes", {
+      content: "citing note",
+      path: `${r}/source`,
+      links: [{ target: target.body.id, relationship: "cites", metadata: linkMeta }],
+    });
+    expect(source.status, JSON.stringify(source.body)).toBe(201);
+
+    const from = await api.get(`/notes/${source.body.id}?include_links=true`);
+    expect(from.status).toBe(200);
+    const out = from.body.links.out.find((g: any) => g.relationship === "cites");
+    expect(out?.items.find((it: any) => it.id === target.body.id)?.metadata, JSON.stringify(from.body.links)).toEqual(linkMeta);
+    fp("links/create-with-metadata.shape", shape(from.body.links));
+
+    const to = await api.get(`/notes/${target.body.id}?include_links=true`);
+    expect(to.status).toBe(200);
+    const into = to.body.links.in.find((g: any) => g.relationship === "cites");
+    expect(into?.items.find((it: any) => it.id === source.body.id)?.metadata, JSON.stringify(to.body.links)).toEqual(linkMeta);
+  });
 });
 
 describe("search", () => {

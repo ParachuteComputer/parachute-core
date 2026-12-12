@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
+import type { Note, NoteIndex, QueryOpts, QueryNotesPage, Store, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
 import { embeddableClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
@@ -28,7 +28,7 @@ import {
   type QueryHashInputs,
 } from "./cursor.js";
 import { getIndexedField, releaseField } from "./indexed-fields.js";
-import { assertNoAggregateScan } from "./query-warnings.js";
+import { assertNoAggregateScan, MAX_LIST_LIMIT } from "./query-warnings.js";
 import { computeExpandedTagCounts, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { chunkForInClause, IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
 import {
@@ -2343,6 +2343,44 @@ export function queryNotesPaged(db: Database, opts: QueryOpts, visible?: (note: 
   });
 
   return { notes, next_cursor };
+}
+
+/**
+ * Walk every note matching `opts` in bounded keyset-cursor pages of `pageSize`
+ * (default `MAX_LIST_LIMIT`) via `store.queryNotesPaged` (T-700 K-5).
+ *
+ * Replaces internal `limit: 1_000_000` reads so no aggregate, tag migration,
+ * export scan, or mirror prune materializes a whole vault into memory in one
+ * query (or silently truncates past 1,000,000 rows). Strips `orderBy`, `sort`,
+ * and `offset` because cursor pagination walks `(updated_at_ms ASC, id ASC)`.
+ * Each note is yielded at most once, even if it is rewritten during the walk.
+ */
+export async function* walkNotesPaged(
+  store: Pick<Store, "queryNotesPaged">,
+  opts: QueryOpts,
+  visible?: (note: Note) => boolean,
+  pageSize: number = MAX_LIST_LIMIT,
+): AsyncGenerator<Note[]> {
+  const step = Math.max(1, Math.min(pageSize, MAX_LIST_LIMIT));
+  const baseOpts: QueryOpts = {
+    ...opts,
+    orderBy: undefined,
+    sort: undefined,
+    offset: undefined,
+    limit: step,
+  };
+  // A note written mid-walk moves past the watermark and comes round again;
+  // yield each id once so callers can count and act on the pages directly.
+  const seen = new Set<string>();
+  let cursor = "";
+  for (;;) {
+    const page = await store.queryNotesPaged({ ...baseOpts, cursor }, visible);
+    const fresh = page.notes.filter((n) => !seen.has(n.id));
+    for (const n of fresh) seen.add(n.id);
+    if (fresh.length > 0) yield fresh;
+    if (page.notes.length < step || page.next_cursor === cursor) break;
+    cursor = page.next_cursor;
+  }
 }
 
 /**

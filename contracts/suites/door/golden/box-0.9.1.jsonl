@@ -86,6 +86,9 @@
 {"key":"files/read-attachment.image","value":{"blocks":["text","image"],"isError":false,"mime":"image/png"}}
 {"key":"files/read-attachment.structured","value":{"image":false,"text":true}}
 {"key":"files/read-attachment.text","value":{"attachment_id":"string","content":"string","content_next_offset":"number","content_offset":"number","content_total_length":"number","mime_type":"string"}}
+{"key":"files/refusal.attach-invalid-path","value":{"error":"(text)","hint":null,"keys":["error","error_type","field"],"status":400,"type":"invalid_path"}}
+{"key":"files/refusal.attach-out-of-scope-note","value":{"error":"(text)","hint":null,"keys":["error","error_type"],"status":404,"type":"not_found"}}
+{"key":"files/refusal.attach-out-of-scope-path","value":{"error":"(text)","hint":"41fa2a7b8606bc24","keys":["error","error_type","field","hint"],"status":404,"type":"not_found"}}
 {"key":"files/refusal.no-such-file","value":{"error":"(text)","hint":null,"keys":["error","error_type"],"status":404,"type":"not_found"}}
 {"key":"files/refusal.svg","value":{"error":"(text)","hint":null,"keys":["error","error_type","extension"],"status":400,"type":"blocked_upload_extension"}}
 {"key":"files/ticket.download.result.shape","value":{"curl_example":"string","deprecation":{"removed_in":"string","tool":"string","use":"string"},"expires_at":"string","method":"string","mime_type":"string","size_bytes":"number","url":"string"}}
@@ -152,10 +155,14 @@
 {"key":"line-edit/rest.edit.shape","value":{"body":"string","body_rev":"string","changed":[{"from":"number","text":"string","to":"number"}],"created":"boolean","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","replaced":"number","tags":[],"total_lines":"number","types":[],"updatedAt":"string"}}
 {"key":"line-edit/rest.lines.refused","value":{"status":400,"type":"invalid_lines"}}
 {"key":"line-edit/rest.lines.shape","value":{"body_rev":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","lines":{"from":"number","text":"string","to":"number","total":"number"},"path":"string","tags":[],"types":[],"updatedAt":"string"}}
+{"key":"links/create-with-metadata.shape","value":{"in":[],"out":[{"count":"number","items":[{"id":"string","metadata":{"page":"number","role":"string","verified":"boolean"},"path":"string"}],"relationship":"string","via":"string"}]}}
 {"key":"links/find-path.none","value":{"shape":{"edges":[{"relationship":"string","source":"string","sourcePath":"string","target":"string","targetPath":"string"}],"nodes":[{"id":"string","path":"string"}],"path":["string"],"relationships":["string"]},"status":200}}
 {"key":"links/find-path.shape","value":{"edges":[{"relationship":"string","source":"string","sourcePath":"string","target":"string","targetPath":"string"}],"nodes":[{"id":"string","path":"string"}],"path":["string"],"relationships":["string"]}}
 {"key":"links/link.shape","value":{"in":[],"out":[{"count":"number","items":[{"id":"string","path":"string"}],"relationship":"string","via":"string"}]}}
 {"key":"links/unresolved.warning","value":[{"code":"string","message":"string","relationship":"string","target":"string"}]}
+{"key":"list-limit/mcp.clamped","value":{"clamped":{"limit":1000,"mentionsCursor":true,"requested":1000000},"count":1000,"warnings":["limit_clamped","truncated"]}}
+{"key":"list-limit/rest.clamped","value":{"clamped":{"limit":1000,"mentionsCursor":true,"requested":1000000},"count":1000,"status":200,"warnings":["limit_clamped","truncated"]}}
+{"key":"list-limit/rest.cursor-walk","value":{"duplicates":0,"endCursorStable":true,"endEmpty":true,"missing":0,"pageSizes":[1000,1000,500],"total":2500}}
 {"key":"mcp/admin.capabilities","value":["resources","tools"]}
 {"key":"mcp/admin.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/admin.server.name","value":"parachute-vault/<v>"}
@@ -497,7 +504,9 @@
 {"key":"rest/refusal.bad-cursor","value":{"error":"(text)","hint":null,"keys":["code","error","error_type"],"status":400,"type":"cursor_invalid"}}
 {"key":"rest/refusal.batch-half-bad","value":{"error":"path_conflict","hint":"668620dee24032c3","keys":["error","error_type","hint","message","path"],"status":409,"type":"path_conflict"}}
 {"key":"rest/refusal.blind-update","value":{"error":"precondition_required","hint":"a4304fabc884d396","keys":["error","error_type","hint","message","note_id","path"],"status":428,"type":"precondition_required"}}
+{"key":"rest/refusal.body-too-large","value":{"error":"(text)","hint":null,"keys":["error","error_type","got","limit"],"status":413,"type":"payload_too_large"}}
 {"key":"rest/refusal.describe-without-admin","value":{"error":"Forbidden","hint":null,"keys":["error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}
+{"key":"rest/refusal.malformed-json","value":{"error":"(text)","hint":null,"keys":["error","error_type"],"status":400,"type":"invalid_json"}}
 {"key":"rest/refusal.no-credential","value":{"error":"Unauthorized","keys":["error","message"],"status":401,"www":""}}
 {"key":"rest/refusal.no-such-note","value":{"error":"(text)","hint":null,"keys":["error","error_type"],"status":404,"type":"not_found"}}
 {"key":"rest/refusal.no-such-route","value":{"error":"(text)","hint":null,"keys":["error"],"status":404,"type":null}}
@@ -505,6 +514,7 @@
 {"key":"rest/refusal.path-taken","value":{"error":"path_conflict","hint":"668620dee24032c3","keys":["error","error_type","hint","message","path"],"status":409,"type":"path_conflict"}}
 {"key":"rest/refusal.read-credential-writes","value":{"error":"Forbidden","hint":null,"keys":["error","error_type","granted_scopes","message","required_scope"],"status":403,"type":"insufficient_scope"}}
 {"key":"rest/refusal.stale-update","value":{"error":"conflict","hint":"929ee6111048cbf9","keys":["current_updated_at","error","error_type","expected_updated_at","hint","message","note_id","path","your_updated_at"],"status":409,"type":"conflict"}}
+{"key":"rest/refusal.wrong-shape-json","value":{"error":"(text)","hint":"57bc83231e65918b","keys":["error","error_type","hint"],"status":400,"type":"invalid_request"}}
 {"key":"rest/vault-root.createdAt","value":"string"}
 {"key":"rest/vault-root.description","value":"string"}
 {"key":"rest/vault-root.keys","value":["createdAt","description","name","stats"]}

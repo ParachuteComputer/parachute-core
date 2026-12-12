@@ -462,18 +462,14 @@ export interface GlobalConfig {
    */
   default_mirror?: "internal" | "off";
   /**
-   * Auto-transcribe configuration for the vault↔scribe handoff (vault#353,
-   * design 2026-05-21 Part 2). When `enabled: true` AND scribe is discoverable
-   * (`services.json` or `SCRIBE_URL` env), audio attachments uploaded to any
-   * vault are automatically sent to scribe and the resulting transcript lands
-   * as a sibling `<attachment-path>.transcript.md` note.
+   * Auto-transcribe policy toggle. When `enabled: true` (default) AND a
+   * transcription engine (`local` or `http`) is ready, audio attachments
+   * uploaded to any vault are automatically transcribed and the transcript
+   * lands as a sibling `<attachment-path>.transcript.md` note.
    *
-   * URL + bearer are not stored here — URL is resolved per-process from
-   * `services.json` via `scribe-discovery.ts`, and bearer comes from the
-   * `SCRIBE_AUTH_TOKEN` env var (persisted in `~/.parachute/vault/.env`).
-   * The schema's `autoTranscribe.scribeUrl` / `autoTranscribe.scribeBearer`
-   * fields are projection of those resolved values (readOnly / writeOnly),
-   * not separate storage.
+   * Engine settings (`transcription.engine`, `transcription.model`,
+   * `transcription.url`, `transcription.http_extensions`) live in
+   * `parachute.yaml` / env vars; `TRANSCRIPTION_TOKEN` lives in `.env`.
    */
   auto_transcribe?: {
     /** Master toggle. Default false; the worker is a no-op when unset. */

@@ -330,3 +330,19 @@ describe("T-701 C1 (B12): three-answer readiness for explicit transcribe: true",
     }
   });
 });
+
+describe("T-701 C3: transcription.engine off", () => {
+  test("an unasked-for audio upload is skipped, not recorded as failed; an explicit transcribe: true still fails at once", () => {
+    const prev = process.env.TRANSCRIPTION_ENGINE;
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    try {
+      expect(classifyTranscriptionReadiness()).toMatchObject({ kind: "unavailable", off: true });
+      expect(decideAttachmentTranscription({ mimeType: "audio/webm", perVaultEnabled: true })).toEqual({ action: "skip" });
+      const explicit = decideAttachmentTranscription({ mimeType: "audio/webm", transcribe: true, workerLiveImpl: () => false });
+      expect(explicit).toMatchObject({ action: "fail", code: "missing_provider" });
+    } finally {
+      if (prev === undefined) delete process.env.TRANSCRIPTION_ENGINE;
+      else process.env.TRANSCRIPTION_ENGINE = prev;
+    }
+  });
+});
