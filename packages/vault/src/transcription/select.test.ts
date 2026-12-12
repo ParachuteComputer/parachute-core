@@ -161,11 +161,16 @@ describe("resolveTranscriptionHttpExtensions", () => {
 
 describe("T-701 C3 review fixes", () => {
   test("the http engine never sends a local whisper.cpp catalog id as its model", () => {
-    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3" })).toBeUndefined();
-    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-base.en" })).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "parakeet-tdt-0.6b-v3" }, silent)).toBeUndefined();
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-base.en" }, silent)).toBeUndefined();
     expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-1" })).toBe("whisper-1");
     // Also a Groq id, but most often a leftover from a local install: not sent.
-    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" })).toBeUndefined();
+    const warned: unknown[][] = [];
+    const logger = { warn: (...a: unknown[]) => warned.push(a) };
+    expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" }, logger)).toBeUndefined();
+    resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3-turbo" }, logger);
+    expect(warned).toHaveLength(1); // said once, naming the fix
+    expect(String(warned[0]![0])).toContain("whisper-large-v3");
     expect(resolveExplicitTranscriptionModel({ TRANSCRIPTION_MODEL: "whisper-large-v3" })).toBe("whisper-large-v3");
   });
 

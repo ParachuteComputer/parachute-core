@@ -130,11 +130,12 @@ export function migrateScribeRowToHttpEngine(
 
   writeEnvFile(envPath, lines);
   if (opts.env) {
-    // Not the token: the vault reads it from vault/.env itself; in this env every child would inherit it.
+    // Not the token: a secret, and the vault reads it from vault/.env itself when it starts.
     for (const [key, value] of want) {
       if (key !== "TRANSCRIPTION_TOKEN" && written.includes(key) && !opts.env[key]?.trim()) opts.env[key] = value;
     }
   }
-  log(`migrated the parachute-scribe row to the http transcription engine (${written.join(", ")} in vault/.env, url ${url})`);
-  return { migrated: true, url, written };
+  const inEffect = written.includes("TRANSCRIPTION_URL") ? url : (opts.env?.TRANSCRIPTION_URL?.trim() ?? vaultEnv.TRANSCRIPTION_URL ?? url);
+  log(`migrated the parachute-scribe row to the http transcription engine (${written.join(", ")} in vault/.env, url ${inEffect})`);
+  return { migrated: true, url: inEffect, written };
 }

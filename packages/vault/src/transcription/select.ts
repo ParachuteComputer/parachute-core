@@ -154,11 +154,23 @@ export function resolveTranscriptionModelId(env: NodeJS.ProcessEnv = process.env
  * overlaps a hosted one (`whisper-large-v3-turbo`, also Groq's); a box can't
  * tell a leftover from a choice, so for Groq set `whisper-large-v3`.
  */
-export function resolveExplicitTranscriptionModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function resolveExplicitTranscriptionModel(
+  env: NodeJS.ProcessEnv = process.env,
+  logger: { warn?: (...args: unknown[]) => void } = console,
+): string | undefined {
   const raw = env.TRANSCRIPTION_MODEL?.trim();
   if (!raw) return undefined;
-  return findModel(raw) ? undefined : raw;
+  if (!findModel(raw)) return raw;
+  if (!warnedWithheldModels.has(raw)) {
+    warnedWithheldModels.add(raw);
+    logger.warn?.(
+      `[transcribe] TRANSCRIPTION_MODEL="${raw}" is a local whisper.cpp model; the http engine sends no model, so the ` +
+        "server uses its default. Set a model your server knows (for Groq: whisper-large-v3) to send one.",
+    );
+  }
+  return undefined;
 }
+const warnedWithheldModels = new Set<string>();
 
 /**
  * Whether the `http` engine sends Parachute extension multipart fields

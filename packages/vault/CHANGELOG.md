@@ -11,7 +11,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   `/v1/audio/transcriptions` server. It asks for `verbose_json` and keeps `duration`, `language`, `segments` (with
   `speaker`) and `speakers`; a plain `{ text }` answer still works. `diarize` and `context` are sent only while
   `transcription.http_extensions` is true (the default); set it false for a strict third-party API. The request
-  timeout is `max(120 s, 2 × the recording's length)`, capped at 60 min.
+  timeout is `max(120 s, 2 × the recording's length)`, capped at 60 min. A `TRANSCRIPTION_MODEL` that is a local
+  whisper.cpp id is not sent to an http server (it warns once); for Groq set `whisper-large-v3`.
 - **New keys** in `parachute.yaml` or the env: `transcription.engine` (`TRANSCRIPTION_ENGINE`), `transcription.model`,
   `transcription.url` (`TRANSCRIPTION_URL`), `transcription.http_extensions`, and the `TRANSCRIPTION_TOKEN` secret in
   `.env`. The old `TRANSCRIPTION_PROVIDER` (`whisper-cpp`, `scribe-http`), `SCRIBE_URL` and `SCRIBE_AUTH_TOKEN` are

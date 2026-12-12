@@ -132,9 +132,15 @@ describe("migrateScribeRowToHttpEngine", () => {
   test("a URL chosen in parachute.yaml (in the env) is not pinned under by the scribe's", () => {
     writeServices([SCRIBE_ROW]);
     writeVaultEnv(["X=1"]);
-    const res = migrateScribeRowToHttpEngine(home, { env: { TRANSCRIPTION_URL: "https://asr.example.test" } });
+    const env = { TRANSCRIPTION_URL: "https://asr.example.test" };
+    const res = migrateScribeRowToHttpEngine(home, { env });
     expect(res.written).toEqual(["TRANSCRIPTION_ENGINE"]);
+    expect(res.url).toBe("https://asr.example.test");
     expect(vaultEnv().TRANSCRIPTION_URL).toBeUndefined();
+
+    // Uninstalling the scribe later keeps that http engine: its URL lives in the yaml.
+    unwireScribeAuth({ configDir: home, env });
+    expect(vaultEnv()).toEqual({ X: "1", TRANSCRIPTION_ENGINE: "http" });
   });
 
   test("uninstall matches the scribe URL however it was spelled, and never leaves http pointing nowhere", () => {
@@ -142,12 +148,12 @@ describe("migrateScribeRowToHttpEngine", () => {
     writeVaultEnv(["SCRIBE_URL=http://LOCALHOST:1943/"]);
     migrateScribeRowToHttpEngine(home);
     expect(vaultEnv().TRANSCRIPTION_URL).toBe("http://localhost:1943");
-    unwireScribeAuth({ configDir: home });
+    unwireScribeAuth({ configDir: home, env: {} });
     expect(vaultEnv()).toEqual({});
 
     // http pinned with only SCRIBE_URL supplying the URL (e.g. `transcription install --provider http`).
     writeVaultEnv(["TRANSCRIPTION_ENGINE=http", "SCRIBE_URL=http://127.0.0.1:1943", "KEEP=1"]);
-    unwireScribeAuth({ configDir: home });
+    unwireScribeAuth({ configDir: home, env: {} });
     expect(vaultEnv()).toEqual({ KEEP: "1" });
   });
 });
