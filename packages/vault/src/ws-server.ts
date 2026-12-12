@@ -44,36 +44,31 @@
  */
 
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
-import type { Note, Store } from "../core/src/types.ts";
-import { toNoteIndex } from "../core/src/notes.ts";
+import type { Store } from "../core/src/types.ts";
+import {
+  createWsLiveSink,
+  prepareLiveSubscription,
+  sendLiveFrame,
+  type LiveSink,
+} from "../core/src/live/index.ts";
 import type { VaultConfig } from "./config.ts";
 import { readVaultConfig } from "./config.ts";
 import { getVaultStore } from "./vault-store.ts";
 import { authenticateVaultRequest, type AuthResult } from "./auth.ts";
 import { resetRevocationCache } from "./hub-jwt.ts";
 import { hasScopeForVault } from "./scopes.ts";
-import {
-  expandTokenTagScope,
-  filterNotesByTagScope,
-  filterNotesByVisibility,
-  scopeQueryTags,
-  scrubNotesTagsByScope,
-} from "./tag-scope.ts";
-import { buildLiveMatcher } from "../core/src/live-match.ts";
+import { boxPrivateTagsHost } from "./tag-scope.ts";
 import {
   subscriptionManager,
-  WsSink,
   type SubscriptionHandle,
   type SubscriptionManager,
-  type SubscriptionSink,
 } from "./subscriptions.ts";
 import {
+  MAX_FULL_SNAPSHOT_RECORDS,
   MAX_WS_SUBSCRIPTIONS,
   WS_AUTH_DEADLINE_MS,
   WS_CLOSE,
   WS_REVALIDATE_MS,
-  buildSnapshotFrames,
-  SNAPSHOT_NONE_FRAME,
   parseClientMessage,
   sameTagScope,
   subscriptionCapResponse,
@@ -146,6 +141,8 @@ export interface SubscribeWsDeps {
   revalidateMs?: number;
   /** Test seam for invalidating the revocation cache when `revokeTokens` is called. Defaults to `resetRevocationCache`. */
   resetRevocationCache?: () => void;
+  /** Maximum records in a `snapshot=full` response. Defaults to {@link MAX_FULL_SNAPSHOT_RECORDS} (5,000). */
+  maxFullSnapshotRecords?: number;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -184,6 +181,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
   const authDeadlineMs = deps.authDeadlineMs ?? WS_AUTH_DEADLINE_MS;
   const revalidateMs = deps.revalidateMs ?? WS_REVALIDATE_MS;
   const dropRevocationCache = deps.resetRevocationCache ?? resetRevocationCache;
+  const maxFullSnapshotRecords = deps.maxFullSnapshotRecords ?? MAX_FULL_SNAPSHOT_RECORDS;
 
   // Short-lived in-memory set of recently pushed revocations (120 s > the 60 s revocation-list TTL), so an
   // in-flight `authenticatePendingSocket` or `reauthReadySocket` that was awaiting auth/snapshot when `revokeTokens`
@@ -414,58 +412,22 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
       closeWs(ws, WS_CLOSE.PROTOCOL, "invalid subscription query");
       return;
     }
-    // Lean list subscriptions (`include_content=false`) ship the `NoteIndex`
-    // projection — snapshot + live upserts — instead of full note bodies.
-    const lean = !validated.includeContent;
-    // `snapshot=none` (T-700 F11): no snapshot notes, one `{type:"snapshot", mode:"none", notes:[], done:true}` frame
-    // instead. A tag-scoped or skills-pinned sub still reads the matching set, because it holds those ids (`heldIds`)
-    // to know which removals to send; an unscoped one holds nothing, so it skips the read too.
-    const snapshotNone = validated.snapshotNone;
-
-    let tagScopeAllowed: Set<string> | null;
-    let matcher;
-    let snapshotNotes: Note[];
+    let prepared: Awaited<ReturnType<typeof prepareLiveSubscription>>;
     try {
-      tagScopeAllowed = await expandTokenTagScope(store, auth.scoped_tags);
-      // Neutralise out-of-scope tags NAMED IN THE SUBSCRIPTION QUERY
-      // (vault#675) — subscribing to `?tag=<out-of-scope>` and watching for
-      // frames is the same existence oracle as the one-shot query, just
-      // spread over time. Scoped ONCE here, after auth (the upgrade-time
-      // parse in `validateWsSubscribeQuery` runs before the socket has a
-      // token), and the SAME opts feed both the matcher and the snapshot —
-      // so live/snapshot predicate parity holds by construction.
-      const scopedOpts = scopeQueryTags(validated.queryOpts, tagScopeAllowed, auth.scoped_tags);
-      matcher = await buildLiveMatcher(store, scopedOpts);
-      const holdsIds = auth.scoped_tags !== null || !!auth.skills_pin;
-      if (snapshotNone && !holdsIds) {
-        snapshotNotes = [];
-      } else {
-        // Snapshot = the COMPLETE scoped matching set — strip paging so snapshot ⊇ live.
-        const raw = await store.queryNotes({
-          ...scopedOpts,
-          limit: Number.MAX_SAFE_INTEGER,
-          offset: undefined,
-        });
-        snapshotNotes = filterNotesByVisibility(store.db, raw, tagScopeAllowed, auth.scoped_tags, auth.skills_pin ?? null);
-      }
+      prepared = await prepareLiveSubscription({
+        store,
+        queryOpts: validated.queryOpts,
+        includeContent: validated.includeContent,
+        snapshotNone: validated.snapshotNone,
+        tagScopeRaw: auth.scoped_tags,
+        skillsPin: auth.skills_pin ?? null,
+        privateTags: boxPrivateTagsHost(store),
+        maxFullSnapshotRecords,
+      });
     } catch {
       closeWs(ws, WS_CLOSE.PROTOCOL, "snapshot query failed");
       return;
     }
-    // Project AFTER the tag-scope filter (which reads note.tags). `toNoteIndex`
-    // is the SAME lean shape the REST list route returns, so a client that
-    // renders REST lists renders these snapshot frames unchanged.
-    //
-    // Then scrub each surviving note's `.tags` down to the in-scope subset
-    // (vault#568) — a snapshot is a read, and it must not disclose the NAMES
-    // of a visible note's out-of-scope co-tags any more than `GET /api/notes`
-    // does. Scrubbing AFTER the projection keeps the filter reading the full
-    // tag set. No-op for an unscoped subscription.
-    const frames = snapshotNone ? [SNAPSHOT_NONE_FRAME] : buildSnapshotFrames(
-      lean
-        ? scrubNotesTagsByScope(snapshotNotes.map(toNoteIndex), tagScopeAllowed, auth.scoped_tags)
-        : scrubNotesTagsByScope(snapshotNotes, tagScopeAllowed, auth.scoped_tags),
-    );
 
     // --- SYNCHRONOUS from here (no await) so no write interleaves between
     //     register and the snapshot flush.
@@ -482,19 +444,19 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
     ws.data.jti = auth.caller_jti ?? null;
     ws.data.expiresAt = auth.expires_at ?? null;
     // Every live event passes the expiry check first: past `exp`, the socket closes 4401 and the event isn't sent.
-    const wsSink = new WsSink(ws);
-    const sink: SubscriptionSink = {
-      send: (event, data) => (closeIfExpired(ws) ? false : wsSink.send(event, data)),
-      close: () => wsSink.close(),
+    const wsLiveSink = createWsLiveSink(ws);
+    const liveSink: LiveSink = {
+      send: (frame) => (closeIfExpired(ws) ? false : wsLiveSink.send(frame)),
+      close: (code, reason) => wsLiveSink.close(code, reason),
     };
-    const handle = manager.register({
+    const handle = manager.registerLive({
       vaultName,
-      matcher,
-      tagScopeAllowed,
+      matcher: prepared.matcher,
+      tagScopeAllowed: prepared.tagScopeAllowed,
       tagScopeRaw: auth.scoped_tags,
-      sink,
-      heldIds: snapshotNotes.map((n) => n.id),
-      lean,
+      sink: liveSink,
+      heldIds: prepared.heldIds,
+      lean: prepared.lean,
       tracksFlush: false,
       countsTowardCap: false,
       grant: auth.grant ?? null,
@@ -509,7 +471,7 @@ export function createSubscribeWsBinding(deps: SubscribeWsDeps = {}): {
 
     // The snapshot was built after awaits: a token that ran out meanwhile gets none of it.
     if (closeIfExpired(ws)) return;
-    for (const frame of frames) if (!wsSink.sendRaw(frame)) break;
+    for (const frame of prepared.frames) if (!sendLiveFrame(wsLiveSink, frame)) break;
   }
 
   /**

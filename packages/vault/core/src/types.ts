@@ -587,6 +587,12 @@ export interface Store {
   deletedHistoryStats(): Promise<{ notes: number; versions: number; bytes: number; overflow_tombstones: number }>;
   queryNotes(opts: QueryOpts): Promise<Note[]>;
   /**
+   * Lightweight ids-only query (T-700 Pass 2 PR K-4): returns matching note IDs
+   * without reading note bodies or hydrating `Note` rows. Used to seed held IDs
+   * for narrowed `snapshot=none` subscriptions and Durable Object hibernation wakes.
+   */
+  listMatchingNoteIds?(opts: QueryOpts, visibility?: { tagFilter?: string[]; excludeTags?: string[] }): Promise<string[]>;
+  /**
    * Cursor-paginated `queryNotes` (vault#313). Returns the same notes plus
    * an opaque `next_cursor` string the caller can pass on the next call
    * to resume from the watermark of the LAST returned row. The cursor is

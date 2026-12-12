@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 const REST_DIR = import.meta.dir;
 const CORE_SRC_DIR = resolve(REST_DIR, "..");
+const LIVE_DIR = resolve(CORE_SRC_DIR, "live");
 
 const NODE_BUILTINS = new Set<string>([
   ...builtinModules,
@@ -234,10 +235,24 @@ export function auditSourceGlobals(filePath: string, source: string): BoundaryVi
   }));
 }
 
-describe("core/src/rest/ import boundary (workerd safety)", () => {
+describe("core/src/rest/ and core/src/live/ import boundary (workerd safety)", () => {
   test("every non-test .ts file under core/src/rest/ imports only from inside core/src/ with zero Node/Bun built-ins", () => {
     const files = walkTsFiles(REST_DIR);
     expect(files.length).toBeGreaterThanOrEqual(5);
+
+    const violations: BoundaryViolation[] = [];
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      violations.push(...auditSourceImports(file, source, { checkTargetExists: true }));
+      violations.push(...auditSourceGlobals(file, source));
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  test("every non-test .ts file under core/src/live/ imports only from inside core/src/ with zero Node/Bun built-ins or host globals", () => {
+    const files = walkTsFiles(LIVE_DIR);
+    expect(files.length).toBeGreaterThanOrEqual(4);
 
     const violations: BoundaryViolation[] = [];
     for (const file of files) {

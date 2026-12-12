@@ -896,3 +896,58 @@ describe("WS live-query — immediate same-box revocation push (P1-7)", () => {
     b.close();
   });
 });
+
+describe("WS live-query — full-snapshot ceiling & include_body=false (T-700 Pass 2 K-4)", () => {
+  it("caps snapshot=full at maxFullSnapshotRecords and marks the final frame done:true, truncated:true", async () => {
+    for (let i = 0; i < 7; i++) await store.createNote(`capped ${i}`, { tags: ["chat"] });
+    const { server } = makeServer({ maxFullSnapshotRecords: 5 });
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const frame = await h.nextMessage();
+    expect(frame.type).toBe("snapshot");
+    expect(frame.done).toBe(true);
+    expect(frame.truncated).toBe(true);
+    expect(frame.notes).toHaveLength(5);
+    h.close();
+  });
+
+  it("omits truncated when matching count is at or under maxFullSnapshotRecords", async () => {
+    for (let i = 0; i < 5; i++) await store.createNote(`fits ${i}`, { tags: ["chat"] });
+    const { server } = makeServer({ maxFullSnapshotRecords: 5 });
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const frame = await h.nextMessage();
+    expect(frame.type).toBe("snapshot");
+    expect(frame.done).toBe(true);
+    expect(frame.truncated).toBeUndefined();
+    expect(frame.notes).toHaveLength(5);
+    h.close();
+  });
+
+  it("include_body=false strips bodies on both snapshot and subsequent live updates", async () => {
+    await store.createNote("# First\n\nfull body", { tags: ["chat"] });
+    const { server } = makeServer();
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&include_body=false`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const snap = await h.readSnapshot();
+    expect(snap.notes).toHaveLength(1);
+    expect(snap.notes[0].content).toBeUndefined();
+    expect(snap.notes[0].displayTitle).toBe("First");
+
+    await store.createNote("# Second\n\nlive body", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBeUndefined();
+    expect(m.note.displayTitle).toBe("Second");
+    h.close();
+  });
+});
