@@ -2540,5 +2540,39 @@ describe("T-701 C5: path-based input, transcribe_progress & partial preservation
     const afterRetry = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
     expect(afterRetry!.content).toBe("First hour words. Second window words.");
     expect((afterRetry!.metadata as any)?.transcript_error).toContain("transcode_failed");
+
+    // A retry that gets less far than the first run (window 1 of 3 this time) keeps the longer words.
+    const [failedAgain] = await store.getAttachments("c5-partial-auto");
+    const { transcribe_error: _e2, transcribe_error_code: _c2, transcribe_attempts: _a2, ...retryMeta2 } =
+      failedAgain!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(failedAgain!.id, { ...retryMeta2, transcribe_status: "pending" });
+    const shorterWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({
+          text: "First hour words.",
+          partial: true,
+          partialError: "window 2/3: parakeet-cli exited 124 after 3 attempts",
+          partialErrorCode: "whisper_cli_error",
+        }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await shorterWorker.tick()).toBe(1);
+    } finally {
+      await shorterWorker.stop();
+    }
+    const afterShorter = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(afterShorter!.content).toBe("First hour words. Second window words.");
+    const [shorterAtt] = await store.getAttachments("c5-partial-auto");
+    expect(shorterAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
+    expect(shorterAtt!.metadata?.transcribe_error).toContain("window 2/3");
   });
 });

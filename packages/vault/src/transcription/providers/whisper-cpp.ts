@@ -625,7 +625,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
 
       // --- transcode once to 16 kHz mono WAV on disk -----------------------
       const ff = await this.spawn(buildFfmpegArgs(this.ffmpegPath, srcPath, wavPath), {
-        timeoutMs: this.timeoutMs,
+        timeoutMs: this.timeoutFor(input.audioDurationSec),
       });
       if (ff.exitCode === 127) {
         throw new TranscriptionError(
