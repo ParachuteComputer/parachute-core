@@ -144,7 +144,14 @@ describe("migrateScribeRowToHttpEngine", () => {
     expect(vaultEnv()).toEqual({ X: "1" });
     const quiet = { warn: () => {} };
     expect(resolveTranscriptionEngine({ ...vaultEnv(), ...env }, quiet)).toBe("http");
-    expect(resolveTranscriptionEngine({ ...vaultEnv() }, quiet, { scribeConfiguredImpl: () => false })).toBe("local");
+
+    // A blank URL line is no URL, and a leftover local provider pin keeps http (so the pin isn't swapped for it).
+    writeVaultEnv(["TRANSCRIPTION_ENGINE=http", "TRANSCRIPTION_URL=", "SCRIBE_URL=http://127.0.0.1:1943"]);
+    unwireScribeAuth({ configDir: home });
+    expect(vaultEnv().TRANSCRIPTION_ENGINE).toBeUndefined();
+    writeVaultEnv(["TRANSCRIPTION_ENGINE=http", "TRANSCRIPTION_PROVIDER=whisper-cpp", "SCRIBE_URL=http://127.0.0.1:1943"]);
+    unwireScribeAuth({ configDir: home });
+    expect(vaultEnv().TRANSCRIPTION_ENGINE).toBe("http");
   });
 
   test("uninstall matches the scribe URL however it was spelled, and never leaves http pointing nowhere", () => {

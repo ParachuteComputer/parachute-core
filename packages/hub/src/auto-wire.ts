@@ -67,7 +67,9 @@ export function unwireScribeAuth(opts: {
   // http with no URL left in this file (it was the scribe's, or only SCRIBE_URL supplied one) would point nowhere.
   // Dropping it is safe even when parachute.yaml sets transcription.url: with a URL configured, the vault's
   // default engine is http anyway.
-  if ((urlIsScribe || url === undefined) && v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") {
+  // Not when a legacy provider pin other than scribe-http would take over from it.
+  const otherPin = v.TRANSCRIPTION_PROVIDER?.trim() && v.TRANSCRIPTION_PROVIDER.trim().toLowerCase() !== "scribe-http";
+  if ((urlIsScribe || !url?.trim()) && !otherPin && v.TRANSCRIPTION_ENGINE?.trim().toLowerCase() === "http") {
     keys.push("TRANSCRIPTION_ENGINE");
   }
   // A legacy `scribe-http` pin names the scribe itself; left behind it resolves to http with no URL.
@@ -89,8 +91,8 @@ export function unwireScribeAuth(opts: {
 
   writeEnvFile(vaultEnvPath, lines);
   log(
-    `removed ${removed.join(" + ")} from vault .env — vault uses an http engine only where a transcription ` +
-      `URL is still configured, else its default (run \`parachute-vault transcription install\` for local).`,
+    `removed ${removed.join(" + ")} from vault .env — the vault resolves its engine from what stays configured ` +
+      `(run \`parachute-vault transcription install\` for local).`,
   );
   return { removed, changed: true };
 }
