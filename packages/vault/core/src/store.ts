@@ -942,7 +942,7 @@ export class BunSqliteStore implements Store {
    * Run `fn` (several writes to these notes: an update, then tag/type add and remove, links) with their `updated`
    * events held, then fire one per note that changed, with the note as it then stands (R3-P1-01/02). No transaction is
    * held, so nothing another request writes meanwhile is tied to this one; only these notes' events wait. If `fn`
-   * fails part-way, what it committed is still announced.
+   * fails part-way, what it committed is still announced. Call it outside any transaction (REST and MCP do).
    */
   async holdUpdated<T>(ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
     const held = [...new Set(ids)];
@@ -960,14 +960,11 @@ export class BunSqliteStore implements Store {
           if (this.updatedPending.delete(id)) release.push(id);
         }
       }
-      // Inside an outer transaction, after it commits (and never if it rolls back), like every other event.
-      if (release.length) {
-        afterCommit(this.db, () => {
-          for (const id of release) {
-            const fresh = noteOps.getNote(this.db, id);
-            if (fresh) this.hooks.dispatch("updated", fresh, this);
-          }
-        });
+      // Straight away, never through afterCommit: a note is only pending once its write committed (dispatchUpdated runs
+      // after the outermost commit), and a transaction open now may be another request's, whose rollback would drop it.
+      for (const id of release) {
+        const fresh = noteOps.getNote(this.db, id);
+        if (fresh) this.hooks.dispatch("updated", fresh, this);
       }
     }
   }

@@ -194,7 +194,7 @@ const GRANT_ID_CHARSET = /[^a-z0-9]+/g;
  *
  * The slug collapses non-`[a-z0-9]` runs to a single `-`. A collision (two distinct
  * `(agent, connection)` pairs slugging identically) is infeasible given the upstream
- * validators — `kind` is an enum, vault `target` passes `validateVaultName`, service
+ * validators — `kind` is an enum, vault `target` passes `validateExistingVaultName`, service
  * `target` matches `SERVICE_KEY_RE`, `access` is `read|write`, tags are charset-bounded
  * — so the separators that survive the slug are non-ambiguous in practice.
  */

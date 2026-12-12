@@ -44,7 +44,9 @@ const VAULT_NAME_MIN_LEN = 2;
 const VAULT_NAME_MAX_LEN = 32;
 
 /**
- * THE reserved vault-name set — single source of truth for every hub edge
+ * Box's route names: refused for any vault name, new or existing (a vault under
+ * one would be shadowed). `RESERVED_VAULT_NAMES` below adds Cloud's names, for
+ * new vaults only (R3-P2-09). Both are the single source of truth for every hub edge
  * that names a vault (B2h of the 2026-06-09 hub-module-boundary migration).
  * Before the consolidation hub carried TWO drifted sets: this file held only
  * `list` (gating the setup wizard + invite redemption via `validateVaultName`)

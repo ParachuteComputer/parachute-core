@@ -17,6 +17,7 @@ import { buildLiveMatcher, LiveHub, type LiveSink } from "../live/index.js";
 import { handleNotes, NO_TAG_SCOPE, NO_WRITE_CTX, type RestContext } from "./index.js";
 import type { Note } from "../types.js";
 import { generateMcpTools } from "../mcp.js";
+import { transactionAsync } from "../txn.js";
 
 let db: Database;
 let store: SqliteStore;
@@ -128,5 +129,24 @@ describe("a PATCH that leaves a subscriber's scope fires one event, after it all
       await store.updateNote(a.id, { content: "a2", skillAuthority: "caller-may" });
     });
     expect(order).toEqual(["b1", "a2"]); // a once, final
+  });
+
+  test("a hold that ends inside another request's transaction still announces its note, even if that one rolls back", async () => {
+    const a = await store.createNote("a", { skillAuthority: "caller-may" });
+    const seen: string[] = [];
+    store.hooks.onNote({ name: "test:lost", event: "updated", when: (n) => (seen.push((n as Note).content), false) });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const held = store.holdUpdated([a.id], async () => {
+      await store.updateNote(a.id, { content: "a1", skillAuthority: "caller-may" });
+      await gate;
+    });
+    // Another request's transaction is open when the hold ends, then rolls back.
+    await expect(transactionAsync(db, async () => {
+      release();
+      await held;
+      throw new Error("the other request fails");
+    })).rejects.toThrow("the other request fails");
+    expect(seen).toEqual(["a1"]);
   });
 });

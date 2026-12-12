@@ -200,7 +200,6 @@ function loadTriggersFor(vaultName: string): number {
   }
 }
 
-/** What start-up did for each vault, for one that appeared while the server runs. Failures are logged, never thrown. */
 /**
  * The vaults background work may open: not one whose vault.db is missing (T-700 P0-1) or damaged (R3-P1-15). A worker
  * that met such a vault mid-loop threw out of its whole tick, and the vaults listed after it waited forever.
@@ -209,6 +208,7 @@ function servableVaults(): string[] {
   return listVaults().filter((n) => !vaultDataMissing(n) && vaultUnreadable(n) === null);
 }
 
+/** What start-up did for each vault, for one that appeared while the server runs. Failures are logged, never thrown. */
 async function bootNewVault(name: string, startMirror: (name: string) => void, stillHere: () => boolean): Promise<void> {
   try {
     console.log(`[vaults] "${name}" is new: setting it up (no restart)`);
