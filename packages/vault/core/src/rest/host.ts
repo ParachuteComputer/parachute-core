@@ -215,6 +215,14 @@ export interface AutoTranscribeHost {
   enqueue?(noteId: string, attachmentId: string): void | Promise<void>;
 }
 
+/** Optional JSON body arguments for `POST /notes/:idOrPath/retry-transcription` (T-701 C7). */
+export interface RetryTranscriptionOptions {
+  /** Target a single attachment on this note (failed, never transcribed, or re-requested). */
+  attachmentId?: string;
+  /** Optional diarization override (`true | false | "auto"`); omitted preserves stored attachment setting. */
+  diarize?: DiarizeHint;
+}
+
 /**
  * Host capability seam implemented by each door (self-hosted box, Parachute Cloud)
  * and passed into portable REST handlers under `core/src/rest/`.
@@ -269,7 +277,11 @@ export interface DoorHost extends PrivateTagsHost {
   autoTranscribe?: AutoTranscribeHost;
 
   /** Host-specific `POST /notes/:idOrPath/retry-transcription` handler (stays host-side until Phase 3). */
-  retryTranscription?(note: Note, skillAuthority: SkillAuthority): Promise<Response>;
+  retryTranscription?(
+    note: Note,
+    skillAuthority: SkillAuthority,
+    options?: RetryTranscriptionOptions,
+  ): Promise<Response>;
 
   /** Host-specific `PUT /notes/:idOrPath/attachments/:attachmentId/transcript` write-back handler (T-701 C6). */
   writeTranscript?(

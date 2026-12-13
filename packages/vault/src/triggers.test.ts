@@ -700,4 +700,71 @@ describe("registerTriggers — validation", () => {
     expect(infos.some(s => s.includes("send=content"))).toBe(true);
     expect(infos.some(s => s.includes("send=attachment"))).toBe(true);
   });
+
+  it("emits a single deprecation warning when send=attachment triggers are registered, pointing to http engine + attachment.transcribed", () => {
+    const hooks = new HookRegistry();
+    const warnings: string[] = [];
+    const logger = {
+      error: () => {},
+      warn: (...args: unknown[]) => warnings.push(args.map(String).join(" ")),
+      info: () => {},
+    };
+
+    registerTriggers(hooks, [
+      {
+        name: "scribe-a",
+        when: { tags: ["capture"] },
+        action: { webhook: "http://localhost:3200/v1/audio/transcriptions", send: "attachment" },
+      },
+      {
+        name: "scribe-b",
+        when: { tags: ["voice"] },
+        action: { webhook: "http://localhost:3200/v1/audio/transcriptions", send: "attachment" },
+      },
+      {
+        name: "tts",
+        when: { tags: ["reader"] },
+        action: { webhook: "http://localhost:3100/v1/audio/speech", send: "content" },
+      },
+      {
+        name: "bad-attachment",
+        when: { tags: ["voice"] },
+        action: { webhook: "not-a-url", send: "attachment" },
+      },
+    ], logger);
+
+    // One-time summary warning naming both valid attachment triggers (not the skipped invalid one).
+    expect(warnings.length).toBe(1);
+    expect(warnings[0]).toContain("DEPRECATION WARNING");
+    expect(warnings[0]).toContain("scribe-a");
+    expect(warnings[0]).toContain("scribe-b");
+    expect(warnings[0]).not.toContain("bad-attachment");
+    expect(warnings[0]).toContain("transcription.engine: http");
+    expect(warnings[0]).toContain("attachment.transcribed");
+  });
+
+  it("does not emit deprecation warning for json or content send modes", () => {
+    const hooks = new HookRegistry();
+    const warnings: string[] = [];
+    const logger = {
+      error: () => {},
+      warn: (...args: unknown[]) => warnings.push(args.map(String).join(" ")),
+      info: () => {},
+    };
+
+    registerTriggers(hooks, [
+      {
+        name: "plain-json",
+        when: { tags: ["test"] },
+        action: { webhook: "http://localhost:8080/hook" },
+      },
+      {
+        name: "tts",
+        when: { tags: ["reader"] },
+        action: { webhook: "http://localhost:3100/v1/audio/speech", send: "content" },
+      },
+    ], logger);
+
+    expect(warnings).toEqual([]);
+  });
 });

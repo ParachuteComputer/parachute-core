@@ -18,6 +18,7 @@ import type {
   DoorHost,
   EmbeddingCapability,
   PrivateTagsState,
+  RetryTranscriptionOptions,
   TranscriptionCapability,
   VaultConfigPatch,
   VaultInfoState,
@@ -71,6 +72,7 @@ export interface BoxDoorHostOptions {
     note: Note,
     vault: string,
     skillAuthority: SkillAuthority,
+    options?: RetryTranscriptionOptions,
   ) => Promise<Response>;
   /** Box-side `PUT /notes/:idOrPath/attachments/:attachmentId/transcript` write-back handler (T-701 C6). */
   writeTranscript?: (
@@ -232,8 +234,11 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
 
     ...(opts.vault && opts.retryTranscription
       ? {
-          retryTranscription: (note: Note, skillAuthority: SkillAuthority) =>
-            opts.retryTranscription!(store, note, opts.vault!, skillAuthority),
+          retryTranscription: (
+            note: Note,
+            skillAuthority: SkillAuthority,
+            options?: RetryTranscriptionOptions,
+          ) => opts.retryTranscription!(store, note, opts.vault!, skillAuthority, options),
         }
       : {}),
 

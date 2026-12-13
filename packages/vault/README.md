@@ -387,9 +387,11 @@ fields as `event.status`, `event.source` and so on; it skips write-back events u
 
 | Mode | Request format | Response format | Use case |
 |---|---|---|---|
-| `json` (default) | POST `{ trigger, event, note }` as JSON | `{ content?, metadata?, attachments?, skipped_reason? }` | General-purpose webhooks |
-| `attachment` | POST first audio attachment as multipart/form-data (Whisper API format) | `{ text }` — written to note.content | Transcription (e.g., scribe on :3200) |
+| `json` (default) | POST `{ trigger, event, note }` as JSON | `{ content?, metadata?, attachments?, skipped_reason? }` | General-purpose webhooks (including `attachment.transcribed`) |
+| `attachment` *(deprecated)* | POST first audio attachment as multipart/form-data (Whisper API format) | `{ text }` — written to note.content | Legacy transcription hook — **deprecated until 1.0**; migrate to `transcription.engine: http` + `attachment.transcribed` (`send: json`) |
 | `content` | POST `{ input: note.content, model, voice }` as JSON (OpenAI TTS format) | Binary audio — saved as attachment | Text-to-speech (e.g., narrate on :3100) |
+
+> **Deprecation notice:** `send: attachment` remains functional until 1.0 for backward compatibility, and logs a deprecation warning at boot and when such a trigger is created or updated. Use the built-in `http` transcription engine (`transcription.engine: http`) together with a `send: json` trigger subscribed to `events: [attachment.transcribed]` instead.
 
 A `json` answer's `attachments: [{path, mimeType}]` may name only a file the note already has, or one written in the
 last hour in the upload shape (`<YYYY-MM-DD>/<ms>-<uuid><ext>` under the vault's assets folder, as
@@ -424,9 +426,12 @@ writes a sibling `<attachment-path>.transcript.md` note with the transcript
 text + frontmatter linking back to the audio (`transcript_of`,
 `transcript_status`, `transcript_duration_ms`, etc.). Failures land as the
 same note with `transcript_status: failed` and the cause in
-`transcript_error`; the original audio is preserved. Operators can retry a
-failed transcript via
-`POST /vault/<name>/api/notes/<note-id>/retry-transcription`.
+`transcript_error`; the original audio is preserved. Operators can retry
+failed transcriptions — or trigger on-demand transcription for a specific
+audio/video attachment via `{ "attachment_id": "<id>" }` — using
+`POST /vault/<name>/api/records/<id>/retry-transcription` (or `/api/notes/<id>/retry-transcription`).
+Without `attachment_id`, a note-level retry re-queues every failed transcribable
+attachment on the note.
 
 **Explicit `transcribe: true` (voice memo flow).** Callers that want the
 transcript in the note body pass `transcribe: true` to

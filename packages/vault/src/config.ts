@@ -318,9 +318,11 @@ export interface TriggerWhen {
  *
  * - `"json"` (default): POST `{ trigger, event, note }` as JSON. Response is
  *   the standard webhook response `{ content?, metadata?, attachments? }`.
- * - `"attachment"`: Read the first audio attachment from the vault assets dir,
- *   POST it as multipart/form-data (`file` field). Response is `{ text }`.
- *   Used for Whisper-compatible transcription services.
+ * - `"attachment"` (**deprecated** — kept until 1.0): Read the first audio
+ *   attachment from the vault assets dir, POST it as multipart/form-data
+ *   (`file` field). Response is `{ text }`. Migrate to the built-in `http`
+ *   transcription engine (`transcription.engine: http`) plus the
+ *   `attachment.transcribed` trigger event (`send: "json"`).
  * - `"content"`: POST `{ model?, voice?, input: note.content }` as JSON.
  *   Response is binary audio bytes. Used for OpenAI-compatible TTS services.
  */

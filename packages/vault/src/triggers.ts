@@ -19,8 +19,10 @@
  *
  *   - `json` (default): POST `{ trigger, event, note }` as JSON.
  *     Response: `{ content?, metadata?, attachments? }`.
- *   - `attachment`: Read the first audio attachment, POST as multipart/form-data.
- *     Response: `{ text }` (Whisper API shape). Written to note.content.
+ *   - `attachment` (DEPRECATED — kept until 1.0): Read the first audio
+ *     attachment, POST as multipart/form-data. Response: `{ text }` (Whisper
+ *     API shape). Written to note.content. Use `transcription.engine: http`
+ *     plus the `attachment.transcribed` trigger event instead.
  *   - `content`: POST `{ input: note.content }` as JSON (OpenAI TTS shape).
  *     Response: binary audio bytes. Saved to assets + attachment.
  */
@@ -382,8 +384,14 @@ async function dispatchContent(
 // Registration
 // ---------------------------------------------------------------------------
 
+export interface TriggerLogger {
+  error: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  info?: (...args: unknown[]) => void;
+}
+
 export interface RegisterTriggersOptions {
-  logger?: { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
+  logger?: TriggerLogger;
   /**
    * When set, the registered handler early-returns unless the firing event's
    * vault (resolved via `getVaultNameForStore(store)`) equals this value.
@@ -392,6 +400,49 @@ export interface RegisterTriggersOptions {
    * this and stay global (fire for every vault). See `registerVaultTrigger`.
    */
   vaultName?: string;
+  /**
+   * Internal: suppress per-call deprecation warning for `send: "attachment"`
+   * when a batch loader (such as `loadVaultTriggers`) emits one summary
+   * warning across all loaded triggers for a vault.
+   */
+  suppressAttachmentSendWarning?: boolean;
+}
+
+/**
+ * Format the deprecation warning for webhook triggers configured with
+ * `send: "attachment"` (T-701 C7 / B20, D11). Kept functional until 1.0;
+ * operators should migrate to `transcription.engine: http` plus a JSON
+ * trigger on the `attachment.transcribed` event.
+ */
+export function formatAttachmentSendDeprecationWarning(
+  triggerNames: readonly string[],
+  vaultName?: string,
+): string {
+  const scope = vaultName ? ` in vault "${vaultName}"` : "";
+  const names = triggerNames.map((n) => `"${n}"`).join(", ");
+  return (
+    `[triggers] DEPRECATION WARNING: trigger(s) ${names}${scope} use deprecated \`send: "attachment"\` mode ` +
+    `(kept for backward compatibility until 1.0). ` +
+    `Migrate to the \`http\` transcription engine (\`transcription.engine: http\`) ` +
+    `and the \`attachment.transcribed\` trigger event (\`send: "json"\`) instead.`
+  );
+}
+
+/**
+ * Emit a single deprecation warning when one or more configured triggers use
+ * `send: "attachment"`. Returns the number of deprecated triggers warned about
+ * (0 = silent).
+ */
+export function warnDeprecatedAttachmentSend(
+  triggerNames: readonly string[],
+  opts: { vaultName?: string; logger?: Pick<TriggerLogger, "warn"> } = {},
+): number {
+  if (triggerNames.length === 0) return 0;
+  const message = formatAttachmentSendDeprecationWarning(triggerNames, opts.vaultName);
+  // A logger without `warn` (the historical `{ error, info? }` shape) still gets the warning, on the console.
+  if (opts.logger?.warn) opts.logger.warn(message);
+  else console.warn(message);
+  return triggerNames.length;
 }
 
 /**
@@ -406,17 +457,18 @@ export interface RegisterTriggersOptions {
 export function registerTriggers(
   hooks: HookRegistry,
   triggers: TriggerConfig[],
-  optsOrLogger: RegisterTriggersOptions | { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } = {},
+  optsOrLogger: RegisterTriggersOptions | TriggerLogger = {},
 ): () => void {
   // Back-compat: callers historically passed a bare logger as the 3rd arg.
   // Distinguish it from the new options object by the presence of `error`.
   const opts: RegisterTriggersOptions =
     optsOrLogger && typeof (optsOrLogger as { error?: unknown }).error === "function"
-      ? { logger: optsOrLogger as RegisterTriggersOptions["logger"] }
+      ? { logger: optsOrLogger as TriggerLogger }
       : (optsOrLogger as RegisterTriggersOptions);
   const logger = opts.logger ?? console;
   const scopedVault = opts.vaultName;
   const unregisters: Array<() => void> = [];
+  const deprecatedAttachmentNames: string[] = [];
 
   for (const trigger of triggers) {
     // Validate webhook URL at registration time so typos fail fast
@@ -732,8 +784,16 @@ export function registerTriggers(
       unregisters.push(unregisterTranscribed);
     }
 
+    if (sendMode === "attachment") {
+      deprecatedAttachmentNames.push(trigger.name);
+    }
+
     const modeStr = sendMode !== "json" ? ` (send=${sendMode})` : "";
     logger.info?.(`[triggers] registered: ${trigger.name} → ${trigger.action.webhook}${modeStr}`);
+  }
+
+  if (!opts.suppressAttachmentSendWarning && deprecatedAttachmentNames.length > 0) {
+    warnDeprecatedAttachmentSend(deprecatedAttachmentNames, { vaultName: scopedVault, logger });
   }
 
   return () => unregisters.forEach((fn) => fn());
@@ -766,7 +826,12 @@ export function registerVaultTrigger(
   hooks: HookRegistry,
   trigger: StoredTrigger,
   vaultName: string,
-  logger: { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } = console,
+  logger: TriggerLogger = console,
+  opts: { suppressAttachmentSendWarning?: boolean } = {},
 ): () => void {
-  return registerTriggers(hooks, [storedTriggerToConfig(trigger)], { logger, vaultName });
+  return registerTriggers(hooks, [storedTriggerToConfig(trigger)], {
+    logger,
+    vaultName,
+    suppressAttachmentSendWarning: opts.suppressAttachmentSendWarning,
+  });
 }

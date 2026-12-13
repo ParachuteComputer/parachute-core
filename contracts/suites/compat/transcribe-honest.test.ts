@@ -60,3 +60,43 @@ test("asked to transcribe, a vault that can't says so at once: no recording is l
     await c.close();
   }
 });
+
+// T-701 C7 (B21): a retry can name one attachment. A wrong or non-recording id is refused (404 / 400) before the engine
+// is asked; a recording never sent for transcription is queued when the vault can transcribe, and refused (409, the
+// row untouched) when it can't. The note body is never touched either way.
+test("retry-transcription takes one attachment by id: wrong or non-audio ids are refused, and a vault that can't says so", async () => {
+  const token = await pass({ level: "write" });
+  const api = rest(s.vaultViaHub, token);
+  const can = (await api.get("/vault")).body?.transcription?.enabled === true;
+  const body = "Plain meeting notes, no transcript asked for.";
+  const note = await api.post("/notes", { content: body, path: `${runId("transcribe")}/plain` });
+  const path = await upload(token);
+  const audio = await api.post(`/notes/${note.body.id}/attachments`, { path, mimeType: "audio/webm", transcribe: false });
+  expect(audio.status, JSON.stringify(audio.body)).toBe(201);
+  const image = await api.post(`/notes/${note.body.id}/attachments`, { path: await upload(token), mimeType: "image/png" });
+  expect(image.status, JSON.stringify(image.body)).toBe(201);
+  const retry = (b: unknown) => api.post(`/notes/${note.body.id}/retry-transcription`, b);
+
+  const missing = await retry({ attachment_id: "no-such-attachment" });
+  expect(missing.status, JSON.stringify(missing.body)).toBe(404);
+  const notString = await retry({ attachment_id: 42 });
+  expect(notString.status, JSON.stringify(notString.body)).toBe(400);
+  expect(notString.body?.error_type).toBe("invalid_query");
+  const notAudio = await retry({ attachment_id: image.body.id });
+  expect(notAudio.status, JSON.stringify(notAudio.body)).toBe(400);
+  expect(notAudio.body?.error_type).toBe("invalid_query");
+
+  const one = await retry({ attachment_id: audio.body.id });
+  const l = await api.get(`/notes/${note.body.id}/attachments`);
+  const row = ((Array.isArray(l.body) ? l.body : l.body.attachments) as any[]).find((a) => a.id === audio.body.id);
+  if (can) {
+    expect(one.status, JSON.stringify(one.body)).toBe(202);
+    expect(one.body?.attachment_ids).toEqual([audio.body.id]);
+    expect(["pending", "done", "failed"]).toContain(row?.metadata?.transcribe_status);
+  } else {
+    expect(one.status, JSON.stringify(one.body)).toBe(409);
+    expect(["missing_provider", "engine_broken"]).toContain(one.body?.code);
+    expect(row?.metadata?.transcribe_status, JSON.stringify(row?.metadata)).toBeUndefined();
+  }
+  expect((await api.get(`/notes/${note.body.id}`)).body?.content).toBe(body);
+});

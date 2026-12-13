@@ -120,6 +120,7 @@ import { transactionAsync } from "../txn.js";
 import {
   filterAttachmentsForDisplay,
   isDerivedAttachment,
+  isDiarizeHint,
   parseTranscriptionAttachOptions,
   validateTranscriptWritebackBody,
 } from "../transcription/segments.js";
@@ -136,7 +137,7 @@ import {
   narrowLinkWarningsForVisibility,
   unresolvedLinkWarning,
 } from "../wikilinks.js";
-import { json, jsonWithWarnings, parseJsonBody } from "./json.js";
+import { json, jsonWithWarnings, parseJsonBody, parseOptionalJsonBody } from "./json.js";
 import {
   collectRemovedParamWarnings,
   includeLinksQuery,
@@ -2457,27 +2458,18 @@ async function handleNotesInner(
     return host.writeTranscript(note, attachment, validated.value, callerSkillAuthority, inScope);
   }
 
-  // POST /notes/:idOrPath/retry-transcription — vault#353 design Q5 + finding F.
+  // POST /notes/:idOrPath/retry-transcription — vault#353 design Q5 + finding F + T-701 C7 (B21).
   //
   // The handler is the host's (`DoorHost.retryTranscription`; on the box,
-  // routes.ts until Phase 3). Re-runs transcription against a failed audio
-  // attachment. Two target shapes, dispatched in handleRetryTranscription by whether the note carries
-  // `transcript_status` frontmatter:
-  //   - Auto-flow (vault#353): target is a `<audio>.transcript.md` note with
-  //     `transcript_status: "failed"`; audio located via
-  //     `transcript_attachment_id`, origin preserved as "auto".
-  //   - Legacy in-body memo (finding F): target is the memo note itself (no
-  //     `transcript_status`); finds its own failed attachment, resets it
-  //     preserving `transcribe_origin: "legacy"`, and re-arms `transcribe_stub`.
-  //
-  // Wire shape:
-  //   POST .../notes/<idOrPath>/retry-transcription
-  //   →  202 { attachment_id, attachment_path, transcript_note_id, worker }
-  //      400 not_failed              (auto-flow: transcript already succeeded)
-  //      400 missing_attachment_id   (auto-flow: transcript_attachment_id absent)
-  //      400 no_failed_attachment    (legacy: no failed audio attachment to retry)
-  //      404 attachment_missing      (auto-flow: transcript_attachment_id row deleted)
-  //      404 audio_missing           (audio file unlinked from disk)
+  // routes.ts until Phase 3). Accepts an optional JSON body:
+  //   - `{ attachment_id, diarize?, transcription?: { diarize? } }`: queue a
+  //     specific audio/video attachment on this note (failed, never transcribed,
+  //     or re-requested). Refuses missing/wrong-note (404), non-string or
+  //     non-transcribable (400 invalid_query), in-flight (409), audio_missing
+  //     (404), or broken/unavailable engine (409).
+  //   - No `attachment_id`: auto-flow sidecar note (`transcript_status`
+  //     frontmatter) retries its single linked attachment; otherwise re-queues
+  //     every failed transcribable attachment on the note.
   if (sub === "/retry-transcription") {
     if (method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     if (!host.retryTranscription) return json({ error: "Vault context required", error_type: "invalid_request" }, 400);
@@ -2486,7 +2478,63 @@ async function handleNotesInner(
     if (!noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
       return json({ error: "Not found", error_type: "not_found" }, 404);
     }
-    return host.retryTranscription(note, callerSkillAuthority);
+    const parsedBody = await parseOptionalJsonBody(req);
+    if (!parsedBody.ok) return parsedBody.response;
+    const body = parsedBody.body as Record<string, unknown>;
+    let attachmentId: string | undefined;
+    if (body.attachment_id !== undefined) {
+      if (typeof body.attachment_id !== "string" || body.attachment_id.trim().length === 0) {
+        return json(
+          {
+            error: "attachment_id must be a non-empty string",
+            error_type: "invalid_query",
+            field: "attachment_id",
+          },
+          400,
+        );
+      }
+      attachmentId = body.attachment_id;
+    }
+    const parsedTxOpts = parseTranscriptionAttachOptions(body.transcription);
+    if (!parsedTxOpts.ok) {
+      return json(
+        { error: parsedTxOpts.message, error_type: "invalid_query", field: parsedTxOpts.field },
+        400,
+      );
+    }
+    if (body.diarize !== undefined && !isDiarizeHint(body.diarize)) {
+      return json(
+        {
+          error: '`diarize` must be true, false, or "auto"',
+          error_type: "invalid_query",
+          field: "diarize",
+        },
+        400,
+      );
+    }
+    if (
+      body.diarize !== undefined &&
+      parsedTxOpts.diarize !== undefined &&
+      body.diarize !== parsedTxOpts.diarize
+    ) {
+      return json(
+        {
+          error: "pass either `diarize` or `transcription.diarize`, not conflicting values",
+          error_type: "invalid_query",
+          field: "diarize",
+        },
+        400,
+      );
+    }
+    const diarize = parsedTxOpts.diarize ?? (body.diarize as boolean | "auto" | undefined);
+    const options =
+      attachmentId !== undefined || diarize !== undefined
+        ? {
+            ...(attachmentId !== undefined ? { attachmentId } : {}),
+            ...(diarize !== undefined ? { diarize } : {}),
+          }
+        : undefined;
+    return host.retryTranscription(note, callerSkillAuthority, options);
   }
 
   const verMatch = sub.match(/^\/versions\/([^/]+)$/);
