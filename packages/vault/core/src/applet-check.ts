@@ -83,9 +83,6 @@ export function checkAppletBody(req: Extract<AppletCheckRequest, { kind: "body" 
   return checkAppletRecord({ tags, extension, content: req.body, metadata: req.fields ?? {} }, { manifest: req.fields !== undefined });
 }
 
-/** The most records beside an applet that a check reads (the app loads at most 24 files of its own). */
-const MAX_SIBLINGS = 500;
-
 /** The records beside an applet in its folder (`Applets/Reading/shelf` for `Applets/Reading`), one level down and in
  *  the folder exactly as written (the app reads its own files by path, case and all), each only when `visible` lets
  *  the caller see it: its own files. */
@@ -94,10 +91,11 @@ export function appletSiblingFiles(db: Database, note: Note, visible?: (n: Note)
   const folder = `${note.path}/`;
   const rows = db
     .prepare(
-      `SELECT id FROM notes WHERE substr(path, 1, ?) = ? AND length(path) > ? AND instr(substr(path, ? + 1), '/') = 0
-       ORDER BY rowid LIMIT ${MAX_SIBLINGS}`,
+      // Lengths in SQL: SQLite counts characters where JS counts UTF-16 units (an emoji is one and two).
+      `SELECT id FROM notes WHERE substr(path, 1, length(?1)) = ?1 AND length(path) > length(?1)
+       AND instr(substr(path, length(?1) + 1), '/') = 0 ORDER BY rowid`,
     )
-    .all(folder.length, folder, folder.length, folder.length) as { id: string }[];
+    .all(folder) as { id: string }[];
   const out: AppletCodeFile[] = [];
   for (const n of getNotes(db, rows.map((r) => r.id).filter((id) => id !== note.id))) {
     if (visible && !visible(n)) continue;

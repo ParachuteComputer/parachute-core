@@ -214,11 +214,68 @@ function importedNames(clean: string): string[] {
 const topLevelDeclared = (clean: string): string[] =>
   [...clean.matchAll(/^(?:export\s+(?:default\s+)?)?(?:const|let|var|function\*?|class|async\s+function)\s+([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]!);
 
-/** Code with every string and template literal emptied (`"…"` to `""`), so a word in text is never read as code.
- *  `keep`: a literal kept as it is, an import's module name. */
-const blankLiterals = (code: string, keep: (before: string) => boolean = () => false): string =>
-  code.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g, (m, at: number) =>
-    keep(code.slice(Math.max(0, at - 12), at)) ? m : m[0]! + m[0]!);
+/** Code with comments out and the text of every string and template literal emptied (`"…"` to `""`), the code in a
+ *  template's `${…}` kept and regex literals skipped, so a word in text is never read as code. `keep`: a string kept
+ *  as it is (an import's module name), judged by the code just before it. */
+function blankLiterals(code: string, keep: (before: string) => boolean = () => false): string {
+  let i = 0;
+  const n = code.length;
+  // A `/` opens a regex literal after an operator, an opening bracket or a keyword, and divides after a value.
+  const regexAllowed = (out: string): boolean => {
+    const t = out.trimEnd();
+    return t === "" || /[(,=:[!&|?{};+\-*%~^]$/.test(t) || /\b(?:return|typeof|case|do|else|in|of|void|yield|await)$/.test(t);
+  };
+  const scan = (stopAtBrace: boolean): string => {
+    let out = "";
+    let depth = 0;
+    while (i < n) {
+      const c = code[i]!;
+      if (c === "/" && code[i + 1] === "/") { while (i < n && code[i] !== "\n") i++; out += " "; continue; }
+      if (c === "/" && code[i + 1] === "*") { const end = code.indexOf("*/", i + 2); i = end < 0 ? n : end + 2; out += " "; continue; }
+      if (c === '"' || c === "'") {
+        const start = i++;
+        while (i < n && code[i] !== c && code[i] !== "\n") i += code[i] === "\\" ? 2 : 1;
+        i++;
+        out += keep(code.slice(Math.max(0, start - 12), start)) ? code.slice(start, i) : c + c;
+        continue;
+      }
+      if (c === "`") {
+        i++;
+        out += "`";
+        while (i < n && code[i] !== "`") {
+          if (code[i] === "\\") { i += 2; continue; }
+          if (code[i] === "$" && code[i + 1] === "{") { i += 2; out += "${" + scan(true) + "}"; continue; }
+          i++;
+        }
+        i++;
+        out += "`";
+        continue;
+      }
+      if (c === "/" && regexAllowed(out)) {
+        i++;
+        let inClass = false;
+        while (i < n && code[i] !== "\n" && (inClass || code[i] !== "/")) {
+          if (code[i] === "\\") { i += 2; continue; }
+          if (code[i] === "[") inClass = true;
+          else if (code[i] === "]") inClass = false;
+          i++;
+        }
+        i++;
+        while (i < n && /[a-z]/.test(code[i]!)) i++;
+        out += "/(?:)/";
+        continue;
+      }
+      if (stopAtBrace) {
+        if (c === "{") depth++;
+        else if (c === "}" && depth-- === 0) { i++; return out; }
+      }
+      out += c;
+      i++;
+    }
+    return out;
+  };
+  return scan(false);
+}
 
 const PARACHUTE_REQUIRE = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]parachute['"]\s*\)/g;
 const NAME = String.raw`[A-Za-z_$][\w$]*`;
@@ -231,9 +288,11 @@ const NAME = String.raw`[A-Za-z_$][\w$]*`;
  */
 function parachuteNames(source: string, js: string | null): string[] {
   const out = new Set<string>();
+  const esc = (name: string) => name.replace(/\$/g, "\\$");
+  /** `bindings`: regex sources, each a name the module's reads go through. */
   const reads = (code: string, bindings: string[]) => {
     for (const b of bindings) {
-      const re = new RegExp(String.raw`(?:^|[^\w$.])${b.replace(/\$/g, "\\$")}\s*\??\.\s*(${NAME})`, "g");
+      const re = new RegExp(String.raw`(?:^|[^\w$.])${b}\s*\??\.\s*(${NAME})`, "g");
       for (const m of code.matchAll(re)) out.add(m[1]!);
     }
   };
@@ -241,13 +300,13 @@ function parachuteNames(source: string, js: string | null): string[] {
     const modules = [...js.matchAll(PARACHUTE_REQUIRE)].map((m) => m[1]!);
     if (!modules.length) return [];
     const blank = blankLiterals(js);
-    // `import * as P`: `var P = _interopRequireWildcard(_parachute)`. A default import's wrapper is left out: its
-    // `.default` is the whole kit, and what is read through it isn't followed.
-    const namespaces = modules.flatMap((m) => [...blank.matchAll(new RegExp(String.raw`\bvar\s+(${NAME})\s*=\s*_interopRequireWildcard\(\s*${m.replace(/\$/g, "\\$")}\s*\)`, "g"))].map((x) => x[1]!));
-    reads(blank, [...modules, ...namespaces]);
+    // `import * as P`: `var P = _interopRequireWildcard(_parachute)`, read as `P.X`. `import P`:
+    // `var _parachute2 = _interopRequireDefault(_parachute)`, read as `_parachute2.default.X` (the default is the kit).
+    const wrappers = (helper: string) => modules.flatMap((m) => [...blank.matchAll(new RegExp(String.raw`\bvar\s+(${NAME})\s*=\s*${helper}\(\s*${esc(m)}\s*\)`, "g"))].map((x) => esc(x[1]!)));
+    reads(blank, [...modules.map(esc), ...wrappers("_interopRequireWildcard"), ...wrappers("_interopRequireDefault").map((d) => String.raw`${d}\s*\.\s*default`)]);
     return [...out];
   }
-  const clean = blankLiterals(withoutComments(source), (before) => /\b(?:from|import)\s*$/.test(before));
+  const clean = blankLiterals(source, (before) => /\b(?:from|import)\s*$/.test(before));
   for (const m of clean.matchAll(/\bimport\s+(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*["']parachute["']/g)) {
     for (const raw of m[1]!.split(",")) {
       const p = raw.trim();
@@ -257,7 +316,7 @@ function parachuteNames(source: string, js: string | null): string[] {
     }
   }
   const namespaces = [...clean.matchAll(/\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\*\s*as\s+([A-Za-z_$][\w$]*)\s*from\s*["']parachute["']/g)].map((m) => m[1]!);
-  reads(clean, namespaces);
+  reads(clean, namespaces.map(esc));
   return [...out];
 }
 

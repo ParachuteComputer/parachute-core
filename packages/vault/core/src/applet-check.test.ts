@@ -104,6 +104,13 @@ describe("check-applet {id}, at the edges", () => {
     expect((await d.call("check-applet", { id: "Applets/Board" })).ok).toBe(true);
   });
 
+  test("a folder named with an emoji finds its own files", async () => {
+    const d = door();
+    await d.call("create-record", { path: "Applets/📚 Board", types: APPLET, body: GOOD, fields: MANIFEST });
+    await d.call("create-record", { path: "Applets/📚 Board/shelf", extension: "tsx", body: "export function Shelf() { return null; }" });
+    expect((await d.call("check-applet", { id: "Applets/📚 Board" })).errors).toEqual([]);
+  });
+
   test("a session that can't see the type parachute/applet gets the answer a record without it gets", async () => {
     const d = door(undefined, (t) => t !== "parachute/applet");
     const applet = await d.call("create-record", { path: "Work/board", types: APPLET, tags: ["work"], body: GOOD, fields: MANIFEST });

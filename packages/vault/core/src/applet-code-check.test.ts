@@ -82,6 +82,12 @@ describe("what keeps an applet from running is an error", () => {
     expect(r.errors[0]).toMatch(/takes "Modal" from "parachute", which has no such part or call.*use `Drawer`/);
     expect(r.errors[1]).toMatch(/"Spinner".*use `Loading`/);
     expect(said(check(`import * as P from "parachute";\nexport default () => <P.Tooltip />;`))).toMatch(/"Tooltip".*parts catalogue/);
+    // a default import is the whole kit, and what is read through it is followed
+    expect(said(check(`import kit, { Page } from "parachute";\nexport default () => <Page title={kit.Modal ? "a" : "b"}><kit.Card /></Page>;`))).toMatch(/"Modal"/);
+    expect(check(`import kit from "parachute";\nexport default () => <kit.Page title="x"><kit.Card /></kit.Page>;`).errors).toEqual([]);
+    // a use only inside a template's \${…} counts; a lone backtick in a comment or a regex hides nothing after it
+    expect(said(check(`import { Page, formatDate } from "parachute";\nexport default ({ d }: { d: Date }) => <Page title="x"><p>{\`Due \${formatDate(d)}\`}</p></Page>;`))).toMatch(/"formatDate"/);
+    expect(said(check(`import { Page, Spinner } from "parachute"; // press the \` key\nconst tick = /\`/;\nexport default () => <Page title={\`x\`}><Spinner /></Page>;`))).toMatch(/"Spinner"/);
     // `import type { … }` names types, which the compiler drops
     expect(check(`import type { Whatever } from "parachute";\nexport default (p: Whatever) => null;`).errors).toEqual([]);
   });
@@ -90,8 +96,6 @@ describe("what keeps an applet from running is an error", () => {
     expect(check(`import * as P from "parachute";\nexport default function A() { return <P.Page title="x"><p>P.S. thanks</p></P.Page>; }`).errors).toEqual([]);
     expect(check(`import { Page } from "parachute";\nconst help = \`import { Modal } from "parachute"\`;\nexport default () => <Page title={help} />;`).errors).toEqual([]);
     expect(check(`import { Page, Modal } from "parachute";\nexport default () => <Page title="x" />;`).errors).toEqual([]);
-    // a default import is the whole kit; what is read through it isn't followed
-    expect(check(`import kit, { Page } from "parachute";\nexport default () => <Page title={kit.Modal ? "a" : "b"} />;`).errors).toEqual([]);
     // code that doesn't compile is read from its source, strings emptied
     expect(said(check(`import { Page, Modal } from "parachute";\nconst s = "Spinner";\nexport default () => <Modal>;`))).not.toMatch(/"Spinner"/);
   });
