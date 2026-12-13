@@ -528,26 +528,6 @@
       "decided": "Aaron, 2026-11-29",
       "owner": "T-476 links",
       "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
-    },
-    {
-      "id": "applets-check",
-      "keys": [
-        "has/applets-check",
-        "applet-check/rest.*"
-      ],
-      "between": [
-        "box",
-        "cloud",
-        "personal"
-      ],
-      "lacks": [
-        "cloud",
-        "personal"
-      ],
-      "status": "drift",
-      "review_by": "2027-01-31",
-      "owner": "T-721 Phase 1 (cloud's pin bump)",
-      "why": "`POST /api/applets/check` checks an applet as the Parachute app will run it, the REST twin of the MCP tool `check-applet`. The check and its handler are in @openparachute/core (rest/applets.ts `handleAppletCheck`), and the MCP tool reaches every door through generateMcpTools; the REST route is one line in each door's router, gated on read. Cloud's vault worker routes each /api path itself, so until its pin bump wires the route, use the MCP tool there."
     }
   ]
 }
