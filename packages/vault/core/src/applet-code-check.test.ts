@@ -85,6 +85,16 @@ describe("what keeps an applet from running is an error", () => {
     // `import type { … }` names types, which the compiler drops
     expect(check(`import type { Whatever } from "parachute";\nexport default (p: Whatever) => null;`).errors).toEqual([]);
   });
+
+  test("a word in JSX text or a string is no part; an import nothing uses is dropped by the compiler, as in the app", () => {
+    expect(check(`import * as P from "parachute";\nexport default function A() { return <P.Page title="x"><p>P.S. thanks</p></P.Page>; }`).errors).toEqual([]);
+    expect(check(`import { Page } from "parachute";\nconst help = \`import { Modal } from "parachute"\`;\nexport default () => <Page title={help} />;`).errors).toEqual([]);
+    expect(check(`import { Page, Modal } from "parachute";\nexport default () => <Page title="x" />;`).errors).toEqual([]);
+    // a default import is the whole kit; what is read through it isn't followed
+    expect(check(`import kit, { Page } from "parachute";\nexport default () => <Page title={kit.Modal ? "a" : "b"} />;`).errors).toEqual([]);
+    // code that doesn't compile is read from its source, strings emptied
+    expect(said(check(`import { Page, Modal } from "parachute";\nconst s = "Spinner";\nexport default () => <Modal>;`))).not.toMatch(/"Spinner"/);
+  });
 });
 
 describe("what runs, but not right, is a warning", () => {
@@ -108,7 +118,7 @@ describe("what runs, but not right, is a warning", () => {
     const big = `export default () => null;\n// ${"x".repeat(MAX_CODE_CHARS)}`;
     const r = check(big);
     expect(r.errors).toEqual([]);
-    expect(r.warnings.join(" | ")).toMatch(/past the 200 KB/);
+    expect(r.warnings.join(" | ")).toMatch(/characters, past the 200,000 an applet opened from someone else's vault may have/);
   });
 });
 

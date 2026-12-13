@@ -12,7 +12,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   from `"parachute"` held to the kit's (`PARACHUTE_EXPORTS`, copied from the app at `APPLET_KIT_FROM`). Errors: syntax
   (line and column), no default export, an import outside `PROVIDED_IMPORTS`/`./name`/`component:<id>`, an unknown
   kit name, a missing or wrong-kind file of its own. Warnings: a top-level name shadowing an import, `:has(`,
-  `color-mix(`, `light-dark(` in CSS or strings, code past `MAX_CODE_CHARS` (200 KB). Pure; no `bun:`/`node:` import.
+  `color-mix(`, `light-dark(` in CSS or strings, code past `MAX_CODE_CHARS` (200,000 characters). Pure; no `bun:`/`node:` import.
 - `core/src/applet-record.ts`: `appletWarning` adds the code's errors to `problems` and its warnings to the advice of
   `applet_manifest`; `appletCodeFindings`, `checkAppletRecord` (the whole record: `{ok, errors, warnings, imports,
   bytes}`). `appletProblems` (what app-links.ts offers) is unchanged.

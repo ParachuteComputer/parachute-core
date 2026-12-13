@@ -2374,7 +2374,7 @@ The answer, always `200` when the call can be read:
 may import `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`, `parachute`, `yaml`, its own files `./name`
 and components `component:<id>`), a name `"parachute"` hasn't got, and a file it imports that isn't in its folder.
 **Warnings** are what runs, but not right: advice on the manifest and on `queryRecords`, a top-level name that shadows
-an import, CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`), code past 200 KB. HTML applets
+an import, CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`), code past 200,000 characters. HTML applets
 aren't compiled; their CSS and size are checked. The code is compiled with the app's own compiler (sucrase 3.35.1,
 its transforms) and the rules are the app's (`core/src/applet-code-check.ts` names the app commit they were copied
 from). A body it can't read (`id` with `body`, an unknown key, a `body` that isn't a string) is `400 invalid_request`

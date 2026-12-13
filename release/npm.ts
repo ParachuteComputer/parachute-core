@@ -39,9 +39,10 @@ const KEEP: Record<string, string[]> = {
   "packages/cli": ["bin", "src", "package.json", "tsconfig.json"],
 };
 
-/** A test or test fixture: never shipped. */
+/** A test or test fixture: never shipped. (`__fixtures__/app-applets`: the Parachute app's own applets, which only
+ *  core's applet-code-check test reads, T-721.) */
 function isTest(rel: string): boolean {
-  return /(^|\/)__tests__(\/|$)/.test(rel) || /\.test\.tsx?$/.test(rel);
+  return /(^|\/)__tests__(\/|$)/.test(rel) || /\.test\.tsx?$/.test(rel) || /(^|\/)__fixtures__\/app-applets(\/|$)/.test(rel);
 }
 
 /** bun.lock's resolved version of each package it installs (the text is JSON with trailing commas). */

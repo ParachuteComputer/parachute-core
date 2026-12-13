@@ -524,7 +524,8 @@ export function aliasDescription(tool: string): string {
   return `Deprecated (gone in 1.0): use ${TOOL_ALIASES[tool]}.`;
 }
 
-/** The order tools/list sends: the eleven (record tools first, T-407), then any old name still listed, note-named first. */
+/** The order tools/list sends: the 0.9 tools (record tools first, T-407; check-applet since T-721), then any old name
+ *  still listed, note-named first. */
 export const TOOL_ORDER = [
   "query-records", "create-record", "update-record", "delete-record", "list-types", "check-applet", "vault-info", "docs", "doctor",
   "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys",

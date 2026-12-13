@@ -3829,7 +3829,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         if (req.kind === "body") return checkAppletBody(req);
         // A record the session can't see doesn't resolve (resolveVisibility), nor do its files.
         const note = requireNote(db, req.ref, resolveVisibility);
-        return checkAppletNote(note, appletSiblingFiles(db, note, resolveVisibility));
+        // The type is judged from the tags this session may see (tagSeen), so a check never tells one out of scope.
+        return checkAppletNote(note, appletSiblingFiles(db, note, resolveVisibility), tagSeen);
       },
     },
 

@@ -2393,6 +2393,11 @@ describe("scope enforcement on /api/*", () => {
 
     const notFound = await postJson(admin, path, { id: "Applets/Nothing" });
     expect(notFound.status).toBe(404);
+    // a key scoped to `work` sees the record, not its type: the answer is the one for a record without the type
+    const work = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["work"] });
+    const seen = (await (await postJson(work, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(seen.ok).toBe(false);
+    expect(seen.errors[0]).toMatch(/isn't typed `parachute\/applet`/);
     const scoped = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["home"] });
     const hidden = await postJson(scoped, path, { id: "Applets/Board" });
     expect(hidden.status).toBe(404);
@@ -2412,6 +2417,15 @@ describe("scope enforcement on /api/*", () => {
     expect(patched.status).toBe(200);
     const p = (await patched.json()) as { warnings?: { code: string; problems: string[] }[] };
     expect(p.warnings?.find((x) => x.code === "applet_manifest")?.problems).toEqual([expect.stringMatching(/has no default export/)]);
+
+    // A key scoped to a tag of the record, not to its type, never gets a reply that says it is an applet: it can't write
+    // one at all (a Parachute app record needs an unscoped key), and restAppletWarning drops the warning as MCP does.
+    const tagged = await postJson(admin, `${notes}/${c.id}`, { tags: { add: ["work"] }, force: true }, "PATCH");
+    expect(tagged.status).toBe(200);
+    const workWriter = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:write"], scopedTags: ["work"] });
+    const scopedPatch = await postJson(workWriter, `${notes}/${c.id}`, { content: 'import _ from "lodash";\nexport default () => _.noop();', force: true }, "PATCH");
+    expect(scopedPatch.status).toBe(403);
+    expect(await scopedPatch.text()).not.toMatch(/applet_manifest/);
 
     const fixed = await postJson(admin, `${notes}/${c.id}`, { content: "export default function A() { return null; }", force: true }, "PATCH");
     expect(((await fixed.json()) as { warnings?: unknown[] }).warnings).toBeUndefined();

@@ -11,7 +11,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import { queryNotes } from "./notes.js";
+import { getNotes } from "./notes.js";
 import { stripTagHash } from "./tag-hierarchy.js";
 import { APPLET_TAG, checkAppletRecord, inferAppletCreateCode, type AppletCheckResult } from "./applet-record.js";
 import type { AppletCodeFile } from "./applet-code-check.js";
@@ -83,25 +83,39 @@ export function checkAppletBody(req: Extract<AppletCheckRequest, { kind: "body" 
   return checkAppletRecord({ tags, extension, content: req.body, metadata: req.fields ?? {} }, { manifest: req.fields !== undefined });
 }
 
-/** The records beside an applet in its folder (`Applets/Reading/shelf` for `Applets/Reading`), one level down, each
- *  only when `visible` lets the caller see it: its own files. */
+/** The most records beside an applet that a check reads (the app loads at most 24 files of its own). */
+const MAX_SIBLINGS = 500;
+
+/** The records beside an applet in its folder (`Applets/Reading/shelf` for `Applets/Reading`), one level down and in
+ *  the folder exactly as written (the app reads its own files by path, case and all), each only when `visible` lets
+ *  the caller see it: its own files. */
 export function appletSiblingFiles(db: Database, note: Note, visible?: (n: Note) => boolean): AppletCodeFile[] {
   if (!note.path) return [];
   const folder = `${note.path}/`;
+  const rows = db
+    .prepare(
+      `SELECT id FROM notes WHERE substr(path, 1, ?) = ? AND length(path) > ? AND instr(substr(path, ? + 1), '/') = 0
+       ORDER BY rowid LIMIT ${MAX_SIBLINGS}`,
+    )
+    .all(folder.length, folder, folder.length, folder.length) as { id: string }[];
   const out: AppletCodeFile[] = [];
-  for (const n of queryNotes(db, { pathPrefix: folder, limit: 200 })) {
-    const rest = (n.path ?? "").slice(folder.length);
-    if (!rest || rest.includes("/") || n.id === note.id) continue;
+  for (const n of getNotes(db, rows.map((r) => r.id).filter((id) => id !== note.id))) {
     if (visible && !visible(n)) continue;
-    out.push({ name: rest, extension: n.extension ?? "md", body: n.content ?? "" });
+    out.push({ name: (n.path ?? "").slice(folder.length), extension: n.extension ?? "md", body: n.content ?? "" });
   }
   return out;
 }
 
-/** A record in the vault checked as it is, with its own files. One not typed `parachute/applet` says so first. */
-export function checkAppletNote(note: Note, files: readonly AppletCodeFile[]): AppletCheckResult {
-  const tagged = (note.tags ?? []).some((t) => stripTagHash(t) === APPLET_TAG);
-  const r = checkAppletRecord({ tags: note.tags, extension: note.extension, metadata: note.metadata, content: note.content }, { files });
+/**
+ * A record in the vault checked as it is, with its own files. One not typed `parachute/applet` says so first.
+ * `tagVisible`: for a tag-scoped caller, the tags it may see. The type is judged from those alone, so the answer for a
+ * record whose `parachute/applet` the caller can't see is the answer for one that hasn't got it: a check by id never
+ * tells a type out of scope.
+ */
+export function checkAppletNote(note: Note, files: readonly AppletCodeFile[], tagVisible?: (tag: string) => boolean): AppletCheckResult {
+  const tags = (note.tags ?? []).filter((t) => !tagVisible || tagVisible(stripTagHash(t)));
+  const tagged = tags.some((t) => stripTagHash(t) === APPLET_TAG);
+  const r = checkAppletRecord({ tags, extension: note.extension, metadata: note.metadata, content: note.content }, { files });
   if (tagged) return r;
   const errors = [`"${note.path ?? note.id}" isn't typed \`${APPLET_TAG}\`, so the app never runs it as an applet: add the type`, ...r.errors];
   return { ...r, ok: false, errors };

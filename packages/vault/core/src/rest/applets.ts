@@ -8,7 +8,7 @@
 
 import type { RestContext } from "./host.js";
 import { json, parseJsonBody } from "./json.js";
-import { buildNoteVisibility, noteVisibleWithSkillsPin } from "./scope.js";
+import { buildNoteVisibility, noteVisibleWithSkillsPin, tagVisibleInScope } from "./scope.js";
 import { ambiguousPathResponse, resolveNote } from "./helpers.js";
 import { AppletCheckInputError, appletSiblingFiles, checkAppletBody, checkAppletNote, parseAppletCheckRequest } from "../applet-check.js";
 
@@ -34,7 +34,9 @@ export async function handleAppletCheck(req: Request, ctx: Pick<RestContext, "st
     if (!note || (scoped && !noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin))) {
       return json({ error: `Note not found: "${check.ref}"`, error_type: "not_found", note_id: check.ref }, 404);
     }
-    return json(checkAppletNote(note, appletSiblingFiles(db, note, visible)));
+    // The type is judged from the tags this key may see, so a check never tells one out of scope.
+    const tagSeen = tagScope.raw === null ? undefined : (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw);
+    return json(checkAppletNote(note, appletSiblingFiles(db, note, visible), tagSeen));
   } catch (e) {
     const ambig = ambiguousPathResponse(e);
     if (ambig) return ambig;

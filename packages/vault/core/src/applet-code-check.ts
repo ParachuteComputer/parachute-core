@@ -214,9 +214,40 @@ function importedNames(clean: string): string[] {
 const topLevelDeclared = (clean: string): string[] =>
   [...clean.matchAll(/^(?:export\s+(?:default\s+)?)?(?:const|let|var|function\*?|class|async\s+function)\s+([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]!);
 
-/** The names taken from "parachute": each named import, and each `P.name` read through `import * as P`. */
-function parachuteNames(clean: string): string[] {
+/** Code with every string and template literal emptied (`"…"` to `""`), so a word in text is never read as code.
+ *  `keep`: a literal kept as it is, an import's module name. */
+const blankLiterals = (code: string, keep: (before: string) => boolean = () => false): string =>
+  code.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g, (m, at: number) =>
+    keep(code.slice(Math.max(0, at - 12), at)) ? m : m[0]! + m[0]!);
+
+const PARACHUTE_REQUIRE = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]parachute['"]\s*\)/g;
+const NAME = String.raw`[A-Za-z_$][\w$]*`;
+
+/**
+ * The names a module reads from "parachute". From the compiled module when there is one: the compiler turns each use
+ * of a named import into `<binding>.Name` and a namespace import into a wrapper of that binding, and drops an import
+ * nothing uses, so what is read here is what the frame will be asked for, and no word in a string or in JSX text
+ * counts. When the code doesn't compile, from the source with its strings emptied (JSX text may then still count).
+ */
+function parachuteNames(source: string, js: string | null): string[] {
   const out = new Set<string>();
+  const reads = (code: string, bindings: string[]) => {
+    for (const b of bindings) {
+      const re = new RegExp(String.raw`(?:^|[^\w$.])${b.replace(/\$/g, "\\$")}\s*\??\.\s*(${NAME})`, "g");
+      for (const m of code.matchAll(re)) out.add(m[1]!);
+    }
+  };
+  if (js !== null) {
+    const modules = [...js.matchAll(PARACHUTE_REQUIRE)].map((m) => m[1]!);
+    if (!modules.length) return [];
+    const blank = blankLiterals(js);
+    // `import * as P`: `var P = _interopRequireWildcard(_parachute)`. A default import's wrapper is left out: its
+    // `.default` is the whole kit, and what is read through it isn't followed.
+    const namespaces = modules.flatMap((m) => [...blank.matchAll(new RegExp(String.raw`\bvar\s+(${NAME})\s*=\s*_interopRequireWildcard\(\s*${m.replace(/\$/g, "\\$")}\s*\)`, "g"))].map((x) => x[1]!));
+    reads(blank, [...modules, ...namespaces]);
+    return [...out];
+  }
+  const clean = blankLiterals(withoutComments(source), (before) => /\b(?:from|import)\s*$/.test(before));
   for (const m of clean.matchAll(/\bimport\s+(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*["']parachute["']/g)) {
     for (const raw of m[1]!.split(",")) {
       const p = raw.trim();
@@ -225,10 +256,8 @@ function parachuteNames(clean: string): string[] {
       if (/^[A-Za-z_$][\w$]*$/.test(name)) out.add(name);
     }
   }
-  for (const m of clean.matchAll(/\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\*\s*as\s+([A-Za-z_$][\w$]*)\s*from\s*["']parachute["']/g)) {
-    const ns = m[1]!.replace(/\$/g, "\\$");
-    for (const use of clean.matchAll(new RegExp(String.raw`(?:^|[^\w$.])${ns}\s*\??\.\s*([A-Za-z_$][\w$]*)`, "g"))) out.add(use[1]!);
-  }
+  const namespaces = [...clean.matchAll(/\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\*\s*as\s+([A-Za-z_$][\w$]*)\s*from\s*["']parachute["']/g)].map((m) => m[1]!);
+  reads(clean, namespaces);
   return [...out];
 }
 
@@ -281,9 +310,9 @@ function importProblems(js: string, source: string, where: string, main: boolean
   return { imports, errors };
 }
 
-/** The `"parachute"` names code takes that the kit hasn't got, as errors. */
-function unknownParts(clean: string, where: string): string[] {
-  const unknown = parachuteNames(clean).filter((n) => !PARACHUTE_EXPORTS.has(n));
+/** The `"parachute"` names code takes that the kit hasn't got, as errors. `js`: the compiled module, or null. */
+function unknownParts(source: string, js: string | null, where: string): string[] {
+  const unknown = parachuteNames(source, js).filter((n) => !PARACHUTE_EXPORTS.has(n));
   return unknown.slice(0, 6).map((n) => {
     const meant = PART_HINTS[n];
     return `${where} takes ${quote(n)} from "parachute", which has no such part or call, so it would stop when it uses it: ${meant ? `use \`${meant}\`` : `its parts are ${PARTS_HINT} and the rest in the parts catalogue (docs topic \`build/components\`)`}`;
@@ -312,7 +341,7 @@ function checkModule(source: string, kind: "tsx" | "jsx", where: string, main: b
     if (main) out.imports = imports;
     out.errors.push(...errors);
   }
-  out.errors.push(...unknownParts(clean, where));
+  out.errors.push(...unknownParts(source, compiled.ok ? compiled.js : null, where));
   out.warnings.push(...shadowed(clean, where));
   out.warnings.push(...codeCssHazards(source, where));
 }
@@ -336,7 +365,7 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
     return out;
   }
   if (body.length > MAX_CODE_CHARS) {
-    out.warnings.push(`the code is ${(body.length / 1000).toFixed(1)} KB, past the ${MAX_CODE_CHARS / 1000} KB an applet opened from someone else's vault may have: split it into files of its own`);
+    out.warnings.push(`the code is ${body.length.toLocaleString("en-US")} characters, past the ${MAX_CODE_CHARS.toLocaleString("en-US")} an applet opened from someone else's vault may have: split it into files of its own`);
   }
   if (kind === "html") {
     out.warnings.push(...cssHazards(body.replace(/<!--[\s\S]*?-->/g, " "), "the page"));
@@ -364,7 +393,7 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
       if (!f) { out.errors.push(`it imports ${quote(spec)}, and there is no record ${quote(name)} in its folder`); continue; }
       const ext = String(f.extension ?? "").toLowerCase();
       if (css ? ext !== "css" : ext !== "tsx" && ext !== "jsx") { out.errors.push(`${where} is ${quote(ext || "md")}: ${quote(spec)} needs ${css ? "css" : "tsx or jsx"}`); continue; }
-      if (f.body.length > MAX_CODE_CHARS) out.warnings.push(`${where} is ${(f.body.length / 1000).toFixed(1)} KB, past the ${MAX_CODE_CHARS / 1000} KB limit for a file from someone else's vault`);
+      if (f.body.length > MAX_CODE_CHARS) out.warnings.push(`${where} is ${f.body.length.toLocaleString("en-US")} characters, past the ${MAX_CODE_CHARS.toLocaleString("en-US")} a file from someone else's vault may have`);
       if (css) { out.warnings.push(...cssHazards(withoutComments(f.body), where)); continue; }
       checkModule(f.body, ext as "tsx" | "jsx", where, false, out);
       queue.push(...filesOf(f.body).filter((s) => PLAIN_FILE.test(s)));

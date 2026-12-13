@@ -13,9 +13,9 @@ const APPLET = ["parachute/applet"];
 const MANIFEST = { contract: 2, slug: "board", name: "Board" };
 const GOOD = 'import { Page } from "parachute";\nimport { Shelf } from "./shelf";\nexport default function Board() { return <Page title="Board"><Shelf /></Page>; }\n';
 
-function door(resolveVisibility?: (n: Note) => boolean) {
+function door(resolveVisibility?: (n: Note) => boolean, linkTagVisible?: (tag: string) => boolean) {
   const store = new BunSqliteStore(new Database(":memory:"));
-  const tools = shapeRecordSurface(generateMcpTools(store, resolveVisibility ? { resolveVisibility } : {}), { db: store.db, vaultName: "v" });
+  const tools = shapeRecordSurface(generateMcpTools(store, { ...(resolveVisibility ? { resolveVisibility } : {}), ...(linkTagVisible ? { linkTagVisible } : {}) }), { db: store.db, vaultName: "v" });
   const call = (name: string, params: Record<string, unknown>) => tools.find((t) => t.name === name)!.execute(params) as Promise<any>;
   const refusal = (p: Promise<unknown>) => p.then(() => null, (e) => e as { error_type?: string; message: string; field?: string });
   const changes = () => (store.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
@@ -90,6 +90,29 @@ describe("check-applet", () => {
     expect((await d.call("check-applet", { id: "Applets/Board" })).errors).toEqual(['it imports "./shelf", and there is no record "shelf" in its folder']);
     hide = "Applets/";
     expect((await d.refusal(d.call("check-applet", { id: "Applets/Board" })))?.error_type).toBe("not_found");
+  });
+});
+
+describe("check-applet {id}, at the edges", () => {
+  test("its own files are the records one level down, in its folder exactly as written, however many are deeper", async () => {
+    const d = door();
+    await d.call("create-record", { path: "Applets/Board", types: APPLET, body: GOOD, fields: MANIFEST });
+    await d.call("create-record", { records: Array.from({ length: 205 }, (_, i) => ({ path: `Applets/Board/data/r${i}`, body: "x" })) });
+    await d.call("create-record", { path: "Applets/board/shelf", extension: "tsx", body: "nonsense (" });
+    expect((await d.call("check-applet", { id: "Applets/Board" })).errors).toEqual(['it imports "./shelf", and there is no record "shelf" in its folder']);
+    await d.call("create-record", { path: "Applets/Board/shelf", extension: "tsx", body: "export function Shelf() { return null; }" });
+    expect((await d.call("check-applet", { id: "Applets/Board" })).ok).toBe(true);
+  });
+
+  test("a session that can't see the type parachute/applet gets the answer a record without it gets", async () => {
+    const d = door(undefined, (t) => t !== "parachute/applet");
+    const applet = await d.call("create-record", { path: "Work/board", types: APPLET, tags: ["work"], body: GOOD, fields: MANIFEST });
+    const plain = await d.call("create-record", { path: "Work/plain", tags: ["work"], body: GOOD, fields: MANIFEST, extension: "tsx" });
+    const a = await d.call("check-applet", { id: applet.id });
+    const b = await d.call("check-applet", { id: plain.id });
+    expect(a.errors.slice(1)).toEqual(b.errors.slice(1));
+    expect(a.errors[0]).toMatch(/isn't typed `parachute\/applet`/);
+    expect(a.ok).toBe(b.ok);
   });
 });
 
