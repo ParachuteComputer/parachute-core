@@ -26,14 +26,14 @@ import type { RestContext } from "./host.js";
 
 const refusal = (r: RecordsRefusal) => Response.json(r.body, { status: r.status });
 
-/** A teaching error from the engine (error_type `tag_kind`) as REST answers it: 422, as /api/notes does. */
+/** A teaching error from the engine (`tag_kind`, `reserved_namespace`, `old_platform_name`) as REST answers it: 422, as /api/notes does. */
 function kindRefusal(err: unknown): Response | null {
   const e = err as { message?: string; error_type?: string; field?: string; hint?: string };
-  if (e?.error_type !== "tag_kind") return null;
+  if (e?.error_type !== "tag_kind" && e?.error_type !== "reserved_namespace" && e?.error_type !== "old_platform_name") return null;
   return Response.json(
     {
       error: e.message,
-      error_type: "tag_kind",
+      error_type: e.error_type,
       ...(e.field ? { field: e.field } : {}),
       ...(e.hint ? { hint: e.hint } : {}),
     },

@@ -417,6 +417,40 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     expect(await headRec.text()).toBe("");
     expect(headRec.headers.get("etag")).toBe(getRec.headers.get("etag"));
   });
+
+  test("POST /api/records answers 422 (not 500) for reserved_namespace and old_platform_name tags", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    const ctx = makeCtx(store);
+    const route = recordsRoute("/records")!;
+
+    const reserved = await handleRecordsRest(
+      new Request("http://localhost/vault/demo/api/records", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "Notes/x", body: "hi", tags: ["parachute-custom"] }),
+      }),
+      route,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleNotes(twin, "", ctx),
+    );
+    expect(reserved.status).toBe(422);
+    expect(((await reserved.json()) as any).error_type).toBe("reserved_namespace");
+
+    const oldName = await handleRecordsRest(
+      new Request("http://localhost/vault/demo/api/records", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "Notes/y", body: "hi", tags: ["applet"], fields: { applet: { contract: 2, id: "y", name: "Y" } } }),
+      }),
+      route,
+      "/vault/demo/api",
+      ctx,
+      (twin) => handleNotes(twin, "", ctx),
+    );
+    expect(oldName.status).toBe(422);
+    expect(((await oldName.json()) as any).error_type).toBe("old_platform_name");
+  });
   // R4-P2-05/06: `fields` was cast and spread unchecked, so `"nope"` was stored as {"0":"n","1":"o",...} with a 200.
   test.each([["a string", "nope"], ["an array", [1, 2]], ["a number", 42], ["a boolean", true], ["a map with a string field", { a: "x" }], ["a map with a null field", { a: null }]])(
     "PUT /api/types/:name refuses %s as fields with 400 and stores nothing",
