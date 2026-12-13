@@ -843,6 +843,9 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(backupCommand(["now"], h.home, withHook, () => {}, (l) => errs.push(l))).toBe(1);
     expect(errs.join("\n")).toContain("vault/data/work/vault.db is damaged");
     expect(errs.join("\n")).toContain("somewhere safe");
+    const asJson: string[] = [];
+    expect(backupCommand(["now", "--json"], h.home, withHook, (l) => asJson.push(l), () => {})).toBe(1);
+    expect(JSON.parse(asJson.join("\n")).damaged_files).toBeUndefined();
     expect(readLastBackup(h.home, h.dir)?.result).toBe("ok");
     // Status: degraded, naming the vault and the restore; exit 1.
     const outLines: string[] = [];
@@ -861,14 +864,14 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(restoreCommand([], h.home, withHook, (l) => listOut.push(l), () => {})).toBe(0);
     expect(listOut.join("\n")).toContain("lacks work (damaged)");
 
-    // Written to in place (a vault still served), it is still named: the snapshot still lacks it.
+    // Changed but still refused by SQLite, it is still named: the snapshot still lacks it.
     appendFileSync(join(work, "vault.db"), "more");
     const st1: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st1.push(l));
     expect(JSON.parse(st1.join("\n")).vaults_damaged).toEqual(["work"]);
-    // Replaced by another file (put back by a restore, a copy renamed in), it no longer is.
+    // Replaced by a database SQLite reads (put back by a restore, a copy put in its place), it no longer is.
     rmSync(join(work, "vault.db"));
-    writeFileSync(join(work, "vault.db"), "");
+    new Database(join(work, "vault.db")).exec("CREATE TABLE notes (id TEXT)");
     const st2: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();

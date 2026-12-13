@@ -189,8 +189,9 @@ export interface LastBackup {
   vaults_missing?: string[];
   /** Vaults whose vault.db SQLite refuses (damaged, unreadable): not in this snapshot; the file sweep did not run. */
   vaults_damaged?: string[];
-  /** Each damaged vault.db's inode then: health stops naming it once the file is replaced (a restore, a rename back). */
-  damaged_inodes?: Record<string, number>;
+  /** Each damaged vault.db as it stood then (device, inode, size, mtime): health reads it again only once it changes.
+   *  Kept in last-backup.json only; `backup now --json` leaves it out. */
+  damaged_files?: Record<string, string>;
   /** Earlier snapshots retention would have removed, kept because a vault in them is gone or shrank sharply since. */
   held?: Held[];
   /** The backup folder sits on the same disk (device) as the home. */
@@ -297,14 +298,16 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
-  // A vault since removed, or whose vault.db is another file now (restored, or a copy renamed back in), no longer
-  // counts. Written to in place (a bad page deep in a vault still served) it still does: the snapshot still lacks it.
+  // A vault since removed no longer counts. One whose vault.db is as the run found it still does; one that changed since
+  // (restored, a copy put in its place) is read again, cheaply: still refused by SQLite, it still counts. (A bad page
+  // deep inside a file SQLite still opens shows again at the next backup.)
   const damaged = last?.result === "ok"
     ? (last.vaults_damaged ?? []).filter((v) => {
         if (vaultsMissing.includes(v)) return false;
-        const st = statSync(join(home, "vault", "data", v, "vault.db"), { throwIfNoEntry: false });
-        const was = last.damaged_inodes?.[v];
-        return !!st && (was === undefined || st.ino === was);
+        const path = join(home, "vault", "data", v, "vault.db");
+        const now = fileIdentity(path);
+        if (now === undefined) return false;
+        return now === last.damaged_files?.[v] || refusedBySqlite(path);
       })
     : [];
   for (const v of damaged) {
@@ -496,6 +499,27 @@ function vacuumInto(src: string, dest: string): void {
 }
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** A file as it stands (device, inode, size, mtime), to tell whether it changed; undefined when it isn't there. */
+function fileIdentity(path: string): string | undefined {
+  const st = statSync(path, { throwIfNoEntry: false });
+  return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}` : undefined;
+}
+
+/** Whether SQLite refuses a database on opening it and reading its schema (read-only; a damaged header). */
+function refusedBySqlite(path: string): boolean {
+  try {
+    const db = new Database(path, { readonly: true });
+    try {
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      return false;
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return isDamage(err);
+  }
+}
 
 /** Whether SQLite refused a database as damaged (not a database, malformed), as opposed to busy, a full disk or the like. */
 function isDamage(err: unknown): boolean {
@@ -764,8 +788,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
         if (!isDamage(err)) throw err;
         const v = rel.split(sep)[2]!;
         damaged.push(v);
-        const ino = statSync(join(home, rel), { throwIfNoEntry: false })?.ino;
-        if (ino !== undefined) result.damaged_inodes = { ...result.damaged_inodes, [v]: ino };
+        const id = fileIdentity(join(home, rel));
+        if (id !== undefined) result.damaged_files = { ...result.damaged_files, [v]: id };
         say(`  ${rel}: damaged (${errText(err)}), left out`);
         continue;
       }
@@ -1429,8 +1453,10 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
     const s = backupSettings(home, env);
     if (!scheduled && !json) out(`Backing up ${home} to ${s.dir}`);
     const r = runBackup(home, { env, say: json || scheduled ? undefined : (l) => out(l) });
-    if (json) out(JSON.stringify(r, null, 1));
-    else if (r.result === "ok") {
+    if (json) {
+      const { damaged_files: _kept, ...shown } = r; // bookkeeping for health, not part of the answer
+      out(JSON.stringify(shown, null, 1));
+    } else if (r.result === "ok") {
       out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
