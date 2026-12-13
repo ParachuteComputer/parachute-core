@@ -161,6 +161,15 @@ const filesOf = (code: string): string[] => [...new Set(stringsAfter(code, Strin
 /** The component ids a module imports (app src/applet/imports.ts importsOf). */
 const componentsOf = (code: string): string[] => [...new Set(stringsAfter(code, String.raw`\bfrom\s*|\bimport\s*\(?\s*`).filter((s) => s.startsWith(IMPORT_PREFIX)).map((s) => s.slice(IMPORT_PREFIX.length)))];
 const fileName = (spec: string) => spec.slice(2).replace(/\.css$/, "");
+/** The files of its own some code imports, as the checker follows them: `./shelf` is a record "shelf" of tsx or jsx,
+ *  `./style.css` a record "style" of css. */
+export const ownFiles = (code: string): { name: string; css: boolean }[] =>
+  filesOf(code).filter((s) => PLAIN_FILE.test(s)).map((s) => ({ name: fileName(s), css: s.endsWith(".css") }));
+/** Whether a record's extension is the kind an import of its own asks for. */
+export const ownFileFits = (extension: string | null | undefined, css: boolean): boolean => {
+  const ext = String(extension ?? "").toLowerCase();
+  return css ? ext === "css" : ext === "tsx" || ext === "jsx";
+};
 
 /** Does the compiled module set a default export (app src/applet/check.ts hasDefault)? */
 const hasDefault = (js: string) => /\bexports\s*\.\s*default\s*=/.test(js) || /_createNamedExportFrom\([^,]+,\s*'default'/.test(js);
@@ -230,6 +239,10 @@ function blankLiterals(code: string, keep: (before: string) => boolean = () => f
   const scan = (stopAtBrace: boolean): string => {
     let out = "";
     let depth = 0;
+    // Which open parens head an `if`, `while`, `for` or `with`, and where the last such header closed: a `/` right
+    // after one opens a regex (`if (s) /x/.test(s)`), where after any other `)` it divides.
+    const parens: boolean[] = [];
+    let headerEnd = -1;
     while (i < n) {
       const c = code[i]!;
       if (c === "/" && code[i + 1] === "/") { while (i < n && code[i] !== "\n") i++; out += " "; continue; }
@@ -253,7 +266,9 @@ function blankLiterals(code: string, keep: (before: string) => boolean = () => f
         out += "`";
         continue;
       }
-      if (c === "/" && regexAllowed(out)) {
+      if (c === "(") parens.push(/(?<![.\w$])(?:if|while|for|with)\s*$/.test(out.slice(-16)));
+      if (c === ")" && parens.pop()) headerEnd = out.length + 1;
+      if (c === "/" && ((headerEnd >= 0 && out.length - headerEnd < 32 && out.slice(headerEnd).trim() === "") || regexAllowed(out))) {
         i++;
         let inClass = false;
         while (i < n && code[i] !== "\n" && (inClass || code[i] !== "/")) {
@@ -438,7 +453,9 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
   // compiles and imports only what the frame gives (app src/applet/check.ts, step 9).
   const first = filesOf(body).filter((s) => PLAIN_FILE.test(s));
   if (input.files && first.length) {
-    const files = new Map(input.files.map((f) => [f.name, f]));
+    // A name may have two records, one per extension (`shelf` of tsx and `shelf` of css): the one of the kind asked for.
+    const files = new Map<string, AppletCodeFile[]>();
+    for (const f of input.files) files.set(f.name, [...(files.get(f.name) ?? []), f]);
     const seen = new Set<string>();
     const queue = [...first];
     while (queue.length) {
@@ -449,13 +466,15 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
       if (seen.size > MAX_FILES) { out.errors.push(`it has more than ${MAX_FILES} files`); break; }
       const name = fileName(spec);
       const css = spec.endsWith(".css");
-      const f = files.get(name);
+      const named = files.get(name) ?? [];
+      const f = named.find((x) => ownFileFits(x.extension, css)) ?? named[0];
       const where = `file ${quote(name)}`;
       if (!f) { out.errors.push(`it imports ${quote(spec)}, and there is no record ${quote(name)} in its folder`); continue; }
       const ext = String(f.extension ?? "").toLowerCase();
-      if (css ? ext !== "css" : ext !== "tsx" && ext !== "jsx") { out.errors.push(`${where} is ${quote(ext || "md")}: ${quote(spec)} needs ${css ? "css" : "tsx or jsx"}`); continue; }
+      if (!ownFileFits(ext, css)) { out.errors.push(`${where} is ${quote(ext || "md")}: ${quote(spec)} needs ${css ? "css" : "tsx or jsx"}`); continue; }
       if (f.body.length > MAX_CODE_CHARS) out.warnings.push(`${where} is ${f.body.length.toLocaleString("en-US")} characters, past the ${MAX_CODE_CHARS.toLocaleString("en-US")} a file from someone else's vault may have`);
-      if (css) { out.warnings.push(...cssHazards(withoutComments(f.body), where)); continue; }
+      // CSS has only `/* */` comments: `//` is no comment there (`url(http://…)`).
+      if (css) { out.warnings.push(...cssHazards(f.body.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\/\*[\s\S]*?\*\//g, (m, str) => str ?? " "), where)); continue; }
       checkModule(f.body, ext as "tsx" | "jsx", where, false, out);
       queue.push(...filesOf(f.body).filter((s) => PLAIN_FILE.test(s)));
     }

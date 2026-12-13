@@ -208,7 +208,6 @@ async function revokeProbeKey(d: Door, accountBearer: string, name: string): Pro
 }
 
 export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | boolean> = {
-  /** An admin's `tools/list` at the vault names `add-attachment`. */
   /** `POST /api/applets/check` (T-721) answers a dry run: the REST twin of the MCP tool `check-applet`. */
   "applets-check": async (ctx) => {
     const adminToken = await ctx.vaultAdminToken();
@@ -224,6 +223,7 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     return false;
   },
 
+  /** An admin's `tools/list` at the vault names `add-attachment`. */
   "add-attachment": async (ctx) => {
     const adminToken = await ctx.vaultAdminToken();
     if (!adminToken) return false;

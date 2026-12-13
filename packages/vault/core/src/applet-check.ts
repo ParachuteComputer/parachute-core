@@ -14,7 +14,10 @@ import type { Note } from "./types.js";
 import { getNotes } from "./notes.js";
 import { stripTagHash } from "./tag-hierarchy.js";
 import { APPLET_TAG, checkAppletRecord, inferAppletCreateCode, type AppletCheckResult } from "./applet-record.js";
-import type { AppletCodeFile } from "./applet-code-check.js";
+import { ownFileFits, ownFiles, type AppletCodeFile } from "./applet-code-check.js";
+
+/** The most files a check by id loads (the app runs at most 24 of an applet's own). */
+const MAX_LOADED = 25;
 
 export type { AppletCheckResult } from "./applet-record.js";
 
@@ -83,23 +86,29 @@ export function checkAppletBody(req: Extract<AppletCheckRequest, { kind: "body" 
   return checkAppletRecord({ tags, extension, content: req.body, metadata: req.fields ?? {} }, { manifest: req.fields !== undefined });
 }
 
-/** The records beside an applet in its folder (`Applets/Reading/shelf` for `Applets/Reading`), one level down and in
- *  the folder exactly as written (the app reads its own files by path, case and all), each only when `visible` lets
- *  the caller see it: its own files. */
+/** An applet's own files: the records in its folder (`Applets/Reading/shelf` for `Applets/Reading`) that its code
+ *  imports, and that those import, each only when `visible` lets the caller see it. */
 export function appletSiblingFiles(db: Database, note: Note, visible?: (n: Note) => boolean): AppletCodeFile[] {
-  if (!note.path) return [];
+  if (!note.path || !note.content) return [];
   const folder = `${note.path}/`;
-  const rows = db
-    .prepare(
-      // Lengths in SQL: SQLite counts characters where JS counts UTF-16 units (an emoji is one and two).
-      `SELECT id FROM notes WHERE substr(path, 1, length(?1)) = ?1 AND length(path) > length(?1)
-       AND instr(substr(path, length(?1) + 1), '/') = 0 ORDER BY rowid`,
-    )
-    .all(folder) as { id: string }[];
+  // Only the files the code imports, and the ones they import, as the checker follows them: an applet's folder may
+  // hold its data too. `path` is compared exactly (the column is case-sensitive; the app reads its own files by path,
+  // case and all), and of the records at a path (one per extension) the one of the kind asked for is taken.
+  const atPath = db.prepare("SELECT id FROM notes WHERE path = ? ORDER BY rowid");
   const out: AppletCodeFile[] = [];
-  for (const n of getNotes(db, rows.map((r) => r.id).filter((id) => id !== note.id))) {
-    if (visible && !visible(n)) continue;
-    out.push({ name: (n.path ?? "").slice(folder.length), extension: n.extension ?? "md", body: n.content ?? "" });
+  const queue = ownFiles(note.content);
+  const seen = new Set<string>();
+  while (queue.length && seen.size <= MAX_LOADED) {
+    const { name, css } = queue.shift()!;
+    const key = css ? `${name}.css` : name;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const ids = (atPath.all(folder + name) as { id: string }[]).map((r) => r.id);
+    const notes = getNotes(db, ids).filter((n) => !visible || visible(n));
+    const n = notes.find((x) => ownFileFits(x.extension, css)) ?? notes[0];
+    if (!n) continue;
+    out.push({ name, extension: n.extension ?? "md", body: n.content ?? "" });
+    if (!css && ownFileFits(n.extension, false)) queue.push(...ownFiles(n.content ?? ""));
   }
   return out;
 }

@@ -104,6 +104,28 @@ describe("check-applet {id}, at the edges", () => {
     expect((await d.call("check-applet", { id: "Applets/Board" })).ok).toBe(true);
   });
 
+  test("of the records at a file's path, the one of the kind imported is taken; a file of the wrong kind isn't followed", async () => {
+    const d = door();
+    await d.call("create-record", { path: "Applets/Board", types: APPLET, body: GOOD, fields: MANIFEST });
+    await d.call("create-record", { path: "Applets/Board/shelf", body: "notes about the shelf" });
+    await d.call("create-record", { path: "Applets/Board/shelf", extension: "tsx", body: "export function Shelf() { return null; }" });
+    expect((await d.call("check-applet", { id: "Applets/Board" })).errors).toEqual([]);
+    // a component and its stylesheet of one name
+    await d.call("update-record", { id: "Applets/Board/shelf.tsx", body: 'import "./shelf.css";\nexport function Shelf() { return null; }', force: true });
+    await d.call("create-record", { path: "Applets/Board/shelf", extension: "css", body: ".s:has(.t) {}" });
+    const both = await d.call("check-applet", { id: "Applets/Board" });
+    expect(both.errors).toEqual([]);
+    expect(both.warnings.join(" | ")).toMatch(/file "shelf" uses `:has\(`/);
+
+    const imports = Array.from({ length: 30 }, (_, i) => `import "./m${i}";`).join("\n");
+    await d.call("create-record", { path: "Applets/Odd", types: APPLET, fields: { ...MANIFEST, slug: "odd" },
+      body: 'import "./a.css";\nimport { B } from "./b";\nexport default () => <B />;' });
+    await d.call("create-record", { path: "Applets/Odd/a", extension: "tsx", body: `${imports}\nexport const A = 1;` });
+    await d.call("create-record", { path: "Applets/Odd/b", extension: "tsx", body: 'import { C } from "./c";\nexport const B = () => <C />;' });
+    await d.call("create-record", { path: "Applets/Odd/c", extension: "tsx", body: "export const C = () => null;" });
+    expect((await d.call("check-applet", { id: "Applets/Odd" })).errors).toEqual(['file "a" is "tsx": "./a.css" needs css']);
+  });
+
   test("a folder named with an emoji finds its own files", async () => {
     const d = door();
     await d.call("create-record", { path: "Applets/📚 Board", types: APPLET, body: GOOD, fields: MANIFEST });

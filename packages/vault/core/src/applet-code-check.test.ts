@@ -92,6 +92,8 @@ describe("what keeps an applet from running is an error", () => {
     expect(said(check('import { Page, Spinner } from "parachute";\nconst q = (s: string) => /`/.test(s);\nconst t = `x`;\nexport default () => <Page title={t}><Spinner /></Page>;'))).toMatch(/"Spinner"/);
     expect(said(check('import { Page, Spinner } from "parachute";\nfunction F({ s }: { s: string }) { if (!s) throw /\'/; return <Spinner />; }\nexport default () => <Page title="x"><F s="a" /></Page>;'))).toMatch(/"Spinner"/);
     expect(said(check('import * as P from "parachute";\nlet i = 0;\nconst h = i++ / 2; const w = <P.Tooltip />;\nexport default () => <P.Page title="x">{w}{h}</P.Page>;'))).toMatch(/"Tooltip"/);
+    expect(said(check('import { Page, Modal } from "parachute";\nexport default function A() { const s = "x"; if (s) /"/.test(s); return <Modal />; }'))).toMatch(/"Modal"/);
+    expect(said(check('import * as P from "parachute";\nconst a = [1, 2];\nconst h = a.with(0, 4) / 2; const w = <P.Tooltip />;\nexport default () => <P.Page title="x">{w}{h}</P.Page>;'))).toMatch(/"Tooltip"/);
     // `import type { … }` names types, which the compiler drops
     expect(check(`import type { Whatever } from "parachute";\nexport default (p: Whatever) => null;`).errors).toEqual([]);
   });
@@ -166,6 +168,11 @@ describe("its own files, when the records beside it are known", () => {
     const missing = check(MAIN, "tsx", [{ name: "styles", extension: "css", body: `.a:has(.b) {}` }]);
     expect(missing.errors).toEqual([`it imports "./shelf", and there is no record "shelf" in its folder`]);
     expect(missing.warnings.join(" | ")).toMatch(/file "styles" uses `:has\(`/);
+    // `//` is no comment in CSS: a url before the hazard on the same line hides nothing
+    const url = check(MAIN, "tsx", [{ name: "styles", extension: "css", body: `a { background: url(http://x/y.png) } li:has(b) { color: red } /* .c:has(d) */` }]);
+    expect(url.warnings.join(" | ")).toMatch(/file "styles" uses `:has\(`/);
+    const quoted = check(MAIN, "tsx", [{ name: "styles", extension: "css", body: `a::before { content: "/*" } li:has(b) { color: red } /* end */` }]);
+    expect(quoted.warnings.join(" | ")).toMatch(/file "styles" uses `:has\(`/);
   });
 
   test("a dry run that doesn't know them doesn't look for them", () => {
