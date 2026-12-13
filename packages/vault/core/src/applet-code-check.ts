@@ -286,7 +286,7 @@ function unknownParts(clean: string, where: string): string[] {
   const unknown = parachuteNames(clean).filter((n) => !PARACHUTE_EXPORTS.has(n));
   return unknown.slice(0, 6).map((n) => {
     const meant = PART_HINTS[n];
-    return `${where} takes ${quote(n)} from "parachute", which has no such part or call, so it would stop when it uses it: ${meant ? `use \`${meant}\`` : `its parts are ${PARTS_HINT} and the rest in the parts catalogue (docs topic \`applet-parts\`)`}`;
+    return `${where} takes ${quote(n)} from "parachute", which has no such part or call, so it would stop when it uses it: ${meant ? `use \`${meant}\`` : `its parts are ${PARTS_HINT} and the rest in the parts catalogue (docs topic \`build/components\`)`}`;
   });
 }
 

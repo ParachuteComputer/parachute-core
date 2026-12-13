@@ -6,6 +6,23 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-721 Phase 1, no schema change)
+- `core/src/applet-code-check.ts` `checkAppletCode({body, extension, files?})`: an applet's code checked as the app
+  runs it: compiled with sucrase 3.35.1 (the app's transforms), `require(...)`s read as the frame reads them, names taken
+  from `"parachute"` held to the kit's (`PARACHUTE_EXPORTS`, copied from the app at `APPLET_KIT_FROM`). Errors: syntax
+  (line and column), no default export, an import outside `PROVIDED_IMPORTS`/`./name`/`component:<id>`, an unknown
+  kit name, a missing or wrong-kind file of its own. Warnings: a top-level name shadowing an import, `:has(`,
+  `color-mix(`, `light-dark(` in CSS or strings, code past `MAX_CODE_CHARS` (200 KB). Pure; no `bun:`/`node:` import.
+- `core/src/applet-record.ts`: `appletWarning` adds the code's errors to `problems` and its warnings to the advice of
+  `applet_manifest`; `appletCodeFindings`, `checkAppletRecord` (the whole record: `{ok, errors, warnings, imports,
+  bytes}`). `appletProblems` (what app-links.ts offers) is unchanged.
+- `core/src/applet-check.ts`, MCP `check-applet` (read; tag-scope rule `seam`: an `{id}` and its files resolve
+  through the session's visibility), REST `core/src/rest/applets.ts` `handleAppletCheck`, wired in `src/routing.ts` as
+  `POST /api/applets/check` with the read-only POST carve-out.
+- REST `POST /api/notes` (single and batch) and `PATCH /api/notes/{id}` (update and `if_missing: "create"`) answer an
+  applet write with the `applet_manifest` warning, as MCP already did. Not for a record `if_exists: "ignore"` left as it
+  was.
+
 ### Changed (T-700 hardening, no schema change)
 - `src/transcription/capability.ts`, `GET /api/vault`: `transcription.state` is `ready`, `off` (`TRANSCRIPTION_ENGINE=off`)
   or `unavailable` (an engine meant to run but missing, broken or unreachable). `enabled`, `provider`, `long_audio` and

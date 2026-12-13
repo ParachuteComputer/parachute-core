@@ -200,6 +200,7 @@ the hub's OAuth endpoints.
 | `/vault/<name>/api/notes[/…]` | POST/PATCH/DELETE | Bearer with `vault:write` | `401` | `403` with `required_scope:"vault:write"` |
 | `/vault/<name>/api/tags[/…]` | GET | Bearer with `vault:read` | `401` | `403` |
 | `/vault/<name>/api/tags/<name>/conformance` | POST | Bearer with `vault:read` (read-only carve-out — counts violating notes, mutates nothing) | `401` | `403` |
+| `/vault/<name>/api/applets/check` | POST | Bearer with `vault:read` (read-only carve-out — checks an applet's code, mutates nothing; T-721) | `401` | `403` |
 | `/vault/<name>/api/tags/<name>` | PUT/DELETE | Bearer with `vault:admin` (schema/taxonomy curation — re-tiered from `vault:write`, mirrors the MCP `update-tag`/`delete-tag` re-tier) | `401` | `403 {…required_scope:"vault:admin"…}` |
 | `/vault/<name>/api/tags/merge` | POST | Bearer with `vault:admin` (mirrors the MCP `merge-tags` re-tier) | `401` | `403 {…required_scope:"vault:admin"…}` |
 | `/vault/<name>/api/tags/<name>/rename` | POST | Bearer with `vault:admin` (mirrors the MCP `rename-tag` re-tier) | `401` | `403 {…required_scope:"vault:admin"…}` |

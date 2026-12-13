@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkAppletCode, MAX_CODE_CHARS, PARACHUTE_EXPORTS } from "./applet-code-check.ts";
 import { checkAppletRecord } from "./applet-record.ts";
+import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE } from "./build-recipes.ts";
 
 const GOOD = `import { useState } from "react";
 import { Page, List, Button, type Queued } from "parachute";
@@ -174,6 +175,12 @@ describe("the app's own applets", () => {
       expect(r.errors, `${dir}/${f}`).toEqual([]);
       expect(r.imports, f).toContain("parachute");
     }
+  });
+
+  test("the applet recipe's examples check with no errors or warnings", () => {
+    for (const body of [APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE]) expect(checkAppletCode({ body, extension: "tsx" })).toMatchObject({ errors: [], warnings: [] });
+    const r = checkAppletRecord({ tags: APPLET_EXAMPLE.types, extension: APPLET_EXAMPLE.extension, metadata: APPLET_EXAMPLE.fields, content: APPLET_EXAMPLE_CODE });
+    expect(r.errors).toEqual([]);
   });
 
   test("the starter, with its manifest, is ok as a record", () => {

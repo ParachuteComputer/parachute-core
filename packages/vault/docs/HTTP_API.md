@@ -2348,6 +2348,42 @@ Engine-readiness error branches (both forms):
   transcription engine (e.g. `transcription.engine=off`, or missing local binary/model
   or HTTP URL).
 
+### Applets: check one as the app will run it (`POST /api/applets/check`, T-721)
+
+`POST /vault/{name}/api/applets/check` checks an applet (a `parachute/applet` record) the way the Parachute app will
+run it, and writes nothing. It is a POST for its body, gated on `vault:read` (the same read-only carve-out as the
+conformance preview). The MCP tool `check-applet` takes the same input and gives the same answer.
+
+Send one of:
+
+- `{ "id": "<id or path>" }`: the record as it is in the vault, with the records beside it in its folder (its own
+  files, which `import … from "./shelf"` loads). Only records the key may see are read; one it can't is `404`.
+- `{ "body": "<code>", "extension"?: "tsx"|"jsx"|"html", "fields"?: {…}, "path"?: "…", "types"?: […], "tags"?: […] }`:
+  a dry run before writing. `fields` is the manifest; left out, only the code is checked. With no `extension`, the one
+  a create would infer (a path ending `.tsx`, an HTML body), else `tsx`.
+
+The answer, always `200` when the call can be read:
+
+```json
+{ "ok": false, "errors": ["the code takes \"Modal\" from \"parachute\", which has no such part or call, so it would stop when it uses it: use `Drawer`"],
+  "warnings": [], "imports": ["react/jsx-runtime", "parachute"], "bytes": 412 }
+```
+
+`ok` is `errors.length === 0`. **Errors** keep the app from running it: the manifest's problems (`contract`, `slug`,
+`name`, `access`), a syntax error (with its line and column), no default export, an import no applet has (an applet
+may import `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`, `parachute`, `yaml`, its own files `./name`
+and components `component:<id>`), a name `"parachute"` hasn't got, and a file it imports that isn't in its folder.
+**Warnings** are what runs, but not right: advice on the manifest and on `queryRecords`, a top-level name that shadows
+an import, CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`), code past 200 KB. HTML applets
+aren't compiled; their CSS and size are checked. The code is compiled with the app's own compiler (sucrase 3.35.1,
+its transforms) and the rules are the app's (`core/src/applet-code-check.ts` names the app commit they were copied
+from). A body it can't read (`id` with `body`, an unknown key, a `body` that isn't a string) is `400 invalid_request`
+with `field` and `hint`.
+
+Every write of an applet carries the same findings: `POST /api/notes` and `PATCH /api/notes/{id}` (and MCP
+`create-record` / `update-record`) answer with an `applet_manifest` warning in `warnings` whose `problems` list them.
+A warning, never a refusal: the app owns the rules, and a newer app may take what an older vault doesn't know.
+
 ### Graph queries
 
 There is **no separate `/api/graph` or `/api/links` endpoint**. Both shapes
@@ -3449,7 +3485,7 @@ enforced inside the MCP layer; the same `vault:read` / `vault:write` /
 
 | Verb | Tools |
 |---|---|
-| `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `request-attachment-download`¹ |
+| `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `check-applet` (T-721), `request-attachment-download`¹ |
 | `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹, `add-attachment`² |
 | `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `update-vault` (set or clear the description, T-573) |
 
