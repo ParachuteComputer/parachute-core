@@ -17,3 +17,4 @@ export * from "./tags.js";
 export * from "./find-path.js";
 export * from "./vault.js";
 export * from "./records.js";
+export * from "./applets.js";

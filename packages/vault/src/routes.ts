@@ -55,6 +55,7 @@ import {
 import { handleNotes as handleNotesCore } from "../core/src/rest/notes.ts";
 import { handleTags as handleTagsCore, TYPES_SPACE_REQUESTS } from "../core/src/rest/tags.ts";
 import { handleFindPath as handleFindPathCore } from "../core/src/rest/find-path.ts";
+import { handleAppletCheck as handleAppletCheckCore } from "../core/src/rest/applets.ts";
 import { handleVault as handleVaultCore, descriptionNeedsAdmin } from "../core/src/rest/vault.ts";
 import type { AuthResult } from "./auth.ts";
 import { assetsDir } from "./config.ts";
@@ -134,6 +135,15 @@ export async function handleFindPath(
   tagScope: TagScopeCtx = NO_TAG_SCOPE,
 ): Promise<Response> {
   return handleFindPathCore(req, { store, tagScope });
+}
+
+/** `POST /api/applets/check` (T-721): an applet checked as the app would run it; read-only. */
+export async function handleAppletCheck(
+  req: Request,
+  store: Store,
+  tagScope: TagScopeCtx = NO_TAG_SCOPE,
+): Promise<Response> {
+  return handleAppletCheckCore(req, { store, tagScope });
 }
 
 export async function handleVault(

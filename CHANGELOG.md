@@ -6,6 +6,21 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: an applet is checked as the app will run it, when it's written and on demand (T-721 Phase 1; no schema change) [#PR]
+
+- **A write of an applet says what the app would say of its code.** Every `parachute/applet` write (MCP
+  `create-record`/`update-record`, REST `POST`/`PATCH /api/notes`) compiles TSX/JSX with the app's own compiler and
+  names, in its `applet_manifest` warning, a syntax error (with line and column), a missing default export, an import
+  no applet has (`lucide-react`, `lodash`), a part `"parachute"` hasn't got (`Modal`, `Spinner`, with the one to use),
+  a top-level name shadowing an import, and CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`).
+  The write still lands: a warning, never a refusal.
+- **`check-applet` (MCP) and `POST /api/applets/check` (REST), both at read**, check an applet without writing: its
+  code before you write it (`{body, extension, fields}`), or a record as it is with its own files (`{id}`). They answer
+  `{ok, errors, warnings, imports, bytes}`. The box serves both; a cloud-style door gets the MCP tool with its engine
+  pin, and the REST route when its router wires it.
+- The vault depends on `sucrase` 3.35.1 (pure JavaScript, the app's compiler); `@openparachute/core`'s
+  `package.json` names it for a door that installs core alone.
+
 ## Unreleased: one damaged vault no longer stops the backup; transcription says "off"; attachments keep their name (T-700 hardening; no schema change) [#PR]
 
 - **A damaged `vault.db` no longer stops `parachute backup` for every other vault.** The run leaves the vault SQLite

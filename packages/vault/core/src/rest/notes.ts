@@ -52,6 +52,7 @@ import {
 } from "../link-writes.js";
 import * as linkOps from "../links.js";
 import { applySchemaDefaults, attachValidationStatus } from "../mcp.js";
+import { APPLET_TAG, appletWarning } from "../applet-record.js";
 import {
   BodyConflictError,
   CreateFieldError,
@@ -395,6 +396,16 @@ function invalidIfBodyRevResponse(): Response {
     },
     400,
   );
+}
+
+/**
+ * The `applet_manifest` warning a REST write of `n` carries (T-721, applet-record.ts appletWarning), or null. It says the
+ * record is a \`parachute/applet\`, so a tag-scoped key that can't see that type isn't told (MCP's rule, mcp-scope.ts).
+ * (Today a tag-scoped key can't write a Parachute app record at all; this keeps the rule if that ever changes.)
+ */
+function restAppletWarning(n: Note, tagScope: TagScopeCtx): QueryWarning | null {
+  if (tagScope.raw !== null && !tagVisibleInScope(APPLET_TAG, tagScope.allowed, tagScope.raw)) return null;
+  return appletWarning(n);
 }
 
 /** Name warnings a REST write earned (old `parachute-…` names translated, §5.1), added to its reply. */
@@ -2037,7 +2048,10 @@ async function handleNotesInner(
       // default "error" path's response shape is untouched.
       const final = refreshed.map((n) => {
         const validated = attachValidationStatus(store, db, n, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
-        const warnings = narrowWriteWarnings(db, linkWarningsByNote.get(n.id) ?? [], tagScope);
+        // An applet the app can't run (or runs wrong) says so, as on MCP (T-721, applet-record.ts appletWarning): a
+        // warning, never a refusal. Not for a record `if_exists: "ignore"` left as it was: this call wrote nothing.
+        const applet = noMutateIds.has(n.id) ? null : restAppletWarning(n, tagScope);
+        const warnings = [...narrowWriteWarnings(db, linkWarningsByNote.get(n.id) ?? [], tagScope), ...(applet ? [applet] : [])];
         const existed = existedMap.get(n.id);
         let out: any = validated;
         if (warnings.length > 0) out = { ...out, warnings };
@@ -2851,9 +2865,11 @@ async function handleNotesInner(
           if (content) {
             createWarnings.push(...getContentWikilinkWarnings(db, created.id, content, linkOptFor(db, host, tagScope).linkVisible));
           }
-          const scopedCreateWarnings = narrowWriteWarnings(db, createWarnings, tagScope);
           const final = await store.getNote(created.id);
           if (!final) return json({ error: "Note disappeared", error_type: "internal_error" }, 500);
+          // An applet the app can't run says so (T-721, applet-record.ts appletWarning).
+          const createdApplet = restAppletWarning(final, tagScope);
+          const scopedCreateWarnings = [...narrowWriteWarnings(db, createWarnings, tagScope), ...(createdApplet ? [createdApplet] : [])];
           let validated: any = attachValidationStatus(store, db, final, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
           if (scopedCreateWarnings.length > 0) validated.warnings = scopedCreateWarnings;
           // Tag-scope (vault#568): scrub the echoed note so create-then-read
@@ -3285,7 +3301,9 @@ async function handleNotesInner(
         // mustn't learn about a #personal note it happened to link to.
         validated.links = groupedLinks(db, updatedNote.id, linkViewFor(db, tagScope));
       }
-      const scopedLinkWarnings = narrowWriteWarnings(db, linkWarnings, tagScope);
+      // An applet the app can't run says so (T-721, applet-record.ts appletWarning).
+      const updatedApplet = restAppletWarning(updatedNote, tagScope);
+      const scopedLinkWarnings = [...narrowWriteWarnings(db, linkWarnings, tagScope), ...(updatedApplet ? [updatedApplet] : [])];
       if (scopedLinkWarnings.length > 0) validated.warnings = scopedLinkWarnings;
       const includeContentResp = body.include_content !== false;
       // T-476: an edit, append or prepend answers with the lines it left, so the caller needn't read again.

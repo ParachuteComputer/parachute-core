@@ -644,7 +644,7 @@ describe("deeper link queries", async () => {
 describe("MCP tools", async () => {
   test("generates the consolidated tool set", () => {
     const tools = generateMcpTools(store);
-    expect(tools.length).toBe(16);
+    expect(tools.length).toBe(17);
 
     const names = tools.map((t) => t.name);
     expect(names).toContain("query-notes");
@@ -8154,10 +8154,11 @@ describe("stateless MCP transport", async () => {
     expect(toolNames).toContain("request-attachment-download");
     expect(toolNames).not.toContain("request-attachment-upload");
     expect(toolNames).toContain("read-attachment");
-    // Read tier: 7 tools in the eleven-tool shape (T-318 §4; T-476 docs) plus the four
+    // Read tier: 8 tools in the eleven-tool shape (T-318 §4; T-476 docs; T-721 check-applet) plus the four
     // read-tier aliases (query-notes, list-tags, find-path, request-attachment-download).
     expect(toolNames).toContain("docs");
-    expect(toolNames.length).toBe(11);
+    expect(toolNames).toContain("check-applet");
+    expect(toolNames.length).toBe(12);
     // T-407: the mutation tools are hidden under their record names too.
     expect(toolNames).toContain("query-records");
     expect(toolNames).not.toContain("create-record");
@@ -8653,11 +8654,12 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
 
   // T-318 §4: the eleven-tool shape. T-407: the record tools lead. T-700 K-8: of the old names, only the ones Prism's
   // agent allowlists name stay listed (core mcp-surface.ts OLD_NAMES_PRISM_LISTS); every old name stays callable.
-  test("vault:read sees the 7 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
+  test("vault:read sees the 8 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
     const names = await listToolNames(["vault:read"]);
     expect(names).toEqual([
       "query-records",
       "list-types",
+      "check-applet", // T-721: an applet checked as the app would run it
       "vault-info",
       "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
@@ -8670,7 +8672,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     ]);
   });
 
-  test("vault:read + vault:write sees the 12 writer tools, then the old names Prism lists", async () => {
+  test("vault:read + vault:write sees the 13 writer tools, then the old names Prism lists", async () => {
     const names = await listToolNames(["vault:read", "vault:write"]);
     expect(names).toEqual([
       "query-records",
@@ -8678,6 +8680,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
       "update-record",
       "delete-record",
       "list-types",
+      "check-applet",
       "vault-info",
       "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
@@ -8707,7 +8710,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("delete-note");
   });
 
-  test("vault:admin sees all 14 tools and the 7 old names Prism lists (21), including update-vault + manage-keys + all attachment tools", async () => {
+  test("vault:admin sees all 15 tools and the 7 old names Prism lists (22), including update-vault + manage-keys + all attachment tools", async () => {
     const names = await listToolNames(["vault:read", "vault:write", "vault:admin"]);
     expect(names).toContain("update-vault");
     expect(names).toContain("doctor");
@@ -8721,10 +8724,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("manage-types");
     expect(names).toContain("manage-keys");
     expect(names).toContain("docs");
-    expect(names.length).toBe(21); // 14 tools + the 7 old names Prism lists (T-700 K-8)
+    expect(names.length).toBe(22); // 15 tools + the 7 old names Prism lists (T-700 K-8)
   });
 
-  test("legacy-derived full token sees all 21 (back-compat)", async () => {
+  test("legacy-derived full token sees all 22 (back-compat)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -8759,7 +8762,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     const names: string[] = body.result.tools.map((t: any) => t.name);
     expect(names).toContain("docs");
     expect(names).toContain("update-vault");
-    expect(names.length).toBe(21); // 14 tools + the 7 old names Prism lists (T-700 K-8)
+    expect(names.length).toBe(22); // 15 tools + the 7 old names Prism lists (T-700 K-8)
     expect(names).toContain("manage-keys");
     expect(names).not.toContain("prune-schema");
     expect(names).toContain("doctor");

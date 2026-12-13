@@ -6,6 +6,10 @@
 {"key":"account-door/admin.tool.attachment-url.present","value":true}
 {"key":"account-door/admin.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
 {"key":"account-door/admin.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/admin.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"account-door/admin.tool.check-applet.present","value":true}
+{"key":"account-door/admin.tool.check-applet.schema","value":"46633de2fc6e4f95"}
+{"key":"account-door/admin.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"account-door/admin.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"account-door/admin.tool.create-record.present","value":true}
 {"key":"account-door/admin.tool.create-record.schema","value":"96887e6fe5660f54"}
@@ -80,6 +84,10 @@
 {"key":"account-door/read.tool.attachment-url.present","value":true}
 {"key":"account-door/read.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
 {"key":"account-door/read.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/read.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"account-door/read.tool.check-applet.present","value":true}
+{"key":"account-door/read.tool.check-applet.schema","value":"46633de2fc6e4f95"}
+{"key":"account-door/read.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"account-door/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"account-door/read.tool.docs.present","value":true}
 {"key":"account-door/read.tool.docs.schema","value":"7e3411fe7a464e23"}
@@ -126,9 +134,9 @@
 {"key":"account-door/sharing.tool.revoke-access.schema","value":"91d0760d7801e1bd"}
 {"key":"account-door/sharing.tool.revoke-access.words","value":"c6470fbbfc794431"}
 {"key":"account-door/sharing.tools","value":["grant-access","list-access","revoke-access"]}
-{"key":"account-door/tools.admin","value":["attachment-url","create-record","create-vault","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","update-vault","vault-info"]}
-{"key":"account-door/tools.read","value":["attachment-url","docs","doctor","list-types","list-vaults","query-records","read-attachment","vault-info"]}
-{"key":"account-door/tools.write","value":["attachment-url","create-record","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","vault-info"]}
+{"key":"account-door/tools.admin","value":["attachment-url","check-applet","create-record","create-vault","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","update-vault","vault-info"]}
+{"key":"account-door/tools.read","value":["attachment-url","check-applet","docs","doctor","list-types","list-vaults","query-records","read-attachment","vault-info"]}
+{"key":"account-door/tools.write","value":["attachment-url","check-applet","create-record","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","vault-info"]}
 {"key":"account-door/write.capabilities","value":["tools"]}
 {"key":"account-door/write.instructions.hash","value":"6b4939da08ba2e5a"}
 {"key":"account-door/write.instructions.sections","value":["intro","write-rule","data-rule","skills-and-docs","shape"]}
@@ -137,6 +145,10 @@
 {"key":"account-door/write.tool.attachment-url.present","value":true}
 {"key":"account-door/write.tool.attachment-url.schema","value":"57fdfe6716aa556c"}
 {"key":"account-door/write.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"account-door/write.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"account-door/write.tool.check-applet.present","value":true}
+{"key":"account-door/write.tool.check-applet.schema","value":"46633de2fc6e4f95"}
+{"key":"account-door/write.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"account-door/write.tool.create-record.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create record"}}
 {"key":"account-door/write.tool.create-record.present","value":true}
 {"key":"account-door/write.tool.create-record.schema","value":"96887e6fe5660f54"}
@@ -209,12 +221,16 @@
 {"key":"account/vaults.item.url","value":"string"}
 {"key":"account/vaults.item.version","value":"string"}
 {"key":"account/vaults.reply.envelope","value":["vaults"]}
-{"key":"annotations/account.read-only.tools","value":["docs","doctor","list-types","list-vaults","query-records","read-attachment","vault-info"]}
+{"key":"annotations/account.read-only.tools","value":["check-applet","docs","doctor","list-types","list-vaults","query-records","read-attachment","vault-info"]}
 {"key":"annotations/destructive.tools","value":["add-attachment","create-note","create-record","delete-note","delete-record","manage-keys","manage-types","update-note","update-record","update-vault"]}
-{"key":"annotations/read-only.tools","value":["attachment-url","docs","doctor","find-path","list-tags","list-types","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
+{"key":"annotations/read-only.tools","value":["attachment-url","check-applet","docs","doctor","find-path","list-tags","list-types","query-notes","query-records","read-attachment","request-attachment-download","vault-info"]}
 {"key":"app-links/open-in.shape","value":[{"applet":"string","link":"string"}]}
 {"key":"app-links/record.link","value":"<app>/v/<vault>/n/<id>"}
 {"key":"app-links/vault-info.coordinates","value":{"app":"string","base_url":"string","mcp":"string","name":"string","record_link":"string","rest_api":"string"}}
+{"key":"applet-check/errors.shape","value":{"bytes":"number","errors":["string"],"imports":["string"],"ok":"boolean","warnings":[]}}
+{"key":"applet-check/ok.shape","value":{"bytes":"number","errors":[],"imports":["string"],"ok":"boolean","warnings":[]}}
+{"key":"applet-check/rest.errors.shape","value":{"bytes":"number","errors":["string"],"imports":["string"],"ok":"boolean","warnings":[]}}
+{"key":"applet-check/write-warning.shape","value":{"code":"string","docs":"string","message":"string","problems":["string"]}}
 {"key":"applets/warning.shape","value":{"code":"string","docs":"string","message":"string","problems":["string"]}}
 {"key":"connect/admin-scope","value":{"granted":"admin read write"}}
 {"key":"connect/admin-scope.advertised","value":false}
@@ -293,6 +309,7 @@
 {"key":"has/account-manage-types","value":true}
 {"key":"has/add-attachment","value":true}
 {"key":"has/app-links-no-web-app","value":true}
+{"key":"has/applets-check","value":true}
 {"key":"has/export-key","value":true}
 {"key":"has/oauth-approval","value":true}
 {"key":"has/share-a-vault","value":true}
@@ -345,7 +362,7 @@
 {"key":"mcp/admin.capabilities","value":["resources","tools"]}
 {"key":"mcp/admin.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/admin.server.name","value":"parachute-vault/<v>"}
-{"key":"mcp/admin.tool-count","value":21}
+{"key":"mcp/admin.tool-count","value":22}
 {"key":"mcp/admin.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"mcp/admin.tool.add-attachment.present","value":true}
 {"key":"mcp/admin.tool.add-attachment.schema","value":"57a4ad1fb87584f3"}
@@ -354,6 +371,10 @@
 {"key":"mcp/admin.tool.attachment-url.present","value":true}
 {"key":"mcp/admin.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/admin.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"mcp/admin.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"mcp/admin.tool.check-applet.present","value":true}
+{"key":"mcp/admin.tool.check-applet.schema","value":"1d67a6fbe84770eb"}
+{"key":"mcp/admin.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"mcp/admin.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/admin.tool.create-note.present","value":true}
 {"key":"mcp/admin.tool.create-note.schema","value":"de54769232173731"}
@@ -463,11 +484,15 @@
 {"key":"mcp/read.capabilities","value":["resources","tools"]}
 {"key":"mcp/read.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/read.server.name","value":"parachute-vault/<v>"}
-{"key":"mcp/read.tool-count","value":11}
+{"key":"mcp/read.tool-count","value":12}
 {"key":"mcp/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Attachment upload/download URL"}}
 {"key":"mcp/read.tool.attachment-url.present","value":true}
 {"key":"mcp/read.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/read.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"mcp/read.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"mcp/read.tool.check-applet.present","value":true}
+{"key":"mcp/read.tool.check-applet.schema","value":"1d67a6fbe84770eb"}
+{"key":"mcp/read.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"mcp/read.tool.docs.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":true,"readOnlyHint":true,"title":"Parachute docs"}}
 {"key":"mcp/read.tool.docs.present","value":true}
 {"key":"mcp/read.tool.docs.schema","value":"7e3411fe7a464e23"}
@@ -526,7 +551,7 @@
 {"key":"mcp/write.capabilities","value":["resources","tools"]}
 {"key":"mcp/write.instructions.sections","value":["This vault's coordinates","Start here","Quick orientation","Shape","Querying","Attachments","Pages and applets","Scripts"]}
 {"key":"mcp/write.server.name","value":"parachute-vault/<v>"}
-{"key":"mcp/write.tool-count","value":19}
+{"key":"mcp/write.tool-count","value":20}
 {"key":"mcp/write.tool.add-attachment.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Add attachment"}}
 {"key":"mcp/write.tool.add-attachment.present","value":true}
 {"key":"mcp/write.tool.add-attachment.schema","value":"57a4ad1fb87584f3"}
@@ -535,6 +560,10 @@
 {"key":"mcp/write.tool.attachment-url.present","value":true}
 {"key":"mcp/write.tool.attachment-url.schema","value":"1f4b89515c1f6f99"}
 {"key":"mcp/write.tool.attachment-url.words","value":"6eeafaa48d077ccd"}
+{"key":"mcp/write.tool.check-applet.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Check applet"}}
+{"key":"mcp/write.tool.check-applet.present","value":true}
+{"key":"mcp/write.tool.check-applet.schema","value":"1d67a6fbe84770eb"}
+{"key":"mcp/write.tool.check-applet.words","value":"8014a010f3a633d9"}
 {"key":"mcp/write.tool.create-note.hints","value":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Create note (deprecated)"}}
 {"key":"mcp/write.tool.create-note.present","value":true}
 {"key":"mcp/write.tool.create-note.schema","value":"de54769232173731"}
@@ -610,12 +639,12 @@
 {"key":"multivault/query.fan-out.keys","value":["results","vaults_queried"]}
 {"key":"multivault/refusals","value":[400,404,400]}
 {"key":"multivault/write-stamp.via","value":{"created":"key:<name>","revision":"key:<name>"}}
-{"key":"multivault/writer.tools","value":["attachment-url","create-record","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","vault-info"]}
+{"key":"multivault/writer.tools","value":["attachment-url","check-applet","create-record","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","vault-info"]}
 {"key":"records/mcp.create-record.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"content":"string","door_trip_miles":"number"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","link":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]}}}
 {"key":"records/mcp.list-types.shape","value":{"count":"number","created_at":"string","description":"null","expanded_count":"number","fields":{"door_trip_miles":{"indexed":"boolean","type":"string"}},"hidden":"boolean","name":"string","origin":"string","parent_names":"null","relationships":"null","updated_at":"string"}}
 {"key":"records/mcp.manage-types","value":{"created_at":"string","fields":{"door_trip_miles":{"indexed":"boolean","type":"string"}},"hidden":"boolean","origin":"string","tag":"string","updated_at":"string"}}
 {"key":"records/mcp.old-word-beside-new","value":{"refused":true,"type":"invalid_query"}}
-{"key":"records/mcp.order","value":["query-records","create-record","update-record","delete-record","list-types","vault-info","docs","doctor","read-attachment","add-attachment","attachment-url","manage-types","update-vault","query-notes","create-note","update-note","delete-note","list-tags","find-path","request-attachment-download"]}
+{"key":"records/mcp.order","value":["query-records","create-record","update-record","delete-record","list-types","check-applet","vault-info","docs","doctor","read-attachment","add-attachment","attachment-url","manage-types","update-vault","query-notes","create-note","update-note","delete-note","list-tags","find-path","request-attachment-download"]}
 {"key":"records/mcp.query-records.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"content":"string","door_trip_miles":"number"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]}}}
 {"key":"records/rest.create.shape","value":{"body":"string","createdAt":"string","createdBy":"string","createdVia":"string","extension":"string","fields":{"city":"string"},"id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","path":"string","tags":["string"],"types":["string"],"updatedAt":"string","validation_status":{"schemas":["string"],"warnings":[]},"warnings":"undefined"}}
 {"key":"records/rest.create.status","value":201}

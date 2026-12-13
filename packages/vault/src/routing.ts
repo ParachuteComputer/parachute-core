@@ -87,6 +87,7 @@ import {
 } from "./admin-spa.ts";
 import {
   handleNotes,
+  handleAppletCheck,
   handleTags,
   handleFindPath,
   handleVault,
@@ -1353,8 +1354,9 @@ export async function route(
   // notes. Gate it on `read`, not `write`, so a read-scoped caller can
   // preview a schema tightening without holding a write credential.
   const apiSubpath = apiMatch[1] ?? "";
+  // `POST /applets/check` (T-721) is the same: a POST for its body (the code to check), and it writes nothing.
   const isReadOnlyPost =
-    req.method === "POST" && /^\/tags\/[^/]+\/conformance$/.test(apiSubpath);
+    req.method === "POST" && (/^\/tags\/[^/]+\/conformance$/.test(apiSubpath) || apiSubpath === "/applets/check");
   // Tag-schema/taxonomy mutation carve-out — mirrors the MCP-side
   // update-tag/delete-tag/rename-tag/merge-tags re-tier (write → admin):
   // these tools define a tag's SCHEMA or restructure the tag graph across
@@ -1511,6 +1513,7 @@ export async function route(
   if (isDeletedList) return handleDeletedNotes(req, store, tagScope);
   if (req.method === "GET" && apiSubpath === "/writers") return handleWriters(req, store, tagScope);
   if (apiPath === "/find-path") return handleFindPath(req, store, tagScope);
+  if (apiPath === "/applets/check") return handleAppletCheck(req, store, tagScope);
   if (apiPath === "/vault") {
     // PATCH /api/vault (T-419, audit L3-01; T-573). The description is the text every
     // MCP `initialize` hands every AI connection, so editing it is curation and

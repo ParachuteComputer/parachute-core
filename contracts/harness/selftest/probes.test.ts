@@ -13,6 +13,8 @@ import { PROBE_IDS, probeDoor } from "../../suites/door/_probes.ts";
 
 interface FakeFeatures {
   addAttachment: boolean;
+  /** `POST /api/applets/check` answers (T-721). */
+  appletsCheck: boolean;
   accountDoorKey: boolean;
   accountDoorAccountCred: boolean;
   accountManageTypes: boolean;
@@ -31,6 +33,7 @@ interface FakeFeatures {
 
 const ALL_ON: FakeFeatures = {
   addAttachment: true,
+  appletsCheck: true,
   accountDoorKey: true,
   accountDoorAccountCred: true,
   accountManageTypes: true,
@@ -100,6 +103,10 @@ const server = Bun.serve({
       const name = decodeURIComponent(p.slice("/account/keys/".length));
       revokedKeys.add(name);
       return Response.json({ name, revoked_at: new Date().toISOString() });
+    }
+    if (p === "/vault/v1/api/applets/check" && req.method === "POST") {
+      if (auth !== "Bearer vault-admin-bearer") return new Response("unauthorized", { status: 401 });
+      return features.appletsCheck ? Response.json({ ok: true, errors: [], warnings: [], imports: [], bytes: 1 }) : Response.json({ error: "Not found" }, { status: 404 });
     }
     if (p === "/vault/v1/api/export" && req.method === "GET") {
       lastExportQuery = url.search;

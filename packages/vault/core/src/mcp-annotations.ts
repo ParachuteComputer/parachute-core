@@ -51,6 +51,7 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
   "update-vault": "Update vault",
   docs: "Parachute docs",
   doctor: "Check vault health",
+  "check-applet": "Check applet",
   "read-attachment": "Read attachment",
   "add-attachment": "Add attachment",
   "attachment-url": "Attachment upload/download URL",
@@ -92,6 +93,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, McpToolAnnotations>> = {
   "list-tags": withTitle("list-tags", READ),
   "vault-info": withTitle("vault-info", READ),
   doctor: withTitle("doctor", READ),
+  "check-applet": withTitle("check-applet", READ), // compiles and reads; writes nothing (T-721)
   "read-attachment": withTitle("read-attachment", READ),
   "find-path": withTitle("find-path", READ),
   docs: withTitle("docs", { ...READ, openWorldHint: true }), // reads the docs site (T-476)

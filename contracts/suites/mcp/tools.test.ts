@@ -1,5 +1,6 @@
 // 0.9's MCP shape (T-318 design §4): eleven tools for an admin, ten for a writer, six for a reader, and add-attachment
-// for a writer and an admin since T-476 (a file sent in the call), and `docs` at every level (T-476). manage-types folds
+// for a writer and an admin since T-476 (a file sent in the call), `docs` at every level (T-476), and `check-applet`
+// at every level (T-721: an applet checked as the app runs it). manage-types folds
 // the five tag tools, attachment-url the two ticket tools, manage-keys renames manage-token, and query-records
 // {path_between} replaces find-path. The record tools (T-407: query-records, create-record, update-record,
 // delete-record, list-types) lead. The old names all keep working through 0.9, each with a deprecation line, and the
@@ -8,10 +9,10 @@
 import { describe, expect, test } from "bun:test";
 import { mcp, pass, runId, safeFetch, services } from "../lib.ts";
 
-const ELEVEN = ["query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys"];
+const ELEVEN = ["query-records", "create-record", "update-record", "delete-record", "list-types", "check-applet", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys"];
 // A writer sees manage-types (T-476, mcp/write-types): it may make a new type; every other action is admin's.
-const WRITER = ["query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types"];
-const READER = ["query-records", "list-types", "vault-info", "docs", "doctor", "read-attachment", "attachment-url"];
+const WRITER = ["query-records", "create-record", "update-record", "delete-record", "list-types", "check-applet", "vault-info", "docs", "doctor", "read-attachment", "add-attachment", "attachment-url", "manage-types"];
+const READER = ["query-records", "list-types", "check-applet", "vault-info", "docs", "doctor", "read-attachment", "attachment-url"];
 const ALIASES = ["query-notes", "create-note", "update-note", "delete-note", "list-tags", "find-path", "update-tag", "rename-tag", "merge-tags", "delete-tag", "prune-schema", "request-attachment-upload", "request-attachment-download", "manage-token"];
 // The ones Prism's agent allowlists name (compat/prism): still listed.
 const PRISM_LISTS = ["query-notes", "create-note", "update-note", "delete-note", "list-tags", "find-path", "request-attachment-download"];

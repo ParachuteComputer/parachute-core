@@ -757,6 +757,25 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       condition: "core",
     },
     {
+      name: "check-applet",
+      requiredVerb: "read",
+      description:
+        "Check an applet (a `parachute/applet` record) the way the Parachute app will run it, without writing anything (T-721). Call it before writing an applet, with the code you mean to write, or after, with the record's `id`. Pass `{id}` (a record's id or path: the record as it is, with the records beside it in its folder, which its `import … from \"./name\"` loads) or `{body, extension?, fields?, path?, types?, tags?}` (a dry run: `fields` is the manifest; left out, only the code is checked; `extension` defaults to the one a create would infer, else tsx). It compiles TSX/JSX with the app's compiler (sucrase) and reads what the app's frame reads. Returns `{ok, errors, warnings, imports, bytes}`; `ok` is true when `errors` is empty. Errors keep the app from running it: the manifest's problems (contract, slug, name, access), a syntax error (with its line and column), no default export, an import no applet has (an applet may import react, react-dom, react-dom/client, react/jsx-runtime, parachute, yaml, its own files and component:<id>), and a name `\"parachute\"` hasn't got (`Modal`, `Spinner`: its parts are Page, List, Card, Button, Field, Write, Drawer and the rest of the parts catalogue). Warnings are what runs but not right: advice on the manifest and `queryRecords`, a top-level name that shadows an import, CSS an older phone's WebView can't read (`:has(`, `color-mix(`, `light-dark(`), and code past 200,000 characters. A create-record or update-record of an applet carries the same findings in its `applet_manifest` warning. The same check is `POST /api/applets/check`.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "A record's id or path: check it as it is in the vault, with its own files. Not with `body`." },
+          body: { type: "string", description: "The applet's code, to check before writing it" },
+          extension: { type: "string", enum: ["tsx", "jsx", "html"], description: "Its code's kind (default: inferred from `path` or the body, else tsx)" },
+          fields: { type: "object", description: "The manifest, as create-record's `fields`: contract, slug, name, access… Left out, only the code is checked." },
+          path: { type: "string", description: "Where it would be written (a path ending .tsx/.jsx/.html sets the extension)" },
+          types: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "Its types (parachute/applet is assumed)" },
+          tags: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "Its tags" },
+        },
+      },
+      condition: "core",
+    },
+    {
       name: "vault-info",
       // Strictly read-only at every level (T-573). Setting or clearing the
       // vault's description lives on the admin-only `update-vault` tool.

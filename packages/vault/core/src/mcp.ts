@@ -108,6 +108,7 @@ import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillAuthorityFromMay,
 import { computeSkillsRev, isValidIfSkillsRev, SkillsConflictError, skillsHiddenForPin, withSerializedAsyncTxn } from "./skills-rev.js";
 import { APPLET_ACCESS_HINT, APPLET_TAG, appletAccessShapeProblem, appletCodePath, appletIdOf, appletWarning, inferAppletCreateCode } from "./applet-record.js";
 import { linksFor, openingApplets, type AppAddress, type OpeningApplet, type RecordLinks } from "./app-links.js";
+import { AppletCheckInputError, appletSiblingFiles, checkAppletBody, checkAppletNote, parseAppletCheckRequest } from "./applet-check.js";
 
 /** Most applet records read to find which open a written record (T-476): a vault with more names the first found. */
 const MAX_APPLETS_READ = 50;
@@ -3809,6 +3810,27 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           max_depth: Math.min((params.max_depth as number) ?? 5, 10),
           ...(nearTraversable ? { isTraversable: nearTraversable } : {}),
         });
+      },
+    },
+
+    // =====================================================================
+    // 8b. check-applet — an applet checked as the app would run it (T-721)
+    // =====================================================================
+    {
+      name: "check-applet",
+      execute: (params) => {
+        let req;
+        try {
+          req = parseAppletCheckRequest(params);
+        } catch (e) {
+          if (e instanceof AppletCheckInputError) throw structuredError(e.message, { error_type: e.error_type, field: e.field, hint: e.hint });
+          throw e;
+        }
+        if (req.kind === "body") return checkAppletBody(req);
+        // A record the session can't see doesn't resolve (resolveVisibility), nor do its files.
+        const note = requireNote(db, req.ref, resolveVisibility);
+        // The type is judged from the tags this session may see (tagSeen), so a check never tells one out of scope.
+        return checkAppletNote(note, appletSiblingFiles(db, note, resolveVisibility), tagSeen);
       },
     },
 

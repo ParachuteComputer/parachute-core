@@ -65,7 +65,7 @@ const call = async (auth: AuthResult, name: string, args: Record<string, unknown
 describe("a tag-scoped key: deny by default (T-700 K-8)", () => {
   test("tools/list shows only the tools mcp-scope.ts narrows, and only the old names Prism lists", async () => {
     expect(await listed(scopedAdmin())).toEqual([
-      "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor",
+      "query-records", "create-record", "update-record", "delete-record", "list-types", "check-applet", "vault-info", "docs", "doctor",
       "read-attachment", "add-attachment", "attachment-url", "manage-types", "manage-keys",
       "query-notes", "create-note", "update-note", "delete-note", "list-tags", "find-path", "request-attachment-download",
     ]);

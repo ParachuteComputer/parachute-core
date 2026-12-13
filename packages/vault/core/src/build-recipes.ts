@@ -392,7 +392,9 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
 ## After you write it
 
 1. Read the reply. A \`warnings\` entry with code \`applet_manifest\` means the app won't run it as written, or runs
-   part of it wrong; it says why. Fix it before you tell the person it is ready.
+   part of it wrong; it says why (the manifest, and the code: a syntax error and where, an import or a part no applet
+   has). Fix it before you tell the person it is ready. \`check-applet { id }\` checks it again without writing;
+   \`check-applet { body, extension, fields }\` checks code before you write it.
 2. Tell the person: it is in their Parachute app's list of applets; the first time they open it a card says what it
    asks for (here: *Read, add and change notes in Tasks/*), and it runs once they tap Allow. Give them the reply's
    \`link\`: it opens the applet in their Parachute app. (No \`link\`: this Parachute has no web app; say its name.)
