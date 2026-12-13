@@ -294,8 +294,15 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
       `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`,
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
-  // read of the whole file; the next backup clears it once the vault reads again (or is restored).
-  const damaged = last?.result === "ok" ? (last.vaults_damaged ?? []).filter((v) => !vaultsMissing.includes(v)) : [];
+  // read of the whole file; the next backup clears it once the vault reads again.
+  // A vault since removed, or whose vault.db changed after that run (restored, or renamed back in), no longer counts.
+  const damaged = last?.result === "ok"
+    ? (last.vaults_damaged ?? []).filter((v) => {
+        if (vaultsMissing.includes(v)) return false;
+        const st = statSync(join(home, "vault", "data", v, "vault.db"), { throwIfNoEntry: false });
+        return !!st && st.mtimeMs <= Date.parse(last.finished_at);
+      })
+    : [];
   for (const v of damaged) {
     warnings.push(
       `vault ${v}: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the newest snapshot has no copy of it; earlier snapshots holding it are kept. ` +
@@ -1428,6 +1435,13 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       // Degraded outranks same-disk; its warnings carry the same-disk one (the missing vaults are printed above).
       if (h.status === "degraded") for (const w of h.warnings ?? []) if (!w.startsWith("vault ")) err(`parachute backup: WARNING: ${w}`);
     } else err(`parachute backup: failed: ${r.error}`);
+    // A snapshot that left a damaged vault out is made and recorded, but the exit says it isn't whole (1, as `backup
+    // status` says degraded): a script's `parachute backup now && parachute vault rm <v>` must stop there, since the
+    // backup holds nothing of that vault's folder since its last good copy.
+    if (r.result === "ok" && r.vaults_damaged?.length) {
+      if (!json) err(`parachute backup: exit 1: the snapshot lacks ${r.vaults_damaged.join(", ")} (damaged); copy ${r.vaults_damaged.map((v) => `vault/data/${v}`).join(", ")} somewhere safe before removing anything`);
+      return 1;
+    }
     return r.result === "ok" ? 0 : r.busy ? EXIT_BUSY : 1;
   }
   if (verb === "status") {

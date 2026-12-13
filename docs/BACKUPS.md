@@ -22,10 +22,12 @@ exits 1 for one) and says `degraded` when the backups are otherwise fine, with a
 A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
 The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in
 `vaults_damaged` (in the snapshot's manifest and `last-backup.json`), removes no file from `files/`, and keeps the
-earlier snapshots holding a good copy of it, as for a missing one. `backup now` warns, and `backup status` says
-`degraded` and exits 1, naming the vault and the `parachute restore` that brings it back. Copy the damaged vault's
-folder somewhere safe before `parachute vault rm` (the backup has no copy of it). A damaged `hub.db`, or every vault
-damaged, still fails the run.
+earlier snapshots holding a good copy of it, as for a missing one. `backup now` warns and exits 1 (the snapshot is
+made and recorded, but isn't whole, so `parachute backup now && parachute vault rm <vault>` stops there), and `backup
+status` says `degraded` and exits 1, naming the vault and the `parachute restore` that brings it back. `parachute
+restore` lists such a snapshot with `lacks <vault> (damaged)` (`lacks` in `--json`), and a whole-home restore of it
+warns that it has no copy of that vault. Copy the damaged vault's folder somewhere safe before `parachute vault rm`
+(the backup has no copy of it). A damaged `hub.db`, or every vault damaged, still fails the run.
 
 `parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,
 `GET /vault/<name>/api/health` (and the root `GET /health` with an admin key) answers `backup: { status, last_at }`.

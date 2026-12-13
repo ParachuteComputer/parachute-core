@@ -327,6 +327,20 @@ export interface Listed {
   attachments_absent: number;
   manifest_version: number;
   complete: boolean;
+  /** Vaults the home had when this ran that it holds no copy of: their vault.db was missing or damaged (T-700). */
+  lacks?: Lacking[];
+}
+
+/** A vault a snapshot has no copy of, and why. */
+export interface Lacking {
+  vault: string;
+  why: "missing" | "damaged";
+}
+
+/** The vaults a snapshot's manifest says it lacks (`vaults_missing`, `vaults_damaged`). */
+function lacking(m: Partial<Manifest> | undefined): Lacking[] {
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  return [...list(m?.vaults_missing).map((vault) => ({ vault, why: "missing" as const })), ...list(m?.vaults_damaged).map((vault) => ({ vault, why: "damaged" as const }))];
 }
 
 function treeBytes(dir: string): number {
@@ -361,7 +375,8 @@ export function listRestorable(home: string, env: NodeJS.ProcessEnv): { dir: str
       }
     }
     const vaults = Object.keys(m?.files ?? {}).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []).sort();
-    snapshots.push({ name, at: m?.at ?? null, bytes, vaults, attachments, attachments_absent: absent, manifest_version: m?.version ?? 1, complete: !!m && !m.unreadable?.length });
+    const lacks = lacking(m);
+    snapshots.push({ name, at: m?.at ?? null, bytes, vaults, attachments, attachments_absent: absent, manifest_version: m?.version ?? 1, complete: !!m && !m.unreadable?.length, ...(lacks.length ? { lacks } : {}) });
   }
   return { dir, snapshots };
 }
@@ -437,6 +452,8 @@ export interface HomeRestored {
   moved_aside: string | null;
   rescue_dir: string | null;
   rescued_notes: number;
+  /** Vaults the snapshot has no copy of (missing or damaged when it ran): their live folders went aside with the home. */
+  lacks?: Lacking[];
   /** Live vaults whose database couldn't be read (R3-P1-16): "unreadable, not rescued", the reason; the restore went on. */
   not_rescued?: { vault: string; status: "unreadable, not rescued"; reason: string }[];
   revocations_kept: number | null;
@@ -474,7 +491,8 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
   const aside = join(parent, `${base}.before-restore-${t}`);
   const carried: string[] = [];
   let asideDone = false;
-  const out: HomeRestored = { restored: true, snapshot: snap.name, home, moved_aside: null, rescue_dir: null, rescued_notes: 0, revocations_kept: null, attachments_backed_up: snap.v2, attachments: got };
+  const lacks = lacking(snap.manifest as Partial<Manifest>);
+  const out: HomeRestored = { restored: true, snapshot: snap.name, home, moved_aside: null, rescue_dir: null, rescued_notes: 0, revocations_kept: null, attachments_backed_up: snap.v2, attachments: got, ...(lacks.length ? { lacks } : {}) };
   try {
     // 1. Stage. A version 2 snapshot is the whole home; an older one is its databases, over the live home's other files.
     const dbVaults = Object.keys(snap.manifest.files).flatMap((rel) => /^vault\/data\/([^/]+)\/vault\.db$/.exec(rel)?.[1] ?? []);
@@ -623,6 +641,7 @@ export function sayHomeRestored(r: HomeRestored, say: (s: string) => void): void
   if (r.moved_aside) say(`  The home as it was is in ${r.moved_aside} (nothing was deleted).`);
   if (r.rescue_dir) say(`  ${r.rescued_notes} note${r.rescued_notes === 1 ? "" : "s"} changed since the snapshot exported to ${r.rescue_dir}. Attachment files added since are in the home as it was.`);
   for (const u of r.not_rescued ?? []) say(`  Vault ${u.vault}: its live database was unreadable, not rescued (${u.reason}); the damaged file is in the home as it was.`);
+  for (const l of r.lacks ?? []) say(`  WARNING: ${r.snapshot} has no copy of the vault ${l.vault} (its vault.db was ${l.why} when it ran)${r.moved_aside ? `; its folder as it was is in ${r.moved_aside}` : ""}. \`parachute restore\` lists the snapshots; \`parachute restore <snapshot> --vault ${l.vault} --as ${l.vault}-recovered\` brings back an earlier copy.`);
   if (!r.attachments_backed_up) say("  This snapshot is from before manifest version 2: it held the databases only. Attachment files were not backed up in it; the live ones were kept.");
   else say(`  ${r.attachments.restored} attachment file${r.attachments.restored === 1 ? "" : "s"} put back${r.attachments.already ? `, ${r.attachments.already} already in the shared assets folder` : ""}.`);
   if (r.attachments.kept_live.length) say(`  ${r.attachments.kept_live.length} file${r.attachments.kept_live.length === 1 ? "" : "s"} in the shared assets folder differ from the snapshot; the live one was kept: ${r.attachments.kept_live.slice(0, 5).join(", ")}${r.attachments.kept_live.length > 5 ? ", …" : ""}`);
@@ -823,7 +842,7 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
   say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
-  if (live && reclaim[0] === "parachute backup now") say(`  If the backup says ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
+  if (live && reclaim[0] === "parachute backup now") say(`  If the backup exits 1 saying ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
@@ -1101,7 +1120,8 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
         out(`Snapshots in ${l.dir}, newest first:`);
         for (const s of l.snapshots) {
           const files = s.manifest_version < 2 ? "databases only" : `${s.attachments} attachment file${s.attachments === 1 ? "" : "s"}${s.attachments_absent ? ` (${s.attachments_absent} missing from files/)` : ""}`;
-          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.complete ? "" : "; incomplete"}`);
+          const lacks = s.lacks?.length ? `; lacks ${s.lacks.map((l) => `${l.vault} (${l.why})`).join(", ")}` : "";
+          out(`  ${s.name}  ${mb(s.bytes).padStart(7)}  vaults: ${s.vaults.join(", ") || "none"}; ${files}; manifest v${s.manifest_version}${s.complete ? "" : "; incomplete"}${lacks}`);
         }
       }
       return EXIT.ok;
@@ -1124,7 +1144,9 @@ export function restoreCommand(args: string[], home: string, env: NodeJS.Process
     }
     if (!yes) {
       if (!process.stdin.isTTY) throw new RestoreError(EXIT.usage, `restoring ${snap.name} replaces the whole home (the live one moves aside); add --yes to go ahead`);
-      const answer = ask(`Put the whole home back as it was at ${snap.manifest.at ?? snap.name}? The live home moves aside and notes changed since are exported first. [y/N]`);
+      const lacks = lacking(snap.manifest as Partial<Manifest>);
+      const without = lacks.length ? ` It has no copy of ${lacks.map((l) => `${l.vault} (${l.why} when it ran)`).join(", ")}.` : "";
+      const answer = ask(`Put the whole home back as it was at ${snap.manifest.at ?? snap.name}? The live home moves aside and notes changed since are exported first.${without} [y/N]`);
       if (!/^y(es)?$/i.test((answer ?? "").trim())) throw new RestoreError(EXIT.usage, "not confirmed; nothing was changed");
     }
     const r = restoreHome(home, snap, { env, forget, say });

@@ -335,7 +335,10 @@ describe("0.3 REST attach records what the file is", () => {
     expect(await named("..\\windows\\path\\report.pdf")).toBe("report.pdf");
     expect(await named("  in\u0000voice\u0007 2026\n.pdf ")).toBe("invoice 2026.pdf");
     expect(await named("evil\u202Efdp.exe")).toBe("evilfdp.exe");
-    expect(await named(`${"a".repeat(300)}.pdf`)).toBe("a".repeat(255));
+    expect(await named(`${"a".repeat(300)}.pdf`)).toBe(`${"a".repeat(251)}.pdf`); // the type kept
+    expect(await named("a".repeat(300))).toBe("a".repeat(255));
+    expect(await named("line\u2028break\u061c\ufeff.pdf")).toBe("linebreak.pdf");
+    expect(await named("\u{1F468}\u200d\u{1F469} family.png")).toBe("\u{1F468}\u200d\u{1F469} family.png"); // the joiner in an emoji stays
     expect(await named("Ünïcödé 📎.pdf")).toBe("Ünïcödé 📎.pdf");
     expect(await named("../")).toBeUndefined(); // nothing left: no name rather than an empty one
     const before = ((await (await call(admin, `/api/notes/${n}/attachments`)).json()) as any[]).length;

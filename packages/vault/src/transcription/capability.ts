@@ -121,14 +121,15 @@ export async function resolveTranscriptionCapability(
   // the header-check / boot-probe state: never advertise `{ enabled: true }`
   // for an `engine_broken` engine. While `starting`, uploads queue and wait
   // for the probe, so the capability says yes, matching the upload routes.
-  const active = provider ?? defaultTranscriptionProvider();
-  if (active.name === OFF_PROVIDER.name) return { enabled: false, state: "off" };
+  // Turned off on purpose: said first, from the setting alone (cheap; nothing is probed).
+  if (provider ? provider.name === OFF_PROVIDER.name : resolveTranscriptionEngine() === "off") return { enabled: false, state: "off" };
   if (!provider) {
     const runtime = getTranscriptionReadiness();
     if (runtime?.status === "engine_broken") {
       return { enabled: false, state: "unavailable" };
     }
   }
+  const active = provider ?? defaultTranscriptionProvider();
   const avail = await active.available();
   if (!avail.ok) return { enabled: false, state: "unavailable" };
   const diarize =

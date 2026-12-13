@@ -397,9 +397,9 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
     const damagedSha = sha(dbPath);
 
     // The damaged vault doesn't stop the backup (T-700): the healthy vault, hub.db and the settings are backed up, the
-    // damaged one is named and left out, its good snapshot is kept, no file is swept; status says degraded (exit 1).
+    // damaged one is named and left out, its good snapshot is kept, no file is swept; `backup now` and status exit 1.
     const partial = await cli(h, ["backup", "now", "--json"]);
-    expect(partial.code, tail(partial.stderr)).toBe(0);
+    expect(partial.code, tail(partial.stderr)).toBe(1); // made and recorded, but not whole: a script stops here
     const pr = JSON.parse(partial.stdout);
     expect(pr).toMatchObject({ result: "ok", vaults_damaged: [name], swept: 0 });
     expect(pr.held.map((x: { snapshot: string }) => x.snapshot)).toContain(snap);
@@ -413,6 +413,8 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
     const pst = await cli(h, ["backup", "status", "--json"]);
     expect(pst.code).toBe(1);
     expect(JSON.parse(pst.stdout)).toMatchObject({ status: "degraded", vaults_damaged: [name] });
+    const plist = JSON.parse((await cli(h, ["restore", "--json"])).stdout).snapshots;
+    expect(plist.find((x: { name: string }) => x.name === pr.snapshot)?.lacks).toEqual([{ vault: name, why: "damaged" }]);
 
     const port = await freePort();
     const origin = `http://127.0.0.1:${port}`;

@@ -10,7 +10,8 @@ the wire-level detail.
 
 - **A damaged `vault.db` no longer stops `parachute backup` for every other vault.** The run leaves the vault SQLite
   can't read out, names it in `vaults_damaged`, keeps the earlier snapshots holding a good copy of it, removes no file
-  from `files/`, and backs up `hub.db`, the other vaults and the settings. `backup status` says `degraded` and exits 1.
+  from `files/`, and backs up `hub.db`, the other vaults and the settings. `backup now` and `backup status` exit 1
+  (degraded), and `parachute restore` lists the snapshot as lacking that vault.
   A damaged `hub.db`, or every vault damaged, still fails the run.
 - **The vault's info says when transcription is off on purpose.** `GET /api/vault`'s `transcription` carries `state`:
   `off` when the owner turned it off (`TRANSCRIPTION_ENGINE=off`), `unavailable` when an engine is meant to run but

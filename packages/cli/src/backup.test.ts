@@ -23,7 +23,7 @@ import {
   snapshotName,
   sweepFiles,
 } from "./backup.ts";
-import { verifySnapshot, findSnapshot, restoreVault } from "./restore.ts";
+import { verifySnapshot, findSnapshot, listRestorable, restoreCommand, restoreVault } from "./restore.ts";
 import { takeFileLock } from "./file-lock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-backup-"));
@@ -839,8 +839,11 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
 
     // And `backup now` (at the real time, so the status after it is fresh) warns about it.
     const errs: string[] = [];
-    expect(backupCommand(["now"], h.home, withHook, () => {}, (l) => errs.push(l))).toBe(0);
+    // Exit 1: the snapshot is made and recorded ok, but lacks a vault (`backup now && vault rm` must stop).
+    expect(backupCommand(["now"], h.home, withHook, () => {}, (l) => errs.push(l))).toBe(1);
     expect(errs.join("\n")).toContain("vault/data/work/vault.db is damaged");
+    expect(errs.join("\n")).toContain("somewhere safe");
+    expect(readLastBackup(h.home, h.dir)?.result).toBe("ok");
     // Status: degraded, naming the vault and the restore; exit 1.
     const outLines: string[] = [];
     expect(backupCommand(["status", "--json"], h.home, withHook, (l) => outLines.push(l))).toBe(1);
@@ -849,6 +852,20 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(st.vaults_damaged).toEqual(["work"]);
     expect(st.warnings.join("\n")).toContain("vault work");
     expect(st.warnings.join("\n")).toContain("parachute restore");
+
+    // `parachute restore` lists what each snapshot lacks (a whole-home restore of one warns from the same list).
+    const listed = listRestorable(h.home, withHook).snapshots;
+    expect(listed.find((x) => x.name === after.snapshot)?.lacks).toEqual([{ vault: "work", why: "damaged" }]);
+    expect(listed.find((x) => x.name === good.snapshot)?.lacks).toBeUndefined();
+    const listOut: string[] = [];
+    expect(restoreCommand([], h.home, withHook, (l) => listOut.push(l), () => {})).toBe(0);
+    expect(listOut.join("\n")).toContain("lacks work (damaged)");
+
+    // Once the damaged vault's file changes (put back, renamed in), status no longer names it.
+    const st2: string[] = [];
+    writeFileSync(join(work, "vault.db"), "");
+    backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
+    expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
   }, 60_000); // the restore registers the copy through a child process
 
   test("a damaged hub.db, or every vault damaged, still fails the backup loudly", () => {

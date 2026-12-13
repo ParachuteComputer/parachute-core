@@ -443,7 +443,7 @@ describe("parachute restore", () => {
     expect(r.code, r.err).toBe(0);
     // The cheap check (no full scan of a live vault) can't see a bad page inside: backup first, the copy as fallback.
     expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
-    expect(r.err + r.out).toContain(`If the backup says journal's vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(r.err + r.out).toContain(`If the backup exits 1 saying journal's vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
     // A damaged header SQLite refuses outright: the copy is the first step.
     bytes.fill(0x41, 0, 100);
     writeFileSync(live, bytes);

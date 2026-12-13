@@ -160,15 +160,22 @@ export const MAX_ORIGINAL_NAME = 255;
 
 /**
  * An attachment's `original_name` (T-700): the name it was uploaded under, for display only, never a path. Keeps the
- * last segment after any `/` or `\`, drops control characters and the bidirectional overrides that can make
- * `evil‮fdp.exe` read as `evilexe.pdf`, trims spaces, and cuts to MAX_ORIGINAL_NAME characters. Undefined when nothing
+ * last segment after any `/` or `\`, drops control and invisible characters and the bidirectional overrides that can make
+ * `evil<U+202E>fdp.exe` read as `evilexe.pdf`, trims spaces, and cuts to MAX_ORIGINAL_NAME characters (keeping a
+ * short extension). Undefined when nothing
  * is left (`""`, `"../"`, `"."`): no name rather than an empty one. The stored file's own path is the vault's, made
  * apart from this. Dependency-free, like the rest of this module (a Worker bundles it).
  */
 export function sanitizeOriginalName(raw: string): string | undefined {
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/g, "");
+  // Controls, direction marks and overrides, line/paragraph separators, invisible spaces and the BOM. The zero-width
+  // joiner stays: emoji sequences need it.
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "");
   const last = cleaned.split(/[\\/]/).pop()!.trim();
   if (last === "" || last === "." || last === "..") return undefined;
   const chars = Array.from(last);
-  return chars.length > MAX_ORIGINAL_NAME ? chars.slice(0, MAX_ORIGINAL_NAME).join("").trimEnd() : last;
+  if (chars.length <= MAX_ORIGINAL_NAME) return last;
+  // Too long: the stem is cut and a short extension kept, as the type is what a reader looks for (`aaa...pdf`).
+  const dot = chars.lastIndexOf(".");
+  const ext = dot > 0 && chars.length - dot <= 16 ? chars.slice(dot) : [];
+  return chars.slice(0, MAX_ORIGINAL_NAME - ext.length).join("").trimEnd() + ext.join("");
 }
