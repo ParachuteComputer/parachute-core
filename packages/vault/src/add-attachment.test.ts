@@ -82,6 +82,18 @@ describe("add-attachment", () => {
     expect(b64url(new Uint8Array(stored))).toBe(b64url(bytes));
   });
 
+  test("the file's name is kept as original_name, cut to its last segment (T-700)", async () => {
+    const vault = freshVault("addatt-name");
+    const store = getVaultStore(vault);
+    const note = await store.createNote("# Has a file\n", { path: "named" });
+    const bytes = new Uint8Array(randomBytes(64));
+    const r = await add(vault, { record: "named", file: fileInput(bytes, { name: "../../private/plans/Budget 2026.pdf", mimeType: "application/pdf" }) });
+    expect(r.refused).toBeUndefined();
+    const rows = await store.getAttachments(note.id);
+    expect(rows[0]!.metadata?.original_name).toBe("Budget 2026.pdf");
+    expect(rows[0]!.path).not.toContain("..");
+  });
+
   test("a hex digest is taken too, line-wrapped base64 decodes, and a text file reads back through read-attachment", async () => {
     const vault = freshVault("addatt-text");
     const note = await getVaultStore(vault).createNote("# Notes\n", { path: "n" });

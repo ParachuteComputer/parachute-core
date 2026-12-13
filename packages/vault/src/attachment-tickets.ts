@@ -22,7 +22,7 @@ import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSyn
 import { join } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
 import type { AttachmentTicket, AttachmentTicketProvider } from "../core/src/attachment/tickets.ts";
-import { sanitizeAttachmentExtension, contentTypeForAttachmentPath } from "../core/src/attachment/policy.ts";
+import { sanitizeAttachmentExtension, contentTypeForAttachmentPath, sanitizeOriginalName } from "../core/src/attachment/policy.ts";
 import { assetsDir, readVaultConfig } from "./config.ts";
 import { confineAssetPath } from "./asset-paths.ts";
 import {
@@ -392,8 +392,10 @@ export async function storeTicketUpload(
     perVaultEnabled,
   });
   const skillAuthority = ticket.skillAuthority ?? "caller-may-not";
+  // The name it came with is for display only: its last segment, cleaned (T-700); never a path.
+  const shownName = sanitizeOriginalName(originalName);
   const attMeta: Record<string, unknown> = {
-    original_name: originalName,
+    ...(shownName ? { original_name: shownName } : {}),
     size: bytes.length,
   };
   const diarizeMeta =

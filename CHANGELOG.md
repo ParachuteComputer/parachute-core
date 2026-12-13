@@ -12,6 +12,14 @@ the wire-level detail.
   can't read out, names it in `vaults_damaged`, keeps the earlier snapshots holding a good copy of it, removes no file
   from `files/`, and backs up `hub.db`, the other vaults and the settings. `backup status` says `degraded` and exits 1.
   A damaged `hub.db`, or every vault damaged, still fails the run.
+- **The vault's info says when transcription is off on purpose.** `GET /api/vault`'s `transcription` carries `state`:
+  `off` when the owner turned it off (`TRANSCRIPTION_ENGINE=off`), `unavailable` when an engine is meant to run but
+  isn't there, `ready` when it runs, so an app can show "Off" rather than "can't transcribe right now".
+- **An attachment keeps the name it came with, as a name, not a path.** `original_name` keeps only the last segment
+  (`../foo/bar.pdf` becomes `bar.pdf`), without control characters, at most 255 characters, on the REST attach, upload
+  tickets and MCP `add-attachment`; one that isn't a string is refused (400). `POST /storage/upload` answers the
+  cleaned name to pass on to the attach. It reads back in the attachment's metadata and survives export and import.
+- **The box-backup lifecycle contract mints its keys with `keys new`** for the hub's own address.
 
 ## Unreleased: a link survives the exit whatever its record's first line says (T-700 round 4; no schema change) [#PR]
 

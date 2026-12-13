@@ -280,7 +280,7 @@
 {"key":"files/upload.md","value":{"status":201}}
 {"key":"files/upload.path.form","value":"<date>/<id>.png"}
 {"key":"files/upload.pdf","value":{"status":201}}
-{"key":"files/upload.reply.shape","value":{"mimeType":"string","path":"string","size":"number"}}
+{"key":"files/upload.reply.shape","value":{"mimeType":"string","original_name":"string","path":"string","size":"number"}}
 {"key":"files/upload.txt","value":{"status":201}}
 {"key":"grow/refusal.binding-field","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
 {"key":"grow/refusal.kind-change","value":{"keys":["docs","error_type","hint","message"],"type":"insufficient_scope"}}
@@ -676,7 +676,7 @@
 {"key":"rest/vault.map","value":{"path_buckets":[{"count":"number","name":"string"}],"tags":[{"count":"number","kind":"string","name":"string"}],"total_notes":"number","unfiled_notes":"number"}}
 {"key":"rest/vault.name","value":"string"}
 {"key":"rest/vault.schema_version","value":"number"}
-{"key":"rest/vault.transcription","value":{"enabled":"boolean"}}
+{"key":"rest/vault.transcription","value":{"enabled":"boolean","state":"string"}}
 {"key":"search/hit.shape","value":{"byteSize":"number","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","preview":"string","score":"number","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"search/odd-query","value":{"ok":true,"status":200}}
 {"key":"several/brief.one-read","value":"dd572ac283a70712"}

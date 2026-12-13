@@ -317,10 +317,42 @@ describe("0.3 REST attach records what the file is", () => {
   test("values of the wrong kind are left out; a file not on disk keeps the caller's size", async () => {
     const n = await note(admin, "t684/meta-bad", ["work"]);
     const r = await postJson(admin, `/api/notes/${n}/attachments`, {
-      path: "elsewhere/not-here.png", mimeType: "image/png", original_name: 5, size: 42, width: -1, height: "480", duration_ms: "long",
+      path: "elsewhere/not-here.png", mimeType: "image/png", size: 42, width: -1, height: "480", duration_ms: "long",
     });
     expect(r.status).toBe(201);
     expect(((await r.json()) as any).metadata).toEqual({ size: 42 });
+  });
+
+  // T-700: the name is a display name, never a path: only its last segment is kept, without control or direction
+  // characters, at most 255 characters. An original_name that isn't a string is refused (400), and nothing attached.
+  test("original_name is cut to its file name and cleaned; one that isn't a string is refused", async () => {
+    const n = await note(admin, "t700/name", ["work"]);
+    const up = await upload(admin, "budget.pdf", "made-up pdf");
+    const attach = async (original_name: unknown) =>
+      postJson(admin, `/api/notes/${n}/attachments`, { path: up.path, mimeType: "application/pdf", original_name });
+    const named = async (original_name: unknown) => ((await (await attach(original_name)).json()) as any).metadata.original_name;
+    expect(await named("../foo/bar.pdf")).toBe("bar.pdf");
+    expect(await named("..\\windows\\path\\report.pdf")).toBe("report.pdf");
+    expect(await named("  in\u0000voice\u0007 2026\n.pdf ")).toBe("invoice 2026.pdf");
+    expect(await named("evil\u202Efdp.exe")).toBe("evilfdp.exe");
+    expect(await named(`${"a".repeat(300)}.pdf`)).toBe("a".repeat(255));
+    expect(await named("Ünïcödé 📎.pdf")).toBe("Ünïcödé 📎.pdf");
+    expect(await named("../")).toBeUndefined(); // nothing left: no name rather than an empty one
+    const before = ((await (await call(admin, `/api/notes/${n}/attachments`)).json()) as any[]).length;
+    for (const bad of [5, true, ["a.pdf"], { name: "a.pdf" }]) {
+      const r = await attach(bad);
+      expect(r.status).toBe(400);
+      expect(await r.json()).toMatchObject({ error_type: "invalid_request", field: "original_name" });
+    }
+    expect(((await (await call(admin, `/api/notes/${n}/attachments`)).json()) as any[]).length).toBe(before);
+    // The upload says the cleaned name it came with, to pass on to the attach; the record lists it.
+    const form = new FormData();
+    form.append("file", new File([new TextEncoder().encode("x")], "../../etc/notes.txt", { type: "text/plain" }));
+    const sent = (await (await call(admin, "/api/storage/upload", { method: "POST", body: form })).json()) as any;
+    expect(sent.original_name).toBe("notes.txt");
+    await postJson(admin, `/api/notes/${n}/attachments`, { path: sent.path, mimeType: "text/plain", original_name: sent.original_name });
+    const got = (await (await call(admin, `/api/notes/${n}?include_attachments=true`)).json()) as any;
+    expect(got.attachments.map((a: any) => a.metadata?.original_name)).toContain("notes.txt");
   });
 });
 
