@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkAppletCode, MAX_CODE_CHARS, PARACHUTE_EXPORTS } from "./applet-code-check.ts";
+import { checkAppletCode, MAX_CODE_CHARS, MAX_COMPILE_CHARS, PARACHUTE_EXPORTS, transpile } from "./applet-code-check.ts";
 import { APPLET_PART_NAMES, APPLET_PARTS } from "./applet-parts.generated.ts";
 import { checkAppletRecord } from "./applet-record.ts";
 import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE } from "./build-recipes.ts";
@@ -131,6 +131,130 @@ describe("what runs, but not right, is a warning", () => {
     expect(r.errors).toEqual([]);
     expect(r.warnings.join(" | ")).toMatch(/characters, past the 200,000 an applet opened from someone else's vault may have/);
   });
+
+  test("a valid 210,000-char body still compiles cleanly with the MAX_CODE_CHARS warning", () => {
+    const pad = "x".repeat(210_000);
+    const body = `import { Page } from "parachute";\n// ${pad}\nexport default function App() { return <Page title="ok" />; }\n`;
+    const r = checkAppletRecord({ tags: ["parachute/applet"], extension: "tsx", metadata: { contract: 2, slug: "big", name: "Big" }, content: body });
+    expect(r.ok).toBe(true);
+    expect(r.errors).toEqual([]);
+    expect(r.imports).toContain("parachute");
+    expect(r.warnings.join(" | ")).toMatch(/characters, past the 200,000 an applet opened from someone else's vault may have/);
+  });
+});
+
+describe("hard compile ceiling before sucrase runs", () => {
+  const JSX_LINE = 'const row = <div className="r"><span>item</span></div>;\n';
+  const bigTsx = (minChars: number, tail = "export default function App() { return <div />; }\n") =>
+    JSX_LINE.repeat(Math.ceil(minChars / JSX_LINE.length)) + tail;
+
+  test("an oversized 1 MiB TSX body returns an error naming the 400,000 limit without invoking sucrase", () => {
+    const huge = bigTsx(1024 * 1024);
+    const t0 = performance.now();
+    const r = check(huge);
+    const ms = performance.now() - t0;
+    expect(r.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(r.warnings).toEqual([]);
+    expect(r.imports).toEqual([]);
+    expect(ms).toBeLessThan(200);
+
+    const t1 = performance.now();
+    const direct = transpile(huge, "tsx");
+    expect(direct.ok).toBe(false);
+    if (!direct.ok) expect(direct.error).toMatch(/code is too large to check.*400,000/);
+    expect(performance.now() - t1).toBeLessThan(200);
+  });
+
+  test("a body at exactly MAX_COMPILE_CHARS compiles; MAX_COMPILE_CHARS + 1 is rejected", () => {
+    const prefix = "export default () => null;\n// ";
+    const atLimit = prefix + "x".repeat(MAX_COMPILE_CHARS - prefix.length);
+    expect(atLimit.length).toBe(MAX_COMPILE_CHARS);
+    const ok = check(atLimit);
+    expect(ok.errors).toEqual([]);
+    expect(ok.warnings.join(" | ")).toMatch(/past the 200,000/);
+
+    const overLimit = atLimit + "x";
+    expect(overLimit.length).toBe(MAX_COMPILE_CHARS + 1);
+    const err = check(overLimit);
+    expect(err.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(err.warnings).toEqual([]);
+  });
+
+  test("HTML isn't compiled, so a page past the ceiling is still read (fast) and only warned about", () => {
+    const huge = `<style>.a:has(.b){}</style>${"x".repeat(450_000)}`;
+    const t0 = performance.now();
+    const r = check(huge, "html");
+    const ms = performance.now() - t0;
+    expect(r.errors).toEqual([]);
+    expect(r.warnings.join(" | ")).toMatch(/past the 200,000/);
+    expect(r.warnings.join(" | ")).toMatch(/`:has\(`/);
+    expect(ms).toBeLessThan(200);
+  });
+
+  test("an oversized sibling file is rejected fast without compiling it", () => {
+    const main = 'import { Huge } from "./huge";\nexport default () => <Huge />;\n';
+    const huge = bigTsx(500_000, 'import _ from "lodash";\nexport function Huge() { return <div />; }\n');
+    const t0 = performance.now();
+    const r = check(main, "tsx", [{ name: "huge", extension: "tsx", body: huge }]);
+    const ms = performance.now() - t0;
+    expect(r.errors).toEqual([expect.stringMatching(/file "huge" is too large to check.*400,000/)]);
+    expect(ms).toBeLessThan(200);
+  });
+
+  test("cumulative sibling files past 1,000,000 chars stop compiling further files fast", () => {
+    const main = [
+      'import { A } from "./a";',
+      'import { B } from "./b";',
+      'import { C } from "./c";',
+      'import { D } from "./d";',
+      'import { E } from "./e";',
+      "export default () => <><A /><B /><C /><D /><E /></>;",
+    ].join("\n");
+    const padFile = (name: string, chars: number) => `// ${"x".repeat(chars)}\nexport function ${name}() { return null; }\n`;
+    const heavy = (name: string) => bigTsx(350_000, `import _ from "lodash";\nexport function ${name}() { return null; }\n`);
+    const files = [
+      { name: "a", extension: "tsx", body: padFile("A", 300_000) },
+      { name: "b", extension: "tsx", body: padFile("B", 300_000) },
+      { name: "c", extension: "tsx", body: padFile("C", 300_000) },
+      { name: "d", extension: "tsx", body: heavy("D") },
+      { name: "e", extension: "tsx", body: heavy("E") },
+    ];
+    const t0 = performance.now();
+    const r = check(main, "tsx", files);
+    const ms = performance.now() - t0;
+    expect(r.errors).toEqual([expect.stringMatching(/applet and its files are too large to check.*1,000,000/)]);
+    expect(ms).toBeLessThan(200);
+  });
+});
+
+describe("code under the ceiling is checked in linear time", () => {
+  // Each of these took 4 to 37 seconds of CPU at just under the ceiling when the checker read it with regexes that
+  // retry an unclosed quote or comment from every later one, or sliced a growing string per character.
+  const fill = (unit: string) => unit.repeat(Math.floor((MAX_COMPILE_CHARS - 1_000) / unit.length));
+  const main = 'import "./s.css";\nexport default function App() { return null; }\n';
+  const cases: [string, () => unknown][] = [
+    ["an unclosed HTML comment, again and again", () => check(fill("<!--"), "html")],
+    ["a line of escaped double quotes", () => check(fill('"\\'))],
+    ["a line of escaped single quotes", () => check(fill("'\\"))],
+    ["escaped backticks", () => check(fill("`\\"))],
+    ["lines of a bare import", () => check(fill("import\n"))],
+    ["line comments", () => check(fill("//\n"))],
+    ["divisions", () => check(fill("a/"))],
+    ["open if-headers", () => check(fill("if("))],
+    ["templates nested in templates", () => check(fill("`${"))],
+    ["a long run of spaces before a string", () => check("import" + fill(" ") + 'x"a"')],
+    ["spaces in code that doesn't compile", () => check("from" + fill(" ") + '"a"')],
+    ["thousands of bindings of parachute", () => check(Array.from({ length: 13_000 }, (_, k) => `var a${k.toString(36)}=require("parachute");`).join("") + "export default 1;")],
+    ["CSS of escaped quotes", () => check(main, "tsx", [{ name: "s", extension: "css", body: fill("'\\") }])],
+    ["a record of nested templates", () => checkAppletRecord({ tags: ["parachute/applet"], extension: "tsx", metadata: {}, content: fill("`${") })],
+  ];
+  for (const [name, run] of cases) {
+    test(name, () => {
+      const t0 = performance.now();
+      expect(run).not.toThrow();
+      expect(performance.now() - t0).toBeLessThan(2_000);
+    });
+  }
 });
 
 describe("an HTML applet", () => {

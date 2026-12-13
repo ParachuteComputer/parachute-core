@@ -106,7 +106,12 @@ const server = Bun.serve({
     }
     if (p === "/vault/v1/api/applets/check" && req.method === "POST") {
       if (auth !== "Bearer vault-admin-bearer") return new Response("unauthorized", { status: 401 });
-      return features.appletsCheck ? Response.json({ ok: true, errors: [], warnings: [], imports: [], bytes: 1 }) : Response.json({ error: "Not found" }, { status: 404 });
+      if (!features.appletsCheck) return Response.json({ error: "Not found" }, { status: 404 });
+      const b = (await req.json().catch(() => null)) as { body?: string } | null;
+      if (typeof b?.body === "string" && b.body.length > 400_000) {
+        return Response.json({ ok: false, errors: ["too large to check"], warnings: [], imports: [], bytes: b.body.length });
+      }
+      return Response.json({ ok: true, errors: [], warnings: [], imports: [], bytes: 1 });
     }
     if (p === "/vault/v1/api/export" && req.method === "GET") {
       lastExportQuery = url.search;

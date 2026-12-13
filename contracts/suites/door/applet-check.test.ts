@@ -92,4 +92,37 @@ describe.skipIf(!is09)("check-applet: an applet checked as the app will run it",
     expect(refused.body.error_type).toBe("invalid_request");
     expect((await reader.post("/applets/check", { id: "Applets/no-such-applet-here" })).status).toBe(404);
   });
+
+  // A check costs CPU on the door. Code past 400,000 characters is refused before the compiler runs, and code under
+  // that is read in linear time: before, a 1 MiB body took seconds to compile, and 400,000 characters of `import` lines
+  // took about 38 seconds of regex work, from any read key. Written red first against the box before the ceiling.
+  test.skipIf(lacks("applets-check-ceiling"))("code too large to check is refused fast, and code under the ceiling is read in linear time", async () => {
+    const reader = rest("read");
+    const head = "export default function A() { return null; }\n// ";
+    const huge = head + "x".repeat(1024 * 1024);
+    let t0 = performance.now();
+    const big = await reader.post("/applets/check", { body: huge, extension: "tsx" });
+    expect(big.status, big.text).toBe(200);
+    expect(big.body.ok).toBe(false);
+    expect(big.body.errors).toEqual([expect.stringMatching(/too large to check .*limit is 400,000/)]);
+    expect(performance.now() - t0).toBeLessThan(3_000);
+
+    const c = await mcp("read");
+    try {
+      t0 = performance.now();
+      const viaMcp = await c.call("check-applet", { body: huge, extension: "tsx" });
+      expect(viaMcp.ok).toBe(false);
+      expect(viaMcp.errors).toEqual(big.body.errors);
+      expect(performance.now() - t0).toBeLessThan(3_000);
+    } finally {
+      await c.close();
+    }
+
+    // Under the ceiling, the shape that cost the most: line after line of a bare `import`.
+    t0 = performance.now();
+    const slow = await reader.post("/applets/check", { body: "import\n".repeat(56_000), extension: "tsx" });
+    expect(slow.status, slow.text).toBe(200);
+    expect(slow.body.ok).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(5_000);
+  });
 });

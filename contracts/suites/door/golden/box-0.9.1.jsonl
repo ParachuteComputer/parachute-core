@@ -310,6 +310,7 @@
 {"key":"has/add-attachment","value":true}
 {"key":"has/app-links-no-web-app","value":true}
 {"key":"has/applets-check","value":true}
+{"key":"has/applets-check-ceiling","value":true}
 {"key":"has/export-key","value":true}
 {"key":"has/oauth-approval","value":true}
 {"key":"has/share-a-vault","value":true}

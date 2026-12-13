@@ -7,6 +7,7 @@ import { generateMcpTools } from "./mcp.ts";
 import { shapeRecordSurface } from "./mcp-surface.ts";
 import { MCP_TOOL_MANIFEST } from "./mcp-manifest.ts";
 import { TOOL_ANNOTATIONS } from "./mcp-annotations.ts";
+import { handleAppletCheck } from "./rest/applets.ts";
 import type { Note } from "./types.ts";
 
 const APPLET = ["parachute/applet"];
@@ -168,5 +169,103 @@ describe("an applet write's reply", () => {
     expect(updated.warnings).toBeUndefined();
     const warnOnly = await d.call("update-record", { id: made.id, body: 'export default () => <div style={{ color: "color-mix(in srgb, red, blue)" }} />;', force: true });
     expect(warnOnly.warnings[0].message).toMatch(/^The Parachute app runs this applet, but the code uses `color-mix\(`/);
+  });
+});
+
+describe("compile size ceiling across MCP check-applet, REST handleAppletCheck, and write warnings", () => {
+  const JSX_LINE = 'const row = <div className="r"><span>item</span></div>;\n';
+  const bigTsx = (minChars: number) =>
+    JSX_LINE.repeat(Math.ceil(minChars / JSX_LINE.length)) + "export default function App() { return <div />; }\n";
+  const restCheck = (store: BunSqliteStore, payload: unknown) =>
+    handleAppletCheck(
+      new Request("http://localhost/api/applets/check", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      { store, tagScope: { allowed: null, raw: null } },
+    );
+
+  test("1 MiB body fails fast (<200ms) with ok: false on MCP check-applet and REST handleAppletCheck", async () => {
+    const d = door();
+    const huge = bigTsx(1024 * 1024);
+
+    const tMcp = performance.now();
+    const mcpRes = await d.call("check-applet", { body: huge, extension: "tsx" });
+    const mcpMs = performance.now() - tMcp;
+    expect(mcpRes.ok).toBe(false);
+    expect(mcpRes.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(mcpMs).toBeLessThan(1_000);
+
+    const tRest = performance.now();
+    const restRes = await restCheck(d.store, { body: huge, extension: "tsx" });
+    const restBody = (await restRes.json()) as { ok: boolean; errors: string[]; warnings: string[] };
+    const restMs = performance.now() - tRest;
+    expect(restRes.status).toBe(200);
+    expect(restBody.ok).toBe(false);
+    expect(restBody.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(restMs).toBeLessThan(1_000);
+  });
+
+  test("valid 210,000-char body still returns ok: true with the 200,000-char warning on MCP and REST", async () => {
+    const d = door();
+    const body = `import { Page } from "parachute";\n// ${"x".repeat(210_000)}\nexport default () => <Page title="ok" />;\n`;
+
+    const mcpRes = await d.call("check-applet", { body, extension: "tsx", fields: MANIFEST });
+    expect(mcpRes.ok).toBe(true);
+    expect(mcpRes.warnings.join(" | ")).toMatch(/past the 200,000/);
+
+    const restRes = await restCheck(d.store, { body, extension: "tsx", fields: MANIFEST });
+    const restBody = (await restRes.json()) as { ok: boolean; warnings: string[] };
+    expect(restRes.status).toBe(200);
+    expect(restBody.ok).toBe(true);
+    expect(restBody.warnings.join(" | ")).toMatch(/past the 200,000/);
+  });
+
+  test("check-applet {id} enforces cumulative sibling ceiling on MCP and REST without hanging", async () => {
+    const d = door();
+    const main = 'import { A } from "./a";\nimport { B } from "./b";\nimport { C } from "./c";\nimport { D } from "./d";\nexport default () => <><A /><B /><C /><D /></>;\n';
+    const padFile = (name: string, chars: number) => `// ${"x".repeat(chars)}\nexport function ${name}() { return null; }\n`;
+    await d.call("create-record", { path: "Applets/Huge", types: APPLET, fields: { ...MANIFEST, slug: "huge" }, body: main });
+    await d.call("create-record", { path: "Applets/Huge/a", extension: "tsx", body: padFile("A", 300_000) });
+    await d.call("create-record", { path: "Applets/Huge/b", extension: "tsx", body: padFile("B", 300_000) });
+    await d.call("create-record", { path: "Applets/Huge/c", extension: "tsx", body: padFile("C", 300_000) });
+    await d.call("create-record", { path: "Applets/Huge/d", extension: "tsx", body: bigTsx(350_000) });
+
+    const tMcp = performance.now();
+    const mcpRes = await d.call("check-applet", { id: "Applets/Huge" });
+    const mcpMs = performance.now() - tMcp;
+    expect(mcpRes.ok).toBe(false);
+    expect(mcpRes.errors).toEqual([expect.stringMatching(/applet and its files are too large to check.*1,000,000/)]);
+    expect(mcpMs).toBeLessThan(1_000);
+
+    const tRest = performance.now();
+    const restRes = await restCheck(d.store, { id: "Applets/Huge" });
+    const restBody = (await restRes.json()) as { ok: boolean; errors: string[] };
+    const restMs = performance.now() - tRest;
+    expect(restRes.status).toBe(200);
+    expect(restBody.ok).toBe(false);
+    expect(restBody.errors).toEqual([expect.stringMatching(/applet and its files are too large to check.*1,000,000/)]);
+    expect(restMs).toBeLessThan(1_000);
+  });
+
+  test("writing a 1 MiB applet via create-record completes fast and warns about the compile limit", async () => {
+    const d = door();
+    const huge = bigTsx(1024 * 1024);
+    const t0 = performance.now();
+    const made = await d.call("create-record", {
+      path: "Applets/TooBig",
+      types: APPLET,
+      fields: { ...MANIFEST, slug: "too-big" },
+      body: huge,
+    });
+    const ms = performance.now() - t0;
+    const w = made.warnings?.find((x: any) => x.code === "applet_manifest");
+    expect(w).toBeDefined();
+    expect(w.problems).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    // the checker's limit, not the app's: not "won't run"
+    expect(w.message).toMatch(/^The Parachute app runs this applet, but the code is too large to check/);
+    expect(w.message).not.toMatch(/sending only the fields that change/);
+    expect(ms).toBeLessThan(1_000);
   });
 });

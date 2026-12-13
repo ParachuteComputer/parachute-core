@@ -528,6 +528,25 @@
       "decided": "Aaron, 2026-11-29",
       "owner": "T-476 links",
       "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
+    },
+    {
+      "id": "applets-check-ceiling",
+      "keys": [
+        "has/applets-check-ceiling"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "lacks": [
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "review_by": "2027-01-31",
+      "owner": "T-721 (cloud's pin bump)",
+      "why": "A check of an applet's code refuses code past 400,000 characters (1,000,000 with its own files) before the compiler runs, and reads code under that in linear time, so a read key can't spend seconds of a door's CPU per request. The guard is in @openparachute/core (applet-code-check.ts); a door on an older core pin compiles whatever it is sent. It ends with each door's next core pin bump."
     }
   ]
 }
