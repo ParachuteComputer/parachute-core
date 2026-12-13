@@ -1303,7 +1303,8 @@ describe("portable-md attachments round-trip (vault#319 F3)", async () => {
     writeFileSync(join(srcAssets, relPath), originalBytes);
 
     const note = await store.createNote("note with attachment", { id: "n-att", path: "n" });
-    await store.addAttachment(note.id, relPath, "image/png");
+    // The name it was uploaded under (T-700), kept in the row's metadata: it must come back on import.
+    await store.addAttachment(note.id, relPath, "image/png", { original_name: "Budget 2026 (final).png", size: 10 });
 
     // Export with assetsDir wired so the binary lands in the sidecar.
     const outDir = join(tmpBase, "out");
@@ -1348,6 +1349,7 @@ describe("portable-md attachments round-trip (vault#319 F3)", async () => {
     expect(restoredAtts).toHaveLength(1);
     expect(restoredAtts[0]!.path).toBe(relPath);
     expect(restoredAtts[0]!.mimeType).toBe("image/png");
+    expect(restoredAtts[0]!.metadata).toEqual({ original_name: "Budget 2026 (final).png", size: 10 });
   });
 
   it("import skips attachments whose frontmatter path escapes destination assetsDir", async () => {

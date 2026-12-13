@@ -6,6 +6,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-700 hardening, no schema change)
+- `src/transcription/capability.ts`, `GET /api/vault`: `transcription.state` is `ready`, `off` (`TRANSCRIPTION_ENGINE=off`)
+  or `unavailable` (an engine meant to run but missing, broken or unreachable). `enabled`, `provider`, `long_audio` and
+  `diarize` are as before.
+- `core/src/attachment/policy.ts` `sanitizeOriginalName`: an attachment's `original_name` keeps only its last path
+  segment, without control or text-direction characters, at most 255 characters. Used by `POST
+  /notes/:id/attachments` (an `original_name` that isn't a string is now `400 invalid_request`, `field:
+  "original_name"`; before it was left out), upload tickets and MCP `add-attachment`. `POST /storage/upload` answers the
+  file's cleaned `original_name` to pass on to the attach.
+
 ### Fixed (T-700 round 4)
 - `core/src/portable-md.ts`: `parachute.links` values are read with any title up to the closing `]]` (an export
   written before this restores a link whose record's first line holds `]`), and written with the title stripped of

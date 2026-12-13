@@ -176,10 +176,10 @@ export class VaultDataMissingError extends Error {
  * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
  * made for the old vault don't carry over (`vault rm` revokes them; a restored copy holds none). The backup first, so
  * removing the old folder loses nothing it still holds (files added since the snapshot, its settings); a damaged
- * vault.db stops a backup, so then the folder is copied aside instead.
+ * vault.db can't be backed up (the backup leaves it out), so then the folder is copied aside instead.
  */
 export function reclaimHint(vault: string, damaged = false): string {
-  // A damaged vault.db stops a backup (it can't be read), so then its folder is copied aside by hand.
+  // A backup leaves a damaged vault.db out (it can't be read), so then its folder is copied aside by hand.
   const keep = damaged
     ? `copy its folder (vault/data/${vault} in the Parachute home) somewhere safe`
     : `\`parachute backup now\` (it keeps what ${vault}'s folder still holds)`;

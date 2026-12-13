@@ -311,7 +311,7 @@ export function checkDatabases(configDir: string, everBackedUp: boolean): DbChec
     const title = `vault "${v}": vault.db is there and whole`;
     const fix = `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`;
     // R4-P2-01: how the restored copy takes back the vault's name, and that its keys must be issued again.
-    // A damaged vault.db stops a backup (it can't be read), so then the folder is copied aside by hand.
+    // A backup leaves a damaged vault.db out (it can't be read), so then the folder is copied aside by hand.
     const reclaim = (damaged: boolean) =>
       `After \`${fix}\`: ${damaged ? `copy ${dirname(path)} somewhere safe` : "`parachute backup now` (it keeps what the old folder still holds)"}, \`parachute vault rm ${v} --yes\`, then \`parachute vault rename ${v}-recovered ${v} --yes\`; keys and app connections made for ${v} must then be issued again`;
     if (missing.includes(v)) {

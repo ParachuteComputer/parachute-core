@@ -129,9 +129,14 @@ describe("parachute backup", () => {
       const rootAdmin = await s.ask("http://127.0.0.1:1940/health", operator);
       expect(rootAdmin.body.backup, JSON.stringify(rootAdmin.body)).toMatchObject({ status: "same-disk" });
       expect(JSON.stringify(rootAdmin.body)).not.toContain(dir);
+      // Keys for this hub's own address: the operator token `auth set-password` made names the default one, and the
+      // CLI refuses to mint with it for another (T-700 R2), so it is made again for this origin first.
+      const rot = await cli(h, ["auth", "rotate-operator"], { env: { PARACHUTE_HUB_ORIGIN: origin } });
+      expect(rot.code, tail(rot.stderr)).toBe(0);
       const mint = async (scope: string) => {
-        const m = await cli(h, ["auth", "mint-token", "--scope", `vault:${name}:${scope}`, "--ephemeral"], { env: { PARACHUTE_HUB_ORIGIN: origin } });
+        const m = await cli(h, ["keys", "new", `backup-${scope}-${randomBytes(2).toString("hex")}`, "--vault", name, "--can", scope, "--ephemeral"], { env: { PARACHUTE_HUB_ORIGIN: origin } });
         expect(m.code, tail(m.stderr)).toBe(0);
+        expect(m.stderr).not.toContain("is now");
         return m.stdout.trim().split("\n").pop()!;
       };
       const reader = await s.ask(`${origin}/vault/${name}/api/health`, await mint("read"));
@@ -198,7 +203,7 @@ describe("parachute backup verify and parachute restore", () => {
   test("restore: refused while serve runs; one vault beside the live one while it runs; the whole home back once stopped", async () => {
     const { h, name, dir } = await home("restore");
     seed(h, name, "n1", "as backed up", { path: "2026-12-01/photo.png", bytes: "made-up image bytes" });
-    const mint = await cli(h, ["auth", "mint-token", "--scope", `vault:${name}:read`, "--ephemeral"]);
+    const mint = await cli(h, ["keys", "new", "backup-reader", "--vault", name, "--can", "read", "--ephemeral"]);
     expect(mint.code, tail(mint.stderr)).toBe(0);
     const jti = JSON.parse(Buffer.from(mint.stdout.trim().split("\n").pop()!.split(".")[1]!, "base64url").toString()).jti;
     const b = await cli(h, ["backup", "now", "--json"]);
@@ -208,7 +213,7 @@ describe("parachute backup verify and parachute restore", () => {
     expect(JSON.parse(list.stdout).snapshots[0]).toMatchObject({ name: snap, vaults: [name], attachments: 1, manifest_version: 2 });
 
     // After the snapshot: the token is revoked, the note edited, a note added.
-    expect((await cli(h, ["auth", "revoke-token", jti, "--break-glass"])).code).toBe(0);
+    expect((await cli(h, ["keys", "revoke", "backup-reader", "--break-glass"])).code).toBe(0);
     seed(h, name, "n1", "edited after the snapshot");
     seed(h, name, "n2", "written after the snapshot");
 
@@ -391,6 +396,26 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
     writeFileSync(dbPath, bytes);
     const damagedSha = sha(dbPath);
 
+    // The damaged vault doesn't stop the backup (T-700): the healthy vault, hub.db and the settings are backed up, the
+    // damaged one is named and left out, its good snapshot is kept, no file is swept; `backup now` and status exit 1.
+    const partial = await cli(h, ["backup", "now", "--json"]);
+    expect(partial.code, tail(partial.stderr)).toBe(1); // made and recorded, but not whole: a script stops here
+    const pr = JSON.parse(partial.stdout);
+    expect(pr).toMatchObject({ result: "ok", vaults_damaged: [name], swept: 0 });
+    expect(pr.held.map((x: { snapshot: string }) => x.snapshot)).toContain(snap);
+    const pm = JSON.parse(readFileSync(join(dir, "snapshots", pr.snapshot, "manifest.json"), "utf8"));
+    expect(Object.keys(pm.vaults)).toEqual([other]);
+    expect(pm.vaults_damaged).toEqual([name]);
+    expect(pm.files["hub.db"]).toBeDefined();
+    expect(sha(dbPath)).toBe(damagedSha); // read only
+    const pv = await cli(h, ["backup", "verify", pr.snapshot, "--json"]);
+    expect(pv.code, tail(pv.stderr)).toBe(0);
+    const pst = await cli(h, ["backup", "status", "--json"]);
+    expect(pst.code).toBe(1);
+    expect(JSON.parse(pst.stdout)).toMatchObject({ status: "degraded", vaults_damaged: [name] });
+    const plist = JSON.parse((await cli(h, ["restore", "--json"])).stdout).snapshots;
+    expect(plist.find((x: { name: string }) => x.name === pr.snapshot)?.lacks).toEqual([{ vault: name, why: "damaged" }]);
+
     const port = await freePort();
     const origin = `http://127.0.0.1:${port}`;
     const operator = `op-${randomBytes(16).toString("hex")}`;
@@ -416,8 +441,8 @@ describe("a vault whose vault.db is damaged (R3-P1-15, R3-P2-14, R3-P1-16)", () 
       expect(beside.code, tail(beside.stderr)).toBe(0);
       expect(await until(async () => (await s.ask(`${origin}/vault/${name}-recovered/api/notes/n0`, operator)).status === 200, 15_000)).toBe(true);
 
-      // R4-P2-01, damaged: a backup can't read the damaged vault.db (it stops), so the first step copies the folder
-      // aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
+      // R4-P2-01, damaged: a backup can't read the damaged vault.db (it leaves it out), so the first step copies the
+      // folder aside; the 503 says so too. The copy, run as given, keeps the damaged file. (`vault rm` and `vault rename`
       // are run live in the missing-vault test above; here the damaged vault stays for the whole-home restore below.)
       expect(bad.body.message).toContain("somewhere safe");
       expect(bad.body.message).not.toContain("backup now");

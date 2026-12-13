@@ -187,6 +187,8 @@ export interface LastBackup {
   sweep_skipped?: string;
   /** Registered vaults (a vault.yaml) whose vault.db was not there: not in this snapshot. */
   vaults_missing?: string[];
+  /** Vaults whose vault.db SQLite refuses (damaged, unreadable): not in this snapshot; the file sweep did not run. */
+  vaults_damaged?: string[];
   /** Earlier snapshots retention would have removed, kept because a vault in them is gone or shrank sharply since. */
   held?: Held[];
   /** The backup folder sits on the same disk (device) as the home. */
@@ -249,7 +251,9 @@ export interface BackupHealth {
   last_ok_at?: string;
   /** Vaults registered on this home whose vault.db is missing on disk now. */
   vaults_missing?: string[];
-  /** Human-readable warnings for degraded backup state (e.g. missing vaults). */
+  /** Vaults whose vault.db the last backup couldn't read (damaged): its snapshot has no copy of them. */
+  vaults_damaged?: string[];
+  /** Human-readable warnings for degraded backup state (e.g. missing or damaged vaults). */
   warnings?: string[];
 }
 
@@ -273,7 +277,7 @@ export function sameDisk(home: string, dir: string): boolean {
 
 /**
  * The home's backup health (§5.5): off (no schedule), never, failed (the last run), stale (no good backup for two
- * days), degraded (a registered vault's vault.db is missing on disk), same-disk (the backups die
+ * days), degraded (a registered vault's vault.db is missing on disk, or the last backup found it damaged), same-disk (the backups die
  * with the home's disk: cleared by a folder on another device or a post_hook that copies them off), else ok.
  */
 export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env, now = new Date()): BackupHealth {
@@ -289,7 +293,26 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
       `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
       `then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again).`,
   );
-  const missingMeta = vaultsMissing.length ? { vaults_missing: vaultsMissing, warnings } : {};
+  // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
+  // read of the whole file; the next backup clears it once the vault reads again.
+  // Named until the next backup reads it again (one that is put right is cleared by `parachute backup now`), unless
+  // the vault has since gone from the home or lost its vault.db (then it is missing, said above).
+  const damaged = last?.result === "ok"
+    ? (last.vaults_damaged ?? []).filter((v) => !vaultsMissing.includes(v) && existsSync(join(home, "vault", "data", v, "vault.db")))
+    : [];
+  for (const v of damaged) {
+    warnings.push(
+      `vault ${v}: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the newest snapshot has no copy of it; earlier snapshots holding it are kept. ` +
+        `Run \`parachute restore\` to list snapshots and \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` to recover, ` +
+        `then copy vault/data/${v} somewhere safe, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` to give it back its name (issue its keys again), ` +
+        `then \`parachute backup now\`: this holds until the next backup reads the vault again.`,
+    );
+  }
+  const missingMeta = {
+    ...(vaultsMissing.length ? { vaults_missing: vaultsMissing } : {}),
+    ...(damaged.length ? { vaults_damaged: damaged } : {}),
+    ...(warnings.length ? { warnings } : {}),
+  };
   const base = {
     schedule: s.schedule,
     dir: s.dir,
@@ -305,14 +328,18 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   if (!(now.getTime() - okAt <= 2 * INTERVAL_MS)) return { ...base, status: "stale", detail: `the last good backup is from ${last.last_ok_at ?? last.at}, more than two days ago; is the server running? \`parachute backup now\` runs one` };
   const offDisk = s.postHook ? last.post_hook?.exit_code === 0 : !sameDisk(home, s.dir);
   const why = s.postHook ? "its post_hook did not finish" : `${s.dir} is on the same disk as the home`;
-  if (vaultsMissing.length > 0) {
+  if (vaultsMissing.length > 0 || damaged.length > 0) {
     // Degraded outranks same-disk, so the same-disk warning rides along rather than being lost.
     const sameDiskWarning = offDisk ? [] : [`${why}: one failing disk loses both (docs/BACKUPS.md)`];
+    const lacks = [
+      ...(vaultsMissing.length ? [`vault.db is missing for: ${vaultsMissing.join(", ")}`] : []),
+      ...(damaged.length ? [`vault.db is damaged for: ${damaged.join(", ")}`] : []),
+    ];
     return {
       ...base,
       warnings: [...warnings, ...sameDiskWarning],
       status: "degraded",
-      detail: `backed up at ${last.at}, but vault.db is missing for: ${vaultsMissing.join(", ")}; run \`parachute restore\` to recover`,
+      detail: `backed up at ${last.at}, but ${lacks.join("; ")}; run \`parachute restore\` to recover`,
     };
   }
   if (!offDisk) {
@@ -366,6 +393,8 @@ export interface Manifest {
   >;
   /** Registered vaults (a vault.yaml) whose vault.db was not there when this ran: not in this snapshot. */
   vaults_missing?: string[];
+  /** Vaults whose vault.db SQLite refused when this ran (damaged): not in this snapshot. Earlier copies are held. */
+  vaults_damaged?: string[];
 }
 
 export interface BackupOptions {
@@ -458,6 +487,13 @@ function vacuumInto(src: string, dest: string): void {
     }
   }
   chmodSync(dest, FILE_MODE);
+}
+
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Whether SQLite refused a database as damaged (not a database, malformed), as opposed to busy, a full disk or the like. */
+function isDamage(err: unknown): boolean {
+  return /SQLITE_(NOTADB|CORRUPT)|file is not a database|database disk image is malformed/i.test(`${(err as { code?: string }).code ?? ""} ${errText(err)}`);
 }
 
 /** The vaults of a home: folders under vault/data with a vault.db. */
@@ -707,15 +743,34 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const manifest: Manifest = { version: 2, release: core.version, at: started, home: resolve(home), files: {}, schemas: {}, vaults: {}, ...(leftOut.length ? { left_out: leftOut } : {}), ...(missingData.length ? { vaults_missing: missingData } : {}) };
     if (missingData.length) result.vaults_missing = missingData; // `backup now` warns about each
 
-    // 2. Databases first (VACUUM INTO: consistent under live writers), then the small files beside them.
+    // 2. Databases first (VACUUM INTO: consistent under live writers), then the small files beside them. A vault.db
+    // SQLite refuses as damaged is left out and named (one bad vault must not stop the backup of every other); hub.db
+    // refused, or every vault refused, fails the run as before.
+    const damaged: string[] = [];
     for (const rel of dbs) {
       const to = join(snapHome, rel);
       mkdir(dirname(to));
-      vacuumInto(join(home, rel), to);
+      try {
+        vacuumInto(join(home, rel), to);
+      } catch (err) {
+        rmSync(to, { force: true });
+        if (rel === "hub.db") throw new BackupError(`hub.db can't be copied (${errText(err)}); nothing was backed up. \`parachute doctor\` checks it; \`parachute restore\` lists the snapshots that hold a good copy`);
+        if (!isDamage(err)) throw err;
+        const v = rel.split(sep)[2]!;
+        damaged.push(v);
+        say(`  ${rel}: damaged (${errText(err)}), left out`);
+        continue;
+      }
       manifest.files[rel] = sha256File(to);
       manifest.schemas[rel] = schemaOf(to, s.dir) ?? null;
       say(`  ${rel}`);
     }
+    if (damaged.length) {
+      if (damaged.length === vaults.length) throw new BackupError(`no vault can be copied: vault.db is damaged for ${damaged.join(", ")}; nothing was backed up. \`parachute doctor\` checks each; \`parachute restore\` lists the snapshots that hold a good copy`);
+      manifest.vaults_damaged = damaged;
+      result.vaults_damaged = damaged; // `backup now` warns about each
+    }
+    const copied = vaults.filter((v) => !damaged.includes(v));
     for (const rel of small) {
       const to = join(snapHome, rel);
       mkdir(dirname(to));
@@ -729,7 +784,7 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const indexPath = join(s.dir, "files", "index.json");
     const index: Index = readJson(indexPath) ?? {};
     const plan: { vault: string; path: string; key: string; src: string; size: number; mtime: number }[] = [];
-    for (const v of vaults) {
+    for (const v of copied) {
       const root = assetsRoot(home, v, env);
       const records = recordsIn(join(snapHome, "vault", "data", v, "vault.db"));
       const entry: Manifest["vaults"][string] = { attachments: {}, released: 0, missing: [], ...(records === null ? {} : { records }) };
@@ -822,7 +877,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
     const held: Held[] = [];
     result.pruned = prune(s.dir, now, RETENTION, held);
     if (held.length) result.held = held; // `backup now` says which and why
-    const sweep = sweepFiles(home, s.dir, env);
+    // A damaged vault's files are named only by earlier snapshots and its unreadable database: none is removed.
+    const sweep = damaged.length ? { removed: 0, skipped: `the vault${damaged.length > 1 ? "s" : ""} ${damaged.join(", ")} can't be read (vault.db damaged)` } : sweepFiles(home, s.dir, env);
     result.swept = sweep.removed;
     if (sweep.skipped) result.sweep_skipped = sweep.skipped;
 
@@ -1000,14 +1056,16 @@ export interface Held {
 export const SHRINK_MIN_LOST = 5;
 
 /** Each vault in a snapshot with its record count (null: unknown), from its manifest, else its copied database. */
-function vaultRecords(dir: string, name: string): { counts: Map<string, number | null>; missing: Set<string> } | null {
+function vaultRecords(dir: string, name: string): { counts: Map<string, number | null>; missing: Set<string>; damaged: Set<string> } | null {
   const m = readJson(join(dir, "snapshots", name, "manifest.json")) as Manifest | undefined;
   if (!m || m.version !== 2 || typeof m.vaults !== "object" || m.vaults === null) return null;
   const counts = new Map<string, number | null>();
   for (const [v, e] of Object.entries(m.vaults)) {
     counts.set(v, typeof e?.records === "number" ? e.records : recordsIn(join(dir, "snapshots", name, "home", "vault", "data", v, "vault.db")));
   }
-  return { counts, missing: new Set(Array.isArray(m.vaults_missing) ? m.vaults_missing : []) };
+  // A damaged vault is still in the home: for retention it counts as missing (held until a backup holds it again).
+  const damaged = new Set<string>(Array.isArray(m.vaults_damaged) ? m.vaults_damaged : []);
+  return { counts, missing: new Set([...(Array.isArray(m.vaults_missing) ? m.vaults_missing : []), ...damaged]), damaged };
 }
 
 /** How long a vault gone from the home entirely (its folder too) keeps a snapshot: its removal may have been a mistake. */
@@ -1028,7 +1086,7 @@ export function lossSince(dir: string, older: string, newest: string): { vault: 
     if (!now.counts.has(v)) {
       if (before === 0) continue; // a vault that held nothing loses nothing
       const vanished = !now.missing.has(v);
-      const reason = vanished ? `and gone from the home at ${newest}` : `and its vault.db was missing at ${newest}`;
+      const reason = vanished ? `and gone from the home at ${newest}` : now.damaged.has(v) ? `and its vault.db was damaged at ${newest}` : `and its vault.db was missing at ${newest}`;
       lost.push({ vault: v, records: before, vanished, why: `the vault ${v} is in it${had}, ${reason}`, reason });
       continue;
     }
@@ -1368,12 +1426,20 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       out(`Backed up: ${r.snapshot} (${mb(r.bytes)} written; ${plural(r.files_copied, "file")} copied, ${r.files_reused} already there${r.files_missing ? `, ${r.files_missing} missing on disk` : ""}${r.pruned ? `; ${plural(r.pruned, "old snapshot")} removed` : ""})`);
       if (r.sweep_skipped) err(`parachute backup: no file was removed from files/: ${r.sweep_skipped}`);
       for (const v of r.vaults_missing ?? []) err(`parachute backup: WARNING: the vault ${v} is registered but vault/data/${v}/vault.db is missing, so it is not in this snapshot. Earlier snapshots holding it are kept. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back.`);
+      for (const v of r.vaults_damaged ?? []) err(`parachute backup: WARNING: vault/data/${v}/vault.db is damaged (SQLite can't read it), so the vault ${v} is not in this snapshot; every other vault is. Earlier snapshots holding it are kept, and no file was removed from files/. \`parachute restore\` lists them; \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` brings it back; once it is put right, \`parachute backup now\` again.`);
       for (const h of r.held ?? []) err(`parachute backup: WARNING: kept ${h.snapshot}: ${h.why}`);
       const h = backupHealth(home, env);
       if (h.status === "same-disk") err(`parachute backup: ${h.detail}`);
       // Degraded outranks same-disk; its warnings carry the same-disk one (the missing vaults are printed above).
       if (h.status === "degraded") for (const w of h.warnings ?? []) if (!w.startsWith("vault ")) err(`parachute backup: WARNING: ${w}`);
     } else err(`parachute backup: failed: ${r.error}`);
+    // A snapshot that left a damaged vault out is made and recorded, but the exit says it isn't whole (1, as `backup
+    // status` says degraded): a script's `parachute backup now && parachute vault rm <v>` must stop there, since the
+    // backup holds nothing of that vault's folder since its last good copy.
+    if (r.result === "ok" && r.vaults_damaged?.length) {
+      if (!json) err(`parachute backup: exit 1: the snapshot lacks ${r.vaults_damaged.join(", ")} (damaged); copy ${r.vaults_damaged.map((v) => `vault/data/${v}`).join(", ")} somewhere safe before removing anything`);
+      return 1;
+    }
     return r.result === "ok" ? 0 : r.busy ? EXIT_BUSY : 1;
   }
   if (verb === "status") {
@@ -1396,7 +1462,7 @@ export function backupCommand(args: string[], home: string, env: NodeJS.ProcessE
       const legacy = legacyVaultBackup(home);
       if (legacy) out(`  note: ${legacy}`);
     }
-    return h.vaults_missing?.length ? 1 : 0;
+    return h.vaults_missing?.length || h.vaults_damaged?.length ? 1 : 0;
   }
   if (verb === "list") {
     if (rest.includes("--help") || rest.includes("-h")) {

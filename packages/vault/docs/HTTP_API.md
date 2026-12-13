@@ -2125,7 +2125,12 @@ Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, 
 What the file is goes on the attachment's `metadata`, with the same keys an upload ticket records (T-684):
 `original_name` (or send it as `name`), `size` (the file's own size when it is in the assets folder, else the one sent),
 `width` and `height` (whole numbers above 0) and `duration_ms` (from 0). A value of the wrong kind is left out; the
-attach still succeeds.
+attach still succeeds, except an `original_name` that isn't a string: `400 invalid_request`, `field: "original_name"`,
+and nothing is attached (T-700). `original_name` is a display name, never a path: only its last segment after any `/`
+or `\` is kept (`../foo/bar.pdf` is stored as `bar.pdf`), without control or text-direction characters, trimmed, at
+most 255 characters; a name with nothing left is left out. An upload ticket and MCP `add-attachment` keep the file's
+`filename` / `name` the same way. It reads back in the attachment's `metadata` (the attachment list,
+`include_attachments=true`) and survives an export and import.
 
 Which `path` may be attached (T-684):
 - A path that would leave the assets folder (`../x`) is `400 invalid_path`, for every key.
@@ -3055,6 +3060,13 @@ among notes that HAVE a path, with how many notes live under it.
 covers only notes reachable through an in-scope tag — same confidentiality
 posture as `GET /tags` and `GET /vault/{name}/api/find-path`.
 
+`transcription` says whether this box can turn a recording into text now:
+`{"enabled": boolean, "state": "ready" | "off" | "unavailable", "provider"?, "long_audio"?, "diarize"?}`. `state` is
+`off` when the owner turned transcription off (`TRANSCRIPTION_ENGINE=off`), `unavailable` when an engine is meant to
+run but is missing, broken or unreachable, and `ready` (with `enabled: true`) when it runs; an app shows "Off" for the
+first and "can't transcribe right now" for the second (T-700). `provider`, `long_audio` and `diarize` come only with
+`ready`. Parachute Cloud answers `{"enabled", "minutes_remaining"}` here (its plan's voice minutes) and no `state` yet.
+
 `?include_stats=true` folds the same `VaultStats` shape into the response
 under `stats` — the deeper aggregate (monthly distribution, earliest/latest
 note, content bytes, top 20 tags). `map` is always present and cheaper;
@@ -3246,7 +3258,9 @@ Multipart form upload.
 - Allowed extensions: `.wav .mp3 .m4a .ogg .webm .png .jpg .jpeg .gif
   .webp .pdf .mp4`. `.svg` and `.html` are explicitly disallowed (XSS).
 
-Returns `{path, size, mimeType}` with status `201` on success. A file
+Returns `{path, size, mimeType, original_name?}` with status `201` on success. `original_name` is the file's own name,
+cleaned as the attach cleans it (T-700): pass it on as the attach's `original_name` so the record shows the name the
+file came with. The stored `path` is the vault's own and keeps nothing of it. A file
 larger than the 100MB limit is rejected with `413`. A body that isn't
 parseable as `multipart/form-data` at all is rejected with `400
 invalid_request` (vault#588) rather than a generic `500`.

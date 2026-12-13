@@ -12,6 +12,7 @@ import type { Note, Store } from "../types.js";
 import { holdUpdated } from "../store.js";
 import { BuiltinRecordError, BuiltinTypeLockedError, reshape } from "../builtin-types.js";
 import { applyContentRange } from "../content-range.js";
+import { sanitizeOriginalName } from "../attachment/policy.js";
 import { expandContent } from "../expand.js";
 import { countNoteVersions, latestTombstone } from "../history.js";
 import {
@@ -320,17 +321,19 @@ function createFieldsRefusal(item: Record<string, unknown>, index?: number): Res
 
 /**
  * T-684 0.3: the file facts a REST attach records in the attachment's metadata, the same keys an upload ticket
- * records: `original_name` (from `original_name`, or `name`), `size` (the file's own size when it is on disk/R2, else
+ * records: `original_name` (from `original_name`, or `name`; its last path segment, cleaned: sanitizeOriginalName), `size` (the file's own size when it is on disk/R2, else
  * the caller's), and for media `width`, `height` (whole numbers above 0) and `duration_ms` (a number from 0). A
- * value of the wrong kind is left out rather than refused, as `segment_index` is, so an attach never fails on it.
+ * value of the wrong kind is left out rather than refused, as `segment_index` is, so an attach never fails on it;
+ * except `original_name`, which the caller names on purpose: one that isn't a string is refused before this (400).
  */
 async function attachmentFileMeta(
   body: { path: string; original_name?: unknown; name?: unknown; size?: unknown; width?: unknown; height?: unknown; duration_ms?: unknown },
   host: DoorHost,
 ): Promise<Record<string, unknown>> {
   const meta: Record<string, unknown> = {};
-  const name = typeof body.original_name === "string" ? body.original_name : typeof body.name === "string" ? body.name : undefined;
-  if (name !== undefined && name.trim() !== "" && name.length <= 1024) meta.original_name = name;
+  const raw = typeof body.original_name === "string" ? body.original_name : typeof body.name === "string" ? body.name : undefined;
+  const name = raw === undefined ? undefined : sanitizeOriginalName(raw);
+  if (name !== undefined) meta.original_name = name;
   let size: number | undefined;
   if (host.attachments?.statFile) {
     try {
@@ -2129,6 +2132,12 @@ async function handleNotesInner(
       }
       if (typeof body.path !== "string") {
         return json({ error: "path must be a string", error_type: "invalid_request", field: "path" }, 400);
+      }
+      if (body.original_name !== undefined && body.original_name !== null && typeof body.original_name !== "string") {
+        return json(
+          { error: "original_name must be a string", error_type: "invalid_request", field: "original_name", hint: "the file's name as uploaded, e.g. \"budget.pdf\"" },
+          400,
+        );
       }
       const parsedTxOpts = parseTranscriptionAttachOptions(body.transcription);
       if (!parsedTxOpts.ok) {

@@ -15,6 +15,8 @@ export interface BackupHealth {
   last_at?: string;
   last_ok_at?: string;
   vaults_missing?: string[];
+  /** Vaults whose vault.db the last backup found damaged (left out of its snapshot). */
+  vaults_damaged?: string[];
   warnings?: string[];
 }
 

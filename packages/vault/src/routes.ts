@@ -25,6 +25,7 @@ import { getNote } from "../core/src/notes.ts";
 import {
   BLOCKED_ATTACHMENT_EXTENSIONS,
   ATTACHMENT_MIME_TYPES,
+  sanitizeOriginalName,
 } from "../core/src/attachment/policy.ts";
 import { isSkillTags, skillTypeNames, type SkillAuthority } from "../core/src/skills.ts";
 import { buildSkillsSnapshot, SKILLS_PIN_NONE } from "../core/src/skills-rev.ts";
@@ -1051,7 +1052,10 @@ export async function handleStorage(
     // upload. (usage.ts:invalidateUsageCache is a no-op-cheap map delete.)
     invalidateUsageCache(vault);
 
-    return json({ path: relativePath, size: buffer.length, mimeType }, 201);
+    // The name it came with, cleaned (T-700), for the caller to pass on as the attach's `original_name`: the stored
+    // path is the vault's own and keeps nothing of it.
+    const originalName = sanitizeOriginalName(file.name);
+    return json({ path: relativePath, size: buffer.length, mimeType, ...(originalName ? { original_name: originalName } : {}) }, 201);
   }
 
   // Decode percent-encoding BEFORE matching. `path` arrives from

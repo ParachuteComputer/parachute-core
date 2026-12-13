@@ -49,6 +49,23 @@ describe("files", () => {
     fp("files/detach.reply", { status: det.status, shape: shape(det.body) });
   });
 
+  // T-700: the name a file was uploaded under is kept for display, never as a path: its last segment, cleaned. An
+  // original_name that isn't a string is refused, and nothing is attached.
+  test("an attachment keeps the name it came with, cut to its last segment; a name that isn't a string is refused", async () => {
+    const up = await upload(png(), "budget.png", "image/png");
+    expect(up.status, up.text.slice(0, 200)).toBe(201);
+    const note = await api.post("/notes", { content: "has a named file", path: `${runId("files")}/named` });
+    const att = await api.post(`/notes/${note.body.id}/attachments`, { path: up.body.path, mimeType: "image/png", original_name: "../private/Budget 2026.png" });
+    expect(att.status, JSON.stringify(att.body)).toBe(201);
+    expect(att.body.metadata?.original_name).toBe("Budget 2026.png");
+    const withFiles = await reader.get(`/notes/${note.body.id}?include_attachments=true`);
+    expect(withFiles.body.attachments.map((a: { metadata?: { original_name?: string } }) => a.metadata?.original_name)).toEqual(["Budget 2026.png"]);
+    const bad = await api.post(`/notes/${note.body.id}/attachments`, { path: up.body.path, mimeType: "image/png", original_name: 42 });
+    expect(bad.status, JSON.stringify(bad.body)).toBe(400);
+    expect(bad.body).toMatchObject({ error_type: "invalid_request", field: "original_name" });
+    expect((await reader.get(`/notes/${note.body.id}/attachments`)).body).toHaveLength(1);
+  });
+
   test("a file that could run in a browser is refused; no credential, no file", async () => {
     const svg = await upload(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"), "x.svg", "image/svg+xml");
     expect(svg.status).toBe(400);

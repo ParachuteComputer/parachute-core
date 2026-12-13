@@ -185,6 +185,21 @@
       "why": "On 0.8 and 0.9.0 a new vault holds the starter notes on every door, and a box also declares a `capture` type while cloud doesn't. From 0.9.1 new vaults start empty (0 notes, 0 tags) on every door."
     },
     {
+      "id": "upload-reply-original-name",
+      "keys": [
+        "files/upload.reply.shape"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "review_by": "2027-02-01",
+      "owner": "cloud's upload route: answer original_name too (T-700)",
+      "why": "A box's `POST /api/storage/upload` answers the name the file came with, cleaned (`original_name`), for the app to pass on to the attach; cloud's upload doesn't yet. The attach itself keeps and cleans `original_name` on every door (shared core)."
+    },
+    {
       "id": "plan-caps-in-vault-info",
       "keys": [
         "rest/vault-root.keys",
@@ -217,7 +232,7 @@
       "status": "drift",
       "review_by": "2027-02-01",
       "owner": "0.9.3 one settings file and admin API",
-      "why": "`GET /vault/<name>` shows `embeddings` and `transcription` on cloud only; `GET /api/vault` shows `embeddings.state` on a box only. An app that shows whether semantic search is ready reads a different field per door."
+      "why": "`GET /vault/<name>` shows `embeddings` and `transcription` on cloud only; `GET /api/vault` shows `embeddings.state` and `transcription.state` (`ready`, `off` or `unavailable`) on a box only. An app that shows whether semantic search is ready reads a different field per door."
     },
     {
       "id": "oauth-approval",
