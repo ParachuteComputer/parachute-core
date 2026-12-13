@@ -88,6 +88,10 @@ describe("what keeps an applet from running is an error", () => {
     // a use only inside a template's \${…} counts; a lone backtick in a comment or a regex hides nothing after it
     expect(said(check(`import { Page, formatDate } from "parachute";\nexport default ({ d }: { d: Date }) => <Page title="x"><p>{\`Due \${formatDate(d)}\`}</p></Page>;`))).toMatch(/"formatDate"/);
     expect(said(check(`import { Page, Spinner } from "parachute"; // press the \` key\nconst tick = /\`/;\nexport default () => <Page title={\`x\`}><Spinner /></Page>;`))).toMatch(/"Spinner"/);
+    // a regex after `=>` or `throw` is a regex, and `i++ / 2` divides: a quote in either hides nothing
+    expect(said(check('import { Page, Spinner } from "parachute";\nconst q = (s: string) => /`/.test(s);\nconst t = `x`;\nexport default () => <Page title={t}><Spinner /></Page>;'))).toMatch(/"Spinner"/);
+    expect(said(check('import { Page, Spinner } from "parachute";\nfunction F({ s }: { s: string }) { if (!s) throw /\'/; return <Spinner />; }\nexport default () => <Page title="x"><F s="a" /></Page>;'))).toMatch(/"Spinner"/);
+    expect(said(check('import * as P from "parachute";\nlet i = 0;\nconst h = i++ / 2; const w = <P.Tooltip />;\nexport default () => <P.Page title="x">{w}{h}</P.Page>;'))).toMatch(/"Tooltip"/);
     // `import type { … }` names types, which the compiler drops
     expect(check(`import type { Whatever } from "parachute";\nexport default (p: Whatever) => null;`).errors).toEqual([]);
   });

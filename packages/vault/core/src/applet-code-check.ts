@@ -220,10 +220,12 @@ const topLevelDeclared = (clean: string): string[] =>
 function blankLiterals(code: string, keep: (before: string) => boolean = () => false): string {
   let i = 0;
   const n = code.length;
-  // A `/` opens a regex literal after an operator, an opening bracket or a keyword, and divides after a value.
+  // A `/` opens a regex literal after an operator, an opening bracket, `=>` or a keyword, and divides after a value.
+  // Only the end of the output so far is read (the whole would make the scan quadratic); `x++ / 2` divides.
   const regexAllowed = (out: string): boolean => {
-    const t = out.trimEnd();
-    return t === "" || /[(,=:[!&|?{};+\-*%~^]$/.test(t) || /\b(?:return|typeof|case|do|else|in|of|void|yield|await)$/.test(t);
+    const t = out.slice(-32).trimEnd() || out.trimEnd().slice(-32);
+    if (/(?:\+\+|--)$/.test(t)) return false;
+    return t === "" || /[(,=:[!&|?{};+\-*%~^]$/.test(t) || /=>$/.test(t) || /\b(?:return|typeof|case|do|else|in|of|void|yield|await|throw|new|delete)$/.test(t);
   };
   const scan = (stopAtBrace: boolean): string => {
     let out = "";
