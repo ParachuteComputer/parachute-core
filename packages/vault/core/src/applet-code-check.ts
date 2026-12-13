@@ -35,7 +35,10 @@ export const MAX_COMPILE_CHARS = 400_000;
 export const MAX_TOTAL_COMPILE_CHARS = 1_000_000;
 
 const tooLargeError = (where: string, chars: number) =>
-  `${where} is too large to check (${chars.toLocaleString("en-US")} characters; limit is ${MAX_COMPILE_CHARS.toLocaleString("en-US")})`;
+  `${where} is too large to check (${chars.toLocaleString("en-US")} characters; limit is ${MAX_COMPILE_CHARS.toLocaleString("en-US")}), so nothing else about it was checked: split it into files of its own`;
+
+/** A finding that the code wasn't checked for its size, not that the app won't run it. */
+export const isTooLargeToCheck = (finding: string): boolean => / too large to check \(/.test(finding);
 
 /** The prefix of a component import, `import Events from "component:events"` (app src/applet/imports.ts). */
 const IMPORT_PREFIX = "component:";
@@ -585,15 +588,16 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
     out.errors.push("the body is empty: it holds the code");
     return out;
   }
-  if (body.length > MAX_COMPILE_CHARS) {
-    out.errors.push(tooLargeError("the code", body.length));
-    return out;
-  }
-  if (body.length > MAX_CODE_CHARS) {
+  if (body.length > MAX_CODE_CHARS && (kind === "html" || body.length <= MAX_COMPILE_CHARS)) {
     out.warnings.push(`the code is ${body.length.toLocaleString("en-US")} characters, past the ${MAX_CODE_CHARS.toLocaleString("en-US")} an applet opened from someone else's vault may have: split it into files of its own`);
   }
+  // HTML isn't compiled, and its scan is linear: no ceiling.
   if (kind === "html") {
     out.warnings.push(...cssHazards(withoutHtmlComments(body), "the page"));
+    return out;
+  }
+  if (body.length > MAX_COMPILE_CHARS) {
+    out.errors.push(tooLargeError("the code", body.length));
     return out;
   }
   checkModule(body, kind, "the code", true, out);
@@ -627,7 +631,7 @@ export function checkAppletCode(input: AppletCodeInput): AppletCodeCheck {
         continue;
       }
       if (totalChars + f.body.length > MAX_TOTAL_COMPILE_CHARS) {
-        out.errors.push(`the applet and its files are too large to check (${(totalChars + f.body.length).toLocaleString("en-US")} characters; limit is ${MAX_TOTAL_COMPILE_CHARS.toLocaleString("en-US")})`);
+        out.errors.push(`the applet and its files are too large to check (${(totalChars + f.body.length).toLocaleString("en-US")} characters; limit is ${MAX_TOTAL_COMPILE_CHARS.toLocaleString("en-US")}), so the rest of its files weren't checked`);
         break;
       }
       totalChars += f.body.length;

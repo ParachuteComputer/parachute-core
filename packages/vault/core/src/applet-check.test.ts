@@ -263,6 +263,8 @@ describe("compile size ceiling across MCP check-applet, REST handleAppletCheck, 
     const w = made.warnings?.find((x: any) => x.code === "applet_manifest");
     expect(w).toBeDefined();
     expect(w.problems).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    // the checker's limit, not the app's: not "won't run"
+    expect(w.message).toMatch(/^The Parachute app runs this applet, but the code is too large to check/);
     expect(w.message).not.toMatch(/sending only the fields that change/);
     expect(ms).toBeLessThan(1_000);
   });

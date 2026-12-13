@@ -180,13 +180,14 @@ describe("hard compile ceiling before sucrase runs", () => {
     expect(err.warnings).toEqual([]);
   });
 
-  test("an oversized HTML body is also rejected fast without regex scanning", () => {
+  test("HTML isn't compiled, so a page past the ceiling is still read (fast) and only warned about", () => {
     const huge = `<style>.a:has(.b){}</style>${"x".repeat(450_000)}`;
     const t0 = performance.now();
     const r = check(huge, "html");
     const ms = performance.now() - t0;
-    expect(r.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
-    expect(r.warnings).toEqual([]);
+    expect(r.errors).toEqual([]);
+    expect(r.warnings.join(" | ")).toMatch(/past the 200,000/);
+    expect(r.warnings.join(" | ")).toMatch(/`:has\(`/);
     expect(ms).toBeLessThan(200);
   });
 

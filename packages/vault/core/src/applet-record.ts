@@ -20,7 +20,7 @@
 import type { QueryWarning } from "./query-warnings.ts";
 import { normalizePath } from "./paths.js";
 import { opensOf } from "./applet-opens.js";
-import { checkAppletCode, MAX_COMPILE_CHARS, type AppletCodeFile } from "./applet-code-check.js";
+import { checkAppletCode, isTooLargeToCheck, MAX_COMPILE_CHARS, type AppletCodeFile } from "./applet-code-check.js";
 
 export const APPLET_TAG = "parachute/applet";
 const isAppletTagName = (t: string): boolean => t === APPLET_TAG;
@@ -549,8 +549,9 @@ export function checkAppletRecord(r: AppletRecordLike, opts: { manifest?: boolea
  *  running joins the problems, what runs wrong the advice. A warning, never a refusal. */
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
   const code = appletCodeFindings(r);
-  const problems = [...appletProblems(r), ...code.errors];
-  const advice = [...appletAdvice(r), ...code.warnings];
+  // Code too large to check is a limit of the checker, not of the app: said as advice, not as "won't run".
+  const problems = [...appletProblems(r), ...code.errors.filter((e) => !isTooLargeToCheck(e))];
+  const advice = [...appletAdvice(r), ...code.errors.filter(isTooLargeToCheck), ...code.warnings];
   if (!problems.length && !advice.length) return null;
   const all = [...problems, ...advice];
   const lead = problems.length
