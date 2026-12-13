@@ -167,15 +167,18 @@ export const MAX_ORIGINAL_NAME = 255;
  * apart from this. Dependency-free, like the rest of this module (a Worker bundles it).
  */
 export function sanitizeOriginalName(raw: string): string | undefined {
-  // Controls, direction marks and overrides, line/paragraph separators, invisible spaces and the BOM. The zero-width
+  // Controls, direction marks and overrides, line/paragraph separators, invisible and blank-looking characters and the
+  // BOM. The zero-width
   // joiner stays: emoji sequences need it.
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, "");
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u2800\u3164\ufeff\uffa0]/g, "");
   const last = cleaned.split(/[\\/]/).pop()!.trim();
-  if (last === "" || last === "." || last === "..") return undefined;
+  if (last.replace(/\u200d/g, "").trim() === "" || last === "." || last === "..") return undefined;
   const chars = Array.from(last);
   if (chars.length <= MAX_ORIGINAL_NAME) return last;
   // Too long: the stem is cut and a short extension kept, as the type is what a reader looks for (`aaa...pdf`).
   const dot = chars.lastIndexOf(".");
   const ext = dot > 0 && chars.length - dot <= 16 ? chars.slice(dot) : [];
-  return chars.slice(0, MAX_ORIGINAL_NAME - ext.length).join("").trimEnd() + ext.join("");
+  // A joiner left at the cut would glue the stem to the extension: dropped with any trailing space.
+  const stem = chars.slice(0, MAX_ORIGINAL_NAME - ext.length).join("").replace(/\u200d+$/, "").trimEnd();
+  return stem + ext.join("");
 }

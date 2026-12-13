@@ -3,7 +3,7 @@
 // full disk. Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -861,9 +861,15 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(restoreCommand([], h.home, withHook, (l) => listOut.push(l), () => {})).toBe(0);
     expect(listOut.join("\n")).toContain("lacks work (damaged)");
 
-    // Once the damaged vault's file changes (put back, renamed in), status no longer names it.
-    const st2: string[] = [];
+    // Written to in place (a vault still served), it is still named: the snapshot still lacks it.
+    appendFileSync(join(work, "vault.db"), "more");
+    const st1: string[] = [];
+    backupCommand(["status", "--json"], h.home, withHook, (l) => st1.push(l));
+    expect(JSON.parse(st1.join("\n")).vaults_damaged).toEqual(["work"]);
+    // Replaced by another file (put back by a restore, a copy renamed in), it no longer is.
+    rmSync(join(work, "vault.db"));
     writeFileSync(join(work, "vault.db"), "");
+    const st2: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
   }, 60_000); // the restore registers the copy through a child process

@@ -340,6 +340,8 @@ describe("0.3 REST attach records what the file is", () => {
     expect(await named("line\u2028break\u061c\ufeff.pdf")).toBe("linebreak.pdf");
     expect(await named("\u{1F468}\u200d\u{1F469} family.png")).toBe("\u{1F468}\u200d\u{1F469} family.png"); // the joiner in an emoji stays
     expect(await named("Ünïcödé 📎.pdf")).toBe("Ünïcödé 📎.pdf");
+    expect(await named(" \u200d ")).toBeUndefined(); // only a joiner: nothing to show
+    expect(await named("\u3164\u2800x.pdf")).toBe("x.pdf"); // blank-looking fillers go
     expect(await named("../")).toBeUndefined(); // nothing left: no name rather than an empty one
     const before = ((await (await call(admin, `/api/notes/${n}/attachments`)).json()) as any[]).length;
     for (const bad of [5, true, ["a.pdf"], { name: "a.pdf" }]) {

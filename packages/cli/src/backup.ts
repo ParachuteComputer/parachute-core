@@ -189,6 +189,8 @@ export interface LastBackup {
   vaults_missing?: string[];
   /** Vaults whose vault.db SQLite refuses (damaged, unreadable): not in this snapshot; the file sweep did not run. */
   vaults_damaged?: string[];
+  /** Each damaged vault.db's inode then: health stops naming it once the file is replaced (a restore, a rename back). */
+  damaged_inodes?: Record<string, number>;
   /** Earlier snapshots retention would have removed, kept because a vault in them is gone or shrank sharply since. */
   held?: Held[];
   /** The backup folder sits on the same disk (device) as the home. */
@@ -295,12 +297,14 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
-  // A vault since removed, or whose vault.db changed after that run (restored, or renamed back in), no longer counts.
+  // A vault since removed, or whose vault.db is another file now (restored, or a copy renamed back in), no longer
+  // counts. Written to in place (a bad page deep in a vault still served) it still does: the snapshot still lacks it.
   const damaged = last?.result === "ok"
     ? (last.vaults_damaged ?? []).filter((v) => {
         if (vaultsMissing.includes(v)) return false;
         const st = statSync(join(home, "vault", "data", v, "vault.db"), { throwIfNoEntry: false });
-        return !!st && st.mtimeMs <= Date.parse(last.finished_at);
+        const was = last.damaged_inodes?.[v];
+        return !!st && (was === undefined || st.ino === was);
       })
     : [];
   for (const v of damaged) {
@@ -760,6 +764,8 @@ export function runBackup(home: string, opts: BackupOptions = {}): BackupResult 
         if (!isDamage(err)) throw err;
         const v = rel.split(sep)[2]!;
         damaged.push(v);
+        const ino = statSync(join(home, rel), { throwIfNoEntry: false })?.ino;
+        if (ino !== undefined) result.damaged_inodes = { ...result.damaged_inodes, [v]: ino };
         say(`  ${rel}: damaged (${errText(err)}), left out`);
         continue;
       }
