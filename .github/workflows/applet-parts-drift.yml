@@ -1,0 +1,37 @@
+# Is core's copy of the applet kit's parts (packages/vault/core/src/applet-parts.generated.ts) still the app's?
+# Checks out ParachuteComputer/parachute at next beside core and runs scripts/sync-applet-parts.ts --check: the
+# catalogue text (docs/PARTS.md), the part names (src/applet/kits/partLevel.ts) and the code checker's exports
+# (applets/parachute.d.ts). A red run means the app changed its kit: run the script against a checkout and open a pull
+# request. It is not in contracts.yml on purpose: a pull request into core shouldn't go red because the app moved.
+# Pull requests run --self-check (contracts.yml, packages). GitHub runs a schedule only from the default branch (main).
+name: applet-parts-drift
+
+on:
+  schedule:
+    - cron: "41 7 * * *" # 07:41 UTC, after nightly.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4"
+
+jobs:
+  check:
+    name: core's applet parts match the app's next
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: next
+      - uses: actions/checkout@v6
+        with:
+          repository: ParachuteComputer/parachute
+          ref: next
+          path: .app
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun scripts/sync-applet-parts.ts .app --check

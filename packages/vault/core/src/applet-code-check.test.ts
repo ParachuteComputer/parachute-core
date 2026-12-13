@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkAppletCode, MAX_CODE_CHARS, PARACHUTE_EXPORTS } from "./applet-code-check.ts";
+import { APPLET_PART_NAMES, APPLET_PARTS } from "./applet-parts.generated.ts";
 import { checkAppletRecord } from "./applet-record.ts";
 import { APPLET_EXAMPLE, APPLET_EXAMPLE_CODE, PROJECTS_EXAMPLE_CODE, RUNS_EXAMPLE_CODE } from "./build-recipes.ts";
 
@@ -225,6 +226,33 @@ describe("the app's own applets", () => {
           if (n && n !== "...") expect(PARACHUTE_EXPORTS.has(n), `${f}: ${n}`).toBe(true);
         }
       }
+    }
+  });
+
+  test("every part heading in APPLET_PARTS is synced into APPLET_PART_NAMES and passes checkAppletCode with zero false positives", () => {
+    const nonPartSections = new Set(["Find a part", "Layout", "Plain HTML", "Adding a part"]);
+    const headings: string[] = [];
+    for (const sec of APPLET_PARTS.split(/^## /m).slice(1)) {
+      const title = sec.split("\n", 1)[0]!.trim();
+      if (nonPartSections.has(title)) continue;
+      for (const m of sec.matchAll(/^### ([^\s#]+)/gm)) headings.push(m[1]!);
+    }
+    const sortedHeadings = [...new Set(headings)].sort();
+    expect(sortedHeadings.length).toBeGreaterThanOrEqual(43);
+    expect([...APPLET_PART_NAMES].sort()).toEqual(sortedHeadings);
+    for (const part of ["Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "useSettings", "useQueued", "settings"]) {
+      expect(sortedHeadings, part).toContain(part);
+    }
+    // removed parts stay gone from both docs and checker
+    expect(sortedHeadings).not.toContain("MailBody");
+    expect(PARACHUTE_EXPORTS.has("MailBody")).toBe(false);
+    expect(said(check(`import { MailBody } from "parachute";\nexport default () => <MailBody />;`))).toMatch(/"MailBody"/);
+
+    for (const part of sortedHeadings) {
+      expect(PARACHUTE_EXPORTS.has(part), `PARACHUTE_EXPORTS should include ${part}`).toBe(true);
+      const r = check(`import { ${part} } from "parachute";\nexport default () => (${part} ? null : null);`);
+      expect(r.errors, `checkAppletCode should accept synced part ${part}`).toEqual([]);
+      expect(r.warnings, `checkAppletCode should not warn on synced part ${part}`).toEqual([]);
     }
   });
 });

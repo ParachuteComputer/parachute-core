@@ -208,7 +208,7 @@ export default function Tasks() {
 
 /** The example applet's record, as the one `create-record` call that makes it. */
 export const APPLET_EXAMPLE = {
-  path: "Applets/Tasks",
+  path: "Parachute/Applets/Tasks",
   extension: "tsx",
   types: ["parachute/applet"],
   fields: {
@@ -294,11 +294,14 @@ export function appletRecipe(links: AppletLinks): string {
 \`create-record\` and change it with \`update-record\`. There is no build step: the app reads the record, shows the
 person a card with what it asks for, and runs it after they tap **Allow**. You can't allow it for them.
 
+**Vocabulary:** **theme** (tokens) → **parts** (the kit) → **components** (vault records) → **applets** (screens) →
+**bundles** (which applets, where); styles use **theme tokens** and **your own CSS**.
+
 ## The record
 
 | Part | What goes in it |
 |---|---|
-| \`path\` | \`Applets/<Name>\` |
+| \`path\` | \`Parachute/Applets/<Name>\` (keep new applets here; legacy top-level \`Applets/\` records keep working — don't auto-move existing ones, since signed approvals hash the path) |
 | \`extension\` | \`"tsx"\`. Without it the record is a markdown note and never runs. |
 | \`types\` | \`["parachute/applet"]\`: the type is what makes it an applet |
 | \`fields\` | the manifest: its slug, its name and the folders it may use |
@@ -319,22 +322,27 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 
 - \`contract\` is always \`2\`. \`slug\` is short kebab-case (\`a-z\`, \`0-9\`, \`-\`), unique among the vault's applets: a taken one is refused (\`applet_id_taken\`, field \`metadata.slug\`). \`name\` is one
   line, 40 characters at most. \`glyph\` (one character) and \`note\` (120 characters at most) are optional.
-- \`access\` is what it may touch: one entry, \`vault\` always \`"here"\`, and up to 8 folders (each ends in \`/\`) with
-  any of \`read\`, \`create\`, \`update\`. There is no \`delete\`. Ask for the least that works: every line is on the
-  card the person reads. An applet that uses no folder leaves \`access\` out.
-- The other keys are \`opens\`, \`screens\`, \`search\`, \`reach\` and a few more (under "More", and in the full guide).
-  **A key the type doesn't know is refused**: no \`description\`, \`version\`, \`permissions\` or \`icon\`.
+- \`access\` is what it may touch: one entry, \`vault\` always \`"here"\`, and up to 8 folders (each ends in \`/\`, or its
+  own settings record \`Parachute/Settings/<Name>\` at level 15) with any of \`read\`, \`create\`, \`update\`. There is no
+  \`delete\`. Ask for the least that works: every line is on the card the person reads. An applet that uses no folder
+  leaves \`access\` out.
+- The other keys are \`opens\`, \`screens\`, \`search\`, \`reach\`, \`needs\`, \`app\`, \`services\`, \`offline\`, \`signals\`,
+  \`settings\` and a few more (under "More", and in the full guide). **A key the type doesn't know is refused**: no
+  \`description\`, \`version\`, \`permissions\` or \`icon\`.
 
 ## The code (\`body\`)
 
-- Import only from \`"react"\` and \`"parachute"\` (the app's kit). No npm packages, no other files, no \`fetch\`, no
-  \`localStorage\`: the frame has no network and no storage of its own.
+- Import from \`"react"\` and \`"parachute"\` (the app's kit), plus \`"yaml"\` (level 16), your own \`./name\` files
+  (level 13), or a vault \`"component:<slug>"\`. No other npm packages, no \`fetch\`, no \`localStorage\`: the frame has
+  no network and no storage of its own.
 - Start with \`ready()\`, then read: \`vault.queryRecords({ pathPrefix: "Tasks/", includeFields: true })\` gives
-  \`[{ id, path, updatedAt, tags, fields }]\`, 50 a page (\`offset\` for more; \`includeBody: true\` for the text).
-  \`vault.getRecord(idOrPath)\` gives one, with its body.
+  \`[{ id, path, updatedAt, tags, fields }]\`, 50 a page by default (and with \`includeBody: true\` or \`includeLinks\`),
+  or up to 500 for field/path listings (\`limit: 500\`; \`offset\` for more). \`vault.getRecord(idOrPath)\` gives one,
+  with its body.
 - Write with \`vault.createRecord({ path, body, types?, tags?, fields? })\` and
-  \`vault.updateRecord(id, { if_updated_at: record.updatedAt, fields?, body? })\`. \`if_updated_at\` is required. A
-  rejection with \`status: 409\` means it changed elsewhere: read again.
+  \`vault.updateRecord(id, { if_updated_at: record.updatedAt, if_body_rev?, fields?, body? })\`. \`if_updated_at\` is
+  required (pass \`if_body_rev\` when replacing a body you read). A rejection with \`status: 409\` means it changed
+  elsewhere: read again.
 - A record the applet adds gets its type from \`opens\` (under "More"), not from the write: \`types\` or \`tags\`
   that \`opens\` doesn't name for that folder are refused (\`status: 403\`), so leave them out or name them there.
 - A record's name is the last part of its \`path\`; there is no \`title\`.
@@ -357,27 +365,28 @@ and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS i
 | \`toast(text, { error? })\` | a short word after an action |
 | \`when.short(t)\`, \`when.day(t)\`, \`when.full(t)\` | every date and time. Never format one yourself |
 
-These are the ones most applets need. Every part (\`Drawer\`, \`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`
-and the rest), with its props: ${links.parts}. A part or prop that isn't there doesn't exist; don't guess.
+These are the ones most applets need. Every part (\`Drawer\`, \`Fields\`, \`Table\`, \`Days\`, \`Search\`, \`Write\`, \`Note\`,
+\`Attachments\`, \`Gallery\`, \`Player\`, \`useSettings\` and the rest), with its props: ${links.parts}. A part or prop
+that isn't there doesn't exist; don't guess.
 
 ## Your own parts, and big applets
 
-- **A part of your own, used in one applet:** a small component in the same file, on the theme's variables (below).
-- **The same part in a second applet:** make it a component, a record of its own, of type \`parachute/component\`
-  (\`fields: { contract: 1, slug, name, glyph? }\`, its code in \`body\`, extension \`tsx\`), in the same vault as
-  the applets that use it. An applet imports it by its slug, as it imports a part: \`import SeedOrder from
-  "component:seed-order"\`. The app shows the person their own components on its Parts page, each with that line. A
-  component imports no other component.
-- **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Applets/Reading\`); its files
-  sit beside it, each a record in the folder named after it, with no tags (\`Applets/Reading/shelf\`, extension \`tsx\`;
-  \`Applets/Reading/styles\`, extension \`css\`), and nothing else is kept in the folder. The main record imports them by path: \`import { Shelf } from
-  "./shelf"\`, \`import "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level
-  deep, 24 files at most; a file imports \`react\`, \`parachute\` and the
-  other files, never a component. Give the record \`"needs": 13\`. A change to any file is a change to the applet: the
-  card asks again, and lists the files. It opens in the Parachute app and, once approved, in an AI's chat as one
-  record does (the MCP App view carries its files).
+- **A part of your own, used in one applet:** a small component in the same file, on the theme tokens (below).
+- **The same part in a second applet:** make it a component, a record of its own at \`Parachute/Components/<Name>\`, of
+  type \`parachute/component\` (\`fields: { contract: 1, slug, name, glyph? }\`, its code in \`body\`, extension \`tsx\`),
+  in the same vault as the applets that use it. An applet imports it by its slug, as it imports a part:
+  \`import SeedOrder from "component:seed-order"\`. The app shows the person their own components on its Parts page, each
+  with that line. A component imports no other component.
+- **A big applet (a few hundred lines and up):** a folder. Its main record is the applet (\`Parachute/Applets/Reading\`);
+  its files sit beside it, each a record in the folder named after it, with no types or tags
+  (\`Parachute/Applets/Reading/shelf\`, extension \`tsx\`; \`Parachute/Applets/Reading/styles\`, extension \`css\`), and
+  nothing else is kept in the folder. The main record imports them by path: \`import { Shelf } from "./shelf"\`, \`import
+  "./styles.css"\`. A name is lower-case letters, digits and dashes (40 at most), one level deep, 24 files at most; a
+  file imports \`react\`, \`parachute\` and the other files, never a component. Give the record \`"needs": 13\`. A change
+  to any file is a change to the applet: the card asks again, and lists the files. It opens in the Parachute app and,
+  once approved, in an AI's chat as one record does (the MCP App view carries its files).
 - **A part many people's applets need** goes into the kit itself, by the app's own steps ("Adding a part" in the app's
-  [COMPONENTS.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/COMPONENTS.md#adding-a-part)). Say so to the person rather than drawing it by hand in every applet.
+  [PARTS.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/PARTS.md#adding-a-part)). Say so to the person rather than drawing it by hand in every applet.
 
 ${appletLook(links)}
 ## A whole one
@@ -426,8 +435,9 @@ Leave alone what isn't yours to change: the person's approvals (\`Parachute/Appr
 - \`opens: [{ "type": "task", "path": "Tasks/" }]\`: records the applet adds in that folder get that type, and
   one tapped elsewhere in the app opens in this applet. The card says both.
 - Asks of the app (\`app\`: \`open\`, \`links\`, \`save\`, \`attach\`, \`storage\`), several screens, search,
-  voice notes, saved state and every part of the kit are in the app's own guide:
-  https://github.com/ParachuteComputer/parachute/blob/main/docs/WRITE-AN-APPLET.md
+  voice notes, saved state, offline folders and every part of the kit are in the app's own guide
+  ([WRITE-AN-APPLET.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/WRITE-AN-APPLET.md)) and parts
+  reference ([PARTS.md](https://github.com/ParachuteComputer/parachute/blob/next/docs/PARTS.md)).
 `;
 }
 
@@ -566,7 +576,7 @@ export default function Runs() {
 `;
 
 export const PROJECTS_EXAMPLE = {
-  "path": "Applets/Projects",
+  "path": "Parachute/Applets/Projects",
   "extension": "tsx",
   "types": [
     "parachute/applet"
@@ -597,7 +607,7 @@ export const PROJECTS_EXAMPLE = {
 } as const;
 
 export const RUNS_EXAMPLE = {
-  "path": "Applets/Runs",
+  "path": "Parachute/Applets/Runs",
   "extension": "tsx",
   "types": [
     "parachute/applet"
