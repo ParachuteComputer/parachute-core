@@ -5,19 +5,21 @@
  * imports a package the frame doesn't give (`lucide-react`, `lodash`), it takes a part `"parachute"` hasn't got
  * (`Modal`, `Spinner`), a top-level name shadows an import, or its CSS uses what an older phone's WebView can't read.
  *
- * The rules are the app's (ParachuteComputer/parachute src/applet/check.ts, code.ts, imports.ts, kits/modules.ts,
+ * The rules are the app's (ParachuteComputer/parachute src/applet/check.ts, code.ts, imports.ts, kits/partLevel.ts,
  * applets/parachute.d.ts), copied at {@link APPLET_KIT_FROM}: the same compiler (sucrase 3.35.1, the same transforms),
- * the same reading of `require(...)`, the same import list. Findings are advice for a write, never a refusal: the app
- * owns the rules, and a newer app may take what this file doesn't know (applet-record.ts says the same of the
- * manifest).
+ * the same reading of `require(...)`, the same import list, with kit parts imported directly from
+ * {@link APPLET_PART_NAMES} (generated from docs/PARTS.md and src/applet/kits/partLevel.ts). Findings are advice for a
+ * write, never a refusal: the app owns the rules, and a newer app may take what this file doesn't know
+ * (applet-record.ts says the same of the manifest).
  *
  * Pure: no store, no file system, no network, and no `bun:` or `node:` import, so a Worker (Cloud's vault Durable
  * Object) bundles it as it is. sucrase is plain JavaScript.
  */
 import { transform } from "sucrase";
+import { APPLET_PART_NAMES } from "./applet-parts.generated.js";
 
 /** The app commit the rules and names below were copied from (ParachuteComputer/parachute, branch next). */
-export const APPLET_KIT_FROM = "77aa36c47ed4c2166408c98937cff9a087a40889";
+export const APPLET_KIT_FROM = "74e4e7498fe27f37f2f21371f61e47b1419bc5e8";
 
 /** What a TSX/JSX applet may import (app src/applet/code.ts PROVIDED_IMPORTS). */
 export const PROVIDED_IMPORTS = ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "parachute", "yaml"] as const;
@@ -33,18 +35,15 @@ const PLAIN_FILE = /^\.\/[a-z0-9][a-z0-9-]{0,39}(?:\.css)?$/;
 const MAX_FILES = 24;
 
 /**
- * Every name `import { … } from "parachute"` may take: the parts (app src/applet/kits/modules.ts PART_LEVEL), the
- * kit's calls (src/applet/kits/frameKit.ts, the `uni` object and what joins it), and the names the app's own
+ * Every name `import { … } from "parachute"` may take: the parts (synced into {@link APPLET_PART_NAMES} from
+ * ParachuteComputer/parachute docs/PARTS.md and src/applet/kits/partLevel.ts), the kit's calls
+ * (src/applet/kits/frameKit.ts, the `uni` object and what joins it), and the names the app's own
  * `applets/parachute.d.ts` declares, types included (`import { Queued } from "parachute"` without `type` is valid
  * TypeScript: the compiler drops it).
  */
 export const PARACHUTE_EXPORTS: ReadonlySet<string> = new Set([
-  // parts
-  "Attach", "Attachment", "Attachments", "Button", "Card", "Choice", "Days", "Drawer", "Empty", "Field", "Fields",
-  "Figure", "Gallery", "Link", "Linked", "List", "Loading", "Meter", "Note", "Page", "Pages", "Player", "Problem",
-  "Record", "Row", "Said", "Search", "Table", "Tabs", "Tag", "Write",
-  "link", "settings", "still", "toast", "useAttachments", "useQueued", "useSaved", "useSettings", "useTheme",
-  "useTranscripts", "voiceNote", "when",
+  // parts (generated from docs/PARTS.md + src/applet/kits/partLevel.ts)
+  ...APPLET_PART_NAMES,
   // the kit's calls
   "app", "audio", "call", "contract", "frameFetch", "jobs", "launch", "onBack", "onFresh", "onLaunch", "onOpen",
   "onProps", "onQueued", "onReach", "onShown", "props", "reach", "ready", "saved", "services", "shown", "signal",

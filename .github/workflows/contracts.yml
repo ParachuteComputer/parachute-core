@@ -72,6 +72,9 @@ jobs:
         run: bun scripts/check-dependency-tree.ts . packages/vault/bun.lock packages/hub/bun.lock
       - name: the agent-facing docs (AGENTS.md, CLAUDE.md, PROCESS.md) name only paths that exist
         run: bun scripts/check-doc-paths.ts
+      # core's copy against itself (names, catalogue, checker); against the app's next: applet-parts-drift.yml
+      - name: the synced applet parts catalogue and the code checker's parachute exports agree
+        run: bun scripts/sync-applet-parts.ts --self-check
       - name: typecheck (cli, vault, hub)
         run: |
           bun run --cwd packages/cli typecheck

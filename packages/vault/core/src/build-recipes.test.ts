@@ -2,7 +2,7 @@
 // every part, the rule for each thing people ask for, and whole applets to copy from, on both channels (the skill and
 // the `docs` tool), and the three texts agree with each other.
 import { describe, expect, test } from "bun:test";
-import { APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
+import { APPLET_PART_NAMES, APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
 import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, DOCS_APPLET_LINKS } from "./build-recipes.ts";
 import { BUILTINS, validateBuiltinRecord } from "./builtin-types.ts";
 import { OFFLINE_PAGES } from "./docs-tool.ts";
@@ -65,12 +65,31 @@ describe("the applet recipe's parts and examples", () => {
     for (const fence of ["```tsx", "```json\ncreate-record"]) expect(APPLET_RECIPE.indexOf(fence), fence).toBeGreaterThan(APPLET_RECIPE.indexOf("## A whole one"));
   });
 
+  test("the recipe matches docs/WRITE-AN-APPLET.md: Parachute/Applets paths, vocabulary, PARTS.md links and check-applet", () => {
+    expect(APPLET_RECIPE).not.toContain("COMPONENTS.md");
+    expect(APPLET_RECIPE).not.toContain("`Applets/<Name>`");
+    expect(APPLET_RECIPE).not.toContain("MailBody");
+    expect(APPLET_RECIPE).toContain("`Parachute/Applets/<Name>`");
+    expect(APPLET_RECIPE).toContain("`Parachute/Components/<Name>`");
+    expect(APPLET_RECIPE).toContain("docs/PARTS.md#adding-a-part");
+    expect(APPLET_RECIPE).toContain("docs/WRITE-AN-APPLET.md");
+    expect(APPLET_RECIPE).toContain("check-applet");
+    expect(APPLET_RECIPE).toMatch(/\*\*theme\*\*[\s\S]*\*\*parts\*\*[\s\S]*\*\*components\*\*[\s\S]*\*\*applets\*\*[\s\S]*\*\*bundles\*\*/);
+    expect(APPLET_RECIPE).toMatch(/`fields` merge at any depth/);
+    for (const e of APPLET_EXAMPLES_LIST) {
+      expect(e.record.path, e.title).toStartWith("Parachute/Applets/");
+    }
+  });
+
   test("the catalogue is the app's, copied: every part with when to use it, and how a part is added", () => {
     expect(APPLET_PARTS_FROM).toMatch(/^[0-9a-f]{40}$/);
+    expect(APPLET_PART_NAMES.length).toBeGreaterThanOrEqual(43);
     expect(APPLET_PARTS).toContain("## Find a part");
     // what is for the app's own maintainers stays in the app
     expect(APPLET_PARTS).not.toContain("## Adding a part");
-    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "when", "useSaved"]) {
+    // removed parts stay out, current media/settings/offline parts are in
+    expect(APPLET_PARTS).not.toContain("### MailBody\n");
+    for (const part of ["Page", "List", "Card", "Table", "Fields", "Days", "Field", "Write", "Search", "Button", "toast", "Empty", "Loading", "Problem", "Drawer", "Tabs", "Note", "Attachments", "Attachment", "Gallery", "Player", "Attach", "useAttachments", "when", "useSaved", "useSettings", "useQueued", "settings"]) {
       const at = APPLET_PARTS.indexOf(`### ${part}\n`);
       expect(at, part).toBeGreaterThan(0);
       expect(APPLET_PARTS.slice(at, at + 1500), part).toContain("**When.**");

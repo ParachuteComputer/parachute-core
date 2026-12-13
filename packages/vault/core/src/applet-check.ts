@@ -57,7 +57,7 @@ export function parseAppletCheckRequest(raw: unknown): AppletCheckRequest {
   const hasBody = p.body !== undefined && p.body !== null;
   if (hasId && hasBody) throw new AppletCheckInputError("Pass `id` (a record in the vault) or `body` (code not yet written), not both.", "id", "check-applet {id} or {body, extension, fields}");
   if (hasId) {
-    if (typeof p.id !== "string" || !p.id.trim()) throw new AppletCheckInputError("`id` is a record's id or path", "id", 'id: "Applets/Board"');
+    if (typeof p.id !== "string" || !p.id.trim()) throw new AppletCheckInputError("`id` is a record's id or path", "id", 'id: "Parachute/Applets/Board"');
     for (const k of ["extension", "fields", "path", "types", "tags"]) {
       if (p[k] !== undefined) throw new AppletCheckInputError(`\`${k}\` goes with \`body\`: a check by \`id\` reads the record as it is`, k, "check-applet {id}");
     }
@@ -67,7 +67,7 @@ export function parseAppletCheckRequest(raw: unknown): AppletCheckRequest {
   if (typeof p.body !== "string") throw new AppletCheckInputError("`body` is the applet's code, a string", "body", "send the code as it is written");
   if (p.extension !== undefined && typeof p.extension !== "string") throw new AppletCheckInputError('`extension` is "tsx", "jsx" or "html"', "extension", 'extension: "tsx"');
   if (p.fields !== undefined && !plain(p.fields)) throw new AppletCheckInputError("`fields` is the manifest, an object", "fields", '{contract: 2, slug: "board", name: "Board"}');
-  if (p.path !== undefined && typeof p.path !== "string") throw new AppletCheckInputError("`path` is a string", "path", 'path: "Applets/Board"');
+  if (p.path !== undefined && typeof p.path !== "string") throw new AppletCheckInputError("`path` is a string", "path", 'path: "Parachute/Applets/Board"');
   return {
     kind: "body",
     body: p.body,
