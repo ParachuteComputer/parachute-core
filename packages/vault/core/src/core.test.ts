@@ -2642,7 +2642,9 @@ describe("MCP tools", async () => {
     expect(names).toContain("migrate-field");
     // promote-tag (schema 34, T-643 §2.2): manage-types {action: "promote"}; folded like migrate-field.
     expect(names).toContain("promote-tag");
-    expect(tools).toHaveLength(16);
+    // check-applet (T-721): an applet checked as the app would run it.
+    expect(names).toContain("check-applet");
+    expect(tools).toHaveLength(17);
   });
 
   it("create-note tool works", async () => {

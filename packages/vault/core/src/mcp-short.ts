@@ -262,6 +262,12 @@ Rarer filters (has_links, order_by, expand_links, created_by, …) are accepted 
     ),
   },
 
+  // T-721. Kept short: the writer's list was near its 4,000 tokens. `path`, `types`, `tags` are taken, not listed.
+  "check-applet": {
+    description: "Check an applet as the Parachute app runs it; writes nothing. Before writing: `body`, `extension`, `fields`. After: `id`. Returns {ok, errors, warnings, imports}.",
+    inputSchema: obj({ id: str(), body: str(), extension: str(), fields: { type: "object" } }),
+  },
+
   doctor: {
     description: `Read-only check of types, tags and fields (dangling parents, cycles, a field holding two data types, a field that names records but isn't a reference, names one letter apart). Returns findings, each with a remedy; fixes nothing.`,
     inputSchema: obj({ deep: bool("Also check history") }),
@@ -383,6 +389,7 @@ export const REFUSES_UNKNOWN_PARAMS: ReadonlySet<string> = new Set([
   "add-attachment",
   "manage-keys",
   "update-vault",
+  "check-applet",
 ]);
 
 /**
@@ -519,7 +526,7 @@ export function aliasDescription(tool: string): string {
 
 /** The order tools/list sends: the eleven (record tools first, T-407), then any old name still listed, note-named first. */
 export const TOOL_ORDER = [
-  "query-records", "create-record", "update-record", "delete-record", "list-types", "vault-info", "docs", "doctor",
+  "query-records", "create-record", "update-record", "delete-record", "list-types", "check-applet", "vault-info", "docs", "doctor",
   "read-attachment", "add-attachment", "attachment-url", "manage-types", "update-vault", "manage-keys",
   "query-notes", "create-note", "update-note", "delete-note", "list-tags",
   ...Object.keys(TOOL_ALIASES),

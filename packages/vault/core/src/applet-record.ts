@@ -20,6 +20,7 @@
 import type { QueryWarning } from "./query-warnings.ts";
 import { normalizePath } from "./paths.js";
 import { opensOf } from "./applet-opens.js";
+import { checkAppletCode, type AppletCodeFile } from "./applet-code-check.js";
 
 export const APPLET_TAG = "parachute/applet";
 const isAppletTagName = (t: string): boolean => t === APPLET_TAG;
@@ -489,11 +490,65 @@ export function appletAccessShapeProblem(tags: unknown, metadata: unknown): stri
   return Array.isArray(access) && access.every(entry) ? null : "`access` is a list of `{vault, allow}`, each of `allow` a `{path, verbs}`";
 }
 
+/**
+ * What the app's compiler and frame would say of an applet's code (T-721, applet-code-check.ts): `errors` keep it
+ * from running (a syntax error, no default export, an import or a `"parachute"` part no applet has), `warnings` are
+ * what runs but not right (a name shadowing an import, CSS an older WebView drops, oversized code). Empty when it isn't
+ * an applet, or {@link appletProblems} already names its extension or body (not code, empty, escaped twice).
+ * `files`: the records beside it in its folder, when known.
+ */
+export function appletCodeFindings(r: AppletRecordLike, files?: readonly AppletCodeFile[]): { errors: string[]; warnings: string[]; imports: string[] } {
+  const none = { errors: [], warnings: [], imports: [] };
+  if (!(r.tags ?? []).some(isAppletTagName)) return none;
+  const ext = r.extension ?? "md";
+  const body = r.content ?? "";
+  if (!CODE_EXTENSIONS.includes(ext) || !body.trim() || (ext !== "html" && doubleEscaped(body))) return none;
+  const { errors, warnings, imports } = checkAppletCode({ body, extension: ext, ...(files ? { files } : {}) });
+  return { errors, warnings, imports };
+}
+
+/** An applet record checked whole, as `check-applet` and `POST /api/applets/check` answer (T-721). */
+export interface AppletCheckResult {
+  /** No errors: the app would run it. */
+  ok: boolean;
+  /** What keeps the app from running it: the manifest's problems ({@link appletProblems}) and the code's errors. */
+  errors: string[];
+  /** What runs, but not right: {@link appletAdvice} and the code's warnings. */
+  warnings: string[];
+  /** Every module the compiled code requires (TSX/JSX). */
+  imports: string[];
+  /** The body's size in UTF-8 bytes. */
+  bytes: number;
+}
+
+/**
+ * Check an applet record as the app would run it: its manifest (when `manifest` is true; a dry run of code alone
+ * leaves it out) and its code. A record that isn't tagged `parachute/applet` is checked as one: the caller asked.
+ */
+export function checkAppletRecord(r: AppletRecordLike, opts: { manifest?: boolean; files?: readonly AppletCodeFile[] } = {}): AppletCheckResult {
+  const tags = (r.tags ?? []).some(isAppletTagName) ? [...(r.tags ?? [])] : [...(r.tags ?? []), APPLET_TAG];
+  const rec: AppletRecordLike = { ...r, tags };
+  const all = appletProblems(rec);
+  // without the manifest: only what is said of the record's code (its extension, its body)
+  const problems = opts.manifest === false ? all.filter((p) => p.startsWith("`extension`") || p.startsWith("the body")) : all;
+  const code = appletCodeFindings(rec, opts.files);
+  const errors = [...problems, ...code.errors];
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings: [...appletAdvice(rec), ...code.warnings],
+    imports: code.imports,
+    bytes: new TextEncoder().encode(r.content ?? "").byteLength,
+  };
+}
+
 /** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it or
- *  running it whole ({@link appletAdvice}). */
+ *  running it whole ({@link appletAdvice}). Its code is checked too ({@link appletCodeFindings}): what keeps it from
+ *  running joins the problems, what runs wrong the advice. A warning, never a refusal. */
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
-  const problems = appletProblems(r);
-  const advice = appletAdvice(r);
+  const code = appletCodeFindings(r);
+  const problems = [...appletProblems(r), ...code.errors];
+  const advice = [...appletAdvice(r), ...code.warnings];
   if (!problems.length && !advice.length) return null;
   const all = [...problems, ...advice];
   const lead = problems.length

@@ -2341,6 +2341,85 @@ describe("scope enforcement on /api/*", () => {
     expect(body.violating_notes).toBe(1);
   });
 
+  // ----- T-721: POST /api/applets/check, and applet findings on REST writes ---------
+
+  const APPLET_OK = 'import { Page, List } from "parachute";\nimport { Shelf } from "./shelf";\nexport default function Board() { return <Page title="Board"><List rows={[]} /><Shelf /></Page>; }\n';
+  const APPLET_MANIFEST = { contract: 2, slug: "board", name: "Board" };
+  const postJson = (token: string, path: string, body: unknown, method = "POST") =>
+    route(new Request(`http://localhost:1940${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), path);
+
+  test("POST /api/applets/check is read-only: a read token checks a dry run, and nothing is written", async () => {
+    createVault("journal");
+    const store = getVaultStore("journal");
+    const readToken = await mintToken("journal", { permission: "read", scopes: ["vault:read"] });
+    const path = "/vault/journal/api/applets/check";
+    const before = store.db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number };
+
+    const ok = await postJson(readToken, path, { body: APPLET_OK, extension: "tsx", fields: APPLET_MANIFEST });
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { ok: boolean; errors: string[]; warnings: string[]; imports: string[]; bytes: number };
+    expect(okBody).toEqual({ ok: true, errors: [], warnings: [], imports: ["react/jsx-runtime", "parachute", "./shelf"], bytes: APPLET_OK.length });
+
+    const broken = await postJson(readToken, path, { body: 'import { Modal } from "parachute";\nimport { Plus } from "lucide-react";\nexport function A() { return <Modal><Plus /> }' });
+    expect(broken.status).toBe(200);
+    const b = (await broken.json()) as { ok: boolean; errors: string[] };
+    expect(b.ok).toBe(false);
+    expect(b.errors.join(" | ")).toMatch(/doesn't compile: .* at line 3, column \d+/);
+    expect(b.errors.join(" | ")).toMatch(/takes "Modal" from "parachute".*use `Drawer`/);
+
+    const refused = await postJson(readToken, path, { id: "x", body: "y" });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error_type: string }).error_type).toBe("invalid_request");
+    const unknown = await postJson(readToken, path, { code: "x" });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { field: string }).field).toBe("code");
+    expect((store.db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number }).n).toBe(before.n);
+  });
+
+  test("POST /api/applets/check {id} reads the record and its own files; a tag-scoped key sees only its own", async () => {
+    createVault("journal");
+    const store = getVaultStore("journal");
+    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST });
+    const admin = await createAdminToken("journal");
+    const path = "/vault/journal/api/applets/check";
+
+    const missing = (await (await postJson(admin, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(missing.ok).toBe(false);
+    expect(missing.errors).toEqual(['it imports "./shelf", and there is no record "shelf" in its folder']);
+
+    await store.createNote('import { Modal } from "parachute";\nexport function Shelf() { return <Modal />; }', { path: "Applets/Board/shelf", extension: "tsx", tags: ["work"] });
+    const withFile = (await (await postJson(admin, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(withFile.errors).toEqual([expect.stringMatching(/^file "shelf" takes "Modal"/)]);
+
+    const notFound = await postJson(admin, path, { id: "Applets/Nothing" });
+    expect(notFound.status).toBe(404);
+    const scoped = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["home"] });
+    const hidden = await postJson(scoped, path, { id: "Applets/Board" });
+    expect(hidden.status).toBe(404);
+  });
+
+  test("POST and PATCH /api/notes on an applet carry the code's findings as a warning; the write lands", async () => {
+    createVault("journal");
+    const admin = await createAdminToken("journal");
+    const notes = "/vault/journal/api/notes";
+    const created = await postJson(admin, notes, { path: "Applets/Bad", extension: "tsx", tags: ["parachute/applet"], metadata: { ...APPLET_MANIFEST, slug: "bad" }, content: 'import _ from "lodash";\nexport default () => _.noop();' });
+    expect(created.status).toBe(201);
+    const c = (await created.json()) as { id: string; warnings?: { code: string; problems: string[] }[] };
+    const w = c.warnings?.find((x) => x.code === "applet_manifest");
+    expect(w?.problems.join(" | ")).toMatch(/imports "lodash", which no applet has.*write the few lines/);
+
+    const patched = await postJson(admin, `${notes}/${c.id}`, { content: 'export function A() { return null; }', force: true }, "PATCH");
+    expect(patched.status).toBe(200);
+    const p = (await patched.json()) as { warnings?: { code: string; problems: string[] }[] };
+    expect(p.warnings?.find((x) => x.code === "applet_manifest")?.problems).toEqual([expect.stringMatching(/has no default export/)]);
+
+    const fixed = await postJson(admin, `${notes}/${c.id}`, { content: "export default function A() { return null; }", force: true }, "PATCH");
+    expect(((await fixed.json()) as { warnings?: unknown[] }).warnings).toBeUndefined();
+    // a note that isn't an applet is untouched by the check
+    const plain = await postJson(admin, notes, { path: "Notes/a", content: 'import _ from "lodash";' });
+    expect(((await plain.json()) as { warnings?: unknown[] }).warnings).toBeUndefined();
+  });
+
   test("PUT /api/types/:name with replace_fields drops omitted fields (no merge resurrection)", async () => {
     createVault("journal");
     const store = getVaultStore("journal");

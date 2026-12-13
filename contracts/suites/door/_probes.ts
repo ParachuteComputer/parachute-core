@@ -29,6 +29,7 @@ export const PROBE_IDS = [
   "account-manage-types",
   "add-attachment",
   "app-links-no-web-app",
+  "applets-check",
   "export-key",
   "oauth-approval",
   "share-a-vault",
@@ -208,6 +209,21 @@ async function revokeProbeKey(d: Door, accountBearer: string, name: string): Pro
 
 export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | boolean> = {
   /** An admin's `tools/list` at the vault names `add-attachment`. */
+  /** `POST /api/applets/check` (T-721) answers a dry run: the REST twin of the MCP tool `check-applet`. */
+  "applets-check": async (ctx) => {
+    const adminToken = await ctx.vaultAdminToken();
+    if (!adminToken) return false;
+    const r = await safeFetch(`${ctx.door.vaultOrigin}/vault/${enc(ctx.door.vault)}/api/applets/check`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ body: "export default function A() { return null; }\n", extension: "tsx" }),
+    });
+    const j: any = await r.json().catch(() => null);
+    if (r.status === 200 && j && typeof j.ok === "boolean" && Array.isArray(j.errors)) return true;
+    refusedOrThrow("POST /api/applets/check", r.status);
+    return false;
+  },
+
   "add-attachment": async (ctx) => {
     const adminToken = await ctx.vaultAdminToken();
     if (!adminToken) return false;

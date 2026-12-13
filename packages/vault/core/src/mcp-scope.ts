@@ -80,6 +80,8 @@ export const TAG_SCOPE: Readonly<Record<string, TagScopeRule>> = {
   "request-attachment-download": "seam",
   "add-attachment": "seam",
   "read-attachment": "seam",
+  // T-721: a dry run reads nothing; a check by id resolves the record and its files through resolveVisibility.
+  "check-applet": "seam",
   "manage-token": "door",
   "docs": "no-vault-data",
   // The vault's description is the whole vault's (the door's own override refuses it too).

@@ -3,5 +3,8 @@
   "version": "0.1.0",
   "description": "Parachute Vault core — schema, store, graph operations, MCP tools",
   "type": "module",
-  "private": true
+  "private": true,
+  "dependencies": {
+    "sucrase": "3.35.1"
+  }
 }
