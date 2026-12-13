@@ -19,6 +19,14 @@ parachute backup schedule 04:30       daily at 04:30
 exits 1 for one) and says `degraded` when the backups are otherwise fine, with a `WARNING` line naming each one and the
 `parachute restore` that brings it back.
 
+A vault whose `vault.db` SQLite can't read (damaged: its header overwritten, a bad page) doesn't stop the backup.
+The run copies `hub.db`, every other vault and the home's settings, leaves that vault out, names it in
+`vaults_damaged` (in the snapshot's manifest and `last-backup.json`), removes no file from `files/`, and keeps the
+earlier snapshots holding a good copy of it, as for a missing one. `backup now` warns, and `backup status` says
+`degraded` and exits 1, naming the vault and the `parachute restore` that brings it back. Copy the damaged vault's
+folder somewhere safe before `parachute vault rm` (the backup has no copy of it). A damaged `hub.db`, or every vault
+damaged, still fails the run.
+
 `parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,
 `GET /vault/<name>/api/health` (and the root `GET /health` with an admin key) answers `backup: { status, last_at }`.
 A reader's token and the unauthenticated `/health` get nothing about backups, and no answer ever shows a path.
@@ -76,12 +84,12 @@ the home's own disk.
   extra run in a day doesn't push older days out, plus the newest complete snapshot (see Unreadable). A file in `files/` is removed only
   when no remaining snapshot and no live vault names it. If any snapshot's manifest can't be read, no file is removed.
 - **A vault lost or emptied is never pruned away.** Each manifest records every vault's record count, and the vaults
-  whose `vault.db` was missing (`vaults_missing`). When the newest snapshot has lost a vault an earlier one holds,
+  whose `vault.db` was missing (`vaults_missing`) or damaged (`vaults_damaged`). When the newest snapshot has lost a vault an earlier one holds,
   retention keeps two earlier snapshots for it, even ones the rules above would remove (the same day's included): the
   newest holding more of its records than the newest snapshot does (the latest work) and the one holding most of them
   (a vault lost over several backups). It goes by record counts: a copy with no more records than the newest, even
   different ones, isn't held; a newer copy whose count can't be read is held too. Lost means: its `vault.db` is
-  missing, or its copy in the newest snapshot had no count it could read; it holds sharply fewer records
+  missing or damaged, or its copy in the newest snapshot had no count it could read; it holds sharply fewer records
   (none, or half or fewer having lost at least 5); or it is gone from the home entirely (its folder deleted, or `vault/data` unreadable). The last looks the same as a
   vault removed or renamed on purpose, so it is kept for 30 days from the first backup that found it gone (that
   snapshot, and the last one listing the vault, are kept too, so the 30 days don't slide), then lets go. A

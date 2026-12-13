@@ -6,6 +6,13 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: one damaged vault no longer stops the backup; transcription says "off"; attachments keep their name (T-700 hardening; no schema change) [#PR]
+
+- **A damaged `vault.db` no longer stops `parachute backup` for every other vault.** The run leaves the vault SQLite
+  can't read out, names it in `vaults_damaged`, keeps the earlier snapshots holding a good copy of it, removes no file
+  from `files/`, and backs up `hub.db`, the other vaults and the settings. `backup status` says `degraded` and exits 1.
+  A damaged `hub.db`, or every vault damaged, still fails the run.
+
 ## Unreleased: a link survives the exit whatever its record's first line says (T-700 round 4; no schema change) [#PR]
 
 - **A typed link to a record whose first line holds `]` survives export and import.** The export names a link

@@ -818,12 +818,12 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
   if (registered) say(`  It isn't in services.json yet (${registered}); the next start of Parachute registers it.`);
   // R4-P2-01: the way back to the vault's own name, when the copy is to replace it (a lost or damaged vault). Before
   // `vault rm` deletes the old folder, what it still holds (files added since the snapshot, its settings) is kept: by a
-  // backup, or, when SQLite refuses its vault.db (a backup stops on it), by a copy beside the home; a bad page the
+  // backup, or, when SQLite refuses its vault.db (a backup leaves it out as damaged), by a copy beside the home; a bad page the
   // cheap check can't see is named as the fallback. With no vault of that name left, the rename alone.
   const reclaim = reclaimSteps(home, vault, name);
   const live = reclaim.length > 1;
   say(`  To ${live ? `replace ${vault} with it and ` : ""}give it the name ${vault}: ${reclaim.map((c) => `\`${c}\``).join(", then ")}.`);
-  if (live && reclaim[0] === "parachute backup now") say(`  If the backup stops on ${vault}'s damaged database, copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
+  if (live && reclaim[0] === "parachute backup now") say(`  If the backup says ${vault}'s vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`${copyAside(home, vault)}\`.`);
   if (live) say(`  Keys and app connections made for ${vault} stop working when it is removed; issue new ones for it after the rename.`);
   return { restored: true, snapshot: snap.name, vault, as: name, path: final, attachments_backed_up: snap.v2, attachments: got, reclaim };
 }
@@ -839,7 +839,7 @@ function reclaimSteps(home: string, vault: string, name: string): string[] {
   return [keep, `parachute vault rm ${vault} --yes`, rename];
 }
 
-/** Copy a damaged vault's folder beside the home, where a backup (which can't read it) would have kept it. */
+/** Copy a damaged vault's folder beside the home, which a backup can't copy (it leaves a damaged vault.db out). */
 const copyAside = (home: string, vault: string) =>
   `cp -a ${shellWord(join(home, "vault", "data", vault))} ${shellWord(join(dirname(home), `${vault}-damaged-${stamp()}`))}`;
 

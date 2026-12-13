@@ -26,14 +26,14 @@ function fakeProvider(available: boolean, name = "fake"): TranscriptionProvider 
 describe("resolveTranscriptionCapability", () => {
   test("enabled:true + provider name + long_audio + diarize when the provider is available", async () => {
     const cap = await resolveTranscriptionCapability(fakeProvider(true, "http"));
-    expect(cap).toEqual({ enabled: true, provider: "http", long_audio: true, diarize: true });
+    expect(cap).toEqual({ enabled: true, state: "ready", provider: "http", long_audio: true, diarize: true });
     const shortOnly = await resolveTranscriptionCapability(fakeProvider(true, "custom"));
-    expect(shortOnly).toEqual({ enabled: true, provider: "custom", long_audio: false, diarize: false });
+    expect(shortOnly).toEqual({ enabled: true, state: "ready", provider: "custom", long_audio: false, diarize: false });
   });
 
   test("enabled:false + no provider name when the provider is unavailable", async () => {
     const cap = await resolveTranscriptionCapability(fakeProvider(false));
-    expect(cap).toEqual({ enabled: false });
+    expect(cap).toEqual({ enabled: false, state: "unavailable" });
     expect(cap.provider).toBeUndefined();
     expect(cap.long_audio).toBeUndefined();
     expect(cap.diarize).toBeUndefined();
@@ -42,16 +42,17 @@ describe("resolveTranscriptionCapability", () => {
   test("no provider configured (http with no URL) resolves to disabled, no throw", async () => {
     const cap = await resolveTranscriptionCapability(new HttpTranscriptionProvider({ url: undefined }));
     expect(cap.enabled).toBe(false);
+    expect(cap.state).toBe("unavailable");
     expect(cap.provider).toBeUndefined();
   });
 
   test("a configured http provider resolves to enabled: http with long_audio: true and diarize reflecting httpExtensions", async () => {
     const cap = await resolveTranscriptionCapability(new HttpTranscriptionProvider({ url: "http://asr.test" }));
-    expect(cap).toEqual({ enabled: true, provider: "http", long_audio: true, diarize: true });
+    expect(cap).toEqual({ enabled: true, state: "ready", provider: "http", long_audio: true, diarize: true });
     const strictCap = await resolveTranscriptionCapability(
       new HttpTranscriptionProvider({ url: "http://asr.test", httpExtensions: false }),
     );
-    expect(strictCap).toEqual({ enabled: true, provider: "http", long_audio: true, diarize: false });
+    expect(strictCap).toEqual({ enabled: true, state: "ready", provider: "http", long_audio: true, diarize: false });
   });
 
   test("never omits minutes_remaining as an unmetered self-host concern", async () => {
@@ -68,7 +69,7 @@ describe("resolveTranscriptionCapability", () => {
       whichImpl: () => "/usr/bin/ffmpeg",
     });
     const cap = await resolveTranscriptionCapability(p);
-    expect(cap).toEqual({ enabled: true, provider: "local", long_audio: true, diarize: false });
+    expect(cap).toEqual({ enabled: true, state: "ready", provider: "local", long_audio: true, diarize: false });
   });
 
   test("a whisper-cpp provider (not installed) resolves to disabled", async () => {
@@ -81,10 +82,11 @@ describe("resolveTranscriptionCapability", () => {
     });
     const cap = await resolveTranscriptionCapability(p);
     expect(cap.enabled).toBe(false);
+    expect(cap.state).toBe("unavailable");
     expect(cap.provider).toBeUndefined();
   });
 
-  test("runtime engine_broken makes live capability { enabled: false } (door golden shape)", async () => {
+  test("runtime engine_broken makes live capability { enabled: false, state: unavailable }", async () => {
     try {
       setTranscriptionReadiness({
         status: "engine_broken",
@@ -92,7 +94,7 @@ describe("resolveTranscriptionCapability", () => {
         reason: "wrong arch",
         fixCommand: "parachute setup transcription",
       });
-      expect(await resolveTranscriptionCapability()).toEqual({ enabled: false });
+      expect(await resolveTranscriptionCapability()).toEqual({ enabled: false, state: "unavailable" });
     } finally {
       setTranscriptionReadiness(null);
     }
@@ -139,11 +141,19 @@ describe("defaultTranscriptionProvider — provider selection", () => {
     expect(defaultTranscriptionProvider().name).toBe("local");
   });
 
-  test("TRANSCRIPTION_ENGINE=off → off provider (unavailable)", async () => {
+  test("TRANSCRIPTION_ENGINE=off → off provider: state off, not unavailable (the owner turned it off)", async () => {
     process.env.TRANSCRIPTION_ENGINE = "off";
     const p = defaultTranscriptionProvider();
     expect(p.name).toBe("off");
-    expect(await resolveTranscriptionCapability(p)).toEqual({ enabled: false });
+    expect(await resolveTranscriptionCapability(p)).toEqual({ enabled: false, state: "off" });
+    // The live path (no provider passed) says the same, even when the boot probe marked the engine broken.
+    expect(await resolveTranscriptionCapability()).toEqual({ enabled: false, state: "off" });
+    try {
+      setTranscriptionReadiness({ status: "engine_broken", provider: "off", reason: "x", fixCommand: "x" });
+      expect(await resolveTranscriptionCapability()).toEqual({ enabled: false, state: "off" });
+    } finally {
+      setTranscriptionReadiness(null);
+    }
   });
 
   test("TRANSCRIPTION_PROVIDER=whisper-cpp (legacy alias) → local provider", () => {
@@ -157,6 +167,7 @@ describe("defaultTranscriptionProvider — provider selection", () => {
     process.env.PARACHUTE_HOME = join(tmpdir(), `pv-cap-${randomUUID()}`);
     const cap = await resolveTranscriptionCapability(defaultTranscriptionProvider());
     expect(cap.enabled).toBe(false);
+    expect(cap.state).toBe("unavailable");
     expect(cap.provider).toBeUndefined();
   });
 

@@ -6,6 +6,8 @@
 //   - the box's /health carries the live engine state;
 //   - `transcription status` finds the running box from run/ready.json and reports its state, naming it;
 //   - with the box stopped it falls back to the files on disk, and says nothing about a live server.
+// T-700: and why it can't, in `transcription.state`: `off` when the owner turned it off (TRANSCRIPTION_ENGINE=off),
+// `unavailable` when an engine is meant to run but isn't there, `ready` when it is.
 // T-701 C5: the vault's info says whether the box takes a long recording whole (`transcription.long_audio`), so a
 // client knows it need not slice: absent while transcription is off or unavailable, true with an `http` engine
 // configured (the engine's URL is a closed local port; nothing is transcribed, so nothing calls it).
@@ -54,9 +56,21 @@ describe("embedded/transcription-status", () => {
     const e = await embeddedHome(home, { vault });
     try {
       const info = await vaultInfo(home, e.vault, vault);
-      expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({ enabled: false });
+      expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({ enabled: false, state: "unavailable" });
     } finally {
       await e.stop();
+    }
+
+    // Turned off by its owner: "off", not "unavailable", so an app says Off rather than "can't transcribe right now".
+    const offEnv = { TRANSCRIPTION_ENGINE: "off" };
+    const homeOff = newHome("txlong-engine-off");
+    const vaultOff = `to${randomBytes(3).toString("hex")}`;
+    const eOff = await embeddedHome(homeOff, { vault: vaultOff, env: offEnv });
+    try {
+      const info = await vaultInfo(homeOff, eOff.vault, vaultOff, offEnv);
+      expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({ enabled: false, state: "off" });
+    } finally {
+      await eOff.stop();
     }
 
     const [closed] = await ports(1);
@@ -68,6 +82,7 @@ describe("embedded/transcription-status", () => {
       const info = await vaultInfo(home2, e2.vault, vault2, env);
       expect(info?.transcription, JSON.stringify(info?.transcription)).toEqual({
         enabled: true,
+        state: "ready",
         provider: "http",
         long_audio: true,
         diarize: true,

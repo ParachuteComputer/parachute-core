@@ -34,22 +34,30 @@ import {
 export interface TranscriptionCapability {
   /** True when an engine is configured AND available. Surfaces gate the mic on this. */
   enabled: boolean;
+  /**
+   * Why, in one word: `ready` (enabled), `off` (the owner turned it off: `TRANSCRIPTION_ENGINE=off`), or
+   * `unavailable` (an engine is meant to run but is missing, broken or unreachable). Lets a surface say "Off" rather
+   * than "can't transcribe right now". Same words as `embeddings.state` where they overlap.
+   */
+  state: TranscriptionState;
   /** The active engine's name (e.g. "local", "http"). Omitted when disabled. */
   provider?: string;
   /**
    * True when the active engine supports long recordings without client
    * slicing (local server-side windowing or HTTP with scaled timeouts).
-   * Omitted when disabled (matching `provider` and keeping the disabled
-   * `{ enabled: false }` shape pinned by `contracts/suites/door/golden/box-0.9.1.jsonl`).
+   * Omitted when disabled (matching `provider`; the disabled shape is
+   * `{ enabled, state }`, pinned by `contracts/suites/door/golden/box-0.9.1.jsonl`).
    */
   long_audio?: boolean;
   /**
    * True when the active engine supports speaker diarization inline (`http`
    * with `http_extensions: true`), false otherwise. Omitted when disabled
-   * (keeping the `{ enabled: false }` shape pinned by `box-0.9.1.jsonl`).
+   * (keeping the disabled `{ enabled, state }` shape pinned by `box-0.9.1.jsonl`).
    */
   diarize?: boolean;
 }
+
+export type TranscriptionState = "ready" | "off" | "unavailable";
 
 const OFF_PROVIDER: TranscriptionProvider = {
   name: "off",
@@ -102,8 +110,9 @@ export function defaultTranscriptionProvider(): TranscriptionProvider {
 /**
  * Resolve the transcription capability for the vault landing. `enabled` is the
  * engine's `available()` result; `provider` is its name when enabled. A
- * "no engine configured" deployment resolves cleanly to `{ enabled: false }`
- * (no throw).
+ * "no engine configured" deployment resolves cleanly to
+ * `{ enabled: false, state: "unavailable" }` (no throw); an engine turned off
+ * on purpose (`off`) to `{ enabled: false, state: "off" }`.
  */
 export async function resolveTranscriptionCapability(
   provider?: TranscriptionProvider,
@@ -112,21 +121,23 @@ export async function resolveTranscriptionCapability(
   // the header-check / boot-probe state: never advertise `{ enabled: true }`
   // for an `engine_broken` engine. While `starting`, uploads queue and wait
   // for the probe, so the capability says yes, matching the upload routes.
+  const active = provider ?? defaultTranscriptionProvider();
+  if (active.name === OFF_PROVIDER.name) return { enabled: false, state: "off" };
   if (!provider) {
     const runtime = getTranscriptionReadiness();
     if (runtime?.status === "engine_broken") {
-      return { enabled: false };
+      return { enabled: false, state: "unavailable" };
     }
   }
-  const active = provider ?? defaultTranscriptionProvider();
   const avail = await active.available();
-  if (!avail.ok) return { enabled: false };
+  if (!avail.ok) return { enabled: false, state: "unavailable" };
   const diarize =
     typeof active.supportsDiarize === "boolean"
       ? active.supportsDiarize
       : engineSupportsDiarize(active.name);
   return {
     enabled: true,
+    state: "ready",
     provider: active.name,
     long_audio: engineSupportsLongAudio(active.name),
     diarize,

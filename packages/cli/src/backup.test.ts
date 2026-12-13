@@ -23,7 +23,7 @@ import {
   snapshotName,
   sweepFiles,
 } from "./backup.ts";
-import { verifySnapshot, findSnapshot } from "./restore.ts";
+import { verifySnapshot, findSnapshot, restoreVault } from "./restore.ts";
 import { takeFileLock } from "./file-lock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-backup-"));
@@ -777,6 +777,94 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     prune(h.dir, at(6, 8), { daily: 2, weekly: 0, monthly: 0, yearly: 0 }, held);
     expect(listSnapshots(h.dir)).toEqual([good.snapshot!, snapshotName(at(5, 8)), snapshotName(at(6, 8))]);
     expect(held.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+  });
+
+  test("a damaged vault.db beside a healthy vault: the backup completes for the healthy one, degraded, and keeps the damaged one's last good copy", () => {
+    const h = makeHome();
+    // A second vault, "work", with records and an attachment of its own.
+    const work = join(h.home, "vault", "data", "work");
+    mkdirSync(join(work, "assets", "2026-12-01"), { recursive: true });
+    const wdb = new Database(join(work, "vault.db"));
+    wdb.exec(ATTACHMENTS);
+    for (let i = 0; i < 300; i++) wdb.run("INSERT INTO notes VALUES (?, ?)", [`w${i}`, "made-up work note ".repeat(20)]);
+    wdb.run("INSERT INTO attachments VALUES ('wa1', 'w1', '2026-12-01/plan.pdf', 'application/pdf', '{}', '2026-12-01')");
+    wdb.close();
+    writeFileSync(join(work, "assets", "2026-12-01", "plan.pdf"), "made-up pdf bytes");
+    writeFileSync(join(work, "vault.yaml"), "name: work\n");
+    const withHook = { ...h.env, PARACHUTE_BACKUP_POST_HOOK: "true" };
+    const good = runBackup(h.home, { now: at(0, 8), env: withHook });
+    expect(good.result).toBe("ok");
+
+    // The first 8 KiB of work's vault.db overwritten: SQLite can't open it.
+    const fd = require("node:fs").openSync(join(work, "vault.db"), "r+");
+    require("node:fs").writeSync(fd, Buffer.alloc(8192, 0x5a), 0, 8192, 0);
+    require("node:fs").closeSync(fd);
+    const damagedBytes = readFileSync(join(work, "vault.db"));
+
+    // A new note in the healthy vault, so the snapshot is of it as it stands now.
+    addNotes(h.vault, 2);
+    const after = runBackup(h.home, { now: at(0, 9), env: withHook }); // same day: retention alone keeps only this one
+    expect(after.error).toBeUndefined();
+    expect(after.result).toBe("ok");
+    expect(after.vaults_damaged).toEqual(["work"]);
+    expect(after.vaults_missing).toBeUndefined();
+    expect(after.sweep_skipped).toContain("work");
+    expect(after.swept).toBe(0);
+    // The earlier snapshot holding a good copy of work is held, and still verifies.
+    expect(listSnapshots(h.dir)).toEqual([good.snapshot!, after.snapshot!]);
+    expect(after.held?.map((x) => x.snapshot)).toEqual([good.snapshot!]);
+    expect(after.held![0]!.why).toContain("the vault work is in it");
+    expect(after.held![0]!.why).toContain("damaged");
+    expect(verifySnapshot(findSnapshot(h.home, withHook, good.snapshot!)).ok).toBe(true);
+    // The work vault's attachment copy, named only by the held snapshot, is still in files/.
+    expect(existsSync(join(h.dir, "files", "work", "2026-12-01", "plan.pdf"))).toBe(true);
+    // The new snapshot: the healthy vault and hub.db, no copy of the damaged database; it verifies and restores.
+    const m = JSON.parse(readFileSync(join(h.dir, "snapshots", after.snapshot!, "manifest.json"), "utf8"));
+    expect(m.vaults_damaged).toEqual(["work"]);
+    expect(Object.keys(m.vaults)).toEqual(["notes"]);
+    expect(m.vaults.notes.records).toBe(3);
+    expect(m.files["hub.db"]).toBeString();
+    expect(m.files["vault/data/work/vault.db"]).toBeUndefined();
+    expect(m.left_out ?? []).not.toContain("vault/data/work/vault.db");
+    const snap = findSnapshot(h.home, withHook, after.snapshot!);
+    expect(verifySnapshot(snap).ok).toBe(true);
+    const r = restoreVault(h.home, snap, "notes", "notes-recovered", withHook);
+    expect(r.restored).toBe(true);
+    const back = new Database(join(h.home, "vault", "data", "notes-recovered", "vault.db"), { readonly: true });
+    expect((back.query("SELECT count(*) AS n FROM notes").get() as { n: number }).n).toBe(3);
+    back.close();
+    // The damaged file itself was never touched (read-only), nor replaced by an empty database.
+    expect(readFileSync(join(work, "vault.db")).equals(damagedBytes)).toBe(true);
+    expect(readLastBackup(h.home, h.dir)?.vaults_damaged).toEqual(["work"]);
+
+    // And `backup now` (at the real time, so the status after it is fresh) warns about it.
+    const errs: string[] = [];
+    expect(backupCommand(["now"], h.home, withHook, () => {}, (l) => errs.push(l))).toBe(0);
+    expect(errs.join("\n")).toContain("vault/data/work/vault.db is damaged");
+    // Status: degraded, naming the vault and the restore; exit 1.
+    const outLines: string[] = [];
+    expect(backupCommand(["status", "--json"], h.home, withHook, (l) => outLines.push(l))).toBe(1);
+    const st = JSON.parse(outLines.join("\n"));
+    expect(st.status).toBe("degraded");
+    expect(st.vaults_damaged).toEqual(["work"]);
+    expect(st.warnings.join("\n")).toContain("vault work");
+    expect(st.warnings.join("\n")).toContain("parachute restore");
+  }, 60_000); // the restore registers the copy through a child process
+
+  test("a damaged hub.db, or every vault damaged, still fails the backup loudly", () => {
+    const h = makeHome();
+    const smash = (p: string) => writeFileSync(p, Buffer.alloc(16384, 0x5a));
+    smash(join(h.vault, "vault.db"));
+    rmSync(join(h.vault, "vault.db-wal"), { force: true });
+    const r = runBackup(h.home, { now: at(0, 8), env: h.env });
+    expect(r.result).toBe("failed");
+    expect(r.error).toContain("notes");
+    expect(listSnapshots(h.dir)).toEqual([]);
+    const h2 = makeHome();
+    smash(join(h2.home, "hub.db"));
+    const r2 = runBackup(h2.home, { now: at(0, 8), env: h2.env });
+    expect(r2.result).toBe("failed");
+    expect(r2.error).toContain("hub.db");
   });
 
   test("R2-P2-08: backup status warns and degrades when a vault's vault.db is missing in the newest manifest or live", () => {

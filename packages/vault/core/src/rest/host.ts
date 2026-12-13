@@ -122,6 +122,8 @@ export interface StrictBypassEvent {
 /** Transcription availability reported on `GET /api/vault`. */
 export interface TranscriptionCapability {
   enabled: boolean;
+  /** `ready`, `off` (turned off on purpose) or `unavailable` (meant to run, but missing, broken or unreachable). */
+  state?: "ready" | "off" | "unavailable";
   provider?: string;
   long_audio?: boolean;
   diarize?: boolean;

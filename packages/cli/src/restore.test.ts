@@ -420,8 +420,8 @@ describe("parachute restore", () => {
   }, 60_000);
 
   // R4-P2-01: the reclaim steps keep what the old folder holds before `vault rm`. A backup can't read a damaged
-  // vault.db (one bad page anywhere stops VACUUM INTO), so then the first step copies the folder aside instead.
-  test("one vault beside a live one with a bad page: back it up first, and if the backup stops there, copy it aside", () => {
+  // vault.db (one bad page anywhere stops VACUUM INTO, and the backup leaves the vault out), so then the first step copies the folder aside instead.
+  test("one vault beside a live one with a bad page: back it up first, and if the backup says it is damaged, copy it aside", () => {
     const h = makeHome();
     const live = join(h.home, "vault", "data", "journal", "vault.db");
     const db = new Database(live);
@@ -443,7 +443,7 @@ describe("parachute restore", () => {
     expect(r.code, r.err).toBe(0);
     // The cheap check (no full scan of a live vault) can't see a bad page inside: backup first, the copy as fallback.
     expect(JSON.parse(r.out).reclaim).toEqual(["parachute backup now", "parachute vault rm journal --yes", "parachute vault rename journal-back journal --yes"]);
-    expect(r.err + r.out).toContain(`If the backup stops on journal's damaged database, copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
+    expect(r.err + r.out).toContain(`If the backup says journal's vault.db is damaged (it is then not in the snapshot), copy its folder aside instead: \`cp -a ${join(h.home, "vault", "data", "journal")} `);
     // A damaged header SQLite refuses outright: the copy is the first step.
     bytes.fill(0x41, 0, 100);
     writeFileSync(live, bytes);
