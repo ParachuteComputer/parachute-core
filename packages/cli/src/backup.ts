@@ -189,7 +189,7 @@ export interface LastBackup {
   vaults_missing?: string[];
   /** Vaults whose vault.db SQLite refuses (damaged, unreadable): not in this snapshot; the file sweep did not run. */
   vaults_damaged?: string[];
-  /** Each damaged vault.db as it stood then (device, inode, size, mtime): health reads it again only once it changes.
+  /** Each damaged vault.db's file then (`<device>:<inode>`): health reads it again only once another file is there.
    *  Kept in last-backup.json only; `backup now --json` leaves it out. */
   damaged_files?: Record<string, string>;
   /** Earlier snapshots retention would have removed, kept because a vault in them is gone or shrank sharply since. */
@@ -298,16 +298,16 @@ export function backupHealth(home: string, env: NodeJS.ProcessEnv = process.env,
   );
   // A vault.db the last good backup couldn't read (damaged): as the last run found it, since telling damage needs a
   // read of the whole file; the next backup clears it once the vault reads again.
-  // A vault since removed no longer counts. One whose vault.db is as the run found it still does; one that changed since
-  // (restored, a copy put in its place) is read again, cheaply: still refused by SQLite, it still counts. (A bad page
-  // deep inside a file SQLite still opens shows again at the next backup.)
+  // A vault since removed no longer counts. One whose vault.db is the same file the run found still does, written to or
+  // not (a vault with a bad page is still served). Another file in its place (a restore, a copy renamed in) counts
+  // until SQLite reads it.
   const damaged = last?.result === "ok"
     ? (last.vaults_damaged ?? []).filter((v) => {
         if (vaultsMissing.includes(v)) return false;
         const path = join(home, "vault", "data", v, "vault.db");
         const now = fileIdentity(path);
         if (now === undefined) return false;
-        return now === last.damaged_files?.[v] || refusedBySqlite(path);
+        return now === last.damaged_files?.[v] || !readsAsDatabase(path);
       })
     : [];
   for (const v of damaged) {
@@ -500,24 +500,24 @@ function vacuumInto(src: string, dest: string): void {
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** A file as it stands (device, inode, size, mtime), to tell whether it changed; undefined when it isn't there. */
+/** Which file is at a path (`<device>:<inode>`), written to or not; undefined when none is. */
 function fileIdentity(path: string): string | undefined {
   const st = statSync(path, { throwIfNoEntry: false });
-  return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}` : undefined;
+  return st ? `${st.dev}:${st.ino}` : undefined;
 }
 
-/** Whether SQLite refuses a database on opening it and reading its schema (read-only; a damaged header). */
-function refusedBySqlite(path: string): boolean {
+/** Whether SQLite opens a database read-only and reads its schema. Any error (damage, busy, no permission): false. */
+function readsAsDatabase(path: string): boolean {
   try {
     const db = new Database(path, { readonly: true });
     try {
       db.query("SELECT count(*) FROM sqlite_master").get();
-      return false;
+      return true;
     } finally {
       db.close();
     }
-  } catch (err) {
-    return isDamage(err);
+  } catch {
+    return false;
   }
 }
 

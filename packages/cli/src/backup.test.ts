@@ -3,7 +3,7 @@
 // full disk. Made-up data only.
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -864,14 +864,20 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(restoreCommand([], h.home, withHook, (l) => listOut.push(l), () => {})).toBe(0);
     expect(listOut.join("\n")).toContain("lacks work (damaged)");
 
-    // Changed but still refused by SQLite, it is still named: the snapshot still lacks it.
+    // Written to in place (a vault still served), it is still named: the snapshot still lacks it.
     appendFileSync(join(work, "vault.db"), "more");
     const st1: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st1.push(l));
     expect(JSON.parse(st1.join("\n")).vaults_damaged).toEqual(["work"]);
-    // Replaced by a database SQLite reads (put back by a restore, a copy put in its place), it no longer is.
-    rmSync(join(work, "vault.db"));
-    new Database(join(work, "vault.db")).exec("CREATE TABLE notes (id TEXT)");
+    // Another file in its place that SQLite can't read either: still named.
+    writeFileSync(join(work, "other.db"), "not a database at all ".repeat(400));
+    renameSync(join(work, "other.db"), join(work, "vault.db"));
+    const st15: string[] = [];
+    backupCommand(["status", "--json"], h.home, withHook, (l) => st15.push(l));
+    expect(JSON.parse(st15.join("\n")).vaults_damaged).toEqual(["work"]);
+    // A database SQLite reads put in its place (as a restore does: made beside, renamed in), it no longer is.
+    new Database(join(work, "good.db")).exec("CREATE TABLE notes (id TEXT)");
+    renameSync(join(work, "good.db"), join(work, "vault.db"));
     const st2: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
