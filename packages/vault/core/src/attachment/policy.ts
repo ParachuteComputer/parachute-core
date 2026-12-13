@@ -168,8 +168,10 @@ export const MAX_ORIGINAL_NAME = 255;
  */
 export function sanitizeOriginalName(raw: string): string | undefined {
   // Controls, direction marks and overrides, line/paragraph separators, invisible and blank-looking characters and the
-  // BOM. The zero-width joiner and the tag letters after a flag stay: emoji sequences need them.
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u2800\u3164\ufeff\uffa0\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0001}]/gu, "");
+  // BOM. The zero-width joiner stays: emoji sequences need it.
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u2800\u3164\ufeff\uffa0\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}]/gu, "")
+    // Tag characters: kept only inside a flag (U+1F3F4, tag letters, the cancel tag), as they spell a hidden text elsewhere.
+    .replace(/(\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F})|[\u{E0000}-\u{E007F}]/gu, (_m, flag: string | undefined) => flag ?? "");
   // A joiner only joins inside a name: at either end it is dropped with the spaces around it.
   const last = cleaned.split(/[\\/]/).pop()!.replace(/^[\s\u200d]+|[\s\u200d]+$/g, "");
   if (last.replace(/\u200d/g, "").trim() === "" || last === "." || last === "..") return undefined;

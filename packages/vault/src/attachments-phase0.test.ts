@@ -344,6 +344,9 @@ describe("0.3 REST attach records what the file is", () => {
     expect(await named("\u200dreport.pdf\u200d")).toBe("report.pdf"); // a joiner at either end goes
     expect(await named("..\u200d")).toBeUndefined();
     expect(await named("\u180e\u{E0001}")).toBeUndefined(); // other blank-looking characters
+    expect(await named("\u034f\u180b\u180c")).toBeUndefined();
+    expect(await named("\u{E0041}\u{E0042}")).toBeUndefined(); // tag letters alone spell nothing visible
+    expect(await named("report\u{E0049}\u{E0047}.pdf")).toBe("report.pdf"); // nor a hidden text
     const scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
     expect(await named(`${scotland} trip.jpg`)).toBe(`${scotland} trip.jpg`); // a flag's tag letters stay
     expect(await named("\u3164\u2800x.pdf")).toBe("x.pdf"); // blank-looking fillers go

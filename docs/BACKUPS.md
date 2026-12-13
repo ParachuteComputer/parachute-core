@@ -26,7 +26,8 @@ earlier snapshots holding a good copy of it, as for a missing one. `backup now` 
 made and recorded, but isn't whole, so `parachute backup now && parachute vault rm <vault>` stops there), and `backup
 status` says `degraded` and exits 1, naming the vault and the `parachute restore` that brings it back. `parachute
 restore` lists such a snapshot with `lacks <vault> (damaged)` (`lacks` in `--json`), and a whole-home restore of it
-warns that it has no copy of that vault. Copy the damaged vault's folder somewhere safe before `parachute vault rm`
+warns that it has no copy of that vault. Status names the vault until the next backup reads it again: once it is put right, `parachute backup now`
+clears it. Copy the damaged vault's folder somewhere safe before `parachute vault rm`
 (the backup has no copy of it). A damaged `hub.db`, or every vault damaged, still fails the run.
 
 `parachute status` prints one `backup:` line, and `parachute doctor` has a Backups check. For a vault admin,

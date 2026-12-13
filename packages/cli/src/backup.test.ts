@@ -843,9 +843,6 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(backupCommand(["now"], h.home, withHook, () => {}, (l) => errs.push(l))).toBe(1);
     expect(errs.join("\n")).toContain("vault/data/work/vault.db is damaged");
     expect(errs.join("\n")).toContain("somewhere safe");
-    const asJson: string[] = [];
-    expect(backupCommand(["now", "--json"], h.home, withHook, (l) => asJson.push(l), () => {})).toBe(1);
-    expect(JSON.parse(asJson.join("\n")).damaged_files).toBeUndefined();
     expect(readLastBackup(h.home, h.dir)?.result).toBe("ok");
     // Status: degraded, naming the vault and the restore; exit 1.
     const outLines: string[] = [];
@@ -864,20 +861,15 @@ describe("retention never prunes the last good copy of a vault the newest snapsh
     expect(restoreCommand([], h.home, withHook, (l) => listOut.push(l), () => {})).toBe(0);
     expect(listOut.join("\n")).toContain("lacks work (damaged)");
 
-    // Written to in place (a vault still served), it is still named: the snapshot still lacks it.
+    // Named until a backup reads it again: put right (a database SQLite reads in its place), the next backup clears it.
     appendFileSync(join(work, "vault.db"), "more");
     const st1: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st1.push(l));
     expect(JSON.parse(st1.join("\n")).vaults_damaged).toEqual(["work"]);
-    // Another file in its place that SQLite can't read either: still named.
-    writeFileSync(join(work, "other.db"), "not a database at all ".repeat(400));
-    renameSync(join(work, "other.db"), join(work, "vault.db"));
-    const st15: string[] = [];
-    backupCommand(["status", "--json"], h.home, withHook, (l) => st15.push(l));
-    expect(JSON.parse(st15.join("\n")).vaults_damaged).toEqual(["work"]);
-    // A database SQLite reads put in its place (as a restore does: made beside, renamed in), it no longer is.
+    expect(JSON.parse(st1.join("\n")).warnings.join("\n")).toContain("until the next backup reads the vault again");
     new Database(join(work, "good.db")).exec("CREATE TABLE notes (id TEXT)");
     renameSync(join(work, "good.db"), join(work, "vault.db"));
+    expect(backupCommand(["now", "--json"], h.home, withHook, () => {}, () => {})).toBe(0);
     const st2: string[] = [];
     backupCommand(["status", "--json"], h.home, withHook, (l) => st2.push(l));
     expect(JSON.parse(st2.join("\n")).vaults_damaged).toBeUndefined();
