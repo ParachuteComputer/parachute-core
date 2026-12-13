@@ -23,6 +23,16 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   applet write with the `applet_manifest` warning, as MCP already did. Not for a record `if_exists: "ignore"` left as it
   was.
 
+### Changed (T-721, no schema change)
+- `core/src/applet-code-check.ts`: a check refuses code past `MAX_COMPILE_CHARS` (400,000 characters) in one body or
+  file, or past `MAX_TOTAL_COMPILE_CHARS` (1,000,000) across an applet and its own files, before sucrase runs: an error
+  "too large to check", `ok: false`. `MCP check-applet`, `POST /api/applets/check` and an applet write's
+  `applet_manifest` warning share it; `appletSiblingFiles` stops loading files at the same limits. Code under the
+  ceiling is read in linear time: comments and strings are found by one scanner (`lexemes`) instead of regexes that
+  retried an unclosed quote from every later quote, import lines are read a statement at a time, `blankLiterals`
+  builds its output in parts, and templates nested past 64 deep end the scan instead of the stack. Before, a 1 MiB
+  body cost about 4.5 seconds of CPU, and 400,000 characters of some shapes 5 to 38 seconds, from any read key.
+
 ### Changed (T-700 hardening, no schema change)
 - `src/transcription/capability.ts`, `GET /api/vault`: `transcription.state` is `ready`, `off` (`TRANSCRIPTION_ENGINE=off`)
   or `unavailable` (an engine meant to run but missing, broken or unreachable). `enabled`, `provider`, `long_audio` and

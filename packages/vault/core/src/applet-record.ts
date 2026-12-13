@@ -20,7 +20,7 @@
 import type { QueryWarning } from "./query-warnings.ts";
 import { normalizePath } from "./paths.js";
 import { opensOf } from "./applet-opens.js";
-import { checkAppletCode, type AppletCodeFile } from "./applet-code-check.js";
+import { checkAppletCode, MAX_COMPILE_CHARS, type AppletCodeFile } from "./applet-code-check.js";
 
 export const APPLET_TAG = "parachute/applet";
 const isAppletTagName = (t: string): boolean => t === APPLET_TAG;
@@ -133,7 +133,7 @@ export function appletAdvice(r: AppletRecordLike): string[] {
     if (opens) advice.push(opens);
   }
   const ext = r.extension ?? "md";
-  if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string") {
+  if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string" && r.content.length <= MAX_COMPILE_CHARS) {
     const query = queryRecordsKeyProblem(r.content);
     if (query) advice.push(query);
     const opensLoop = opensLinkOpenProblem(r.metadata, r.content);
@@ -204,9 +204,11 @@ function skipString(src: string, i: number): number {
   return n;
 }
 
-/** Skip a template literal starting at its opening backtick, handling nested `${...}` expressions. */
-function skipTemplate(src: string, i: number): number {
+/** Skip a template literal starting at its opening backtick, handling nested `${...}` expressions. One nested deeper
+ *  than any code does (`${`${`${…`) skips to the end rather than overflow the stack. */
+function skipTemplate(src: string, i: number, nesting = 0): number {
   const n = src.length;
+  if (nesting > 64) return n;
   i++;
   while (i < n) {
     const ch = src[i]!;
@@ -220,7 +222,7 @@ function skipTemplate(src: string, i: number): number {
         if (i >= n) break;
         const c = src[i]!;
         if (c === "'" || c === '"') { i = skipString(src, i); continue; }
-        if (c === "`") { i = skipTemplate(src, i); continue; }
+        if (c === "`") { i = skipTemplate(src, i, nesting + 1); continue; }
         if (c === "{") depth++;
         else if (c === "}") depth--;
         i++;
@@ -606,8 +608,20 @@ export function inferAppletCreateCode(
 
 /** HTML: a doctype or a lowercase tag first, after any comments. A TSX module opens with `import`; `<Page>` is JSX. */
 const looksLikeHtml = (content: string): boolean => {
-  const rest = content.replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
-  return /^<!doctype\b/i.test(rest) || /^<(?:html|head|body)\b/i.test(rest) || /^<[a-z]/.test(rest);
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    if (/\s/.test(content[i]!)) { i++; continue; }
+    if (content.startsWith("<!--", i)) {
+      const end = content.indexOf("-->", i + 4);
+      if (end < 0) return false;
+      i = end + 3;
+      continue;
+    }
+    break;
+  }
+  const head = content.slice(i, i + 16);
+  return /^<!doctype\b/i.test(head) || /^<(?:html|head|body)\b/i.test(head) || /^<[a-z]/.test(head);
 };
 
 /** Typed `parachute/applet` as the store will save it: a leading `#` and spaces dropped (tag-hierarchy.ts stripTagHash). */

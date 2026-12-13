@@ -2372,7 +2372,9 @@ The answer, always `200` when the call can be read:
 `ok` is `errors.length === 0`. **Errors** keep the app from running it: the manifest's problems (`contract`, `slug`,
 `name`, `access`), a syntax error (with its line and column), no default export, an import no applet has (an applet
 may import `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`, `parachute`, `yaml`, its own files `./name`
-and components `component:<id>`), a name `"parachute"` hasn't got, and a file it imports that isn't in its folder.
+and components `component:<id>`), a name `"parachute"` hasn't got, a file it imports that isn't in its folder, and
+code past the checker's compile ceiling (400,000 characters for a single file, or 1,000,000 characters across an applet
+and its own files).
 **Warnings** are what runs, but not right: advice on the manifest and on `queryRecords`, a top-level name that shadows
 an import, CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`), code past 200,000 characters. HTML applets
 aren't compiled; their CSS and size are checked. The code is compiled with the app's own compiler (sucrase 3.35.1,

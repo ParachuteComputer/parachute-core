@@ -30,6 +30,7 @@ export const PROBE_IDS = [
   "add-attachment",
   "app-links-no-web-app",
   "applets-check",
+  "applets-check-ceiling",
   "export-key",
   "oauth-approval",
   "share-a-vault",
@@ -220,6 +221,22 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     const j: any = await r.json().catch(() => null);
     if (r.status === 200 && j && typeof j.ok === "boolean" && Array.isArray(j.errors)) return true;
     refusedOrThrow("POST /api/applets/check", r.status);
+    return false;
+  },
+
+  /** `POST /api/applets/check` refuses to compile code past its ceiling (400,000 characters): "too large to check". */
+  "applets-check-ceiling": async (ctx) => {
+    const adminToken = await ctx.vaultAdminToken();
+    if (!adminToken) return false;
+    const head = "export default function A() { return null; }\n// ";
+    const r = await safeFetch(`${ctx.door.vaultOrigin}/vault/${enc(ctx.door.vault)}/api/applets/check`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ body: head + "x".repeat(400_001 - head.length), extension: "tsx" }),
+    });
+    const j: any = await r.json().catch(() => null);
+    if (r.status === 200 && j && Array.isArray(j.errors)) return j.errors.some((e: unknown) => /too large to check/.test(String(e)));
+    refusedOrThrow("POST /api/applets/check (ceiling)", r.status);
     return false;
   },
 

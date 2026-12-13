@@ -2373,6 +2373,17 @@ describe("scope enforcement on /api/*", () => {
     const unknown = await postJson(readToken, path, { code: "x" });
     expect(unknown.status).toBe(400);
     expect(((await unknown.json()) as { field: string }).field).toBe("code");
+
+    const huge = 'const row = <div className="r"><span>item</span></div>;\n'.repeat(20_000) + "export default () => <div />;\n";
+    const t0 = performance.now();
+    const oversized = await postJson(readToken, path, { body: huge, extension: "tsx" });
+    const oversizedBody = (await oversized.json()) as { ok: boolean; errors: string[] };
+    const elapsedMs = performance.now() - t0;
+    expect(oversized.status).toBe(200);
+    expect(oversizedBody.ok).toBe(false);
+    expect(oversizedBody.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(elapsedMs).toBeLessThan(1_000);
+
     expect((store.db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number }).n).toBe(before.n);
   });
 

@@ -14,7 +14,7 @@ import type { Note } from "./types.js";
 import { getNotes } from "./notes.js";
 import { stripTagHash } from "./tag-hierarchy.js";
 import { APPLET_TAG, checkAppletRecord, inferAppletCreateCode, type AppletCheckResult } from "./applet-record.js";
-import { ownFileFits, ownFiles, type AppletCodeFile } from "./applet-code-check.js";
+import { MAX_COMPILE_CHARS, MAX_TOTAL_COMPILE_CHARS, ownFileFits, ownFiles, type AppletCodeFile } from "./applet-code-check.js";
 
 /** The most files a check by id loads (the app runs at most 24 of an applet's own). */
 const MAX_LOADED = 25;
@@ -89,13 +89,14 @@ export function checkAppletBody(req: Extract<AppletCheckRequest, { kind: "body" 
 /** An applet's own files: the records in its folder (`Applets/Reading/shelf` for `Applets/Reading`) that its code
  *  imports, and that those import, each only when `visible` lets the caller see it. */
 export function appletSiblingFiles(db: Database, note: Note, visible?: (n: Note) => boolean): AppletCodeFile[] {
-  if (!note.path || !note.content) return [];
+  if (!note.path || !note.content || note.content.length > MAX_COMPILE_CHARS) return [];
   const folder = `${note.path}/`;
   // Only the files the code imports, and the ones they import, as the checker follows them: an applet's folder may
   // hold its data too. `path` is compared exactly (the column is case-sensitive; the app reads its own files by path,
   // case and all), and of the records at a path (one per extension) the one of the kind asked for is taken.
   const atPath = db.prepare("SELECT id FROM notes WHERE path = ? ORDER BY rowid");
   const out: AppletCodeFile[] = [];
+  let totalChars = note.content.length;
   const queue = ownFiles(note.content);
   const seen = new Set<string>();
   while (queue.length && seen.size <= MAX_LOADED) {
@@ -107,8 +108,13 @@ export function appletSiblingFiles(db: Database, note: Note, visible?: (n: Note)
     const notes = getNotes(db, ids).filter((n) => !visible || visible(n));
     const n = notes.find((x) => ownFileFits(x.extension, css)) ?? notes[0];
     if (!n) continue;
-    out.push({ name, extension: n.extension ?? "md", body: n.content ?? "" });
-    if (!css && ownFileFits(n.extension, false)) queue.push(...ownFiles(n.content ?? ""));
+    const body = n.content ?? "";
+    out.push({ name, extension: n.extension ?? "md", body });
+    if (!ownFileFits(n.extension, css)) continue;
+    if (body.length > MAX_COMPILE_CHARS) continue;
+    totalChars += body.length;
+    if (totalChars > MAX_TOTAL_COMPILE_CHARS) break;
+    if (!css) queue.push(...ownFiles(body));
   }
   return out;
 }

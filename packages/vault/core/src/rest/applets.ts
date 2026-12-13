@@ -3,6 +3,9 @@
  * run it, the same answer as the MCP tool `check-applet` (core applet-check.ts). A POST for its body, read-only: the
  * door gates it on `read`, as it does the conformance preview.
  *
+ * Size guards: `parseJsonBody` caps the HTTP payload at `MAX_JSON_BODY_BYTES` before buffering, and `checkAppletCode`
+ * enforces `MAX_COMPILE_CHARS` / `MAX_TOTAL_COMPILE_CHARS` before invoking `sucrase` or regex scans.
+ *
  * Pure Web APIs + engine imports only — zero Node/Bun built-ins or globals.
  */
 
