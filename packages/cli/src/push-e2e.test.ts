@@ -130,7 +130,8 @@ describe("T-668 2.3: a box is a push sender, end to end", () => {
       const alice = claims.sub as string;
       const bearer = { authorization: `Bearer ${shellToken}`, "content-type": "application/json" };
 
-      const key = (await (await fetch(`${issuer}/account/push/key`, { headers: bearer })).json()) as { key_id: string; vapid: string };
+      const key = (await (await fetch(`${issuer}/account/push/key`, { headers: bearer })).json()) as { key_id: string; vapid: string; account_id: string };
+      expect(key.account_id).toBe(alice); // the `to` of every push below
       const ua = await generateP256();
       const authSecret = crypto.getRandomValues(new Uint8Array(16));
       const reg = await fetch(`${issuer}/account/push/devices`, {

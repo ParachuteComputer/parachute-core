@@ -1,7 +1,7 @@
 /**
  * The hub's push routes (T-668 Phase 2.3).
  *
- *   GET    /account/push/key                 the VAPID key a device subscribes with: { key_id, vapid, relay, play }
+ *   GET    /account/push/key                 the VAPID key a device subscribes with: { key_id, vapid, account_id, relay, play }
  *   POST   /account/push/devices             register or renew this device (Parachute's own app only: `shell`)
  *   GET    /account/push/devices             the caller's devices (never their endpoints or keys)
  *   DELETE /account/push/devices/:id         remove one of the caller's devices
@@ -148,7 +148,8 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
   if (pathname === "/account/push/key") {
     if (req.method !== "GET") return err(405, "method_not_allowed", "use GET");
     const key = await currentPushKey(deps.db, now);
-    return json(200, { key_id: key.keyId, vapid: b64urlEncode(key.publicKey), relay: null, play: "webpush" });
+    // account_id: the `to` every push for this person carries (push-deliver.ts envelopeFor), so the app can check it.
+    return json(200, { key_id: key.keyId, vapid: b64urlEncode(key.publicKey), account_id: who.userId, relay: null, play: "webpush" });
   }
 
   if (pathname === "/account/push/devices") {

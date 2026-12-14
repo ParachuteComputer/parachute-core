@@ -138,7 +138,7 @@ describe("/account/push routes", () => {
     const { aliceShell, aliceApp, alice } = await setup();
     const d = deps();
     const key = (await (await call(d, "/account/push/key", aliceApp)).json()) as any;
-    expect(key).toMatchObject({ relay: null, play: "webpush" });
+    expect(key).toMatchObject({ relay: null, play: "webpush", account_id: alice.id });
     expect(b64urlDecode(key.vapid)!.length).toBe(65);
     const dev = await device();
     const reg = { endpoint: "https://push.example.test/sub/1", keys: dev.keys, key_id: key.key_id, platform: "android", label: "Phone", future_field: { anything: true } };

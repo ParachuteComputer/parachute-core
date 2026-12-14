@@ -9,7 +9,8 @@ the wire-level detail.
 ## Unreleased: a box sends push notifications (T-668 Phase 2.3; no schema change) [#PR]
 
 - **A notification written on a box reaches the person's devices.** Parachute's own app registers a device with the
-  hub (`POST /account/push/devices`, after `GET /account/push/key`); each `parachute/notification` written for that
+  hub (`POST /account/push/devices`, after `GET /account/push/key`, which also names the `account_id` every push
+  carries as `to`); each `parachute/notification` written for that
   person, and each one marked read, is sealed (Web Push, RFC 8291, every push exactly 1,638 bytes) and sent with the
   hub's VAPID signature. `GET`/`DELETE /account/push/devices[/<id>]`, `POST /account/push/devices/<id>/test` (6 an
   hour) and `GET`/`PUT`/`DELETE /account/push/mutes` (a vault, or one sender in it) complete the set. A device says how
