@@ -32,9 +32,10 @@ async function memo(path: string, tags: string[], words: string) {
 }
 
 /**
- * The ids a search finds through the transcripts column alone. A memo made with an empty body has the write-back's
- * words copied into that body too (transcript-segments.ts), so a plain search would find it without the index's
- * transcripts column; pinning the column is what makes these tests about transcripts.
+ * The ids a search finds through the transcripts column alone. The write-back also puts its words into the memo's
+ * body (filling an empty body, or adding to one that held no earlier transcript; transcript-segments.ts), so a plain
+ * search would find the memo without the index's transcripts column. Pinning the column is what makes these tests
+ * about transcripts; the plain-search case below clears the body first.
  */
 async function inTranscripts(client: ReturnType<typeof rest>, word: string): Promise<string[]> {
   const r = await client.get(`/notes?search=${encodeURIComponent(`transcripts:${word}`)}&search_mode=advanced&limit=50`);
@@ -52,6 +53,28 @@ describe("a record is found by the words of its recording", () => {
   test("unscoped: both memos, through the transcripts column", async () => {
     const got = await inTranscripts(operator(), WORD);
     must(got.includes(ids[`${R}/visible`]!.note) && got.includes(ids[`${R}/hidden`]!.note), `memos not found by their transcript: ${JSON.stringify(got)}`);
+  });
+
+  test("a plain search (literal, REST and MCP) finds a memo whose body no longer holds the words", async () => {
+    const op = operator();
+    const path = `${R}/plain`;
+    const PLAIN = `zq${R}plainword`;
+    await memo(path, [MINE], PLAIN);
+    const { note } = ids[path]!;
+    const cur = await op.get(`/notes/${note}`);
+    const p = await op.patch(`/notes/${note}`, { content: "typed over", if_updated_at: cur.body.updatedAt });
+    expect(p.status).toBe(200);
+    const r = await op.get(`/notes?search=${PLAIN}&limit=50`);
+    expect(r.status).toBe(200);
+    must((r.body as any[]).some((n) => n.id === note), `a plain search missed the memo: ${JSON.stringify(r.body)}`);
+    const c = await mcp(`${s.vaultViaHub}/mcp`, s.operatorToken);
+    try {
+      const q = await c.call("query-notes", { search: PLAIN, limit: 50 });
+      const got = ((Array.isArray(q) ? q : (q.notes ?? q.results ?? [])) as any[]).map((n) => n.id);
+      must(got.includes(note), `MCP search missed the memo: ${JSON.stringify(got)}`);
+    } finally {
+      await c.close();
+    }
   });
 
   test("a rewritten transcript replaces the words; a removed attachment takes them away", async () => {
