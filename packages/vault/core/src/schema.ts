@@ -101,9 +101,10 @@ function fieldTextSql(m: string): string {
 }
 
 /**
- * An attachment's finished transcript, from its metadata JSON in `m` (T-701 C8): `metadata.transcript` when it is a
- * string, else NULL. Malformed JSON or a non-string transcript gives NULL rather than an error, so a bad value can't
- * make a write fail. CASE, not AND, so json_type never sees text that isn't JSON.
+ * An attachment's transcript, from its metadata JSON in `m` (T-701 C8): `metadata.transcript` when it is a string,
+ * whatever `transcribe_status` says (a failed run's saved words count: they are the words there are), else NULL.
+ * Malformed JSON or a non-string transcript gives NULL rather than an error, so a bad value can't make a write fail.
+ * CASE, not AND, so json_type never sees text that isn't JSON.
  */
 function transcriptSql(m: string): string {
   return `(CASE WHEN json_valid(${m}) THEN CASE WHEN json_type(${m}, '$.transcript') = 'text' THEN json_extract(${m}, '$.transcript') END END)`;

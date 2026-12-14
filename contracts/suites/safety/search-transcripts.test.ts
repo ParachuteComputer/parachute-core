@@ -31,7 +31,11 @@ async function memo(path: string, tags: string[], words: string) {
   ids[path] = { note: n.body.id, att: a.body.id };
 }
 
-/** The ids a search finds through the transcripts column alone (the write-back also writes a body somewhere). */
+/**
+ * The ids a search finds through the transcripts column alone. A memo made with an empty body has the write-back's
+ * words copied into that body too (transcript-segments.ts), so a plain search would find it without the index's
+ * transcripts column; pinning the column is what makes these tests about transcripts.
+ */
 async function inTranscripts(client: ReturnType<typeof rest>, word: string): Promise<string[]> {
   const r = await client.get(`/notes?search=${encodeURIComponent(`transcripts:${word}`)}&search_mode=advanced&limit=50`);
   expect(r.status).toBe(200);
@@ -68,9 +72,7 @@ describe("a tag-scoped search finds records by a transcript word, and only the o
   });
 
   test("REST", async () => {
-    const r = await api.get(`/notes?search=${WORD}&limit=50`);
-    expect(r.status).toBe(200);
-    const got = (r.body as any[]).map((n) => n.id);
+    const got = await inTranscripts(api, WORD);
     must(got.includes(ids[`${R}/visible`]!.note), `the visible memo wasn't found: ${JSON.stringify(got)}`);
     must(!got.includes(ids[`${R}/hidden2`]!.note), `a memo outside the pass's tags was found: ${JSON.stringify(got)}`);
   });
@@ -78,7 +80,7 @@ describe("a tag-scoped search finds records by a transcript word, and only the o
   test("MCP", async () => {
     const c = await mcp(`${s.vaultViaHub}/mcp`, await pass({ level: "read", tags: [MINE] }));
     try {
-      const q = await c.call("query-notes", { search: WORD, limit: 50 });
+      const q = await c.call("query-notes", { search: `transcripts:${WORD}`, search_mode: "advanced", limit: 50 });
       const got = ((Array.isArray(q) ? q : (q.notes ?? q.results ?? [])) as any[]).map((n) => n.id);
       must(got.includes(ids[`${R}/visible`]!.note), `the visible memo wasn't found: ${JSON.stringify(got)}`);
       must(!got.includes(ids[`${R}/hidden2`]!.note), `a memo outside the pass's tags was found: ${JSON.stringify(got)}`);
