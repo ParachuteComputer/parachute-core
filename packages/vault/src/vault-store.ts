@@ -18,7 +18,7 @@ import { readGlobalConfig } from "./config.ts";
 import { openVaultDb } from "./db.ts";
 import { installLinkScopeResolver } from "./link-scope.ts";
 import { existsSync, statSync } from "node:fs";
-import { enqueueNotification } from "./push-outbox.ts";
+import { enqueueNotification } from "../core/src/notification-outbox.ts";
 
 /**
  * The honest hint `semanticSearch` surfaces when semantic search is OFF

@@ -22,24 +22,11 @@ import { createHmac, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getNote } from "../core/src/notes.ts";
-import type { NotificationEvent } from "../core/src/notifications.ts";
+import { hasOutbox } from "../core/src/notification-outbox.ts";
+export { clearOutbox, enqueueNotification, ensureOutbox, hasOutbox, OUTBOX_DDL } from "../core/src/notification-outbox.ts";
 import type { SqliteStore } from "../core/src/store.ts";
 import { configRoot } from "./config.ts";
 import { getJwksOrigin } from "./hub-jwt.ts";
-
-export const OUTBOX_DDL = `
-  CREATE TABLE IF NOT EXISTS notification_outbox (
-    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind      TEXT NOT NULL CHECK (kind IN ('notice', 'read')),
-    note_id   TEXT NOT NULL CHECK (length(note_id) BETWEEN 1 AND 64),
-    for_id    TEXT NOT NULL CHECK (length(for_id) BETWEEN 1 AND 128),
-    due_ms    INTEGER NOT NULL CHECK (due_ms > 0),
-    attempts  INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
-    next_ms   INTEGER NOT NULL CHECK (next_ms >= due_ms)
-  );
-  CREATE INDEX IF NOT EXISTS notification_outbox_due  ON notification_outbox (next_ms, seq);
-  CREATE INDEX IF NOT EXISTS notification_outbox_note ON notification_outbox (note_id);
-`;
 
 /** After the 1st, 2nd, 3rd and 4th failure; the 5th drops the row. */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000] as const;
@@ -49,49 +36,6 @@ export const STALE_MS = 24 * 3_600_000;
 export const DRAIN_INTERVAL_MS = 30_000;
 /** How often expired notifications are purged on a running box. */
 export const PURGE_INTERVAL_MS = 3_600_000;
-
-const ready = new WeakSet<Database>();
-
-export function hasOutbox(db: Database): boolean {
-  if (ready.has(db)) return true;
-  const there = !!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notification_outbox'").get();
-  // Remember only what is committed: a table made inside a write that then rolls back is gone again.
-  if (there && !db.inTransaction) ready.add(db);
-  return there;
-}
-
-/** Make the table if it isn't there (inside the caller's transaction when there is one). */
-export function ensureOutbox(db: Database): void {
-  if (hasOutbox(db)) return;
-  db.exec(OUTBOX_DDL);
-  if (!db.inTransaction) ready.add(db);
-}
-
-/**
- * The store's `onNotification`: one outbox row, on the store's own connection, in the write's transaction. A throw
- * here rolls the write back (the store's contract), so a notification is never made without its row.
- */
-export function enqueueNotification(db: Database, ev: NotificationEvent, now = Date.now()): void {
-  ensureOutbox(db);
-  let due = now;
-  if (ev.kind === "notice") {
-    const at = Date.parse(ev.deliverAt);
-    if (Number.isFinite(at) && at > now) due = at;
-  }
-  db.query("INSERT INTO notification_outbox (kind, note_id, for_id, due_ms, next_ms) VALUES (?, ?, ?, ?, ?)").run(
-    ev.kind,
-    ev.id,
-    ev.for,
-    due,
-    due,
-  );
-}
-
-/** Empty the outbox (a restored or imported vault never sends what was queued in it). No table: nothing to do. */
-export function clearOutbox(db: Database): number {
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notification_outbox'").get()) return 0;
-  return db.query("DELETE FROM notification_outbox").run().changes;
-}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The loopback credential (must derive exactly as packages/hub/src/push-loopback.ts)

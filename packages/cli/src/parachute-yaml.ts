@@ -16,6 +16,8 @@
 //   transcription.http_extensions send Parachute diarize/context form parts   env TRANSCRIPTION_HTTP_EXTENSIONS (default true)
 //   transcription.cleanup.url   OpenAI-compatible chat-completions URL        env TRANSCRIPTION_CLEANUP_URL (default off)
 //   transcription.cleanup.model model id for the optional cleanup pass        env TRANSCRIPTION_CLEANUP_MODEL
+//   push.trusted_hosts          push servers on the owner's own network the hub may send to (host names)
+//                                                                              env PARACHUTE_TRUSTED_PUSH_HOSTS (comma-separated)
 //
 // Precedence: an env var, then parachute.yaml, then the old files (vault.yaml), then the default.
 //
@@ -41,7 +43,7 @@ export class SettingsError extends Error {
 
 // ── known keys ───────────────────────────────────────────────────────────────────────────────────────────────
 
-type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text" | "schedule" | "path" | "transcription-engine" | "http-url" | "boolean";
+type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text" | "schedule" | "path" | "transcription-engine" | "http-url" | "boolean" | "hosts";
 export interface KeyInfo {
   /** `vaults.<name>.description` for every vault. */
   pattern: string;
@@ -71,6 +73,8 @@ const FIXED: Record<string, KeyInfo> = {
   "transcription.http_extensions": { pattern: "transcription.http_extensions", kind: "boolean", env: "TRANSCRIPTION_HTTP_EXTENSIONS", default: "true" },
   "transcription.cleanup.url": { pattern: "transcription.cleanup.url", kind: "http-url", env: "TRANSCRIPTION_CLEANUP_URL", default: "(not set: cleanup off)" },
   "transcription.cleanup.model": { pattern: "transcription.cleanup.model", kind: "text", env: "TRANSCRIPTION_CLEANUP_MODEL", default: "(not set)" },
+  // T-668 Phase 2.3 (hub push-ssrf.ts): a push server on a private address the hub may still send to, e.g. a self-hosted ntfy.
+  "push.trusted_hosts": { pattern: "push.trusted_hosts", kind: "hosts", env: "PARACHUTE_TRUSTED_PUSH_HOSTS", default: "(not set: push servers on private addresses are refused)" },
 };
 const VAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const FIXED_KEYS = Object.keys(FIXED);
@@ -164,6 +168,17 @@ export function checkValue(key: string, raw: string | string[]): string | string
     }
     case "http-url":
       return httpUrlOf(key, one());
+    case "hosts": {
+      const items = Array.isArray(raw) ? raw : raw.split(",");
+      const out = items.map((i) => i.trim().toLowerCase()).filter(Boolean);
+      if (out.length === 0) throw new SettingsError(`${key} needs at least one host name; use "unset" to clear it`);
+      for (const h of out) {
+        if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) {
+          throw new SettingsError(`${key} takes host names such as ntfy.example.ts.net (no scheme, port, path or wildcard), not "${h}"`);
+        }
+      }
+      return out;
+    }
     case "boolean": {
       const v = one().toLowerCase();
       if (v === "true") return "true";

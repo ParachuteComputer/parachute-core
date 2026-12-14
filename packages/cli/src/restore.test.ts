@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { backupCommand, runBackup } from "./backup.ts";
 import { snapshot as upgradeBackup } from "./release.ts";
 import { findSnapshot, renamedVaultYaml, restoreCommand, untar, verifySnapshot } from "./restore.ts";
+import { OUTBOX_DDL } from "@openparachute/vault/core/src/notification-outbox.ts";
 
 const root = mkdtempSync(join(tmpdir(), "box-restore-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -386,6 +387,34 @@ describe("parachute restore", () => {
     expect(renamedVaultYaml('name: a\r\ncreated_at: "t"\r\ndescription: |\r\n  one\r\n  two\r\n', "b")).toBe('name: b\ncreated_at: "t"\ndescription: |\n  one\n  two\n');
     expect(renamedVaultYaml('---\ncreated_at: "t"\ndescription: hi\n', "b")).toBe('---\nname: b\ncreated_at: "t"\ndescription: hi\n');
   });
+
+  test("T-668 2.3: a restored vault never sends the notifications queued when the snapshot was taken", () => {
+    const h = makeHome();
+    const live = join(h.home, "vault", "data", "journal", "vault.db");
+    const db = new Database(live);
+    db.exec(OUTBOX_DDL);
+    db.run("INSERT INTO notification_outbox (kind, note_id, for_id, due_ms, next_ms) VALUES ('notice', 'n1', 'u1', 1, 1)");
+    db.close();
+    const b = runBackup(h.home, { env: {} });
+    expect(b.result, b.error).toBe("ok");
+    const queued = (file: string) => {
+      const d = new Database(file, { readonly: true });
+      try {
+        return (d.query("SELECT COUNT(*) AS n FROM notification_outbox").get() as { n: number }).n;
+      } finally {
+        d.close();
+      }
+    };
+    expect(queued(live)).toBe(1);
+
+    const one = run((o, e) => restoreCommand([b.snapshot!, "--vault", "journal", "--as", "journal-back"], h.home, {}, o, e));
+    expect(one.code, one.err).toBe(0);
+    expect(queued(join(h.home, "vault", "data", "journal-back", "vault.db"))).toBe(0);
+
+    const whole = run((o, e) => restoreCommand([b.snapshot!, "--yes"], h.home, {}, o, e));
+    expect(whole.code, whole.err).toBe(0);
+    expect(queued(live)).toBe(0);
+  }, 60_000);
 
   test("one vault beside the live ones, under a new name: its notes and files, the live vault untouched; an existing name is refused", () => {
     const h = makeHome();

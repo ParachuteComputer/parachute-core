@@ -51,6 +51,7 @@ import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
+import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
@@ -436,7 +437,7 @@ function under(root: string, rel: string): string {
 }
 
 /**
- * Empty `notification_outbox` (made on first use by the vault's push outbox, packages/vault/src/push-outbox.ts) in
+ * Empty `notification_outbox` (made on first use by the vault's push outbox, vault core notification-outbox.ts) in
  * every staged vault.db that is a plain file of the staged home: restoring a backup must never push its old
  * notifications again. A vault without the table is left as it is.
  */
@@ -451,9 +452,7 @@ export function clearStagedOutboxes(staged: string): number {
     }
     const db = new Database(file);
     try {
-      if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notification_outbox'").get()) {
-        cleared += db.run("DELETE FROM notification_outbox").changes;
-      }
+      cleared += clearOutbox(db);
     } finally {
       db.close();
     }

@@ -177,6 +177,16 @@ describe("precedence: env, then parachute.yaml, then the default", () => {
     expect(env.PARACHUTE_BIND_HOST).toBe("127.0.0.2");
     expect(env.PARACHUTE_HUB_ORIGIN).toBe("https://hub.example.test");
   });
+  test("push.trusted_hosts (T-668 2.3): host names only, given to the hub as PARACHUTE_TRUSTED_PUSH_HOSTS", () => {
+    expect(checkValue("push.trusted_hosts", "ntfy.example.test, Push.Lan.Test")).toEqual(["ntfy.example.test", "push.lan.test"]);
+    for (const bad of ["https://ntfy.example.test", "ntfy.example.test:443", "*.example.test", "a b"]) {
+      expect(() => checkValue("push.trusted_hosts", bad)).toThrow(SettingsError);
+    }
+    setSetting(home, "push.trusted_hosts", ["ntfy.example.test", "push.lan.test"]);
+    const env: NodeJS.ProcessEnv = {};
+    applyParachuteYaml(home, { env });
+    expect(env.PARACHUTE_TRUSTED_PUSH_HOSTS).toBe("ntfy.example.test,push.lan.test");
+  });
   test("the vault's own program takes no server.* settings", () => {
     write("server:\n  port: 47000\n");
     const env: NodeJS.ProcessEnv = {};
