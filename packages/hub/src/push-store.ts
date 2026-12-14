@@ -207,7 +207,12 @@ export type RegisterResult =
 export function registerDevice(db: Database, userId: string, d: DeviceInput, now = Date.now()): RegisterResult {
   return db.transaction((): RegisterResult => {
     const expires = now + PUSH_DEVICE_TTL_MS;
-    const existing = db.query<PushDevice, [string]>("SELECT * FROM push_devices WHERE endpoint = ?").get(d.endpoint);
+    let existing = db.query<PushDevice, [string]>("SELECT * FROM push_devices WHERE endpoint = ?").get(d.endpoint);
+    // An expired row holds nothing: whoever had it, the endpoint is free (a shared browser handed to someone else).
+    if (existing && existing.expires_at <= now) {
+      db.query("DELETE FROM push_devices WHERE id = ?").run(existing.id);
+      existing = null;
+    }
     if (existing) {
       if (existing.user_id !== userId) return { ok: false, code: "endpoint_in_use" };
       db.query(

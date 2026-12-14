@@ -17,6 +17,7 @@
  * origin and the CSRF token in `x-csrf-token`. Unknown body fields are ignored, so an app newer than its hub works.
  */
 import type { Database } from "bun:sqlite";
+import { networkInterfaces } from "node:os";
 import { verifyCsrfToken } from "./csrf.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { isSameOriginRequest } from "./origin-check.ts";
@@ -115,7 +116,14 @@ async function caller(req: Request, deps: PushRoutesDeps): Promise<Caller | Resp
 }
 
 const needShell = () =>
-  err(403, "shell_required", "only Parachute's own app may register a device or send a test push to it");
+  err(403, "shell_required", "only Parachute's own app (or the person's own hub session) may change their push devices and mutes");
+
+/**
+ * Who may change where a person's notifications go, or silence them: Parachute's own app (`shell`), or the person's
+ * own hub session. Never a third-party app holding the person's token, which could otherwise remove their devices or
+ * mute every vault. Registering and test pushes need `shell` itself (a session has no device keys to give).
+ */
+const mayChange = (who: Caller) => who.shell || who.cookie;
 
 async function body(req: Request): Promise<Record<string, unknown> | null> {
   try {
@@ -210,6 +218,7 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
     if (!device || device.user_id !== who.userId) return err(404, "not_found", "no such device of yours");
     if (!m[2]) {
       if (req.method !== "DELETE") return err(405, "method_not_allowed", "use DELETE");
+      if (!mayChange(who)) return needShell();
       deleteDevice(deps.db, who.userId, id);
       return json(200, { deleted: id });
     }
@@ -240,6 +249,7 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
   if (pathname === "/account/push/mutes") {
     if (req.method === "GET") return json(200, { mutes: listMutes(deps.db, who.userId) });
     if (req.method !== "PUT" && req.method !== "DELETE") return err(405, "method_not_allowed", "use GET, PUT or DELETE");
+    if (!mayChange(who)) return needShell();
     const b = await body(req);
     const vault = b?.vault;
     const source = b?.source === undefined || b?.source === null ? "" : b.source;
@@ -255,6 +265,25 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
   return err(404, "not_found", "no such push route");
 }
 
+/** This machine's own addresses (loopback included). A remote peer can't complete a TCP handshake as one of them. */
+function ownAddresses(): Set<string> {
+  const out = new Set<string>(["127.0.0.1", "::1"]);
+  for (const list of Object.values(networkInterfaces())) for (const a of list ?? []) out.add(a.address.replace(/%.*$/, ""));
+  return out;
+}
+
+/**
+ * A request from a vault on this box: the peer is loopback, or one of this machine's own addresses (a hub bound to a
+ * specific address, which a vault child dials as its hub; cli embedded.ts), and it carries no proxy header (a public
+ * request a same-box proxy or tunnel forwarded is not one, request-layer.ts).
+ */
+function fromThisMachine(req: Request, peerAddr: string | null): boolean {
+  if (!peerAddr) return false;
+  const peer = peerAddr.replace(/^::ffff:/, "").replace(/%.*$/, "");
+  if (layerOf(req, peerAddr) === "loopback") return true;
+  return ownAddresses().has(peer) && layerOf(req, "127.0.0.1") === "loopback";
+}
+
 const str = (v: unknown, max: number): string | null => (typeof v === "string" && v.length <= max ? v : null);
 
 /**
@@ -263,7 +292,7 @@ const str = (v: unknown, max: number): string | null => (typeof v === "string" &
  */
 export async function handleInternalPushDeliver(req: Request, peerAddr: string | null, deps: PushRoutesDeps): Promise<Response> {
   if (req.method !== "POST") return err(405, "method_not_allowed", "use POST");
-  if (layerOf(req, peerAddr) !== "loopback") return err(404, "not_found", "not found");
+  if (!fromThisMachine(req, peerAddr)) return err(404, "not_found", "not found");
   const b = await body(req);
   const vault = str(b?.vault, 128);
   const m = req.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i);

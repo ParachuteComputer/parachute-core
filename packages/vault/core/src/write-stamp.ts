@@ -225,11 +225,6 @@ export function parseMemberClaim(payload: Record<string, unknown> | undefined, v
 }
 
 /**
- * Schema 34 (T-643 §6.2): top-level `shell` claim stamped by a hub ONLY for Parachute's own pre-registered shell
- * clients. Top-level beside `key` and `member` so older vaults ignore it cleanly on rollback. Fail-closed on a
- * present-but-non-boolean value so a malformed claim is never silently treated as absent or true.
- */
-/**
  * T-668: top-level `person` claim, the hub user a token signs in as (the hub stamps it on every token whose subject
  * is a user, never on an operator or service token). Only a caller with a person may write a
  * `parachute/notification` (notifications.ts). Fail closed: present but not a non-empty string equal to `sub` is a
@@ -243,6 +238,11 @@ export function parsePersonClaim(payload: Record<string, unknown> | undefined): 
   return p;
 }
 
+/**
+ * Schema 34 (T-643 §6.2): top-level `shell` claim stamped by a hub ONLY for Parachute's own pre-registered shell
+ * clients. Top-level beside `key` and `member` so older vaults ignore it cleanly on rollback. Fail-closed on a
+ * present-but-non-boolean value so a malformed claim is never silently treated as absent or true.
+ */
 export function parseShellClaim(payload: Record<string, unknown> | undefined): boolean {
   if (!payload || !("shell" in payload) || payload.shell === undefined) return false;
   if (typeof payload.shell === "boolean") return payload.shell;

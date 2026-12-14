@@ -81,6 +81,9 @@
  *   /account/mcp                  (POST/DELETE/OPTIONS) → account-level MCP
  *                                                (NIP-98 or account:self:* /
  *                                                host:admin Bearer)
+ *   /account/push/*               (T-668 2.3, push-routes.ts) → a person's push devices and mutes:
+ *                                                key (GET), devices (GET/POST), devices/<id> (DELETE),
+ *                                                devices/<id>/test (POST), mutes (GET/PUT/DELETE)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
@@ -111,6 +114,8 @@
  *   # "CSRF-belted" = strict same-origin Origin check on cookie-authed
  *   # mutations (hub#632, boundary C1) — origin-check.ts
  *   # `assertSameOriginForCookieMutation` carries the canonical enumeration.
+ *   /internal/push/deliver        (POST)       → a vault on this box hands over a notification to push (this machine only;
+ *                                                the vault's HMAC credential; T-668 2.3, push-routes.ts)
  *   /api/me                       (GET)        → who-am-I (session+CSRF+two_factor_enabled or hasSession:false)
  *   /api/admin-lock               (GET)        → screen-lock status (cookie-gated; first-admin)
  *   /api/admin-lock/{set,change,remove,unlock,lock,heartbeat} (POST) → manage the optional admin idle PIN lock (cookie-gated; CSRF)
@@ -2898,15 +2903,15 @@ export function hubFetch(
         );
       }
 
-      // Boot-readiness probe (hub#443). Used by the transient-state proxy
-      // error page's inline poll script to detect when a still-booting
-      // module has come up. Public + DB-free so it works during the pre-
-      // admin lockout (the page that polls it is itself served pre-auth).
-      // T-668 Phase 2.3: a vault on this box hands over a notification to push (loopback only, push-routes.ts).
+      // T-668 Phase 2.3: a vault on this box hands over a notification to push (this machine only, push-routes.ts).
       if (pathname === "/internal/push/deliver") {
         if (!getDb) return dbNotConfigured();
         return handleInternalPushDeliver(req, peerAddr, pushDeps(req, getDb()));
       }
+      // Boot-readiness probe (hub#443). Used by the transient-state proxy
+      // error page's inline poll script to detect when a still-booting
+      // module has come up. Public + DB-free so it works during the pre-
+      // admin lockout (the page that polls it is itself served pre-auth).
       if (pathname === "/api/ready") {
         // Embedded: 200 only once both databases are open and the vault answers, 503 before (v0.8 PLAN §3).
         if (embedded) {

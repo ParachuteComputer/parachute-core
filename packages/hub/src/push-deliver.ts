@@ -113,9 +113,10 @@ export function sourceLabel(db: Database, source: string | null | undefined, per
   }
   const shell = !!row && isShellClient(db, row.client_id);
   if (shell && row?.owner === person) return "You";
+  // Every label fits a mute's 96 characters (push_mutes.source), the wrapped form too.
   const label = cutUtf8(name, 80);
   const squashed = label.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (!shell && squashed.startsWith("parachute")) return `an app calling itself "${label}"`;
+  if (!shell && squashed.startsWith("parachute")) return `an app calling itself "${cutUtf8(name, 70)}"`;
   return label;
 }
 
@@ -241,12 +242,11 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
   if (ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
   const devices = listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
-  for (const d of devices) {
-    if ((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)) {
-      out.passed++;
-      continue;
-    }
-    const r = await sendToDevice(deps, d, ev, label);
+  const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
+  out.passed = devices.length - due.length;
+  // All at once: the hand-over answers within one push's timeout however many devices there are, well inside the
+  // vault's wait, so the vault never gives up on a delivery the hub then finishes (which would repeat it).
+  for (const r of await Promise.all(due.map((d) => sendToDevice(deps, d, ev, label)))) {
     if (r === "sent") out.sent++;
     else if (r === "refused") out.refused++;
     else if (r === "unreachable") out.unreachable++;

@@ -18,7 +18,12 @@ import { BlockList, isIP } from "node:net";
 
 export type Resolver = (host: string) => Promise<{ address: string; family: number }[]>;
 
-const systemResolver: Resolver = (host) => lookup(host, { all: true, verbatim: true });
+/** DNS, given at most 5 seconds: a resolver that hangs must not hold a delivery. */
+const systemResolver: Resolver = (host) =>
+  Promise.race([
+    lookup(host, { all: true, verbatim: true }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("dns timeout")), 5_000).unref?.()),
+  ]);
 
 /** The owner's trusted push hosts, lowercased. */
 export function trustedPushHosts(env: NodeJS.ProcessEnv = process.env): Set<string> {

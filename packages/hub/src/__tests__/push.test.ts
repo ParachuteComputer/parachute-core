@@ -7,7 +7,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
@@ -155,7 +155,9 @@ describe("/account/push routes", () => {
     expect(JSON.stringify(list)).not.toContain(dev.keys.p256dh);
     expect(JSON.stringify(list)).not.toContain("push.example.test");
 
-    expect((await call(d, `/account/push/devices/${id}`, aliceApp, "DELETE")).status).toBe(200);
+    // a third-party app holding alice's token can't take her devices away
+    expect((await call(d, `/account/push/devices/${id}`, aliceApp, "DELETE")).status).toBe(403);
+    expect((await call(d, `/account/push/devices/${id}`, aliceShell, "DELETE")).status).toBe(200);
     expect(listDevices(db, alice.id)).toEqual([]);
   });
 
@@ -230,13 +232,28 @@ describe("/account/push routes", () => {
     expect(env).toMatchObject({ v: 2, kind: "test", to: alice.id });
   });
 
-  test("mutes: put, list, delete", async () => {
-    const { aliceApp } = await setup();
+  test("mutes: put, list, delete; a third-party app can read them but not change them", async () => {
+    const { aliceApp, aliceShell } = await setup();
     const d = deps();
-    expect((await call(d, "/account/push/mutes", aliceApp, "PUT", { vault: "garden" })).status).toBe(200);
-    expect((await call(d, "/account/push/mutes", aliceApp, "PUT", { vault: "garden", source: "reminders", extra: 1 })).status).toBe(200);
+    expect((await call(d, "/account/push/mutes", aliceApp, "PUT", { vault: "garden" })).status).toBe(403);
+    expect((await call(d, "/account/push/mutes", aliceShell, "PUT", { vault: "garden" })).status).toBe(200);
+    expect((await call(d, "/account/push/mutes", aliceShell, "PUT", { vault: "garden", source: "reminders", extra: 1 })).status).toBe(200);
     expect(((await (await call(d, "/account/push/mutes", aliceApp)).json()) as any).mutes.map((m: any) => m.source)).toEqual(["", "reminders"]);
-    expect(((await (await call(d, "/account/push/mutes", aliceApp, "DELETE", { vault: "garden" })).json()) as any).unmuted).toBe(true);
+    expect((await call(d, "/account/push/mutes", aliceApp, "DELETE", { vault: "garden" })).status).toBe(403);
+    expect(((await (await call(d, "/account/push/mutes", aliceShell, "DELETE", { vault: "garden" })).json()) as any).unmuted).toBe(true);
+  });
+
+  test("an expired device frees its endpoint for whoever registers it next (a shared browser)", async () => {
+    const { aliceShell, bobShell, bob } = await setup();
+    const d = deps();
+    const key = (await (await call(d, "/account/push/key", aliceShell)).json()) as any;
+    const dev = await device();
+    const reg = { endpoint: "https://push.example.test/shared", keys: dev.keys, key_id: key.key_id, platform: "web", label: "Shared" };
+    expect((await call(d, "/account/push/devices", aliceShell, "POST", reg)).status).toBe(201);
+    expect((await call(d, "/account/push/devices", bobShell, "POST", reg)).status).toBe(409);
+    db.query("UPDATE push_devices SET renewed_at = 1, expires_at = 2").run();
+    expect((await call(d, "/account/push/devices", bobShell, "POST", reg)).status).toBe(201);
+    expect(listDevices(db, bob.id)).toHaveLength(1);
   });
 });
 
@@ -314,7 +331,7 @@ describe("delivery: what each device gets and what each answer does", () => {
     const { alice } = await registered();
     const svc = pushService();
     const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
-    const app = await token(alice.id, "some-third-party");
+    const app = await token(alice.id, "parachute-account");
     await call(deps(), "/account/push/mutes", app, "PUT", { vault: "garden", source: "reminders" });
     expect((await deliverEvent(dd, notice(alice.id))).skipped).toBe("muted");
     expect((await deliverEvent(dd, notice(alice.id, { source: "key:calendar" }))).sent).toBe(1);
@@ -336,6 +353,9 @@ describe("delivery: what each device gets and what each answer does", () => {
     const alice = await createUser(db, "alice", "alice-passphrase-1");
     expect(sourceLabel(db, "key:reminders", alice.id)).toBe("reminders");
     expect(sourceLabel(db, "key:Parachute", alice.id)).toBe('an app calling itself "Parachute"');
+    // the longest label still fits a mute (96 characters)
+    expect(Array.from(sourceLabel(db, `key:parachute-${"x".repeat(200)}`, alice.id)).length).toBeLessThanOrEqual(96);
+    expect(Array.from(sourceLabel(db, `key:${"y".repeat(200)}`, alice.id)).length).toBeLessThanOrEqual(96);
     expect(sourceLabel(db, "api", alice.id)).toBe("An app");
     expect(sourceLabel(db, null, alice.id)).toBe("An app");
   });
@@ -369,5 +389,8 @@ describe("POST /internal/push/deliver", () => {
     // a proxied public request never reaches it, credential or not
     expect((await handleInternalPushDeliver(req(vaultPushCredential(secret, "garden"), ev, { "cf-connecting-ip": "1.2.3.4" }), "127.0.0.1", d)).status).toBe(404);
     expect((await handleInternalPushDeliver(req(vaultPushCredential(secret, "garden")), "198.51.100.9", d)).status).toBe(404);
+    // a hub bound to one of this machine's own addresses: the vault dials that address, and is let in
+    const own = Object.values(networkInterfaces()).flat().find((a) => a && !a.internal && a.family === "IPv4")?.address;
+    if (own) expect((await handleInternalPushDeliver(req(vaultPushCredential(secret, "garden")), own, d)).status).toBe(200);
   });
 });
