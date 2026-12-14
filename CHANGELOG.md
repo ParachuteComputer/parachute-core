@@ -6,6 +6,17 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: search finds a record by its attachments' transcripts (T-701 C8; no schema change) [#PR]
+
+- **A voice memo is found by what was said.** Full-text search (MCP `query-records { search }`, REST
+  `GET /api/notes?search=`, literal, advanced and hybrid) also matches the words of every attachment's
+  `metadata.transcript`, ranked just below the body and above field values. A finished transcription, a retry or an
+  edited transcript re-indexes at once; deleting an attachment removes only its words. Tag-scoped keys see only the
+  records they could see before.
+- **The first open after the update re-indexes the vault once** (one write per note, as 0.9.3's field search did),
+  with no schema number: a 0.9.x engine of schema 35 still opens the vault and keeps the index right through its own
+  writes. `.transcript.md` notes are still written.
+
 ## Unreleased: an applet is checked as the app will run it, when it's written and on demand (T-721 Phase 1; no schema change) [#PR]
 
 - **A write of an applet says what the app would say of its code.** Every `parachute/applet` write (MCP
