@@ -2512,7 +2512,7 @@ export async function* walkNotesPaged(
  * generically off the FTS5 error text (`/no such column:/i`) rather than
  * re-parsing the query ourselves, since the SAME message also covers the
  * other real cause (an explicit `column:term` filter naming a column that
- * isn't one of `notes_fts`'s declared columns, `path`/`content`/`fields`) — the hint
+ * isn't one of `notes_fts`'s declared columns, `path`/`content`/`fields`/`transcripts`) — the hint
  * below covers both without claiming to know which one happened.
  */
 function advancedModeColumnHint(causeMessage: string): string | null {
@@ -2520,7 +2520,7 @@ function advancedModeColumnHint(causeMessage: string): string | null {
   return (
     `FTS5 read part of this query as column-filter syntax ("column:term") or as a ` +
     `leading "-" with no term to its left — NOT/"-" is a BINARY operator in FTS5 ` +
-    `("good -bad", not "-bad" alone). Indexed columns are "path", "content" and "fields". ` +
+    `("good -bad", not "-bad" alone). Indexed columns are "path", "content", "fields" and "transcripts". ` +
     `Add a preceding positive term before a NOT, quote the phrase to search it ` +
     `literally, or use search_mode:"literal" (the default) to skip advanced syntax entirely.`
   );
@@ -2630,7 +2630,7 @@ export function searchNotes(
 
   // Weighted bm25 relevance expression (vault#551 WS2C, schema v25):
   // `notes_fts` now indexes `path` (title, column 0) then `content` (body,
-  // column 1, then `fields` (0.9.3), column 2) — SEARCH_BM25_WEIGHTS bias ranking so a
+  // column 1, then `fields` (0.9.3), column 2, then `transcripts` (T-701 C8), column 3) — SEARCH_BM25_WEIGHTS bias ranking so a
   // title match outranks a passing body mention. Raw SQLite bm25 is
   // negative-is-better; `-1.0 * bm25(...)` flips it so bigger is more
   // relevant (see `Note.score`'s doc comment for the external contract).
@@ -2658,7 +2658,7 @@ export function searchNotes(
   // with unweighted `rank`, since many notes share "zero path matches")
   // would otherwise return in arbitrary/unstable order.
   // Field values rank below the title and body (0.9.3): a record found only through its fields comes after every
-  // record found in its path or content. bm25 alone can't promise that: it normalises by the length of the whole row,
+  // record found in its path, content or attachment transcripts (a voice memo's transcript is its text, T-701 C8). bm25 alone can't promise that: it normalises by the length of the whole row,
   // so a hit in a short record's fields can outscore a hit in a long body. Relevance order only, literal mode only
   // (advanced text is raw FTS5; its author can say `fields:` or `content:` themselves).
   const tier = mode === "literal" && opts?.sort === undefined ? fieldTierOf(ftsQuery) : null;
@@ -2709,8 +2709,8 @@ export function searchNotes(
 }
 
 /**
- * The "found in the title or body" tier of a literal search: 1 when the same words all match within path/content
- * alone, 0 when a field value is needed to match. `select(rowid, table)` is the SQL expression for one candidate row
+ * The "found in the title or body" tier of a literal search: 1 when the same words all match within path, content
+ * and attachment transcripts alone, 0 when a field value is needed to match. `select(rowid, table)` is the SQL expression for one candidate row
  * in `table`; `param` is its one bound value.
  */
 interface FieldTier {
@@ -2719,7 +2719,7 @@ interface FieldTier {
 }
 function fieldTierOf(ftsQuery: string): FieldTier {
   return {
-    param: `{path content} : (${ftsQuery})`,
+    param: `{path content transcripts} : (${ftsQuery})`,
     select: (rowidExpr, table) => `CASE WHEN ${rowidExpr} IN (SELECT rowid FROM ${table} AS tier_fts WHERE tier_fts.${table} MATCH ?) THEN 1 ELSE 0 END`,
   };
 }
@@ -2801,11 +2801,11 @@ function searchVisibleOnly(
   const ftsSql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'notes_fts'").get() as { sql: string } | null)?.sql ?? "";
   const tokenize = /tokenize\s*=\s*'([^']*)'/i.exec(ftsSql)?.[1] ?? "porter unicode61";
   const table = `visible_search_${++visibleSearchSeq}`;
-  db.run(`CREATE VIRTUAL TABLE temp.${table} USING fts5(path, content, fields, tokenize='${tokenize.replace(/'/g, "''")}')`);
+  db.run(`CREATE VIRTUAL TABLE temp.${table} USING fts5(path, content, fields, transcripts, tokenize='${tokenize.replace(/'/g, "''")}')`);
   try {
     db.prepare(`
-      INSERT INTO temp.${table}(rowid, path, content, fields)
-      SELECT rid, path, content, fields FROM notes_fts_source WHERE rid IN (SELECT value FROM json_each(?))
+      INSERT INTO temp.${table}(rowid, path, content, fields, transcripts)
+      SELECT rid, path, content, fields, transcripts FROM notes_fts_source WHERE rid IN (SELECT value FROM json_each(?))
     `).run(JSON.stringify(keep.map((r) => r.rowid)));
     return db.prepare(`
       SELECT n.*, (-1.0 * bm25(${table}, ${SEARCH_BM25_WEIGHTS})) AS score${tier ? `, ${tier.select(`${table}.rowid`, table)} AS tier` : ""}

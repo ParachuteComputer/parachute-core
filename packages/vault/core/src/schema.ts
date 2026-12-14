@@ -101,35 +101,84 @@ function fieldTextSql(m: string): string {
 }
 
 /**
+ * An attachment's transcript, from its metadata JSON in `m` (T-701 C8): `metadata.transcript` when it is a string,
+ * whatever `transcribe_status` says (a failed run's saved words count: they are the words there are), else NULL.
+ * Malformed JSON or a non-string transcript gives NULL rather than an error, so a bad value can't make a write fail.
+ * CASE, not AND, so json_type never sees text that isn't JSON.
+ */
+function transcriptSql(m: string): string {
+  return `(CASE WHEN json_valid(${m}) THEN CASE WHEN json_type(${m}, '$.transcript') = 'text' THEN json_extract(${m}, '$.transcript') END END)`;
+}
+
+/**
+ * The text of every transcript on note `id` (an SQL expression), in attachment order, joined with blank lines; NULL
+ * when none has one. Read through idx_attachments_note.
+ */
+function attachmentTextSql(id: string): string {
+  return `(SELECT group_concat(t, char(10, 10)) FROM (SELECT ${transcriptSql("a.metadata")} AS t FROM attachments a WHERE a.note_id = ${id} ORDER BY a.created_at, a.id) WHERE t <> '')`;
+}
+
+/**
+ * The search index's row for the note row `n`, as a value list in notes_fts column order, rowid first (rowid, path,
+ * content, fields, transcripts): what a 'delete' must repeat exactly and what an insert writes. Reads the stored side
+ * tables, never the metadata.
+ */
+function ftsRowSql(n: string): string {
+  return `${n}.rowid, COALESCE(${n}.path, ''), ${n}.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = ${n}.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = ${n}.id), '')`;
+}
+
+/**
+ * Re-index note `id` after its attachments' transcripts changed (T-701 C8): take its entry out with the text that was
+ * indexed, recompute `notes_attachment_text` from the attachments, put the entry back. Only when the note exists: an
+ * attachment deleted by the ON DELETE CASCADE of its note fires after the note row is gone, and then the note's own
+ * delete trigger takes the entry out with the stored text, which must still be there for that.
+ */
+function reindexTranscriptsSql(id: string): string {
+  return `
+  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) SELECT 'delete', ${ftsRowSql("n")} FROM notes n WHERE n.id = ${id};
+  DELETE FROM notes_attachment_text WHERE note_id = ${id} AND EXISTS (SELECT 1 FROM notes WHERE id = ${id});
+  INSERT INTO notes_attachment_text(note_id, text) SELECT n.id, t FROM notes n, (SELECT ${attachmentTextSql(id)} AS t) WHERE n.id = ${id} AND t IS NOT NULL;
+  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) SELECT ${ftsRowSql("n")} FROM notes n WHERE n.id = ${id};`;
+}
+
+/**
  * The insert trigger of the search index. It starts by clearing any field-text row left for the new id (a leftover can
  * only come from outside this code), so the new note's own text, or none, is what gets indexed. A DELETE has no
  * conflict clause for an outer `INSERT OR IGNORE` to override. ensureFtsInsertTrigger brings a vault that has the
- * earlier form of this trigger to this one.
+ * earlier form of this trigger to this one; keep the first DELETE's text as it is, since that is what it (and the
+ * same check in a 0.9.3 engine) looks for. The transcript text is computed from the attachments rather than assumed
+ * empty, for the same reason: a row can only be there from outside this code (foreign keys off).
  */
 const FTS_INSERT_TRIGGER_SQL = `CREATE TRIGGER IF NOT EXISTS notes_fts_insert AFTER INSERT ON notes BEGIN
   DELETE FROM notes_field_text WHERE note_id = new.id;
   INSERT INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT ${fieldTextSql("new.metadata")} AS t) WHERE t <> '';
-  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));
+  DELETE FROM notes_attachment_text WHERE note_id = new.id;
+  INSERT INTO notes_attachment_text(note_id, text) SELECT new.id, t FROM (SELECT ${attachmentTextSql("new.id")} AS t) WHERE t IS NOT NULL;
+  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = new.id), ''));
 END;`;
 
 /**
- * The search index over path, content and field values, as DDL. Column order matters: bm25(notes_fts, w0, w1, w2) in
- * core/src/notes.ts is positional (path, content, fields; weights in search-query.ts).
+ * The search index over path, content, field values and attachment transcripts, as DDL. Column order matters:
+ * bm25(notes_fts, w0, w1, w2, w3) in core/src/notes.ts is positional (path, content, fields, transcripts; weights in
+ * search-query.ts).
  *
  * External content, read from the view `notes_fts_source` (notes joined to `notes_field_text`, which holds each
- * record's field text, one small row per record that has any). FTS5 needs every one of its columns in the content
- * table for 'rebuild', 'integrity-check', snippet() and highlight(), and `notes` has no field-text column; a column
- * on `notes` would change the shape of the table every older engine reads with `SELECT n.*`, and a second FTS table
- * would need two indexes ranked against each other. A view that computes the text from the metadata would be simplest,
- * but FTS5 reads a view with a schema-qualified name, under which SQLite can't find json_tree ("no such table:
- * main.json_tree"), so 'rebuild' would fail; the stored text is also what makes the 'delete' commands exact.
+ * record's field text, and to `notes_attachment_text`, which holds the finished transcripts of its attachments; one
+ * small row per record that has any). FTS5 needs every one of its columns in the content table for 'rebuild',
+ * 'integrity-check', snippet() and highlight(), and `notes` has neither text; a column on `notes` would change the
+ * shape of the table every older engine reads with `SELECT n.*`, and a second FTS table would need two indexes ranked
+ * against each other. A view that computes the text from the metadata would be simplest, but FTS5 reads a view with a
+ * schema-qualified name, under which SQLite can't find json_tree ("no such table: main.json_tree"), so 'rebuild' would
+ * fail; the stored text is also what makes the 'delete' commands exact.
  *
- * The triggers are the only writers of `notes_field_text`. FTS5's 'delete' needs the exact values that were indexed,
- * so they read the old text from the table, not from OLD.metadata. They live in the database file, so an older
- * engine that opens a vault of this shape keeps the index right through its own writes.
+ * The triggers are the only writers of `notes_field_text` and `notes_attachment_text`. FTS5's 'delete' needs the
+ * exact values that were indexed, so they read the old text from those tables, not from OLD.metadata. They live in
+ * the database file, so an older engine that opens a vault of this shape keeps the index right through its own
+ * writes, attachments included.
  *
  * UPDATE OF content, path, metadata, with a WHEN so a write that changes none of them (or sets metadata to what it
- * was) doesn't rewrite the index entry.
+ * was) doesn't rewrite the index entry. On attachments, a WHEN on the transcript itself, so the progress ticks and
+ * status changes a transcription writes to the same metadata never touch the index.
  */
 const NOTES_FTS_SQL = `
 CREATE TABLE IF NOT EXISTS notes_field_text (
@@ -137,14 +186,20 @@ CREATE TABLE IF NOT EXISTS notes_field_text (
   text TEXT NOT NULL
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS notes_attachment_text (
+  note_id TEXT PRIMARY KEY,
+  text TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE VIEW IF NOT EXISTS notes_fts_source AS
-  SELECT n.rowid AS rid, COALESCE(n.path, '') AS path, n.content AS content, COALESCE(f.text, '') AS fields
-  FROM notes n LEFT JOIN notes_field_text f ON f.note_id = n.id;
+  SELECT n.rowid AS rid, COALESCE(n.path, '') AS path, n.content AS content, COALESCE(f.text, '') AS fields, COALESCE(x.text, '') AS transcripts
+  FROM notes n LEFT JOIN notes_field_text f ON f.note_id = n.id LEFT JOIN notes_attachment_text x ON x.note_id = n.id;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
   path,
   content,
   fields,
+  transcripts,
   content='notes_fts_source',
   content_rowid='rid',
   tokenize='porter unicode61'
@@ -153,16 +208,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 ${FTS_INSERT_TRIGGER_SQL}
 
 CREATE TRIGGER IF NOT EXISTS notes_fts_delete AFTER DELETE ON notes BEGIN
-  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));
+  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) VALUES('delete', ${ftsRowSql("old")});
   DELETE FROM notes_field_text WHERE note_id = old.id;
+  DELETE FROM notes_attachment_text WHERE note_id = old.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS notes_fts_update AFTER UPDATE OF content, path, metadata ON notes
 WHEN old.content IS NOT new.content OR old.path IS NOT new.path OR old.metadata IS NOT new.metadata BEGIN
-  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields) VALUES('delete', old.rowid, COALESCE(old.path, ''), old.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = old.id), ''));
+  INSERT INTO notes_fts(notes_fts, rowid, path, content, fields, transcripts) VALUES('delete', ${ftsRowSql("old")});
   DELETE FROM notes_field_text WHERE note_id = old.id;
   INSERT OR REPLACE INTO notes_field_text(note_id, text) SELECT new.id, t FROM (SELECT ${fieldTextSql("new.metadata")} AS t) WHERE t <> '';
-  INSERT INTO notes_fts(rowid, path, content, fields) VALUES (new.rowid, COALESCE(new.path, ''), new.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = new.id), ''));
+  INSERT INTO notes_fts(rowid, path, content, fields, transcripts) VALUES (${ftsRowSql("new")});
+END;
+
+CREATE TRIGGER IF NOT EXISTS attachments_fts_insert AFTER INSERT ON attachments
+WHEN ${transcriptSql("new.metadata")} IS NOT NULL BEGIN${reindexTranscriptsSql("new.note_id")}
+END;
+
+CREATE TRIGGER IF NOT EXISTS attachments_fts_update AFTER UPDATE OF metadata ON attachments
+WHEN old.note_id IS new.note_id AND ${transcriptSql("old.metadata")} IS NOT ${transcriptSql("new.metadata")} BEGIN${reindexTranscriptsSql("new.note_id")}
+END;
+
+CREATE TRIGGER IF NOT EXISTS attachments_fts_move AFTER UPDATE OF note_id ON attachments
+WHEN old.note_id IS NOT new.note_id AND (${transcriptSql("old.metadata")} IS NOT NULL OR ${transcriptSql("new.metadata")} IS NOT NULL) BEGIN${reindexTranscriptsSql("old.note_id")}${reindexTranscriptsSql("new.note_id")}
+END;
+
+CREATE TRIGGER IF NOT EXISTS attachments_fts_delete AFTER DELETE ON attachments
+WHEN ${transcriptSql("old.metadata")} IS NOT NULL BEGIN${reindexTranscriptsSql("old.note_id")}
 END;
 `;
 
@@ -577,9 +649,10 @@ CREATE TABLE IF NOT EXISTS schema_version (
   applied_at TEXT NOT NULL
 );
 
--- Full-text search on a note's path (title), content (body) AND field values (0.9.3). See NOTES_FTS_SQL above this
--- string: the three columns, the view that feeds them and the three sync triggers are one piece of DDL, shared
--- with ensureFtsFields (the step that brings an older vault to this shape without a schema number).
+-- Full-text search on a note's path (title), content (body), field values (0.9.3) and attachment transcripts
+-- (T-701 C8). See NOTES_FTS_SQL above this string: the four columns, the view that feeds them and the sync triggers
+-- on notes and attachments are one piece of DDL, shared with ensureFtsColumns (the step that brings an older vault
+-- to this shape without a schema number).
 ${NOTES_FTS_SQL}
 
 -- Indexes
@@ -784,7 +857,7 @@ export function unnumberedStepsDone(db: Database): boolean {
     !hasColumn(db, "tags", "fields") &&
     hasColumn(db, "tags", "created_via") && // ensureTagCreators (T-476)
     (!hasTable(db, "note_versions") || hasColumn(db, "note_versions", "via_kind")) && // ensureRevisionKeyKind (0.9.1)
-    (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "fields")) && // ensureFtsFields (0.9.3)
+    (!hasTable(db, "notes") || hasColumn(db, "notes_fts", "transcripts")) && // ensureFtsColumns (0.9.3 fields, T-701 C8 transcripts)
     (!hasTable(db, "notes") || ftsInsertTriggerIsCurrent(db)) && // ensureFtsInsertTrigger (0.9.3)
     hasTable(db, "key_names") && // ensureKeyNames (T-476 picks)
     (!hasTable(db, "attachments") || hasIndex(db, "idx_attachments_path")) // ensureAttachmentsPathIndex (T-684)
@@ -810,7 +883,7 @@ export function initSchema(db: Database): void {
       ensurePathNocaseIndex(db);
       ensureRevisionKeyKind(db);
       ensureTagCreators(db);
-      ensureFtsFields(db);
+      ensureFtsColumns(db);
       ensureFtsInsertTrigger(db);
       ensureKeyNames(db);
       ensureAttachmentsPathIndex(db);
@@ -977,8 +1050,8 @@ export function initSchema(db: Database): void {
   ensureRevisionKeyKind(db);
   // Who defined each tag/type, for write access's own types (T-476).
   ensureTagCreators(db);
-  // Field values in the search index (0.9.3): a third notes_fts column, rebuilt once.
-  ensureFtsFields(db);
+  // Field values (0.9.3) and attachment transcripts (T-701 C8) in the search index: notes_fts columns, rebuilt once.
+  ensureFtsColumns(db);
   // The insert trigger clears a leftover field-text row first (0.9.3).
   ensureFtsInsertTrigger(db);
   // Each key's plain name and kind, for "who wrote it" (T-476 picks, key-names.ts).
@@ -1007,28 +1080,37 @@ export function initSchema(db: Database): void {
 }
 
 /**
- * Field values in search (0.9.3): bring notes_fts to the three-column shape of NOTES_FTS_SQL and index every note's
- * field text, once. Deliberately NOT a SCHEMA_VERSION bump, like ensurePathNocaseIndex: an older engine of this
- * schema number still opens the vault, reads its search index (its bm25 call names two weights; the third column
- * gets the default 1.0, so it ranks a field hit like a body hit until that engine is updated) and edits it through
- * these same triggers. initSchema's fast path checks for the `fields` column instead.
+ * Field values (0.9.3) and attachment transcripts (T-701 C8) in search: bring notes_fts to the four-column shape of
+ * NOTES_FTS_SQL and index every note's field text and transcript text, once. Deliberately NOT a SCHEMA_VERSION bump,
+ * like ensurePathNocaseIndex: an older engine of this schema number still opens the vault, reads its search index (its
+ * bm25 call names fewer weights; a column it doesn't name gets the default 1.0, and a 0.9.3 engine's literal-search
+ * tier counts path and content only, so it ranks a transcript-only hit with the field-only hits, until that engine is
+ * updated) and edits it through these same triggers, which live in the file. initSchema's fast
+ * path checks for the last column, `transcripts`, instead. A vault in the three-column (0.9.3) shape takes the same
+ * one-time rebuild as a two-column one.
  *
  * One transaction (drop, create, rebuild) so a crash leaves the old shape and the next open does it again, never a
  * new but empty index that looks done (the migrateToV25 lesson). The drop makes the old index's pages free and the
  * rebuild writes the new ones: on a Durable Object that is one row write per note plus the index segments, once.
  */
-function ensureFtsFields(db: Database): void {
+function ensureFtsColumns(db: Database): void {
   if (!hasTable(db, "notes")) return;
-  if (hasColumn(db, "notes_fts", "fields")) return;
+  if (hasColumn(db, "notes_fts", "transcripts")) return;
   transaction(db, () => {
     db.exec("DROP TRIGGER IF EXISTS notes_fts_insert");
     db.exec("DROP TRIGGER IF EXISTS notes_fts_delete");
     db.exec("DROP TRIGGER IF EXISTS notes_fts_update");
+    db.exec("DROP TRIGGER IF EXISTS attachments_fts_insert");
+    db.exec("DROP TRIGGER IF EXISTS attachments_fts_update");
+    db.exec("DROP TRIGGER IF EXISTS attachments_fts_move");
+    db.exec("DROP TRIGGER IF EXISTS attachments_fts_delete");
     db.exec("DROP TABLE IF EXISTS notes_fts");
     db.exec("DROP VIEW IF EXISTS notes_fts_source");
     db.exec("DROP TABLE IF EXISTS notes_field_text");
+    db.exec("DROP TABLE IF EXISTS notes_attachment_text");
     db.exec(NOTES_FTS_SQL);
     db.exec(`INSERT OR REPLACE INTO notes_field_text(note_id, text) SELECT id, t FROM (SELECT id, ${fieldTextSql("metadata")} AS t FROM notes) WHERE t <> ''`);
+    db.exec(`INSERT OR REPLACE INTO notes_attachment_text(note_id, text) SELECT id, t FROM (SELECT n.id AS id, ${attachmentTextSql("n.id")} AS t FROM notes n WHERE n.id IN (SELECT note_id FROM attachments)) WHERE t IS NOT NULL`);
     db.exec("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')");
   });
 }
@@ -1042,7 +1124,7 @@ function ftsInsertTriggerIsCurrent(db: Database): boolean {
 
 /**
  * Give a vault that has the earlier insert trigger (which left a stale field-text row in place for a record with no
- * field values) the current one. Unnumbered like ensureFtsFields, with its check in unnumberedStepsDone. Only the
+ * field values) the current one. Unnumbered like ensureFtsColumns, with its check in unnumberedStepsDone. Only the
  * trigger changes: it writes no data and the index stays as it is.
  */
 function ensureFtsInsertTrigger(db: Database): void {

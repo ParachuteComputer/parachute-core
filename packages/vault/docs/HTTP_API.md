@@ -1302,6 +1302,16 @@ Query params:
     left out). They sit in a third indexed column, `fields`, below the body:
     a note found only through a field value comes after every note found in
     its title or body. An edit that changes only metadata re-indexes at once.
+  - **Attachment transcripts are searched too (T-701 C8).** `search=` also
+    matches the words of an attachment's `metadata.transcript` (a finished,
+    or a partial saved, transcription), so a voice memo with an empty body is
+    found by what was said. Every transcript on a record sits in a fourth
+    indexed column, `transcripts`, ranked just below the body and above field
+    values. The index follows the attachment: a transcription that finishes,
+    a retry or an edited transcript re-indexes at once, removing an attachment
+    removes its words, and progress updates leave the index alone. Tag scope
+    applies as to any other hit. In advanced mode the column can be named
+    (`transcripts:word`).
   - **`score` field.** Every search result (`Note` or `NoteIndex` — carried
     onto the lean shape too, since search's default response IS
     `NoteIndex[]`) now carries a `score: number`. Higher is more relevant;
