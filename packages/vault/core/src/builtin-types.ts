@@ -789,6 +789,10 @@ export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, BuiltinType>> = {
  */
 export const RENAMED_BUILTINS: Readonly<Record<string, BuiltinType>> = { "parachute/bundle": "parachute/setup" };
 
+/** The name a built-in has now: `parachute/bundle` → `parachute/setup`; any other name as it is. */
+export const renamedBuiltin = (name: string): string =>
+  Object.prototype.hasOwnProperty.call(RENAMED_BUILTINS, name) ? RENAMED_BUILTINS[name]! : name;
+
 /** Exact check against the 16 built-in types (look-alikes are ordinary user types with no power: §5.1). */
 export const isBuiltinType = (name: unknown): name is BuiltinType =>
   typeof name === "string" && BY_TYPE.has(name);

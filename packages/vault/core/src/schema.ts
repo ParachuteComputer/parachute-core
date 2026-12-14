@@ -2539,7 +2539,9 @@ function renameBuiltinType(db: Database, from: string, to: string): void {
     const both = db.prepare("SELECT name, fields FROM types WHERE name IN (?, ?)").all(from, to) as { name: string; fields: string | null }[];
     if (both.length === 2) {
       const [oldF, newF] = [from, to].map((n) => parseJsonObjectSafe(both.find((r) => r.name === n)!.fields));
-      const merged = { ...oldF, ...newF };
+      // not a field the engine declares on the built-in: its definition is the registry's
+      const added = Object.fromEntries(Object.entries(oldF!).filter(([k]) => !(k in def.fields)));
+      const merged = { ...added, ...newF };
       if (Object.keys(merged).length > Object.keys(newF!).length) db.prepare("UPDATE types SET fields = ? WHERE name = ?").run(JSON.stringify(merged), to);
     }
     db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(to, from);

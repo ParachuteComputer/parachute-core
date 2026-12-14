@@ -83,7 +83,7 @@ import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
 import {
   BuiltinRecordError,
   builtinOf,
-  RENAMED_BUILTINS,
+  renamedBuiltin,
   builtinsIn,
   isBuiltinType,
   pathMatchesPinned,
@@ -590,7 +590,7 @@ export class BunSqliteStore implements Store {
       if (!b) return null;
       if (b.type === "parachute/held" && typeof meta.was === "string") {
         // a record held as a `parachute/bundle` is a held setup (T-734)
-        return builtinOf(RENAMED_BUILTINS[meta.was] ?? meta.was) ?? b;
+        return builtinOf(renamedBuiltin(meta.was)) ?? b;
       }
       return b;
     };
@@ -681,7 +681,7 @@ export class BunSqliteStore implements Store {
       const effExisting = effectiveBuiltin(existingBuiltin, existingMeta)!;
       const removing = params.op === "delete" || !nextBuiltin || nextBuiltin.type !== existingBuiltin.type;
       // Repairing a held record by swapping parachute/held -> was counts as a write on `was`, not a delete
-      const repairingHeld = existingBuiltin.type === "parachute/held" && typeof existingMeta.was === "string" && nextBuiltin?.type === (RENAMED_BUILTINS[existingMeta.was] ?? existingMeta.was);
+      const repairingHeld = existingBuiltin.type === "parachute/held" && typeof existingMeta.was === "string" && nextBuiltin?.type === renamedBuiltin(existingMeta.was);
       checkClass(effExisting, removing && !repairingHeld ? "remove" : "write");
     }
 
@@ -725,7 +725,7 @@ export class BunSqliteStore implements Store {
     }
     const pinnedTypeAtPath = pinnedTrustTypeForPath(finalPath);
     if (pinnedTypeAtPath) {
-      const isHeldForIt = nextBuiltin?.type === "parachute/held" && finalMeta.was === pinnedTypeAtPath;
+      const isHeldForIt = nextBuiltin?.type === "parachute/held" && typeof finalMeta.was === "string" && renamedBuiltin(finalMeta.was) === pinnedTypeAtPath;
       if (nextBuiltin?.type !== pinnedTypeAtPath && !isHeldForIt) {
         throw new BuiltinRecordError(
           `Path "${finalPath}" is reserved for ${pinnedTypeAtPath} trust records.`,

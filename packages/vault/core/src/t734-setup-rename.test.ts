@@ -61,10 +61,10 @@ describe("T-734: the old name from outside the doors", () => {
     expect(typesOf(db, stray.id)).toEqual(["parachute/setup"]);
   });
 
-  test("when both rows exist (a rollback wrote the old one again), fields a person added to either are kept", () => {
+  test("when both rows exist (a rollback wrote the old one again), fields a person added to either are kept, never one the engine declares", () => {
     const { db } = fresh();
     db.prepare("UPDATE types SET fields = ? WHERE name = 'parachute/setup'").run(JSON.stringify({ colour: { type: "string" } }));
-    db.prepare("INSERT INTO types (name, fields, origin, hidden) VALUES ('parachute/bundle', ?, 'builtin', 1)").run(JSON.stringify({ rank: { type: "integer" }, colour: { type: "number" } }));
+    db.prepare("INSERT INTO types (name, fields, origin, hidden) VALUES ('parachute/bundle', ?, 'builtin', 1)").run(JSON.stringify({ rank: { type: "integer" }, colour: { type: "number" }, slug: { type: "integer" } }));
     initSchema(db);
     expect(rowsNamed(db)).toEqual([{ name: "parachute/setup", origin: "builtin" }]);
     expect(JSON.parse((db.prepare("SELECT fields FROM types WHERE name = 'parachute/setup'").get() as { fields: string }).fields)).toEqual({
