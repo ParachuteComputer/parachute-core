@@ -220,6 +220,9 @@ export async function mintOperatorToken(
     // operator can act against any vault in this hub. Empty `vault_scope`
     // is the "no restriction" sentinel (matches the admin OAuth shape).
     vaultScope: [],
+    // T-668: the operator's bearer speaks for the box, not for a person, so it carries no `person` claim and can
+    // neither write a notification nor own a push device.
+    person: false,
     extraClaims: { [OPERATOR_TOKEN_SCOPE_SET_CLAIM]: scopeSet },
     ...(opts.jti !== undefined ? { jti: opts.jti } : {}),
     ...(opts.now !== undefined ? { now: opts.now } : {}),

@@ -6,6 +6,27 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a box sends push notifications (T-668 Phase 2.3; no schema change) [#PR]
+
+- **A notification written on a box reaches the person's devices.** Parachute's own app registers a device with the
+  hub (`POST /account/push/devices`, after `GET /account/push/key`, which also names the `account_id` every push
+  carries as `to`); each `parachute/notification` written for that
+  person, and each one marked read, is sealed (Web Push, RFC 8291, every push exactly 1,638 bytes) and sent with the
+  hub's VAPID signature. `GET`/`DELETE /account/push/devices[/<id>]`, `POST /account/push/devices/<id>/test` (6 an
+  hour) and `GET`/`PUT`/`DELETE /account/push/mutes` (a vault, or one sender in it) complete the set. A device says how
+  much a push may show: `none` (no words of the notification), `sender`, or `preview` (title and the first 200
+  characters).
+- **Hub tokens now name their person.** A token the hub signs for a user carries `person: <user id>`; an operator's or
+  a service's token never does. The vault reads it, so a person's own keys and apps can write a notification on a
+  box; an operator or service token is refused `403 notification_person_required` as before.
+- **Push servers on private addresses are refused** (loopback, private, link-local, CGNAT, ULA), checked when a device
+  registers and again at every send, and the connection goes to the address checked. A push server on the owner's
+  own network (a self-hosted ntfy) is allowed by name: `parachute config set push.trusted_hosts <host>`
+  (`PARACHUTE_TRUSTED_PUSH_HOSTS`).
+- The vault's outbox (`notification_outbox`) is made on the first notification, never at open: schema 35 and a fresh
+  vault's tables are unchanged. A restore empties it, so a backup never sends its old notifications again. hub.db
+  keeps schema 24 (three additive tables: `push_devices`, `push_mutes`, `push_signing_keys`).
+
 ## Unreleased: search finds a record by its attachments' transcripts (T-701 C8; no schema change) [#PR]
 
 - **A voice memo is found by what was said.** Full-text search (MCP `query-records { search }`, REST

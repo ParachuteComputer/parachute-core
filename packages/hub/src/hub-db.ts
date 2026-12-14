@@ -28,6 +28,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { adoptLiveTokens, hasTokensToAdopt } from "./keys.ts";
+import { ensurePush } from "./push-store.ts";
 
 export function hubDbPath(configDir: string = CONFIG_DIR): string {
   return join(configDir, "hub.db");
@@ -984,6 +985,8 @@ export function migrate(db: Database): void {
   ensureGrantGenerations(db);
   ensureSharing(db);
   ensureVaultWords(db);
+  // T-668 Phase 2.3: push devices, mutes and the VAPID key (push-store.ts). Additive like the three above.
+  ensurePush(db);
 }
 
 /**

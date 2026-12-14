@@ -8,6 +8,17 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Added (T-668 Phase 2.3: the hub as a push sender)
+- `person` claim on every access token whose `sub` is a hub user (`jwt-sign.ts`); `mintOperatorToken` passes
+  `person: false`; a caller's `extraClaims.person` is stripped.
+- `/account/push/key` (returns `account_id`, the `to` every push carries), `/account/push/devices` (POST needs `shell`), `/account/push/devices/<id>` (DELETE),
+  `/account/push/devices/<id>/test` (`shell`, 6/hour/person), `/account/push/mutes` (push-routes.ts). Bearer with a
+  `person` claim, or the session cookie (mutations: same origin + `x-csrf-token`). Unknown body fields are ignored.
+- `POST /internal/push/deliver`: loopback only, `Authorization: Bearer HMAC-SHA256(<home>/push-loopback.key, vault)`.
+- RFC 8291 sealer + VAPID ES256 on Web Crypto (push-crypto.ts); resolve-and-pin SSRF guard with
+  `PARACHUTE_TRUSTED_PUSH_HOSTS` (push-ssrf.ts); per-answer device upkeep (push-deliver.ts).
+- hub.db: `push_devices`, `push_mutes`, `push_signing_keys` via `ensurePush` (additive; schema stays 24).
+
 ### Fixed (T-700 round 3)
 - `POST /account/vaults/<v>/token` with `scoped_tags` in the body: `400 scoped_tags_unsupported` (was a whole-vault
   token) (R3-P2-04).

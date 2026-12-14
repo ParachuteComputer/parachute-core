@@ -23,7 +23,8 @@ import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig,
 import { existsSync, rmSync } from "fs";
 import { migrateVaultKeys } from "./token-store.ts";
 import { resolveFirstBootVaultName, reservedNameSquatWarnings } from "./vault-name.ts";
-import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, VaultDataUnreadableError, vaultUnreadable, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
+import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, VaultDataUnreadableError, vaultUnreadable, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler, openVaultStores, setNotificationWake } from "./vault-store.ts";
+import { startPushOutbox } from "./push-outbox.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
 import { startAttachmentTicketSweep, stopAttachmentTicketSweep } from "./attachment-tickets.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -919,6 +920,24 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       });
     });
     undo.push(() => setVaultReplacedHandler(null));
+
+    // T-668 Phase 2.3: the notification outbox drain (push-outbox.ts) — woken by each notification write, and on a
+    // timer for what came due while the box was off; plus the hourly purge of expired notifications.
+    const pushOutbox = startPushOutbox({
+      openVaults: () => openVaultStores(),
+      getStore: (name) => {
+        try {
+          return getVaultStore(name);
+        } catch {
+          return null;
+        }
+      },
+    });
+    setNotificationWake((name) => pushOutbox.wake(name));
+    undo.push(() => {
+      setNotificationWake(null);
+      pushOutbox.stop();
+    });
     const syncTimer = setInterval(() => syncVaults(), VAULT_SYNC_MS);
     syncTimer.unref?.();
     undo.push(() => clearInterval(syncTimer));

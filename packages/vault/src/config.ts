@@ -123,6 +123,11 @@ function envFilePath(): string {
   return join(vaultHomePath(), ".env");
 }
 
+/** The ecosystem root (`PARACHUTE_HOME`, else `~/.parachute`), read now. */
+export function configRoot(): string {
+  return configDirPath();
+}
+
 export const CONFIG_DIR = configDirPath();
 export const VAULT_HOME = join(CONFIG_DIR, "vault");
 export const DATA_DIR = join(VAULT_HOME, "data");

@@ -6,6 +6,13 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-668 Phase 2.3: the box's notification outbox; no schema change)
+- A hub JWT's `person` claim becomes `AuthResult.person` (core `write-stamp.ts` `parsePersonClaim`; a claim that isn't
+  the token's `sub` is a 401). REST and MCP standing carry it, so a person's token may write `parachute/notification`.
+- `push-outbox.ts`: `notification_outbox` made on first use inside the record's write (never by `initSchema`), drained
+  to the hub's `/internal/push/deliver` on each write and every 30 s, retried at 1 m / 5 m / 30 m / 2 h, dropped after
+  the fifth failure or 24 h past due; expired notifications purged hourly on a running server.
+
 ### Added / Changed (T-709: writer names over MCP, `manage-types` says vault-wide, the host's own page first; no schema change)
 - **Who wrote, in words, over MCP:** `query-records` (and `query-notes`) names a record's writers beside their keys:
   `createdViaName` / `lastUpdatedViaName` next to `createdVia` / `lastUpdatedVia`, and `via_name` next to a version's

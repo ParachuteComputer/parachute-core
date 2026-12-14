@@ -200,7 +200,7 @@
 {"key":"account/refusal.vault-taken","value":{"error":"vault_taken","status":409}}
 {"key":"account/token.lifetime","value":600}
 {"key":"account/token.reply.shape","value":{"aud":"string","expires_at":"string","scopes":["string"],"token":"string"}}
-{"key":"account/vault-token.claims","value":["aud","client_id","exp","iat","iss","jti","scope","shell","sub","vault_scope"]}
+{"key":"account/vault-token.claims","value":["aud","client_id","exp","iat","iss","jti","person","scope","shell","sub","vault_scope"]}
 {"key":"account/vault-token.default-scope","value":"vault:<v>:read vault:<v>:write"}
 {"key":"account/vault-token.lifetime","value":7776000}
 {"key":"account/vault-token.reply.expires_at","value":"string"}
@@ -254,7 +254,7 @@
 {"key":"connect/registration.reply.keys","value":["client_id","client_id_issued_at","client_name","grant_types","redirect_uris","response_types","same_hub","status","token_endpoint_auth_method"]}
 {"key":"connect/revocation-list","value":{"shape":{"generated_at":"string","jtis":[]},"status":200}}
 {"key":"connect/revoke.access-still-works","value":"stops at once"}
-{"key":"connect/token.claims","value":["aud","client_id","exp","iat","iss","jti","key","key_label","scope","sub","vault_scope"]}
+{"key":"connect/token.claims","value":["aud","client_id","exp","iat","iss","jti","key","key_label","person","scope","sub","vault_scope"]}
 {"key":"connect/token.lifetime","value":900}
 {"key":"connect/token.reply.shape","value":{"access_token":"string","expires_in":"number","refresh_token":"string","scope":"string","services":{"vault":{"url":"string","version":"string"},"vault:<v>":{"url":"string","version":"string"}},"token_type":"string","vault":"string"}}
 {"key":"connect/written-by.stamp","value":{"by":"string","via":"key:<client>"}}

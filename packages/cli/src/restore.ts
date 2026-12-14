@@ -51,6 +51,7 @@ import { confineAssetPath } from "@openparachute/vault/src/asset-paths.ts";
 import { validateVaultName } from "@openparachute/vault/src/vault-name.ts";
 import vaultPkg from "@openparachute/vault/package.json" with { type: "json" };
 import { readExportFormat } from "@openparachute/vault/core/src/portable-md.ts";
+import { clearOutbox } from "@openparachute/vault/core/src/notification-outbox.ts";
 import { assetsRoot, backupSettings, homeFiles, homeVaults, inside, listSnapshots, type Manifest, real, recordsIn, sha256File, snapshotDate, type Unreadable } from "./backup.ts";
 import { databases, readDatabase } from "./home.ts";
 import { EXIT, Exit, keepRevocations, type KeptRevocations, type NotCarried, servedBy, SourceUnusable, withReleaseLock } from "./release.ts";
@@ -435,6 +436,30 @@ function under(root: string, rel: string): string {
   return at;
 }
 
+/**
+ * Empty `notification_outbox` (made on first use by the vault's push outbox, vault core notification-outbox.ts) in
+ * every staged vault.db that is a plain file of the staged home: restoring a backup must never push its old
+ * notifications again. A vault without the table is left as it is.
+ */
+export function clearStagedOutboxes(staged: string): number {
+  let cleared = 0;
+  for (const dir of vaultFolders(staged)) {
+    const file = join(staged, dir, "vault.db");
+    try {
+      if (!lstatSync(file).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const db = new Database(file);
+    try {
+      cleared += clearOutbox(db);
+    } finally {
+      db.close();
+    }
+  }
+  return cleared;
+}
+
 function checkDatabases(root: string, rels: string[]): void {
   for (const rel of rels.filter(isDb)) {
     const bad = integrity(join(root, rel));
@@ -525,6 +550,8 @@ function restoreHomeLocked(home: string, snap: Snapshot, live: boolean, env: Nod
     }
     for (const [rel, hash] of Object.entries(snap.manifest.files)) copyChecked(under(join(snap.path, "home"), rel), under(staged, rel), hash, rel);
     checkDatabases(staged, Object.keys(snap.manifest.files));
+    // T-668 Phase 2.3: a restored vault never sends the notifications that were queued when the snapshot was taken.
+    clearStagedOutboxes(staged);
     // Where each vault reads its files once restored: the restored settings say (vault/.env's ASSETS_DIR), or the env.
     if (snap.v2) {
       for (const vault of dbVaults) {
@@ -812,7 +839,8 @@ export function restoreVault(home: string, snap: Snapshot, vault: string, asName
     const db = new Database(join(staged, "vault.db"));
     try {
       // Its triggers too: a copy must not fire the live vault's webhooks.
-      for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger", "triggers"]) {
+      // And its notification outbox (T-668 Phase 2.3): a copy never sends the old vault's queued pushes.
+      for (const table of ["tokens", "oauth_codes", "mcp_mint_ledger", "triggers", "notification_outbox"]) {
         if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) db.run(`DELETE FROM ${table}`);
       }
     } finally {

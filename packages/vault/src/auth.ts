@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parseShellClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, parseShellClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -225,8 +225,9 @@ export interface AuthResult {
   shell?: boolean;
   /**
    * T-668: the account this credential signed in as, from a door's signed claim. Only a caller with a person may
-   * create a `parachute/notification` (core notifications.ts) or mark one read. Unset here: each door wires its own
-   * claim (parachute-cloud's token, the hub's JWT) in its own change; until then no credential on this box has one.
+   * create a `parachute/notification` (core notifications.ts) or mark one read. On this box: a hub JWT's `person`
+   * claim (write-stamp.ts parsePersonClaim), which the hub signs for a user's tokens and never for an operator's or a
+   * service's. Legacy keys, VAULT_AUTH_TOKEN and the operator channel carry none.
    */
   person?: string | null;
 }
@@ -852,6 +853,7 @@ async function authenticateHubJwt(
     const payload = decodeJwt(token) as Record<string, unknown>;
     const key = parseKeyClaim(payload);
     const shell = parseShellClaim(payload);
+    const person = parsePersonClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
     // T-576 (P2-1): a member may not shape the vault, and the member checks run for callers without admin, so a
     // token that is both would skip them. The hub never signs one (users.ts vaultVerbsForRole, jwt-sign.ts); a token
@@ -901,6 +903,8 @@ async function authenticateHubJwt(
       grant,
       skills_pin,
       shell: shell && scoped_tags === null && grant === null,
+      // T-668: the hub's signed `person` claim (write-stamp.ts parsePersonClaim): who a notification is written for.
+      ...(person !== null ? { person } : {}),
     };
   } catch (err) {
     if (err instanceof MalformedSkillsPinError) {
