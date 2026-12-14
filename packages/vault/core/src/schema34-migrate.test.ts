@@ -146,7 +146,7 @@ function migrate(v: VaultName): Migrated {
   return m;
 }
 
-/** What the documented reshape does to a blob's keys (§8.2): the older `app` blob reads as `bundle`; settings drop three keys. */
+/** What the documented reshape does to a blob's keys (§8.2): the older `bundle` and `app` blobs read as `setup`; settings drop three keys. */
 const DROPPED_SETTINGS_KEYS = ["bar", "start", "app"];
 
 function expectSameValue(got: unknown, want: unknown, where: string): void {
@@ -214,7 +214,7 @@ function expectFieldsSurvive(id: string, path: string | null, before: Record<str
   const back = unshape({ types, tags: [], fields: after }).fields;
   const def = BUILTINS.find((b) => b.type === builtin)!;
   const spec = def.blob!;
-  const oldBlobKey = [spec.name, ...("older" in spec && spec.older ? [spec.older] : [])].find((n) => typeof before[n] === "object" && before[n] !== null);
+  const oldBlobKey = [spec.name, ...("older" in spec ? (spec.older ?? []) : [])].find((n) => typeof before[n] === "object" && before[n] !== null);
   expect({ where, oldBlobKey }).not.toEqual({ where, oldBlobKey: undefined });
   const oldBlob = before[oldBlobKey!] as Record<string, unknown>;
   const newBlob = back[spec.name] as Record<string, unknown>;
@@ -362,7 +362,7 @@ describe("schema 34 survival gate on real 0.9.0 vaults", () => {
     expect(JSON.stringify(stray.after.approval)).toBe(JSON.stringify(stray.before.approval));
 
     const draft = held(st, "heldWasWhy");
-    expect(draft.after.was).toBe("parachute/bundle");
+    expect(draft.after.was).toBe("parachute/setup");
     expect(draft.after.why).toContain("contract");
     expect(draft.after.before_held).toEqual({ was: "draft one", why: "trying the bar" });
     expect(draft.after.bundle).toEqual(draft.before.bundle);

@@ -15,7 +15,7 @@ import { nearestName, stripTagHash } from "./tag-hierarchy.js";
 export type BuiltinType =
   | "parachute/applet"
   | "parachute/component"
-  | "parachute/bundle"
+  | "parachute/setup"
   | "parachute/theme"
   | "parachute/frame"
   | "parachute/view"
@@ -68,7 +68,8 @@ export interface StructuredFieldSpec {
 export type BlobSpec =
   | {
       name: string;
-      older?: string;
+      /** Older blob keys the same record used, tried in order after `name` (`bundle:` then `app:` for a setup). */
+      older?: readonly string[];
       keys: readonly string[] | "all";
       slug: boolean;
       rename?: Readonly<Record<string, string>>;
@@ -327,14 +328,16 @@ export const BUILTINS: readonly BuiltinDef[] = [
     },
   },
   {
-    type: "parachute/bundle",
-    description: "A workspace bundle assembling applets, bar layout, and theme.",
-    legacy: ["parachute-bundle", "parachute-app"],
-    blob: { name: "bundle", older: "app", keys: "all", slug: true },
+    // Called a bundle until T-734 (12-14): `parachute/bundle` (a schema-34/35 name) is a legacy name like the
+    // pre-v34 tags; ensureBuiltinTypes moves its type row and records to `parachute/setup` in place.
+    type: "parachute/setup",
+    description: "A personal setup: bar layout, groups, start screen, and optional theme.",
+    legacy: ["parachute-setup", "parachute/bundle", "parachute-bundle", "parachute-app"],
+    blob: { name: "setup", older: ["bundle", "app"], keys: "all", slug: true },
     audience: "builder",
     cls: "builder",
     openTopLevel: true,
-    body: "Plain-English summary of the bundle.",
+    body: "Plain-English summary of the setup.",
     fields: {
       contract: { type: "integer", required: true, since: 1 },
       slug: { type: "string", required: true, unique: true, since: 1 },
@@ -377,6 +380,27 @@ export const BUILTINS: readonly BuiltinDef[] = [
           shipped: { type: "string" },
         },
       },
+      // named sets of places the app shows together (a grouped bar spot, a sidebar section); a place is shaped like a `bar` entry
+      groups: {
+        type: "object",
+        many: true,
+        since: 1,
+        fields: {
+          name: { type: "string", required: true },
+          glyph: { type: "string" },
+          places: {
+            type: "object",
+            many: true,
+            fields: {
+              hub: { type: "string" },
+              vault: { type: "string" },
+              applet: { type: "string" },
+              screen: { type: "string", enum: ["home", "connect"] },
+              shipped: { type: "string" },
+            },
+          },
+        },
+      },
       start: {
         type: "object",
         since: 1,
@@ -395,7 +419,7 @@ export const BUILTINS: readonly BuiltinDef[] = [
           type: { type: "string", required: true },
           hub: { type: "string" },
           vault: { type: "string", required: true },
-          // null: open in the vault itself (the app's bundles.ts)
+          // null: open in the vault itself (the app's setup reader, bundles.ts before T-734)
           applet: { type: "string" },
         },
       },
@@ -539,6 +563,8 @@ export const BUILTINS: readonly BuiltinDef[] = [
           name: { type: "string" },
         },
       },
+      // the setup in use; `bundle` is the same, from app builds before T-734, kept so their writes aren't refused
+      setup: { type: "string", since: 1 },
       bundle: { type: "string", since: 1 },
       services: {
         type: "object",
@@ -741,8 +767,10 @@ export const OLD_PLAIN_PLATFORM_NAMES: Readonly<Record<string, BuiltinType>> = {
 /** All legacy names → their built-in type, for preserving reach of existing scopes, grants, and `private_tags` (§2.4). */
 export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, BuiltinType>> = {
   ...OLD_PLAIN_PLATFORM_NAMES,
-  "parachute-bundle": "parachute/bundle",
-  "parachute-app": "parachute/bundle",
+  "parachute-setup": "parachute/setup",
+  "parachute/bundle": "parachute/setup",
+  "parachute-bundle": "parachute/setup",
+  "parachute-app": "parachute/setup",
   "parachute-theme": "parachute/theme",
   "parachute-frame": "parachute/frame",
   "parachute-view": "parachute/view",
@@ -753,6 +781,17 @@ export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, BuiltinType>> = {
   "parachute-keys": "parachute/keys",
   "parachute-allowed": "parachute/allowed",
 };
+
+/**
+ * Built-in types renamed after schema 34 shipped, old name → new (T-734: a bundle is a setup). Unlike the pre-v34 names
+ * these were real type names in a vault: `ensureBuiltinTypes` moves a vault's records off the old one on open, and
+ * import translates an export that still names it. Input through the doors translates it as a legacy name.
+ */
+export const RENAMED_BUILTINS: Readonly<Record<string, BuiltinType>> = { "parachute/bundle": "parachute/setup" };
+
+/** The name a built-in has now: `parachute/bundle` → `parachute/setup`; any other name as it is. */
+export const renamedBuiltin = (name: string): string =>
+  Object.prototype.hasOwnProperty.call(RENAMED_BUILTINS, name) ? RENAMED_BUILTINS[name]! : name;
 
 /** Exact check against the 16 built-in types (look-alikes are ordinary user types with no power: §5.1). */
 export const isBuiltinType = (name: unknown): name is BuiltinType =>
@@ -997,13 +1036,16 @@ const subjectOfEvent = (ev: unknown): string | undefined => {
   return d ? d[1] : undefined;
 };
 
-function blobOf(b: BuiltinDef, fields: Record<string, unknown>): { blob: Record<string, unknown> | null; rest: Record<string, unknown> } {
-  if (!b.blob) return { blob: null, rest: fields };
-  const names = [b.blob.name, ...("older" in b.blob && b.blob.older ? [b.blob.older] : [])];
+function blobOf(
+  b: BuiltinDef,
+  fields: Record<string, unknown>,
+): { blob: Record<string, unknown> | null; key: string; rest: Record<string, unknown> } {
+  if (!b.blob) return { blob: null, key: "", rest: fields };
+  const names = [b.blob.name, ...("older" in b.blob ? (b.blob.older ?? []) : [])];
   const found = names.find((n) => plain(fields[n]));
-  if (!found) return { blob: null, rest: fields };
+  if (!found) return { blob: null, key: "", rest: fields };
   const { [found]: blob, ...rest } = fields;
-  return { blob: blob as Record<string, unknown>, rest };
+  return { blob: blob as Record<string, unknown>, key: found, rest };
 }
 
 const SUBJECT_PARTS = ["hub", "vault", "record", "applet"] as const;
@@ -1154,7 +1196,7 @@ export function reshape(r: ReshapeInput, opts: ReshapeOpts = {}): ShapedRecord {
     const outTypes = [b.type, ...others(types)];
     const outTags = others(tags);
     if (b.type === "parachute/held") return { types: [...new Set(outTypes)], tags: outTags, fields: { ...fields } };
-    const { blob, rest } = blobOf(b, fields);
+    const { blob, key, rest } = blobOf(b, fields);
     if (!blob) return { types: [...new Set(outTypes)], tags: outTags, fields: { ...fields } };
     const flat = flatOf(b, blob);
     const clash = Object.keys(flat).find((k) => k in rest && !sameJsonValue(rest[k], flat[k]));
@@ -1162,7 +1204,7 @@ export function reshape(r: ReshapeInput, opts: ReshapeOpts = {}): ShapedRecord {
       return {
         types: ["parachute/held", ...others(types)],
         tags: outTags,
-        fields: heldFields(fields, b.type, `${b.blob!.name}.${clash} and the top-level ${clash} differ`),
+        fields: heldFields(fields, b.type, `${key}.${clash} and the top-level ${clash} differ`),
       };
     }
     return { types: [...new Set(outTypes)], tags: outTags, fields: { ...rest, ...flat } };

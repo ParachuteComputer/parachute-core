@@ -295,7 +295,7 @@ export function appletRecipe(links: AppletLinks): string {
 person a card with what it asks for, and runs it after they tap **Allow**. You can't allow it for them.
 
 **Vocabulary:** **theme** (tokens) → **parts** (the kit) → **components** (vault records) → **applets** (screens) →
-**bundles** (which applets, where); styles use **theme tokens** and **your own CSS**.
+**setups** (which applets, where: the bar and its groups); styles use **theme tokens** and **your own CSS**.
 
 ## The record
 
@@ -425,8 +425,31 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
    code, or a new ask, always needs their Allow. Say so when a change widens \`access\`. Give them the reply's
    \`link\` again.
 
-Leave alone what isn't yours to change: the person's approvals (\`Parachute/Approvals/\`), their bundles
-(\`Parachute/Bundles/\`) unless they ask for a pin or a home, and other applets.
+Leave alone what isn't yours to change: the person's approvals (\`Parachute/Approvals/\`), their setups
+(type \`parachute/setup\`, wherever they are) unless they ask for a pin or a home, and other applets.
+
+## Putting it on their bar
+
+Only when the person asks. Their bar lives in a setup: a \`parachute/setup\` record (new ones go at \`Parachute/Setups/<slug>\`; older
+ones may be at \`Parachute/Bundles/<slug>\`).
+Read theirs first (\`query-records { type: "parachute/setup", include_fields: true }\`) and change only the lists you mean to:
+
+\`\`\`json
+update-record {
+  "id": "<their setup's id>",
+  "if_updated_at": "<its updatedAt>",
+  "fields": {
+    "bar": [{ "screen": "home" }, { "vault": "<vault name>", "applet": "tasks" }],
+    "groups": [{ "name": "Garden", "glyph": "🌱", "places": [{ "vault": "<vault name>", "applet": "seeds" }, { "vault": "<vault name>", "applet": "harvest" }] }]
+  }
+}
+\`\`\`
+
+- \`bar\` is the spots in order. A spot, and each of a group's \`places\`, is one of: an applet (its \`slug\` as \`applet\`, the
+  vault's name as \`vault\`, and the hub's address as \`hub\` as their setup's other spots give it), a screen of the app (\`screen\`: \`"home"\` or \`"connect"\`), or a \`shipped\` one.
+- \`groups\` gathers several places under one \`name\` (and an optional one-character \`glyph\`).
+- Both are lists, so the one you send replaces the old one whole: send every spot, not just the new one. Any other key
+  is refused.
 
 ## More
 

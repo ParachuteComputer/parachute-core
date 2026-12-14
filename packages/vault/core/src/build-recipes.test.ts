@@ -74,7 +74,7 @@ describe("the applet recipe's parts and examples", () => {
     expect(APPLET_RECIPE).toContain("docs/PARTS.md#adding-a-part");
     expect(APPLET_RECIPE).toContain("docs/WRITE-AN-APPLET.md");
     expect(APPLET_RECIPE).toContain("check-applet");
-    expect(APPLET_RECIPE).toMatch(/\*\*theme\*\*[\s\S]*\*\*parts\*\*[\s\S]*\*\*components\*\*[\s\S]*\*\*applets\*\*[\s\S]*\*\*bundles\*\*/);
+    expect(APPLET_RECIPE).toMatch(/\*\*theme\*\*[\s\S]*\*\*parts\*\*[\s\S]*\*\*components\*\*[\s\S]*\*\*applets\*\*[\s\S]*\*\*setups\*\*/);
     expect(APPLET_RECIPE).toMatch(/`fields` merge at any depth/);
     for (const e of APPLET_EXAMPLES_LIST) {
       expect(e.record.path, e.title).toStartWith("Parachute/Applets/");

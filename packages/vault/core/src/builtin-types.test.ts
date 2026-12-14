@@ -6,10 +6,12 @@ import {
   isBuiltinType,
   isLegacyParachuteName,
   isOldPlainPlatformName,
+  LEGACY_SCOPE_ALIASES,
   isReservedParachuteName,
   pinnedTrustTypeForPath,
   reshape,
   scopeableBuiltinProblem,
+  typeOfLegacy,
   unshape,
   validateBuiltinRecord,
 } from "./builtin-types.js";
@@ -19,7 +21,7 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
     expect(BUILTINS.map((b) => b.type)).toEqual([
       "parachute/applet",
       "parachute/component",
-      "parachute/bundle",
+      "parachute/setup",
       "parachute/theme",
       "parachute/frame",
       "parachute/view",
@@ -160,7 +162,7 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
     };
     const out = reshape(clashing);
     expect(out.types).toEqual(["parachute/held"]);
-    expect(out.fields.was).toBe("parachute/bundle");
+    expect(out.fields.was).toBe("parachute/setup");
     expect(out.fields.why).toContain("bundle.name");
     expect(out.fields.bundle).toEqual(clashing.fields.bundle);
     expect(out.fields.name).toBe("Top Name");
@@ -195,8 +197,8 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
   });
 
   test("validateBuiltinRecord reports exact nested paths, enforces trust closed top-level, near-name warns, and honors newer needs", () => {
-    const bundle = builtinOf("parachute/bundle")!;
-    const bad = validateBuiltinRecord(bundle, {
+    const setup = builtinOf("parachute/setup")!;
+    const bad = validateBuiltinRecord(setup, {
       contract: 1,
       slug: "uni",
       sources: [
@@ -214,7 +216,7 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
     expect(badTrust.violations.some((v) => v.path === "sneak" && v.reason === "unknown_key")).toBe(true);
 
     // Newer needs keeps unknown keys inside declared object with warning
-    const future = validateBuiltinRecord(bundle, {
+    const future = validateBuiltinRecord(setup, {
       contract: 1,
       slug: "uni",
       needs: ENGINE_APP_LEVEL + 5,
@@ -222,5 +224,61 @@ describe("builtin-types registry & reshape (T-643 Phase 2)", () => {
     });
     expect(future.violations).toEqual([]);
     expect(future.warnings.some((w) => w.code === "newer_needs")).toBe(true);
+  });
+
+  test("T-734: a setup was a bundle; every old name and blob still lands on parachute/setup", () => {
+    for (const old of ["parachute/bundle", "parachute-bundle", "parachute-app", "parachute-setup"]) {
+      expect(isLegacyParachuteName(old), old).toBe(true);
+      expect(typeOfLegacy(old), old).toBe("parachute/setup");
+      expect(LEGACY_SCOPE_ALIASES[old], old).toBe("parachute/setup");
+      // a scope or grant naming it is still allowed (a builder type), as it was
+      expect(scopeableBuiltinProblem(old), old).toBeNull();
+    }
+    expect(isBuiltinType("parachute/bundle")).toBe(false);
+    // a v33 record with any of the three blob keys, or a schema-34/35 record typed parachute/bundle
+    for (const [tag, key] of [["parachute-bundle", "bundle"], ["parachute-app", "app"], ["parachute-bundle", "setup"]] as const) {
+      const out = reshape({ tags: [tag], fields: { [key]: { contract: 1, id: "daily", name: "Daily" } } });
+      expect(out, `${tag} ${key}`).toEqual({ types: ["parachute/setup"], tags: [], fields: { contract: 1, slug: "daily", name: "Daily" } });
+    }
+    const v35 = reshape({ types: ["parachute/bundle", "pinned"], fields: { contract: 1, slug: "daily" } });
+    expect(v35).toEqual({ types: ["parachute/setup", "pinned"], tags: [], fields: { contract: 1, slug: "daily" } });
+    // the round trip writes the new blob name, which reads back the same
+    const back = unshape(v35);
+    expect(back.fields).toEqual({ setup: { contract: 1, id: "daily" } });
+    expect(reshape({ tags: back.tags, fields: back.fields })).toEqual({ types: ["parachute/setup"], tags: [], fields: { contract: 1, slug: "daily" } });
+  });
+
+  test("T-734: setup groups validate strictly; settings take setup and the older bundle", () => {
+    const setup = builtinOf("parachute/setup")!;
+    const good = validateBuiltinRecord(setup, {
+      contract: 1,
+      slug: "daily",
+      bar: [{ screen: "home" }, { vault: "notes", applet: "tasks" }],
+      groups: [
+        { name: "Garden", glyph: "🌱", places: [{ hub: "https://hub.example.test", vault: "notes", applet: "seeds" }, { screen: "connect" }, { shipped: "inbox" }] },
+        { name: "Empty" },
+      ],
+    });
+    expect(good).toEqual({ violations: [], warnings: [] });
+    const bad = validateBuiltinRecord(setup, {
+      contract: 1,
+      slug: "daily",
+      groups: [
+        { name: "Garden", colour: "green", places: [{ vault: "notes", applet: "seeds", label: "Seeds" }, { screen: "settings" }] },
+        { glyph: "x" },
+        "Garden",
+      ],
+    });
+    const paths = bad.violations.map((v) => `${v.path} ${v.reason}`);
+    expect(paths).toContain("groups[0].colour unknown_key");
+    expect(paths).toContain("groups[0].places[0].label unknown_key");
+    expect(paths).toContain("groups[0].places[1].screen enum_mismatch");
+    expect(paths).toContain("groups[1].name missing_required");
+    expect(paths).toContain("groups[2] type_mismatch");
+
+    const settings = builtinOf("parachute/settings")!;
+    expect(validateBuiltinRecord(settings, { setup: "daily" }).violations).toEqual([]);
+    expect(validateBuiltinRecord(settings, { bundle: "daily" }).violations).toEqual([]);
+    expect(validateBuiltinRecord(settings, { setup: 7 }).violations.map((v) => v.path)).toEqual(["setup"]);
   });
 });
