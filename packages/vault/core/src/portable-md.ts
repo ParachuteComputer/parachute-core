@@ -93,6 +93,7 @@ import {
   heldFields,
   isBuiltinType,
   isLegacyParachuteName,
+  RENAMED_BUILTINS,
   pathMatchesPinned,
   pinnedTrustTypeForPath,
   reshape,
@@ -3096,7 +3097,8 @@ async function importVaultReplay(
   const skillSubtypes = format <= 2 ? legacySkillSubtypes(schemaEntries.map((e) => e.frontmatter)) : new Set<string>();
   for (const { fromTypesDir, frontmatter: rawFrontmatter } of schemaEntries) {
     let frontmatter = rawFrontmatter;
-    const tagName = typeof frontmatter.name === "string" ? frontmatter.name : null;
+    // a built-in renamed since the export (T-734) takes its added fields to the new name
+    const tagName = typeof frontmatter.name === "string" ? (RENAMED_BUILTINS[frontmatter.name] ?? frontmatter.name) : null;
     if (!tagName) continue;
     // Legacy format 1/2 platform names (`parachute-*`) are already registered as `parachute/*` built-ins.
     if (!fromTypesDir && isLegacyParachuteName(tagName)) continue;
@@ -3399,6 +3401,8 @@ async function importVaultReplay(
       importedTags = reshaped.tags;
       importedMeta = Object.keys(reshaped.fields).length > 0 ? reshaped.fields : rawMetadata ? {} : undefined;
     }
+    // T-734: an export from before a built-in's rename names the old type (`parachute/bundle` is `parachute/setup`).
+    importedTypes = [...new Set(importedTypes.map((t) => RENAMED_BUILTINS[t] ?? t))];
 
     // Schema 34 (§2.7): Built-in import policy table:
     // - Carried Allows (`parachute/allowed`): ALWAYS skipped (no write stamp in export).

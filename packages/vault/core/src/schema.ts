@@ -11,6 +11,7 @@ import { rebuildCompactState } from "./history-compact-state.js";
 import { ensureKeyNames } from "./key-names.js";
 import {
   BUILTINS,
+  RENAMED_BUILTINS,
   builtinOf,
   builtinsIn,
   heldFields,
@@ -2495,7 +2496,10 @@ export function ensureBuiltinTypes(db: Database): void {
   const existing = new Set(
     (db.prepare("SELECT name FROM types WHERE origin = 'builtin'").all() as { name: string }[]).map((r) => r.name),
   );
-  if (existing.size >= BUILTINS.length && BUILTINS.every((b) => existing.has(b.type))) return;
+  // any origin: an import or a store-level write before this engine may have left the old name as a plain type
+  const renamed = Object.entries(RENAMED_BUILTINS).filter(([from]) => db.prepare("SELECT 1 FROM types WHERE name = ?").get(from));
+  for (const [from, to] of renamed) renameBuiltinType(db, from, to);
+  if (renamed.length === 0 && existing.size >= BUILTINS.length && BUILTINS.every((b) => existing.has(b.type))) return;
   const now = new Date().toISOString();
   const upsert = db.prepare(`
     INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at)
@@ -2509,6 +2513,37 @@ export function ensureBuiltinTypes(db: Database): void {
     for (const b of BUILTINS) {
       upsert.run(b.type, b.description, now, now);
     }
+  });
+}
+
+/**
+ * T-734: `parachute/bundle` became `parachute/setup` with no SCHEMA_VERSION bump (before public beta). A vault a
+ * schema-34/35 engine wrote keeps a `parachute/bundle` type row and records typed with it; on open, their types move
+ * to `parachute/setup` and the old row goes. Record contents, `updated_at` and write stamps are untouched: only the
+ * type name changes, as a `manage-types` rename would. Input that still says `parachute/bundle` (an older app build)
+ * is translated as a legacy name (builtin-types.ts), so it keeps working.
+ */
+function renameBuiltinType(db: Database, from: string, to: string): void {
+  const def = BUILTINS.find((b) => b.type === to)!;
+  const now = new Date().toISOString();
+  transaction(db, () => {
+    db.prepare(`
+      INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at)
+      SELECT ?, ?, fields, '[]', NULL, 'builtin', 1, created_at, ? FROM types WHERE name = ?
+      ON CONFLICT(name) DO NOTHING
+    `).run(to, def.description, now, from);
+    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(to, from);
+    // a field a person indexed on the old type keeps its declarer, or the store would prune its column
+    if (hasTable(db, "indexed_fields")) {
+      const rows = db.prepare("SELECT field, declarer_tags FROM indexed_fields WHERE declarer_tags LIKE ?").all(`%${JSON.stringify(from)}%`) as { field: string; declarer_tags: string }[];
+      for (const r of rows) {
+        const names = parseJsonStringArray(r.declarer_tags);
+        if (!names.includes(from)) continue;
+        db.prepare("UPDATE indexed_fields SET declarer_tags = ? WHERE field = ?").run(JSON.stringify([...new Set(names.map((n) => (n === from ? to : n)))]), r.field);
+      }
+    }
+    db.prepare("DELETE FROM record_types WHERE type_name = ?").run(from);
+    db.prepare("DELETE FROM types WHERE name = ?").run(from);
   });
 }
 

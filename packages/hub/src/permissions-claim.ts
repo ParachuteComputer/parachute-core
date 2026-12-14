@@ -168,7 +168,7 @@ const UNSCOPEABLE_BUILTINS = new Set([
 
 /**
  * Schema 34 (T-643 §2.4): scoped keys and grants may never name the root `parachute` namespace or any shell/trust
- * built-in type. Builder/open/admin built-ins may be named explicitly (`parachute/applet`, `parachute/bundle`, etc.).
+ * built-in type. Builder/open/admin built-ins may be named explicitly (`parachute/applet`, `parachute/setup`, etc.).
  */
 export function scopedBuiltinProblem(permissions: unknown): string | null {
   const tags =
@@ -181,7 +181,7 @@ export function scopedBuiltinProblem(permissions: unknown): string | null {
     const clean = raw.replace(/^#/, "").trim();
     const lower = clean.toLowerCase();
     if (lower === "parachute" || lower === "parachute/") {
-      return `permissions.scoped_tags cannot name "parachute": name specific built-in types instead (e.g. "parachute/bundle")`;
+      return `permissions.scoped_tags cannot name "parachute": name specific built-in types instead (e.g. "parachute/setup")`;
     }
     if (UNSCOPEABLE_BUILTINS.has(lower)) {
       return `permissions.scoped_tags cannot name "${clean}": shell and trust built-in records cannot be reached by scoped keys or grants`;

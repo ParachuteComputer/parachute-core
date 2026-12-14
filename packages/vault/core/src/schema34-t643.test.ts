@@ -482,9 +482,9 @@ describe("T-643 Phase 2 (Schema 34)", () => {
     expect((applet.metadata as any).custom_note).toBe("keep-me");
     expect((applet.metadata as any).applet).toBeUndefined();
 
-    // 2. Legacy parachute-app -> parachute/bundle
+    // 2. Legacy parachute-app -> parachute/setup
     const bundle = (await store.getNote("01A00000000000000000000002"))!;
-    expect(bundle.types).toEqual(["parachute/bundle"]);
+    expect(bundle.types).toEqual(["parachute/setup"]);
     expect((bundle.metadata as any).name).toBe("Studio");
     expect((bundle.metadata as any).sources).toEqual([{ applet: "tracker", hub: "https://hub.example", vault: "main" }]);
 
@@ -640,7 +640,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
   });
 
   test("Built-in validation enforces nested paths, closed objects, gate/needs floor, and future needs tolerance", () => {
-    const bundleDef = BUILTIN_TYPES["parachute/bundle"]!;
+    const bundleDef = BUILTIN_TYPES["parachute/setup"]!;
     const bad = validateBuiltinRecord(bundleDef, {
       contract: 1,
       slug: "demo",
@@ -727,18 +727,18 @@ describe("T-643 Phase 2 (Schema 34)", () => {
 
     // Builder class: owner write allowed, member & scoped refused
     const bundle = await store.createNote("# B", {
-      path: "Parachute/Bundles/b1",
-      types: ["parachute/bundle"],
+      path: "Parachute/Setups/b1",
+      types: ["parachute/setup"],
       metadata: { name: "B1" },
       skillAuthority: "caller-may-not",
       standing: OWNER_WRITE_NO_SHELL,
     });
-    expect(bundle.types).toEqual(["parachute/bundle"]);
+    expect(bundle.types).toEqual(["parachute/setup"]);
 
     await expect(
       store.createNote("# Member Bundle", {
-        path: "Parachute/Bundles/b2",
-        types: ["parachute/bundle"],
+        path: "Parachute/Setups/b2",
+        types: ["parachute/setup"],
         metadata: { name: "B2" },
         skillAuthority: "caller-may-not",
         standing: MEMBER_WRITE_NO_SHELL,
@@ -747,8 +747,8 @@ describe("T-643 Phase 2 (Schema 34)", () => {
 
     await expect(
       store.createNote("# Scoped Bundle", {
-        path: "Parachute/Bundles/b3",
-        types: ["parachute/bundle"],
+        path: "Parachute/Setups/b3",
+        types: ["parachute/setup"],
         metadata: { name: "B3" },
         skillAuthority: "caller-may-not",
         standing: SCOPED_WRITE,
@@ -989,13 +989,13 @@ describe("T-643 Phase 2 (Schema 34)", () => {
     }
   });
 
-  test("Gate 9 (§8.2): Restoring a pre-v34 bundle version yields a valid schema-34 parachute/bundle", async () => {
+  test("Gate 9 (§8.2): Restoring a pre-v34 bundle version yields a valid schema-34 parachute/setup", async () => {
     const db = new Database(":memory:");
     initSchema(db);
     const store = new SqliteStore(db);
     const bundle = await store.createNote("# Bundle v2", {
-      path: "Parachute/Bundles/my-bundle",
-      types: ["parachute/bundle"],
+      path: "Parachute/Setups/my-bundle",
+      types: ["parachute/setup"],
       metadata: { name: "Current", sources: [{ vault: "main" }] },
       skillAuthority: "caller-may",
       standing: OWNER_ADMIN,
@@ -1021,7 +1021,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
       skillAuthority: "caller-may",
       standing: OWNER_ADMIN,
     });
-    expect(restored.types).toEqual(["parachute/bundle"]);
+    expect(restored.types).toEqual(["parachute/setup"]);
     expect((restored.metadata as any).name).toBe("Restored Old");
     expect((restored.metadata as any).sources).toEqual([{ vault: "old" }]);
     expect((restored.metadata as any).bundle).toBeUndefined();
@@ -1039,8 +1039,8 @@ describe("T-643 Phase 2 (Schema 34)", () => {
       standing: OWNER_ADMIN,
     });
     const bundle = await store.createNote("# Bundle", {
-      path: "Parachute/Bundles/b1",
-      types: ["parachute/bundle"],
+      path: "Parachute/Setups/b1",
+      types: ["parachute/setup"],
       metadata: { name: "B1" },
       skillAuthority: "caller-may",
       standing: OWNER_ADMIN,
@@ -1051,7 +1051,7 @@ describe("T-643 Phase 2 (Schema 34)", () => {
     // Link far-end includes `types` (§6.1)
     const links = linkOps.getLinksHydrated(db, book.id);
     expect(links.length).toBe(1);
-    expect(links[0]!.targetNote.types).toEqual(["parachute/bundle"]);
+    expect(links[0]!.targetNote.types).toEqual(["parachute/setup"]);
 
     const tools = shapeRecordSurface(generateMcpTools(store, { maySkills: true, standing: OWNER_ADMIN }), {
       db,
@@ -1067,14 +1067,14 @@ describe("T-643 Phase 2 (Schema 34)", () => {
     const listed = (await call("list-types", {})) as any;
     expect(Array.isArray(listed.types)).toBe(true);
     expect(listed.types.some((t: any) => t.name === "book")).toBe(true);
-    expect(listed.types.some((t: any) => t.name === "parachute/bundle")).toBe(false);
+    expect(listed.types.some((t: any) => t.name === "parachute/setup")).toBe(false);
     expect(listed.types[0].kind).toBeUndefined();
     expect(listed.also.tags).toBeGreaterThanOrEqual(1);
     expect(listed.also.hidden).toBeGreaterThanOrEqual(15);
 
     // list-types { builtin: true } shows builder built-ins, hides plumbing built-ins
     const builtins = (await call("list-types", { builtin: true })) as any;
-    expect(builtins.types.some((t: any) => t.name === "parachute/bundle")).toBe(true);
+    expect(builtins.types.some((t: any) => t.name === "parachute/setup")).toBe(true);
     expect(builtins.types.some((t: any) => t.name === "parachute/settings")).toBe(false);
 
     // Unnamed query leaves out hidden built-ins and reports left_out.hidden

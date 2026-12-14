@@ -6,6 +6,25 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Changed (T-734: a bundle is a setup; `groups` on it; no schema change, still schema 35)
+- **`parachute/bundle` is now `parachute/setup`** ("A personal setup: bar layout, groups, start screen, and optional
+  theme."), the word the app uses for it. A vault a schema-34/35 engine wrote keeps working: on open,
+  `ensureBuiltinTypes` moves its `parachute/bundle` type row and every record typed with it to `parachute/setup`
+  (record contents, `updated_at` and write stamps untouched; no new schema stamp). A type row of that name of any
+  origin is folded in, so one left by a direct store write or an import is too.
+- **The old name still works at the doors:** a write or a query naming `parachute/bundle` (an app build from before
+  the rename) is translated to `parachute/setup`, with the `legacy_platform_name` warning, as `parachute-bundle` and
+  `parachute-app` are. A key or grant scoped to `parachute/bundle` reaches setups. An export made before the rename
+  imports as `parachute/setup`. Records come back typed `parachute/setup`, so an app that matches the type name on
+  records it reads needs the new name.
+- **Older blobs:** a pre-v34 record's blob may be `setup:`, `bundle:` or `app:` (a blob spec's `older` is now a list);
+  a held record's `why` names the blob key the record actually had.
+- **`groups` on a setup:** named sets of places (`{ name, glyph?, places?: [{ hub?, vault?, applet?, screen?, shipped? }] }`),
+  checked strictly at both doors like `bar`: an unknown key in a group or a place is refused.
+- **`parachute/settings` takes `setup`** (the setup in use) beside the older `bundle`, which stays accepted.
+- **The applet recipe** says setups (`Parachute/Setups/`) and shows how to put an applet on the person's bar and in a
+  group.
+
 ### Added (T-668 Phase 2.3: the box's notification outbox; no schema change)
 - A hub JWT's `person` claim becomes `AuthResult.person` (core `write-stamp.ts` `parsePersonClaim`; a claim that isn't
   the token's `sub` is a 401). REST and MCP standing carry it, so a person's token may write `parachute/notification`.
