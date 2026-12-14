@@ -29,6 +29,8 @@ interface FakeFeatures {
   accountAdminOAuth: boolean;
   /** `POST /account/invites/join` mails the address a code (else `409 no_mail`, a door that sends no mail). */
   inviteMail: boolean;
+  /** query-records' reference names `createdViaName` (T-709). */
+  writerNames: boolean;
 }
 
 const ALL_ON: FakeFeatures = {
@@ -45,6 +47,7 @@ const ALL_ON: FakeFeatures = {
   accountAdminTools: true,
   accountAdminOAuth: true,
   inviteMail: true,
+  writerNames: true,
 };
 const ALL_OFF: FakeFeatures = Object.fromEntries(Object.keys(ALL_ON).map((k) => [k, false])) as unknown as FakeFeatures;
 
@@ -129,6 +132,10 @@ const server = Bun.serve({
         const tools = [{ name: "query-records", inputSchema: { type: "object" } }];
         if (features.addAttachment) tools.push({ name: "add-attachment", inputSchema: { type: "object" } });
         return jsonRpc(rpc.id, { tools });
+      }
+      if (rpc.method === "tools/call") {
+        const reference = { tool: "query-records", description: features.writerNames ? "… `createdViaName` …" : "… `createdVia` …" };
+        return jsonRpc(rpc.id, { content: [{ type: "text", text: JSON.stringify(reference) }] });
       }
     }
     if ((p === "/account/mcp" || p === "/mcp") && req.method === "POST") {

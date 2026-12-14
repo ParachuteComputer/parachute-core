@@ -453,7 +453,9 @@ export function nestedParamProblem(tool: string, params: Record<string, unknown>
 /** The tools 0.9 adds; each runs the old tools underneath (src/mcp-tools.ts). */
 export const NEW_TOOLS: Record<string, ShortTool & { folds: Record<string, string> }> = {
   "manage-types": {
-    description: `Change types (structured kinds with fields) and tags (sparse labels). \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`). Names: lowercase kebab-case. A field name means the same in every type that declares it.`,
+    // T-709: "vault-wide" up front (a field study added a field to `task` for one folder and changed three records
+    // elsewhere). Paid for inside the 400-token budget: "structured" and "that declares it" went.
+    description: `Change types (kinds with fields) and tags (sparse labels) vault-wide: every record, every folder. \`action\`: update (default: \`name\` or batch \`types\`), promote {name}, rename {old_name, new_name}, merge {sources, target}, delete {name, detach?}, prune (columns), migrate {name, field, transform} (dry-run unless \`apply: true\`). Names: lowercase kebab-case. A field name means the same in every type.`,
     inputSchema: obj(
       {
         action: { type: "string", enum: ["update", "promote", "rename", "merge", "delete", "prune", "migrate"] },

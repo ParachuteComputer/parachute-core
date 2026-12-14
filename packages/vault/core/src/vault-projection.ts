@@ -414,7 +414,10 @@ export const SKILLS_LINE =
  * I can see my clients", "a thing that shows what's due"; an AI in a chat app with no artifacts read the old line as
  * Claude-only, built a static note or said it couldn't make a live screen, and built the applet only when asked a
  * second time). So the line says when to read the choosing page and names the applet, for every AI; a live page in the
- * chat only when asked (T-592: "or an artifact if you can" sent Claude to an in-chat artifact where an applet was meant). It says "a screen", and no "list": a plain question ("who are my clients?")
+ * chat only when asked (T-592: "or an artifact if you can" sent Claude to an in-chat artifact where an applet was meant). T-709 (field studies, Pass 1 and 2) turned the order round:
+ * a host that draws its own page (an artifact, a canvas) builds it there; an applet when they ask for one (T-592's
+ * lesson stays) or want it on their phone. The choosing page (build-recipes.ts pageOrApplet) already said so, sharing
+ * too; the brief had said applet first. Three characters shorter than before: the budget had none to spare. It says "a screen", and no "list": a plain question ("who are my clients?")
  * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
  * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
  * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
@@ -422,8 +425,8 @@ export const SKILLS_LINE =
  * that name.
  */
 export const LIVE_PAGE_BLOCK =
-  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
-  "Parachute app; a live page if asked: `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: your own page (an " +
+  "applet if asked or for a phone): `watchTool` on `query-records`, a Refresh button, `update-record` " +
   "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 /**

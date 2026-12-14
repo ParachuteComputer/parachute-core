@@ -6,6 +6,19 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added / Changed (T-709: writer names over MCP, `manage-types` says vault-wide, the host's own page first; no schema change)
+- **Who wrote, in words, over MCP:** `query-records` (and `query-notes`) names a record's writers beside their keys:
+  `createdViaName` / `lastUpdatedViaName` next to `createdVia` / `lastUpdatedVia`, and `via_name` next to a version's
+  `via`, when the key has a name in `key_names` (the name the person approved for that app, as `GET /api/writers`
+  shows it). Only the writers of the records and versions in the answer are named, after any tag scope narrowed it;
+  a tag-scoped key's versions carry no `via`, so no name. The stamps themselves are unchanged. Both doors get it from
+  the shared MCP surface (core `mcp-surface.ts`).
+- **`manage-types` says it is vault-wide:** its description now says a type and every change to it apply to all its
+  records, in every folder (a field study added a field to `task` for one folder and changed three records elsewhere).
+- **The host's own page first:** the account brief and the vault's connect brief now lead with building a screen in
+  the AI's own surface (an artifact, a canvas) when it has one, and a Parachute applet when the person asks for one,
+  wants it on their phone, or shares it beyond that AI. The choosing page (`build/page-or-applet`) already said so.
+
 ### Added / Changed (T-701 C7: per-attachment & multi-failure `retry-transcription` parity + trigger `send: "attachment"` deprecation, no schema change)
 - **Per-attachment on-demand transcription (`POST /api/notes/:id/retry-transcription` & `POST /api/records/:id/retry-transcription`, B21):**
   accepts an optional JSON body `{ attachment_id, diarize?, transcription?: { diarize? } }`. Queues a specific

@@ -51,6 +51,7 @@ import {
   type TypeWriter,
 } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
+import { nameWriters } from "./key-names.js";
 import { MIGRATE_AS_WRITE } from "./migrate-tag-field.js";
 import { tagScopeCovers } from "./mcp-scope.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
@@ -153,6 +154,7 @@ export function listedTools<T extends { name: string; requiredVerb?: string }>(s
  */
 export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts): McpToolDef[] {
   capVaultInfo(tools);
+  nameQueryWriters(tools, opts.db);
   // The record door's `tags` hold plain labels (SPEC §2.4): a type's name there is refused with the fix. A name a
   // tag-scoped session can't see is left to the scope check, so its kind isn't told.
   const recordCheck = async (tool: string, call: Record<string, unknown>) => {
@@ -167,6 +169,17 @@ export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts)
   applyVaultInfoHelp(shaped, opts);
   applyParamTeaching(shaped, opts);
   return shaped;
+}
+
+/**
+ * T-709: query-notes (and query-records, which runs it) names the writers on its answer (key-names.ts nameWriters),
+ * on the answer the door's own wrappers already narrowed, so a tag-scoped key learns only its own records' writers.
+ */
+function nameQueryWriters(tools: McpToolDef[], db: Database): void {
+  const query = tools.find((t) => t.name === "query-notes");
+  if (!query) return;
+  const execute = query.execute;
+  query.execute = async (params) => nameWriters(db, await execute(params));
 }
 
 /** vault-info's tag map capped (0.9.2), on the answer the door's own wrappers already narrowed to what the caller sees. */

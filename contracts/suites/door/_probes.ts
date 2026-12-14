@@ -36,6 +36,7 @@ export const PROBE_IDS = [
   "share-a-vault",
   "share-by-email",
   "sign-in-keys-on-the-account-door",
+  "writer-names",
 ] as const;
 
 export type ProbeId = (typeof PROBE_IDS)[number];
@@ -111,6 +112,29 @@ async function mcpListTools(url: string, bearer: string): Promise<string[] | nul
     const code = (e as { code?: unknown }).code;
     if (e instanceof UnauthorizedError || (typeof code === "number" && REFUSED.has(code))) return null;
     throw new Error(`probe: MCP tools/list at ${url} failed: ${(e as Error).message}`);
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+/** Connect over MCP with a bearer token and call one tool: its text, or null if the door refuses the credential. */
+async function mcpCallTool(url: string, bearer: string, name: string, args: Record<string, unknown>): Promise<string | null> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+  const { UnauthorizedError } = await import("@modelcontextprotocol/sdk/client/auth.js");
+  const client = new Client({ name: "parachute-door-probe", version: "0.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: { authorization: `Bearer ${bearer}` } },
+    fetch: safeFetch,
+  });
+  try {
+    await client.connect(transport);
+    const r: any = await client.callTool({ name, arguments: args });
+    return (r.content ?? []).map((c: any) => c.text ?? "").join("");
+  } catch (e) {
+    const code = (e as { code?: unknown }).code;
+    if (e instanceof UnauthorizedError || (typeof code === "number" && REFUSED.has(code))) return null;
+    throw new Error(`probe: MCP ${name} at ${url} failed: ${(e as Error).message}`);
   } finally {
     await client.close().catch(() => {});
   }
@@ -222,6 +246,14 @@ export const PROBES: Record<ProbeId, (ctx: ProbeContext) => Promise<boolean> | b
     if (r.status === 200 && j && typeof j.ok === "boolean" && Array.isArray(j.errors)) return true;
     refusedOrThrow("POST /api/applets/check", r.status);
     return false;
+  },
+
+  /** query-records names a record's writers (`createdViaName`, T-709): its reference (`vault-info {help}`) says so. */
+  "writer-names": async (ctx) => {
+    const adminToken = await ctx.vaultAdminToken();
+    if (!adminToken) return false;
+    const help = await mcpCallTool(`${ctx.door.vaultOrigin}/vault/${enc(ctx.door.vault)}/mcp`, adminToken, "vault-info", { help: "query-records" });
+    return help !== null && help.includes("createdViaName");
   },
 
   /** `POST /api/applets/check` refuses to compile code past its ceiling (400,000 characters): "too large to check". */
