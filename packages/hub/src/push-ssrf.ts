@@ -19,11 +19,19 @@ import { BlockList, isIP } from "node:net";
 export type Resolver = (host: string) => Promise<{ address: string; family: number }[]>;
 
 /** DNS, given at most 5 seconds: a resolver that hangs must not hold a delivery. */
-const systemResolver: Resolver = (host) =>
-  Promise.race([
-    lookup(host, { all: true, verbatim: true }),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("dns timeout")), 5_000).unref?.()),
-  ]);
+const systemResolver: Resolver = async (host) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      lookup(host, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("dns timeout")), 5_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 /** The owner's trusted push hosts, lowercased. */
 export function trustedPushHosts(env: NodeJS.ProcessEnv = process.env): Set<string> {
@@ -105,7 +113,8 @@ export async function resolvePushEndpoint(
       message: `endpoint host ${host} resolves to a private or local address; the hub's owner can trust it with PARACHUTE_TRUSTED_PUSH_HOSTS`,
     };
   }
-  const first = addrs[0]!;
+  // IPv4 first: a box without an IPv6 route can still reach a push service that lists IPv6 first.
+  const first = addrs.find((a) => isIP(a.address) === 4) ?? addrs[0]!;
   return { ok: true, target: { url, host, address: first.address, family: first.family === 6 ? 6 : 4 } };
 }
 

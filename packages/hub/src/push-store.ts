@@ -234,6 +234,11 @@ export function registerDevice(db: Database, userId: string, d: DeviceInput, now
   }).immediate();
 }
 
+/** Devices past their expiry go (a 2xx keeps a working one alive; one that stopped working simply runs out). */
+export function purgeExpiredDevices(db: Database, now = Date.now()): number {
+  return db.query("DELETE FROM push_devices WHERE expires_at <= ?").run(now).changes;
+}
+
 export function deleteDevice(db: Database, userId: string, id: string): boolean {
   return db.query("DELETE FROM push_devices WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
 }

@@ -116,6 +116,11 @@ describe("resolve-and-pin", () => {
     expect(!mixed.ok && mixed.code).toBe("endpoint_private");
     const trusted = await resolvePushEndpoint("https://ntfy.lan.test/sub/1", { resolve, trusted: new Set(["ntfy.lan.test"]) });
     expect(trusted.ok && trusted.target.address).toBe("192.168.1.20");
+    const dual = await resolvePushEndpoint("https://dual.example.test/x", {
+      resolve: async () => [{ address: "2606:4700::1111", family: 6 }, { address: "8.8.8.8", family: 4 }],
+      trusted: new Set(),
+    });
+    expect(dual.ok && dual.target.address).toBe("8.8.8.8");
     const literal = await resolvePushEndpoint("https://127.0.0.1/x", { resolve, trusted: new Set() });
     expect(literal.ok).toBe(false);
     expect((await resolvePushEndpoint("http://push.example.test/x", { resolve })).ok).toBe(false);
@@ -357,6 +362,8 @@ describe("delivery: what each device gets and what each answer does", () => {
     expect(Array.from(sourceLabel(db, `key:parachute-${"x".repeat(200)}`, alice.id)).length).toBeLessThanOrEqual(96);
     expect(Array.from(sourceLabel(db, `key:${"y".repeat(200)}`, alice.id)).length).toBeLessThanOrEqual(96);
     expect(sourceLabel(db, "api", alice.id)).toBe("An app");
+    expect(sourceLabel(db, "key:You", alice.id)).toBe('an app calling itself "You"');
+    expect(sourceLabel(db, "key:an-app", alice.id)).toBe('an app calling itself "an-app"');
     expect(sourceLabel(db, null, alice.id)).toBe("An app");
   });
 

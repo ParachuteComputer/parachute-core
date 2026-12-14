@@ -26,6 +26,7 @@ import {
   livePushKey,
   markDeviceFailed,
   markDeviceOk,
+  purgeExpiredDevices,
   quietDevice,
   removeDevice,
   type PushDevice,
@@ -116,7 +117,8 @@ export function sourceLabel(db: Database, source: string | null | undefined, per
   // Every label fits a mute's 96 characters (push_mutes.source), the wrapped form too.
   const label = cutUtf8(name, 80);
   const squashed = label.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (!shell && squashed.startsWith("parachute")) return `an app calling itself "${cutUtf8(name, 70)}"`;
+  // A key may not pass for Parachute itself, nor for the labels the hub gives ("You", "An app").
+  if (!shell && (squashed.startsWith("parachute") || squashed === "you" || squashed === "anapp")) return `an app calling itself "${cutUtf8(name, 70)}"`;
   return label;
 }
 
@@ -240,13 +242,17 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
   if (ev.vault !== null && !reachesVault(deps.db, ev.for, ev.vault)) return { ...out, skipped: "not_member" };
   const label = sourceLabel(deps.db, ev.source, ev.for);
   if (ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
+  purgeExpiredDevices(deps.db, now);
   const devices = listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
   const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
   out.passed = devices.length - due.length;
   // All at once: the hand-over answers within one push's timeout however many devices there are, well inside the
   // vault's wait, so the vault never gives up on a delivery the hub then finishes (which would repeat it).
-  for (const r of await Promise.all(due.map((d) => sendToDevice(deps, d, ev, label)))) {
+  // One device's fault (a busy database after its POST went out) must not fail the rest: a failed hand-over makes
+  // the vault try again, which would repeat the push on every device that got it.
+  const send = (d: PushDevice) => sendToDevice(deps, d, ev, label).catch((): DeviceOutcome => "unreachable");
+  for (const r of await Promise.all(due.map(send))) {
     if (r === "sent") out.sent++;
     else if (r === "refused") out.refused++;
     else if (r === "unreachable") out.unreachable++;
