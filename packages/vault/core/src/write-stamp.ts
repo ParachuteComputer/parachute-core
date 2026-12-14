@@ -229,6 +229,20 @@ export function parseMemberClaim(payload: Record<string, unknown> | undefined, v
  * clients. Top-level beside `key` and `member` so older vaults ignore it cleanly on rollback. Fail-closed on a
  * present-but-non-boolean value so a malformed claim is never silently treated as absent or true.
  */
+/**
+ * T-668: top-level `person` claim, the hub user a token signs in as (the hub stamps it on every token whose subject
+ * is a user, never on an operator or service token). Only a caller with a person may write a
+ * `parachute/notification` (notifications.ts). Fail closed: present but not a non-empty string equal to `sub` is a
+ * mint bug or a forgery, never silently a person or none.
+ */
+export function parsePersonClaim(payload: Record<string, unknown> | undefined): string | null {
+  if (!payload || !("person" in payload) || payload.person === undefined || payload.person === null) return null;
+  const p = payload.person;
+  if (typeof p !== "string" || p.length === 0 || p.length > 128) throw new StampClaimError("the person claim must be a user id");
+  if (p !== payload.sub) throw new StampClaimError("the person claim must name the token's subject");
+  return p;
+}
+
 export function parseShellClaim(payload: Record<string, unknown> | undefined): boolean {
   if (!payload || !("shell" in payload) || payload.shell === undefined) return false;
   if (typeof payload.shell === "boolean") return payload.shell;

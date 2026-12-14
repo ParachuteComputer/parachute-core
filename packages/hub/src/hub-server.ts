@@ -371,6 +371,9 @@ import {
   injectChromeIntoResponse,
 } from "./chrome-strip.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "./config.ts";
+import { pushContact } from "./push-deliver.ts";
+import { pushLoopbackKeyPath } from "./push-loopback.ts";
+import { handleInternalPushDeliver, routeAccountPush, type PushRoutesDeps } from "./push-routes.ts";
 import { applyCorsHeaders, corsPreflightResponse, isCorsAllowedRoute } from "./cors.ts";
 import { ensureCsrfToken } from "./csrf.ts";
 import { readExposeState } from "./expose-state.ts";
@@ -1479,6 +1482,12 @@ async function modulesAnswering(supervisor: Supervisor, manifestPath: string): P
 }
 
 export interface HubFetchDeps {
+  /**
+   * T-668 Phase 2.3 push sender (push-routes.ts): test seams. `loopbackKeyPath` defaults to
+   * `<CONFIG_DIR>/push-loopback.key`; `resolve`/`fetchImpl`/`trusted` default to DNS, fetch and
+   * PARACHUTE_TRUSTED_PUSH_HOSTS.
+   */
+  push?: Partial<Pick<PushRoutesDeps, "loopbackKeyPath" | "resolve" | "fetchImpl" | "trusted" | "now">>;
   /** Set by `serve --embedded` only. See {@link EmbeddedHubDeps}. */
   embedded?: EmbeddedHubDeps;
   /**
@@ -2586,6 +2595,20 @@ export function hubFetch(
     };
   };
 
+  const pushDeps = (req: Request, db: Database): PushRoutesDeps => {
+    const o = oauthDeps(req);
+    return {
+      db,
+      knownIssuers: o.hubBoundOrigins(),
+      contact: pushContact(o.issuer),
+      loopbackKeyPath: deps?.push?.loopbackKeyPath ?? pushLoopbackKeyPath(CONFIG_DIR),
+      ...(deps?.push?.resolve ? { resolve: deps.push.resolve } : {}),
+      ...(deps?.push?.fetchImpl ? { fetchImpl: deps.push.fetchImpl } : {}),
+      ...(deps?.push?.trusted ? { trusted: deps.push.trusted } : {}),
+      ...(deps?.push?.now ? { now: deps.push.now } : {}),
+    };
+  };
+
   return async (req, server) => {
     const url = new URL(req.url);
     const pathname = url.pathname;
@@ -2879,6 +2902,11 @@ export function hubFetch(
       // error page's inline poll script to detect when a still-booting
       // module has come up. Public + DB-free so it works during the pre-
       // admin lockout (the page that polls it is itself served pre-auth).
+      // T-668 Phase 2.3: a vault on this box hands over a notification to push (loopback only, push-routes.ts).
+      if (pathname === "/internal/push/deliver") {
+        if (!getDb) return dbNotConfigured();
+        return handleInternalPushDeliver(req, peerAddr, pushDeps(req, getDb()));
+      }
       if (pathname === "/api/ready") {
         // Embedded: 200 only once both databases are open and the vault answers, 503 before (v0.8 PLAN §3).
         if (embedded) {
@@ -4642,7 +4670,7 @@ export function hubFetch(
       // The two bearer-only routes an app uses to manage who reaches a vault (account-keys.ts, vault-grants.ts) answer
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
       // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin.
-      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
+      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4650,6 +4678,12 @@ export function hubFetch(
         for (const [k, v] of Object.entries(BEARER_ONLY_CORS)) h.set(k, v);
         return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
       };
+      // /account/push/* — a person's push devices and mutes (T-668 Phase 2.3, push-routes.ts).
+      if (pathname.startsWith("/account/push/")) {
+        if (!getDb) return dbNotConfigured();
+        const handled = await routeAccountPush(req, pathname, pushDeps(req, getDb()));
+        if (handled) return withBearerCors(handled);
+      }
       // /account/keys — named app keys (0.9.1, T-414; account-keys.ts): mint, list (with last use), revoke.
       if (pathname === "/account/keys" || pathname.startsWith("/account/keys/")) {
         if (!getDb) return dbNotConfigured();

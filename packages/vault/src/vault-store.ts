@@ -18,6 +18,7 @@ import { readGlobalConfig } from "./config.ts";
 import { openVaultDb } from "./db.ts";
 import { installLinkScopeResolver } from "./link-scope.ts";
 import { existsSync, statSync } from "node:fs";
+import { enqueueNotification } from "./push-outbox.ts";
 
 /**
  * The honest hint `semanticSearch` surfaces when semantic search is OFF
@@ -114,6 +115,17 @@ export function vaultIdentity(name: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** T-668 Phase 2.3: the running server's outbox drain, woken after a notification's write commits (push-outbox.ts). */
+let notificationWake: ((name: string) => void) | null = null;
+export function setNotificationWake(fn: ((name: string) => void) | null): void {
+  notificationWake = fn;
+}
+
+/** Every vault store open in this process, by name. */
+export function openVaultStores(): [string, SqliteStore][] {
+  return [...stores.entries()];
 }
 
 let replacedHandler: ((name: string) => void) | null = null;
@@ -335,6 +347,12 @@ export function getVaultStore(name: string): SqliteStore {
         // T-684 0.2: an attachment file goes when the last row referencing it does (a record's delete included).
         releaseAttachmentFile: (path) => {
           if (releaseAssetIfUnheld(db, assetsDir(name), path)) invalidateUsageCache(name);
+        },
+        // T-668 Phase 2.3 (Gate G7): the outbox row is written on this connection inside the record's transaction,
+        // then the drain is woken; its timer runs after the transaction has committed (or rolled back, leaving no row).
+        onNotification: (event) => {
+          enqueueNotification(db, event);
+          notificationWake?.(name);
         },
       });
     } catch (err) {

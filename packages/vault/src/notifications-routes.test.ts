@@ -26,12 +26,13 @@ let hubOrigin: string;
 let tmpHome: string;
 const saved: Record<string, string | undefined> = {};
 
-async function mintJwt(verbs: string[]): Promise<string> {
+async function mintJwt(verbs: string[], extra: Record<string, unknown> = {}): Promise<string> {
   return await new SignJWT({
     scope: verbs.map((v) => `vault:${V}:${v}`).join(" "),
     client_id: "test-client",
     jti: `jti-${Math.random().toString(36).slice(2)}`,
     vault_scope: [V],
+    ...extra,
   })
     .setProtectedHeader({ alg: "RS256", kid: "k1" })
     .setIssuer(hubOrigin).setSubject("writer").setAudience(`vault.${V}`)
@@ -150,6 +151,29 @@ describe("REST: a notification over the note door", () => {
     });
     expect(res.status).toBe(403);
     expect(((await res.json()) as any).error_type).toBe("notification_person_required");
+  });
+
+  test("T-668 2.3: a hub JWT whose person claim names its subject writes one, and its outbox row commits with it", async () => {
+    const token = await mintJwt(["read", "write"], { person: "writer" });
+    const db = getVaultStore(V).db;
+    const outbox = () => db.query("SELECT name FROM sqlite_master WHERE name = 'notification_outbox'").get();
+    expect(outbox()).toBeNull(); // made on first use only
+    const res = await api("/api/notes", token, {
+      method: "POST",
+      body: JSON.stringify({ content: "the ferns", tags: [NT], metadata: { title: "Water the plants" } }),
+    });
+    const note = (await res.json()) as any;
+    expect(res.status, JSON.stringify(note)).toBe(201);
+    expect(note.metadata.for).toBe("writer");
+    expect(db.query("SELECT kind, note_id, for_id FROM notification_outbox").all()).toEqual([{ kind: "notice", note_id: note.id, for_id: "writer" }]);
+  });
+
+  test("T-668 2.3: a person claim that isn't the token's subject (or isn't a string) is refused 401", async () => {
+    for (const person of ["someone-else", 42]) {
+      const token = await mintJwt(["read", "write"], { person });
+      const res = await api("/api/notes", token, { method: "POST", body: JSON.stringify({ content: "x", tags: [NT], metadata: { title: "x" } }) });
+      expect(res.status).toBe(401);
+    }
   });
 
   test("placed for the person; if_exists ignore finds only their own; update and replace refused; limits are 429", async () => {

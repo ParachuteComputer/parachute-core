@@ -107,11 +107,19 @@ export interface SignAccessTokenOpts {
    */
   shell?: boolean;
   /**
+   * T-668: the top-level `person` claim, the account this token signs in as (a vault writes a
+   * `parachute/notification` for it; the hub's push routes take it as the device owner). Stamped as `person: sub`
+   * whenever `sub` is a hub user, unless this is `false`: operator tokens pass `false`, since no person stands behind
+   * them. A `sub` that isn't a user (a service principal, `hub-internal`) never gets one. Caller-supplied
+   * `extraClaims.person` is stripped.
+   */
+  person?: false;
+  /**
    * Extra JWT claims merged into the payload. Used by operator-token to embed
    * `pa_scope_set` (which scope-set the token was minted under) so an
    * auto-rotation can preserve the operator's chosen narrowing across mints.
    * Reserved claims (`scope`, `client_id`, `sub`, `iss`, `iat`, `exp`, `aud`,
-   * `jti`, `vault_scope`, `member`, `shell`) are owned by this function and
+   * `jti`, `vault_scope`, `member`, `shell`, `person`) are owned by this function and
    * overwritten if passed here.
    */
   extraClaims?: Record<string, unknown>;
@@ -147,6 +155,16 @@ function memberVaults(db: Database, sub: string, scopes: readonly string[], pinn
   }
 }
 
+/** Whether `sub` is a hub user (the `person` claim's test). A hub.db without `users` has none. */
+function isUser(db: Database, sub: string): boolean {
+  try {
+    return !!db.query("SELECT 1 FROM users WHERE id = ?").get(sub);
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return false;
+    throw err;
+  }
+}
+
 export async function signAccessToken(
   db: Database,
   opts: SignAccessTokenOpts,
@@ -163,7 +181,7 @@ export async function signAccessToken(
   const nowMs = (opts.now?.() ?? new Date()).getTime();
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
-  const { member: _callers, shell: _callerShell, ...extra } = opts.extraClaims ?? {};
+  const { member: _callers, shell: _callerShell, person: _callerPerson, ...extra } = opts.extraClaims ?? {};
   const memberOf = memberVaults(db, opts.sub, opts.scopes, opts.vaultScope);
   // T-576 (P2-1): a member reads and writes and may not shape the vault; the vault runs its member checks only for
   // callers without admin. So no token is a member and an admin of one vault (the vault refuses one at auth too).
@@ -182,6 +200,7 @@ export async function signAccessToken(
     vault_scope: opts.vaultScope ?? [],
     ...(memberOf.length > 0 ? { member: memberOf } : {}),
     ...(isShell ? { shell: true } : {}),
+    ...(opts.person !== false && isUser(db, opts.sub) ? { person: opts.sub } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)
