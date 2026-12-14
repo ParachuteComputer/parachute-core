@@ -118,8 +118,9 @@ function attachmentTextSql(id: string): string {
 }
 
 /**
- * The search index's own row for note `id`, as the SELECT list after `rowid` (path, content, fields, transcripts):
- * what an 'delete' must repeat exactly and what an insert writes. Reads the stored side tables, never the metadata.
+ * The search index's row for the note row `n`, as a value list in notes_fts column order, rowid first (rowid, path,
+ * content, fields, transcripts): what a 'delete' must repeat exactly and what an insert writes. Reads the stored side
+ * tables, never the metadata.
  */
 function ftsRowSql(n: string): string {
   return `${n}.rowid, COALESCE(${n}.path, ''), ${n}.content, COALESCE((SELECT text FROM notes_field_text WHERE note_id = ${n}.id), ''), COALESCE((SELECT text FROM notes_attachment_text WHERE note_id = ${n}.id), '')`;
@@ -1081,8 +1082,9 @@ export function initSchema(db: Database): void {
  * Field values (0.9.3) and attachment transcripts (T-701 C8) in search: bring notes_fts to the four-column shape of
  * NOTES_FTS_SQL and index every note's field text and transcript text, once. Deliberately NOT a SCHEMA_VERSION bump,
  * like ensurePathNocaseIndex: an older engine of this schema number still opens the vault, reads its search index (its
- * bm25 call names fewer weights; a column it doesn't name gets the default 1.0, so it ranks such a hit like a body hit
- * until that engine is updated) and edits it through these same triggers, which live in the file. initSchema's fast
+ * bm25 call names fewer weights; a column it doesn't name gets the default 1.0, and a 0.9.3 engine's literal-search
+ * tier counts path and content only, so it ranks a transcript-only hit with the field-only hits, until that engine is
+ * updated) and edits it through these same triggers, which live in the file. initSchema's fast
  * path checks for the last column, `transcripts`, instead. A vault in the three-column (0.9.3) shape takes the same
  * one-time rebuild as a two-column one.
  *

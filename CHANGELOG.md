@@ -10,12 +10,13 @@ the wire-level detail.
 
 - **A voice memo is found by what was said.** Full-text search (MCP `query-records { search }`, REST
   `GET /api/notes?search=`, literal, advanced and hybrid) also matches the words of every attachment's
-  `metadata.transcript`, ranked just below the body and above field values. A finished transcription, a retry or an
-  edited transcript re-indexes at once; deleting an attachment removes only its words. Tag-scoped keys see only the
+  `metadata.transcript` (finished, or the words a failed run saved), ranked just below the body and above field values.
+  A finished transcription, a retry or an edited transcript re-indexes at once; deleting an attachment removes only its words. Tag-scoped keys see only the
   records they could see before.
 - **The first open after the update re-indexes the vault once** (one write per note, as 0.9.3's field search did),
   with no schema number: a 0.9.x engine of schema 35 still opens the vault and keeps the index right through its own
-  writes. `.transcript.md` notes are still written.
+  writes. Such an engine finds transcript words too, but ranks a transcript-only hit with the field-only hits, after
+  every title and body hit. `.transcript.md` notes are still written.
 
 ## Unreleased: an applet is checked as the app will run it, when it's written and on demand (T-721 Phase 1; no schema change) [#PR]
 
