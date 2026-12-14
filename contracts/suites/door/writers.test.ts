@@ -54,6 +54,23 @@ describe.skipIf(lacks("oauth-approval"))("a write names its writer in words", ()
     expect(r.body.writers.some((x: Writer) => x.via === via && x.name === appName)).toBe(true);
   });
 
+  // T-709 (field studies): over MCP an agent saw only `key:<id>` and guessed who wrote from a record's text, or misread
+  // a key's ending. A record now names its writer beside the stamp, which stays as it was.
+  test.skipIf(lacks("writer-names"))("over MCP a record and a list name the writer beside its key", async () => {
+    const c = await mcp("read");
+    try {
+      const one = await c.call("query-records", { id: `${RUN}/by-ai` });
+      expect(one.createdVia).toBe(via);
+      expect(one.createdViaName).toBe(appName);
+      expect(one.lastUpdatedViaName).toBe(appName);
+      const list = await c.call("query-records", { path_prefix: `${RUN}/by-ai`, include_body: false });
+      const rows = Array.isArray(list) ? list : list.records;
+      expect(rows.map((r: any) => [r.createdVia, r.createdViaName])).toEqual([[via, appName]]);
+    } finally {
+      await c.close();
+    }
+  });
+
   test("after a refresh the app's writes keep the same key and name", async () => {
     const res = await safeFetch(app.tokenEndpoint, {
       method: "POST",

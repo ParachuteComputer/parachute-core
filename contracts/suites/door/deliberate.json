@@ -528,6 +528,25 @@
       "decided": "Aaron, 2026-11-29",
       "owner": "T-476 links",
       "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
+    },
+    {
+      "id": "writer-names",
+      "keys": [
+        "has/writer-names"
+      ],
+      "between": [
+        "box",
+        "cloud",
+        "personal"
+      ],
+      "lacks": [
+        "cloud",
+        "personal"
+      ],
+      "status": "drift",
+      "review_by": "2027-01-31",
+      "owner": "T-709 (cloud's pin bump)",
+      "why": "Over MCP, query-records names a record's writers beside their keys (`createdViaName`, `lastUpdatedViaName`; a version's `via_name`) when the key has a name, so an agent stops guessing who wrote from a record's text. It is in @openparachute/core (key-names.ts nameWriters, on the shared MCP surface); a door on an older core pin answers with the keys alone. It ends with each door's next core pin bump."
     }
   ]
 }

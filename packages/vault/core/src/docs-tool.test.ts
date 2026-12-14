@@ -133,7 +133,7 @@ describe("the server instructions name the docs tool and the version", () => {
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
     // T-476 sims: the section opens with when to read the choosing page, and who builds which (a chat app with no
     // artifacts makes an applet): an AI that read "A Claude artifact reads with…" first took the line for Claude's only
-    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: an applet in the Parachute app; a live page if asked: `watchTool` on `query-records`');
+    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: your own page (an applet if asked or for a phone): `watchTool` on `query-records`');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {

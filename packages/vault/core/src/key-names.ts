@@ -78,3 +78,80 @@ export function listKeyNames(db: Database): KeyName[] {
     throw err;
   }
 }
+
+/**
+ * The plain names of these keys, by via, for the ones this vault has a name for (T-709). Only the vias asked for, so
+ * a caller learns the names of the writers on what it already reads and nothing of the rest of the vault's keys (a
+ * tag-scoped key gets no `GET /api/writers` list). Asked in small batches: a door's SQLite may cap bound parameters.
+ */
+export function keyNamesFor(db: Database, vias: Iterable<string>): Map<string, string> {
+  const want = [...new Set([...vias].filter((v) => typeof v === "string" && v.startsWith("key:")))];
+  const out = new Map<string, string>();
+  try {
+    for (let i = 0; i < want.length; i += 90) {
+      const batch = want.slice(i, i + 90);
+      const rows = db.prepare(`SELECT via, name FROM key_names WHERE name IS NOT NULL AND via IN (${batch.map(() => "?").join(",")})`).all(...batch) as { via: string; name: string }[];
+      for (const r of rows) out.set(r.via, r.name);
+    }
+  } catch (err) {
+    if (!/no such table/i.test(String((err as Error)?.message))) throw err;
+  }
+  return out;
+}
+
+/** Where a writer's key sits on a record, and the name beside it. */
+const ON_RECORD: ReadonlyArray<readonly [string, string]> = [["createdVia", "createdViaName"], ["lastUpdatedVia", "lastUpdatedViaName"]];
+/** Where it sits on a version. */
+const ON_VERSION: ReadonlyArray<readonly [string, string]> = [["via", "via_name"]];
+
+/**
+ * A query-notes answer with its writers named (T-709): over MCP an agent saw only `key:<id>` and guessed who wrote
+ * from a record's text. Beside each `createdVia` or `lastUpdatedVia` (a record) or `via` (a version) that is a key
+ * this vault has a name for: `createdViaName`, `lastUpdatedViaName` or `via_name`, the name the person approved for
+ * the key. Nothing is added where no name is known, and the stamps themselves never change. Read on the answer the
+ * caller is given (after any tag scope narrowed it, and a tag-scoped key's versions carry no `via`), so only the
+ * writers of what it may read are named. Each shape query-notes returns: a record, a list, `{notes}`, `{versions}`,
+ * one version; a record's own fields are never walked. Returns copies: a record may be the store's shared cache.
+ */
+export function nameWriters(db: Database, result: unknown): unknown {
+  if (!result || typeof result !== "object") return result;
+  const r = result as Record<string, unknown>;
+  const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+  const isVersion = (x: Record<string, unknown>) => "version_ix" in x || "import_ix" in x;
+  let rows: Record<string, unknown>[];
+  let put: (named: Record<string, unknown>[]) => unknown;
+  let at: ReadonlyArray<readonly [string, string]> = ON_RECORD;
+  if (Array.isArray(result)) {
+    rows = result as Record<string, unknown>[];
+    put = (named) => named;
+  } else if ("error" in r) return result;
+  else if (Array.isArray(r.notes)) {
+    rows = r.notes as Record<string, unknown>[];
+    put = (named) => ({ ...r, notes: named });
+  } else if (Array.isArray(r.versions)) {
+    rows = r.versions as Record<string, unknown>[];
+    put = (named) => ({ ...r, versions: named });
+    at = ON_VERSION;
+  } else if (isVersion(r)) {
+    rows = [r];
+    put = (named) => named[0];
+    at = ON_VERSION;
+  } else if ("id" in r) {
+    rows = [r];
+    put = (named) => named[0];
+  } else return result;
+  const vias: string[] = [];
+  for (const row of rows) if (isObj(row)) for (const [k] of at) if (typeof row[k] === "string") vias.push(row[k] as string);
+  if (vias.length === 0) return result;
+  const names = keyNamesFor(db, vias);
+  if (names.size === 0) return result;
+  return put(rows.map((row) => {
+    if (!isObj(row)) return row;
+    let out = row;
+    for (const [k, nk] of at) {
+      const name = typeof row[k] === "string" ? names.get(row[k] as string) : undefined;
+      if (name !== undefined) out = { ...out, [nk]: name };
+    }
+    return out;
+  }));
+}

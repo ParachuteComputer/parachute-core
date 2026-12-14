@@ -83,6 +83,8 @@ Defaults: include_content=true for single note, false for lists. include_links=f
 
 Each result carries \`validation_status\` when any tag it carries declares \`fields\` (vault#555) — same advisory-warnings shape create-note/update-note attach, now also on reads (an out-of-enum value on a non-strict field is stored and findable, but still surfaces its \`enum_mismatch\` warning here, not just on the write that introduced it). Absent entirely when no tag on the note declares a schema.
 
+Who wrote (T-709): each result carries \`createdVia\`/\`lastUpdatedVia\` (the key or channel of the first and latest write) and, when that key has a name (the one the person approved for that app), \`createdViaName\`/\`lastUpdatedViaName\` beside it; a version carries \`via_name\` beside its \`via\`. Only the writers of what you're shown are named.
+
 Large notes: pass \`content_offset\` / \`content_length\` (UTF-8 bytes) for a bounded read of note content — the response carries the slice plus \`content_total_length\` and \`content_next_offset\` (null when complete). Loop, feeding \`content_next_offset\` back as \`content_offset\`, to read a note too large for one response.
 
 Link expansion: pass \`expand_links: true\` to inline [[wikilinks]] from returned content. Tune with \`expand_depth\` (1–3, default 1) and \`expand_mode\` ("full" inlines full content, "summary" inlines only metadata.summary). Expansions are deduplicated across the query and cycle-guarded.

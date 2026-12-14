@@ -133,8 +133,12 @@ const SKILLS_BOTH_THEIRS =
   'Before a task in a vault that is theirs (alone or shared), list its skills (`query-records { vault, type: "parachute/skill" }`) and follow any whose `description` matches.';
 const SKILLS_FOLLOWED =
   'Before a task in a shared vault whose working rules they follow, list its skills (`query-records { vault, type: "parachute/skill" }`) and follow any whose `description` matches.';
+// T-709 (field studies, Pass 1 and 2): "a screen for their records is a Parachute applet" sent every host to an applet,
+// even one that draws its own artifact or canvas. The host's own surface first; an applet when they ask for one, want
+// it on their phone (the Parachute app), or share it with someone outside this AI. "if asked" keeps T-592's lesson: an
+// AI that was asked for an applet builds the applet.
 const DOCS =
-  'Docs: `docs { search }` or `docs { topic }`; a screen for their records is a Parachute applet (`docs { topic: "build/make-an-applet" }`).';
+  'Docs: `docs { search }` or `docs { topic }`. A screen for their records: your own artifact or canvas if you have one; a Parachute applet (`docs { topic: "build/make-an-applet" }`) if asked, for their phone, or to share.';
 
 /** The rule for whose words count, and (while it fits) the skills and docs lines. One vault of theirs alone says
  *  nothing of sharing, as the rest of its brief doesn't. */

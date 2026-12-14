@@ -90,6 +90,77 @@ describe("key_names", () => {
   });
 });
 
+// T-709: over MCP an agent saw only `key:<id>` and guessed who wrote from a record's text. query-records names the
+// writers of what it returns, through the surface a door builds (tag scope first), and only those.
+describe("query-records names the writers on its answer", () => {
+  const { generateMcpTools } = require("./mcp.js") as typeof import("./mcp.js");
+  const { applyTagScopeWrappers } = require("./mcp-scope.js") as typeof import("./mcp-scope.js");
+  const { shapeRecordSurface } = require("./mcp-surface.js") as typeof import("./mcp-surface.js");
+  const NONE = { privateTags: () => ({ state: "none" as const }) };
+  const parse = (r: unknown) => r as any;
+
+  async function vault() {
+    const store = new SqliteStore(new Database(":memory:"));
+    store.rememberWriter({ name: "kn-claude", kind: "app" }, "Claude");
+    store.rememberWriter({ name: "kn-script", kind: "app" }, "Study script");
+    store.rememberWriter({ name: "kn-quiet", kind: "app" }, null);
+    const a = await store.createNote("seen", { path: "w/seen", tags: ["open"], actor: "u1", via: "key:kn-claude" });
+    await store.updateNote(a.id, { content: "seen, edited", actor: "u1", via: "key:kn-script" });
+    await store.createNote("hidden", { path: "w/hidden", tags: ["secret"], actor: "u1", via: "key:kn-quiet" });
+    store.rememberWriter({ name: "kn-quiet", kind: "app" }, "Hidden writer");
+    await store.createNote("hidden two", { path: "w/hidden-two", tags: ["secret"], actor: "u1", via: "key:kn-quiet" });
+    return { store, a };
+  }
+  function query(store: SqliteStore, scopedTags: string[] | null) {
+    const tools = generateMcpTools(store);
+    if (scopedTags) applyTagScopeWrappers(tools, { store, scopedTags, privateTags: NONE });
+    const shaped = shapeRecordSurface(tools, { db: store.db, vaultName: "v" });
+    const tool = shaped.find((t) => t.name === "query-records")!;
+    return async (params: Record<string, unknown>) => parse(await tool.execute(params));
+  }
+
+  it("one record, a list and its versions carry the names beside the stamps, which stay as they were", async () => {
+    const { store, a } = await vault();
+    const q = query(store, null);
+    const one = await q({ id: a.id });
+    expect(one.createdVia).toBe("key:kn-claude");
+    expect(one.createdViaName).toBe("Claude");
+    expect(one.lastUpdatedVia).toBe("key:kn-script");
+    expect(one.lastUpdatedViaName).toBe("Study script");
+    const list = await q({ path_prefix: "w/", include_body: false });
+    const rows = Array.isArray(list) ? list : list.records;
+    expect(rows.find((r: any) => r.id === a.id).createdViaName).toBe("Claude");
+    expect(rows.filter((r: any) => r.createdViaName === "Hidden writer")).toHaveLength(2);
+    const hist = await q({ versions: { id: a.id } });
+    // a version's `via` is the key whose write replaced it
+    expect(hist.versions.map((v: any) => [v.via, v.via_name])).toEqual([["key:kn-script", "Study script"]]);
+    const v0 = await q({ versions: { id: a.id, version_ix: 0 } });
+    expect(v0.via_name).toBe("Study script");
+  });
+
+  it("a key with no name adds nothing", async () => {
+    const store = new SqliteStore(new Database(":memory:"));
+    store.rememberWriter({ name: "kn-anon", kind: "app" }, null);
+    const n = await store.createNote("x", { path: "w/anon", actor: "u1", via: "key:kn-anon" });
+    const one = await query(store, null)({ id: n.id });
+    expect(one.createdVia).toBe("key:kn-anon");
+    expect("createdViaName" in one).toBe(false);
+  });
+
+  it("a tag-scoped key learns the names of its own records' writers, never another record's", async () => {
+    const { store, a } = await vault();
+    const q = query(store, ["open"]);
+    const list = await q({ include_body: false });
+    const rows = Array.isArray(list) ? list : list.records;
+    expect(rows.map((r: any) => r.id)).toEqual([a.id]);
+    expect(rows[0].createdViaName).toBe("Claude");
+    expect(JSON.stringify(list)).not.toContain("Hidden writer");
+    // its versions carry no `via` (history-visibility.ts), so no name either
+    const hist = await q({ versions: { id: a.id } });
+    expect(JSON.stringify(hist)).not.toContain("via_name");
+  });
+});
+
 // T-476: who is a member, as the door signed it. A security check: anything it can't read counts as a member.
 describe("parseMemberClaim", () => {
   const { parseMemberClaim } = require("./write-stamp.js") as typeof import("./write-stamp.js");

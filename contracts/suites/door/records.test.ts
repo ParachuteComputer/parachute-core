@@ -91,12 +91,13 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
       // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
       // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
-      // names the applet for every AI, and a live page in the chat only when asked (T-592)
-      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app; a live page if asked:/);
+      // says where each lives (T-709, field studies: the host's own page first; an applet when asked or for a phone;
+      // T-592's lesson stays in "if asked")
+      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: your own page \(an applet if asked or for a phone\): `watchTool`/);
       // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
       expect(section).not.toMatch(/\ba list\b/);
-      // no longer than the line it replaced (311 with the docs tool; a URL in its place is 15 more): the brief's budget
-      // (suites/mcp/budget.test.ts) had under a token left in the full run
+      // no longer than the line it replaced (311 with the docs tool, 308 since T-709; a URL in its place is 15 more): the
+      // brief's budget (suites/mcp/budget.test.ts) had under a token left in the full run
       expect(section.length).toBeLessThanOrEqual(330);
     } finally {
       await c.close();
