@@ -31,8 +31,8 @@ export type SearchMode = (typeof SEARCH_MODES)[number];
 
 /**
  * bm25 column weights for `notes_fts` (vault#551 WS2C — ranking legibility,
- * schema v25). `notes_fts` indexes three columns, `path` (title), `content`
- * (body), then `fields` (field values, 0.9.3), in that declared order (`core/src/schema.ts`) —
+ * schema v25). `notes_fts` indexes four columns, `path` (title), `content`
+ * (body), `fields` (field values, 0.9.3), then `transcripts` (attachment transcripts, T-701 C8), in that declared order (`core/src/schema.ts`) —
  * `bm25(notes_fts, w0, w1, ...)`'s weight arguments are POSITIONAL, so
  * `SEARCH_WEIGHT_PATH` must be passed first, `SEARCH_WEIGHT_CONTENT`
  * second, matching column declaration order exactly.
@@ -54,8 +54,14 @@ export const SEARCH_WEIGHT_CONTENT = 1.0;
  * wants than a word in its text or title. Third column, so third weight argument.
  */
 export const SEARCH_WEIGHT_FIELDS = 0.5;
-/** The weight arguments for `bm25(<table>, ...)` in column order (path, content, fields). */
-export const SEARCH_BM25_WEIGHTS = `${SEARCH_WEIGHT_PATH}, ${SEARCH_WEIGHT_CONTENT}, ${SEARCH_WEIGHT_FIELDS}`;
+/**
+ * Attachment transcripts (T-701 C8) rank just below the body and above field values: for a voice memo the
+ * transcript is the record's text, but a word the author typed is a slightly stronger sign than one a recording
+ * caught in passing. Fourth column, so fourth weight argument.
+ */
+export const SEARCH_WEIGHT_TRANSCRIPTS = 0.8;
+/** The weight arguments for `bm25(<table>, ...)` in column order (path, content, fields, transcripts). */
+export const SEARCH_BM25_WEIGHTS = `${SEARCH_WEIGHT_PATH}, ${SEARCH_WEIGHT_CONTENT}, ${SEARCH_WEIGHT_FIELDS}, ${SEARCH_WEIGHT_TRANSCRIPTS}`;
 
 /**
  * Control characters — the C0 range (U+0000–U+001F) plus DEL (U+007F) —

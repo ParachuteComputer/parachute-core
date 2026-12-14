@@ -255,7 +255,7 @@ describe("v5 and v18 against each state of the path indexes", () => {
     db.close();
     db = new Database(file);
     const reopened = new SqliteStore(db);
-    expect((db.query("PRAGMA table_info(notes_fts)").all() as { name: string }[]).map((c) => c.name)).toEqual(["path", "content", "fields"]);
+    expect((db.query("PRAGMA table_info(notes_fts)").all() as { name: string }[]).map((c) => c.name)).toEqual(["path", "content", "fields", "transcripts"]);
     expect((await reopened.searchNotes("quokkaword")).map((n) => n.path)).toEqual(["notes/one"]);
     const after = cookie(db);
     db.close();
@@ -280,11 +280,13 @@ describe("v5 and v18 against each state of the path indexes", () => {
 
 /** sha256 of SCHEMA_SQL as of SCHEMA_VERSION 32 with T-412 (idx_notes_path left out of it) and 0.9's `kind` on tags, 0.9.1's `via_kind` on revisions, 0.9.3's field values in search (notes_fts_source, notes_field_text, three-column notes_fts; its insert trigger clears a leftover field-text row). */
 /** Schema 35 (T-655 Phase 2): one `links` table with a state per row (link-schema.ts), `note_versions.links`. */
-const SCHEMA_SQL_HASH_AT_35 = "a13a913858b5205a5b29b8a40e84eab4c34d73632bd7a648e95eb47ee46987e3";
+/** T-701 C8: attachment transcripts in search (notes_attachment_text, four-column notes_fts, triggers on attachments); its fast-path case: search-attachment-transcripts.test.ts, "backfills existing transcripts on open, once". */
+const SCHEMA_SQL_HASH_AT_35 = "c103152a6a53c764d333359a1e739410c25ee4267257315c8e69fd3703fd324b";
 
-/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
+/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields (now ensureFtsColumns), T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
 /** Schema 35 (T-655 Phase 2): migrateToV35 after migrateToV34. */
-const INIT_SCHEMA_HASH_AT_35 = "bc7ebc0ac2f88f3ce060e9d3a69d6711fa1cbd1aa7435ca19d7c3f5c2b0fddd8";
+/** T-701 C8: ensureFtsFields becomes ensureFtsColumns, and the fast path checks for the `transcripts` column. */
+const INIT_SCHEMA_HASH_AT_35 = "8df529123c57a68c0989f538efbd1628d41e7c39c86ee1a732889bb1b3663fa4";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a
