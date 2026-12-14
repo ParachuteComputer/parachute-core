@@ -1,5 +1,5 @@
 {
-  "comment": "Every difference between doors that the door contracts allow. An entry names the facts it excuses (harness/doors/compare.ts), says why in words a person building an app can act on, names who decides whether it stays, and says how it ends: `deliberate` carries `decided` (who and when; \"Aaron, 2026-12-11\" is his approval of the T-700 one-door-parity design, which kept these), `drift` carries `review_by` (ISO date YYYY-MM-DD). An entry that excuses nothing \u2014 or whose `lacks` door now probes `has/<id>: true` (suites/door/_probes.ts) \u2014 fails the comparison as stale, so this list can't outlive the differences.",
+  "comment": "Every difference between doors that the door contracts allow. An entry names the facts it excuses (harness/doors/compare.ts), says why in words a person building an app can act on, names who decides whether it stays, and says how it ends: `deliberate` carries `decided` (who and when; \"Aaron, 2026-12-11\" is his approval of the T-700 one-door-parity design, which kept these), `drift` carries `review_by` (ISO date YYYY-MM-DD). An entry that excuses nothing — or whose `lacks` door now probes `has/<id>: true` (suites/door/_probes.ts) — fails the comparison as stale, so this list can't outlive the differences.",
   "differences": [
     {
       "id": "export-key",
@@ -147,7 +147,7 @@
       ],
       "status": "deliberate",
       "decided": "Aaron, 2026-12-11",
-      "owner": "spec \u00a78 (keys): on cloud a key is an approved OAuth app, managed in the account",
+      "owner": "spec §8 (keys): on cloud a key is an approved OAuth app, managed in the account",
       "why": "A box's admin sees `manage-token` (and from 0.9 `manage-keys`) for the hub's own key store. Cloud-style doors have no hub key store: connections and named keys are listed and revoked through the account door."
     },
     {
@@ -421,7 +421,7 @@
       "status": "drift",
       "review_by": "2027-02-01",
       "owner": "parachute-cloud: the account door's one call rule (T-700 K-8) for every core OLD_TOOL_NAMES name",
-      "why": "Every name 1.0 removes stays callable until then, unlisted (core OLD_TOOL_NAMES: the nine short aliases and the five note names). A box's account door forwards all of them to the vault. A cloud-style account door forwards the note names (`create-note`, `query-notes`, \u2026) but answers `unknown_tool` for the short aliases (`request-attachment-download`, `find-path`, \u2026). Call the listed names (`attachment-url`, `query-records`) at the account door."
+      "why": "Every name 1.0 removes stays callable until then, unlisted (core OLD_TOOL_NAMES: the nine short aliases and the five note names). A box's account door forwards all of them to the vault. A cloud-style account door forwards the note names (`create-note`, `query-notes`, …) but answers `unknown_tool` for the short aliases (`request-attachment-download`, `find-path`, …). Call the listed names (`attachment-url`, `query-records`) at the account door."
     },
     {
       "id": "account-door-account-credential",
@@ -528,25 +528,6 @@
       "decided": "Aaron, 2026-11-29",
       "owner": "T-476 links",
       "why": "A write's reply carries `link`, the record's ready address in the person's Parachute app, when the door knows where that app is. The contract box is told (PARACHUTE_APP_ORIGIN) and Parachute Cloud serves the app at its own origin. A personal Cloudflare door serves no web app (deploy/personal has no assets), so it gives no link, its reply shapes have no `link`, and vault-info says `app: null`: an address that would not open is worse than none. The day a personal door serves the app, it sets APP_ORIGIN and this entry goes."
-    },
-    {
-      "id": "writer-names",
-      "keys": [
-        "has/writer-names"
-      ],
-      "between": [
-        "box",
-        "cloud",
-        "personal"
-      ],
-      "lacks": [
-        "cloud",
-        "personal"
-      ],
-      "status": "drift",
-      "review_by": "2027-01-31",
-      "owner": "T-709 (cloud's pin bump)",
-      "why": "Over MCP, query-records names a record's writers beside their keys (`createdViaName`, `lastUpdatedViaName`; a version's `via_name`) when the key has a name, so an agent stops guessing who wrote from a record's text. It is in @openparachute/core (key-names.ts nameWriters, on the shared MCP surface); a door on an older core pin answers with the keys alone. It ends with each door's next core pin bump."
     }
   ]
 }
