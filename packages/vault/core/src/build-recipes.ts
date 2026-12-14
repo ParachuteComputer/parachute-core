@@ -426,11 +426,12 @@ ${APPLET_EXAMPLE_CODE}\`\`\`
    \`link\` again.
 
 Leave alone what isn't yours to change: the person's approvals (\`Parachute/Approvals/\`), their setups
-(\`Parachute/Setups/\`) unless they ask for a pin or a home, and other applets.
+(type \`parachute/setup\`, wherever they are) unless they ask for a pin or a home, and other applets.
 
 ## Putting it on their bar
 
-Only when the person asks. Their bar lives in a setup: a \`parachute/setup\` record at \`Parachute/Setups/<slug>\`.
+Only when the person asks. Their bar lives in a setup: a \`parachute/setup\` record (new ones go at \`Parachute/Setups/<slug>\`; older
+ones may be at \`Parachute/Bundles/<slug>\`).
 Read theirs first (\`query-records { type: "parachute/setup", include_fields: true }\`) and change only the lists you mean to:
 
 \`\`\`json

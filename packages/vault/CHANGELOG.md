@@ -11,7 +11,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   theme."), the word the app uses for it. A vault a schema-34/35 engine wrote keeps working: on open,
   `ensureBuiltinTypes` moves its `parachute/bundle` type row and every record typed with it to `parachute/setup`
   (record contents, `updated_at` and write stamps untouched; no new schema stamp). A type row of that name of any
-  origin is folded in, so one left by a direct store write or an import is too.
+  origin is folded in, so one left by a direct store write or an import is too. Fields a person indexed or added on
+  the old type move with it (merged into the new row's when both exist). A record held as `parachute/bundle`
+  (`was`) counts as a held setup, so whoever may write a setup may put it back.
 - **The old name still works at the doors:** a write or a query naming `parachute/bundle` (an app build from before
   the rename) is translated to `parachute/setup`, with the `legacy_platform_name` warning, as `parachute-bundle` and
   `parachute-app` are. A key or grant scoped to `parachute/bundle` reaches setups. An export made before the rename

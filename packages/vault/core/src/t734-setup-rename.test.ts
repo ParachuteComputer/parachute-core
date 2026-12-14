@@ -60,4 +60,47 @@ describe("T-734: the old name from outside the doors", () => {
     expect(rowsNamed(db)).toEqual([{ name: "parachute/setup", origin: "builtin" }]);
     expect(typesOf(db, stray.id)).toEqual(["parachute/setup"]);
   });
+
+  test("when both rows exist (a rollback wrote the old one again), fields a person added to either are kept", () => {
+    const { db } = fresh();
+    db.prepare("UPDATE types SET fields = ? WHERE name = 'parachute/setup'").run(JSON.stringify({ colour: { type: "string" } }));
+    db.prepare("INSERT INTO types (name, fields, origin, hidden) VALUES ('parachute/bundle', ?, 'builtin', 1)").run(JSON.stringify({ rank: { type: "integer" }, colour: { type: "number" } }));
+    initSchema(db);
+    expect(rowsNamed(db)).toEqual([{ name: "parachute/setup", origin: "builtin" }]);
+    expect(JSON.parse((db.prepare("SELECT fields FROM types WHERE name = 'parachute/setup'").get() as { fields: string }).fields)).toEqual({
+      rank: { type: "integer" },
+      colour: { type: "string" },
+    });
+  });
+
+  test("a setup held as a parachute/bundle: putting it back is a write on a setup, as for any held record", async () => {
+    const { store } = fresh();
+    const shellOwner = { admin: false, scoped: false, member: false, shell: true, requireShellClaim: true, actor: "owner-1", via: "key:owner-shell" };
+    // an AI's write key: no admin, no shell claim, not the record's creator; it may write setups
+    const ai = { admin: false, scoped: false, member: false, shell: false, requireShellClaim: true, actor: "owner-1", via: "key:claude" };
+    const rule = (was: string) => async () => {
+      const held = await store.createNote("", {
+        path: `Parachute/Bundles/${was.replace("/", "-")}`,
+        types: ["parachute/held"],
+        metadata: { was, why: "it didn't fit", contract: 1, slug: "draft" },
+        skillAuthority: "caller-may-not",
+        standing: shellOwner,
+      });
+      // the store's write-class rule (private): the swap the doctor's remedy asks for
+      (store as any).assertBuiltinWriteRules({
+        op: "update",
+        noteId: held.id,
+        existing: held,
+        nextTypes: ["parachute/setup"],
+        nextPlainTags: [],
+        nextPath: held.path,
+        nextExtension: held.extension,
+        nextMetadata: { contract: 1, slug: "draft" },
+        skillAuthority: "caller-may-not",
+        standing: ai,
+      });
+    };
+    await rule("parachute/setup")(); // the control: held under today's name
+    await rule("parachute/bundle")(); // held before the rename
+  });
 });

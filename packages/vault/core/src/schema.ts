@@ -2493,11 +2493,14 @@ function ensureAttachmentsPathIndex(db: Database): void {
  */
 export function ensureBuiltinTypes(db: Database): void {
   if (!hasTable(db, "types")) return;
-  const existing = new Set(
-    (db.prepare("SELECT name FROM types WHERE origin = 'builtin'").all() as { name: string }[]).map((r) => r.name),
-  );
-  // any origin: an import or a store-level write before this engine may have left the old name as a plain type
-  const renamed = Object.entries(RENAMED_BUILTINS).filter(([from]) => db.prepare("SELECT 1 FROM types WHERE name = ?").get(from));
+  // one read: the built-in rows, and a renamed built-in's old name of any origin (an import or a store-level write
+  // before this engine may have left it as a plain type)
+  const olds = Object.keys(RENAMED_BUILTINS);
+  const rows = db
+    .prepare(`SELECT name, origin FROM types WHERE origin = 'builtin' OR name IN (${olds.map(() => "?").join(", ")})`)
+    .all(...olds) as { name: string; origin: string }[];
+  const existing = new Set(rows.filter((r) => r.origin === "builtin").map((r) => r.name));
+  const renamed = Object.entries(RENAMED_BUILTINS).filter(([from]) => rows.some((r) => r.name === from));
   for (const [from, to] of renamed) renameBuiltinType(db, from, to);
   if (renamed.length === 0 && existing.size >= BUILTINS.length && BUILTINS.every((b) => existing.has(b.type))) return;
   const now = new Date().toISOString();
@@ -2532,6 +2535,13 @@ function renameBuiltinType(db: Database, from: string, to: string): void {
       SELECT ?, ?, fields, '[]', NULL, 'builtin', 1, created_at, ? FROM types WHERE name = ?
       ON CONFLICT(name) DO NOTHING
     `).run(to, def.description, now, from);
+    // both rows (a rollback wrote the old one again): fields a person added to either are kept, the new row's first
+    const both = db.prepare("SELECT name, fields FROM types WHERE name IN (?, ?)").all(from, to) as { name: string; fields: string | null }[];
+    if (both.length === 2) {
+      const [oldF, newF] = [from, to].map((n) => parseJsonObjectSafe(both.find((r) => r.name === n)!.fields));
+      const merged = { ...oldF, ...newF };
+      if (Object.keys(merged).length > Object.keys(newF!).length) db.prepare("UPDATE types SET fields = ? WHERE name = ?").run(JSON.stringify(merged), to);
+    }
     db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(to, from);
     // a field a person indexed on the old type keeps its declarer, or the store would prune its column
     if (hasTable(db, "indexed_fields")) {

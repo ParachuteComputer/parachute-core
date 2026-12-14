@@ -83,6 +83,7 @@ import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
 import {
   BuiltinRecordError,
   builtinOf,
+  RENAMED_BUILTINS,
   builtinsIn,
   isBuiltinType,
   pathMatchesPinned,
@@ -588,7 +589,8 @@ export class BunSqliteStore implements Store {
     const effectiveBuiltin = (b: BuiltinDef | null, meta: Record<string, unknown>): BuiltinDef | null => {
       if (!b) return null;
       if (b.type === "parachute/held" && typeof meta.was === "string") {
-        return builtinOf(meta.was) ?? b;
+        // a record held as a `parachute/bundle` is a held setup (T-734)
+        return builtinOf(RENAMED_BUILTINS[meta.was] ?? meta.was) ?? b;
       }
       return b;
     };
@@ -679,7 +681,7 @@ export class BunSqliteStore implements Store {
       const effExisting = effectiveBuiltin(existingBuiltin, existingMeta)!;
       const removing = params.op === "delete" || !nextBuiltin || nextBuiltin.type !== existingBuiltin.type;
       // Repairing a held record by swapping parachute/held -> was counts as a write on `was`, not a delete
-      const repairingHeld = existingBuiltin.type === "parachute/held" && nextBuiltin?.type === existingMeta.was;
+      const repairingHeld = existingBuiltin.type === "parachute/held" && typeof existingMeta.was === "string" && nextBuiltin?.type === (RENAMED_BUILTINS[existingMeta.was] ?? existingMeta.was);
       checkClass(effExisting, removing && !repairingHeld ? "remove" : "write");
     }
 
