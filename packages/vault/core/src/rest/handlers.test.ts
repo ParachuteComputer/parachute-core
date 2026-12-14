@@ -56,7 +56,7 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     const store = new SqliteStore(new Database(":memory:"));
     const enqueued: Array<{ noteId: string; attachmentId: string }> = [];
     const afterPromises: Promise<unknown>[] = [];
-    const retryCalls: string[] = [];
+    const retryCalls: Array<{ noteId: string; options?: unknown }> = [];
 
     const host = makeMemoryHost({
       attachments: {
@@ -74,8 +74,8 @@ describe("core/src/rest portable handlers via DoorHost", () => {
       afterResponse: (p) => {
         afterPromises.push(p);
       },
-      retryTranscription: async (note) => {
-        retryCalls.push(note.id);
+      retryTranscription: async (note, _skillAuthority, options) => {
+        retryCalls.push({ noteId: note.id, options });
         return Response.json({ status: "queued", note_id: note.id }, { status: 202 });
       },
     });
@@ -160,14 +160,38 @@ describe("core/src/rest portable handlers via DoorHost", () => {
     await Promise.all(afterPromises);
     expect(enqueued).toEqual([{ noteId: created.id, attachmentId: att.id }]);
 
-    // Retry-transcription delegates through host
+    // Retry-transcription delegates through host (empty body, `{ attachment_id, diarize }`, and invalid body refusal)
     const retryRes = await handleNotes(
       new Request(`http://localhost/api/notes/${created.id}/retry-transcription`, { method: "POST" }),
       `/${created.id}/retry-transcription`,
       ctx,
     );
     expect(retryRes.status).toBe(202);
-    expect(retryCalls).toEqual([created.id]);
+    const retrySpecificRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/retry-transcription`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attachment_id: att.id, diarize: true }),
+      }),
+      `/${created.id}/retry-transcription`,
+      ctx,
+    );
+    expect(retrySpecificRes.status).toBe(202);
+    const retryBadRes = await handleNotes(
+      new Request(`http://localhost/api/notes/${created.id}/retry-transcription`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attachment_id: "" }),
+      }),
+      `/${created.id}/retry-transcription`,
+      ctx,
+    );
+    expect(retryBadRes.status).toBe(400);
+    expect(((await retryBadRes.json()) as any).error_type).toBe("invalid_query");
+    expect(retryCalls).toEqual([
+      { noteId: created.id, options: undefined },
+      { noteId: created.id, options: { attachmentId: att.id, diarize: true } },
+    ]);
 
     // Delete
     const delRes = await handleNotes(

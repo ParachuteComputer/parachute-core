@@ -6,6 +6,33 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added / Changed (T-701 C7: per-attachment & multi-failure `retry-transcription` parity + trigger `send: "attachment"` deprecation, no schema change)
+- **Per-attachment on-demand transcription (`POST /api/notes/:id/retry-transcription` & `POST /api/records/:id/retry-transcription`, B21):**
+  accepts an optional JSON body `{ attachment_id, diarize?, transcription?: { diarize? } }`. Queues a specific
+  audio/video attachment on the target note whether it previously failed, was never requested for transcription, or is
+  being re-requested; preserves stored `transcribe_diarize` unless overridden. Refuses missing/wrong-note
+  `attachment_id` (`404 not_found`), non-string/non-audio/derived `attachment_id` (`400 invalid_query`), an attachment
+  already queued (`409 transcription_pending`; a row only waiting out a transient failure's backoff is re-armed at
+  once instead), missing audio files (`404 audio_missing`), and
+  latched broken/unavailable engines (`409 engine_broken` / `missing_provider`). On plain notes without an in-body
+  transcription marker, the transcript lands on the attachment itself (plus derived `<audio>.transcript.json` segments
+  and `attachment.transcribed` event) without inventing a fake sidecar note or modifying the note body.
+- **Multi-attachment retry parity (B21):** without `attachment_id`, note-level retry re-queues **every** failed
+  transcribable attachment on the note (instead of stopping at the first), returning `attachment_ids` and `queued`
+  count alongside backward-compatible `attachment_id` / `attachment_path`. Failed rows whose audio is gone from disk
+  are left out and named in `skipped: [{attachment_id, reason: "audio_missing"}]` (404 `audio_missing` only when none
+  is left). `transcribe_stub` is now re-armed only when the note body still holds a pending, unavailable or incomplete
+  marker for a queued attachment, so a retry never writes a transcript into a body that no longer asks for one (before,
+  a memo whose marker was edited out got the transcript appended); it is re-armed before any row is queued, so a
+  double-conflict `409 conflict` can be retried. The sidecar auto-flow retry now also refuses `409
+  transcription_pending` for a row already queued. A non-empty body that isn't a JSON object is refused (`400`),
+  where the body used to be ignored. Both `/api/notes/:id/retry-transcription`
+  and `/api/records/:id/retry-transcription` share the exact same handler and behavior.
+- **Webhook trigger `send: "attachment"` deprecation warning (B20, D11):** `send: "attachment"` remains functional
+  until 1.0 for backward compatibility, and now logs a deprecation warning once per load (at boot for `config.yaml`
+  triggers, once per vault for stored triggers, and when such a trigger is created or updated) naming the trigger(s) and directing operators to `transcription.engine: http` plus the `attachment.transcribed`
+  trigger event (`send: "json"`).
+
 ### Added (T-721 Phase 1, no schema change)
 - `core/src/applet-code-check.ts` `checkAppletCode({body, extension, files?})`: an applet's code checked as the app
   runs it: compiled with sucrase 3.35.1 (the app's transforms), `require(...)`s read as the frame reads them, names taken

@@ -562,4 +562,51 @@ describe("config.yaml triggers back-compat", () => {
     // Fired for BOTH vaults — global, not vault-scoped.
     expect(hits).toHaveLength(2);
   });
+
+  test("loadVaultTriggers emits one deprecation warning per vault for persisted send=attachment triggers (B20)", async () => {
+    createVault("alpha");
+    const token = await adminToken("alpha");
+
+    // Suppress console.warn during POST creation so we isolate the boot-load warning below.
+    const origWarn = console.warn;
+    const postWarnings: string[] = [];
+    console.warn = (...args: unknown[]) => postWarnings.push(args.map(String).join(" "));
+    try {
+      const r1 = await post("alpha", token, triggerBody("legacy-att-1", { send: "attachment" }));
+      expect(r1.status).toBe(200);
+      const r2 = await post("alpha", token, triggerBody("legacy-att-2", { send: "attachment" }));
+      expect(r2.status).toBe(200);
+      const r3 = await post("alpha", token, triggerBody("modern-json", { send: "json" }));
+      expect(r3.status).toBe(200);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Creating each send=attachment trigger emitted a deprecation warning.
+    expect(postWarnings.length).toBe(2);
+    expect(postWarnings[0]).toContain("legacy-att-1");
+    expect(postWarnings[0]).toContain("transcription.engine: http");
+    expect(postWarnings[0]).toContain("attachment.transcribed");
+
+    // Simulate restart + boot load via loadVaultTriggers: one summary warning for the vault.
+    clearLiveTriggers();
+    defaultHookRegistry.clear();
+    clearVaultStoreCache();
+
+    const loadWarnings: string[] = [];
+    const store = getVaultStore("alpha");
+    const n = loadVaultTriggers("alpha", store, {
+      error: () => {},
+      warn: (...args: unknown[]) => loadWarnings.push(args.map(String).join(" ")),
+      info: () => {},
+    });
+    expect(n).toBe(3);
+    expect(loadWarnings.length).toBe(1);
+    expect(loadWarnings[0]).toContain('vault "alpha"');
+    expect(loadWarnings[0]).toContain("legacy-att-1");
+    expect(loadWarnings[0]).toContain("legacy-att-2");
+    expect(loadWarnings[0]).not.toContain("modern-json");
+    expect(loadWarnings[0]).toContain("transcription.engine: http");
+    expect(loadWarnings[0]).toContain("attachment.transcribed");
+  });
 });

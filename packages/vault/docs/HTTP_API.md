@@ -759,15 +759,20 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_path` | 403 | — | The requested storage path resolves outside the vault's assets directory (traversal guard). |
 | `invalid_request` | 400 | `hint` | The body isn't parseable as `multipart/form-data` at all (bad boundary, truncated body, wrong `Content-Type`) — vault#588. Distinct from `missing_required_field`, which is a well-formed multipart body missing the `file` field. |
 
-### Transcription retry (`POST /notes/{idOrPath}/retry-transcription`)
+### Transcription retry (`POST /notes/{idOrPath}/retry-transcription` / `POST /records/{idOrPath}/retry-transcription`)
 
 | `error_type` | HTTP | Meaning |
 |---|---|---|
+| `invalid_query` | 400 | `attachment_id` is not a non-empty string, `diarize` / `transcription.diarize` is invalid or conflicting, or the targeted attachment is not transcribable audio/video media. |
+| `not_found` | 404 | The target note/record does not exist, or the requested `attachment_id` does not exist on that note. |
+| `transcription_pending` | 409 | The targeted attachment is already queued or being transcribed (a row only waiting out a transient failure's backoff is re-armed instead). |
 | `not_failed` | 400 | The transcript note's status isn't `"failed"` — only failed transcripts can be retried. |
 | `missing_attachment_id` | 400 | The transcript note has no `transcript_attachment_id` to locate the original audio. |
 | `attachment_missing` | 404 | The original audio attachment row no longer exists. |
 | `audio_missing` | 404 | The original audio file no longer exists on disk (already unlinked, e.g. by retention policy). |
-| `no_failed_attachment` | 400 | (legacy in-body memo) The note has no audio attachment with a failed transcription to retry. |
+| `no_failed_attachment` | 400 | (note-level retry) The note has no audio/video attachment with a failed transcription to retry. |
+| `engine_broken` | 409 | The transcription engine is latched broken (wrong-arch binary or failed boot probe). |
+| `missing_provider` | 409 | No transcription engine is configured or available (e.g. `transcription.engine=off`). |
 
 ## Lines and find — a note read as a file
 
@@ -2274,16 +2279,28 @@ references the same path (orphan-check; the same release a note's delete uses). 
 doesn't exist or belongs to a different note. Idempotent: a second delete
 of the same id returns `404`.
 
-#### `POST /vault/{name}/api/notes/{idOrPath}/retry-transcription` — `vault:write`
-Re-enqueues the original audio attachment for a failed transcription. Two
-target shapes are accepted, distinguished by whether the target note carries
-`transcript_status` frontmatter. Returns 202 on success:
+#### `POST /vault/{name}/api/notes/{idOrPath}/retry-transcription` (and `/api/records/{idOrPath}/retry-transcription`) — `vault:write`
+Queues audio/video attachment(s) on a note/record for transcription or retry.
+Accepts an optional JSON body:
+
+```json
+{
+  "attachment_id": "<optional attachment id>",
+  "diarize": true,
+  "transcription": { "diarize": "auto" }
+}
+```
+
+Both `/api/notes/{idOrPath}/retry-transcription` and `/api/records/{idOrPath}/retry-transcription`
+share the exact same handler and behavior. Returns `202` on success:
 
 ```json
 {
   "status": "queued",
-  "attachment_id": "<id>",
-  "attachment_path": "<path>",
+  "attachment_id": "<first queued id>",
+  "attachment_path": "<first queued path>",
+  "attachment_ids": ["<id1>", "<id2>"],
+  "queued": 2,
   "transcript_note_id": "<id>",
   "worker": "kicked" | "sweep-only"
 }
@@ -2291,9 +2308,26 @@ target shapes are accepted, distinguished by whether the target note carries
 
 `worker: "kicked"` means an in-process worker was woken; `"sweep-only"`
 means no worker is registered this boot and the 30s sweep will pick up
-the row. Either way the row is updated.
+the row(s). Stored per-attachment `transcribe_diarize` options are preserved
+unless overridden with optional `diarize` or `transcription.diarize`
+(`true | false | "auto"`).
 
-**Auto-flow form (Path B, vault#353).** The target is a
+**Per-attachment on-demand form (`{ attachment_id }`, T-701 C7 / B21).**
+Locates `attachment_id` on the target note (`404 not_found` if missing or owned
+by another note; `400 invalid_query` if `attachment_id` is not a non-empty
+string or if the attachment is not transcribable audio/video media; `409
+transcription_pending` if already queued; a row only waiting out a transient
+failure's backoff is re-armed at once and its backoff cleared). Queues that single
+attachment whether it previously failed, was never requested for transcription,
+or is being re-requested. When the note carries no in-body transcription marker
+(`_Transcript pending._` / `_Transcription unavailable._` / `_Transcription incomplete…_`),
+the transcript lands on the attachment itself (plus derived `<audio>.transcript.json`
+segments and `attachment.transcribed` event) without inventing a fake sidecar
+note or modifying the note body. If an auto-origin sidecar `<audio>.transcript.md`
+already exists, it is updated in place; if the note carries a pending/failure
+marker, `transcribe_stub` is re-armed so the marker is replaced in place.
+
+**Auto-flow sidecar form (Path B, vault#353, no `attachment_id`).** The target is a
 `<audio>.transcript.md` note with `transcript_status: failed` frontmatter.
 The audio is located via `transcript_attachment_id`; `transcribe_origin:
 "auto"` is preserved so a retried success overwrites the transcript note in
@@ -2308,35 +2342,36 @@ Auto-flow error branches:
   deleted.
 - `404 audio_missing` — original audio file no longer exists on disk
   (e.g. `audio_retention: never` already unlinked it).
+- `409 transcription_pending` — the linked attachment is already queued/processing.
 
-**Legacy in-body form (Path A).** The target is the voice-memo note itself
-— no `transcript_status` frontmatter. The note directly owns the audio
-attachment whose transcription failed; on failure the worker had replaced
-the `_Transcript pending._` placeholder with a `_Transcription unavailable._`
-marker (leaving the `![[<audio>]]` embed intact). A long recording that failed
-part-way instead left the words so far followed by
-`_Transcription incomplete: earlier words kept; retry to finish._`; that whole
-block is remembered on the attachment (`transcribe_partial_body`). This form finds the note's
-own attachment with `transcribe_status: failed`, resets it to `pending`
-**preserving `transcribe_origin: "legacy"`** (forcing `"auto"` would switch
-to the sibling-transcript-note shape and orphan the in-body embed), and
-**re-stamps `transcribe_stub: true`** on the note. The stub re-arm is
-required: the worker's legacy success path only writes the transcript back
-into the body when the note carries `transcribe_stub`, and that flag was
-cleared when the failure marker was written. On a successful retry the
-transcript replaces the `_Transcription unavailable._` marker (or the kept
-partial block, whole) in place, yielding the same body a first-try success
-would have produced.
+**Note-level in-body / multi-attachment form (Path A + B21 parity, no `attachment_id`).**
+The target is the owning note itself — no `transcript_status` frontmatter.
+Re-queues **every** failed transcribable audio/video attachment on the note
+whose file still exists on disk (returning `attachment_ids` and `queued` count,
+with backward-compatible `attachment_id` / `attachment_path` pointing to the
+first queued item). Failed rows whose audio file is gone are left out and
+listed in `skipped: [{ "attachment_id": "<id>", "reason": "audio_missing" }]`
+(the field appears only when there are any). When the note carries an in-body marker
+(`_Transcription unavailable._`, `_Transcription incomplete…_`, or per-part
+`(part N)` variants), `transcribe_stub: true` is re-armed so the worker
+replaces each marker in place on success; plain notes without markers keep
+their body untouched and receive transcripts on their attachments. (Before
+T-701 C7 the stub was re-armed even when the marker had been edited out, and
+the transcript was appended to the body.) The stub is re-armed before any row
+is queued, so a `409 conflict` (the note kept changing) leaves the rows failed
+and can simply be retried.
 
-Legacy-form error branch:
+A non-empty body must be a JSON object (`400 invalid_json` / `invalid_request`
+otherwise); an empty body is the plain note-level retry.
+
+Note-level error branches:
 
 - `400 no_failed_attachment` — the target note has no `transcript_status`
-  frontmatter and owns no audio attachment with a failed transcription, so
-  there's nothing to retry.
-- `404 audio_missing` — the failed attachment's audio file no longer exists
+  frontmatter and owns no audio/video attachment with a failed transcription.
+- `404 audio_missing` — none of the failed attachments still have audio files
   on disk.
 
-Engine-readiness error branches (both forms):
+Engine-readiness error branches (all forms):
 
 - `409 engine_broken` — the running server has latched `engine_broken` (wrong-arch
   binary or failed boot probe). If the engine binary/model files on disk changed

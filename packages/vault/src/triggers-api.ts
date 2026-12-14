@@ -29,7 +29,11 @@ import {
   type StoredTrigger,
   type TriggerInput,
 } from "../core/src/triggers-store.ts";
-import { registerVaultTrigger } from "./triggers.ts";
+import {
+  registerVaultTrigger,
+  warnDeprecatedAttachmentSend,
+  type TriggerLogger,
+} from "./triggers.ts";
 import { SUPPORTED_OPS } from "../core/src/query-operators.ts";
 import { hasScopeForVault, SCOPE_ADMIN } from "./scopes.ts";
 import type { AuthResult } from "./auth.ts";
@@ -68,9 +72,19 @@ function unwindLiveTrigger(vaultName: string, triggerName: string): void {
  * Register a stored trigger live on the shared hook registry, vault-scoped,
  * replacing any prior same-(vault,name) hook. Exported for the boot path.
  */
-export function registerLiveTrigger(vaultName: string, trigger: StoredTrigger): void {
+export function registerLiveTrigger(
+  vaultName: string,
+  trigger: StoredTrigger,
+  opts: { logger?: TriggerLogger; suppressAttachmentSendWarning?: boolean } = {},
+): void {
   unwindLiveTrigger(vaultName, trigger.name);
-  const unregister = registerVaultTrigger(defaultHookRegistry, trigger, vaultName);
+  const unregister = registerVaultTrigger(
+    defaultHookRegistry,
+    trigger,
+    vaultName,
+    opts.logger ?? console,
+    { suppressAttachmentSendWarning: opts.suppressAttachmentSendWarning },
+  );
   liveTriggers.set(liveKey(vaultName, trigger.name), unregister);
 }
 
@@ -78,11 +92,24 @@ export function registerLiveTrigger(vaultName: string, trigger: StoredTrigger): 
  * Boot loader: register every persisted trigger for a vault, scoped to it.
  * Idempotent — replaces any existing live registration per (vault, name).
  * Called for each vault at server start (alongside config.yaml triggers).
+ * Emits at most one deprecation warning per vault if any persisted trigger
+ * uses deprecated `send: "attachment"` mode (B20, D11).
  */
-export function loadVaultTriggers(vaultName: string, store: SqliteStore): number {
+export function loadVaultTriggers(
+  vaultName: string,
+  store: SqliteStore,
+  logger: TriggerLogger = console,
+): number {
   const triggers = loadAllTriggers(store.db);
+  const deprecatedAttachmentNames: string[] = [];
   for (const t of triggers) {
-    registerLiveTrigger(vaultName, t);
+    registerLiveTrigger(vaultName, t, { logger, suppressAttachmentSendWarning: true });
+    if (t.action.send === "attachment") {
+      deprecatedAttachmentNames.push(t.name);
+    }
+  }
+  if (deprecatedAttachmentNames.length > 0) {
+    warnDeprecatedAttachmentSend(deprecatedAttachmentNames, { vaultName, logger });
   }
   return triggers.length;
 }

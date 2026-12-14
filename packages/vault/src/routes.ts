@@ -15,7 +15,11 @@
 import { join, extname } from "path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "fs";
 import type { Attachment, Note, Store } from "../core/src/types.ts";
-import type { ValidatedTranscriptWriteback } from "../core/src/transcription/segments.ts";
+import type { DiarizeHint } from "../core/src/transcription/provider.ts";
+import {
+  isDerivedAttachment,
+  type ValidatedTranscriptWriteback,
+} from "../core/src/transcription/segments.ts";
 import {
   listUnresolvedWikilinks,
   listZeroVisibleAmbiguousAsUnresolved,
@@ -32,6 +36,7 @@ import { buildSkillsSnapshot, SKILLS_PIN_NONE } from "../core/src/skills-rev.ts"
 import {
   NO_TAG_SCOPE,
   NO_WRITE_CTX,
+  type RetryTranscriptionOptions,
   type TagScopeCtx,
   type WriteCtx,
 } from "../core/src/rest/host.ts";
@@ -69,7 +74,8 @@ import {
   tagScopedVaultWideForbidden,
 } from "./tag-scope.ts";
 import { createBoxDoorHost, type VaultConfigLike } from "./box-door-host.ts";
-import { applyTranscriptWriteback } from "./transcript-segments.ts";
+import { applyTranscriptWriteback, markersFor } from "./transcript-segments.ts";
+import { transcriptPathFor } from "./transcript-note.ts";
 
 // Re-export portable REST primitives and helpers moved to `core/src/rest/`
 // (T-700 Pass 2 K-1a / K-1b) so existing box callers and tests stay untouched.
@@ -542,49 +548,272 @@ async function ensureRetryEngineReady(): Promise<Response | null> {
   return null;
 }
 
+function isTranscribableAttachment(att: Attachment): boolean {
+  if (isDerivedAttachment(att)) return false;
+  return /^(audio|video)\//i.test(att.mimeType);
+}
+
+function segmentIndexOf(meta: Record<string, unknown> | undefined): number | undefined {
+  const raw = meta?.segment_index;
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
+function noteHasTranscriptionMarker(content: string, segmentIndex: number | undefined): boolean {
+  const { pending, unavailable, incomplete } = markersFor(segmentIndex);
+  return content.includes(pending) || content.includes(unavailable) || content.includes(incomplete);
+}
+
 /**
- * Re-enqueue the original audio attachment for a failed transcription.
+ * A queued row the worker may be running now. A `pending` row waiting out a transient failure's backoff
+ * (`transcribe_backoff_until` in the future) is not in flight: a retry re-arms it at once and clears the backoff.
+ */
+function isAttachmentInFlight(meta: Record<string, unknown> | undefined): boolean {
+  const status = meta?.transcribe_status;
+  if (status === "processing") return true;
+  if (status !== "pending") return false;
+  const until = Date.parse(String(meta?.transcribe_backoff_until ?? ""));
+  return !(Number.isFinite(until) && until > Date.now());
+}
+
+function buildQueuedAttachmentMeta(
+  currentMeta: Record<string, unknown>,
+  origin: "auto" | "legacy",
+  skillAuthority: SkillAuthority,
+  diarizeHint?: DiarizeHint,
+): Record<string, unknown> {
+  const attMeta: Record<string, unknown> = { ...currentMeta };
+  attMeta.transcribe_status = "pending";
+  attMeta.transcribe_requested_at = new Date().toISOString();
+  attMeta.transcribe_origin = origin;
+  // Preserve stored `transcribe_diarize` unless explicitly overridden on this request.
+  if (diarizeHint === true) attMeta.transcribe_diarize = "wanted";
+  else if (diarizeHint === false) attMeta.transcribe_diarize = "off";
+  else if (diarizeHint === "auto") attMeta.transcribe_diarize = "auto";
+  // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
+  if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
+  else delete attMeta.transcribe_skill_authority;
+  delete attMeta.transcribe_backoff_until;
+  delete attMeta.transcribe_error;
+  delete attMeta.transcribe_error_code;
+  delete attMeta.transcribe_attempts;
+  delete attMeta.transcribe_progress;
+  // `transcribe_partial` and `transcript` stay until the retry succeeds, so a failed retry keeps the words so far.
+  return attMeta;
+}
+
+/**
+ * Re-arm `transcribe_stub: true` on an in-body voice memo under optimistic
+ * concurrency (vault#435). Returns `null` on success or a 404/409 Response on
+ * missing note / double concurrent conflict.
+ */
+async function restampTranscribeStub(
+  store: Store,
+  note: Note,
+  skillAuthority: SkillAuthority,
+): Promise<Response | null> {
+  const restampStub = (current: Note): Record<string, unknown> => ({
+    ...((current.metadata as Record<string, unknown> | undefined) ?? {}),
+    transcribe_stub: true,
+  });
+  try {
+    try {
+      await store.updateNote(note.id, {
+        metadata: restampStub(note),
+        skipUpdatedAt: true,
+        if_updated_at: note.updatedAt,
+        skillAuthority,
+      });
+    } catch (err: any) {
+      if (!err || err.code !== "CONFLICT") throw err;
+      // Conflict — re-read, re-apply the stub re-stamp, retry once.
+      const fresh = await store.getNote(note.id);
+      if (!fresh) {
+        return json(
+          { error: "note_missing", error_type: "not_found", message: "Target note disappeared during retry." },
+          404,
+        );
+      }
+      await store.updateNote(fresh.id, {
+        metadata: restampStub(fresh),
+        skipUpdatedAt: true,
+        if_updated_at: fresh.updatedAt,
+        skillAuthority,
+      });
+    }
+  } catch (err: any) {
+    if (err && err.code === "CONFLICT") {
+      return json(
+        {
+          error_type: "conflict",
+          error: "conflict",
+          note_id: note.id,
+          current_updated_at: err.current_updated_at ?? null,
+          your_updated_at: err.expected_updated_at,
+          // Mirror the standard PATCH 409 shape — both `your_updated_at` and
+          // `expected_updated_at` carry the same value for back-compat.
+          expected_updated_at: err.expected_updated_at,
+          message:
+            "Note was modified concurrently while arming the retry; re-fetch and try again.",
+          hint: "re-fetch the note and retry the retry-transcription call",
+        },
+        409,
+      );
+    }
+    throw err;
+  }
+  return null;
+}
+
+/**
+ * Queue a single specific attachment on `note` for on-demand transcription or
+ * retry (T-701 C7 / B21). Works whether the attachment previously failed, was
+ * never requested for transcription, or is being re-requested.
+ */
+async function handleRetrySpecificAttachment(
+  store: Store,
+  note: Note,
+  vault: string,
+  skillAuthority: SkillAuthority,
+  attachmentId: string,
+  diarizeHint?: DiarizeHint,
+): Promise<Response> {
+  const attachment = await store.getAttachment(attachmentId);
+  if (!attachment || attachment.noteId !== note.id) {
+    return json(
+      {
+        error: "Attachment not found on this note",
+        error_type: "not_found",
+        attachment_id: attachmentId,
+      },
+      404,
+    );
+  }
+  if (!isTranscribableAttachment(attachment)) {
+    return json(
+      {
+        error: "Attachment is not transcribable audio or video media",
+        error_type: "invalid_query",
+        field: "attachment_id",
+        attachment_id: attachment.id,
+      },
+      400,
+    );
+  }
+  const currentMeta = (attachment.metadata as Record<string, unknown> | undefined) ?? {};
+  if (isAttachmentInFlight(currentMeta)) {
+    return json(
+      {
+        error: "transcription_pending",
+        error_type: "transcription_pending",
+        attachment_id: attachment.id,
+        message: "Attachment is already queued or being transcribed.",
+      },
+      409,
+    );
+  }
+
+  const assetsRoot = assetsDir(vault);
+  const audioFilePath = confineAssetPath(assetsRoot, attachment.path);
+  if (!audioFilePath || !existsSync(audioFilePath)) {
+    return json(
+      {
+        error: "audio_missing",
+        error_type: "audio_missing",
+        attachment_id: attachment.id,
+        message: `Original audio file at "${attachment.path}" no longer exists on disk.`,
+      },
+      404,
+    );
+  }
+
+  const engineRefusal = await ensureRetryEngineReady();
+  if (engineRefusal) return engineRefusal;
+
+  // Preserve an existing auto-origin sidecar transcript note if one already
+  // exists; otherwise stay on `"legacy"` and only arm `transcribe_stub` when
+  // the note actually carries a pending/unavailable/incomplete marker for this
+  // attachment — plain notes get the transcript on the attachment itself
+  // without inventing a fake sidecar note or corrupting the note body.
+  const sibling =
+    currentMeta.transcribe_origin === "auto"
+      ? await store.getNoteByPath(transcriptPathFor(attachment.path))
+      : null;
+  const origin: "auto" | "legacy" = sibling !== null ? "auto" : "legacy";
+
+  // Re-arm the stub BEFORE queuing: if it hits a double conflict, the row is still not pending, so the caller's
+  // retry (as the 409 tells them) can succeed.
+  const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
+  const segIdx = segmentIndexOf(currentMeta);
+  if (origin === "legacy" && !isSkill && noteHasTranscriptionMarker(note.content, segIdx)) {
+    const stubErr = await restampTranscribeStub(store, note, skillAuthority);
+    if (stubErr) return stubErr;
+  }
+
+  const attMeta = buildQueuedAttachmentMeta(currentMeta, origin, skillAuthority, diarizeHint);
+  await store.setAttachmentMetadata(attachment.id, attMeta, { skillAuthority });
+
+  const { getTranscriptionWorker } = await import("./transcription-registry.ts");
+  const worker = getTranscriptionWorker();
+  if (worker) {
+    const fresh = (await store.getAttachment(attachment.id)) ?? attachment;
+    void worker.kick(vault, fresh);
+  }
+
+  return json(
+    {
+      status: "queued",
+      attachment_id: attachment.id,
+      attachment_path: attachment.path,
+      attachment_ids: [attachment.id],
+      queued: 1,
+      // The note the caller targeted (and can see); a sidecar transcript note may sit outside their tag scope.
+      transcript_note_id: note.id,
+      worker: worker ? "kicked" : "sweep-only",
+    },
+    202,
+  );
+}
+
+/**
+ * Re-enqueue audio attachment(s) for transcription (vault#353 design Q5,
+ * finding F, T-701 C7 / B21).
  *
- * Two target shapes are accepted:
- *
- *   - **Auto-flow (vault#353):** the target is a `<audio>.transcript.md` note
- *     carrying `transcript_status` frontmatter. Requires that status be
- *     `failed`; locates the audio via `transcript_attachment_id`; preserves
- *     `transcribe_origin: "auto"` so a retried success overwrites this
- *     transcript note in place. Behavior is byte-identical to the original
- *     vault#353 contract.
- *
- *   - **Legacy in-body memo (finding F):** the target is the memo note
- *     itself — no `transcript_status` frontmatter. The original capture body
- *     holds `![[<audio>]]` + a `_Transcription unavailable._` marker (written
- *     by the worker on terminal failure). We find the note's own failed audio
- *     attachment, reset it to pending **preserving `transcribe_origin:
- *     "legacy"`** (forcing "auto" would switch to the sibling-transcript-note
- *     shape and orphan the in-body embed), and **re-stamp `transcribe_stub:
- *     true`** on the note. The stub re-arm is load-bearing: the legacy success
- *     path early-returns unless `transcribe_stub === true`, so without it the
- *     retried success would never write the transcript back into the body.
- *     On success the worker replaces the `_Transcription unavailable._` marker
- *     with the transcript in place, yielding the same final shape a first-try
- *     success would.
- *
- * Common steps for both: validate the audio attachment row exists (404 if
- * gone) and its file is still on disk (404 if unlinked — e.g. retention=never
- * already dropped it), reset the transcribe_status fields, then kick the
- * worker if registered (otherwise the sweep picks it up).
+ * Three shapes:
+ *   - **Per-attachment (`options.attachmentId`):** queue that single audio/video
+ *     attachment on `note` whether it failed, was never transcribed, or is
+ *     being re-requested. Plain notes without a marker keep their body intact
+ *     and receive the transcript on the attachment itself.
+ *   - **Auto-flow sidecar (`transcript_status` frontmatter):** target is a
+ *     `<audio>.transcript.md` note with `transcript_status: "failed"`; locates
+ *     the audio via `transcript_attachment_id` and preserves `transcribe_origin:
+ *     "auto"`.
+ *   - **Note-level retry (no `transcript_status`, no `attachment_id`):** re-queues
+ *     **every** failed transcribable attachment on the note (B21 parity) and
+ *     re-arms `transcribe_stub` when the note carries an in-body marker.
  */
 async function handleRetryTranscription(
   store: Store,
   note: Note,
   vault: string,
   skillAuthority: SkillAuthority,
+  options?: RetryTranscriptionOptions,
 ): Promise<Response> {
+  if (options?.attachmentId !== undefined) {
+    return handleRetrySpecificAttachment(
+      store,
+      note,
+      vault,
+      skillAuthority,
+      options.attachmentId,
+      options.diarize,
+    );
+  }
+
   const meta = (note.metadata as Record<string, unknown> | undefined) ?? {};
 
-  // Legacy in-body memo: no `transcript_status` frontmatter. The note owns
-  // the failed audio attachment directly; there's no sibling transcript note.
+  // Legacy in-body memo / multi-attachment note: no `transcript_status` frontmatter.
   if (typeof meta.transcript_status !== "string") {
-    return handleRetryLegacyInBody(store, note, vault, skillAuthority);
+    return handleRetryLegacyInBody(store, note, vault, skillAuthority, options?.diarize);
   }
 
   if (meta.transcript_status !== "failed") {
@@ -622,6 +851,18 @@ async function handleRetryTranscription(
       404,
     );
   }
+  const currentMeta = (attachment.metadata as Record<string, unknown> | undefined) ?? {};
+  if (isAttachmentInFlight(currentMeta)) {
+    return json(
+      {
+        error: "transcription_pending",
+        error_type: "transcription_pending",
+        attachment_id: attachment.id,
+        message: "Attachment is already queued or being transcribed.",
+      },
+      409,
+    );
+  }
   // Audio file existence + safety: defense-in-depth against a bad attachment
   // row pointing outside the vault assets dir. Same guard as the worker.
   const assetsRoot = assetsDir(vault);
@@ -643,33 +884,13 @@ async function handleRetryTranscription(
   // Reset transcribe_status. Worker reads this row, sees "pending", processes
   // it. Preserve `transcribe_origin: "auto"` so the worker materializes the
   // transcript note (overwriting this failed note in place).
-  const attMeta = { ...(attachment.metadata ?? {}) } as Record<string, unknown>;
-  attMeta.transcribe_status = "pending";
-  attMeta.transcribe_requested_at = new Date().toISOString();
-  attMeta.transcribe_origin = "auto";
-  // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
-  if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
-  else delete attMeta.transcribe_skill_authority;
-  delete attMeta.transcribe_backoff_until;
-  delete attMeta.transcribe_error;
-  delete attMeta.transcribe_error_code;
-  delete attMeta.transcribe_attempts;
-  delete attMeta.transcribe_progress;
-  // `transcribe_partial` and `transcript` stay until the retry succeeds, so a failed retry keeps the words so far.
+  const attMeta = buildQueuedAttachmentMeta(currentMeta, "auto", skillAuthority, options?.diarize);
   await store.setAttachmentMetadata(attachment.id, attMeta, { skillAuthority });
 
-  // Kick the worker for an event-driven re-run (no 30s sweep wait). The
-  // worker re-reads the row + processes immediately. A missing or broken
-  // engine was refused with 409 above (P1-9); if no worker is registered
-  // anyway (this process knows nothing of the engine), we still reset the
-  // row and the next boot's sweep picks it up.
   const { getTranscriptionWorker } = await import("./transcription-registry.ts");
   const worker = getTranscriptionWorker();
   if (worker) {
-    // Refresh the attachment after the metadata write so the worker's
-    // in-process dedupe check sees pending.
-    const fresh = await store.getAttachment(attachment.id) ?? attachment;
-    // Fire-and-forget — the response shouldn't wait on transcription.
+    const fresh = (await store.getAttachment(attachment.id)) ?? attachment;
     void worker.kick(vault, fresh);
   }
 
@@ -678,6 +899,8 @@ async function handleRetryTranscription(
       status: "queued",
       attachment_id: attachment.id,
       attachment_path: attachment.path,
+      attachment_ids: [attachment.id],
+      queued: 1,
       transcript_note_id: note.id,
       worker: worker ? "kicked" : "sweep-only",
     },
@@ -708,37 +931,25 @@ async function handleWriteTranscript(
 }
 
 /**
- * Retry path for a legacy in-body voice memo (finding F). The target note is
- * the memo itself (no `transcript_status` frontmatter); it directly owns the
- * audio attachment whose transcription failed.
- *
- * Steps:
- *   1. Find the note's own audio attachment with `transcribe_status ===
- *      "failed"`. 400 `no_failed_attachment` if none — there's nothing to
- *      retry.
- *   2. Validate the audio file is still on disk (404 `audio_missing`).
- *   3. Reset the attachment to pending, **preserving `transcribe_origin:
- *      "legacy"`** (never force "auto" — that switches to the sibling-
- *      transcript-note shape and orphans the in-body `![[memo]]` embed).
- *   4. **Re-stamp `transcribe_stub: true`** on the note. The legacy worker
- *      success path early-returns unless the note carries this flag (it was
- *      cleared when the failure marker was written), so re-arming it is what
- *      lets the retried success replace the `_Transcription unavailable._`
- *      marker with the transcript.
- *   5. Kick the worker if registered; otherwise the sweep picks it up.
+ * Note-level retry path for in-body voice memos and multi-attachment notes
+ * (finding F + T-701 C7 / B21). Re-queues **every** failed transcribable
+ * attachment on `note` whose audio file still exists on disk (returning 404
+ * `audio_missing` if none of the failed attachments have files on disk).
  */
 async function handleRetryLegacyInBody(
   store: Store,
   note: Note,
   vault: string,
   skillAuthority: SkillAuthority,
+  diarizeHint?: DiarizeHint,
 ): Promise<Response> {
   const attachments = await store.getAttachments(note.id);
-  const failed = attachments.find((a) => {
+  const failedAttachments = attachments.filter((a) => {
+    if (!isTranscribableAttachment(a)) return false;
     const m = (a.metadata as Record<string, unknown> | undefined) ?? {};
     return m.transcribe_status === "failed";
   });
-  if (!failed) {
+  if (failedAttachments.length === 0) {
     return json(
       {
         error: "no_failed_attachment",
@@ -753,13 +964,23 @@ async function handleRetryLegacyInBody(
   // Audio file existence + safety: defense-in-depth against a bad attachment
   // row pointing outside the vault assets dir. Same guard as the worker.
   const assetsRoot = assetsDir(vault);
-  const audioFilePath = confineAssetPath(assetsRoot, failed.path);
-  if (!audioFilePath || !existsSync(audioFilePath)) {
+  const runnable: Attachment[] = [];
+  const missingAudio: Attachment[] = [];
+  for (const att of failedAttachments) {
+    const audioFilePath = confineAssetPath(assetsRoot, att.path);
+    if (audioFilePath && existsSync(audioFilePath)) {
+      runnable.push(att);
+    } else {
+      missingAudio.push(att);
+    }
+  }
+  if (runnable.length === 0) {
+    const missing = missingAudio[0] ?? failedAttachments[0]!;
     return json(
       {
         error: "audio_missing",
         error_type: "audio_missing",
-        message: `Original audio file at "${failed.path}" no longer exists on disk.`,
+        message: `Original audio file at "${missing.path}" no longer exists on disk.`,
       },
       404,
     );
@@ -768,112 +989,54 @@ async function handleRetryLegacyInBody(
   const engineRefusal = await ensureRetryEngineReady();
   if (engineRefusal) return engineRefusal;
 
-  // Reset the attachment back to pending. Preserve `transcribe_origin:
-  // "legacy"` (a default of `undefined` is also legacy, but make it explicit
-  // so a retried row reads unambiguously) — forcing "auto" here would make
-  // the worker materialize a sibling transcript note instead of patching the
-  // in-body embed, orphaning the memo.
-  const attMeta = { ...(failed.metadata ?? {}) } as Record<string, unknown>;
-  attMeta.transcribe_status = "pending";
-  attMeta.transcribe_requested_at = new Date().toISOString();
-  attMeta.transcribe_origin = "legacy";
-  // T-641: the run this retry starts carries the retrying caller's standing, never an earlier uploader's.
-  if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
-  else delete attMeta.transcribe_skill_authority;
-  delete attMeta.transcribe_backoff_until;
-  delete attMeta.transcribe_error;
-  delete attMeta.transcribe_error_code;
-  delete attMeta.transcribe_attempts;
-  delete attMeta.transcribe_progress;
-  // `transcribe_partial` and `transcript` stay until the retry succeeds, so a failed retry keeps the words so far.
-  await store.setAttachmentMetadata(failed.id, attMeta, { skillAuthority });
+  let shouldRestampStub = false;
+  const planned: Array<{ att: Attachment; meta: Record<string, unknown> }> = [];
+  for (const att of runnable) {
+    const currentMeta = (att.metadata as Record<string, unknown> | undefined) ?? {};
+    const sibling =
+      currentMeta.transcribe_origin === "auto"
+        ? await store.getNoteByPath(transcriptPathFor(att.path))
+        : null;
+    const origin: "auto" | "legacy" = sibling !== null ? "auto" : "legacy";
+    planned.push({ att, meta: buildQueuedAttachmentMeta(currentMeta, origin, skillAuthority, diarizeHint) });
+    if (origin === "legacy" && noteHasTranscriptionMarker(note.content, segmentIndexOf(currentMeta))) {
+      shouldRestampStub = true;
+    }
+  }
 
-  // Re-arm the stub on the note. The worker's legacy success path gates on
-  // `transcribe_stub === true` and CLEARED it when it wrote the failure
-  // marker; without re-stamping it the retried success early-returns and
-  // never writes the transcript back into the body. Use skipUpdatedAt so the
-  // note's modification time still reflects user intent, matching the
-  // worker's own note writes.
-  //
-  // OC-guarded (vault#435): this read-transform-write would otherwise clobber
-  // a user edit landing between `resolveNote` (above) and this write. Thread
-  // `if_updated_at` and retry once on conflict — re-read, re-apply the
-  // metadata-only re-stamp against the fresh note, write with the fresh
-  // precondition. A second conflict surfaces as 409 so the user can retry.
-  // Only the `transcribe_stub` flag is stamped (never content), so re-applying
-  // against the fresh note is always the correct surgical transform.
-  const restampStub = (current: Note): Record<string, unknown> => ({
-    ...((current.metadata as Record<string, unknown> | undefined) ?? {}),
-    transcribe_stub: true,
-  });
-  // T-641: a skill's body never takes a transcript (the worker skips it; the words stay on the attachment), so its
-  // stub is not re-armed: nothing would clear it.
+  // Re-arm the stub once on the note when an in-body marker is present and the note is not a skill (T-641: a
+  // skill's body never takes a transcript). Done BEFORE queuing, so a double-conflict 409 leaves the rows failed and
+  // the caller's retry can succeed.
   const isSkill = isSkillTags(note.tags, skillTypeNames(store.db));
-  try {
-    if (!isSkill) try {
-      await store.updateNote(note.id, {
-        metadata: restampStub(note),
-        skipUpdatedAt: true,
-        if_updated_at: note.updatedAt,
-        skillAuthority,
-      });
-    } catch (err: any) {
-      if (!err || err.code !== "CONFLICT") throw err;
-      // Conflict — re-read, re-apply the stub re-stamp, retry once.
-      const fresh = await store.getNote(note.id);
-      if (!fresh) {
-        return json(
-          { error: "note_missing", error_type: "not_found", message: "Target note disappeared during retry." },
-          404,
-        );
-      }
-      await store.updateNote(fresh.id, {
-        metadata: restampStub(fresh),
-        skipUpdatedAt: true,
-        if_updated_at: fresh.updatedAt,
-        skillAuthority,
-      });
-    }
-  } catch (err: any) {
-    if (err && err.code === "CONFLICT") {
-      // Double conflict — the note kept changing under us. It's a user-facing
-      // request; return 409 so the caller can retry against fresh state. The
-      // attachment was already reset to pending above; a successful re-stamp
-      // on the user's next retry (or the next sweep, if they re-arm the stub)
-      // will let the worker patch the transcript in.
-      return json(
-        {
-          error_type: "conflict",
-          error: "conflict",
-          note_id: note.id,
-          current_updated_at: err.current_updated_at ?? null,
-          your_updated_at: err.expected_updated_at,
-          // Mirror the standard PATCH 409 shape (see the notes-update handler
-          // above) — both `your_updated_at` and `expected_updated_at` carry the
-          // same value, kept for shape-congruence with existing callers.
-          expected_updated_at: err.expected_updated_at,
-          message:
-            "Note was modified concurrently while arming the retry; re-fetch and try again.",
-          hint: "re-fetch the note and retry the retry-transcription call",
-        },
-        409,
-      );
-    }
-    throw err;
+  if (shouldRestampStub && !isSkill) {
+    const stubErr = await restampTranscribeStub(store, note, skillAuthority);
+    if (stubErr) return stubErr;
+  }
+  for (const { att, meta } of planned) {
+    await store.setAttachmentMetadata(att.id, meta, { skillAuthority });
   }
 
   const { getTranscriptionWorker } = await import("./transcription-registry.ts");
   const worker = getTranscriptionWorker();
   if (worker) {
-    const fresh = await store.getAttachment(failed.id) ?? failed;
-    void worker.kick(vault, fresh);
+    for (const att of runnable) {
+      const fresh = (await store.getAttachment(att.id)) ?? att;
+      void worker.kick(vault, fresh);
+    }
   }
 
+  const first = runnable[0]!;
   return json(
     {
       status: "queued",
-      attachment_id: failed.id,
-      attachment_path: failed.path,
+      attachment_id: first.id,
+      attachment_path: first.path,
+      attachment_ids: runnable.map((a) => a.id),
+      queued: runnable.length,
+      // Failed rows left out because their audio is gone from disk (only present when there are any).
+      ...(missingAudio.length > 0
+        ? { skipped: missingAudio.map((a) => ({ attachment_id: a.id, reason: "audio_missing" })) }
+        : {}),
       transcript_note_id: note.id,
       worker: worker ? "kicked" : "sweep-only",
     },

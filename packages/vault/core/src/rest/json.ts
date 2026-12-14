@@ -98,6 +98,28 @@ export async function parseJsonBody(
   req: Request,
   opts?: { requireObject?: boolean },
 ): Promise<{ ok: true; body: any } | { ok: false; response: Response }> {
+  return parseJsonBodyInternal(req, { requireObject: opts?.requireObject ?? true, allowEmpty: false });
+}
+
+/**
+ * Same bounded-stream JSON parser as {@link parseJsonBody}, except an absent or
+ * empty/whitespace-only body resolves to `{ ok: true, body: {} }` instead of
+ * `400 invalid_json`. Used by endpoints whose JSON body is optional (such as
+ * `POST /notes/:id/retry-transcription`, where callers may POST with no body,
+ * `{}` or `{ attachment_id }`). Malformed JSON, non-object JSON, and oversize
+ * bodies still return the standard 400/413 refusals.
+ */
+export async function parseOptionalJsonBody(
+  req: Request,
+  opts?: { requireObject?: boolean },
+): Promise<{ ok: true; body: any } | { ok: false; response: Response }> {
+  return parseJsonBodyInternal(req, { requireObject: opts?.requireObject ?? true, allowEmpty: true });
+}
+
+async function parseJsonBodyInternal(
+  req: Request,
+  opts: { requireObject: boolean; allowEmpty: boolean },
+): Promise<{ ok: true; body: any } | { ok: false; response: Response }> {
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader) {
     const declaredBytes = Number(contentLengthHeader);
@@ -107,6 +129,7 @@ export async function parseJsonBody(
   }
 
   if (!req.body) {
+    if (opts.allowEmpty) return { ok: true, body: {} };
     return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
   }
 
@@ -148,6 +171,10 @@ export async function parseJsonBody(
     }
   }
 
+  if (opts.allowEmpty && text.trim() === "") {
+    return { ok: true, body: {} };
+  }
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -155,8 +182,7 @@ export async function parseJsonBody(
     return { ok: false, response: json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400) };
   }
 
-  const requireObject = opts?.requireObject ?? true;
-  if (requireObject && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
+  if (opts.requireObject && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
     // The body PARSED as JSON but is the wrong SHAPE (a primitive/array/null,
     // not an object) — a `invalid_request` per the taxonomy (parallel to
     // `/tags/merge`'s `sources`/`target` shape errors). `invalid_json` is

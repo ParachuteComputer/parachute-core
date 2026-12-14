@@ -44,6 +44,7 @@ export interface StoredTriggerAuth {
 export interface StoredTriggerAction {
   webhook: string;
   timeout?: number;
+  /** `"attachment"` is deprecated (kept until 1.0); use `transcription.engine: http` + `attachment.transcribed` (`send: "json"`). */
   send?: "json" | "attachment" | "content";
   auth?: StoredTriggerAuth;
   // Forward-compat: include_context and any other action fields round-trip

@@ -5325,6 +5325,411 @@ describe("HTTP /notes", async () => {
         delete process.env.ASSETS_DIR;
       }
     });
+
+    // ---- T-701 C7 (B21): per-attachment on-demand transcription & multi-failure retry parity ----
+    test("C7: per-attachment { attachment_id } queues never-transcribed audio on a plain note without corrupting body or creating a sidecar note", async () => {
+      const audioPath = "c7-plain/memo.webm";
+      const plainBody = "# Meeting notes\n\nManual bullet points stay untouched.";
+      await store.createNote(plainBody, { id: "c7-plain-note", tags: ["meeting"] });
+      const att = await store.addAttachment("c7-plain-note", audioPath, "audio/webm", {
+        original_name: "memo.webm",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-plain"), { recursive: true });
+      writeFileSync(join(assetsRoot, audioPath), Buffer.from([1, 2, 3, 4]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      const transcribedEvents: Array<{ attachment_id: string; status: string; note_id: string }> = [];
+      const unsub = store.hooks!.onAttachmentTranscribed({
+        name: "c7-plain-observer",
+        handler: (ev) => {
+          transcribedEvents.push({
+            attachment_id: ev.attachment_id,
+            status: ev.status,
+            note_id: ev.note_id,
+          });
+        },
+      });
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        scribeUrl: "http://scribe.test",
+        resolveAssetsDir: () => assetsRoot,
+        pollIntervalMs: 10_000_000,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              text: "On-demand voice memo words.",
+              duration: 4.2,
+              segments: [{ start: 0, end: 4.2, text: "On-demand voice memo words." }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof fetch,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      try {
+        // Queue without worker registered first so we inspect the queued state deterministically.
+        setTranscriptionWorker(null);
+        const res = await handleNotes(
+          mkReq("POST", "/notes/c7-plain-note/retry-transcription", { attachment_id: att.id }),
+          store,
+          "/c7-plain-note/retry-transcription",
+          "default",
+        );
+        expect(res.status).toBe(202);
+        const body = (await res.json()) as any;
+        expect(body.status).toBe("queued");
+        expect(body.attachment_id).toBe(att.id);
+        expect(body.attachment_ids).toEqual([att.id]);
+        expect(body.queued).toBe(1);
+        expect(body.transcript_note_id).toBe("c7-plain-note");
+
+        // Plain note must NOT have transcribe_stub stamped.
+        const queuedNote = await store.getNote("c7-plain-note");
+        expect((queuedNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+        const queuedAtt = await store.getAttachment(att.id);
+        expect(queuedAtt?.metadata?.transcribe_status).toBe("pending");
+        expect(queuedAtt?.metadata?.transcribe_origin).toBe("legacy");
+
+        // Run the worker: transcript + segments land on the attachment, event fires,
+        // note body stays untouched, and no fake sidecar transcript note is invented.
+        await worker.tick();
+        await store.hooks!.drain();
+
+        const doneAtt = await store.getAttachment(att.id);
+        expect(doneAtt?.metadata?.transcribe_status).toBe("done");
+        expect(doneAtt?.metadata?.transcript).toBe("On-demand voice memo words.");
+        expect((doneAtt?.metadata?.transcript_segments as any)?.count).toBe(1);
+
+        const afterNote = await store.getNote("c7-plain-note");
+        expect(afterNote!.content).toBe(plainBody);
+        expect((afterNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+
+        const sidecar = await store.getNoteByPath(`${audioPath}.transcript`);
+        expect(sidecar).toBeNull();
+
+        expect(transcribedEvents).toEqual([
+          { attachment_id: att.id, status: "done", note_id: "c7-plain-note" },
+        ]);
+      } finally {
+        unsub();
+        await worker.stop();
+        setTranscriptionWorker(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: per-attachment { attachment_id } preserves stored diarize or applies explicit diarize override", async () => {
+      const audioPath = "c7-diarize/clip.webm";
+      await store.createNote("Plain note", { id: "c7-diarize-note" });
+      const att = await store.addAttachment("c7-diarize-note", audioPath, "audio/webm", {
+        transcribe_status: "done",
+        transcript: "old words",
+        transcribe_diarize: "wanted",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-diarize"), { recursive: true });
+      writeFileSync(join(assetsRoot, audioPath), Buffer.from([1, 2, 3]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      try {
+        // Re-requesting an already-done attachment preserves stored transcribe_diarize: "wanted".
+        const res1 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", { attachment_id: att.id }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res1.status).toBe(202);
+        let updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_status).toBe("pending");
+        expect(updated?.metadata?.transcribe_diarize).toBe("wanted");
+
+        // Flip back to done and re-request with explicit `{ transcription: { diarize: "auto" } }`.
+        await store.setAttachmentMetadata(att.id, { ...(updated!.metadata ?? {}), transcribe_status: "done" });
+        const res2 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", {
+            attachment_id: att.id,
+            transcription: { diarize: "auto" },
+          }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res2.status).toBe(202);
+        updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_diarize).toBe("auto");
+
+        // Flip back to done and re-request with top-level `{ diarize: false }`.
+        await store.setAttachmentMetadata(att.id, { ...(updated!.metadata ?? {}), transcribe_status: "done" });
+        const res3 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", {
+            attachment_id: att.id,
+            diarize: false,
+          }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res3.status).toBe(202);
+        updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_diarize).toBe("off");
+      } finally {
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: per-attachment { attachment_id } validation and refusal semantics (404, 400, 409)", async () => {
+      await store.createNote("Note A", { id: "c7-val-a" });
+      await store.createNote("Note B", { id: "c7-val-b" });
+      const audioA = await store.addAttachment("c7-val-a", "c7-val/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+      });
+      const audioB = await store.addAttachment("c7-val-b", "c7-val/b.webm", "audio/webm", {});
+      const imageA = await store.addAttachment("c7-val-a", "c7-val/pic.png", "image/png", {});
+      const derivedA = await store.addAttachment("c7-val-a", "c7-val/a.webm.transcript.json", "application/json", {
+        role: "transcript-segments",
+        transcript_of: audioA.id,
+      });
+      const failedA = await store.addAttachment("c7-val-a", "c7-val/failed.webm", "audio/webm", {
+        transcribe_status: "failed",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-val"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-val/a.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-val/b.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-val/failed.webm"), Buffer.from([1, 2]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      try {
+        // 404 not_found: unknown attachment_id
+        const rMissing = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: "does-not-exist" }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rMissing.status).toBe(404);
+        expect(((await rMissing.json()) as any).error_type).toBe("not_found");
+
+        // 404 not_found: attachment belongs to a DIFFERENT note
+        const rWrongNote = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: audioB.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rWrongNote.status).toBe(404);
+        expect(((await rWrongNote.json()) as any).error_type).toBe("not_found");
+
+        // 400 invalid_query: non-string / empty / whitespace attachment_id
+        for (const badId of ["", "   ", 123, null, {}]) {
+          const rBad = await handleNotes(
+            mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: badId }),
+            store,
+            "/c7-val-a/retry-transcription",
+            "default",
+          );
+          expect(rBad.status).toBe(400);
+          expect(((await rBad.json()) as any).error_type).toBe("invalid_query");
+        }
+
+        // 400 invalid_query: non-audio attachment (image/png) and derived segments attachment
+        for (const nonAudioId of [imageA.id, derivedA.id]) {
+          const rNonAudio = await handleNotes(
+            mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: nonAudioId }),
+            store,
+            "/c7-val-a/retry-transcription",
+            "default",
+          );
+          expect(rNonAudio.status).toBe(400);
+          expect(((await rNonAudio.json()) as any).error_type).toBe("invalid_query");
+        }
+
+        // 409 transcription_pending: currently queued/in-flight attachment
+        const rPending = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: audioA.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rPending.status).toBe(409);
+        expect(((await rPending.json()) as any).error_type).toBe("transcription_pending");
+
+        // 409 engine_broken: P1-9 readiness refusal still applies with { attachment_id }
+        setTranscriptionReadiness({
+          status: "engine_broken",
+          provider: "local",
+          reason: "binary broken",
+          fixCommand: "parachute setup transcription",
+        });
+        const rBroken = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: failedA.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rBroken.status).toBe(409);
+        expect(((await rBroken.json()) as any).code).toBe("engine_broken");
+        expect((await store.getAttachment(failedA.id))?.metadata?.transcribe_status).toBe("failed");
+
+        // 400 invalid_json on malformed JSON body
+        const rMalformed = await handleNotes(
+          new Request("http://localhost/notes/c7-val-a/retry-transcription", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{not-json",
+          }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rMalformed.status).toBe(400);
+        expect(((await rMalformed.json()) as any).error_type).toBe("invalid_json");
+      } finally {
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: note-level retry without attachment_id re-queues EVERY failed transcribable attachment on a multi-attachment note", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-multi"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-multi/p1.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-multi/p2.webm"), Buffer.from([3, 4]));
+      writeFileSync(join(assetsRoot, "c7-multi/ok.webm"), Buffer.from([5, 6]));
+      writeFileSync(join(assetsRoot, "c7-multi/pic.png"), Buffer.from([7, 8]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      await store.createNote(
+        "# Multi-part memo\n\n_Transcription unavailable (part 1)._\n\n_Transcription unavailable (part 2)._\n",
+        { id: "c7-multi-note" },
+      );
+      const att1 = await store.addAttachment("c7-multi-note", "c7-multi/p1.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+        transcribe_attempts: 3,
+        segment_index: 0,
+      });
+      const attDone = await store.addAttachment("c7-multi-note", "c7-multi/ok.webm", "audio/webm", {
+        transcribe_status: "done",
+        transcript: "already done",
+      });
+      const attImg = await store.addAttachment("c7-multi-note", "c7-multi/pic.png", "image/png", {});
+      const att2 = await store.addAttachment("c7-multi-note", "c7-multi/p2.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+        transcribe_attempts: 3,
+        segment_index: 1,
+      });
+      // A failed row whose audio retention already removed: left out, and named in `skipped`.
+      const attGone = await store.addAttachment("c7-multi-note", "c7-multi/gone.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+      });
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        scribeUrl: "http://scribe.test",
+        resolveAssetsDir: () => assetsRoot,
+        pollIntervalMs: 10_000_000,
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const form = init?.body as FormData | undefined;
+          const file = form?.get("file") as File | null;
+          const label = file?.name?.endsWith("p1.webm") ? "First part words." : "Second part words.";
+          return new Response(JSON.stringify({ text: label }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }) as typeof fetch,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      try {
+        setTranscriptionWorker(null);
+        const res = await handleNotes(
+          mkReq("POST", "/notes/c7-multi-note/retry-transcription"),
+          store,
+          "/c7-multi-note/retry-transcription",
+          "default",
+        );
+        expect(res.status).toBe(202);
+        const body = (await res.json()) as any;
+        expect(body.status).toBe("queued");
+        expect(body.queued).toBe(2);
+        expect(body.attachment_ids).toEqual([att1.id, att2.id]);
+        expect(body.attachment_id).toBe(att1.id);
+        expect(body.attachment_path).toBe("c7-multi/p1.webm");
+        expect(body.transcript_note_id).toBe("c7-multi-note");
+        expect(body.skipped).toEqual([{ attachment_id: attGone.id, reason: "audio_missing" }]);
+        expect((await store.getAttachment(attGone.id))?.metadata?.transcribe_status).toBe("failed");
+
+        // Both failed audio attachments reset to pending; done audio and image untouched.
+        expect((await store.getAttachment(att1.id))?.metadata?.transcribe_status).toBe("pending");
+        expect((await store.getAttachment(att2.id))?.metadata?.transcribe_status).toBe("pending");
+        expect((await store.getAttachment(attDone.id))?.metadata?.transcribe_status).toBe("done");
+        expect((await store.getAttachment(attImg.id))?.metadata?.transcribe_status).toBeUndefined();
+
+        // Worker transcribes BOTH parts and replaces both markers in place!
+        await worker.tick();
+        const afterNote = await store.getNote("c7-multi-note");
+        expect(afterNote!.content).toContain("First part words.");
+        expect(afterNote!.content).toContain("Second part words.");
+        expect(afterNote!.content).not.toContain("_Transcription unavailable");
+        expect((await store.getAttachment(att1.id))?.metadata?.transcribe_status).toBe("done");
+        expect((await store.getAttachment(att2.id))?.metadata?.transcribe_status).toBe("done");
+      } finally {
+        await worker.stop();
+        setTranscriptionWorker(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: { attachment_id } re-arms a row waiting out a transient failure's backoff, but refuses one being run", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-backoff"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-backoff/a.webm"), Buffer.from([1, 2]));
+      process.env.ASSETS_DIR = assetsRoot;
+      await store.createNote("Plain", { id: "c7-backoff-note" });
+      const backingOff = await store.addAttachment("c7-backoff-note", "c7-backoff/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+        transcribe_attempts: 3,
+        transcribe_backoff_until: new Date(Date.now() + 30 * 60_000).toISOString(),
+      });
+      const running = await store.addAttachment("c7-backoff-note", "c7-backoff/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+        transcribe_attempts: 1,
+        transcribe_backoff_until: new Date(Date.now() - 60_000).toISOString(),
+      });
+      try {
+        setTranscriptionWorker(null);
+        const ok = await handleNotes(
+          mkReq("POST", "/notes/c7-backoff-note/retry-transcription", { attachment_id: backingOff.id }),
+          store,
+          "/c7-backoff-note/retry-transcription",
+          "default",
+        );
+        expect(ok.status).toBe(202);
+        const meta = (await store.getAttachment(backingOff.id))?.metadata as any;
+        expect(meta.transcribe_status).toBe("pending");
+        expect(meta.transcribe_backoff_until).toBeUndefined();
+        expect(meta.transcribe_attempts).toBeUndefined();
+
+        const busy = await handleNotes(
+          mkReq("POST", "/notes/c7-backoff-note/retry-transcription", { attachment_id: running.id }),
+          store,
+          "/c7-backoff-note/retry-transcription",
+          "default",
+        );
+        expect(busy.status).toBe(409);
+        expect(((await busy.json()) as any).error_type).toBe("transcription_pending");
+      } finally {
+        delete process.env.ASSETS_DIR;
+      }
+    });
   });
 });
 
