@@ -841,6 +841,7 @@ describe("POST /vaults — method gating", () => {
 
 import { handleDeleteVault } from "../admin-vaults.ts";
 import { registerClient } from "../clients.ts";
+import { setMute, listMutes } from "../push-store.ts";
 import { putConnection, readConnections } from "../connections-store.ts";
 import { findGrant, recordGrant } from "../grants.ts";
 import { findInviteByHash, issueInvite } from "../invites.ts";
@@ -1215,6 +1216,11 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
           vault: "default",
         });
 
+        // 4d. push_mutes (T-751): work mutes dropped; default mute stays.
+        setMute(db, alice.id, "work", "");
+        setMute(db, alice.id, "work", "app:reader");
+        setMute(db, alice.id, "default", "");
+
         // 5. Connections: one sourced on work (torn down), one on default (kept).
         putConnection(store, {
           id: "conn-work",
@@ -1282,6 +1288,7 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
             invites_invalidated: number;
             vault_cap_removed: boolean;
             channel_vaults_removed: number;
+            push_mutes_removed: number;
             connections_torn_down: number;
             orphaned_channels: string[];
             vault_removed: boolean;
@@ -1338,6 +1345,10 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
         expect(out.cascade.channel_vaults_removed).toBe(2);
         expect(getChannelVault(db, "buzz.techne.coop", "chan-work-1")).toBeNull();
         expect(getChannelVault(db, "relay.example", "chan-work-2")).toBeNull();
+
+        // 4d. push_mutes (T-751): both work mutes dropped; default mute stays.
+        expect(out.cascade.push_mutes_removed).toBe(2);
+        expect(listMutes(db, alice.id).map((m) => m.vault)).toEqual(["default"]);
         expect(getChannelVault(db, "buzz.techne.coop", "chan-default")?.vault).toBe("default");
 
         // 5. Connections: work connection torn down (trigger deregistered +

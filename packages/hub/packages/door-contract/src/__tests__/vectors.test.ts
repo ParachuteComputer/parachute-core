@@ -784,6 +784,7 @@ describe("account route table — optional flag (P0)", () => {
     expect(byKey("GET", "/account")?.optional).toBe(true);
     expect(byKey("GET", "/account/vaults/<name>/caps")?.optional).toBe(true);
     expect(byKey("PUT", "/account/vaults/<name>/caps")?.optional).toBe(true);
+    expect(byKey("POST", "/account/delete")?.optional).toBe(true);
   });
 
   test("the core vault-lifecycle routes are NOT optional — every door mounts them", () => {
@@ -818,6 +819,10 @@ describe("ACCOUNT_ERROR_CODES", () => {
       "method_not_allowed",
       "not_found",
       "server_error",
+      "only_admin",
+      "first_admin_undeletable",
+      "confirm_mismatch",
+      "erase_in_progress",
     ]);
   });
 

@@ -8,6 +8,7 @@ describe("parachute: the 0.9 front door", () => {
     const cases: [string[], string[]][] = [
       [["user", "list"], ["auth", "list-users"]],
       [["user", "pubkey", "add", "npub1x"], ["auth", "link-pubkey", "npub1x"]],
+      [["user", "erase", "alice", "--dry-run"], ["auth", "erase-user", "alice", "--dry-run"]],
       [["vault", "new", "work"], ["vault", "create", "work"]],
       [["vault", "pack", "rm", "x"], ["vault", "packs", "remove", "x"]],
       [["vault", "channel", "attach", "c", "v"], ["vault", "attach-channel", "c", "v"]],

@@ -159,6 +159,7 @@ describe("handleAccountCapabilities", () => {
         vault_create: true,
         vault_rename: true,
         vault_delete: true,
+        account_delete: true,
       });
       expect(body.plans).toEqual([]);
       expect(body.signup_path).toBeUndefined(); // fresh hub, no active public invite

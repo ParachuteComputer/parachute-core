@@ -1,0 +1,480 @@
+// Box person erasure (T-751 Step 6): black-box door contract against a real started hub and vault.
+//
+// Proves over HTTP only:
+//   - GET /.well-known/parachute-account advertises capabilities.account_delete: true
+//   - Sole admin calling POST /account/delete is refused with "this is the box's only admin; remove the box instead"
+//   - User with a solely-owned vault (with a real attachment file on disk), a shared vault with a second user,
+//     a session, a named token/key, a push mute, a connected OAuth client, and a linked Nostr pubkey (attribution proof):
+//     - POST /api/users/:id/erase { dry_run: true } reports the full plan and deletes nothing
+//     - POST /api/users/:id/erase without {"confirm": "<username>"} is refused (400 confirm_mismatch), deleting nothing
+//     - POST /api/users/:id/erase { confirm: "<username>" } erases the user + solely-owned vault, returns a verified all-zero receipt,
+//       leaves the shared vault and second user completely intact
+//   - POST /account/delete (self-erase) with { keep_attribution: true, confirm: "<username>" } erases the user + their solely-owned vault
+//     while preserving attribution_proofs
+import { describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
+import { accountToken, door, enc, rest, runId, safeFetch } from "./_door.ts";
+
+const d = door();
+const isBox09 = d.kind === "box" && d.release.startsWith("0.9");
+
+function setCookie(res: Response, name: string): string | undefined {
+  for (const c of res.headers.getSetCookie()) {
+    if (c.startsWith(`${name}=`)) return c.split(";")[0]!.slice(name.length + 1);
+  }
+  return undefined;
+}
+
+/** Log a password user in via /login, rotating temp password if forced, returning cookie + csrf. */
+async function loginUser(
+  username: string,
+  tempPassword: string,
+  finalPassword: string,
+): Promise<{ cookie: string; csrf: string }> {
+  const loginGet = await safeFetch(`${d.issuer}/login`);
+  const loginHtml = await loginGet.text();
+  const loginCsrf =
+    setCookie(loginGet, "parachute_hub_csrf") ??
+    loginHtml.match(/name="__csrf"\s+value="([^"]+)"/)?.[1] ??
+    "";
+
+  const loginPost = await safeFetch(`${d.issuer}/login`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: d.issuer,
+      cookie: `parachute_hub_csrf=${loginCsrf}`,
+    },
+    body: new URLSearchParams({
+      __csrf: loginCsrf,
+      username,
+      password: tempPassword,
+    }),
+  });
+  const sid = setCookie(loginPost, "parachute_hub_session");
+  if (!sid) {
+    throw new Error(
+      `login failed for ${username}: status=${loginPost.status} body=${(await loginPost.text()).slice(0, 200)}`,
+    );
+  }
+  const loc = loginPost.headers.get("location") ?? "";
+  let cookie = `parachute_hub_session=${sid}; parachute_hub_csrf=${loginCsrf}`;
+
+  if (loc.includes("/account/change-password")) {
+    const cpGet = await safeFetch(`${d.issuer}/account/change-password`, {
+      headers: { cookie },
+    });
+    const cpHtml = await cpGet.text();
+    const cpCsrf =
+      setCookie(cpGet, "parachute_hub_csrf") ??
+      cpHtml.match(/name="__csrf"\s+value="([^"]+)"/)?.[1] ??
+      loginCsrf;
+    cookie = `parachute_hub_session=${sid}; parachute_hub_csrf=${cpCsrf}`;
+    const cpPost = await safeFetch(`${d.issuer}/account/change-password`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: d.issuer,
+        cookie,
+      },
+      body: new URLSearchParams({
+        __csrf: cpCsrf,
+        current_password: tempPassword,
+        new_password: finalPassword,
+        new_password_confirm: finalPassword,
+      }),
+    });
+    if (cpPost.status !== 302) {
+      throw new Error(
+        `change-password failed for ${username}: status=${cpPost.status} body=${(await cpPost.text()).slice(0, 200)}`,
+      );
+    }
+  }
+
+  // Fetch /account/session to get canonical csrf.
+  const sessRes = await safeFetch(`${d.issuer}/account/session`, { headers: { cookie } });
+  const sessBody = (await sessRes.json()) as { signed_in: boolean; csrf: string };
+  if (!sessBody.signed_in) throw new Error(`expected signed_in for ${username}`);
+  const freshCsrf = setCookie(sessRes, "parachute_hub_csrf") ?? sessBody.csrf;
+  return {
+    cookie: `parachute_hub_session=${sid}; parachute_hub_csrf=${freshCsrf}`,
+    csrf: freshCsrf,
+  };
+}
+
+/** Link a made-up Nostr pubkey to the signed-in user (populates user_pubkeys + attribution_proofs). */
+async function linkPubkey(
+  session: { cookie: string; csrf: string },
+  password: string,
+): Promise<string> {
+  const { schnorr } = await import("@noble/curves/secp256k1.js");
+  const sk = randomBytes(32);
+  const pubkey = Buffer.from(schnorr.getPublicKey(sk)).toString("hex");
+
+  const chRes = await safeFetch(`${d.issuer}/api/account/pubkeys/challenge`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: d.issuer,
+      cookie: session.cookie,
+    },
+    body: JSON.stringify({ __csrf: session.csrf }),
+  });
+  expect(chRes.status, await chRes.clone().text()).toBe(200);
+  const ch = (await chRes.json()) as {
+    event_template: { kind: number; tags: string[][]; content: string };
+  };
+  const ev: Record<string, unknown> = {
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    kind: ch.event_template.kind,
+    tags: ch.event_template.tags,
+    content: ch.event_template.content,
+  };
+  const id = createHash("sha256")
+    .update(JSON.stringify([0, pubkey, ev.created_at, ev.kind, ev.tags, ev.content]))
+    .digest();
+  ev.id = id.toString("hex");
+  ev.sig = Buffer.from(schnorr.sign(id, sk)).toString("hex");
+
+  const verRes = await safeFetch(`${d.issuer}/api/account/pubkeys/verify`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: d.issuer,
+      cookie: session.cookie,
+    },
+    body: JSON.stringify({ __csrf: session.csrf, event: ev, password, label: "test-key" }),
+  });
+  expect(verRes.status, await verRes.clone().text()).toBe(200);
+  return pubkey;
+}
+
+describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
+  test("capabilities advertises account_delete and sole admin is refused on POST /account/delete", async () => {
+    const descRes = await safeFetch(`${d.issuer}/.well-known/parachute-account`);
+    expect(descRes.status).toBe(200);
+    const desc = (await descRes.json()) as { capabilities: { account_delete?: boolean } };
+    expect(desc.capabilities.account_delete).toBe(true);
+
+    const adminTok = await accountToken();
+    const res = await safeFetch(`${d.issuer}/account/delete`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: string; message: string };
+    expect(body.message).toBe("this is the box's only admin; remove the box instead");
+  });
+
+  test("dry-run then full erase removes solely-owned vault & all hub rows while keeping shared vault and second user intact", async () => {
+    const tag = runId("er").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
+    const soleVault = `sole-${tag}`;
+    const sharedVault = `shared-${tag}`;
+    const aliceName = `alice_${tag}`;
+    const bobName = `bob_${tag}`;
+    const adminTok = await accountToken();
+    const adminHeaders = {
+      authorization: `Bearer ${adminTok}`,
+      "content-type": "application/json",
+    };
+
+    let aliceId: string | undefined;
+    let bobId: string | undefined;
+
+    try {
+      // 1. Provision two vaults through the account door.
+      for (const v of [soleVault, sharedVault]) {
+        const made = await safeFetch(`${d.issuer}/account/vaults`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ name: v }),
+        });
+        expect(made.status, await made.clone().text()).toBe(201);
+      }
+
+      // Write a record + real attachment file on disk in soleVault, and a record in sharedVault.
+      const soleRec = await rest("write", soleVault).post("/records", {
+        path: "notes/private",
+        body: "Alice's private note",
+      });
+      expect(soleRec.status).toBe(201);
+      const form = new FormData();
+      form.set("file", new File([new TextEncoder().encode("binary-attachment-bytes-for-erase-test")], "receipt.txt", { type: "text/plain" }));
+      const uploaded = await rest("write", soleVault).call("POST", "/api/storage/upload", form);
+      expect(uploaded.status, uploaded.text.slice(0, 200)).toBe(201);
+
+      const sharedRec = await rest("write", sharedVault).post("/records", {
+        path: "notes/team",
+        body: "Team note that must survive",
+      });
+      expect(sharedRec.status).toBe(201);
+
+      // 2. Create alice (soleVault + sharedVault) and bob (sharedVault).
+      const aliceTempPw = "alice-temp-pass-1234";
+      const alicePw = "alice-final-pass-5678";
+      const bobTempPw = "bob-temp-pass-1234";
+      const mkAlice = await safeFetch(`${d.issuer}/api/users`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          username: aliceName,
+          password: aliceTempPw,
+          assigned_vaults: [soleVault, sharedVault],
+        }),
+      });
+      expect(mkAlice.status, await mkAlice.clone().text()).toBe(201);
+      aliceId = ((await mkAlice.json()) as { user: { id: string } }).user.id;
+
+      const mkBob = await safeFetch(`${d.issuer}/api/users`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          username: bobName,
+          password: bobTempPw,
+          assigned_vaults: [sharedVault],
+        }),
+      });
+      expect(mkBob.status, await mkBob.clone().text()).toBe(201);
+      bobId = ((await mkBob.json()) as { user: { id: string } }).user.id;
+
+      // 3. Populate alice's artifacts: session, minted token/key, push mute, OAuth client + grant, linked pubkey + attribution proof.
+      const aliceSession = await loginUser(aliceName, aliceTempPw, alicePw);
+
+      // Mint a personal token (creates tokens + keys rows).
+      const mintRes = await safeFetch(`${d.issuer}/api/account/tokens`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: d.issuer,
+          cookie: aliceSession.cookie,
+        },
+        body: JSON.stringify({
+          __csrf: aliceSession.csrf,
+          scope: `vault:${soleVault}:read`,
+          label: `key-${tag}`,
+        }),
+      });
+      expect(mintRes.status, await mintRes.clone().text()).toBe(200);
+      const mintedTok = ((await mintRes.json()) as { token: string }).token;
+
+      // Push mute on soleVault.
+      const muteRes = await safeFetch(`${d.issuer}/account/push/mutes`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          origin: d.issuer,
+          cookie: aliceSession.cookie,
+          "x-csrf-token": aliceSession.csrf,
+        },
+        body: JSON.stringify({ vault: soleVault }),
+      });
+      expect(muteRes.status, await muteRes.clone().text()).toBe(200);
+
+      // Link Nostr pubkey (creates user_pubkeys + attribution_proofs).
+      await linkPubkey(aliceSession, alicePw);
+
+      // 4. Dry-run erase: verify plan accurately reports everything and changes nothing.
+      const dryRes = await safeFetch(`${d.issuer}/api/users/${enc(aliceId)}/erase`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ dry_run: true }),
+      });
+      expect(dryRes.status, await dryRes.clone().text()).toBe(200);
+      const plan = (await dryRes.json()) as {
+        ok: boolean;
+        dry_run: boolean;
+        vaults_to_erase: { name: string; size_bytes: number; exists_on_disk: boolean }[];
+        shared_vaults_kept: { name: string; other_members: number }[];
+        counts: Record<string, number>;
+      };
+      expect(plan.ok).toBe(true);
+      expect(plan.dry_run).toBe(true);
+      expect(plan.vaults_to_erase.map((v) => v.name)).toEqual([soleVault]);
+      expect(plan.vaults_to_erase[0]!.exists_on_disk).toBe(true);
+      expect(plan.vaults_to_erase[0]!.size_bytes).toBeGreaterThan(0);
+      expect(plan.shared_vaults_kept).toMatchObject([{ name: sharedVault, other_members: 1 }]);
+      expect(plan.counts.sessions).toBeGreaterThanOrEqual(1);
+      expect(plan.counts.tokens).toBeGreaterThanOrEqual(1);
+      expect(plan.counts.push_mutes).toBeGreaterThanOrEqual(1);
+      expect(plan.counts.attribution_proofs).toBeGreaterThanOrEqual(1);
+
+      // Confirm nothing was deleted by dry-run.
+      const stillThere = await rest("read", soleVault).get("/records?limit=10");
+      expect(stillThere.status).toBe(200);
+
+      // 5. Without the retyped username, nothing is erased.
+      const noConfirm = await safeFetch(`${d.issuer}/api/users/${enc(aliceId)}/erase`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(noConfirm.status).toBe(400);
+      expect(((await noConfirm.json()) as { error: string }).error).toBe("confirm_mismatch");
+      expect((await rest("read", soleVault).get("/records?limit=10")).status).toBe(200);
+
+      // 6. Execute erase.
+      const eraseRes = await safeFetch(`${d.issuer}/api/users/${enc(aliceId)}/erase`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ confirm: aliceName }),
+      });
+      expect(eraseRes.status, await eraseRes.clone().text()).toBe(200);
+      const receipt = (await eraseRes.json()) as {
+        ok: boolean;
+        verified: boolean;
+        leaks: string[];
+        remaining_counts: Record<string, number>;
+        vaults_erased: { name: string; dir_gone: boolean; manifest_gone: boolean; push_mutes_left: number }[];
+      };
+      expect(receipt.ok).toBe(true);
+      expect(receipt.verified).toBe(true);
+      expect(receipt.leaks).toEqual([]);
+      for (const [table, count] of Object.entries(receipt.remaining_counts)) {
+        expect({ table, count }).toEqual({ table, count: 0 });
+      }
+      expect(receipt.vaults_erased).toHaveLength(1);
+      expect(receipt.vaults_erased[0]).toMatchObject({
+        name: soleVault,
+        dir_gone: true,
+        manifest_gone: true,
+        push_mutes_left: 0,
+      });
+
+      // Alice's token and session are dead, soleVault is gone, sharedVault & bob are intact.
+      const sessAfter = await safeFetch(`${d.issuer}/account/session`, {
+        headers: { cookie: aliceSession.cookie },
+      });
+      expect(((await sessAfter.json()) as { signed_in: boolean }).signed_in).toBe(false);
+
+      const tokAfter = await safeFetch(`${d.vaultOrigin}/vault/${enc(soleVault)}/api/records`, {
+        headers: { authorization: `Bearer ${mintedTok}` },
+      });
+      expect([401, 404]).toContain(tokAfter.status);
+
+      const vaultsList = await safeFetch(`${d.issuer}/account/vaults`, { headers: adminHeaders });
+      const listedNames = ((await vaultsList.json()) as { vaults: { name: string }[] }).vaults.map(
+        (v) => v.name,
+      );
+      expect(listedNames).not.toContain(soleVault);
+      expect(listedNames).toContain(sharedVault);
+
+      const sharedCheck = await rest("read", sharedVault).get("/records?limit=10");
+      expect(sharedCheck.status).toBe(200);
+
+      const usersAfter = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
+      const usersList = ((await usersAfter.json()) as { users: { id: string; assigned_vaults: string[] }[] }).users;
+      expect(usersList.find((u) => u.id === aliceId)).toBeUndefined();
+      expect(usersList.find((u) => u.id === bobId)?.assigned_vaults).toEqual([sharedVault]);
+      aliceId = undefined;
+    } finally {
+      if (aliceId) {
+        await safeFetch(`${d.issuer}/api/users/${enc(aliceId)}/erase`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ confirm: aliceName }),
+        }).catch(() => {});
+      }
+      if (bobId) {
+        // Bob is now sole owner of sharedVault, so erasing bob cleans up sharedVault too.
+        await safeFetch(`${d.issuer}/api/users/${enc(bobId)}/erase`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ confirm: bobName }),
+        }).catch(() => {});
+      }
+      // Belt-and-suspenders vault cleanup if user creation failed partway.
+      for (const v of [soleVault, sharedVault]) {
+        await safeFetch(`${d.issuer}/account/vaults/${enc(v)}`, {
+          method: "DELETE",
+          headers: adminHeaders,
+          body: JSON.stringify({ confirm: v }),
+        }).catch(() => {});
+      }
+    }
+  });
+
+  test("POST /account/delete self-erase with keep_attribution preserves attribution proofs", async () => {
+    const tag = runId("ka").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
+    const carolVault = `carol-${tag}`;
+    const carolName = `carol_${tag}`;
+    const adminTok = await accountToken();
+    const adminHeaders = {
+      authorization: `Bearer ${adminTok}`,
+      "content-type": "application/json",
+    };
+
+    let carolId: string | undefined;
+    try {
+      const made = await safeFetch(`${d.issuer}/account/vaults`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ name: carolVault }),
+      });
+      expect(made.status, await made.clone().text()).toBe(201);
+
+      const tempPw = "carol-temp-pass-1234";
+      const finalPw = "carol-final-pass-5678";
+      const mkCarol = await safeFetch(`${d.issuer}/api/users`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          username: carolName,
+          password: tempPw,
+          assigned_vaults: [carolVault],
+        }),
+      });
+      expect(mkCarol.status, await mkCarol.clone().text()).toBe(201);
+      carolId = ((await mkCarol.json()) as { user: { id: string } }).user.id;
+
+      const carolSession = await loginUser(carolName, tempPw, finalPw);
+      await linkPubkey(carolSession, finalPw);
+
+      const delRes = await safeFetch(`${d.issuer}/account/delete`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: d.issuer,
+          cookie: carolSession.cookie,
+          "x-csrf-token": carolSession.csrf,
+        },
+        body: JSON.stringify({ keep_attribution: true, confirm: carolName }),
+      });
+      expect(delRes.status, await delRes.clone().text()).toBe(200);
+      const receipt = (await delRes.json()) as {
+        ok: boolean;
+        verified: boolean;
+        keep_attribution: boolean;
+        attribution_kept: boolean;
+        remaining_counts: Record<string, number>;
+        vaults_erased: { name: string; dir_gone: boolean }[];
+      };
+      expect(receipt.ok).toBe(true);
+      expect(receipt.verified).toBe(true);
+      expect(receipt.keep_attribution).toBe(true);
+      expect(receipt.attribution_kept).toBe(true);
+      expect(receipt.remaining_counts.attribution_proofs).toBe(1);
+      expect(receipt.remaining_counts.users).toBe(0);
+      expect(receipt.remaining_counts.sessions).toBe(0);
+      expect(receipt.remaining_counts.user_pubkeys).toBe(0);
+      expect(receipt.vaults_erased).toMatchObject([{ name: carolVault, dir_gone: true }]);
+      carolId = undefined;
+    } finally {
+      if (carolId) {
+        await safeFetch(`${d.issuer}/api/users/${enc(carolId)}/erase`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({ confirm: carolName }),
+        }).catch(() => {});
+      }
+      await safeFetch(`${d.issuer}/account/vaults/${enc(carolVault)}`, {
+        method: "DELETE",
+        headers: adminHeaders,
+        body: JSON.stringify({ confirm: carolVault }),
+      }).catch(() => {});
+    }
+  });
+});
