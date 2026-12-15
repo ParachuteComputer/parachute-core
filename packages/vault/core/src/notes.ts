@@ -31,6 +31,7 @@ import { getIndexedField, releaseField } from "./indexed-fields.js";
 import { assertNoAggregateScan, MAX_LIST_LIMIT } from "./query-warnings.js";
 import { computeExpandedTagCounts, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { chunkForInClause, IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
+import { getLinkCounts } from "./links.js";
 import {
   buildLiteralSearchQuery,
   extractLiteralBoostTerms,
@@ -2347,6 +2348,30 @@ export function queryVisibleNotes(db: Database, opts: QueryOpts, visible: (note:
   let skip = typeof opts.offset === "number" ? opts.offset : 0;
   const notes: Note[] = [];
   if (limit === 0) return notes;
+
+  if (opts.orderBy === "link_count") {
+    // R4 (T-292): rank by the degree the caller can see, never the vault-wide one. Read ids in the
+    // `(created_at, id)` tiebreak order, keep the visible ones, sort stably by visible degree (the same count
+    // `include_link_count` reports, via `getLinkCounts`), and load full rows only for the page.
+    const ids = listMatchingNoteIds(db, { ...opts, orderBy: "created_at", limit: undefined, offset: undefined });
+    const tagsOf = getNoteTagsForNotes(db, ids);
+    const seen = new Map<string, boolean>();
+    const isVisible = (id: string): boolean => {
+      let v = seen.get(id);
+      if (v === undefined) {
+        v = visible({ id, tags: tagsOf.get(id) ?? getNoteTags(db, id) } as Note);
+        seen.set(id, v);
+      }
+      return v;
+    };
+    const shown = ids.filter(isVisible);
+    if (shown.length === 0) return notes;
+    const counts = getLinkCounts(db, shown, "both", isVisible);
+    const dir = opts.sort === "desc" ? -1 : 1;
+    shown.sort((a, b) => ((counts.get(a) ?? 0) - (counts.get(b) ?? 0)) * dir);
+    return fetchNotesByIdsOrdered(db, shown.slice(skip, skip + limit));
+  }
+
   const batch = Math.max(limit, 200);
   for (let at = 0; ; at += batch) {
     const rows = queryNotes(db, { ...opts, limit: batch, offset: at });

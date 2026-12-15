@@ -142,7 +142,7 @@ export function createBoxDoorHost(store: Store, opts: BoxDoorHostOptions = {}): 
       return (boundVaultName ? readVaultConfig(boundVaultName)?.published_tag : undefined) ?? "publish";
     },
 
-    ...(boundVaultName ? { tagHolders: () => boxTagHolders(boundVaultName) } : {}),
+    ...(boundVaultName ? { tagHolders: () => boxTagHolders(boundVaultName, store.db) } : {}),
 
     findTokensReferencingTag(tag: string) {
       return findTokensReferencingTag(store.db, tag);

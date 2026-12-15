@@ -548,9 +548,12 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
         ...(allowed ? { also: { tags: 0, hidden: 0 } } : {}),
       };
     }
-    // T-641 K2: one tag's detail carries counts too; a pin that withholds skills takes them off.
-    if (skillsPin && result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
-      const [scrubbed] = await scrubTagCountsForHiddenSkills(store, [result as any], skillsPin, allowed);
+    // Single-tag/type detail carries counts too: scrub private_tags and withheld skills.
+    if (result && typeof result === "object" && typeof (result as any).count === "number" && typeof (result as any).name === "string") {
+      const afterPrivate = allowed
+        ? await scrubTagCountsForPrivateTags(store, [result as any], allowed)
+        : [result as any];
+      const [scrubbed] = await scrubTagCountsForHiddenSkills(store, afterPrivate, skillsPin, allowed);
       return scrubbed;
     }
     // In-scope single-tag miss (nonexistent but allowlisted name): core's

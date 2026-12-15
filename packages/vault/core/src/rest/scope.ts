@@ -311,7 +311,7 @@ export async function scrubTagCountsForPrivateTags<T extends { name: string; cou
   const out: T[] = [];
   for (const t of tags) {
     const exact = hidden.filter((ts) => ts.includes(t.name)).length;
-    let next = { ...t, count: t.count - exact };
+    let next = { ...t, count: Math.max(0, t.count - exact) };
     if (typeof t.expanded_count === "number") {
       const expansion = await store.expandTagsWithDescendants([t.name]);
       const under = hidden.filter((ts) => ts.some((x) => expansion.has(x))).length;

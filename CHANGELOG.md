@@ -6,6 +6,18 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: a narrow key learns nothing more about what it can't see (T-292; no schema change) [#PR]
+
+- **`/view` needs read.** A valid token without `vault:<name>:read` (only `openid`, or only `migrate`) reads `/view`
+  as a visitor with no token: published notes only.
+- **A key's sort by `link_count` counts only links it can see**, the same number `include_link_count` reports, so the
+  order no longer hints at hidden links (REST `/api/notes`, `/api/records`, MCP `query-notes`).
+- **One tag's or type's count leaves out `private_tags` notes** for a tag-limited key (`GET /api/tags/<name>`,
+  `?tag=`, the `/api/types` twins, MCP `list-tags`/`list-types`), and `GET /api/{tags,types}/<name>/effective` lists
+  only indexed fields an in-scope tag declares.
+- **Renaming, merging, deleting or re-parenting a type a door grant reaches is refused without `force`**, naming the
+  grant's key, as it already was for a hub key limited to tags.
+
 ## Unreleased: a box sends push notifications (T-668 Phase 2.3; no schema change) [#PR]
 
 - **A notification written on a box reaches the person's devices.** Parachute's own app registers a device with the

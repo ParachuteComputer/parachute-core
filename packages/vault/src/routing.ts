@@ -360,6 +360,9 @@ async function viewAccess(
   if (!key) return { authenticated: false };
   const auth = await authenticateVaultRequest(req, vaultConfig);
   if ("error" in auth) return { authenticated: false };
+  // A valid credential without read scope (e.g. `openid` or `vault:<name>:migrate`)
+  // has no read right on this vault and reads /view like an anonymous caller (G1).
+  if (!hasScopeForVault(auth.scopes, vaultConfig.name, "read")) return { authenticated: false };
   if (!auth.scoped_tags && !auth.skills_pin) return { authenticated: true };
   const rawTags = auth.scoped_tags;
   const allowed = rawTags ? await expandTokenTagScope(store, rawTags) : null;

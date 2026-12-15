@@ -6,6 +6,17 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-292: tag-scope read leaks; no schema change, still schema 35)
+- `/vault/<name>/view/<idOrPath>` treats a valid credential without `vault:<name>:read` as anonymous (G1).
+- `order_by=link_count` under a tag scope or skills pin sorts by visible-only degree (`queryVisibleNotes`), matching
+  `include_link_count` (R4).
+- `GET /tags/<name>/effective` (and `/types/`) filters `indexed_fields` to in-scope declarers, as MCP `vault-info`
+  does (R6).
+- Single tag/type detail counts run the `private_tags` scrub before the skills scrub (REST `/tags/<name>`, `?tag=`,
+  MCP `list-tags { tag }`, `list-types { name }`) (R7).
+- The box's tag-change guard (`boxTagHolders`) also reads in-force door grants from the vault's `grants` table,
+  naming each by its grantee key (G6).
+
 ### Changed (T-734: a bundle is a setup; `groups` on it; no schema change, still schema 35)
 - **`parachute/bundle` is now `parachute/setup`** ("A personal setup: bar layout, groups, start screen, and optional
   theme."), the word the app uses for it. A vault a schema-34/35 engine wrote keeps working: on open,

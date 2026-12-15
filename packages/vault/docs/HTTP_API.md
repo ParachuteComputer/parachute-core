@@ -1482,8 +1482,8 @@ Query params:
     sorted by a scan, in the order an indexed column would give, with a `scan`
     warning (0.9.2; before, it 400'd `FIELD_NOT_INDEXED`). Two
     special values need no `indexed: true` declaration: `link_count` sorts by
-    global link DEGREE (see `include_link_count` above), even under tag scope;
-    that ordering may disagree with the scoped `linkCount` field.
+    visible link DEGREE (see `include_link_count` above; under tag scope only
+    edges whose endpoints are visible count, matching `linkCount`).
     `updated_at` (vault#585) sorts on the integer `updated_at_ms` mirror column — correct on
     non-canonical/imported timestamps, unlike a plain TEXT sort — with `id`
     as the tiebreaker instead of `created_at`.

@@ -31,6 +31,7 @@ import {
   type TypeChange,
   type TypeRefusal,
 } from "../type-write.js";
+import { filterProjectionByScope } from "../mcp-scope.js";
 import { buildVaultProjection, resolveTagInheritance } from "../vault-projection.js";
 import { json, parseJsonBody } from "./json.js";
 import { parseBool, parseQuery } from "./parse.js";
@@ -172,7 +173,14 @@ export async function handleTags(
       }
       const allTags = isTypesSpace ? await store.listTypes({ includeHidden: true }) : await store.listPlainTags();
       const listed = allTags.find((t) => t.name === singleTag);
-      const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
+      const afterPrivate = listed && tagScope.allowed
+        ? await scrubTagCountsForPrivateTags(store, [listed], tagScope.allowed)
+        : listed
+          ? [listed]
+          : [];
+      const [found] = afterPrivate.length
+        ? await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed)
+        : [undefined];
       const record = isTypesSpace ? await store.getTagRecord(singleTag) : tagSchemaOps.getPlainTag(store.db, singleTag);
       if (!found && !record) {
         const candidates = tagScope.allowed
@@ -482,6 +490,8 @@ export async function handleTags(
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: eTag }, 404);
     }
     const projection = buildVaultProjection(store.db);
+    // R6 (T-292): a scoped caller sees only indexed fields an in-scope tag declares, as MCP vault-info does.
+    const indexedFields = tagScope.allowed ? filterProjectionByScope(projection, tagScope.allowed).indexed_fields : projection.indexed_fields;
     const record = await store.getTagRecord(eTag);
     // Resolve inheritance directly (not via projection.tags, which omits
     // hierarchy-only tags carrying no own schema) so the editor's preview
@@ -494,7 +504,7 @@ export async function handleTags(
       effective_parents,
       fields: record?.fields ?? null,
       effective_fields,
-      indexed_fields: projection.indexed_fields,
+      indexed_fields: indexedFields,
     });
   }
 
@@ -520,9 +530,16 @@ export async function handleTags(
       );
     }
     const allTags = isTypesSpace ? await store.listTypes({ includeHidden: true }) : await store.listPlainTags();
-    // T-641 K2: a pin that withholds skills takes them off the counts here too.
+    // Scrub both private_tags and withheld skills from single-tag/type counts.
     const listed = allTags.find((t) => t.name === tagName);
-    const [found] = listed ? await scrubTagCountsForHiddenSkills(store, [listed], tagScope.skillsPin, tagScope.allowed) : [undefined];
+    const afterPrivate = listed && tagScope.allowed
+      ? await scrubTagCountsForPrivateTags(store, [listed], tagScope.allowed)
+      : listed
+        ? [listed]
+        : [];
+    const [found] = afterPrivate.length
+      ? await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed)
+      : [undefined];
     const record = isTypesSpace ? await store.getTagRecord(tagName) : tagSchemaOps.getPlainTag(store.db, tagName);
     if (!found && !record) {
       const candidates = tagScope.allowed

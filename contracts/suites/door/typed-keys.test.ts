@@ -240,6 +240,26 @@ describe("who reaches the vault, and ending it", () => {
     expect(again.body.grants.find((x: any) => x.id === reader.name).types).toEqual({ [w.R]: ["read"] });
   });
 
+  // T-292 G6: the box's tag-change guard read only hub keys limited to tags, so a type a key reached through its
+  // grant could be renamed or deleted under it with no warning. Fixed in packages/vault src/tag-change-guard.ts.
+  test("renaming or deleting a type a key reaches is refused without force, naming the key, until the key ends", async () => {
+    const T = await declareType("guarded");
+    const key = await typedKey([T], "read");
+    const admin = rest("admin");
+    for (const [what, r] of [
+      ["renaming", await admin.post(`/types/${enc(T)}/rename`, { new_name: `${T}x` })],
+      ["deleting", await admin.del(`/types/${enc(T)}`)],
+    ] as const) {
+      expect(r.status, `${what} the key's type: ${r.text.slice(0, 200)}`).toBe(409);
+      expect(r.body.error_type).toBe("tag_in_use");
+      expect(r.text).toContain(key.name);
+      must(!r.text.includes(key.token), `${what}: the refusal carries the key's secret`);
+    }
+    expect((await end(key.name)).status).toBe(200);
+    const after = await admin.post(`/types/${enc(T)}/rename`, { new_name: `${T}x` });
+    expect(after.status, after.text.slice(0, 200)).toBe(200);
+  });
+
   test("ending it in the list fails its next request, at REST and at MCP, and the row says so", async () => {
     const w = await theWorld();
     const key = await typedKey([w.R]);
