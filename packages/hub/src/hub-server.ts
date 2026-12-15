@@ -376,7 +376,7 @@ import {
   injectChromeIntoResponse,
 } from "./chrome-strip.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "./config.ts";
-import { pushContact } from "./push-deliver.ts";
+import { pushContact, pushNavigate } from "./push-deliver.ts";
 import { pushLoopbackKeyPath } from "./push-loopback.ts";
 import { handleInternalPushDeliver, routeAccountPush, type PushRoutesDeps } from "./push-routes.ts";
 import { applyCorsHeaders, corsPreflightResponse, isCorsAllowedRoute } from "./cors.ts";
@@ -2606,6 +2606,7 @@ export function hubFetch(
       db,
       knownIssuers: o.hubBoundOrigins(),
       contact: pushContact(o.issuer),
+      navigate: pushNavigate(o.issuer),
       loopbackKeyPath: deps?.push?.loopbackKeyPath ?? pushLoopbackKeyPath(CONFIG_DIR),
       ...(deps?.push?.resolve ? { resolve: deps.push.resolve } : {}),
       ...(deps?.push?.fetchImpl ? { fetchImpl: deps.push.fetchImpl } : {}),

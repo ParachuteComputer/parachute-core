@@ -14,8 +14,11 @@ the wire-level detail.
   person, and each one marked read, is sealed (Web Push, RFC 8291, every push exactly 1,638 bytes) and sent with the
   hub's VAPID signature. `GET`/`DELETE /account/push/devices[/<id>]`, `POST /account/push/devices/<id>/test` (6 an
   hour) and `GET`/`PUT`/`DELETE /account/push/mutes` (a vault, or one sender in it) complete the set. A device says how
-  much a push may show: `none` (no words of the notification), `sender`, or `preview` (title and the first 200
-  characters).
+  much a push may show: `none` (no words of the notification), `sender` (who and the title), or `preview` (the first
+  200 characters of the body too). Every push is the app's own v2 envelope, shaped and cut by the app's
+  `@openparachute/push` (vendored in the hub), so the app opens a box's push exactly as a door's or Cloud's; a
+  browser (`platform: web`, or `visible_only`) gets the Web Push a browser shows, and never a read. `visible_only`
+  takes `true`/`false` or `1`/`0`, as the app sends it [#PR].
 - **Hub tokens now name their person.** A token the hub signs for a user carries `person: <user id>`; an operator's or
   a service's token never does. The vault reads it, so a person's own keys and apps can write a notification on a
   box; an operator or service token is refused `403 notification_person_required` as before.

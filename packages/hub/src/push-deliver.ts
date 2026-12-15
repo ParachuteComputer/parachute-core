@@ -6,8 +6,10 @@
  *
  *   1. skips it when the person no longer reaches the vault, muted the vault or this source, the device is quiet (a
  *      push service said 429), or it asked for visible pushes only and this is a `read`;
- *   2. builds the v2 envelope with only what the device's `detail` allows (`none`: no words of the notification;
- *      `sender`: who sent it; `preview`: the title and the start of the body too), sealed to exactly 1,638 bytes;
+ *   2. builds the app's v2 envelope (`@openparachute/push`, vendored in vendor/push: the one definition a door, Cloud
+ *      and the phone share) and lets `shape()` cut it to the device's `detail` (`none`: no words of the notification;
+ *      `sender`: who sent it and the title; `preview`: the start of the body too); a visible-only device (a browser)
+ *      gets the declarative Web Push JSON instead; sealed to exactly 1,638 bytes;
  *   3. POSTs it to the endpoint, pinned to an address checked again now (push-ssrf.ts), with a VAPID signature;
  *   4. records the answer: 2xx keeps the device 60 more days, 404/410 deletes it, 429 makes it quiet, anything else
  *      counts a failure.
@@ -18,7 +20,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { isShellClient } from "./clients.ts";
-import { cutUtf8, MAX_PUSH_PLAINTEXT, sealWebPush, vapidAuthorization, b64urlDecode } from "./push-crypto.ts";
+import { type Envelope, shape, shapeWebPush } from "#push";
+import { cutUtf8, sealWebPush, vapidAuthorization, b64urlDecode } from "./push-crypto.ts";
 import { pinnedPost, resolvePushEndpoint, type Resolver } from "./push-ssrf.ts";
 import {
   isMuted,
@@ -33,10 +36,6 @@ import {
 } from "./push-store.ts";
 import { getUserById, isHubAdmin, vaultVerbsForUserVault } from "./users.ts";
 
-const enc = new TextEncoder();
-
-/** Characters of the body a `preview` push carries. */
-export const PREVIEW_BODY_CHARS = 200;
 /** A 429 without a usable Retry-After quiets the device this long; a Retry-After is honoured up to a day. */
 export const DEFAULT_QUIET_MS = 15 * 60 * 1000;
 export const MAX_QUIET_MS = 24 * 60 * 60 * 1000;
@@ -59,21 +58,6 @@ export interface PushEvent {
   ts: number;
 }
 
-/** The v2 envelope a device decrypts. */
-export interface PushEnvelope {
-  v: 2;
-  kind: "notice" | "read" | "test";
-  id: string;
-  to: string;
-  vault: string | null;
-  source?: string;
-  title?: string;
-  body?: string;
-  target?: string;
-  group?: string;
-  ts: number;
-}
-
 export interface DeliverDeps {
   db: Database;
   /** VAPID `sub`: a mailto: or https: contact. */
@@ -82,6 +66,8 @@ export interface DeliverDeps {
   trusted?: Set<string>;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Where a tap on a browser's notification opens (a visible-only device): the hub's own page. */
+  navigate?: string;
 }
 
 export type DeviceOutcome = "sent" | "refused" | "unreachable" | "skipped";
@@ -122,46 +108,104 @@ export function sourceLabel(db: Database, source: string | null | undefined, per
   return label;
 }
 
-/** The envelope for one device, with only what its `detail` allows, fitted to one padded push. */
-export function envelopeFor(ev: PushEvent, detail: PushDevice["detail"], label: string): PushEnvelope {
-  const env: PushEnvelope = { v: 2, kind: ev.kind, id: ev.id, to: ev.for, vault: ev.vault, ts: ev.ts };
-  if (detail === "none") return env;
-  env.source = label;
-  if (detail === "sender" || ev.kind === "read") {
-    if (detail === "preview" && ev.kind === "read" && ev.group) env.group = cutUtf8(ev.group, 64);
-    return env;
+const TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
+/** A note's id (a ULID): the only target a push names in `at`. A target may also be a path or a title, which are
+ *  words, and `at` rides at every detail. */
+const NOTE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/** An opaque token (22 characters of base64url) from its parts: what a push names instead of words. */
+function hashToken(...parts: string[]): string {
+  return createHash("sha256").update(parts.join("\u0000")).digest("base64url").slice(0, 22);
+}
+
+/**
+ * The v2 envelope for one event (`@openparachute/push` shape.ts), before a device's detail cuts it (shape() does
+ * that), built as Cloud builds it (parachute-cloud push-send.ts `vaultEnvelope`): `subject` an opaque id for the vault,
+ * `to` the person (the `account_id` GET /account/push/key gives), `thread` the notification's group (or itself), `ts`
+ * in seconds. A notice carries who sent it, the vault, the title and the body; a read carries no words.
+ */
+export function boxEnvelope(ev: PushEvent, label: string): Envelope {
+  const ts = Math.floor(ev.ts / 1000);
+  if (ev.kind === "test") {
+    return {
+      v: 2,
+      kind: "test",
+      subject: hashToken("parachute-core", "account", ev.for),
+      to: ev.for,
+      thread: "test",
+      id: TOKEN.test(ev.id) ? ev.id : hashToken("id", ev.id),
+      ts,
+      from: { name: label },
+      ...(ev.title ? { title: ev.title } : {}),
+      ...(ev.body ? { body: ev.body } : {}),
+    };
   }
-  if (ev.group) env.group = cutUtf8(ev.group, 64);
-  if (ev.target) env.target = cutUtf8(ev.target, 512);
-  if (ev.title) env.title = ev.title;
-  if (ev.body) env.body = Array.from(ev.body).slice(0, PREVIEW_BODY_CHARS).join("");
-  // Fit: the body gives way first, then the title, each cut on a character boundary.
-  const size = () => enc.encode(JSON.stringify(env)).length;
-  for (const field of ["body", "title", "target"] as const) {
-    const over = size() - MAX_PUSH_PLAINTEXT;
-    if (over <= 0) break;
-    const v = env[field];
-    if (!v) continue;
-    // JSON escaping can make a cut worth more than its bytes; shrink until it fits.
-    let keep = Math.max(0, enc.encode(v).length - over);
-    let cut = cutUtf8(v, keep);
-    env[field] = cut;
-    while (size() > MAX_PUSH_PLAINTEXT && cut.length > 0) {
-      keep = Math.max(0, keep - 16);
-      cut = cutUtf8(v, keep);
-      env[field] = cut;
-    }
-    if (cut === "") delete env[field];
+  const vault = ev.vault ?? "";
+  const id = TOKEN.test(ev.id) ? ev.id : hashToken("id", ev.id);
+  const thread = ev.group ? hashToken("group", vault, ev.source ?? "", ev.group) : id;
+  const env: Envelope = { v: 2, kind: ev.kind, subject: hashToken("parachute-core", "vault", vault), to: ev.for, thread, id, ts };
+  if (ev.kind === "notice") {
+    if (ev.target && NOTE_ID.test(ev.target)) env.at = ev.target;
+    env.from = ev.vault ? { name: label, vault: ev.vault } : { name: label };
+    if (ev.title) env.title = ev.title;
+    if (ev.body) env.body = ev.body;
   }
   return env;
 }
 
-/** An opaque Topic (RFC 8030 §5.4): a later push with the same topic replaces one not yet delivered. */
-export function pushTopic(ev: PushEvent): string {
-  return createHash("sha256")
-    .update(`${ev.for}\0${ev.vault ?? ""}\0${ev.group ?? ev.id}`)
-    .digest("base64url")
-    .slice(0, 32);
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/**
+ * A browser notification's title: `<source> · <vault>`, or only the app's name at detail `none` (as Cloud's). One line
+ * of at most 64 UTF-16 units, as shapeWebPush checks it (an emoji counts two), cut on whole characters.
+ */
+export function frameFor(detail: PushDevice["detail"], label: string, vault: string | null): string {
+  if (detail === "none") return "Parachute";
+  const s = (vault ? `${label} · ${vault}` : label).replace(/\p{Cc}+/gu, " ");
+  if (s.length <= 64) return s;
+  let out = "";
+  for (const { segment } of graphemes.segment(s)) {
+    if (out.length + segment.length > 63) break;
+    out += segment;
+  }
+  return `${out}…`;
+}
+
+export type Payload = { ok: true; json: Uint8Array } | { ok: true; json: null } | { ok: false; error: string };
+
+/**
+ * What one device is sent, before sealing: the v2 envelope cut to its detail, or for a visible-only device (a browser,
+ * which shows every push it gets) the declarative Web Push JSON. `json: null`: nothing goes (a read to a browser).
+ * `ok: false`: the package refuses it, with its reason (the package's own words about the shape, never the push's).
+ */
+export function payloadFor(device: Pick<PushDevice, "detail" | "visible_only" | "platform">, env: Envelope, label: string, vault: string | null, navigate: string): Payload {
+  if (visibleOnly(device)) {
+    const w = shapeWebPush(env, { detail: device.detail, frame: frameFor(device.detail, label, vault), navigate, visibleOnly: true });
+    return w.ok ? { ok: true, json: w.value ? w.value.json : null } : { ok: false, error: w.error };
+  }
+  const s = shape(env, { detail: device.detail });
+  return s.ok ? { ok: true, json: s.value.json } : { ok: false, error: s.error };
+}
+
+/** Where a tap on a browser notification opens: the hub's own page when it can be one, else the project's site. */
+export function pushNavigate(issuer: string | undefined): string {
+  try {
+    const u = new URL(issuer ?? "");
+    const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+    if (u.protocol === "https:" || (u.protocol === "http:" && local)) return `${u.origin}/`;
+  } catch {}
+  return "https://parachute.computer/";
+}
+
+/** A device that must show every push it gets: one that said so, and any browser (registered before web was forced). */
+export const visibleOnly = (d: Pick<PushDevice, "visible_only" | "platform">) => d.visible_only === 1 || d.platform === "web";
+
+/**
+ * An opaque Topic (RFC 8030 §5.4): a later push with the same topic replaces one not yet delivered. The envelope's
+ * own person, subject and thread, so the push service groups exactly what the phone groups.
+ */
+export function pushTopic(env: Pick<Envelope, "to" | "subject" | "thread">): string {
+  return createHash("sha256").update(`${env.to}\0${env.subject}\0${env.thread}`).digest("base64url").slice(0, 32);
 }
 
 function retryAfterMs(h: string | null, now: number): number {
@@ -186,7 +230,16 @@ export async function sendToDevice(deps: DeliverDeps, device: PushDevice, ev: Pu
     markDeviceFailed(deps.db, device.id);
     return pin.code === "endpoint_unresolvable" ? "unreachable" : "refused";
   }
-  const plaintext = enc.encode(JSON.stringify(envelopeFor(ev, device.detail, label)));
+  const env = boxEnvelope(ev, label);
+  const payload = payloadFor(device, env, label, ev.vault, deps.navigate ?? pushNavigate(undefined));
+  if (!payload.ok) {
+    // Not a push the app would read: nothing goes. The reason names the envelope's shape, never its words.
+    console.warn(`[push] not sent to device ${device.id} (${ev.kind}): ${payload.error}`);
+    return "refused";
+  }
+  // Nothing for this device (a read to a browser).
+  if (!payload.json) return "skipped";
+  const plaintext = payload.json;
   const body = await sealWebPush(plaintext, { uaPublic: b64urlDecode(device.p256dh)!, authSecret: b64urlDecode(device.auth)! });
   const headers: Record<string, string> = {
     authorization: await vapidAuthorization(key, device.endpoint, deps.contact, now),
@@ -194,7 +247,7 @@ export async function sendToDevice(deps: DeliverDeps, device: PushDevice, ev: Pu
     "content-encoding": "aes128gcm",
     ttl: ev.kind === "notice" ? "86400" : "3600",
     urgency: ev.kind === "read" ? "low" : ev.kind === "test" ? "normal" : (ev.priority ?? "normal"),
-    topic: pushTopic(ev),
+    topic: pushTopic(env),
   };
   let res: Response;
   try {
@@ -241,11 +294,12 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
   if (!getUserById(deps.db, ev.for)) return { ...out, skipped: "no_person" };
   if (ev.vault !== null && !reachesVault(deps.db, ev.for, ev.vault)) return { ...out, skipped: "not_member" };
   const label = sourceLabel(deps.db, ev.source, ev.for);
-  if (ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
+  // A read shows nothing and only clears a notification already shown, so a mute made since never holds it back.
+  if (ev.kind !== "read" && ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
   purgeExpiredDevices(deps.db, now);
   const devices = listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
-  const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
+  const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && visibleOnly(d))));
   out.passed = devices.length - due.length;
   // All at once: the hand-over answers within one push's timeout however many devices there are, well inside the
   // vault's wait, so the vault never gives up on a delivery the hub then finishes (which would repeat it).
@@ -256,6 +310,7 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
     if (r === "sent") out.sent++;
     else if (r === "refused") out.refused++;
     else if (r === "unreachable") out.unreachable++;
+    else out.passed++;
   }
   // A retry would repeat the push on every device that got it, so retry only when none did.
   out.retry = out.sent === 0 && out.unreachable > 0;
