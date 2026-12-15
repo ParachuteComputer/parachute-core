@@ -17,7 +17,7 @@ import { b64urlDecode, b64urlEncode, generateP256, openWebPush, SEALED_PUSH_BYTE
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { open as openPush, SEALED_BYTES, shape } from "#push";
-import { deliverEvent, sourceLabel, type PushEvent } from "../push-deliver.ts";
+import { deliverEvent, frameFor, payloadFor, sourceLabel, type PushEvent } from "../push-deliver.ts";
 import { pushLoopbackKeyPath, vaultPushCredential, ensurePushLoopbackSecret } from "../push-loopback.ts";
 import { handleInternalPushDeliver, pushTestRateLimiter, routeAccountPush, type PushRoutesDeps } from "../push-routes.ts";
 import { isPublicAddress, resolvePushEndpoint } from "../push-ssrf.ts";
@@ -380,6 +380,17 @@ describe("delivery: what each device gets and what each answer does", () => {
     expect((await deliverEvent(dd, notice(bob.id))).skipped).toBe("not_member");
   });
 
+  test("a read goes even when its source or vault was muted after the notice: it only clears", async () => {
+    const { alice } = await registered();
+    const svc = pushService();
+    const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
+    expect((await deliverEvent(dd, notice(alice.id))).sent).toBe(1);
+    const app = await token(alice.id, "parachute-account");
+    await call(deps(), "/account/push/mutes", app, "PUT", { vault: "garden", source: "reminders" });
+    await call(deps(), "/account/push/mutes", app, "PUT", { vault: "garden" });
+    expect((await deliverEvent(dd, { kind: "read", id: "n1", for: alice.id, vault: "garden", source: "key:reminders", ts: TS_MS }))).toMatchObject({ sent: 1 });
+  });
+
   test("the source label comes from the stamp; an app calling itself Parachute says so", async () => {
     const alice = await createUser(db, "alice", "alice-passphrase-1");
     expect(sourceLabel(db, "key:reminders", alice.id)).toBe("reminders");
@@ -497,6 +508,39 @@ describe("wire parity with @openparachute/push (the app's package opens and read
     expect(msg).toEqual({ web_push: 8030, notification: { title: "reminders · garden", body: "Water the plants", navigate: "https://hub.test/", tag: expect.any(String) } });
     expect(await deliverEvent(dd, { kind: "read", id: "n1", for: alice.id, vault: "garden", ts: TS_MS })).toMatchObject({ sent: 0, passed: 1 });
     expect(svc.got).toHaveLength(1);
+  });
+
+  test("a browser's frame fits shapeWebPush whatever the label: emoji count double there, control characters go", () => {
+    const env = { v: 2 as const, kind: "notice" as const, subject: "s", to: "u", thread: "t", id: "i", ts: 1, from: { name: "x" }, title: "T" };
+    for (const label of ["🌱".repeat(40), "tab\there", "a".repeat(200)]) {
+      const frame = frameFor("sender", label, "garden");
+      expect(frame.length).toBeLessThanOrEqual(64);
+      expect(frame).not.toMatch(/\p{Cc}/u);
+      const p = payloadFor({ detail: "sender", visible_only: 1, platform: "web" }, env, label, "garden", "https://hub.test/");
+      expect(p.ok).toBe(true);
+    }
+  });
+
+  test("an envelope the package refuses is not sent, and says why without its words", async () => {
+    const { alice } = await phone();
+    const svc = pushService();
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (...a: unknown[]) => void warned.push(a.join(" "));
+    try {
+      // a person id the envelope can't carry as `to` (a legacy or imported account), devices and all
+      db.exec("PRAGMA foreign_keys = OFF");
+      db.query("UPDATE users SET id = ? WHERE id = ?").run("not a token!", alice.id);
+      db.query("UPDATE push_devices SET user_id = ? WHERE user_id = ?").run("not a token!", alice.id);
+      db.exec("PRAGMA foreign_keys = ON");
+      const r = await deliverEvent({ db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl }, { kind: "notice", id: "n1", for: "not a token!", vault: "garden", title: "SECRET-TITLE", body: "SECRET-BODY", ts: TS_MS });
+      expect(r).toMatchObject({ sent: 0, refused: 1 });
+    } finally {
+      console.warn = warn;
+    }
+    expect(svc.got).toHaveLength(0);
+    expect(warned.join("\n")).toContain("to is the key it is for");
+    expect(warned.join("\n")).not.toContain("SECRET");
   });
 
   test("visible_only: true, false, 1, 0 or left out; anything else is refused", async () => {

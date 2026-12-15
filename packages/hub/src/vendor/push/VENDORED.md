@@ -10,6 +10,11 @@ Never edit these files here: change the package upstream, copy `src/` again, reg
 `packages/push`: `tsc -p . --declaration --emitDeclarationOnly --noEmit false --outDir types`, or take Cloud's copy),
 and update the hashes below; `src/__tests__/push.test.ts` holds them.
 
+The hub uses the package for what a push says (`shape`, `shapeWebPush`) and for opening in tests (`open`). It still
+seals and signs with its own push-crypto.ts (RFC 8291 vectors in push-crypto.test.ts), padded to the same 1,536-byte
+record, so the parity tests in push.test.ts check one implementation against the other: the package's `open()` must
+open every box push at exactly `SEALED_BYTES`. If a later copy changes `RECORD`, those tests go red first.
+
 The hub's strict tsconfig doesn't check the package's sources (`exclude`); code imports it as `#push` (the hub's
 `package.json` `imports`), typed by `types/`, run from `src/`.
 

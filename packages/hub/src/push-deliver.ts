@@ -153,26 +153,36 @@ export function boxEnvelope(ev: PushEvent, label: string): Envelope {
   return env;
 }
 
-/** A browser notification's title: `<source> · <vault>`, or only the app's name at detail `none` (as Cloud's). */
+/**
+ * A browser notification's title: `<source> · <vault>`, or only the app's name at detail `none` (as Cloud's). One line
+ * of at most 64 UTF-16 units, as shapeWebPush checks it (an emoji counts two), cut on whole characters.
+ */
 export function frameFor(detail: PushDevice["detail"], label: string, vault: string | null): string {
   if (detail === "none") return "Parachute";
-  const s = vault ? `${label} · ${vault}` : label;
-  const pts = Array.from(s);
-  return pts.length <= 64 ? s : `${pts.slice(0, 63).join("")}…`;
+  const s = (vault ? `${label} · ${vault}` : label).replace(/\p{Cc}+/gu, " ");
+  if (s.length <= 64) return s;
+  let out = "";
+  for (const ch of s) {
+    if (out.length + ch.length > 63) break;
+    out += ch;
+  }
+  return `${out}…`;
 }
+
+export type Payload = { ok: true; json: Uint8Array } | { ok: true; json: null } | { ok: false; error: string };
 
 /**
  * What one device is sent, before sealing: the v2 envelope cut to its detail, or for a visible-only device (a browser,
- * which shows every push it gets) the declarative Web Push JSON; null when nothing goes (a read to a browser) or it
- * isn't a push the package would send.
+ * which shows every push it gets) the declarative Web Push JSON. `json: null`: nothing goes (a read to a browser).
+ * `ok: false`: the package refuses it, with its reason (the package's own words about the shape, never the push's).
  */
-export function payloadFor(device: Pick<PushDevice, "detail" | "visible_only" | "platform">, env: Envelope, label: string, vault: string | null, navigate: string): Uint8Array | null {
+export function payloadFor(device: Pick<PushDevice, "detail" | "visible_only" | "platform">, env: Envelope, label: string, vault: string | null, navigate: string): Payload {
   if (visibleOnly(device)) {
     const w = shapeWebPush(env, { detail: device.detail, frame: frameFor(device.detail, label, vault), navigate, visibleOnly: true });
-    return w.ok && w.value ? w.value.json : null;
+    return w.ok ? { ok: true, json: w.value ? w.value.json : null } : { ok: false, error: w.error };
   }
   const s = shape(env, { detail: device.detail });
-  return s.ok ? s.value.json : null;
+  return s.ok ? { ok: true, json: s.value.json } : { ok: false, error: s.error };
 }
 
 /** Where a tap on a browser notification opens: the hub's own page when it can be one, else the project's site. */
@@ -219,9 +229,15 @@ export async function sendToDevice(deps: DeliverDeps, device: PushDevice, ev: Pu
     return pin.code === "endpoint_unresolvable" ? "unreachable" : "refused";
   }
   const env = boxEnvelope(ev, label);
-  const plaintext = payloadFor(device, env, label, ev.vault, deps.navigate ?? pushNavigate(undefined));
-  // Nothing for this device (a read to a browser), or an event the package won't shape: nothing goes.
-  if (!plaintext) return visibleOnly(device) && ev.kind === "read" ? "skipped" : "refused";
+  const payload = payloadFor(device, env, label, ev.vault, deps.navigate ?? pushNavigate(undefined));
+  if (!payload.ok) {
+    // Not a push the app would read: nothing goes. The reason names the envelope's shape, never its words.
+    console.warn(`[push] not sent to device ${device.id} (${ev.kind}): ${payload.error}`);
+    return "refused";
+  }
+  // Nothing for this device (a read to a browser).
+  if (!payload.json) return "skipped";
+  const plaintext = payload.json;
   const body = await sealWebPush(plaintext, { uaPublic: b64urlDecode(device.p256dh)!, authSecret: b64urlDecode(device.auth)! });
   const headers: Record<string, string> = {
     authorization: await vapidAuthorization(key, device.endpoint, deps.contact, now),
@@ -276,7 +292,8 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
   if (!getUserById(deps.db, ev.for)) return { ...out, skipped: "no_person" };
   if (ev.vault !== null && !reachesVault(deps.db, ev.for, ev.vault)) return { ...out, skipped: "not_member" };
   const label = sourceLabel(deps.db, ev.source, ev.for);
-  if (ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
+  // A read shows nothing and only clears a notification already shown, so a mute made since never holds it back.
+  if (ev.kind !== "read" && ev.vault !== null && isMuted(deps.db, ev.for, ev.vault, label)) return { ...out, skipped: "muted" };
   purgeExpiredDevices(deps.db, now);
   const devices = listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };

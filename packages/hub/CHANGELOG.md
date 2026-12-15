@@ -23,7 +23,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   `#push`); a visible-only device (any `web` one) gets `shapeWebPush()` JSON. `at` carries only a note id. The Topic
   is the envelope's person, subject and thread. `POST /account/push/devices` takes `visible_only` as
   `true`/`false`/`1`/`0` (else 400), forces it for `web`, takes `detail: null` as `preview`, and refuses control
-  characters in `label` (T-668 parity with the app and Cloud).
+  characters in `label` (T-668 parity with the app and Cloud). A `read` is never held back by a mute (it only
+  clears); a push the package refuses is not sent and logs the shape's reason (never its words).
 
 ### Fixed (T-700 round 3)
 - `POST /account/vaults/<v>/token` with `scoped_tags` in the body: `400 scoped_tags_unsupported` (was a whole-vault
