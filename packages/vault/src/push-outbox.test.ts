@@ -148,6 +148,19 @@ describe("the drain", () => {
     expect(got[0].body).toMatchObject({ vault: "garden", kind: "notice", id: n.id, for: "alice", source: "key:reminders", title: "Water the plants", body: "The ferns on the porch.", priority: "normal" });
   });
 
+  test("a read carries the notice's source and group, so the hub threads it with its notice", async () => {
+    const store = boxStore();
+    const n = await notify(store, "grouped", { group: "watering" });
+    await store.updateNote(n.id, { metadata: { ...n.metadata, read_at: new Date().toISOString() }, skillAuthority: "caller-may-not", standing: ALICE });
+    const { got, deps } = standIn(() => Response.json({ sent: 1, retry: false }));
+    await drainVault(store, "garden", deps);
+    expect(got.map((g) => g.body.kind)).toEqual(["notice", "read"]);
+    const [notice, read] = got.map((g) => g.body);
+    expect(read).toMatchObject({ kind: "read", id: n.id, for: "alice", source: notice.source, group: notice.group });
+    expect(read.source).toBe("key:reminders");
+    expect(read.group).toBe("watering");
+  });
+
   test("retries at 1m, 5m, 30m, 2h and drops the row at the fifth failure", async () => {
     const store = boxStore();
     await notify(store);

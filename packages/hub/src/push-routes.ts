@@ -3,6 +3,7 @@
  *
  *   GET    /account/push/key                 the VAPID key a device subscribes with: { key_id, vapid, account_id, relay, play }
  *   POST   /account/push/devices             register or renew this device (Parachute's own app only: `shell`)
+ *                                            { endpoint, keys, key_id, platform, label, detail?, visible_only?: true/false/1/0 }
  *   GET    /account/push/devices             the caller's devices (never their endpoints or keys)
  *   DELETE /account/push/devices/:id         remove one of the caller's devices
  *   POST   /account/push/devices/:id/test    send a real test push (shell only; 6 an hour per person)
@@ -61,6 +62,8 @@ export interface PushRoutesDeps {
   trusted?: Set<string>;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Where a tap on a browser's notification opens (push-deliver.ts pushNavigate). */
+  navigate?: string;
 }
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -135,7 +138,7 @@ async function body(req: Request): Promise<Record<string, unknown> | null> {
 }
 
 function deliverDeps(deps: PushRoutesDeps): DeliverDeps {
-  return { db: deps.db, contact: deps.contact, resolve: deps.resolve, trusted: deps.trusted, fetchImpl: deps.fetchImpl, now: deps.now };
+  return { db: deps.db, contact: deps.contact, resolve: deps.resolve, trusted: deps.trusted, fetchImpl: deps.fetchImpl, now: deps.now, navigate: deps.navigate };
 }
 
 /** Route `/account/push/*`. Null for any other path. */
@@ -148,7 +151,7 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
   if (pathname === "/account/push/key") {
     if (req.method !== "GET") return err(405, "method_not_allowed", "use GET");
     const key = await currentPushKey(deps.db, now);
-    // account_id: the `to` every push for this person carries (push-deliver.ts envelopeFor), so the app can check it.
+    // account_id: the `to` every push for this person carries (push-deliver.ts boxEnvelope), so the app can check it.
     return json(200, { key_id: key.keyId, vapid: b64urlEncode(key.publicKey), account_id: who.userId, relay: null, play: "webpush" });
   }
 
@@ -157,7 +160,7 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
     if (req.method !== "POST") return err(405, "method_not_allowed", "use GET or POST");
     if (!who.shell) return needShell();
     const b = await body(req);
-    if (!b) return err(400, "invalid_request", "send JSON: { endpoint, keys: { p256dh, auth }, key_id, platform, label }");
+    if (!b) return err(400, "invalid_request", "send JSON: { endpoint, keys: { p256dh, auth }, key_id, platform, label, visible_only?, detail? }");
     const keys = (b.keys && typeof b.keys === "object" ? b.keys : {}) as Record<string, unknown>;
     const { endpoint, key_id, platform, label } = b;
     if (typeof endpoint !== "string" || endpoint.length > 1024 || !endpoint.startsWith("https://")) {
@@ -177,15 +180,19 @@ export async function routeAccountPush(req: Request, pathname: string, deps: Pus
     if (typeof platform !== "string" || !(PUSH_PLATFORMS as readonly string[]).includes(platform)) {
       return err(400, "invalid_request", `platform: one of ${PUSH_PLATFORMS.join(", ")}`, { field: "platform" });
     }
-    if (typeof label !== "string" || label.trim().length < 1 || Array.from(label.trim()).length > 80) {
+    if (typeof label !== "string" || label.trim().length < 1 || Array.from(label.trim()).length > 80 || /\p{Cc}/u.test(label)) {
       return err(400, "invalid_request", "label: the device's name, 1 to 80 characters", { field: "label" });
     }
-    const detail = b.detail === undefined ? "preview" : b.detail;
+    const detail = b.detail === undefined || b.detail === null ? "preview" : b.detail;
     if (typeof detail !== "string" || !(PUSH_DETAILS as readonly string[]).includes(detail)) {
       return err(400, "invalid_request", `detail: one of ${PUSH_DETAILS.join(", ")}`, { field: "detail" });
     }
-    const visibleOnly = b.visible_only === undefined ? false : b.visible_only;
-    if (typeof visibleOnly !== "boolean") return err(400, "invalid_request", "visible_only: true or false", { field: "visible_only" });
+    // true/false, or 1/0 as the app sends it (Cloud takes both); a browser shows every push it gets, so is always one.
+    const vis = b.visible_only === undefined ? false : b.visible_only;
+    if (vis !== true && vis !== false && vis !== 1 && vis !== 0) {
+      return err(400, "invalid_request", "visible_only: true or false (or 1 or 0)", { field: "visible_only" });
+    }
+    const visibleOnly = platform === "web" || vis === true || vis === 1;
     const pin = await resolvePushEndpoint(endpoint, { resolve: deps.resolve, trusted: deps.trusted });
     if (!pin.ok) return err(400, pin.code, pin.message, { field: "endpoint" });
     const r = registerDevice(

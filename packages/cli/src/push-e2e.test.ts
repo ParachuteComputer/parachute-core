@@ -9,7 +9,7 @@
  *   2. A key of theirs writes a `parachute/notification` over REST; a service principal's token (no person) is
  *      refused 403.
  *   3. The vault's outbox hands it to the hub; the hub seals and POSTs it. The push server gets exactly 1,638 bytes
- *      with a VAPID signature that verifies against the published key, and decrypts the v2 envelope.
+ *      with a VAPID signature that verifies against the published key, and decrypts the app's v2 envelope.
  *   4. Marking it read sends a `read` push the same way.
  */
 import { describe, expect, test } from "bun:test";
@@ -182,7 +182,12 @@ describe("T-668 2.3: a box is a push sender, end to end", () => {
       const vapid = await verifyVapidJwt(jwt!, b64urlDecode(key.vapid)!);
       expect(vapid?.aud).toBe(`https://localhost:${pushServer.port}`);
       const env1 = JSON.parse(new TextDecoder().decode(await openWebPush(first.body, { ...ua, authSecret })));
-      expect(env1).toMatchObject({ v: 2, kind: "notice", id: note.id, to: alice, vault: "garden", source: "reminders", title: "Water the plants", body: "The ferns on the porch need water before noon." });
+      // the app's v2 envelope (@openparachute/push shape.ts): opaque subject and thread, ts in seconds
+      expect(env1).toEqual({
+        v: 2, kind: "notice", subject: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), to: alice, thread: expect.any(String), id: note.id,
+        ts: expect.any(Number), from: { name: "reminders", vault: "garden" }, title: "Water the plants", body: "The ferns on the porch need water before noon.",
+      });
+      expect(Math.abs(env1.ts - Date.now() / 1000)).toBeLessThan(120);
 
       // 4. read → a read push
       const read = await fetch(`${issuer}/vault/garden/api/notes/${note.id}`, {
@@ -195,7 +200,8 @@ describe("T-668 2.3: a box is a push sender, end to end", () => {
       expect(second.body.length).toBe(1638);
       expect(second.headers.ttl).toBe("3600");
       const env2 = JSON.parse(new TextDecoder().decode(await openWebPush(second.body, { ...ua, authSecret })));
-      expect(env2).toMatchObject({ v: 2, kind: "read", id: note.id, to: alice, vault: "garden" });
+      // no words, and the notice's subject and thread: the phone clears that notification
+      expect(env2).toEqual({ v: 2, kind: "read", subject: env1.subject, to: alice, thread: env1.thread, id: note.id, ts: expect.any(Number) });
 
       // the outbox is empty once the hub has both
       const db = new Database(join(home, "vault", "data", "garden", "vault.db"), { readonly: true });

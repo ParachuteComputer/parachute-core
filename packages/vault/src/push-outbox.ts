@@ -97,7 +97,8 @@ function eventFor(db: Database, vault: string, row: Row): Record<string, unknown
   if (m.for !== row.for_id) return null;
   const s = (v: unknown) => (typeof v === "string" ? v : null);
   if (row.kind === "read") {
-    return { vault, kind: "read", id: note.id, for: row.for_id, group: s(m.group), ts: Date.parse(s(m.read_at) ?? "") || row.due_ms };
+    // source and group as the notice had them: the hub threads a push by both, so the read clears the right one.
+    return { vault, kind: "read", id: note.id, for: row.for_id, source: note.createdVia ?? null, group: s(m.group), ts: Date.parse(s(m.read_at) ?? "") || row.due_ms };
   }
   return {
     vault,

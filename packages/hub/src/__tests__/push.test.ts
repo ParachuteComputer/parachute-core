@@ -240,7 +240,7 @@ describe("/account/push routes", () => {
     const d = deps({ fetchImpl: svc.fetchImpl });
     const key = (await (await call(d, "/account/push/key", aliceShell)).json()) as any;
     const dev = await device();
-    const { id } = (await (await call(d, "/account/push/devices", aliceShell, "POST", { endpoint: "https://push.example.test/s", keys: dev.keys, key_id: key.key_id, platform: "web", label: "L" })).json()) as any;
+    const { id } = (await (await call(d, "/account/push/devices", aliceShell, "POST", { endpoint: "https://push.example.test/s", keys: dev.keys, key_id: key.key_id, platform: "android", label: "L" })).json()) as any;
     expect((await call(d, `/account/push/devices/${id}/test`, aliceApp, "POST")).status).toBe(403);
     for (let i = 0; i < 6; i++) {
       const r = await call(d, `/account/push/devices/${id}/test`, aliceShell, "POST");
@@ -293,7 +293,7 @@ describe("delivery: what each device gets and what each answer does", () => {
     const shell = await token(alice.id, "parachute-account");
     const key = (await (await call(deps(), "/account/push/key", shell)).json()) as any;
     const dev = await device();
-    const { id } = (await (await call(deps(), "/account/push/devices", shell, "POST", { endpoint: "https://push.example.test/s", keys: dev.keys, key_id: key.key_id, platform: "web", label: "L", ...over })).json()) as any;
+    const { id } = (await (await call(deps(), "/account/push/devices", shell, "POST", { endpoint: "https://push.example.test/s", keys: dev.keys, key_id: key.key_id, platform: "android", label: "L", ...over })).json()) as any;
     return { alice, dev, id, vapid: b64urlDecode(key.vapid)! };
   }
   const notice = (person: string, over: Partial<PushEvent> = {}): PushEvent => ({
@@ -432,7 +432,8 @@ describe("wire parity with @openparachute/push (the app's package opens and read
       const plain = await opened(svc.got[0]!.body);
       const env = JSON.parse(new TextDecoder().decode(plain));
       // the head every detail carries: ids only, `to` is the account_id GET /account/push/key gave, ts in seconds
-      expect(env).toMatchObject({ v: 2, kind: "notice", subject: SUBJECT, to: key.account_id, thread: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), id: "01JNOTE", ts: TS_S, at: "01JTARGET" });
+      // (on a copy: bun's toMatchObject writes its matchers into what it checks)
+      expect({ ...env }).toMatchObject({ v: 2, kind: "notice", subject: SUBJECT, to: key.account_id, thread: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), id: "01JNOTE", ts: TS_S, at: "01JTARGET" });
       expect(Object.keys(env).filter((k) => !["v", "kind", "subject", "to", "thread", "id", "ts", "at", "from", "title", "body"].includes(k))).toEqual([]);
       if (detail === "none") expect(env.from ?? env.title ?? env.body).toBeUndefined();
       if (detail === "sender") {
@@ -506,6 +507,16 @@ describe("wire parity with @openparachute/push (the app's package opens and read
         expect([v, getDevice(db, ((await r.json()) as any).id)!.visible_only]).toEqual([v, want]);
       }
     }
+  });
+
+  test("a label with a control character is refused, as Cloud refuses it", async () => {
+    const alice = await createUser(db, "alice", "alice-passphrase-1");
+    const shell = await token(alice.id, "parachute-account");
+    const key = (await (await call(deps(), "/account/push/key", shell)).json()) as any;
+    const dev = await device();
+    const r = await call(deps(), "/account/push/devices", shell, "POST", { endpoint: "https://push.example.test/l", keys: dev.keys, key_id: key.key_id, platform: "android", label: "Phone\u0007" });
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as any).field).toBe("label");
   });
 
   test("the vendored package is the app's, byte for byte (VENDORED.md)", () => {
