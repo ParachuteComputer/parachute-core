@@ -82,6 +82,8 @@ import { renameGrantsForVault, rewriteGrantsRemovingVault } from "./grants.ts";
 import { renameInvitesForVault, revokeInvitesForVault } from "./invites.ts";
 import { removeShareInvitesForVault, renameShareInvitesForVault } from "./share-invites.ts";
 import { removeWordsForVault, renameWordsForVault } from "./vault-words.ts";
+import { removeMutesForVault } from "./push-store.ts";
+import { recordVaultOwner, removeVaultOwner, renameVaultOwner } from "./vault-owners.ts";
 import { inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
@@ -464,6 +466,8 @@ export async function provisionVault(
     bare?: boolean;
     /** Optional vault description passed through to `parachute-vault create --description` (T-573). */
     description?: string;
+    /** The person a freshly created vault is made by or for: recorded in `vault_owners` (T-751). */
+    ownerUserId?: string;
   },
 ): Promise<ProvisionVaultResult> {
   const manifestPath = deps.manifestPath ?? SERVICES_MANIFEST_PATH;
@@ -534,6 +538,10 @@ export async function provisionVault(
       message: `vault "${name}" was provisioned but is not in services.json — manual recovery required`,
     };
   }
+  // Only a fresh create records an owner: an existing vault (the idempotent branch above) keeps what it had.
+  // A create with no person behind it starts unowned, even over a row left by a same-name vault removed outside the hub.
+  if (deps.ownerUserId) recordVaultOwner(deps.db, name, deps.ownerUserId, deps.now?.() ?? new Date());
+  else removeVaultOwner(deps.db, name);
   return {
     ok: true,
     created: true,
@@ -571,6 +579,8 @@ export async function handleCreateVault(req: Request, deps: CreateVaultDeps): Pr
     issuer: deps.issuer,
     manifestPath,
     runCommand,
+    // The admin who made it owns it; a token with no person behind it (an operator mint) leaves it unowned.
+    ...(getUserById(deps.db, auth.sub) ? { ownerUserId: auth.sub } : {}),
   });
   if (!provisioned.ok) {
     // parseBody already enforced the name regex/reserved gate, so a
@@ -761,7 +771,7 @@ interface DeleteVaultBody {
 }
 
 /** Wire shape of the cascade summary in the 200/500 response. */
-interface CascadeSummary {
+export interface CascadeSummary {
   tokens_revoked: number;
   grants_rewritten: number;
   grants_dropped: number;
@@ -775,6 +785,8 @@ interface CascadeSummary {
    * that channel.
    */
   channel_vaults_removed: number;
+  /** `push_mutes` rows dropped for the deleted vault (T-751). */
+  push_mutes_removed: number;
   connections_torn_down: number;
   /**
    * Vault-backed channel-daemon entries still referencing the deleted vault
@@ -797,6 +809,7 @@ function emptyCascadeSummary(): CascadeSummary {
     invites_invalidated: 0,
     vault_cap_removed: false,
     channel_vaults_removed: 0,
+    push_mutes_removed: 0,
     connections_torn_down: 0,
     orphaned_channels: [],
     vault_removed: false,
@@ -822,6 +835,22 @@ export function listVaultInstanceNames(manifestPath: string): Set<string> {
   }
   return names;
 }
+
+/** What {@link deleteVaultWithCascade} did: the cascade summary, or the HTTP-shaped refusal. */
+export type DeleteVaultCascadeResult =
+  | {
+      ok: true;
+      name: string;
+      cascade: CascadeSummary;
+      warnings: { step: string; detail: string }[];
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      message: string;
+      cascade?: CascadeSummary;
+    };
 
 /**
  * `DELETE /vaults/<name>` — destroy a vault with the full identity cascade.
@@ -856,7 +885,8 @@ export function listVaultInstanceNames(manifestPath: string): Set<string> {
  *   3. `user_vaults` rows;
  *   4. unredeemed invites pinned to the vault (redemption would resurrect
  *      the name); the per-vault storage-cap row (v15) so a re-created
- *      same-name vault doesn't inherit a stale cap;
+ *      same-name vault doesn't inherit a stale cap; share invites, vault
+ *      words, channel attachments and push mutes naming the vault (T-751);
  *   5. connections whose source/provisioned vault is the deleted vault
  *      (via `teardownConnection`, which post-B0 also revokes the registered
  *      long-lived mints) + a report-only scan of the agent's `/api/channels`
@@ -880,62 +910,28 @@ export function listVaultInstanceNames(manifestPath: string): Set<string> {
  * stays valid for at most its remaining ≤10-min TTL, against a vault whose
  * daemon is evicted in step 7 anyway. Same bound the auth-codes note below
  * relies on; not eliminated, just bounded.
+ *
+ * The cascade itself lives in {@link deleteVaultWithCascade} (auth-free), which
+ * `handleDeleteVault` and person erasure (`erase-user.ts`, T-751) share so both
+ * follow one cascade path.
  */
-export async function handleDeleteVault(
-  req: Request,
-  rawName: string,
+export async function deleteVaultWithCascade(
+  name: string,
+  adminSub: string,
   deps: DeleteVaultDeps,
-): Promise<Response> {
-  if (req.method !== "DELETE") {
-    return new Response("method not allowed", { status: 405 });
-  }
+): Promise<DeleteVaultCascadeResult> {
   const manifestPath = deps.manifestPath ?? SERVICES_MANIFEST_PATH;
   const runCommand = deps.runCommand ?? defaultRunCommand;
   const now = deps.now?.() ?? new Date();
 
-  // Auth gate: parachute:host:admin — the same gate as POST /vaults.
-  let adminSub: string;
-  try {
-    const auth = await requireScope(
-      deps.db,
-      req,
-      HOST_ADMIN_SCOPE,
-      deps.knownIssuers ?? [deps.issuer],
-    );
-    adminSub = auth.sub;
-  } catch (err) {
-    return adminAuthErrorResponse(err as AdminAuthError);
-  }
-
-  // Name shape guard. NOTE: no reserved-name check — see docstring.
-  const name = rawName.trim();
-  if (!VAULT_NAME_PATTERN.test(name)) {
-    return jsonError(
-      400,
-      "invalid_request",
-      "vault name must contain only lowercase letters, numbers, hyphens, and underscores",
-    );
-  }
-
-  // Confirm body — the retype-the-name guard.
-  let body: DeleteVaultBody;
-  try {
-    body = (await req.json()) as DeleteVaultBody;
-  } catch {
-    return jsonError(400, "confirm_mismatch", `body must be JSON: {"confirm": "${name}"}`);
-  }
-  if (!body || typeof body !== "object" || body.confirm !== name) {
-    return jsonError(
-      400,
-      "confirm_mismatch",
-      `deleting a vault requires the body {"confirm": "${name}"} (retype the vault name)`,
-    );
-  }
-
-  // Existence.
   const existing = findExistingVault(manifestPath, name);
   if (!existing) {
-    return jsonError(404, "not_found", `no vault named "${name}" on this hub`);
+    return {
+      ok: false,
+      status: 404,
+      error: "not_found",
+      message: `no vault named "${name}" on this hub`,
+    };
   }
 
   // Last-vault detection (count-based, name-agnostic). Deleting the LAST
@@ -992,6 +988,12 @@ export async function handleDeleteVault(
   // Same reason as the cap row: a re-created same-name vault must not inherit
   // a channel attachment nobody made for it.
   summary.channel_vaults_removed = removeChannelVaultsForVault(deps.db, name);
+
+  // --- 4d. Push mutes naming the deleted vault (T-751). ----------------------
+  // A re-created same-name vault must not inherit stale mutes from a deleted vault.
+  summary.push_mutes_removed = removeMutesForVault(deps.db, name);
+  // Who made it: a vault made again under this name starts unowned (T-751).
+  removeVaultOwner(deps.db, name);
 
   // --- 5. Connections teardown (+ legacy channel scan, report-only). --------
   // Runs BEFORE the CLI remove so the vault daemon is still alive to accept
@@ -1086,20 +1088,24 @@ export async function handleDeleteVault(
     if (result.exitCode !== 0) {
       const stderrTail = result.stderr.trim();
       const tailSuffix = stderrTail ? `: ${stderrTail.slice(-500)}` : "";
-      return jsonError(
-        500,
-        "server_error",
-        `parachute-vault remove ${name} --yes exited with code ${result.exitCode}${tailSuffix} — identity artifacts already revoked (summary: ${JSON.stringify(summary)})`,
-      );
+      return {
+        ok: false,
+        status: 500,
+        error: "server_error",
+        message: `parachute-vault remove ${name} --yes exited with code ${result.exitCode}${tailSuffix} — identity artifacts already revoked (summary: ${JSON.stringify(summary)})`,
+        cascade: summary,
+      };
     }
     summary.vault_removed = true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return jsonError(
-      500,
-      "server_error",
-      `orchestration failed: ${msg} — identity artifacts already revoked (summary: ${JSON.stringify(summary)})`,
-    );
+    return {
+      ok: false,
+      status: 500,
+      error: "server_error",
+      message: `orchestration failed: ${msg} — identity artifacts already revoked (summary: ${JSON.stringify(summary)})`,
+      cascade: summary,
+    };
   }
 
   // Last-vault heads-up. The vault CLI's remove wrote `auto_create: false`, so
@@ -1118,13 +1124,68 @@ export async function handleDeleteVault(
   // The running vault server notices the vault is gone on its next request that names a vault, or within seconds,
   // and lets go of its open database, triggers and mirror itself (vault start-vault.ts `syncVaults`); the CLI's
   // remove already rewrote services.json. So nothing restarts and the other vaults never blink.
+  return { ok: true, name, cascade: summary, warnings };
+}
+
+export async function handleDeleteVault(
+  req: Request,
+  rawName: string,
+  deps: DeleteVaultDeps,
+): Promise<Response> {
+  if (req.method !== "DELETE") {
+    return new Response("method not allowed", { status: 405 });
+  }
+
+  // Auth gate: parachute:host:admin — the same gate as POST /vaults.
+  let adminSub: string;
+  try {
+    const auth = await requireScope(
+      deps.db,
+      req,
+      HOST_ADMIN_SCOPE,
+      deps.knownIssuers ?? [deps.issuer],
+    );
+    adminSub = auth.sub;
+  } catch (err) {
+    return adminAuthErrorResponse(err as AdminAuthError);
+  }
+
+  // Name shape guard. NOTE: no reserved-name check — see docstring.
+  const name = rawName.trim();
+  if (!VAULT_NAME_PATTERN.test(name)) {
+    return jsonError(
+      400,
+      "invalid_request",
+      "vault name must contain only lowercase letters, numbers, hyphens, and underscores",
+    );
+  }
+
+  // Confirm body — the retype-the-name guard.
+  let body: DeleteVaultBody;
+  try {
+    body = (await req.json()) as DeleteVaultBody;
+  } catch {
+    return jsonError(400, "confirm_mismatch", `body must be JSON: {"confirm": "${name}"}`);
+  }
+  if (!body || typeof body !== "object" || body.confirm !== name) {
+    return jsonError(
+      400,
+      "confirm_mismatch",
+      `deleting a vault requires the body {"confirm": "${name}"} (retype the vault name)`,
+    );
+  }
+
+  const out = await deleteVaultWithCascade(name, adminSub, deps);
+  if (!out.ok) {
+    return jsonError(out.status, out.error, out.message);
+  }
 
   return new Response(
     JSON.stringify({
       ok: true,
-      name,
-      cascade: summary,
-      ...(warnings.length > 0 ? { warnings } : {}),
+      name: out.name,
+      cascade: out.cascade,
+      ...(out.warnings.length > 0 ? { warnings: out.warnings } : {}),
     }),
     { status: 200, headers: { "content-type": "application/json" } },
   );
@@ -1240,6 +1301,7 @@ export async function handleRenameVault(
           tokens_revoked: tokens.revoked,
           tokens_revoked_count: tokens.revoked.length,
         };
+        renameVaultOwner(deps.db, oldName, newName);
         for (const row of deps.db
           .query<{ code: string; scopes: string }, []>(
             "SELECT code, scopes FROM auth_codes WHERE used_at IS NULL",

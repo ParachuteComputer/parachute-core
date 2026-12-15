@@ -145,8 +145,11 @@ holds the home's databases. Then it:
 2. copies it beside the home (`.<home>.restoring-<time>`) and checks every file and database again there;
 3. carries every revocation made since the snapshot from the live hub.db into the restored one: a token, session,
    app, invite or signing key revoked since stays revoked, a password changed since stays changed, and a token minted
-   since is revoked (the restored hub wouldn't know it). Not carried: an account deleted since comes back (its tokens
-   stay revoked), and an account's role and vaults are the snapshot's again. The command names those accounts. A live
+   since is revoked (the restored hub wouldn't know it). Not carried: an account deleted or erased since comes back
+   (its tokens and sign-ins stay revoked), and an account's role and vaults are the snapshot's again. The command names
+   those accounts — re-run `parachute user erase <username>` after the restore if the person should stay erased.
+   Backups are never modified automatically when a person is erased (see `docs/ERASING-A-PERSON.md`); delete pre-erase
+   snapshot folders under `snapshots/` by hand if old copies must be removed. A live
    hub.db that can't be read, or is another hub's, stops the restore; `--forget-revocations` goes on without (whatever
    was revoked since then works again);
 4. exports every note changed or added since the snapshot to `<home>-restore-rescue-<time>/`, one JSON file a vault;

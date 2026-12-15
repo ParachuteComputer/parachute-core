@@ -74,6 +74,7 @@ const VERBS: [string[], Rewrite][] = [
   [["user", "password"], (r) => ["auth", "set-password", ...r]],
   [["user", "2fa"], (r) => ["auth", "2fa", ...r]],
   [["user", "pubkey", "add"], (r) => ["auth", "link-pubkey", ...r]],
+  [["user", "erase"], (r) => ["auth", "erase-user", ...r]],
   [["setup", "expose"], (r) => ["expose", ...r]],
   // `setup mcp [claude]`: the vault's MCP installer, which wires Claude Code (its one client today).
   [["setup", "mcp"], (r) => ["vault", "mcp-install", ...(["claude", "claude-code"].includes(r[0] ?? "") ? r.slice(1) : r)]],
@@ -202,6 +203,8 @@ export function userHelp(): string {
     "  parachute user password                 set or change an account password",
     "  parachute user 2fa <status|enroll|disenroll>   manage two-factor authentication",
     "  parachute user pubkey add <pubkey>      link a Nostr pubkey to an account",
+    "  parachute user erase <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]",
+    "                                          permanently erase a person and their solely-owned vaults",
   ].join("\n");
 }
 
@@ -229,7 +232,7 @@ export function frontHelp(): string {
     "  doctor [--fix]                check, and repair what is safe to repair",
     "",
     "About",
-    "  user list|password|2fa|pubkey add   the people who sign in",
+    "  user list|password|2fa|pubkey add|erase   the people who sign in",
     "  changes [--json] [<old name>]       what 0.9 renamed, and what replaced it",
     "  version [--json]",
     "",

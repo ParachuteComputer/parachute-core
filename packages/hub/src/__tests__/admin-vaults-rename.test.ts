@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { recordVaultOwner } from "../vault-owners.ts";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -127,6 +128,9 @@ async function seed() {
   setUserVaults(db, user.id, ["a_b", "ab", "axb"]);
   issueInvite(db, { createdBy: user.id, vaultName: "a_b" });
   setVaultCap(db, "a_b", 1234);
+  recordVaultOwner(db, "a_b", user.id);
+  // Left by a vault once named "renamed" and removed outside the hub: the rename must not trip on it.
+  recordVaultOwner(db, "renamed", "someone-long-gone");
   upsertChannelVault(db, { relayHost: "relay.example", channelId: "channel", vault: "a_b" });
   const access = await signAccessToken(db, {
     sub: user.id,
@@ -170,7 +174,7 @@ async function seed() {
 
 describe("POST /vaults/<name>/rename", () => {
   test("rewrites all identities exactly, preserves refresh family and mints the new scope/audience", async () => {
-    const { client, access, refresh } = await seed();
+    const { user, client, access, refresh } = await seed();
     // a share invite to the vault (share-invites.ts) follows the rename
     db.prepare(
       "INSERT INTO share_invites (id, vault_name, invitee_name, created_by, expires_at, created_at) VALUES ('share-1', 'a_b', 'Bo', NULL, '2999-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
@@ -212,7 +216,7 @@ describe("POST /vaults/<name>/rename", () => {
     expect(db.query("SELECT scopes FROM grants").get()).toEqual({
       scopes: "vault:ab:read vault:renamed:read vault:axb:write account:self:read",
     });
-    for (const table of ["user_vaults", "invites", "vault_caps", "share_invites"]) {
+    for (const table of ["user_vaults", "invites", "vault_caps", "share_invites", "vault_owners"]) {
       expect(
         db.query(`SELECT count(*) AS n FROM ${table} WHERE vault_name = 'renamed'`).get(),
       ).toEqual({ n: 1 });
@@ -221,6 +225,10 @@ describe("POST /vaults/<name>/rename", () => {
       );
     }
     expect(db.query("SELECT vault FROM channel_vaults").get()).toEqual({ vault: "renamed" });
+    // The owner row followed the vault, over a stale one left under the new name.
+    expect(db.query("SELECT owner_user_id FROM vault_owners WHERE vault_name = 'renamed'").get()).toEqual({
+      owner_user_id: user.id,
+    });
     expect(readConnections(deps.connectionsStorePath)[0]).toMatchObject({
       source: { vault: "renamed" },
       provisioned: { vault: "renamed", scope: "vault:renamed:read" },

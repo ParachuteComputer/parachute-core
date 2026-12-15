@@ -987,6 +987,9 @@ export function migrate(db: Database): void {
   ensureVaultWords(db);
   // T-668 Phase 2.3: push devices, mutes and the VAPID key (push-store.ts). Additive like the three above.
   ensurePush(db);
+  // T-751 Step 6: resumable person-erasure marker table. Additive, keeps schema 24 so code-only rollbacks work.
+  ensureErasures(db);
+  ensureVaultOwners(db);
 }
 
 /**
@@ -1139,5 +1142,60 @@ export function ensureGrantGenerations(db: Database): void {
     `);
     if (!hasCol("tokens")) db.exec("ALTER TABLE tokens ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0");
     if (!hasCol("auth_codes")) db.exec("ALTER TABLE auth_codes ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0");
+  }).immediate();
+}
+
+/**
+ * Resumable person-erasure marker table (T-751 Step 6; erase-user.ts). Not a numbered migration, for the same reason
+ * as `keys`, `share_invites`, `vault_words`, `grant_generations`, and `push_*`: it is additive, an older hub ignores
+ * it, and hub.db keeps schema 24 so code-only rollbacks remain safe.
+ *
+ *   erasures
+ *     user_id          users.id being erased (PK; no FK so the marker survives step 3 until verification passes)
+ *     started_at       ISO-8601 timestamp when the erasure started (used to flag pre-erase backup snapshots)
+ *     step             last completed phase ('started' | 'revoked' | 'vaults_erased' | 'hub_rows_erased')
+ *     username         the user's username snapshot (so a crash after step 3 can still resume by username)
+ *     vaults_json      JSON array of vault names scheduled for erasure (preserved across crashes during step 2)
+ *     keep_attribution 0 | 1 — whether --keep-attribution was requested
+ *
+ * Idempotent at every open: checked with a read, then takes the write lock (IMMEDIATE).
+ */
+export function ensureErasures(db: Database): void {
+  if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'erasures'").get()) return;
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS erasures (
+        user_id TEXT PRIMARY KEY,
+        started_at TEXT NOT NULL,
+        step TEXT NOT NULL,
+        username TEXT,
+        email TEXT,
+        vaults_json TEXT,
+        keep_attribution INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+  }).immediate();
+}
+
+/**
+ * `vault_owners` (T-751 step 6): who freshly created each vault (vault-owners.ts). Additive and created here, at
+ * every open, rather than by a migration, so hub.db keeps schema 24 and a code-only rollback stays safe.
+ *
+ *   vault_owners
+ *     vault_name     the vault instance name (PK; renamed and deleted with the vault)
+ *     owner_user_id  users.id of the person it was made by or for (no FK: an erase removes the row itself)
+ *     created_at     ISO-8601 time the row was recorded
+ */
+export function ensureVaultOwners(db: Database): void {
+  if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_owners'").get()) return;
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_owners (
+        vault_name TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS vault_owners_owner ON vault_owners (owner_user_id);
+    `);
   }).immediate();
 }

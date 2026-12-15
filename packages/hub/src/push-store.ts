@@ -287,3 +287,8 @@ export function isMuted(db: Database, userId: string, vault: string, source: str
     .query("SELECT 1 FROM push_mutes WHERE user_id = ? AND vault_id = ? AND (source = '' OR source = ?)")
     .get(userId, vault, source);
 }
+
+/** Vault-delete cascade step (T-751): drop every `push_mutes` row naming the deleted vault. */
+export function removeMutesForVault(db: Database, vaultName: string): number {
+  return Number(db.prepare("DELETE FROM push_mutes WHERE vault_id = ?").run(vaultName).changes);
+}

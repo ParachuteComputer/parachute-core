@@ -20,6 +20,7 @@ import type { Database } from "bun:sqlite";
  *     catalog-hidden below write; PATCH encodes path ids;
  *   - descriptor advertises account_mcp_endpoint (see account-api.test).
  */
+import { getVaultOwner } from "../vault-owners.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -806,6 +807,7 @@ describe("account MCP — create-vault", () => {
       expect(payload.token).toBeUndefined();
       const raw = JSON.stringify(payload);
       expect(raw).not.toContain("hubjwt");
+      expect(getVaultOwner(h.db, "work")).toBe(h.ownerId);
     } finally {
       h.cleanup();
     }

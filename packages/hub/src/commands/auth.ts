@@ -38,6 +38,21 @@ import {
   reapClient,
 } from "../clients.ts";
 import { CONFIG_DIR } from "../config.ts";
+import { findServiceByShort, shortNameForManifest } from "../service-spec.ts";
+import { readManifestLenient } from "../services-manifest.ts";
+import { isVaultEntry } from "../well-known.ts";
+import {
+  EraseAmbiguousTargetError,
+  EraseGuardError,
+  EraseInProgressError,
+  EraseInvalidVaultError,
+  EraseUserNotFoundError,
+  type EraseUserDeps,
+  buildErasePlan,
+  eraseUser,
+  formatErasePlan,
+  formatEraseReceipt,
+} from "../erase-user.ts";
 import { GrantError, parseGrantPubkey } from "../grant-access.ts";
 import { listGrantsForUser, revokeGrant } from "../grants.ts";
 import { HUB_SVC } from "../hub-control.ts";
@@ -46,7 +61,7 @@ import {
   notifyLocalVaultsOfRevocation,
   signRevocationPushToken,
 } from "../vault-revocation-push.ts";
-import { openHubDb } from "../hub-db.ts";
+import { openHubDb, hubDbPath } from "../hub-db.ts";
 import { resolveHubIssuer } from "../hub-issuer.ts";
 import { inferAudience } from "../jwt-audience.ts";
 import {
@@ -129,6 +144,7 @@ const HUB_LOCAL_SUBCOMMANDS = new Set([
   "reap-clients",
   "list-grants",
   "revoke-grant",
+  "erase-user",
 ]);
 
 export function authHelp(): string {
@@ -200,6 +216,10 @@ Usage:
   parachute auth revoke-grant <client_id> [--username <name>]
                                        Forget a granted scope-set so the next
                                        OAuth flow re-prompts for consent
+  parachute auth erase-user <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]
+                                       Permanently erase a person, their hub
+                                       rows, and their solely-owned vaults
+                                       (alias: \`parachute user erase\`)
 
 set-password and list-users are hub-local — they read/write
 ~/.parachute/hub.db. set-password is interactive by default (prompts for
@@ -356,6 +376,16 @@ export interface AuthDeps {
    * `recordTokenMint` on `mint-token`. Production omits it.
    */
   afterSign?: (ctx: { token: string; jti: string; userId: string | null }) => void | Promise<void>;
+  /** Override `services.json` path (tests for `erase-user`). */
+  manifestPath?: string;
+  /** Override `connections.json` path (tests for `erase-user`). */
+  connectionsStorePath?: string;
+  /** Override backup directory lookup (tests for `erase-user`). */
+  backupDir?: string | null;
+  /** Test seam for vault removal command in `erase-user`. */
+  eraseRunCommand?: EraseUserDeps["runCommand"];
+  /** Test seam for crash/resume in `erase-user`. */
+  onEraseStepComplete?: EraseUserDeps["onStepComplete"];
 }
 
 function defaultRotateKey(): { kid: string; createdAt: string } {
@@ -1981,6 +2011,217 @@ function runListUsers(deps: AuthDeps): number {
   }
 }
 
+interface EraseUserFlags {
+  target?: string;
+  dryRun: boolean;
+  yes: boolean;
+  alsoVaults: string[];
+  keepAttribution: boolean;
+  json: boolean;
+  help: boolean;
+  error?: string;
+}
+
+function parseEraseUserFlags(args: readonly string[]): EraseUserFlags {
+  let target: string | undefined;
+  let dryRun = false;
+  let yes = false;
+  const alsoVaults: string[] = [];
+  let keepAttribution = false;
+  let json = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--dry-run") {
+      dryRun = true;
+    } else if (a === "--yes" || a === "-y") {
+      yes = true;
+    } else if (a === "--keep-attribution") {
+      keepAttribution = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--also-vault") {
+      const v = args[++i];
+      if (!v) return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: "--also-vault requires a vault name" };
+      alsoVaults.push(v);
+    } else if (a.startsWith("--also-vault=")) {
+      const v = a.slice("--also-vault=".length);
+      if (!v) return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: "--also-vault requires a vault name" };
+      alsoVaults.push(v);
+    } else if (a.startsWith("-")) {
+      return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: `unknown flag "${a}"` };
+    } else if (!target) {
+      target = a;
+    } else {
+      return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: `unexpected argument "${a}"` };
+    }
+  }
+  return { target, dryRun, yes, alsoVaults, keepAttribution, json, help };
+}
+
+function eraseUserUsage(): string {
+  return [
+    "usage: parachute user erase <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]",
+    "",
+    "Permanently erase a person, their hub rows, and their solely-owned vaults.",
+    "Without --yes, prints the dry-run plan first (in a terminal, prompts you to type the username to confirm).",
+  ].join("\n");
+}
+
+async function runEraseUser(args: readonly string[], deps: AuthDeps): Promise<number> {
+  const flags = parseEraseUserFlags(args);
+  if (flags.help) {
+    console.log(eraseUserUsage());
+    return 0;
+  }
+  if (flags.error) {
+    console.error(`parachute user erase: ${flags.error}`);
+    console.error(eraseUserUsage());
+    return 1;
+  }
+  if (!flags.target) {
+    console.error("parachute user erase: missing <username>");
+    console.error(eraseUserUsage());
+    return 1;
+  }
+
+  const configDir = deps.configDir ?? CONFIG_DIR;
+  const dbPath = deps.dbPath ?? hubDbPath(configDir);
+  const manifestPath = deps.manifestPath ?? join(configDir, "services.json");
+  const connectionsStorePath = deps.connectionsStorePath ?? join(configDir, "connections.json");
+  const issuer = resolveHubIssuer(deps.hubOrigin, configDir);
+  const isInteractive = (deps.isInteractive ?? defaultIsInteractive)();
+  const readLine = deps.readLine ?? defaultReadLine;
+
+  // The same loopback origins the HTTP routes hand the vault cascade, so the CLI also tears down the agent's
+  // channel attachments and the vault's triggers instead of silently skipping them.
+  const agentEntry = findServiceByShort(readManifestLenient(manifestPath).services, "agent");
+  const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+  const resolveVaultOrigin = (vaultName: string): string | null => {
+    const mount = `/vault/${vaultName}`;
+    const entry = readManifestLenient(manifestPath).services.find(
+      (s) => isVaultEntry(s) && s.paths.some((p) => (p.replace(/\/+$/, "") || "/") === mount),
+    );
+    return entry ? `http://127.0.0.1:${entry.port}` : null;
+  };
+  const resolveModuleOrigin = (short: string): string | null => {
+    const entry = readManifestLenient(manifestPath).services.find(
+      (s) => (shortNameForManifest(s.name) ?? s.name) === short,
+    );
+    return entry ? `http://127.0.0.1:${entry.port}` : null;
+  };
+
+  const db = openHubDb(dbPath);
+  try {
+    const eraseDeps: EraseUserDeps = {
+      db,
+      issuer,
+      configDir,
+      manifestPath,
+      connectionsStorePath,
+      agentOrigin,
+      resolveVaultOrigin,
+      resolveModuleOrigin,
+      // This process isn't the hub, so nothing hears emitTokensRevoked: push the jtis to same-box vaults, as
+      // `parachute auth revoke-token` does, so a live socket of the person's closes now.
+      notifyRevoked: async (jtis) => {
+        const ports = collectSameBoxVaultPorts({ manifestPath, configDir });
+        if (ports.length === 0) return;
+        await notifyLocalVaultsOfRevocation({
+          jtis,
+          ports,
+          getBearer: () => signRevocationPushToken(db, issuer),
+        });
+      },
+      ...(deps.backupDir !== undefined ? { backupDir: deps.backupDir } : {}),
+      ...(deps.eraseRunCommand ? { runCommand: deps.eraseRunCommand } : {}),
+      ...(deps.onEraseStepComplete ? { onStepComplete: deps.onEraseStepComplete } : {}),
+    };
+
+    const plan = buildErasePlan(flags.target, eraseDeps, {
+      alsoVaults: flags.alsoVaults,
+      keepAttribution: flags.keepAttribution,
+    });
+
+    // Dry-run explicitly requested, OR non-interactive without --yes.
+    if (flags.dryRun || (!flags.yes && !isInteractive)) {
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, ...plan }, null, 2));
+      } else {
+        console.log(formatErasePlan(plan));
+        if (!flags.dryRun) {
+          console.error(
+            `\nDry run (non-interactive). Re-run with --yes to erase "${plan.user.username}".`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    // Interactive confirmation: show the plan and require typing the exact username.
+    if (!flags.yes && isInteractive) {
+      if (flags.json) {
+        console.error(formatErasePlan(plan));
+      } else {
+        console.log(formatErasePlan(plan));
+        console.log("");
+      }
+      const typed = (
+        await readLine(`Type "${plan.user.username}" to confirm permanent erasure: `)
+      ).trim();
+      if (typed !== plan.user.username) {
+        console.error("Aborted: username did not match.");
+        return 1;
+      }
+    }
+
+    let unixUser = "operator";
+    try {
+      unixUser = userInfo().username;
+    } catch {}
+
+    const receipt = await eraseUser(flags.target, eraseDeps, {
+      alsoVaults: flags.alsoVaults,
+      keepAttribution: flags.keepAttribution,
+      actorSub: `cli:${unixUser}`,
+    });
+
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: receipt.verified, ...receipt }, null, 2));
+    } else {
+      console.log(formatEraseReceipt(receipt));
+    }
+    return receipt.verified ? 0 : 1;
+  } catch (err) {
+    if (
+      err instanceof EraseUserNotFoundError ||
+      err instanceof EraseGuardError ||
+      err instanceof EraseInvalidVaultError ||
+      err instanceof EraseAmbiguousTargetError ||
+      err instanceof EraseInProgressError
+    ) {
+      if (flags.json) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            error: err instanceof EraseGuardError ? err.code : err.name,
+            message: err.message,
+          }),
+        );
+      } else {
+        console.error(`parachute user erase: ${err.message}`);
+      }
+      return 1;
+    }
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
 export async function auth(args: readonly string[], deps: AuthDeps | Runner = {}): Promise<number> {
   // Back-compat shim: callers used to pass a Runner directly. Detect that
   // shape (a `run` method) and lift it into the new deps bag.
@@ -2118,6 +2359,15 @@ export async function auth(args: readonly string[], deps: AuthDeps | Runner = {}
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`parachute auth revoke-grant: ${msg}`);
+        return 1;
+      }
+    }
+    if (sub === "erase-user") {
+      try {
+        return await runEraseUser(args.slice(1), normalized);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`parachute user erase: ${msg}`);
         return 1;
       }
     }

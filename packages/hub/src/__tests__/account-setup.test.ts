@@ -16,6 +16,7 @@
  * named vault to services.json (what `parachute-vault create` does) so
  * `provisionVault`'s post-orchestrate re-read finds it — no real shell-out.
  */
+import { getVaultOwner } from "../vault-owners.ts";
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -213,6 +214,8 @@ describe("POST /account/setup/<token> — happy path", () => {
     const user = getUserByUsernameCI(harness.db, "maya");
     expect(user).not.toBeNull();
     expect(user?.passwordChanged).toBe(true);
+    // The vault was made for her: she owns it (T-751).
+    expect(getVaultOwner(harness.db, "maya")).toBe(user?.id ?? "missing");
     expect(user?.assignedVaults).toEqual(["maya"]);
 
     // Vault provisioned via the create branch.
@@ -869,6 +872,8 @@ describe("POST /account/setup/<token> — cross-tenant: existing-vault rejection
     expect(stub.calls.length).toBe(0);
     const user = getUserByUsernameCI(harness.db, "guest");
     expect(user?.assignedVaults).toEqual(["legacy"]);
+    // Joining an existing vault makes nobody its owner.
+    expect(getVaultOwner(harness.db, "legacy")).toBeNull();
     expect(vaultVerbsForUserVault(harness.db, user?.id ?? "", "legacy")).toEqual([
       "read",
       "write",

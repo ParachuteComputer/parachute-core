@@ -84,6 +84,9 @@
  *   /account/push/*               (T-668 2.3, push-routes.ts) → a person's push devices and mutes:
  *                                                key (GET), devices (GET/POST), devices/<id> (DELETE),
  *                                                devices/<id>/test (POST), mutes (GET/PUT/DELETE)
+ *   /account/delete               (POST)       → erase the caller's own account and solely-owned vaults
+ *                                                ({confirm: <username>}; account:self:admin / host:admin Bearer, or
+ *                                                session cookie + CSRF; refused for the box's only admin; T-751)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
@@ -155,6 +158,9 @@
  *   /api/oauth/clients/<id>/approve (POST)     → flip a pending client to approved
  *   /api/users                    (GET + POST) → list / create user (host:admin)
  *   /api/users/vaults             (GET)        → vault-name list for assigned-vault picker (host:admin)
+ *   /api/users/<id>/erase         (POST)       → plan (dry_run) or run a person's erasure: account, solely-owned
+ *                                                vaults, every hub row naming them; {confirm: <username>} (host:admin;
+ *                                                before the per-id catch-all below; erase-user.ts, T-751)
  *   /api/users/<id>               (DELETE)     → hard-delete user + revoke tokens (host:admin)
  *   /api/users/<id>/reset-password (POST)      → admin-initiated password reset (host:admin)
  *   /api/users/<id>/promote-hub-admin (POST)   → promote a user to hub admin (host:admin)
@@ -273,6 +279,7 @@ import {
   type AccountApiDeps,
   handleAccountCapabilities,
   handleAccountCreateVault,
+  handleAccountDelete,
   handleAccountGetVaultCaps,
   handleAccountListVaults,
   handleAccountMintVaultToken,
@@ -362,6 +369,7 @@ import { handleApiTokens } from "./api-tokens.ts";
 import {
   handleCreateUser,
   handleDeleteUser,
+  handleEraseUser,
   handleListUsers,
   handleListVaults,
   handlePromoteHubAdmin,
@@ -4325,6 +4333,42 @@ export function hubFetch(
           });
         }
       }
+      // T-751 Step 6 — `/api/users/:id/erase` (resumable, verified person erasure).
+      // Routed BEFORE the per-id DELETE catch-all so `/erase` isn't mistaken for
+      // part of a user id. Same `host:admin` Bearer gate as the other /api/users surfaces.
+      {
+        const eraseMatch = pathname.match(/^\/api\/users\/([^/]+)\/erase$/);
+        if (eraseMatch) {
+          if (!getDb) return dbNotConfigured();
+          const id = decodeURIComponent(eraseMatch[1] ?? "");
+          if (!id) {
+            return new Response("not found", { status: 404 });
+          }
+          const services = readManifestLenient(manifestPath).services;
+          const agentEntry = findServiceByShort(services, "agent");
+          const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+          const resolveVaultOrigin = (vaultName: string): string | null => {
+            const match = findVaultUpstream(
+              readManifestLenient(manifestPath).services,
+              `/vault/${vaultName}`,
+            );
+            return match ? `http://127.0.0.1:${match.port}` : null;
+          };
+          return handleEraseUser(req, id, {
+            db: getDb(),
+            issuer: oauthDeps(req).issuer,
+            knownIssuers: oauthDeps(req).hubBoundOrigins(),
+            manifestPath,
+            configDir: dirname(manifestPath),
+            connectionsStorePath:
+              deps?.connectionsStorePath ?? join(dirname(manifestPath), "connections.json"),
+            agentOrigin,
+            resolveVaultOrigin,
+            resolveModuleOrigin: makeResolveModuleOrigin(manifestPath),
+            ...(deps?.deleteVaultRunCommand ? { runCommand: deps.deleteVaultRunCommand } : {}),
+          });
+        }
+      }
       if (pathname.startsWith("/api/users/")) {
         if (!getDb) return dbNotConfigured();
         const id = decodeURIComponent(pathname.slice("/api/users/".length));
@@ -4675,8 +4719,9 @@ export function hubFetch(
       }
       // The two bearer-only routes an app uses to manage who reaches a vault (account-keys.ts, vault-grants.ts) answer
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
-      // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin.
-      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
+      // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin. /account/delete is here
+      // for its bearer path; its cookie path gets no CORS headers (below) and checks same-origin and CSRF itself.
+      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4684,6 +4729,34 @@ export function hubFetch(
         for (const [k, v] of Object.entries(BEARER_ONLY_CORS)) h.set(k, v);
         return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
       };
+      // POST /account/delete — self-service person erasure on a multi-person box (T-751).
+      if (pathname === "/account/delete") {
+        if (!getDb) return dbNotConfigured();
+        const services = readManifestLenient(manifestPath).services;
+        const agentEntry = findServiceByShort(services, "agent");
+        const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+        const resolveVaultOrigin = (vaultName: string): string | null => {
+          const match = findVaultUpstream(
+            readManifestLenient(manifestPath).services,
+            `/vault/${vaultName}`,
+          );
+          return match ? `http://127.0.0.1:${match.port}` : null;
+        };
+        const res = await handleAccountDelete(req, {
+          db: getDb(),
+          issuer: oauthDeps(req).issuer,
+          knownIssuers: oauthDeps(req).hubBoundOrigins(),
+          manifestPath,
+          configDir: dirname(manifestPath),
+          connectionsStorePath:
+            deps?.connectionsStorePath ?? join(dirname(manifestPath), "connections.json"),
+          agentOrigin,
+          resolveVaultOrigin,
+          resolveModuleOrigin: makeResolveModuleOrigin(manifestPath),
+          ...(deps?.deleteVaultRunCommand ? { runCommand: deps.deleteVaultRunCommand } : {}),
+        });
+        return withBearerCors(res);
+      }
       // /account/push/* — a person's push devices and mutes (T-668 Phase 2.3, push-routes.ts).
       if (pathname.startsWith("/account/push/")) {
         if (!getDb) return dbNotConfigured();
