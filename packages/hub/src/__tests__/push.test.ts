@@ -512,10 +512,11 @@ describe("wire parity with @openparachute/push (the app's package opens and read
 
   test("a browser's frame fits shapeWebPush whatever the label: emoji count double there, control characters go", () => {
     const env = { v: 2 as const, kind: "notice" as const, subject: "s", to: "u", thread: "t", id: "i", ts: 1, from: { name: "x" }, title: "T" };
-    for (const label of ["🌱".repeat(40), "tab\there", "a".repeat(200)]) {
+    for (const label of ["🌱".repeat(40), "tab\there", "a".repeat(200), "👨‍👩‍👧".repeat(30)]) {
       const frame = frameFor("sender", label, "garden");
       expect(frame.length).toBeLessThanOrEqual(64);
       expect(frame).not.toMatch(/\p{Cc}/u);
+      expect(frame).not.toMatch(/\u200d…$/u); // never half a character before the ellipsis
       const p = payloadFor({ detail: "sender", visible_only: 1, platform: "web" }, env, label, "garden", "https://hub.test/");
       expect(p.ok).toBe(true);
     }
@@ -532,10 +533,10 @@ describe("wire parity with @openparachute/push (the app's package opens and read
       db.exec("PRAGMA foreign_keys = OFF");
       db.query("UPDATE users SET id = ? WHERE id = ?").run("not a token!", alice.id);
       db.query("UPDATE push_devices SET user_id = ? WHERE user_id = ?").run("not a token!", alice.id);
-      db.exec("PRAGMA foreign_keys = ON");
       const r = await deliverEvent({ db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl }, { kind: "notice", id: "n1", for: "not a token!", vault: "garden", title: "SECRET-TITLE", body: "SECRET-BODY", ts: TS_MS });
       expect(r).toMatchObject({ sent: 0, refused: 1 });
     } finally {
+      db.exec("PRAGMA foreign_keys = ON");
       console.warn = warn;
     }
     expect(svc.got).toHaveLength(0);

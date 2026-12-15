@@ -153,6 +153,8 @@ export function boxEnvelope(ev: PushEvent, label: string): Envelope {
   return env;
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 /**
  * A browser notification's title: `<source> · <vault>`, or only the app's name at detail `none` (as Cloud's). One line
  * of at most 64 UTF-16 units, as shapeWebPush checks it (an emoji counts two), cut on whole characters.
@@ -162,9 +164,9 @@ export function frameFor(detail: PushDevice["detail"], label: string, vault: str
   const s = (vault ? `${label} · ${vault}` : label).replace(/\p{Cc}+/gu, " ");
   if (s.length <= 64) return s;
   let out = "";
-  for (const ch of s) {
-    if (out.length + ch.length > 63) break;
-    out += ch;
+  for (const { segment } of graphemes.segment(s)) {
+    if (out.length + segment.length > 63) break;
+    out += segment;
   }
   return `${out}…`;
 }
@@ -308,6 +310,7 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
     if (r === "sent") out.sent++;
     else if (r === "refused") out.refused++;
     else if (r === "unreachable") out.unreachable++;
+    else out.passed++;
   }
   // A retry would repeat the push on every device that got it, so retry only when none did.
   out.retry = out.sent === 0 && out.unreachable > 0;
