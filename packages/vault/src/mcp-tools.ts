@@ -570,7 +570,7 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
     wrapReadTool(tools, name, async (orig, params) => {
       const p = (params ?? {}) as Record<string, any>;
       const c = change(p);
-      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
+      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName, store.db), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
       if (refusal) throw Object.assign(new Error(String(refusal.body.message)), refusal.body);
       return await orig(params);
     });

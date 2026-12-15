@@ -7,8 +7,8 @@
  * (by name, never a token or its id) and the vault settings it touches.
  *
  * This is the one guard. The box (packages/vault src/routes.ts, src/mcp-tools.ts) and Parachute Cloud call
- * `tagChangeGuard` with their own holder source: the box reads its hub's keys and vault.yaml
- * (src/tag-change-guard.ts `boxTagHolders`), Cloud its grants and settings. Both get the same answer, status and words:
+ * `tagChangeGuard` with their own holder source: the box reads its hub's keys, its vault's door
+ * grants and vault.yaml (src/tag-change-guard.ts `boxTagHolders`), Cloud its grants and settings. Both get the same answer, status and words:
  *
  * - no holder touched: null, go ahead;
  * - an admin caller without `force`: 409 `tag_in_use`, naming what is touched; with `force`: null;
