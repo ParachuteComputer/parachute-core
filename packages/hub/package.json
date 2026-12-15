@@ -13,6 +13,12 @@
     "parachute": "src/cli.ts"
   },
   "workspaces": ["packages/*"],
+  "imports": {
+    "#push": {
+      "types": "./src/vendor/push/types/index.d.ts",
+      "default": "./src/vendor/push/src/index.ts"
+    }
+  },
   "files": ["src", "web/ui/dist", "scripts/git-credential-parachute", "README.md", "LICENSE"],
   "repository": {
     "type": "git",

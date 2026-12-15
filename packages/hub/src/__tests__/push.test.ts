@@ -14,7 +14,10 @@ import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { signAccessToken } from "../jwt-sign.ts";
 import { mintOperatorToken } from "../operator-token.ts";
 import { b64urlDecode, b64urlEncode, generateP256, openWebPush, SEALED_PUSH_BYTES, verifyVapidJwt } from "../push-crypto.ts";
-import { deliverEvent, envelopeFor, sourceLabel, type PushEvent } from "../push-deliver.ts";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { open as openPush, SEALED_BYTES, shape } from "#push";
+import { deliverEvent, sourceLabel, type PushEvent } from "../push-deliver.ts";
 import { pushLoopbackKeyPath, vaultPushCredential, ensurePushLoopbackSecret } from "../push-loopback.ts";
 import { handleInternalPushDeliver, pushTestRateLimiter, routeAccountPush, type PushRoutesDeps } from "../push-routes.ts";
 import { isPublicAddress, resolvePushEndpoint } from "../push-ssrf.ts";
@@ -24,6 +27,19 @@ import { createUser, setUserVaults } from "../users.ts";
 
 const ISSUER = "https://hub.test";
 const DAY = 86_400_000;
+/** When the notification was written (ms, as the vault says); the push carries seconds. */
+const TS_MS = 1_765_000_000_123;
+const TS_S = 1_765_000_000;
+/** A push's subject: an opaque id, never the vault's name. */
+const SUBJECT = expect.stringMatching(/^[A-Za-z0-9_-]{22}$/);
+const PUSH_DETAIL_LEVELS = ["none", "sender", "preview"] as const;
+
+/** What `@openparachute/push` would send for this envelope at this detail: the exact JSON bytes to seal. */
+function canonical(env: unknown, detail: (typeof PUSH_DETAIL_LEVELS)[number]): Uint8Array {
+  const s = shape(env, { detail });
+  if (!s.ok) throw new Error(`not a v2 push: ${s.error}`);
+  return s.value.json;
+}
 
 let db: Database;
 let dir: string;
@@ -233,8 +249,17 @@ describe("/account/push routes", () => {
     }
     expect((await call(d, `/account/push/devices/${id}/test`, aliceShell, "POST")).status).toBe(429);
     expect(svc.got).toHaveLength(6);
-    const env = JSON.parse(new TextDecoder().decode(await openWebPush(svc.got[0]!.body, { ...dev.ua, authSecret: dev.authSecret })));
-    expect(env).toMatchObject({ v: 2, kind: "test", to: alice.id });
+    // the app's own package opens it, and it is the canonical v2 test push, byte for byte
+    const sealed = svc.got[0]!.body;
+    expect(sealed.length).toBe(SEALED_BYTES);
+    const plain = await openPush(sealed, { privateKey: dev.ua.privateKey, publicKey: dev.ua.publicKey, auth: dev.authSecret });
+    const env = JSON.parse(new TextDecoder().decode(plain));
+    expect(env).toEqual({
+      v: 2, kind: "test", subject: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), to: alice.id, thread: "test", id: expect.stringMatching(/^[A-Za-z0-9_-]{16}$/),
+      ts: expect.any(Number), from: { name: "Parachute" }, title: "Test notification", body: "Notifications from Parachute reach this device.",
+    });
+    expect(Math.abs(env.ts - Date.now() / 1000)).toBeLessThan(60); // seconds, as the phone reads it
+    expect(plain).toEqual(canonical(env, "preview"));
   });
 
   test("mutes: put, list, delete; a third-party app can read them but not change them", async () => {
@@ -272,7 +297,7 @@ describe("delivery: what each device gets and what each answer does", () => {
     return { alice, dev, id, vapid: b64urlDecode(key.vapid)! };
   }
   const notice = (person: string, over: Partial<PushEvent> = {}): PushEvent => ({
-    kind: "notice", id: "n1", for: person, vault: "garden", source: "key:reminders", title: "Water the plants", body: "The ferns on the porch.", priority: "high", ts: 1, ...over,
+    kind: "notice", id: "n1", for: person, vault: "garden", source: "key:reminders", title: "Water the plants", body: "The ferns on the porch.", priority: "high", ts: TS_MS, ...over,
   });
 
   test("preview: 1,638 bytes, valid VAPID for the endpoint's origin, the v2 envelope, the delivery headers; 2xx extends 60 days", async () => {
@@ -289,24 +314,25 @@ describe("delivery: what each device gets and what each answer does", () => {
     expect(k).toBe(b64urlEncode(vapid));
     expect(await verifyVapidJwt(t!, vapid)).toMatchObject({ aud: "https://push.example.test", sub: "mailto:owner@example.test" });
     const env = JSON.parse(new TextDecoder().decode(await openWebPush(sent.body, { ...dev.ua, authSecret: dev.authSecret })));
-    expect(env).toEqual({ v: 2, kind: "notice", id: "n1", to: alice.id, vault: "garden", source: "reminders", title: "Water the plants", body: "The ferns on the porch.", ts: 1 });
+    expect(env).toEqual({
+      v: 2, kind: "notice", subject: SUBJECT, to: alice.id, thread: "n1", id: "n1", ts: TS_S,
+      from: { name: "reminders", vault: "garden" }, title: "Water the plants", body: "The ferns on the porch.",
+    });
     const d = getDevice(db, id)!;
     expect(d.last_ok_at).not.toBeNull();
     expect(d.expires_at).toBeGreaterThanOrEqual(d.last_ok_at! + PUSH_DEVICE_TTL_MS);
   });
 
-  test("detail none sends no words of the notification; visible_only never gets a read", async () => {
-    const { alice, dev } = await registered({ detail: "none", visible_only: true });
+  test("detail none sends no words of the notification", async () => {
+    const { alice, dev } = await registered({ detail: "none", platform: "android" });
     const svc = pushService();
     const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
     await deliverEvent(dd, notice(alice.id, { title: "SECRET-TITLE", body: "SECRET-BODY" }));
     const plain = new TextDecoder().decode(await openWebPush(svc.got[0]!.body, { ...dev.ua, authSecret: dev.authSecret }));
     expect(plain).not.toContain("SECRET");
     expect(plain).not.toContain("reminders");
-    expect(JSON.parse(plain)).toEqual({ v: 2, kind: "notice", id: "n1", to: alice.id, vault: "garden", ts: 1 });
-    const read = await deliverEvent(dd, { kind: "read", id: "n1", for: alice.id, vault: "garden", ts: 2 });
-    expect(read).toMatchObject({ sent: 0, passed: 1 });
-    expect(svc.got).toHaveLength(1);
+    expect(plain).not.toContain("garden");
+    expect(JSON.parse(plain)).toEqual({ v: 2, kind: "notice", subject: SUBJECT, to: alice.id, thread: "n1", id: "n1", ts: TS_S });
   });
 
   test("404/410 delete the device; 429 quiets it (Retry-After honoured); 5xx counts a failure and asks for a retry", async () => {
@@ -367,16 +393,126 @@ describe("delivery: what each device gets and what each answer does", () => {
     expect(sourceLabel(db, null, alice.id)).toBe("An app");
   });
 
-  test("preview cuts a long title and body on character boundaries to fit one push", () => {
-    const env = envelopeFor(
-      { kind: "notice", id: "n", for: "u", vault: "v", title: "🌱".repeat(600), body: "é".repeat(5000), ts: 1 },
-      "preview",
-      "x",
-    );
-    const bytes = new TextEncoder().encode(JSON.stringify(env)).length;
-    expect(bytes).toBeLessThanOrEqual(1535);
-    expect(Array.from(env.body ?? "").length).toBeLessThanOrEqual(200);
-    expect(env.title).toMatch(/^(🌱)+$/u);
+  test("preview cuts a long title and body as the package does, and still fits one push", async () => {
+    const { alice, dev } = await registered({ platform: "android" });
+    const svc = pushService();
+    await deliverEvent({ db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl }, notice(alice.id, { title: "🌱".repeat(600), body: "é".repeat(5000) }));
+    const plain = await openPush(svc.got[0]!.body, { privateKey: dev.ua.privateKey, publicKey: dev.ua.publicKey, auth: dev.authSecret });
+    expect(plain.length).toBeLessThanOrEqual(1535);
+    const env = JSON.parse(new TextDecoder().decode(plain));
+    expect(env.title).toMatch(/^(🌱)+…$/u);
+    expect(Array.from(env.body).length).toBeLessThanOrEqual(200);
+  });
+});
+
+describe("wire parity with @openparachute/push (the app's package opens and reads every box push)", () => {
+  async function phone(over: Record<string, unknown> = {}) {
+    const alice = await createUser(db, "alice", "alice-passphrase-1");
+    const shell = await token(alice.id, "parachute-account");
+    const key = (await (await call(deps(), "/account/push/key", shell)).json()) as any;
+    const dev = await device();
+    const reg = { endpoint: `https://push.example.test/${crypto.randomUUID()}`, keys: dev.keys, key_id: key.key_id, platform: "android", label: "Phone", visible_only: 0, ...over };
+    const r = await call(deps(), "/account/push/devices", shell, "POST", reg);
+    expect(r.status).toBe(201);
+    const opened = async (sealed: Uint8Array) => {
+      expect(sealed.length).toBe(SEALED_BYTES);
+      return openPush(sealed, { privateKey: dev.ua.privateKey, publicKey: dev.ua.publicKey, auth: dev.authSecret });
+    };
+    return { alice, key, opened };
+  }
+  const long = { title: "Water the plants, the ferns and the 🌱 on the porch ".repeat(6), body: "Before noon, é and 🌱 alike. ".repeat(80) };
+
+  for (const detail of PUSH_DETAIL_LEVELS) {
+    test(`a notice at detail ${detail}: 1,638 bytes, the package opens it, and it is the package's own v2 bytes`, async () => {
+      const { alice, key, opened } = await phone({ detail });
+      const svc = pushService();
+      const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
+      const ev: PushEvent = { kind: "notice", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", target: "01JTARGET", group: "watering", priority: "normal", ts: TS_MS, ...long };
+      expect(await deliverEvent(dd, ev)).toMatchObject({ sent: 1 });
+      const plain = await opened(svc.got[0]!.body);
+      const env = JSON.parse(new TextDecoder().decode(plain));
+      // the head every detail carries: ids only, `to` is the account_id GET /account/push/key gave, ts in seconds
+      expect(env).toMatchObject({ v: 2, kind: "notice", subject: SUBJECT, to: key.account_id, thread: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), id: "01JNOTE", ts: TS_S, at: "01JTARGET" });
+      expect(Object.keys(env).filter((k) => !["v", "kind", "subject", "to", "thread", "id", "ts", "at", "from", "title", "body"].includes(k))).toEqual([]);
+      if (detail === "none") expect(env.from ?? env.title ?? env.body).toBeUndefined();
+      if (detail === "sender") {
+        expect(env.from).toEqual({ name: "reminders", vault: "garden" });
+        expect(env.body).toBeUndefined();
+      }
+      if (detail === "preview") expect(env.body).toBeDefined();
+      // what the package's shape() makes of the whole notification at this detail: the same bytes, cut the same way
+      const whole = { ...env, from: { name: "reminders", vault: "garden" }, title: long.title, body: long.body };
+      expect(new TextDecoder().decode(plain)).toBe(new TextDecoder().decode(canonical(whole, detail)));
+    });
+  }
+
+  test("a read: no words, the same subject and thread as its notice, so the phone clears it", async () => {
+    const { alice, opened } = await phone({ detail: "preview" });
+    const svc = pushService();
+    const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
+    for (const group of ["watering", null]) {
+      svc.got.length = 0;
+      await deliverEvent(dd, { kind: "notice", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", group, title: "T", body: "B", ts: TS_MS });
+      const r = await deliverEvent(dd, { kind: "read", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", group, ts: TS_MS + 5000 });
+      expect(r).toMatchObject({ sent: 1 });
+      const [n, rd] = await Promise.all(svc.got.map(async (g) => JSON.parse(new TextDecoder().decode(await opened(g.body)))));
+      expect(rd).toEqual({ v: 2, kind: "read", subject: n.subject, to: alice.id, thread: n.thread, id: "01JNOTE", ts: TS_S + 5 });
+      expect(new TextDecoder().decode(canonical(rd, "preview"))).toBe(JSON.stringify(rd));
+      if (!group) expect(n.thread).toBe("01JNOTE");
+    }
+  });
+
+  test("ids the package can't carry are hashed; another vault is another subject", async () => {
+    const { alice, opened } = await phone();
+    const svc = pushService();
+    setUserVaults(db, alice.id, ["garden", "kitchen"]);
+    const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
+    await deliverEvent(dd, { kind: "notice", id: "a note id with spaces/and slashes", for: alice.id, vault: "garden", target: "not an id!", ts: TS_MS });
+    await deliverEvent(dd, { kind: "notice", id: "n2", for: alice.id, vault: "kitchen", ts: TS_MS });
+    const [a, b] = await Promise.all(svc.got.map(async (g) => JSON.parse(new TextDecoder().decode(await opened(g.body)))));
+    expect(a.id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    expect(a.at).toBeUndefined();
+    expect(a.subject).not.toBe(b.subject);
+    expect(shape(a, { detail: "preview" }).ok).toBe(true);
+  });
+
+  test("a visible-only device (a browser) gets the declarative Web Push JSON a browser shows, and never a read", async () => {
+    const { alice, opened } = await phone({ platform: "web", visible_only: 1, detail: "sender" });
+    const svc = pushService();
+    const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl, navigate: "https://hub.test/" };
+    await deliverEvent(dd, { kind: "notice", id: "n1", for: alice.id, vault: "garden", source: "key:reminders", title: "Water the plants", body: "SECRET-BODY", ts: TS_MS });
+    const msg = JSON.parse(new TextDecoder().decode(await opened(svc.got[0]!.body)));
+    expect(msg).toEqual({ web_push: 8030, notification: { title: "reminders · garden", body: "Water the plants", navigate: "https://hub.test/", tag: expect.any(String) } });
+    expect(await deliverEvent(dd, { kind: "read", id: "n1", for: alice.id, vault: "garden", ts: TS_MS })).toMatchObject({ sent: 0, passed: 1 });
+    expect(svc.got).toHaveLength(1);
+  });
+
+  test("visible_only: true, false, 1, 0 or left out; anything else is refused", async () => {
+    const alice = await createUser(db, "alice", "alice-passphrase-1");
+    const shell = await token(alice.id, "parachute-account");
+    const key = (await (await call(deps(), "/account/push/key", shell)).json()) as any;
+    const cases: [unknown, number | null][] = [[true, 1], [false, 0], [1, 1], [0, 0], [undefined, 0], ["yes", null], [2, null], [null, null], ["1", null]];
+    let n = 0;
+    for (const [v, want] of cases) {
+      const dev = await device();
+      const reg: Record<string, unknown> = { endpoint: `https://push.example.test/v${n++}`, keys: dev.keys, key_id: key.key_id, platform: "android", label: "Phone" };
+      if (v !== undefined) reg.visible_only = v;
+      const r = await call(deps(), "/account/push/devices", shell, "POST", reg);
+      if (want === null) {
+        expect([v, r.status]).toEqual([v, 400]);
+        expect(((await r.json()) as any).field).toBe("visible_only");
+      } else {
+        expect([v, r.status]).toEqual([v, 201]);
+        expect([v, getDevice(db, ((await r.json()) as any).id)!.visible_only]).toEqual([v, want]);
+      }
+    }
+  });
+
+  test("the vendored package is the app's, byte for byte (VENDORED.md)", () => {
+    const base = join(import.meta.dir, "..", "vendor", "push");
+    const rows = [...readFileSync(join(base, "VENDORED.md"), "utf8").matchAll(/^\| ((?:src|types)\/[\w.]+) \| ([0-9a-f]{64}) \|$/gm)];
+    expect(rows.length).toBe(16);
+    for (const [, file, hash] of rows) expect([file, createHash("sha256").update(readFileSync(join(base, file!))).digest("hex")]).toEqual([file, hash]);
   });
 });
 
