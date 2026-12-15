@@ -109,7 +109,9 @@ export function sourceLabel(db: Database, source: string | null | undefined, per
 }
 
 const TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
-const AT = /^[A-Za-z0-9_-]{1,200}$/;
+/** A note's id (a ULID): the only target a push names in `at`. A target may also be a path or a title, which are
+ *  words, and `at` rides at every detail. */
+const NOTE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /** An opaque token (22 characters of base64url) from its parts: what a push names instead of words. */
 function hashToken(...parts: string[]): string {
@@ -143,7 +145,7 @@ export function boxEnvelope(ev: PushEvent, label: string): Envelope {
   const thread = ev.group ? hashToken("group", vault, ev.source ?? "", ev.group) : id;
   const env: Envelope = { v: 2, kind: ev.kind, subject: hashToken("parachute-core", "vault", vault), to: ev.for, thread, id, ts };
   if (ev.kind === "notice") {
-    if (ev.target && AT.test(ev.target)) env.at = ev.target;
+    if (ev.target && NOTE_ID.test(ev.target)) env.at = ev.target;
     env.from = ev.vault ? { name: label, vault: ev.vault } : { name: label };
     if (ev.title) env.title = ev.title;
     if (ev.body) env.body = ev.body;
@@ -164,8 +166,8 @@ export function frameFor(detail: PushDevice["detail"], label: string, vault: str
  * which shows every push it gets) the declarative Web Push JSON; null when nothing goes (a read to a browser) or it
  * isn't a push the package would send.
  */
-export function payloadFor(device: Pick<PushDevice, "detail" | "visible_only">, env: Envelope, label: string, vault: string | null, navigate: string): Uint8Array | null {
-  if (device.visible_only === 1) {
+export function payloadFor(device: Pick<PushDevice, "detail" | "visible_only" | "platform">, env: Envelope, label: string, vault: string | null, navigate: string): Uint8Array | null {
+  if (visibleOnly(device)) {
     const w = shapeWebPush(env, { detail: device.detail, frame: frameFor(device.detail, label, vault), navigate, visibleOnly: true });
     return w.ok && w.value ? w.value.json : null;
   }
@@ -183,12 +185,15 @@ export function pushNavigate(issuer: string | undefined): string {
   return "https://parachute.computer/";
 }
 
-/** An opaque Topic (RFC 8030 §5.4): a later push with the same topic replaces one not yet delivered. */
-export function pushTopic(ev: PushEvent): string {
-  return createHash("sha256")
-    .update(`${ev.for}\0${ev.vault ?? ""}\0${ev.group ?? ev.id}`)
-    .digest("base64url")
-    .slice(0, 32);
+/** A device that must show every push it gets: one that said so, and any browser (registered before web was forced). */
+export const visibleOnly = (d: Pick<PushDevice, "visible_only" | "platform">) => d.visible_only === 1 || d.platform === "web";
+
+/**
+ * An opaque Topic (RFC 8030 §5.4): a later push with the same topic replaces one not yet delivered. The envelope's
+ * own person, subject and thread, so the push service groups exactly what the phone groups.
+ */
+export function pushTopic(env: Pick<Envelope, "to" | "subject" | "thread">): string {
+  return createHash("sha256").update(`${env.to}\0${env.subject}\0${env.thread}`).digest("base64url").slice(0, 32);
 }
 
 function retryAfterMs(h: string | null, now: number): number {
@@ -213,9 +218,10 @@ export async function sendToDevice(deps: DeliverDeps, device: PushDevice, ev: Pu
     markDeviceFailed(deps.db, device.id);
     return pin.code === "endpoint_unresolvable" ? "unreachable" : "refused";
   }
-  const plaintext = payloadFor(device, boxEnvelope(ev, label), label, ev.vault, deps.navigate ?? pushNavigate(undefined));
+  const env = boxEnvelope(ev, label);
+  const plaintext = payloadFor(device, env, label, ev.vault, deps.navigate ?? pushNavigate(undefined));
   // Nothing for this device (a read to a browser), or an event the package won't shape: nothing goes.
-  if (!plaintext) return device.visible_only === 1 && ev.kind === "read" ? "skipped" : "refused";
+  if (!plaintext) return visibleOnly(device) && ev.kind === "read" ? "skipped" : "refused";
   const body = await sealWebPush(plaintext, { uaPublic: b64urlDecode(device.p256dh)!, authSecret: b64urlDecode(device.auth)! });
   const headers: Record<string, string> = {
     authorization: await vapidAuthorization(key, device.endpoint, deps.contact, now),
@@ -223,7 +229,7 @@ export async function sendToDevice(deps: DeliverDeps, device: PushDevice, ev: Pu
     "content-encoding": "aes128gcm",
     ttl: ev.kind === "notice" ? "86400" : "3600",
     urgency: ev.kind === "read" ? "low" : ev.kind === "test" ? "normal" : (ev.priority ?? "normal"),
-    topic: pushTopic(ev),
+    topic: pushTopic(env),
   };
   let res: Response;
   try {
@@ -274,7 +280,7 @@ export async function deliverEvent(deps: DeliverDeps, ev: PushEvent): Promise<De
   purgeExpiredDevices(deps.db, now);
   const devices = listDevices(deps.db, ev.for, now);
   if (devices.length === 0) return { ...out, skipped: "no_devices" };
-  const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && d.visible_only === 1)));
+  const due = devices.filter((d) => !((d.quiet_until ?? 0) > now || (ev.kind === "read" && visibleOnly(d))));
   out.passed = devices.length - due.length;
   // All at once: the hand-over answers within one push's timeout however many devices there are, well inside the
   // vault's wait, so the vault never gives up on a delivery the hub then finishes (which would repeat it).

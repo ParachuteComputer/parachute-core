@@ -427,13 +427,13 @@ describe("wire parity with @openparachute/push (the app's package opens and read
       const { alice, key, opened } = await phone({ detail });
       const svc = pushService();
       const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
-      const ev: PushEvent = { kind: "notice", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", target: "01JTARGET", group: "watering", priority: "normal", ts: TS_MS, ...long };
+      const ev: PushEvent = { kind: "notice", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", target: "01JTARGETXYZ0123456789ABCD", group: "watering", priority: "normal", ts: TS_MS, ...long };
       expect(await deliverEvent(dd, ev)).toMatchObject({ sent: 1 });
       const plain = await opened(svc.got[0]!.body);
       const env = JSON.parse(new TextDecoder().decode(plain));
       // the head every detail carries: ids only, `to` is the account_id GET /account/push/key gave, ts in seconds
       // (on a copy: bun's toMatchObject writes its matchers into what it checks)
-      expect({ ...env }).toMatchObject({ v: 2, kind: "notice", subject: SUBJECT, to: key.account_id, thread: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), id: "01JNOTE", ts: TS_S, at: "01JTARGET" });
+      expect({ ...env }).toMatchObject({ v: 2, kind: "notice", subject: SUBJECT, to: key.account_id, thread: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/), id: "01JNOTE", ts: TS_S, at: "01JTARGETXYZ0123456789ABCD" });
       expect(Object.keys(env).filter((k) => !["v", "kind", "subject", "to", "thread", "id", "ts", "at", "from", "title", "body"].includes(k))).toEqual([]);
       if (detail === "none") expect(env.from ?? env.title ?? env.body).toBeUndefined();
       if (detail === "sender") {
@@ -457,6 +457,8 @@ describe("wire parity with @openparachute/push (the app's package opens and read
       const r = await deliverEvent(dd, { kind: "read", id: "01JNOTE", for: alice.id, vault: "garden", source: "key:reminders", group, ts: TS_MS + 5000 });
       expect(r).toMatchObject({ sent: 1 });
       const [n, rd] = await Promise.all(svc.got.map(async (g) => JSON.parse(new TextDecoder().decode(await opened(g.body)))));
+      // the push service groups them as the phone does: a read replaces its notice if that hasn't gone out yet
+      expect(svc.got[1]!.headers.topic).toBe(svc.got[0]!.headers.topic);
       expect(rd).toEqual({ v: 2, kind: "read", subject: n.subject, to: alice.id, thread: n.thread, id: "01JNOTE", ts: TS_S + 5 });
       expect(new TextDecoder().decode(canonical(rd, "preview"))).toBe(JSON.stringify(rd));
       if (!group) expect(n.thread).toBe("01JNOTE");
@@ -470,10 +472,19 @@ describe("wire parity with @openparachute/push (the app's package opens and read
     const dd = { db, contact: "mailto:o@example.test", resolve, fetchImpl: svc.fetchImpl };
     await deliverEvent(dd, { kind: "notice", id: "a note id with spaces/and slashes", for: alice.id, vault: "garden", target: "not an id!", ts: TS_MS });
     await deliverEvent(dd, { kind: "notice", id: "n2", for: alice.id, vault: "kitchen", ts: TS_MS });
-    const [a, b] = await Promise.all(svc.got.map(async (g) => JSON.parse(new TextDecoder().decode(await opened(g.body)))));
+    // a target that is a path or a title is words: `at` rides at every detail, so it carries only a note's id
+    await deliverEvent(dd, { kind: "notice", id: "n3", for: alice.id, vault: "garden", target: "Biopsy-results", ts: TS_MS });
+    // two sources' groups of the same name are two threads, and two topics
+    await deliverEvent(dd, { kind: "notice", id: "n4", for: alice.id, vault: "garden", source: "key:a", group: "daily", ts: TS_MS });
+    await deliverEvent(dd, { kind: "notice", id: "n5", for: alice.id, vault: "garden", source: "key:b", group: "daily", ts: TS_MS });
+    const [a, b, c, d4, d5] = await Promise.all(svc.got.map(async (g) => JSON.parse(new TextDecoder().decode(await opened(g.body)))));
     expect(a.id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
     expect(a.at).toBeUndefined();
+    expect(c.at).toBeUndefined();
+    expect(JSON.stringify(c)).not.toContain("Biopsy");
     expect(a.subject).not.toBe(b.subject);
+    expect(d4.thread).not.toBe(d5.thread);
+    expect(svc.got[3]!.headers.topic).not.toBe(svc.got[4]!.headers.topic);
     expect(shape(a, { detail: "preview" }).ok).toBe(true);
   });
 
@@ -493,6 +504,13 @@ describe("wire parity with @openparachute/push (the app's package opens and read
     const shell = await token(alice.id, "parachute-account");
     const key = (await (await call(deps(), "/account/push/key", shell)).json()) as any;
     const cases: [unknown, number | null][] = [[true, 1], [false, 0], [1, 1], [0, 0], [undefined, 0], ["yes", null], [2, null], [null, null], ["1", null]];
+    // a browser shows every push it gets: registered as web, it is visible-only whatever it says
+    {
+      const dev = await device();
+      const r = await call(deps(), "/account/push/devices", shell, "POST", { endpoint: "https://push.example.test/web", keys: dev.keys, key_id: key.key_id, platform: "web", label: "Browser", visible_only: 0 });
+      expect(r.status).toBe(201);
+      expect(getDevice(db, ((await r.json()) as any).id)!.visible_only).toBe(1);
+    }
     let n = 0;
     for (const [v, want] of cases) {
       const dev = await device();
