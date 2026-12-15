@@ -18,6 +18,12 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 - RFC 8291 sealer + VAPID ES256 on Web Crypto (push-crypto.ts); resolve-and-pin SSRF guard with
   `PARACHUTE_TRUSTED_PUSH_HOSTS` (push-ssrf.ts); per-answer device upkeep (push-deliver.ts).
 - hub.db: `push_devices`, `push_mutes`, `push_signing_keys` via `ensurePush` (additive; schema stays 24).
+- Pushes are the app's v2 envelope (`{v, kind, subject, to, thread, id, ts (seconds), at?, from: {name, vault},
+  title?, body?}`), cut per device by `@openparachute/push` `shape()` (vendored at `src/vendor/push`, imported as
+  `#push`); a visible-only device (any `web` one) gets `shapeWebPush()` JSON. `at` carries only a note id. The Topic
+  is the envelope's person, subject and thread. `POST /account/push/devices` takes `visible_only` as
+  `true`/`false`/`1`/`0` (else 400), forces it for `web`, takes `detail: null` as `preview`, and refuses control
+  characters in `label` (T-668 parity with the app and Cloud).
 
 ### Fixed (T-700 round 3)
 - `POST /account/vaults/<v>/token` with `scoped_tags` in the body: `400 scoped_tags_unsupported` (was a whole-vault

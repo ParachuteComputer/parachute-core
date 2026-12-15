@@ -9,6 +9,8 @@
  *   POST   /account/push/devices/:id/test    send a real test push (shell only; 6 an hour per person)
  *   GET    /account/push/mutes               the caller's mutes
  *   PUT    /account/push/mutes               { vault, source? } mute a vault ('' or no source) or one source in it
+ *                                            (source: the label the hub gives the key, push-deliver.ts sourceLabel, uncut;
+ *                                            a push shows it cut to 64 characters)
  *   DELETE /account/push/mutes               { vault, source? } unmute
  *   POST   /internal/push/deliver            a vault on this box hands over a notification event (loopback only)
  *

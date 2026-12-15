@@ -33,6 +33,8 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 - `push-outbox.ts`: `notification_outbox` made on first use inside the record's write (never by `initSchema`), drained
   to the hub's `/internal/push/deliver` on each write and every 30 s, retried at 1 m / 5 m / 30 m / 2 h, dropped after
   the fifth failure or 24 h past due; expired notifications purged hourly on a running server.
+- A read event carries its notice's `source` (with `group`), so the hub puts it on the notice's thread and the phone
+  clears that notification.
 
 ### Added / Changed (T-709: writer names over MCP, `manage-types` says vault-wide, the host's own page first; no schema change)
 - **Who wrote, in words, over MCP:** `query-records` (and `query-notes`) names a record's writers beside their keys:
