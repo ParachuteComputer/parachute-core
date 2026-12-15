@@ -3,14 +3,14 @@
 // Proves over HTTP only:
 //   - GET /.well-known/parachute-account advertises capabilities.account_delete: true
 //   - Sole admin calling POST /account/delete is refused with "this is the box's only admin; remove the box instead"
-//   - User with a solely-owned vault (with a real attachment file on disk), a shared vault with a second user,
-//     a session, a named token/key, a push mute, a connected OAuth client, and a linked Nostr pubkey (attribution proof):
+//   - User who made a vault by invite (with a real attachment file on disk), a shared vault with a second user, a
+//     vault an admin made and lent them (only member, role write), a session, a named token/key, a push mute, a connected OAuth client, and a linked Nostr pubkey (attribution proof):
 //     - POST /api/users/:id/erase { dry_run: true } reports the full plan and deletes nothing
 //     - POST /api/users/:id/erase without {"confirm": "<username>"} is refused (400 confirm_mismatch), deleting nothing
 //     - POST /api/users/:id/erase { confirm: "<username>" } erases the user + solely-owned vault, returns a verified all-zero receipt,
-//       leaves the shared vault and second user completely intact
-//   - POST /account/delete (self-erase) with { keep_attribution: true, confirm: "<username>" } erases the user + their solely-owned vault
-//     while preserving attribution_proofs
+//       leaves the shared vault, the lent vault and the second user completely intact
+//   - POST /account/delete (self-erase) with { keep_attribution: true, confirm: "<username>" } erases the user + the
+//     vault they made by invite while preserving attribution_proofs; a vault an admin made and lent them stays
 import { describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { accountToken, door, enc, rest, runId, safeFetch } from "./_door.ts";
@@ -152,6 +152,51 @@ async function linkPubkey(
   return pubkey;
 }
 
+/**
+ * A person joins through an invite that makes their vault: the vault is theirs (the box records who made it), the
+ * way a person gets a vault of their own without an admin's credential. Returns the redeemed account's session.
+ */
+async function redeemProvisioningInvite(
+  adminHeaders: Record<string, string>,
+  vaultName: string,
+  username: string,
+  password: string,
+): Promise<{ cookie: string; csrf: string }> {
+  const inv = await safeFetch(`${d.issuer}/api/invites`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ vault_name: vaultName, provision_vault: true }),
+  });
+  expect(inv.status, await inv.clone().text()).toBe(201);
+  const setupPath = new URL(((await inv.json()) as { url: string }).url).pathname;
+  const form = await safeFetch(`${d.issuer}${setupPath}`);
+  const html = await form.text();
+  const csrf =
+    setCookie(form, "parachute_hub_csrf") ?? html.match(/name="__csrf"\s+value="([^"]+)"/)?.[1] ?? "";
+  const post = await safeFetch(`${d.issuer}${setupPath}`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: d.issuer,
+      cookie: `parachute_hub_csrf=${csrf}`,
+    },
+    body: new URLSearchParams({ __csrf: csrf, username, password, password_confirm: password }),
+  });
+  expect(post.status, (await post.clone().text()).slice(0, 300)).toBe(302);
+  return loginUser(username, password, password);
+}
+
+/** The account's id, from the admin's user list. */
+async function userIdOf(adminHeaders: Record<string, string>, username: string): Promise<string> {
+  const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
+  const id = ((await res.json()) as { users: { id: string; username: string }[] }).users.find(
+    (u) => u.username === username,
+  )?.id;
+  if (!id) throw new Error(`no account named ${username}`);
+  return id;
+}
+
 describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
   test("capabilities advertises account_delete and sole admin is refused on POST /account/delete", async () => {
     const descRes = await safeFetch(`${d.issuer}/.well-known/parachute-account`);
@@ -174,6 +219,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
     const tag = runId("er").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const soleVault = `sole-${tag}`;
     const sharedVault = `shared-${tag}`;
+    const lentVault = `lent-${tag}`;
     const aliceName = `alice_${tag}`;
     const bobName = `bob_${tag}`;
     const adminTok = await accountToken();
@@ -186,8 +232,8 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
     let bobId: string | undefined;
 
     try {
-      // 1. Provision two vaults through the account door.
-      for (const v of [soleVault, sharedVault]) {
+      // 1. The admin makes two vaults through the account door: they are the admin's.
+      for (const v of [sharedVault, lentVault]) {
         const made = await safeFetch(`${d.issuer}/account/vaults`, {
           method: "POST",
           headers: adminHeaders,
@@ -195,6 +241,19 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         });
         expect(made.status, await made.clone().text()).toBe(201);
       }
+
+      // 2. Alice joins by an invite that makes soleVault: that vault is hers. The admin then adds her to sharedVault
+      //    (bob is in it too) and lends her lentVault (she is its only member, but the admin made it).
+      const alicePw = "alice-final-pass-5678";
+      const bobTempPw = "bob-temp-pass-1234";
+      const aliceSession = await redeemProvisioningInvite(adminHeaders, soleVault, aliceName, alicePw);
+      aliceId = await userIdOf(adminHeaders, aliceName);
+      const lend = await safeFetch(`${d.issuer}/api/users/${enc(aliceId)}/vaults`, {
+        method: "PATCH",
+        headers: adminHeaders,
+        body: JSON.stringify({ assigned_vaults: [soleVault, sharedVault, lentVault] }),
+      });
+      expect(lend.status, await lend.clone().text()).toBe(200);
 
       // Write a record + real attachment file on disk in soleVault, and a record in sharedVault.
       const soleRec = await rest("write", soleVault).post("/records", {
@@ -213,22 +272,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       });
       expect(sharedRec.status).toBe(201);
 
-      // 2. Create alice (soleVault + sharedVault) and bob (sharedVault).
-      const aliceTempPw = "alice-temp-pass-1234";
-      const alicePw = "alice-final-pass-5678";
-      const bobTempPw = "bob-temp-pass-1234";
-      const mkAlice = await safeFetch(`${d.issuer}/api/users`, {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
-          username: aliceName,
-          password: aliceTempPw,
-          assigned_vaults: [soleVault, sharedVault],
-        }),
-      });
-      expect(mkAlice.status, await mkAlice.clone().text()).toBe(201);
-      aliceId = ((await mkAlice.json()) as { user: { id: string } }).user.id;
-
+      // Bob shares sharedVault.
       const mkBob = await safeFetch(`${d.issuer}/api/users`, {
         method: "POST",
         headers: adminHeaders,
@@ -242,7 +286,6 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       bobId = ((await mkBob.json()) as { user: { id: string } }).user.id;
 
       // 3. Populate alice's artifacts: session, minted token/key, push mute, OAuth client + grant, linked pubkey + attribution proof.
-      const aliceSession = await loginUser(aliceName, aliceTempPw, alicePw);
 
       // Mint a personal token (creates tokens + keys rows).
       const mintRes = await safeFetch(`${d.issuer}/api/account/tokens`, {
@@ -296,7 +339,11 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       expect(plan.vaults_to_erase.map((v) => v.name)).toEqual([soleVault]);
       expect(plan.vaults_to_erase[0]!.exists_on_disk).toBe(true);
       expect(plan.vaults_to_erase[0]!.size_bytes).toBeGreaterThan(0);
-      expect(plan.shared_vaults_kept).toMatchObject([{ name: sharedVault, other_members: 1 }]);
+      // Kept: the shared vault, and the vault the admin lent her (she is its only member, but she didn't make it).
+      expect(plan.shared_vaults_kept).toMatchObject([
+        { name: lentVault, other_members: 0, kept_because: "owned_by_other" },
+        { name: sharedVault, other_members: 1, kept_because: "shared" },
+      ]);
       expect(plan.counts.sessions).toBeGreaterThanOrEqual(1);
       expect(plan.counts.tokens).toBeGreaterThanOrEqual(1);
       expect(plan.counts.push_mutes).toBeGreaterThanOrEqual(1);
@@ -361,6 +408,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       );
       expect(listedNames).not.toContain(soleVault);
       expect(listedNames).toContain(sharedVault);
+      expect(listedNames).toContain(lentVault);
 
       const sharedCheck = await rest("read", sharedVault).get("/records?limit=10");
       expect(sharedCheck.status).toBe(200);
@@ -387,7 +435,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         }).catch(() => {});
       }
       // Belt-and-suspenders vault cleanup if user creation failed partway.
-      for (const v of [soleVault, sharedVault]) {
+      for (const v of [soleVault, sharedVault, lentVault]) {
         await safeFetch(`${d.issuer}/account/vaults/${enc(v)}`, {
           method: "DELETE",
           headers: adminHeaders,
@@ -400,6 +448,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
   test("POST /account/delete self-erase with keep_attribution preserves attribution proofs", async () => {
     const tag = runId("ka").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const carolVault = `carol-${tag}`;
+    const lentVault = `lentc-${tag}`;
     const carolName = `carol_${tag}`;
     const adminTok = await accountToken();
     const adminHeaders = {
@@ -409,28 +458,24 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
 
     let carolId: string | undefined;
     try {
+      // Carol joins by an invite that makes carolVault: hers, so her own delete takes it with her. The admin also lends
+      // her a vault the admin made; that one stays.
+      const finalPw = "carol-final-pass-5678";
       const made = await safeFetch(`${d.issuer}/account/vaults`, {
         method: "POST",
         headers: adminHeaders,
-        body: JSON.stringify({ name: carolVault }),
+        body: JSON.stringify({ name: lentVault }),
       });
       expect(made.status, await made.clone().text()).toBe(201);
-
-      const tempPw = "carol-temp-pass-1234";
-      const finalPw = "carol-final-pass-5678";
-      const mkCarol = await safeFetch(`${d.issuer}/api/users`, {
-        method: "POST",
+      const carolSession = await redeemProvisioningInvite(adminHeaders, carolVault, carolName, finalPw);
+      carolId = await userIdOf(adminHeaders, carolName);
+      const lend = await safeFetch(`${d.issuer}/api/users/${enc(carolId)}/vaults`, {
+        method: "PATCH",
         headers: adminHeaders,
-        body: JSON.stringify({
-          username: carolName,
-          password: tempPw,
-          assigned_vaults: [carolVault],
-        }),
+        body: JSON.stringify({ assigned_vaults: [carolVault, lentVault] }),
       });
-      expect(mkCarol.status, await mkCarol.clone().text()).toBe(201);
-      carolId = ((await mkCarol.json()) as { user: { id: string } }).user.id;
+      expect(lend.status, await lend.clone().text()).toBe(200);
 
-      const carolSession = await loginUser(carolName, tempPw, finalPw);
       await linkPubkey(carolSession, finalPw);
 
       const delRes = await safeFetch(`${d.issuer}/account/delete`, {
@@ -461,6 +506,8 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       expect(receipt.remaining_counts.sessions).toBe(0);
       expect(receipt.remaining_counts.user_pubkeys).toBe(0);
       expect(receipt.vaults_erased).toMatchObject([{ name: carolVault, dir_gone: true }]);
+      // The vault the admin made and lent her is still there.
+      expect((await rest("read", lentVault).get("/records?limit=1")).status).toBe(200);
       carolId = undefined;
     } finally {
       if (carolId) {
@@ -470,11 +517,13 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
           body: JSON.stringify({ confirm: carolName }),
         }).catch(() => {});
       }
-      await safeFetch(`${d.issuer}/account/vaults/${enc(carolVault)}`, {
-        method: "DELETE",
-        headers: adminHeaders,
-        body: JSON.stringify({ confirm: carolVault }),
-      }).catch(() => {});
+      for (const v of [carolVault, lentVault]) {
+        await safeFetch(`${d.issuer}/account/vaults/${enc(v)}`, {
+          method: "DELETE",
+          headers: adminHeaders,
+          body: JSON.stringify({ confirm: v }),
+        }).catch(() => {});
+      }
     }
   });
 });

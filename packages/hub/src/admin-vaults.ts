@@ -83,6 +83,7 @@ import { renameInvitesForVault, revokeInvitesForVault } from "./invites.ts";
 import { removeShareInvitesForVault, renameShareInvitesForVault } from "./share-invites.ts";
 import { removeWordsForVault, renameWordsForVault } from "./vault-words.ts";
 import { removeMutesForVault } from "./push-store.ts";
+import { recordVaultOwner, removeVaultOwner, renameVaultOwner } from "./vault-owners.ts";
 import { inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
@@ -465,6 +466,8 @@ export async function provisionVault(
     bare?: boolean;
     /** Optional vault description passed through to `parachute-vault create --description` (T-573). */
     description?: string;
+    /** The person a freshly created vault is made by or for: recorded in `vault_owners` (T-751). */
+    ownerUserId?: string;
   },
 ): Promise<ProvisionVaultResult> {
   const manifestPath = deps.manifestPath ?? SERVICES_MANIFEST_PATH;
@@ -535,6 +538,10 @@ export async function provisionVault(
       message: `vault "${name}" was provisioned but is not in services.json — manual recovery required`,
     };
   }
+  // Only a fresh create records an owner: an existing vault (the idempotent branch above) keeps what it had.
+  // A create with no person behind it starts unowned, even over a row left by a same-name vault removed outside the hub.
+  if (deps.ownerUserId) recordVaultOwner(deps.db, name, deps.ownerUserId, deps.now?.() ?? new Date());
+  else removeVaultOwner(deps.db, name);
   return {
     ok: true,
     created: true,
@@ -572,6 +579,8 @@ export async function handleCreateVault(req: Request, deps: CreateVaultDeps): Pr
     issuer: deps.issuer,
     manifestPath,
     runCommand,
+    // The admin who made it owns it; a token with no person behind it (an operator mint) leaves it unowned.
+    ...(getUserById(deps.db, auth.sub) ? { ownerUserId: auth.sub } : {}),
   });
   if (!provisioned.ok) {
     // parseBody already enforced the name regex/reserved gate, so a
@@ -983,6 +992,8 @@ export async function deleteVaultWithCascade(
   // --- 4d. Push mutes naming the deleted vault (T-751). ----------------------
   // A re-created same-name vault must not inherit stale mutes from a deleted vault.
   summary.push_mutes_removed = removeMutesForVault(deps.db, name);
+  // Who made it: a vault made again under this name starts unowned (T-751).
+  removeVaultOwner(deps.db, name);
 
   // --- 5. Connections teardown (+ legacy channel scan, report-only). --------
   // Runs BEFORE the CLI remove so the vault daemon is still alive to accept
@@ -1290,6 +1301,7 @@ export async function handleRenameVault(
           tokens_revoked: tokens.revoked,
           tokens_revoked_count: tokens.revoked.length,
         };
+        renameVaultOwner(deps.db, oldName, newName);
         for (const row of deps.db
           .query<{ code: string; scopes: string }, []>(
             "SELECT code, scopes FROM auth_codes WHERE used_at IS NULL",

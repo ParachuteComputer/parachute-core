@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { removeVaultOwnersForUser } from "./vault-owners.ts";
 import { randomUUID } from "node:crypto";
 /**
  * User accounts for the hub. Single-user-mode by default — `createUser`
@@ -1136,6 +1137,8 @@ export function deleteUser(db: Database, userId: string, opts: DeleteUserOpts = 
       // 5. Drop push devices and mutes.
       db.prepare("DELETE FROM push_devices WHERE user_id = ?").run(userId);
       db.prepare("DELETE FROM push_mutes WHERE user_id = ?").run(userId);
+      // Vaults they made: forgotten, so a kept vault is unowned now (T-751).
+      removeVaultOwnersForUser(db, userId);
 
       // 6. Drop pubkey links, challenges, and (by default) attribution proofs.
       db.prepare("DELETE FROM user_pubkeys WHERE user_id = ?").run(userId);

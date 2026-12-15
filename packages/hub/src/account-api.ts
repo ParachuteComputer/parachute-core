@@ -43,6 +43,7 @@ import type { Database } from "bun:sqlite";
 // See RELEASING.md → "Releasing door-contract".
 import {
   type AccountBootstrap,
+  type AccountCapabilities,
   type ParachuteAccountDescriptor,
   validateVaultScopes,
 } from "@openparachute/door-contract";
@@ -364,7 +365,10 @@ export function handleAccountCapabilities(
   const issuer = deps.issuer.replace(/\/$/, "");
   const now = deps.now ? deps.now() : new Date();
   const signupPath = activePublicSignupPath(deps.db, now);
-  const descriptor: ParachuteAccountDescriptor & {
+  const descriptor: Omit<ParachuteAccountDescriptor, "capabilities"> & {
+    // HUB EXTRA — additive, not part of the door-contract pin (`checkAccountDescriptor` tolerates extra
+    // capabilities): `account_delete` says `POST /account/delete` erases the caller's own account (T-751).
+    capabilities: AccountCapabilities & { account_delete: boolean };
     features: {
       modules: boolean;
       expose: boolean;
@@ -578,6 +582,7 @@ export async function handleAccountCreateVault(
     db: deps.db,
     issuer: deps.issuer,
     manifestPath,
+    ...(getUserById(deps.db, auth.sub) ? { ownerUserId: auth.sub } : {}),
     ...(parsed.bare ? { bare: true } : {}),
     ...(deps.runCommand ? { runCommand: deps.runCommand } : {}),
   });

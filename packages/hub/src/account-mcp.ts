@@ -392,6 +392,7 @@ const createVaultTool: AccountMcpTool = {
       db: ctx.db,
       issuer: ctx.issuer,
       manifestPath: ctx.manifestPath,
+      ...(getUserById(ctx.db, ctx.principal.userId) ? { ownerUserId: ctx.principal.userId } : {}),
       ...(description !== undefined ? { description } : {}),
       ...(ctx.runCommand ? { runCommand: ctx.runCommand } : {}),
     });

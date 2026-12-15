@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { getVaultOwner } from "../vault-owners.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -614,7 +615,10 @@ describe("handleAccountCreateVault", () => {
   test("account:self:write can create a vault", async () => {
     const h = makeHarness(["default"]);
     try {
-      const token = await bearer(h, [ACCOUNT_WRITE_SCOPE]);
+      const maker = await createUser(h.db, "maker", "maker-password-1234", {
+        passwordChanged: true,
+      });
+      const token = await bearer(h, [ACCOUNT_WRITE_SCOPE], maker.id);
       const runCommand = async (_cmd: readonly string[]): Promise<RunResult> => {
         upsertService(
           {
@@ -633,6 +637,9 @@ describe("handleAccountCreateVault", () => {
         deps(h, { runCommand }),
       );
       expect(res.status).toBe(201);
+      // The person who made it owns it (T-751); a vault that was already there has no owner record.
+      expect(getVaultOwner(h.db, "work")).toBe(maker.id);
+      expect(getVaultOwner(h.db, "default")).toBeNull();
     } finally {
       h.cleanup();
     }

@@ -1,3 +1,36 @@
+import type { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handleAccountCapabilities, handleAccountDelete } from "../account-api.ts";
+import { HOST_ADMIN_SCOPE } from "../admin-vaults.ts";
+import { handleEraseUser } from "../api-users.ts";
+import { upsertChannelVault } from "../channel-vaults.ts";
+import { registerClient } from "../clients.ts";
+import { auth } from "../commands/auth.ts";
+import { CSRF_COOKIE_NAME } from "../csrf.ts";
+import {
+  EraseAmbiguousTargetError,
+  EraseGuardError,
+  EraseInvalidVaultError,
+  buildErasePlan,
+  eraseUser,
+  findErasureMarker,
+  formatErasePlan,
+  verifyUserErased,
+} from "../erase-user.ts";
+import { recordGrant } from "../grants.ts";
+import { HUB_SCHEMA_VERSION, hubDbPath, openHubDb } from "../hub-db.ts";
+import { issueInvite } from "../invites.ts";
+import { recordTokenMint, signAccessToken, validateAccessToken } from "../jwt-sign.ts";
+import { b64urlEncode, generateP256 } from "../push-crypto.ts";
+import { currentPushKey, listMutes, registerDevice, setMute } from "../push-store.ts";
+import { writeManifest } from "../services-manifest.ts";
+import { SESSION_COOKIE_NAME, createSession } from "../sessions.ts";
+import { rotateSigningKey } from "../signing-keys.ts";
+import { createUser, deleteUser, getUserById, setHubRoleAdmin, setUserVaults } from "../users.ts";
+import { setVaultCap } from "../vault-caps.ts";
 /**
  * Tests for T-751 Step 6 (Box parity): resumable, verified person erasure.
  *
@@ -25,38 +58,7 @@
  *   - Verification leak detection (`verifyUserErased`) catches leftover rows and
  *     leftover vault directories on disk
  */
-import type { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { handleAccountCapabilities, handleAccountDelete } from "../account-api.ts";
-import { HOST_ADMIN_SCOPE } from "../admin-vaults.ts";
-import { handleEraseUser } from "../api-users.ts";
-import { upsertChannelVault } from "../channel-vaults.ts";
-import { registerClient } from "../clients.ts";
-import { auth } from "../commands/auth.ts";
-import { CSRF_COOKIE_NAME } from "../csrf.ts";
-import {
-  EraseAmbiguousTargetError,
-  EraseGuardError,
-  EraseInvalidVaultError,
-  buildErasePlan,
-  eraseUser,
-  findErasureMarker,
-  verifyUserErased,
-} from "../erase-user.ts";
-import { recordGrant } from "../grants.ts";
-import { HUB_SCHEMA_VERSION, hubDbPath, openHubDb } from "../hub-db.ts";
-import { issueInvite } from "../invites.ts";
-import { recordTokenMint, signAccessToken, validateAccessToken } from "../jwt-sign.ts";
-import { b64urlEncode, generateP256 } from "../push-crypto.ts";
-import { currentPushKey, listMutes, registerDevice, setMute } from "../push-store.ts";
-import { writeManifest } from "../services-manifest.ts";
-import { SESSION_COOKIE_NAME, createSession } from "../sessions.ts";
-import { rotateSigningKey } from "../signing-keys.ts";
-import { createUser, deleteUser, getUserById, setHubRoleAdmin, setUserVaults } from "../users.ts";
-import { setVaultCap } from "../vault-caps.ts";
+import { getVaultOwner, recordVaultOwner } from "../vault-owners.ts";
 
 const ISSUER = "https://hub.example.test";
 const dirs: string[] = [];
@@ -175,6 +177,9 @@ async function seedFullUserArtifacts(f: Fixture) {
     email: "bob@example.test",
     assignedVaults: ["team-shared"],
   });
+  // Alice made both her vaults (vault_owners); she shares team-shared with bob.
+  recordVaultOwner(db, "alice-personal", alice.id);
+  recordVaultOwner(db, "team-shared", alice.id);
 
   // Session
   createSession(db, { userId: alice.id });
@@ -376,7 +381,7 @@ describe("T-751 Step 6: box person erasure", () => {
       expect(plan.vaults_to_erase[0]!.size_bytes).toBeGreaterThan(2048);
 
       expect(plan.shared_vaults_kept).toEqual([
-        { name: "team-shared", other_members: 1, role: "write" },
+        { name: "team-shared", other_members: 1, role: "write", kept_because: "shared" },
       ]);
       expect(plan.counts.sessions).toBe(1);
       expect(plan.counts.tokens).toBe(2);
@@ -393,6 +398,7 @@ describe("T-751 Step 6: box person erasure", () => {
       expect(plan.counts.push_devices).toBe(1);
       expect(plan.counts.push_mutes).toBe(2);
       expect(plan.counts.attribution_proofs).toBe(1);
+      expect(plan.counts.vault_owners).toBe(2);
       expect(plan.shared_vault_content_note).toMatch(/other people's vaults/i);
       expect(plan.external_locations_note.join("\n")).toContain("ASSETS_DIR");
       expect(plan.backups?.snapshots).toEqual(["2026-12-10T03-00-00.000Z"]);
@@ -429,6 +435,9 @@ describe("T-751 Step 6: box person erasure", () => {
       for (const [table, count] of Object.entries(receipt.remaining_counts)) {
         expect({ table, count }).toEqual({ table, count: 0 });
       }
+      // vault_owners is counted, and the shared vault she made stays, now unowned.
+      expect(receipt.remaining_counts.vault_owners).toBe(0);
+      expect(getVaultOwner(f.db, "team-shared")).toBeNull();
 
       // Solely-owned vault is gone from disk and manifest; its push_mutes (including bob's) are gone.
       expect(receipt.vaults_erased).toHaveLength(1);
@@ -654,13 +663,12 @@ describe("T-751 Step 6: box person erasure", () => {
     }
   });
 
-  test("a vault whose only member isn't its owner (role read) is kept, membership removed", async () => {
+  test("an unowned vault (no vault_owners row) is never erased on its own; an admin's --also-vault still can", async () => {
     const f = makeFixture();
     try {
       const { alice } = await seedFullUserArtifacts(f);
-      f.db
-        .prepare("UPDATE user_vaults SET role = 'read' WHERE user_id = ? AND vault_name = ?")
-        .run(alice.id, "alice-personal");
+      // Made before owners were recorded: alice is its only member, with the owning role, but nothing says she made it.
+      f.db.prepare("DELETE FROM vault_owners WHERE vault_name = 'alice-personal'").run();
       const deps = {
         db: f.db,
         issuer: ISSUER,
@@ -675,13 +683,124 @@ describe("T-751 Step 6: box person erasure", () => {
       expect(plan.shared_vaults_kept).toContainEqual({
         name: "alice-personal",
         other_members: 0,
-        role: "read",
+        role: "write",
+        kept_because: "unowned",
       });
-      const receipt = await eraseUser(alice.id, deps);
-      expect(receipt.verified).toBe(true);
+      expect(formatErasePlan(plan)).toContain("alice-personal (unowned");
+
+      // The person erasing themselves: kept, and naming it is refused (it isn't theirs).
+      const bearer = (
+        await signAccessToken(f.db, {
+          sub: alice.id,
+          scopes: ["account:self:admin"],
+          audience: "account",
+          clientId: "parachute-account",
+          issuer: ISSUER,
+        })
+      ).token;
+      const del = (body: Record<string, unknown>) =>
+        handleAccountDelete(
+          new Request(`${ISSUER}/account/delete`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          { ...deps, knownIssuers: [ISSUER] },
+        );
+      expect((await del({ confirm: "alice", also_vaults: ["alice-personal"] })).status).toBe(403);
+      const res = await del({ confirm: "alice" });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { verified: boolean }).verified).toBe(true);
       expect(existsSync(join(f.homeDir, "vault", "data", "alice-personal"))).toBe(true);
+      expect(f.vaultNames.has("alice-personal")).toBe(true);
     } finally {
       f.db.close();
+    }
+  });
+
+  test("an admin chooses an unowned vault deliberately with --also-vault", async () => {
+    const f = makeFixture();
+    try {
+      const { alice } = await seedFullUserArtifacts(f);
+      f.db.prepare("DELETE FROM vault_owners WHERE vault_name = 'alice-personal'").run();
+      const receipt = await eraseUser(
+        alice.id,
+        {
+          db: f.db,
+          issuer: ISSUER,
+          configDir: f.homeDir,
+          manifestPath: f.manifestPath,
+          connectionsStorePath: f.connectionsPath,
+          backupDir: f.backupDir,
+          runCommand: f.runCommand,
+        },
+        { alsoVaults: ["alice-personal"] },
+      );
+      expect(receipt.verified).toBe(true);
+      expect(receipt.vaults_erased.map((v) => v.name)).toEqual(["alice-personal"]);
+      expect(existsSync(join(f.homeDir, "vault", "data", "alice-personal"))).toBe(false);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("an admin-made vault lent to the person (role write, only member) is kept, on erase and on self-delete", async () => {
+    for (const via of ["erase", "account_delete"] as const) {
+      const f = makeFixture();
+      try {
+        const { admin, alice } = await seedFullUserArtifacts(f);
+        seedVaultOnDisk(f, "family", "c".repeat(512));
+        recordVaultOwner(f.db, "family", admin.id);
+        f.db
+          .prepare(
+            "INSERT INTO user_vaults (user_id, vault_name, role, created_at) VALUES (?, 'family', 'write', '2026-12-01T00:00:00.000Z')",
+          )
+          .run(alice.id);
+        const deps = {
+          db: f.db,
+          issuer: ISSUER,
+          configDir: f.homeDir,
+          manifestPath: f.manifestPath,
+          connectionsStorePath: f.connectionsPath,
+          backupDir: f.backupDir,
+          runCommand: f.runCommand,
+        };
+        expect(buildErasePlan(alice.id, deps).shared_vaults_kept).toContainEqual({
+          name: "family",
+          other_members: 0,
+          role: "write",
+          kept_because: "owned_by_other",
+        });
+        if (via === "erase") {
+          expect((await eraseUser(alice.id, deps)).verified).toBe(true);
+        } else {
+          const bearer = (
+            await signAccessToken(f.db, {
+              sub: alice.id,
+              scopes: ["account:self:admin"],
+              audience: "account",
+              clientId: "parachute-account",
+              issuer: ISSUER,
+            })
+          ).token;
+          const res = await handleAccountDelete(
+            new Request(`${ISSUER}/account/delete`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+              body: JSON.stringify({ confirm: "alice" }),
+            }),
+            { ...deps, knownIssuers: [ISSUER] },
+          );
+          expect(res.status).toBe(200);
+        }
+        expect(existsSync(join(f.homeDir, "vault", "data", "family"))).toBe(true);
+        expect(getVaultOwner(f.db, "family")).toBe(admin.id);
+        // alice-personal (hers, nobody else in it) did go; team-shared (hers, shared) stays, now unowned.
+        expect(existsSync(join(f.homeDir, "vault", "data", "alice-personal"))).toBe(false);
+        expect(getVaultOwner(f.db, "team-shared")).toBeNull();
+      } finally {
+        f.db.close();
+      }
     }
   });
 

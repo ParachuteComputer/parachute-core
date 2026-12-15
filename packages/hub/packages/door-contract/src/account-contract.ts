@@ -84,15 +84,6 @@ export const ACCOUNT_ROUTES: readonly AccountRoute[] = [
     // Optional: hub-only, same reason as the GET above.
     optional: true,
   },
-  {
-    method: "POST",
-    path: "/account/delete",
-    scope: "admin",
-    summary: "Erase the authenticated account and its solely-owned vaults.",
-    // Optional: gated by capabilities.account_delete; self-host hub and cloud
-    // expose this once they implement account erasure (T-751).
-    optional: true,
-  },
 ] as const;
 
 /** One plan/tier the door advertises (cloud's `PLAN_SPECS`; empty for self-host). */
@@ -119,8 +110,6 @@ export interface AccountCapabilities {
   vault_rename: boolean;
   /** `DELETE /account/vaults/<name>` tears a vault down (cloud v1: `false`). */
   vault_delete: boolean;
-  /** `POST /account/delete` erases the caller's own account (T-751; optional for older doors). */
-  account_delete?: boolean;
 }
 
 /**
@@ -286,10 +275,6 @@ export const ACCOUNT_ERROR_CODES = [
   "method_not_allowed", // hub — wrong verb on an account route
   "not_found", // cloud — unknown /account/vaults/<name> subroute
   "server_error", // hub — vault provisioning failed for a non-name reason
-  "only_admin", // hub — POST /account/delete refused for the box's only admin
-  "first_admin_undeletable", // hub — POST /account/delete refused for the box's first admin
-  "confirm_mismatch", // hub — POST /account/delete without {"confirm": "<username>"}
-  "erase_in_progress", // hub — POST /account/delete while an erase of the same account is running
 ] as const;
 
 /** One member of {@link ACCOUNT_ERROR_CODES}. */

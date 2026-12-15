@@ -140,12 +140,6 @@ export function checkAccountDescriptor(
       if (typeof (caps as Record<string, unknown>)[k] !== "boolean")
         push(`capabilities.${k} must be a boolean`);
     }
-    if (
-      (caps as Record<string, unknown>).account_delete !== undefined &&
-      typeof (caps as Record<string, unknown>).account_delete !== "boolean"
-    ) {
-      push("capabilities.account_delete, when present, must be a boolean");
-    }
   }
   if (!Array.isArray(actual.plans)) push("plans must be an array");
   // Optional: a door MAY omit `vault_url_template`, but when present it must be a

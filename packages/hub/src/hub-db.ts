@@ -989,6 +989,7 @@ export function migrate(db: Database): void {
   ensurePush(db);
   // T-751 Step 6: resumable person-erasure marker table. Additive, keeps schema 24 so code-only rollbacks work.
   ensureErasures(db);
+  ensureVaultOwners(db);
 }
 
 /**
@@ -1172,6 +1173,29 @@ export function ensureErasures(db: Database): void {
         vaults_json TEXT,
         keep_attribution INTEGER NOT NULL DEFAULT 0
       );
+    `);
+  }).immediate();
+}
+
+/**
+ * `vault_owners` (T-751 step 6): who freshly created each vault (vault-owners.ts). Additive and created here, at
+ * every open, rather than by a migration, so hub.db keeps schema 24 and a code-only rollback stays safe.
+ *
+ *   vault_owners
+ *     vault_name     the vault instance name (PK; renamed and deleted with the vault)
+ *     owner_user_id  users.id of the person it was made by or for (no FK: an erase removes the row itself)
+ *     created_at     ISO-8601 time the row was recorded
+ */
+export function ensureVaultOwners(db: Database): void {
+  if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_owners'").get()) return;
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS vault_owners (
+        vault_name TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS vault_owners_owner ON vault_owners (owner_user_id);
     `);
   }).immediate();
 }

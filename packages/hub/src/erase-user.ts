@@ -31,7 +31,7 @@ import { backupHealth } from "./backup-health.ts";
 import { removeChannelVaultsForVault } from "./channel-vaults.ts";
 import { CONFIG_DIR } from "./config.ts";
 import { rewriteGrantsRemovingVault } from "./grants.ts";
-import { ensureErasures } from "./hub-db.ts";
+import { ensureErasures, ensureVaultOwners } from "./hub-db.ts";
 import { revokeInvitesForVault } from "./invites.ts";
 import { emitTokensRevoked, revokeTokensNamingVault } from "./jwt-sign.ts";
 import { removeMutesForVault } from "./push-store.ts";
@@ -49,6 +49,7 @@ import {
 } from "./users.ts";
 import { removeVaultCap } from "./vault-caps.ts";
 import { VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
+import { removeVaultOwner, removeVaultOwnersForUser } from "./vault-owners.ts";
 import { removeWordsForVault } from "./vault-words.ts";
 
 export type EraseStep = "started" | "revoked" | "vaults_erased" | "hub_rows_erased";
@@ -74,8 +75,13 @@ export interface EraseVaultPlanEntry {
 export interface SharedVaultPlanEntry {
   name: string;
   other_members: number;
-  /** This person's role on the vault. A sole member who isn't its owner (`write`) leaves it in place too. */
-  role: string;
+  /** This person's role on the vault (`null`: no membership row, they only made it). */
+  role: string | null;
+  /**
+   * Why it stays: `shared` (other members), `unowned` (no `vault_owners` row: made before owners were recorded, or by
+   * the CLI), or `owned_by_other` (someone else made it). Only an admin's `--also-vault` erases one of these.
+   */
+  kept_because: "shared" | "unowned" | "owned_by_other";
 }
 
 export interface EraseTableCounts {
@@ -94,6 +100,7 @@ export interface EraseTableCounts {
   pubkey_challenges: number;
   push_devices: number;
   push_mutes: number;
+  vault_owners: number;
   attribution_proofs: number;
 }
 
@@ -479,6 +486,7 @@ function rowToMarker(r: MarkerRow): ErasureMarker {
 /** Find an in-progress erasure marker by user id or username (case-insensitive). */
 export function findErasureMarker(db: Database, ref: string): ErasureMarker | null {
   ensureErasures(db);
+  ensureVaultOwners(db);
   const byId = db
     .query<MarkerRow, [string]>(
       "SELECT user_id, started_at, step, username, email, vaults_json, keep_attribution FROM erasures WHERE user_id = ?",
@@ -565,6 +573,10 @@ export function countUserReferences(
     ),
     push_devices: n("SELECT COUNT(*) AS c FROM push_devices WHERE user_id = ?", target.userId),
     push_mutes: n("SELECT COUNT(*) AS c FROM push_mutes WHERE user_id = ?", target.userId),
+    vault_owners: n(
+      "SELECT COUNT(*) AS c FROM vault_owners WHERE owner_user_id = ?",
+      target.userId,
+    ),
     attribution_proofs: n(
       "SELECT COUNT(*) AS c FROM attribution_proofs WHERE subject = ?",
       target.userId,
@@ -572,16 +584,28 @@ export function countUserReferences(
   };
 }
 
-/** Classify a user's vaults into solely-owned vs shared with other users. */
+/**
+ * Classify a person's vaults. A vault is theirs to erase only if `vault_owners` says they made it and nobody else is
+ * a member. Every other vault they belong to is kept, with the reason: admins hold no membership rows, so "they are
+ * its only member" can't tell a person's own vault from an admin's vault lent to them; the owner record can.
+ */
 export function classifyUserVaults(
   db: Database,
   userId: string,
+  /** Vaults registered on the box now. When given, an owner row for a vault that isn't (it was removed outside the
+   * hub) is left out: it plans no erase of whatever directory carries that name. */
+  registered?: ReadonlySet<string>,
 ): { soleOwned: string[]; shared: SharedVaultPlanEntry[] } {
-  const userVaults = db
-    .query<{ vault_name: string; role: string }, [string]>(
-      "SELECT vault_name, role FROM user_vaults WHERE user_id = ? ORDER BY vault_name ASC",
+  const rows = db
+    .query<{ vault_name: string; role: string | null; owner: string | null }, [string, string]>(
+      `SELECT v.vault_name AS vault_name, uv.role AS role, vo.owner_user_id AS owner
+         FROM (SELECT vault_name FROM user_vaults WHERE user_id = ?1
+               UNION SELECT vault_name FROM vault_owners WHERE owner_user_id = ?2) v
+         LEFT JOIN user_vaults uv ON uv.vault_name = v.vault_name AND uv.user_id = ?1
+         LEFT JOIN vault_owners vo ON vo.vault_name = v.vault_name
+        ORDER BY v.vault_name ASC`,
     )
-    .all(userId);
+    .all(userId, userId);
 
   const soleOwned: string[] = [];
   const shared: SharedVaultPlanEntry[] = [];
@@ -589,12 +613,15 @@ export function classifyUserVaults(
     "SELECT COUNT(DISTINCT user_id) AS c FROM user_vaults WHERE vault_name = ? AND user_id != ?",
   );
 
-  for (const { vault_name: v, role } of userVaults) {
+  for (const { vault_name: v, role, owner } of rows) {
+    if (role === null && registered && !registered.has(v)) continue;
     const others = (countOtherStmt.get(v, userId) ?? { c: 0 }).c;
-    // Theirs only if nobody else is a member and they hold the owning role (`write`: full vault admin). A guest an
-    // admin let read or write a vault is its only member row too (admins hold none), but the vault isn't theirs.
-    if (others === 0 && role === "write") soleOwned.push(v);
-    else shared.push({ name: v, other_members: others, role });
+    if (owner === userId && others === 0) {
+      soleOwned.push(v);
+      continue;
+    }
+    const kept_because = others > 0 ? "shared" : owner === null ? "unowned" : "owned_by_other";
+    shared.push({ name: v, other_members: others, role, kept_because });
   }
   return { soleOwned, shared };
 }
@@ -688,6 +715,7 @@ export function buildErasePlan(
   opts: EraseUserOptions = {},
 ): ErasePlan {
   ensureErasures(deps.db);
+  ensureVaultOwners(deps.db);
   const homeDir = deps.configDir ?? CONFIG_DIR;
   const manifestPath = deps.manifestPath ?? join(homeDir, "services.json");
   const nowIso = (deps.now?.() ?? new Date()).toISOString();
@@ -708,7 +736,7 @@ export function buildErasePlan(
   const keepAttribution = (opts.keepAttribution ?? false) || (marker?.keep_attribution ?? false);
 
   const { soleOwned, shared } = user
-    ? classifyUserVaults(deps.db, user.id)
+    ? classifyUserVaults(deps.db, user.id, listVaultInstanceNames(manifestPath))
     : { soleOwned: [] as string[], shared: [] as SharedVaultPlanEntry[] };
   const knownVaults = listVaultInstanceNames(manifestPath);
   const alsoVaults = opts.alsoVaults ?? [];
@@ -788,6 +816,7 @@ export function verifyUserErased(
     ["pubkey_challenges", true],
     ["push_devices", true],
     ["push_mutes", true],
+    ["vault_owners", true],
     ["attribution_proofs", !params.keepAttribution],
   ];
 
@@ -906,6 +935,7 @@ function cleanupOrphanedHubRows(
     db.prepare("UPDATE invites SET created_by = NULL WHERE created_by = ?").run(target.userId);
     db.prepare("DELETE FROM push_devices WHERE user_id = ?").run(target.userId);
     db.prepare("DELETE FROM push_mutes WHERE user_id = ?").run(target.userId);
+    removeVaultOwnersForUser(db, target.userId);
     db.prepare("DELETE FROM user_pubkeys WHERE user_id = ?").run(target.userId);
     db.prepare("DELETE FROM pubkey_challenges WHERE user_id = ?").run(target.userId);
     if (!target.keepAttribution) {
@@ -934,6 +964,7 @@ export async function eraseUser(
   opts: EraseUserOptions = {},
 ): Promise<EraseReceipt> {
   ensureErasures(deps.db);
+  ensureVaultOwners(deps.db);
   const { user, marker } = resolveTarget(deps.db, userRef);
   const key = user?.id ?? marker?.user_id ?? userRef;
   if (erasing.has(key)) throw new EraseInProgressError(key);
@@ -951,6 +982,7 @@ async function eraseUserUnlocked(
   opts: EraseUserOptions,
 ): Promise<EraseReceipt> {
   ensureErasures(deps.db);
+  ensureVaultOwners(deps.db);
   const homeDir = deps.configDir ?? CONFIG_DIR;
   const manifestPath = deps.manifestPath ?? join(homeDir, "services.json");
   const connectionsStorePath = deps.connectionsStorePath ?? join(homeDir, "connections.json");
@@ -976,7 +1008,7 @@ async function eraseUserUnlocked(
   const resumedFromStep = marker?.step;
 
   const { soleOwned, shared } = user
-    ? classifyUserVaults(deps.db, user.id)
+    ? classifyUserVaults(deps.db, user.id, listVaultInstanceNames(manifestPath))
     : { soleOwned: [] as string[], shared: [] as SharedVaultPlanEntry[] };
   const knownVaults = listVaultInstanceNames(manifestPath);
   const vaultsPlan = buildVaultPlanList(
@@ -1083,6 +1115,7 @@ async function eraseUserUnlocked(
       removeVaultCap(deps.db, vaultName);
       removeChannelVaultsForVault(deps.db, vaultName);
       removeMutesForVault(deps.db, vaultName);
+      removeVaultOwner(deps.db, vaultName);
       const dir = vaultDataDir(homeDir, vaultName);
       if (existsSync(dir)) {
         rmSync(dir, { recursive: true, force: true });
@@ -1161,6 +1194,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+function keptReason(s: SharedVaultPlanEntry): string {
+  if (s.kept_because === "shared") return `${s.other_members} other member(s)`;
+  if (s.kept_because === "unowned") return "unowned: no record of who made it";
+  return "made by someone else";
+}
+
 export function formatErasePlan(plan: ErasePlan): string {
   const lines: string[] = [];
   lines.push(`Erase plan for "${plan.user.username}" (${plan.user.id}) [dry-run]:`);
@@ -1181,16 +1220,12 @@ export function formatErasePlan(plan: ErasePlan): string {
   }
 
   lines.push("");
-  lines.push("Shared vaults kept (only this person's membership row removed):");
+  lines.push("Vaults kept (only this person's membership row removed):");
   if (plan.shared_vaults_kept.length === 0) {
     lines.push("  (none)");
   } else {
     for (const s of plan.shared_vaults_kept) {
-      lines.push(
-        s.other_members > 0
-          ? `  - ${s.name} (${s.other_members} other member(s); pass --also-vault ${s.name} to erase it too)`
-          : `  - ${s.name} (only member, as ${s.role}: not its owner; pass --also-vault ${s.name} to erase it too)`,
-      );
+      lines.push(`  - ${s.name} (${keptReason(s)}; pass --also-vault ${s.name} to erase it too)`);
     }
   }
 
@@ -1210,6 +1245,7 @@ export function formatErasePlan(plan: ErasePlan): string {
   lines.push(`  pubkey_challenges:  ${plan.counts.pubkey_challenges}`);
   lines.push(`  push_devices:       ${plan.counts.push_devices}`);
   lines.push(`  push_mutes:         ${plan.counts.push_mutes}`);
+  lines.push(`  vault_owners:       ${plan.counts.vault_owners}`);
   lines.push(
     `  attribution_proofs: ${plan.counts.attribution_proofs}${plan.keep_attribution ? " (KEPT via --keep-attribution)" : ""}`,
   );
@@ -1253,13 +1289,9 @@ export function formatEraseReceipt(receipt: EraseReceipt): string {
 
   if (receipt.shared_vaults_kept.length > 0) {
     lines.push("");
-    lines.push("Shared vaults kept:");
+    lines.push("Vaults kept:");
     for (const s of receipt.shared_vaults_kept) {
-      lines.push(
-        s.other_members > 0
-          ? `  - ${s.name} (${s.other_members} other member(s))`
-          : `  - ${s.name} (only member, as ${s.role})`,
-      );
+      lines.push(`  - ${s.name} (${keptReason(s)})`);
     }
   }
 
@@ -1281,6 +1313,7 @@ export function formatEraseReceipt(receipt: EraseReceipt): string {
   lines.push(`  pubkey_challenges:  ${c.pubkey_challenges}`);
   lines.push(`  push_devices:       ${c.push_devices}`);
   lines.push(`  push_mutes:         ${c.push_mutes}`);
+  lines.push(`  vault_owners:       ${c.vault_owners}`);
   lines.push(
     `  attribution_proofs: ${c.attribution_proofs}${receipt.keep_attribution ? " (kept via --keep-attribution)" : ""}`,
   );
