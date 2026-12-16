@@ -10,6 +10,15 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [0.9.1-pre.2] - 2026-12-16
 
+### Fixed (T-601: an operator token from an older loopback port)
+- `useOperatorTokenWithAutoRotate` re-issues an operator token whose `iss` is a loopback origin the hub no longer
+  answers on (a home set up on :1939, then moved by `server.port` or `PORT`), under the hub's own issuer
+  (`resolveHubIssuer` without an override; never a one-off `--hub-origin`), sub and scope-set kept, and returns
+  `status: { kind: "reissued", from }` (a new `RotationStatus` variant; `rotated` stays unset). Same guards as
+  `selfHealOperatorTokenIssuer`: signature, expiry, revocation, `aud: operator`, a user `sub`, a known scope-set.
+  Since #281 such a token failed every CLI flow. `auth mint-token`, `auth revoke-token` and `surface` say when they
+  re-issue it. A non-loopback stale `iss` still fails with the `rotate-operator` fix.
+
 ### Fixed (T-592: box erase, admin hardening)
 - `validateAccessToken` refuses a bearer with no `tokens` row whose `sub` is a hub account id that names no account,
   so every hub route does: an erased admin's host-admin, module or account bearer (10-minute life, never written

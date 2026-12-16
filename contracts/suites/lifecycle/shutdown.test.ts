@@ -815,10 +815,14 @@ describe("lifecycle: shutdown", () => {
     });
   }
 
+  // The vault's database can't be opened at all (a folder where vault.db should be: SQLITE_CANTOPEN), so the vault
+  // can't start. Not a vault.db that opens but is damaged: since #283 (R3-P1-15) that one vault is served as 503
+  // vault_data_unreadable and serve stays up for the others (lifecycle/box-backup.test.ts holds that contract).
   const brokenDb = startFailure("the vault failed to start", async (box) => {
     const db = join(box.home, "vault", "data", box.vaultName, "vault.db");
-    for (const f of [`${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
-    writeFileSync(db, "Made-up bytes that are not a database: the heron's pebble ledger, page one.\n".repeat(200));
+    for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
+    mkdirSync(db);
+    writeFileSync(join(db, "README"), "Made-up: a folder where the heron's pebble ledger should be.\n");
     return { skipDbs: [db] };
   });
 

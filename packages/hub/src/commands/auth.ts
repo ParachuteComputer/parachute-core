@@ -1403,6 +1403,9 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
         `parachute auth mint-token: operator token within 7d of expiry — auto-rotated to ${used.rotated.expiresAt} (scope_set=${used.rotated.scopeSet})`,
       );
     }
+    if (used.status.kind === "reissued") {
+      console.error(`parachute auth mint-token: operator token re-issued for ${issuer} (it named ${used.status.from}, an address this hub no longer answers on)`);
+    }
     const operatorSub = used.payload.sub;
     if (typeof operatorSub !== "string" || operatorSub.length === 0) {
       console.error("parachute auth mint-token: operator token has no sub claim");
@@ -1678,6 +1681,9 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
       console.error(
         `parachute auth revoke-token: operator token within 7d of expiry — auto-rotated to ${used.rotated.expiresAt} (scope_set=${used.rotated.scopeSet})`,
       );
+    }
+    if (used.status.kind === "reissued") {
+      console.error(`parachute auth revoke-token: operator token re-issued for ${issuer} (it named ${used.status.from}, an address this hub no longer answers on)`);
     }
     // Scope gate: same as the HTTP /api/auth/revoke-token endpoint will use
     // (and the same as /api/auth/mint-token uses today). Mirrors the
