@@ -114,6 +114,24 @@ describe("aggregate group_by type (schema 34)", () => {
     expect(groups(JSON.parse(body)), body).toEqual({ chore: 1 });
   });
 
+  test("T-592: a scoped aggregate's exclude_type scopes each listed name — an out-of-scope one excludes nothing, a comma list still excludes its in-scope names", async () => {
+    const store = getVaultStore(V);
+    await store.upsertTagRecord("secretproject", { fields: { code: { type: "string" } } });
+    await store.upsertTagRecord("chore", { fields: { due: { type: "string" } } });
+    await store.upsertTagRecord("errand", { fields: { due: { type: "string" } } });
+    await store.createNote("x", { path: "A", tags: ["health", "chore", "secretproject"], skillAuthority: "caller-may" });
+    await store.createNote("y", { path: "B", tags: ["health", "errand"], skillAuthority: "caller-may" });
+    await store.createNote("z", { path: "C", tags: ["health"], skillAuthority: "caller-may" });
+    const q = generateScopedMcpTools(V, auth(["health", "chore", "errand"])).find((t) => t.name === "query-notes")!;
+    const count = async (exclude_type: unknown) =>
+      (await q.execute({ tag: "health", exclude_type, aggregate: { op: "count" } }) as any[])[0]?.value;
+    // Excluding an out-of-scope type must not reveal that record A carries it.
+    expect(await count("secretproject")).toBe(3);
+    // A comma list is scoped name by name, so the in-scope names still exclude.
+    expect(await count("chore,errand")).toBe(1);
+    expect(await count("chore,secretproject")).toBe(2);
+  });
+
   test("a vault's own indexed field named `type` keeps its meaning: groups are its values", async () => {
     const store = getVaultStore(V);
     await store.upsertTagRecord("expense", { fields: { type: { type: "string", indexed: true } } });

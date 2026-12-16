@@ -79,7 +79,9 @@ describe("check-applet", () => {
     const notApplet = await d.call("check-applet", { id: note.id });
     expect(notApplet.ok).toBe(false);
     expect(notApplet.errors[0]).toMatch(/"Notes\/plain" isn't typed `parachute\/applet`/);
-    expect((await d.refusal(d.call("check-applet", { id: "Applets/Nothing" })))?.error_type).toBe("not_found");
+    const missingRefusal = await d.refusal(d.call("check-applet", { id: "Applets/Nothing" }));
+    expect(missingRefusal?.error_type).toBe("not_found");
+    expect(missingRefusal?.message).toBe('Record not found: "Applets/Nothing"');
   });
 
   test("a session that can't see a record can't check it, nor see its files", async () => {
@@ -90,7 +92,9 @@ describe("check-applet", () => {
     hide = "Applets/Board/shelf";
     expect((await d.call("check-applet", { id: "Applets/Board" })).errors).toEqual(['it imports "./shelf", and there is no record "shelf" in its folder']);
     hide = "Applets/";
-    expect((await d.refusal(d.call("check-applet", { id: "Applets/Board" })))?.error_type).toBe("not_found");
+    const hiddenRefusal = await d.refusal(d.call("check-applet", { id: "Applets/Board" }));
+    expect(hiddenRefusal?.error_type).toBe("not_found");
+    expect(hiddenRefusal?.message).toBe('Record not found: "Applets/Board"');
   });
 });
 

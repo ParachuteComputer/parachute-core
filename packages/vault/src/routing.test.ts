@@ -2404,6 +2404,7 @@ describe("scope enforcement on /api/*", () => {
 
     const notFound = await postJson(admin, path, { id: "Applets/Nothing" });
     expect(notFound.status).toBe(404);
+    expect(((await notFound.json()) as { error?: string }).error).toBe('Record not found: "Applets/Nothing"');
     // a key scoped to `work` sees the record, not its type: the answer is the one for a record without the type
     const work = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["work"] });
     const seen = (await (await postJson(work, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };

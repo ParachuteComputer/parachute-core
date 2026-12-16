@@ -25,7 +25,7 @@ import { handleMcp } from "./mcp-http.ts";
 import { docsPageUrl, refusalTopic } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
 import { plainMessage, refusalOfError, refusalOfReply } from "../core/src/mcp-refusal.ts";
-import { generateMcpTools, type McpToolDef } from "../core/src/mcp.ts";
+import { generateMcpTools, ConflictError, type McpToolDef } from "../core/src/mcp.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { AuthResult } from "./auth.ts";
 
@@ -142,6 +142,14 @@ describe("refusalOfError — the one mapping from a thrown error to a refusal (T
     });
     expect(refusalOfReply({ error: "Forbidden", message: "no" })).toEqual({ error_type: "forbidden", message: "no" });
     expect(refusalOfReply({ id: "n1" })).toBeNull();
+  });
+
+  test("ConflictError refusal hint names updatedAt (not updated_at) and if_updated_at (T-592 F7)", () => {
+    const out = refusalOfError(new ConflictError("n1", "Notes/A", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"));
+    expect(out?.error_type).toBe("conflict");
+    expect(out?.hint).toContain("updatedAt");
+    expect(out?.hint).toContain("if_updated_at");
+    expect(out?.hint).not.toMatch(/current\s+`?updated_at`?/);
   });
 });
 

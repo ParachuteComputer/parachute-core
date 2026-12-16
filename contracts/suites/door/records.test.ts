@@ -53,6 +53,22 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       expect([...n.tags].sort()).toEqual(["pinned", type].sort());
       const list = await c.call("query-records", { type, fields: { [miles]: { gte: 10 } } });
       expect(list.map((x: any) => x.path)).toEqual([path]);
+      // T-592 B1: aggregate honors 0.9 type, exclude_type, and fields (not counting unrelated types).
+      const otherType = runId("note");
+      expect((await c.call("manage-types", { tag: otherType, fields: { [miles]: { type: "integer", indexed: true } } })).tag).toBe(otherType);
+      const otherPath = `records/${runId("r")}`;
+      await c.call("create-record", { path: otherPath, types: [otherType], fields: { [miles]: 99 }, body: "Unrelated." });
+      expect(await c.call("query-records", { type, aggregate: { op: "count", group_by: miles } })).toEqual([{ group: 12, value: 1 }]);
+      expect(await c.call("query-records", { type: [type, otherType], exclude_type: otherType, aggregate: { op: "count" } })).toEqual([{ group: null, value: 1 }]);
+      expect(await c.call("query-records", { type: [type, otherType], fields: { [miles]: { gte: 50 } }, aggregate: { op: "count" } })).toEqual([{ group: null, value: 1 }]);
+      // T-592 F3: built-in strict validation reports each missing required field once (not twice).
+      const badApplet: any = await c.client.callTool({
+        name: "create-record",
+        arguments: { path: `Applets/${runId("bad")}`, extension: "tsx", types: ["parachute/applet"], fields: { name: "Bad" }, body: "export default function A() { return null; }" },
+      });
+      expect(badApplet?.isError).toBe(true);
+      expect(badApplet?.structuredContent?.error_type).toBe("schema_validation");
+      expect(badApplet?.structuredContent?.violations).toHaveLength(2);
       const t = await c.call("list-types", { name: type });
       // Schema 34 (T-643): list-types answers types only, so it carries no `kind` column.
       expect(t.name).toBe(type);

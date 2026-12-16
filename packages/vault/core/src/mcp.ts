@@ -1420,13 +1420,20 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
             field: aggRaw.field as string | undefined,
           };
           const aggTags = normalizeTags(params.tag);
+          const aggTypes = Array.isArray(params._types) ? (params._types as string[]) : undefined;
+          const aggExcludeTypes = Array.isArray(params._excludeTypes) ? (params._excludeTypes as string[]) : undefined;
+          const aggIncludeHidden = params.include_hidden === true;
           const aggExcludeTagsRaw = params.exclude_tags ?? params.excludeTags ?? params.exclude_tag;
           const aggExcludeTags = normalizeTags(aggExcludeTagsRaw);
+          const isUnnamedAgg = !aggIncludeHidden && !aggTypes?.length && !aggTags?.length && !params.path && !params.path_prefix && !nearScope;
           const aggFilterOpts: QueryOpts = {
             // near (+ optional `then`) → id set, pushed into SQL before every
             // other filter; the rollup spans the whole set (no LIMIT).
             ids: nearScope ? [...nearScope] : undefined,
             tags: aggTags,
+            types: aggTypes,
+            excludeTypes: aggExcludeTypes,
+            excludeHiddenTypes: isUnnamedAgg,
             tagMatch: (params.tag_match as "all" | "any") ?? (aggTags && aggTags.length > 1 ? "any" : undefined),
             expand,
             excludeTags: aggExcludeTags,
@@ -3868,7 +3875,8 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
         }
         if (req.kind === "body") return checkAppletBody(req);
         // A record the session can't see doesn't resolve (resolveVisibility), nor do its files.
-        const note = requireNote(db, req.ref, resolveVisibility);
+        const note = resolveNote(db, req.ref, resolveVisibility);
+        if (!note) throw structuredError(`Record not found: "${req.ref}"`, { error_type: "not_found", field: "id" });
         // The type is judged from the tags this session may see (tagSeen), so a check never tells one out of scope.
         return checkAppletNote(note, appletSiblingFiles(db, note, resolveVisibility), tagSeen);
       },
@@ -4617,10 +4625,20 @@ export function enforceStrictWrite(
     if ((published === true) !== (shape.wasPublished === true)) throw new PublishScopeError();
   }
   const status = store.validateNoteAgainstSchemas(shape, opts?.isVisible ? { isVisible: opts.isVisible } : undefined);
-  const violations = strictViolations(status);
   // Schema 34 (T-643 §2.5, §4.3): built-in `parachute/*` types are always strict — validate declared fields,
-  // nested objects, `since`/`gate` needs floor, and trust closed-fields rule.
-  const builtinNames = (shape.tags ?? []).map(stripTagHash).filter((t) => isBuiltinTypeName(t));
+  // nested objects, `since`/`gate` needs floor, and trust closed-fields rule via `validateBuiltinRecord`.
+  // `loadSchemaConfig` also merges built-in registry fields into `types` (for defaults, reference sync, and
+  // read-time `validation_status`), so omit registry-field violations from `status` for built-in types we are
+  // about to validate below (preserving user-added fields on built-ins and reference `target_tag_mismatch`).
+  const builtinNames = [...new Set((shape.tags ?? []).map(stripTagHash).filter((t) => isBuiltinTypeName(t)))];
+  const builtinSet = new Set<string>(builtinNames);
+  const violations = strictViolations(status).filter((v) => {
+    if (!builtinSet.has(v.schema)) return true;
+    const def = BUILTIN_TYPES[v.schema];
+    if (!def) return true;
+    if (v.reason === "target_tag_mismatch") return true;
+    return !Object.hasOwn(def.fields, v.field);
+  });
   for (const bName of builtinNames) {
     const def = BUILTIN_TYPES[bName];
     if (!def) continue;
@@ -4629,7 +4647,12 @@ export function enforceStrictWrite(
       violations.push({
         field: err.path || bName,
         schema: bName,
-        reason: /required|missing/i.test(err.message) ? "missing_required" : "type_mismatch",
+        reason:
+          err.reason === "missing_required"
+            ? "missing_required"
+            : err.reason === "enum_mismatch"
+              ? "enum_mismatch"
+              : "type_mismatch",
         message: err.message,
         strict: true,
       });
