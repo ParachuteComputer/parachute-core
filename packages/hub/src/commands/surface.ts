@@ -133,6 +133,9 @@ async function requireOperatorHostAuth(
       `${label}: operator token within 7d of expiry — auto-rotated to ${used.rotated.expiresAt} (scope_set=${used.rotated.scopeSet})`,
     );
   }
+  if (used.status.kind === "reissued") {
+    console.error(`${label}: operator token re-issued for ${issuer} (it named ${used.status.from}, an address this hub no longer answers on)`);
+  }
   const operatorSub = used.payload.sub;
   if (typeof operatorSub !== "string" || operatorSub.length === 0) {
     console.error(`${label}: operator token has no sub claim`);

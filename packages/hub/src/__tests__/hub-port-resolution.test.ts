@@ -10,7 +10,14 @@ import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { resolveHubIssuer } from "../hub-issuer.ts";
 import { writeHubInstanceFile } from "../hub-instance.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
-import { issueOperatorToken, useOperatorTokenWithAutoRotate } from "../operator-token.ts";
+import { signAccessToken } from "../jwt-sign.ts";
+import {
+  OPERATOR_TOKEN_AUDIENCE,
+  OPERATOR_TOKEN_CLIENT_ID,
+  OPERATOR_TOKEN_SCOPE_SET_CLAIM,
+  issueOperatorToken,
+  useOperatorTokenWithAutoRotate,
+} from "../operator-token.ts";
 import { driveModuleOp } from "../module-ops-client.ts";
 
 function makeTempHome(): { dir: string; cleanup: () => void } {
@@ -124,6 +131,7 @@ describe("R2-P1-09: shared hub URL resolver for CLI commands on non-default port
     }
   });
 
+  // Signature first: a token another hub signed fails before the iss check, so it never reaches the re-issue.
   test("a loopback operator token signed by another hub's key is refused, never re-issued", async () => {
     const h = makeTempHome();
     const other = makeTempHome();
@@ -148,6 +156,66 @@ describe("R2-P1-09: shared hub URL resolver for CLI commands on non-default port
       other.cleanup();
     }
   });
+
+  // The re-issue's own guards, on tokens this hub did sign at the old loopback port: each is refused with the fix and
+  // the file is left as it was.
+  // [what, a token to plant in place of the set-password one (null: keep it), the --hub-origin this run passes]
+  const guarded: Array<[string, ((db: ReturnType<typeof openHubDb>) => Promise<string>) | null, string | undefined]> = [
+    [
+      "an audience other than operator",
+      async (db) =>
+        (
+          await signAccessToken(db, {
+            sub: "u-admin",
+            scopes: ["scribe:transcribe"],
+            audience: "scribe",
+            clientId: OPERATOR_TOKEN_CLIENT_ID,
+            issuer: "http://127.0.0.1:1939",
+            extraClaims: { [OPERATOR_TOKEN_SCOPE_SET_CLAIM]: "admin" },
+          })
+        ).token,
+      undefined,
+    ],
+    [
+      "no scope-set claim",
+      async (db) =>
+        (
+          await signAccessToken(db, {
+            sub: "u-admin",
+            scopes: ["hub:admin"],
+            audience: OPERATOR_TOKEN_AUDIENCE,
+            clientId: OPERATOR_TOKEN_CLIENT_ID,
+            issuer: "http://127.0.0.1:1939",
+          })
+        ).token,
+      undefined,
+    ],
+    ["a one-off --hub-origin for this run", null, "https://typo.example.test"],
+  ];
+  for (const [what, make, override] of guarded) {
+    test(`not re-issued: ${what}`, async () => {
+      const h = makeTempHome();
+      try {
+        await ensureOperatorTokenForTest(h.dir); // iss 127.0.0.1:1939, a user u-admin, this hub's key
+        const tokenPath = join(h.dir, "operator.token");
+        const db = openHubDb(hubDbPath(h.dir));
+        try {
+          if (make) writeFileSync(tokenPath, `${await make(db)}\n`, { mode: 0o600 });
+          const before = readFileSync(tokenPath, "utf8");
+          writeFileSync(join(h.dir, "parachute.yaml"), "server:\n  port: 41931\n");
+          const issuer = resolveHubIssuer(override, h.dir);
+          await expect(useOperatorTokenWithAutoRotate(db, { configDir: h.dir, issuer })).rejects.toThrow(
+            /no longer answers on .*rotate-operator/,
+          );
+          expect(readFileSync(tokenPath, "utf8")).toBe(before);
+        } finally {
+          db.close();
+        }
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
 
   test("vault rename and vault rm succeed against a live hub on a non-default port without --hub-origin", async () => {
     const h = makeTempHome();

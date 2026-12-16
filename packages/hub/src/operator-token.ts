@@ -35,6 +35,7 @@ import { readEmbeddedState } from "./embedded-home.ts";
 import { EXPOSE_STATE_PATH, readExposeState } from "./expose-state.ts";
 import { validateHostAdminToken } from "./host-admin-token-validation.ts";
 import { recordedHubPort } from "./hub-control.ts";
+import { resolveHubIssuer } from "./hub-issuer.ts";
 import {
   TokenMintPrincipalGoneError,
   recordTokenMint,
@@ -504,6 +505,10 @@ export function buildKnownIssuersForOperatorToken(
  *     the new token. Operator never sees an expiry surprise as long as
  *     they exercise the CLI at least weekly.
  *   - Otherwise: returns the original token + payload.
+ *   - If the token's `iss` is a loopback address the hub no longer answers on (a home set up on :1939, then moved
+ *     by `server.port` or `PORT`): re-issues it under the hub's own issuer, scope-set and sub kept, writes it back
+ *     and returns it with `status: { kind: "reissued", from }` (see `reissueLoopbackOperatorToken`). Any other `iss`
+ *     outside the known set fails with the `rotate-operator` fix.
  *
  * Callers receive the (possibly fresh) token to present onward. The
  * scope-set is preserved across rotations via the `pa_scope_set` claim;
@@ -658,7 +663,9 @@ export async function useOperatorTokenWithAutoRotate(
  * The same provenance guards as {@link selfHealOperatorTokenIssuer}: the signature verifies against this hub's keys,
  * not expired, not revoked, `aud: operator`, a `sub` that is a user, a recognized scope-set (kept as it was). Only a
  * loopback `iss` is re-issued, so a token naming a public origin is never moved (to loopback or anywhere else); it
- * keeps failing with the fix. Returns null when a guard refuses; the caller reports the original `iss` error.
+ * keeps failing with the fix. The target is the hub's own issuer ({@link resolveHubIssuer} without an override): a
+ * caller's one-off `--hub-origin` never gets written into the file. Returns null when a guard refuses; the caller
+ * reports the original `iss` error.
  */
 async function reissueLoopbackOperatorToken(
   db: Database,
@@ -673,6 +680,9 @@ async function reissueLoopbackOperatorToken(
   }
   const from = payload.iss;
   if (typeof from !== "string" || !isLoopbackOrigin(from) || from === opts.issuer) return null;
+  // Only to the hub's own issuer (PARACHUTE_HUB_ORIGIN or parachute.yaml server.origin, embedded or expose state, else
+  // its port), never one a caller passed for this run (`--hub-origin`): the file would keep a one-off value.
+  if (opts.issuer !== resolveHubIssuer(undefined, opts.dir)) return null;
   if (payload.aud !== OPERATOR_TOKEN_AUDIENCE) return null;
   const sub = typeof payload.sub === "string" && payload.sub.length > 0 ? payload.sub : null;
   const scopeSet = payload[OPERATOR_TOKEN_SCOPE_SET_CLAIM];
