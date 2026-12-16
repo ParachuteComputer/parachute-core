@@ -30,7 +30,7 @@
 
 import { homedir } from "os";
 import { join } from "path";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync } from "fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync, rmSync } from "fs";
 import crypto from "node:crypto";
 import { currentStarterDescription } from "../core/src/seed-packs.ts";
 
@@ -1946,7 +1946,7 @@ export class UnreadablePrivateTagsError extends Error {
 }
 
 /**
- * The vaults this process is making (wrote the first vault.yaml of, database not yet opened), by database path
+ * The vaults this process is making (wrote the first vault.yaml of, database not yet opened: first boot), by database path
  * (T-700 P0-1). Only the process making a vault opens its database before there is one; anywhere else a vault.yaml without its vault.db is a vault
  * whose data is missing, never one to make again empty (vault-store.ts VaultDataMissingError).
  */
@@ -1972,14 +1972,30 @@ export function writeVaultConfig(config: VaultConfig, nameOnlySource?: string): 
   const dir = vaultDir(config.name);
   mkdirSync(dir, { recursive: true });
   const configPath = vaultConfigPath(config.name);
-  if (!existsSync(configPath)) madeHere.add(vaultDbPath(config.name));
+  if (!existsSync(configPath) && !existsSync(vaultDbPath(config.name))) {
+    madeHere.add(vaultDbPath(config.name));
+  }
   // Rename changes only identity. Preserve even unknown fields and raw YAML
   // (including private_tags) that this version's serializer cannot round-trip.
   const yaml = nameOnlySource === undefined ? serializeVaultConfig(config)
     : /^name:[^\r\n]*/m.test(nameOnlySource)
       ? nameOnlySource.replace(/^name:[^\r\n]*/m, `name: ${config.name}`)
       : `name: ${config.name}\n${nameOnlySource}`;
-  writeFileSync(configPath, yaml);
+  if (existsSync(configPath)) {
+    // An edit: write in place, keeping the file's mode, owner and any symlink.
+    writeFileSync(configPath, yaml);
+    return;
+  }
+  // The first vault.yaml publishes the vault (listVaults): write it whole or not at all, so a watching server never
+  // reads half of it (T-601).
+  const tmpPath = `${configPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, yaml);
+    renameSync(tmpPath, configPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------

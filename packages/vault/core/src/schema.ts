@@ -1393,7 +1393,7 @@ function migrateToV14(db: Database): void {
   });
 
   if (copiedSchemas > 0 || copiedHierarchy > 0) {
-    console.log(
+    console.error(
       `[vault] migrated to schema v14: copied ${copiedSchemas} tag_schemas + ${copiedHierarchy} _tags/* hierarchies onto tags rows`,
     );
   }
@@ -1511,7 +1511,7 @@ function migrateToV15(db: Database): void {
   });
 
   if (copiedSchemas > 0 || copiedMappings > 0) {
-    console.log(
+    console.error(
       `[vault] migrated to schema v15: copied ${copiedSchemas} _schemas/* + ${copiedMappings} _schema_defaults mappings into note_schemas/schema_mappings`,
     );
   }
@@ -1633,7 +1633,7 @@ function migrateToV17(db: Database): void {
         `  no path-prefix-driven validation in v17 — file vault#267 if you need this.`,
       );
     }
-    console.log(lines.join("\n"));
+    console.error(lines.join("\n"));
   }
 }
 
@@ -1948,7 +1948,7 @@ function migrateToV24(db: Database): void {
   });
 
   if (coerced > 0 || left > 0) {
-    console.log(
+    console.error(
       `[vault] migrated to schema v24 (vault#553): typed-index poison scan — coerced ${coerced} value(s) to their declared indexed type; left ${left} non-coercible value(s) in place (see \`doctor\`'s mixed_type_indexed_field finding for cleanup).`,
     );
   }
@@ -2017,7 +2017,7 @@ function migrateToV25(db: Database): void {
   if (!hasTable(db, "notes")) return;
   if (hasColumn(db, "notes_fts", "path")) return;
 
-  console.log(
+  console.error(
     "[vault] migrating to schema v25 (vault#551): rebuilding notes_fts with path+content columns and porter stemming...",
   );
 
@@ -2086,7 +2086,7 @@ function migrateToV25(db: Database): void {
     }
   });
 
-  console.log(
+  console.error(
     `[vault] migrated to schema v25 (vault#551): notes_fts rebuilt with path+content columns + porter stemming; repopulated ${repopulated} note(s).`,
   );
 }
@@ -2177,7 +2177,7 @@ function migrateToV26(db: Database): void {
       }
     });
     if (backfilled > 0) {
-      console.log(
+      console.error(
         `[vault] migrated to schema v26 (vault#586): backfilled updated_at_ms for ${backfilled} note(s)` +
           (needsColumn ? "" : " (self-heal — NULL keyset keys on an existing column)") +
           (fellBack > 0 ? ` (${fellBack} fell back to created_at / sentinel for an unparseable updated_at)` : "") +
@@ -3071,7 +3071,7 @@ export function migrateToV34(db: Database, preExisting = true): void {
   }
 
   if (preExisting) {
-    console.log(`[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered ${BUILTINS.length} built-in types.`);
+    console.error(`[vault] migrated to schema v34 (T-643): separated types/record_types from tags, registered ${BUILTINS.length} built-in types.`);
   }
 }
 
