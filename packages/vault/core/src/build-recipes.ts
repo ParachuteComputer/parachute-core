@@ -753,7 +753,8 @@ create-record {
 | \`fonts\` | \`{ serif?, sans?, mono?, display? }\` — family names the device has, or the app's own Fraunces, Literata and Instrument Sans. Never \`url()\` or \`var()\`; a theme fetches no external fonts. |
 | \`colors\` / \`dark\` | optional light (\`colors\`) and dark (\`dark\`) colour overrides for \`bg\`, \`surface\`, \`text\`, \`muted\`, \`line\`, \`accent\`, \`danger\`. Keep readable contrast (at least WCAG AA) between text/muted and bg/surface. |
 
-Do **not** write a \`tokens\` map: raw style tokens were dropped and are ignored by the app.
+Do **not** write a \`tokens\` map: it is a v1 key kept only for old themes, and the app reads nothing from it but a corner
+and a primary-colour hint.
 
 ## Per-setup look (\`parachute/setup\`)
 
