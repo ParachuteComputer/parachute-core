@@ -415,7 +415,7 @@ export async function handleApiBrief(
     docs: docsCtx.origin ? { origin: docsCtx.origin, version: docsCtx.version } : null,
   });
 
-  const endpoints = endpointsFor({ level, tagScoped: tagScope.raw !== null, member: auth?.member === true });
+  const endpoints = endpointsFor({ level, tagScoped: tagScope.allowed !== null, member: auth?.member === true });
   const docsOrigin = docsCtx.origin ? docsCtx.origin.replace(/\/+$/, "") : null;
   const scriptsDocsUrl = docsOrigin ? `${docsOrigin}/docs/build/scripts/` : null;
   const llmsTxtUrl = docsOrigin ? `${docsOrigin}/llms.txt` : null;

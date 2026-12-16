@@ -229,7 +229,7 @@ describe("GET /api — self-describing HTTP API brief (T-797)", () => {
     // A member's write key on someone else's vault: no type changes (type-write.ts allows them to the owner only).
     const member = await routesFor({ level: "write", member: true });
     expect(member).toContain("POST /api/records");
-    for (const r of typeChanges) expect(member).not.toContain(r);
+    for (const r of [...typeChanges, "POST /api/types/:name/migrate", "POST /api/types/:name/promote"]) expect(member).not.toContain(r);
 
     // The owner's unscoped write key: all of it.
     const owner = await routesFor({ level: "write" });
