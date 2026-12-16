@@ -11,11 +11,14 @@ import { MCP_TOOL_REFERENCE, type McpToolVerb } from "../mcp-manifest.js";
 import { recordWords } from "../mcp-records.js";
 import { filterProjectionByScope } from "../mcp-scope.js";
 import {
+  briefDescription,
+  briefName,
   buildVaultProjection,
   connectionReach,
-  projectionToMarkdown,
+  OWNER_WORDS_LINE,
   type VaultProjection,
 } from "../vault-projection.js";
+import { SKILL_TYPE } from "../skills.js";
 import { PARACHUTE_VERSION } from "../version.js";
 import type { RestContext } from "./host.js";
 import { appendWarningsHeader, currentRestDocs, json } from "./json.js";
@@ -117,6 +120,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
       "include_attachments",
       "aggregate[op]",
       "near[note_id]",
+      "near[depth]",
     ],
   },
   {
@@ -141,6 +145,12 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     scope: "read",
     mcp_tool: "read-attachment",
     summary: "List attachments on a record (download bytes from `GET /api/storage/:dir/:file`).",
+  },
+  {
+    method: "GET",
+    path: "/api/storage/:dir/:file",
+    scope: "read",
+    summary: "Download an attachment's bytes, at the `path` its attachment entry names (`GET /api/storage/2026-12-16/1797…-a.png`).",
   },
   {
     method: "GET",
@@ -169,14 +179,14 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     path: "/api/records",
     scope: "write",
     mcp_tool: "create-record",
-    summary: "Create one record (`{path?, body?, types?, tags?, fields?, links?, if_exists?}`) or a batch (`{records: [...]}`).",
+    summary: "Create one record (`{path?, body?, types?, tags?, fields?, links?, if_exists?}`) or a batch (`{records: [...]}`); `if_exists`: error, ignore, update or replace.",
   },
   {
     method: "PATCH",
     path: "/api/records/:id",
     scope: "write",
     mcp_tool: "update-record",
-    summary: "Update a record (`body`, `append`/`prepend`, `body_edit`, `fields`, `types`, `tags`, `links`; requires `if_updated_at` or `force: true`).",
+    summary: "Update a record (`body`, `append`/`prepend`, `body_edit`, `fields`, `types`/`tags` as `{add, remove}`, `links`; requires `if_updated_at` or `force: true`).",
   },
   {
     method: "DELETE",
@@ -192,11 +202,18 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     summary: "Restore an earlier version (`{version_ix, if_updated_at}`; `if_updated_at` is the record's current `updatedAt`, needed while the record exists).",
   },
   {
+    method: "GET",
+    path: "/api/history/deleted",
+    scope: "write",
+    summary: "Deleted records that still have history, newest deletion first (`?limit=`, `?offset=`); bring one back with `POST /api/records/:id/restore`.",
+    vaultWide: true,
+  },
+  {
     method: "PUT",
     path: "/api/types/:name",
     scope: "write",
     mcp_tool: "manage-types",
-    summary: "Define a new type or add fields (`{description?, fields?, parent_names?, relationships?}`).",
+    summary: "Define a new type or add fields (`{description?, fields?, parent_names?, relationships?}`; a field is `{type, enum?, required?, strict?, indexed?, default?, cardinality?, target_types?}`, see Write shapes).",
     typeChange: true,
   },
   {
@@ -360,6 +377,88 @@ const KEY_RULES = {
     "Unknown `GET` query parameters on the records, types, tags and vault routes are ignored with a warning in `X-Parachute-Warnings` (`Did you mean ...?`). Unknown JSON body keys on record, type and vault writes (`POST`/`PATCH /api/records`, `PUT /api/types/:name`, type merge/rename/migrate, `PATCH /api/vault`, restore, attachments) are refused with `400 unknown_parameter`.",
 } as const;
 
+/**
+ * How to write and query over REST (T-797 H2): the shapes a cold HTTP caller otherwise learns from refusals. The same
+ * words go in the markdown and, keyed, in the JSON brief (`shapes`).
+ */
+export const REST_SHAPES = {
+  type_fields:
+    "`PUT /api/types/:name` `{\"fields\": {\"<field>\": {...}}}`. A field takes `type` (string, number, integer, boolean, date, reference, array, object, json), `enum` (a list of strings), `required`, `strict` (refuse a write that breaks the field's rules, instead of warning), `indexed` (a fast filter), `default`, `cardinality` (`one` or `many`), `target_types` (a reference's types), `description`. Any other key is refused with `400 unknown_parameter` (`values` → `enum`, `target` → `target_types`, `multiple` → `cardinality`). Fields you leave out stay as they are.",
+  create:
+    "`POST /api/records` `{\"path\": \"Clients/Alex\", \"body\": \"...\", \"types\": [\"client\"], \"tags\": [\"urgent\"], \"fields\": {...}, \"links\": [{\"target\": \"<id or path>\", \"relationship\": \"assigned\"}]}`. When the path is taken, `if_exists` decides: `error` (the default, 409), `ignore` (keep the record), `update` (merge into it) or `replace` (overwrite it); a record that existed answers with `existed: true`.",
+  update:
+    "`PATCH /api/records/:id` `{\"if_updated_at\": \"<its updatedAt>\", ...}`. `fields` merges into the record's fields; `types` and `tags` take `{\"add\": [...], \"remove\": [...]}`; `body` replaces the body, `append`/`prepend` add to it, and `body_edit` `[{\"old_text\": \"...\", \"new_text\": \"...\"}]` changes passages in place.",
+  sort:
+    "`sort=asc` (oldest first, the default) or `sort=desc` (newest first); `order_by=<field>` orders by an indexed field.",
+  paging:
+    "A list without `cursor` is a bare array of at most `limit` records. Pass `?cursor=` (empty) on the first page to get `{records, next_cursor}`, then `?cursor=<next_cursor>` for each next page until `next_cursor` is null.",
+  slashes:
+    "A type name or record path with a `/` goes in one path segment with the `/` sent as `%2F`: `GET /api/types/parachute%2Ftheme`, `GET /api/records/Clients%2FAlex-Rivera`. Or put it in the query: `GET /api/types?name=parachute/theme`, `GET /api/records?path=Clients/Alex-Rivera`.",
+  warnings_header:
+    "A call that ran but has something to say sends `X-Parachute-Warnings`: a JSON list of `{code, message, ...}`, percent-encoded (read it with `JSON.parse(decodeURIComponent(value))`).",
+} as const;
+
+/** Query recipes for the REST door: the REST form of the projection's `query_hints` (which name the MCP tool). */
+export const REST_QUERY_HINTS: readonly string[] = [
+  "GET /api/records?type=X — every record of type X (subtypes included)",
+  "GET /api/records?type=X&meta[field][gte]=3 — operators eq, ne, gt, gte, lt, lte, exists, and in / not_in as meta[field][in][]=a&meta[field][in][]=b; an indexed field is faster",
+  "GET /api/records?meta[field][exists]=false — records missing a field",
+  "GET /api/records?search=... — full-text search",
+  "GET /api/records?near[note_id]=<id>&near[depth]=2 — records within N link hops of one",
+  "GET /api/records/<id, or path with / as %2F> — one record",
+];
+
+/** Most types, and fields per type, the REST brief lists before pointing at `GET /api/types?include_schema=true`. */
+const BRIEF_TYPES = 25;
+const BRIEF_FIELDS = 12;
+
+/**
+ * The vault section of the REST brief, from the same projection MCP's brief uses but in REST's words: counts, each
+ * type with its fields, indexed fields, and skills. Names and the description are data any writer can set, so they are
+ * cleaned as in MCP's brief (briefName, briefDescription), and the owner-words line comes first.
+ */
+export function restVaultBrief(projection: VaultProjection, description: string | null): string {
+  const lines: string[] = [OWNER_WORDS_LINE];
+  const described = typeof description === "string" ? briefDescription(description).replace("`vault-info`", "`GET /api/vault`") : "";
+  if (described) lines.push("", described);
+  lines.push("");
+  const stats = projection.stats;
+  if (stats) lines.push(`- ${stats.totalNotes} record${stats.totalNotes === 1 ? "" : "s"}, ${stats.tagCount} tag${stats.tagCount === 1 ? "" : "s"} in use`);
+  if (projection.tags.length === 0) {
+    lines.push("- No types with fields yet: every record is freeform.");
+  } else {
+    lines.push(`- Types with fields (\`GET /api/types/:name\` reads one whole):`);
+    for (const t of projection.tags.slice(0, BRIEF_TYPES)) {
+      const name = briefName(t.name, 64);
+      if (!name) continue;
+      const fields = Object.entries(t.effective_fields ?? {});
+      const shown = fields.slice(0, BRIEF_FIELDS).map(([f, spec]) => {
+        const sp = spec as { type?: string; enum?: unknown[]; strict?: boolean; required?: boolean; cardinality?: string };
+        const marks = [
+          sp.type ? briefName(String(sp.type)) : "",
+          Array.isArray(sp.enum) && sp.enum.length > 0 ? `one of ${sp.enum.slice(0, 8).map((v) => briefName(String(v))).join("/")}${sp.enum.length > 8 ? "/…" : ""}` : "",
+          sp.cardinality === "many" ? "many" : "",
+          sp.required ? "required" : "",
+          sp.strict ? "strict" : "",
+        ].filter(Boolean);
+        return `${briefName(f, 64)}${marks.length ? ` (${marks.join(", ")})` : ""}`;
+      });
+      const more = fields.length - shown.length;
+      lines.push(`  - ${name}: ${shown.join("; ") || "no fields"}${more > 0 ? `; and ${more} more` : ""}`);
+    }
+    if (projection.tags.length > BRIEF_TYPES) {
+      lines.push(`  - and ${projection.tags.length - BRIEF_TYPES} more (\`GET /api/types?include_schema=true\` lists them all)`);
+    }
+  }
+  if (projection.indexed_fields.length > 0) {
+    lines.push(`- Indexed fields (fastest filters): ${projection.indexed_fields.slice(0, 20).map((f) => briefName(f.name, 64)).join(", ")}${projection.indexed_fields.length > 20 ? ", …" : ""}`);
+  }
+  if ((projection.map?.tags ?? []).some((t) => t.name === SKILL_TYPE && t.count > 0)) {
+    lines.push(`- Skills: before a task, list them with \`GET /api/records?type=${encodeURIComponent(SKILL_TYPE)}\`; when one's description matches the task, read it in full and follow it.`);
+  }
+  return lines.join("\n");
+}
+
 export async function handleApiBrief(
   req: Request,
   ctx: RestContext,
@@ -403,17 +502,10 @@ export async function handleApiBrief(
   }
 
   const reach = connectionReach(level, tagScope.raw);
-  const mcpBrief = projectionToMarkdown({
-    vaultName,
-    description,
-    projection,
-    coordinates: { hubOrigin: origin, hubOriginKnown: true },
-    attachments: { ticketsEnabled: false, readEnabled: false, addEnabled: canWrite },
-    writes: canWrite,
-    words: recordWords,
-    reach,
-    docs: docsCtx.origin ? { origin: docsCtx.origin, version: docsCtx.version } : null,
-  });
+  // T-797 H2: the vault in REST's words. MCP's connect-time brief (projectionToMarkdown) names tools an HTTP caller
+  // can't call (`query-records`, `docs {search}`, `add-attachment`), so it isn't sent here.
+  const vaultBrief = restVaultBrief(projection, description);
+  const restProjection: VaultProjection = { ...projection, query_hints: [...REST_QUERY_HINTS] };
 
   const endpoints = endpointsFor({ level, tagScoped: tagScope.allowed !== null, member: auth?.member === true });
   const docsOrigin = docsCtx.origin ? docsCtx.origin.replace(/\/+$/, "") : null;
@@ -474,9 +566,12 @@ export async function handleApiBrief(
         ...(ep.params ? { params: ep.params } : {}),
       })),
       rules,
+      shapes: canWrite
+        ? REST_SHAPES
+        : { sort: REST_SHAPES.sort, paging: REST_SHAPES.paging, slashes: REST_SHAPES.slashes, warnings_header: REST_SHAPES.warnings_header },
       errors: errorDocs,
-      projection,
-      brief: mcpBrief,
+      projection: restProjection,
+      brief: vaultBrief,
     };
     const res = json(payload, 200);
     res.headers.set("Vary", "Accept");
@@ -511,6 +606,23 @@ export async function handleApiBrief(
   }
   md.push("");
 
+  if (canWrite) {
+    md.push("## Write shapes");
+    md.push("");
+    md.push(`- **Type fields:** ${REST_SHAPES.type_fields}`);
+    md.push(`- **Create:** ${REST_SHAPES.create}`);
+    md.push(`- **Update:** ${REST_SHAPES.update}`);
+    md.push("");
+  }
+  md.push("## Query shapes");
+  md.push("");
+  for (const h of REST_QUERY_HINTS) md.push(`- \`${h.replace(" — ", "\` — ")}`);
+  md.push(`- **Sort:** ${REST_SHAPES.sort}`);
+  md.push(`- **Paging:** ${REST_SHAPES.paging}`);
+  md.push(`- **Names with a \`/\`:** ${REST_SHAPES.slashes}`);
+  md.push(`- **Warnings:** ${REST_SHAPES.warnings_header}`);
+  md.push("");
+
   md.push("## Key Rules");
   md.push("");
   if (canWrite) md.push(`- **Concurrency (\`if_updated_at\`):** ${KEY_RULES.concurrency}`);
@@ -539,9 +651,9 @@ export async function handleApiBrief(
     md.push("");
   }
 
-  md.push("## Vault Brief");
+  md.push("## This vault");
   md.push("");
-  md.push(mcpBrief);
+  md.push(vaultBrief);
   md.push("");
 
   const headers = new Headers({

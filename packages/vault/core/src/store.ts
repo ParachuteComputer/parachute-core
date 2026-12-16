@@ -33,6 +33,8 @@ import {
   syncFieldLinks,
   snapshotLinks,
   restoreSavedLinks,
+  snapshotMembership,
+  deletedMembership,
   type SavedLink,
   healOrphansOf,
   readRows,
@@ -1425,10 +1427,16 @@ export class BunSqliteStore implements Store {
     if (!v) throw new HistoryNotFoundError(id, versionIx);
     if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
     if (opts.if_updated_at !== undefined) throw new noteOps.ConflictError(id, tomb.path, null, opts.if_updated_at);
+    // T-797 M3: the types and plain tags its delete kept come back with it (a record deleted before they were kept has
+    // none to give). A name that is no longer a type stays off: restoring must not make a type someone deleted.
+    const kept = restorableMembership(this.db, deletedMembership(this.db, id, tomb.version_ix));
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ tags: [...kept.types, ...kept.tags] }, false, skillTypeNames(this.db));
+    }
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
     const reshapedDeleted = reshape({
-      types: [],
-      tags: [],
+      types: kept.types,
+      tags: kept.tags,
       fields: v.metadata ?? {},
       path: tomb.path ?? null,
       extension: v.extension ?? null,
@@ -1644,11 +1652,12 @@ export class BunSqliteStore implements Store {
     if (opts?.captureHistory !== false) {
       const prior = readPriorNoteRow(this.db, id);
       if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
-      if (prior && savedLinks.length > 0) {
+      // T-797 M3: and its types and plain tags, as one more entry no link reader takes (wikilinks.ts SavedMembership).
+      if (prior) {
         this.db.prepare(
           `UPDATE note_versions SET links = ? WHERE note_id = ? AND op = 'delete'
             AND version_ix = (SELECT MAX(version_ix) FROM note_versions WHERE note_id = ? AND op = 'delete')`,
-        ).run(JSON.stringify(savedLinks), id, id);
+        ).run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id)]), id, id);
       }
     }
     noteKeyName(this.db, opts?.via ?? null);
@@ -2935,3 +2944,22 @@ function historyOpFor(u: Parameters<Store["updateNote"]>[1]): HistoryOp {
 }
 export { HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES };
 export type { HistoryPolicy, HistoryOp, VersionRow, CompactResult, CompactSummary };
+
+/**
+ * T-797 M3: of the types and plain tags a deleted record's delete version kept, what a restore gives back: a type that
+ * is still a type (or a built-in), a plain tag as a plain tag, or as a type if it was made one since. A type deleted
+ * or made a plain tag since is left off (`left`), never made again by the restore.
+ */
+export function restorableMembership(
+  db: Database,
+  kept: { types: string[]; tags: string[] } | null,
+): { types: string[]; tags: string[]; left: string[]; kept: boolean } {
+  if (!kept) return { types: [], tags: [], left: [], kept: false };
+  const isType = (n: string) => isBuiltinType(n) || !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(n);
+  const types: string[] = [];
+  const tags: string[] = [];
+  const left: string[] = [];
+  for (const t of kept.types) (isType(t) ? types : left).push(t);
+  for (const t of kept.tags) (isType(t) ? types : tags).push(t);
+  return { types: [...new Set(types)], tags: [...new Set(tags)], left, kept: true };
+}

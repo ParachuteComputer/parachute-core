@@ -178,7 +178,7 @@ export function conflictResponse(e: any): Response | null {
         path: e.note_path ?? null,
         note_id: e.note_id,
         message: e.message,
-        hint: "re-read the note (GET) and re-apply your change against its current `updated_at`, or pass `force: true` to overwrite",
+        hint: "re-read the note (GET) and re-apply your change against its current `updatedAt` (send it as `if_updated_at`), or pass `force: true` to overwrite",
         // Legacy fields — kept for the lens VaultConflictError shim and
         // any other pre-launch callers. Safe to drop post-launch.
         error: "conflict",
@@ -412,4 +412,32 @@ export function resolveForErase(
     }
     throw e;
   }
+}
+
+/**
+ * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
+ * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme`. The name goes in
+ * one path segment with `/` sent as `%2F`, or in the query. Built from the request alone: it says nothing about
+ * whether such a record or type exists.
+ */
+export function slashedNameNotFound(
+  what: "record" | "type" | "tag",
+  rest: string,
+  queryParam: "path" | "name" | "tag",
+): Record<string, unknown> {
+  let name = rest;
+  try {
+    name = decodeURIComponent(rest);
+  } catch {
+    // left as sent
+  }
+  const encoded = name.split("/").map(encodeURIComponent).join("%2F");
+  const base = what === "record" ? "records" : what === "type" ? "types" : "tags";
+  return {
+    error: "Not found",
+    error_type: "not_found",
+    message: `No route matches /${base}/${rest}. If "${name}" is a ${what === "record" ? "record's path" : `${what} name`}, send it as one path segment with each \`/\` as %2F, or in the query.`,
+    hint: `use /api/${base}/${encoded}, or /api/${base}?${queryParam}=${encodeURIComponent(name)}`,
+    did_you_mean: `/api/${base}/${encoded}`,
+  };
 }

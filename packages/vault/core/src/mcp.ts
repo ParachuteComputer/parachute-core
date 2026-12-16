@@ -3586,6 +3586,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               { error_type: "invalid_request", field: "fields", hint: 'pass e.g. {"fields": {"status": {"type": "string"}}}' },
             );
           }
+          // T-797 H1: the same refusal as REST's PUT /api/types/:name for a key no field takes.
+          const unknownKey = tagSchemaOps.findUnknownFieldSpecKey(
+            params.fields as Record<string, unknown>,
+            (existing?.fields ?? null) as Record<string, unknown> | null,
+          );
+          if (unknownKey) {
+            const words = tagSchemaOps.unknownFieldSpecKeyMessage(unknownKey);
+            throw structuredError(words.message, {
+              error_type: "unknown_parameter",
+              field: `fields.${unknownKey.field}.${unknownKey.key}`,
+              hint: words.hint,
+            });
+          }
         }
 
         // ---- fields: three-way semantics, distinguishing `null` from

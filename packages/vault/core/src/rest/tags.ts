@@ -63,7 +63,7 @@ import {
   tagScopeForbidden,
   tagVisibleInScope,
 } from "./scope.js";
-import { conflictResponse } from "./helpers.js";
+import { conflictResponse, slashedNameNotFound } from "./helpers.js";
 import type { DoorHost, RestContext, TagScopeCtx, TagTokenReference } from "./host.js";
 
 // ---------------------------------------------------------------------------
@@ -82,7 +82,7 @@ function typeWriteRefusal(problem: TypeRefusal): Response {
     return json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, hint: MEMBER_HINT }, 403);
   }
   return problem.needsAdmin
-    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin" }, 403)
+    ? json({ error: "Forbidden", error_type: "insufficient_scope", message: problem.message, required_scope: "vault:admin", hint: "an admin key can make this change; a write key may define a new type, add fields, or make lossless changes" }, 403)
     : json({ error: problem.message, error_type: "invalid_type_change", message: problem.message }, 400);
 }
 
@@ -551,7 +551,8 @@ export async function handleTags(
 
   // Routes with tag name
   const nameMatch = subpath.match(/^\/([^/]+)$/);
-  if (!nameMatch) return json({ error: "Not found", error_type: "not_found" }, 404);
+  // T-797 H3: `/types/parachute/theme` is no route; a name with a `/` goes in one segment, as %2F.
+  if (!nameMatch) return json(slashedNameNotFound(isTypesSpace ? "type" : "tag", subpath.replace(/^\//, ""), isTypesSpace ? "name" : "tag"), 404);
   const tagName = decodeURIComponent(nameMatch[1]!);
 
   // GET /tags/:name — single tag detail (full record)
@@ -711,6 +712,28 @@ export async function handleTags(
         },
         400,
       );
+    }
+    // T-797 H1: a key no field takes (`values`, `target`, `multiple`) was stored and ignored, so `strict` enforced
+    // nothing; refused here, before the write-tier judgement, so it never reads as needing admin.
+    if (isMap(body.fields)) {
+      const unknownKey = tagSchemaOps.findUnknownFieldSpecKey(
+        body.fields as Record<string, unknown>,
+        ((await store.getTagSchema(putTagName))?.fields ?? null) as Record<string, unknown> | null,
+      );
+      if (unknownKey) {
+        const words = tagSchemaOps.unknownFieldSpecKeyMessage(unknownKey);
+        return json(
+          {
+            error: "unknown_parameter",
+            error_type: "unknown_parameter",
+            field: `fields.${unknownKey.field}.${unknownKey.key}`,
+            message: words.message,
+            hint: words.hint,
+            ...(unknownKey.did_you_mean ? { did_you_mean: unknownKey.did_you_mean } : {}),
+          },
+          400,
+        );
+      }
     }
     const replaceFields = body.replace_fields === true;
     // T-476 (docs/contracts/write-defines-types.md): a type defined here records who defined it, as on MCP. A write

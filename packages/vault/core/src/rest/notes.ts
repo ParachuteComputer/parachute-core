@@ -9,7 +9,7 @@
  */
 
 import type { Note, Store } from "../types.js";
-import { holdUpdated } from "../store.js";
+import { holdUpdated, restorableMembership } from "../store.js";
 import { BuiltinRecordError, BuiltinTypeLockedError, flattenLegacyThemeWrite, reshape } from "../builtin-types.js";
 import { applyContentRange } from "../content-range.js";
 import { sanitizeOriginalName } from "../attachment/policy.js";
@@ -136,6 +136,7 @@ import {
   narrowByVisibleBrokenness,
   narrowLinkWarningsForVisibility,
   unresolvedLinkWarning,
+  deletedMembership,
 } from "../wikilinks.js";
 import { appendWarningsHeader, json, jsonWithWarnings, parseJsonBody, parseOptionalJsonBody } from "./json.js";
 import {
@@ -199,6 +200,7 @@ import {
   resolveForErase,
   resolveNote,
   skillsAreHidden,
+  slashedNameNotFound,
   vis,
   type RestDb,
 } from "./helpers.js";
@@ -551,6 +553,23 @@ function parseIncludeDerived(url: URL): boolean {
 // ---------------------------------------------------------------------------
 // Notes — GET/POST/PATCH/DELETE /api/notes[/:idOrPath]
 // ---------------------------------------------------------------------------
+
+/** `if_exists` on a create (vault#555): what to do when the path is taken. */
+const IF_EXISTS_VALUES: readonly string[] = ["error", "ignore", "update", "replace"];
+/** Words for those values that people and models reach for. */
+const IF_EXISTS_ALIASES: Readonly<Record<string, string>> = {
+  skip: "ignore",
+  keep: "ignore",
+  return: "ignore",
+  existing: "ignore",
+  merge: "update",
+  upsert: "update",
+  patch: "update",
+  overwrite: "replace",
+  force: "replace",
+  fail: "error",
+  reject: "error",
+};
 
 export async function handleNotes(
   req: Request,
@@ -1670,6 +1689,27 @@ async function handleNotesInner(
         }
       }
 
+      // T-797 M2: an `if_exists` the vault doesn't know (`skip`, `overwrite`) used to fall back to `error` in silence.
+      for (let i = 0; i < items.length; i++) {
+        const ie = items[i].if_exists;
+        if (ie !== undefined && ie !== null && !IF_EXISTS_VALUES.includes(ie)) {
+          const near = typeof ie === "string" ? IF_EXISTS_ALIASES[ie.toLowerCase()] : undefined;
+          return json(
+            {
+              error: `if_exists takes ${IF_EXISTS_VALUES.join(", ")}; got ${JSON.stringify(ie)}.${near ? ` Did you mean \`${near}\`?` : ""} Nothing was written.`,
+              error_type: "invalid_request",
+              field: "if_exists",
+              ...(body.notes === undefined ? {} : { index: i }),
+              got: ie,
+              valid: IF_EXISTS_VALUES,
+              ...(near ? { did_you_mean: near } : {}),
+              hint: "if_exists: error (the default: 409 when the path is taken), ignore (keep the record as it is), update (merge into it) or replace (overwrite it)",
+            },
+            400,
+          );
+        }
+      }
+
       // T-655 B1, B5: refuse a link the vault won't add before anything is written.
       for (let i = 0; i < items.length; i++) {
         const refused = linkEntriesRefusal(items[i].links, "links", body.notes === undefined ? undefined : i)
@@ -2062,7 +2102,8 @@ async function handleNotesInner(
               error: "path_conflict",
               path: e.path,
               message: e.message,
-              hint: "pass a different `path`, or omit it to let the vault assign one",
+              // T-797 M2: the upsert is the usual fix, so the hint names it.
+              hint: "pass a different `path`, omit it to let the vault assign one, or pass `if_exists`: ignore (keep the record), update (merge into it) or replace (overwrite it)",
             },
             409,
           );
@@ -2697,11 +2738,13 @@ async function handleNotesInner(
         if (!version) return json({ error: "Not found", error_type: "not_found", ...(imported ? selector : {}) }, 404);
         // Schema 34 (T-643 §8.2): reshape a pre-v34 restored version before validating against current schemas.
         const restorePath = note ? note.path : latestTombstone(db, id)?.path;
+        // T-797 M3: a deleted record comes back with the types and plain tags its delete kept (store.ts).
+        const keptMembership = note ? null : restorableMembership(db, deletedMembership(db, id));
         const reshapedRestore = reshape({
           path: restorePath ?? null,
           extension: note?.extension ?? "md",
-          types: note?.types ?? [],
-          tags: note?.tags ?? [],
+          types: note?.types ?? keptMembership?.types ?? [],
+          tags: note?.tags ?? keptMembership?.tags ?? [],
           fields: (version.metadata ?? {}) as Record<string, unknown>,
         });
         const restoredTags = [...new Set([...reshapedRestore.types, ...reshapedRestore.tags])];
@@ -2730,9 +2773,23 @@ async function handleNotesInner(
           else validated = { ...validated, validation_status: vs };
         }
         const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
+        const restoreWarnings = keptMembership && !keptMembership.kept
+          ? [{
+              code: "restored_without_types",
+              message: "This record was deleted before a delete kept its types and tags, so any it had are not back. Add them with PATCH /api/records/:id {\"types\": {\"add\": [...]}, \"tags\": {\"add\": [...]}}.",
+            }]
+          : keptMembership && keptMembership.left.length > 0
+            ? [{
+                code: "types_left_off",
+                // Only names the restoring key could see: a scoped key can't restore a deleted record (above).
+                types: keptMembership.left,
+                message: `It had these types, which are no longer types, so they were left off: ${keptMembership.left.join(", ")}.`,
+              }]
+            : [];
         return Response.json(
           {
             ...validated,
+            ...(restoreWarnings.length > 0 ? { warnings: [...((validated as { warnings?: unknown[] }).warnings ?? []), ...restoreWarnings] } : {}),
             restored_from: "import_ix" in selector ? selector : selector.version_ix,
             recreated: !note,
             ...(includeRestoreRev ? { skills_rev_after: restoreRevAfter } : {}),
@@ -2749,7 +2806,9 @@ async function handleNotesInner(
     return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
   }
 
-  if (sub !== "") return json({ error: "Not found", error_type: "not_found" }, 404);
+  // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
+  // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
+  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path"), 404);
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {

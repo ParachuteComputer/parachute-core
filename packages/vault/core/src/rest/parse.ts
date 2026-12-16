@@ -718,6 +718,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
   const pageLimit = clampListLimit(limitParsed.value);
+  const sortParsed = parseSortParam(url);
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const pathVal = parseQuery(url, "path") ?? undefined;
@@ -775,7 +776,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // ignored. The MCP `date_from` / `date_to` shorthand is a separate,
     // supported convenience and is unaffected.
     ...(bracket.dateFilter ? { dateFilter: bracket.dateFilter } : {}),
-    sort: (parseQuery(url, "sort") as "asc" | "desc") ?? undefined,
+    sort: sortParsed.sort,
     orderBy: parseQuery(url, "order_by") ?? undefined,
     limit: pageLimit.limit,
     offset: offsetParsed.value,
@@ -787,7 +788,36 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     hasSearch,
     hasNear,
     hasCursor,
-    limitWarnings: pageLimit.warnings,
+    limitWarnings: [...(pageLimit.warnings ?? []), ...(sortParsed.warning ? [sortParsed.warning] : [])],
+  };
+}
+
+/**
+ * `?sort=`: `asc` (oldest first, the default) or `desc` (newest first), in any case. Anything else used to sort
+ * oldest-first in silence (T-797 M1: `sort=newest` gave the oldest); now it still sorts by the default and says so in
+ * a `invalid_value` warning naming the two values and the nearer one.
+ */
+export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; warning?: QueryWarning } {
+  const raw = parseQuery(url, "sort");
+  if (raw === null || raw === "") return { sort: undefined };
+  const v = raw.trim().toLowerCase();
+  if (v === "asc" || v === "desc") return { sort: v };
+  const newest = /new|late|recent|desc|down|^-|last/.test(v);
+  const oldest = /old|earl|asc|up|first/.test(v);
+  const near = newest && !oldest ? "desc" : oldest && !newest ? "asc" : undefined;
+  return {
+    sort: undefined,
+    warning: {
+      code: "invalid_value",
+      param: "sort",
+      got: raw,
+      valid: ["asc", "desc"],
+      ...(near ? { did_you_mean: near } : {}),
+      message:
+        `\`sort=${raw}\` was ignored: sort takes \`asc\` (oldest first, the default) or \`desc\` (newest first).` +
+        (near ? ` Did you mean \`sort=${near}\`?` : "") +
+        " To order by a field, pass order_by=<field>.",
+    },
   };
 }
 

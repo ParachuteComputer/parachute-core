@@ -283,7 +283,7 @@ export function truncatedResultsWarning(
   const pageHint =
     channel === "mcp"
       ? `Pass cursor: "" to page, or sort: "desc" for newest-first.`
-      : "Pass ?cursor= to page, or sort=desc for newest-first.";
+      : "To page, pass ?cursor= (empty on the first page): the answer becomes {records, next_cursor} ({notes, next_cursor} on /api/notes), and ?cursor=<next_cursor> reads the next page. Or sort=desc for newest-first.";
   return {
     code: "truncated",
     message: `${limit} = limit rows returned; there may be more. ${pageHint}`,
