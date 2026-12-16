@@ -529,88 +529,84 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
     }
   });
 
+  // T-592: a made-up second admin, and its removal whatever happens (on a door kept between runs, a second admin left
+  // behind would break "the sole admin is refused" above).
+  async function secondAdmin(tag: string, prefix: string) {
+    const name = `${prefix}_${tag}`;
+    const pw = `${prefix}-final-pass-5678`;
+    const adminHeaders = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
+    const session = await redeemProvisioningInvite(adminHeaders, `${prefix}-${tag}`, name, pw);
+    const id = await userIdOf(adminHeaders, name);
+    const erase = () =>
+      safeFetch(`${d.issuer}/api/users/${enc(id)}/erase`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ confirm: name }) });
+    const cleanUp = async () => {
+      const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
+      const left = ((await res.json()) as { users: { id: string }[] }).users.some((u) => u.id === id);
+      if (left) expect((await erase()).status).toBe(200);
+    };
+    // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
+    const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ assigned_vaults: [] }),
+    });
+    expect(cleared.status, await cleared.clone().text()).toBe(200);
+    const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    return { name, pw, id, session, erase, cleanUp };
+  }
+
   // T-592 S3-C1: the admin app's bearer (GET /admin/host-admin-token: 10 minutes, never written to the token list)
   // used to keep working after its admin was erased, until it expired. It dies with the account.
   test("an erased admin's admin-app bearer is refused at once", async () => {
-    const tag = runId("ea").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
-    const name = `carol_${tag}`;
-    const pw = "carol-final-pass-5678";
-    const adminHeaders = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
-    const session = await redeemProvisioningInvite(adminHeaders, `carol-${tag}`, name, pw);
-    const id = await userIdOf(adminHeaders, name);
-    // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
-    const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
-      method: "PATCH",
-      headers: adminHeaders,
-      body: JSON.stringify({ assigned_vaults: [] }),
-    });
-    expect(cleared.status, await cleared.clone().text()).toBe(200);
-    const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
-    expect(promoted.status, await promoted.clone().text()).toBe(200);
-
-    const minted = await safeFetch(`${d.issuer}/admin/host-admin-token`, { headers: { cookie: session.cookie } });
-    expect(minted.status, await minted.clone().text()).toBe(200);
-    const bearer = ((await minted.json()) as { token: string }).token;
-    const asCarol = () => safeFetch(`${d.issuer}/api/users`, { headers: { authorization: `Bearer ${bearer}` } });
-    expect((await asCarol()).status).toBe(200);
-
-    const erased = await safeFetch(`${d.issuer}/api/users/${enc(id)}/erase`, {
-      method: "POST",
-      headers: adminHeaders,
-      body: JSON.stringify({ confirm: name }),
-    });
-    expect(erased.status, await erased.clone().text()).toBe(200);
-    expect((await asCarol()).status).toBe(401);
+    const carol = await secondAdmin(runId("ea").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "carol");
+    try {
+      const minted = await safeFetch(`${d.issuer}/admin/host-admin-token`, { headers: { cookie: carol.session.cookie } });
+      expect(minted.status, await minted.clone().text()).toBe(200);
+      const bearer = ((await minted.json()) as { token: string }).token;
+      const asCarol = () => safeFetch(`${d.issuer}/api/users`, { headers: { authorization: `Bearer ${bearer}` } });
+      expect((await asCarol()).status).toBe(200);
+      const erased = await carol.erase();
+      expect(erased.status, await erased.clone().text()).toBe(200);
+      expect((await asCarol()).status).toBe(401);
+    } finally {
+      await carol.cleanUp();
+    }
   });
 
   // T-592 S3-C2: an admin's browser session deleting its own account passes the admin screen-lock, as every other
-  // admin act from the browser does. Session A sets a PIN (which unlocks A); session B, signed in before, is locked.
+  // admin act from the browser does. The owner's session sets a PIN; only the session that sets it is unlocked, so
+  // dave's session is locked. The owner's session removes the PIN again, checked, since the PIN is box-wide.
   test("POST /account/delete from a locked admin session is refused 423 until the lock is gone", async () => {
-    const tag = runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
-    const name = `dave_${tag}`;
-    const pw = "dave-final-pass-5678";
-    const adminHeaders = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
-    const a = await redeemProvisioningInvite(adminHeaders, `dave-${tag}`, name, pw);
-    const id = await userIdOf(adminHeaders, name);
-    // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
-    const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
-      method: "PATCH",
-      headers: adminHeaders,
-      body: JSON.stringify({ assigned_vaults: [] }),
-    });
-    expect(cleared.status, await cleared.clone().text()).toBe(200);
-    const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
-    expect(promoted.status, await promoted.clone().text()).toBe(200);
-    const b = await loginUser(name, pw, pw);
+    const dave = await secondAdmin(runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "dave");
+    const owner = d.signIn as { cookie: string; csrf: string };
     const lock = (path: string, body: Record<string, unknown>) =>
       safeFetch(`${d.issuer}/api/admin-lock${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: d.issuer, cookie: a.cookie, "x-csrf-token": a.csrf },
-        body: JSON.stringify({ ...body, __csrf: a.csrf }),
+        headers: { "content-type": "application/json", origin: d.issuer, cookie: owner.cookie, "x-csrf-token": owner.csrf },
+        body: JSON.stringify({ ...body, __csrf: owner.csrf }),
       });
-    const deleteAsB = () =>
+    const deleteAsDave = () =>
       safeFetch(`${d.issuer}/account/delete`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: d.issuer, cookie: b.cookie, "x-csrf-token": b.csrf },
-        body: JSON.stringify({ confirm: name, __csrf: b.csrf }),
+        headers: { "content-type": "application/json", origin: d.issuer, cookie: dave.session.cookie, "x-csrf-token": dave.session.csrf },
+        body: JSON.stringify({ confirm: dave.name, __csrf: dave.session.csrf }),
       });
-
-    const set = await lock("/set", { pin: "246810" });
-    expect(set.status, await set.clone().text()).toBe(201);
-    let removed = false;
     try {
-      const locked = await deleteAsB();
-      expect(locked.status, await locked.clone().text()).toBe(423);
-      expect(((await locked.json()) as { error: string }).error).toBe("locked");
-      expect((await userIdOf(adminHeaders, name))).toBe(id);
-      const rm = await lock("/remove", { current_pin: "246810" });
-      expect(rm.status, await rm.clone().text()).toBe(200);
-      removed = true;
+      const set = await lock("/set", { pin: "246810" });
+      expect(set.status, await set.clone().text()).toBe(201);
+      try {
+        const locked = await deleteAsDave();
+        expect(locked.status, await locked.clone().text()).toBe(423);
+        expect(((await locked.json()) as { error: string }).error).toBe("locked");
+      } finally {
+        const rm = await lock("/remove", { current_pin: "246810" });
+        expect(rm.status, await rm.clone().text()).toBe(200);
+      }
+      const gone = await deleteAsDave();
+      expect(gone.status, await gone.clone().text()).toBe(200);
     } finally {
-      // The PIN is box-wide: never leave it set for the contracts after this one.
-      if (!removed) await lock("/remove", { current_pin: "246810" });
+      await dave.cleanUp();
     }
-    const gone = await deleteAsB();
-    expect(gone.status, await gone.clone().text()).toBe(200);
   });
 });
