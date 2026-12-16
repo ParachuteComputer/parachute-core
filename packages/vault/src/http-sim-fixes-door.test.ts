@@ -383,7 +383,7 @@ describe("T-797 review: the smaller edges", () => {
     expect(r.body.did_you_mean).not.toBe("required");
     const nf = await call(w, "GET", "/records?sort=newest_first");
     expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
-    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc" };
+    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc", nulls_last: undefined, constructor: undefined };
     for (const [given, want] of Object.entries(guesses)) {
       const g = await call(w, "GET", `/records?sort=${encodeURIComponent(given)}`);
       expect(g.warnings.find((x) => x.param === "sort")?.did_you_mean, given).toBe(want);
@@ -425,6 +425,10 @@ describe("T-797 review: the smaller edges", () => {
     expect(trailing.status).toBe(404);
     expect(trailing.body.did_you_mean).toBeUndefined();
     expect((await call(w, "GET", "/types/h3client/effective/")).body.did_you_mean).toBeUndefined();
+    // A route's word as the second folder of a real path still gets the hint; a GET is split only at a route it reads.
+    expect((await call(w, "GET", "/records/H3Plans/migrate/2025")).body.did_you_mean).toBe("/api/records/H3Plans%2Fmigrate%2F2025");
+    expect((await call(w, "GET", "/records/H3Ops/Runbooks/restore")).body.did_you_mean).toBe("/api/records/H3Ops%2FRunbooks%2Frestore");
+    expect((await call(w, "GET", "/types/doc/attachments")).body.did_you_mean).toBe("/api/types/doc%2Fattachments");
   });
 
   test("a tag-scoped read key changing a type is not told a write key would do", async () => {

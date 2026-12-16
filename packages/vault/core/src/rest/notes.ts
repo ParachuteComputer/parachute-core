@@ -201,6 +201,7 @@ import {
   resolveNote,
   skillsAreHidden,
   slashedNameNotFound,
+  RECORD_GET_SUB_ROUTE,
   RECORD_SUB_ROUTE,
   vis,
   type RestDb,
@@ -2805,13 +2806,12 @@ async function handleNotesInner(
         }
         const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
         const restoredTypes = new Set(restored.types ?? []);
-        // A kept type is back when a name it adds to the reshaped record is on it (a pre-v34 version may rename it; a
-        // built-in type the old tags or fields reshape to comes with no kept type and proves none back).
+        // A kept type is back when it is on the record, or a name only it adds to the reshaped record is (a pre-v34
+        // version may rename it; a built-in type the old tags or fields reshape to by themselves proves no kept type back).
         const shapedWithout = new Set(keptMembership ? shapeFor([]).types : []);
         const addedBy = (t: string) => shapeFor([t]).types.filter((n) => !shapedWithout.has(n));
-        const leftOff = keptMembership
-          ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !addedBy(t).some((n) => restoredTypes.has(n)))])]
-          : [];
+        const isBack = (t: string) => restoredTypes.has(t) || addedBy(t).some((n) => restoredTypes.has(n));
+        const leftOff = keptMembership ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !isBack(t))])] : [];
         const restoreWarnings = keptMembership && !keptMembership.kept
           ? [{
               code: "restored_without_types",
@@ -2847,7 +2847,7 @@ async function handleNotesInner(
 
   // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
   // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
-  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", RECORD_SUB_ROUTE) ?? { error: "Not found", error_type: "not_found" }, 404);
+  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", method === "GET" || method === "HEAD" ? RECORD_GET_SUB_ROUTE : RECORD_SUB_ROUTE) ?? { error: "Not found", error_type: "not_found" }, 404);
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {

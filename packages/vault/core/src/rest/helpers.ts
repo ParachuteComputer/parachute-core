@@ -419,16 +419,17 @@ export function resolveForErase(
  * whole shape: a folder that happens to be called `imports` is part of a path, not a route.
  */
 export const RECORD_SUB_ROUTE = /^(?:versions(?:\/\d+)?|imports\/\d+|restore|attachments(?:\/[^/]+(?:\/transcript)?)?|retry-transcription)$/;
+/** The ones a GET reads (restore and retry-transcription are POST only). */
+export const RECORD_GET_SUB_ROUTE = /^(?:versions(?:\/\d+)?|imports\/\d+|attachments(?:\/[^/]+(?:\/transcript)?)?)$/;
 export const TYPE_SUB_ROUTE = /^(?:effective|conformance|rename|migrate|promote)$/;
-/** A sub-route's word after a one-segment id (`/records/<id>/versions/`, `/types/<name>/effective/`): no slashed name. */
-const ROUTE_WORD = /^(?:versions|imports|restore|attachments|retry-transcription|effective|conformance|rename|migrate|promote)$/;
+export const TYPE_GET_SUB_ROUTE = /^(?:effective|conformance)$/;
 
 /**
  * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
  * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme/effective`. The name
  * goes in one path segment with `/` sent as `%2F` (a sub-route after it stays as it is), or in the query. Built from
- * the request alone: it says nothing about whether such a record or type exists. `null`: no slashed name here (a
- * one-segment id followed by a route's word), so a plain 404.
+ * the request alone: it says nothing about whether such a record or type exists. `subRoute` is the sub-routes the
+ * request's method serves. `null`: no slashed name here (a one-segment id and a sub-route), so a plain 404.
  */
 export function slashedNameNotFound(
   what: "record" | "type" | "tag",
@@ -443,7 +444,8 @@ export function slashedNameNotFound(
     // left as sent
   }
   const parts = raw.split("/").filter((p) => p !== "");
-  if (parts.length < 2 || ROUTE_WORD.test(parts[1]!)) return null;
+  // `/records/<id>/versions/` (a trailing slash) is a one-segment id and its sub-route, not a slashed name.
+  if (parts.length < 2 || subRoute.test(parts.slice(1).join("/"))) return null;
   // `Clients/Alex/versions/3`: the name is what comes before the first tail, past its first two segments, that is a
   // whole sub-route.
   const at = parts.findIndex((_, i) => i >= 2 && subRoute.test(parts.slice(i).join("/")));
