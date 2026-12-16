@@ -10,7 +10,7 @@
 
 import type { Note, Store } from "../types.js";
 import { holdUpdated } from "../store.js";
-import { BuiltinRecordError, BuiltinTypeLockedError, reshape } from "../builtin-types.js";
+import { BuiltinRecordError, BuiltinTypeLockedError, flattenLegacyThemeWrite, reshape } from "../builtin-types.js";
 import { applyContentRange } from "../content-range.js";
 import { sanitizeOriginalName } from "../attachment/policy.js";
 import { expandContent } from "../expand.js";
@@ -1726,24 +1726,25 @@ async function handleNotesInner(
         if (mode === "ignore") {
           return { note: existingNote, noMutate: true };
         }
+        const incomingTags: string[] = item.tags ?? [];
+        const projectedTags = new Set<string>([...(existingNote.tags ?? []), ...incomingTags]);
         const updates: { content?: string; metadata?: Record<string, unknown> } = {};
         if (mode === "update") {
           if (item.content !== undefined) updates.content = item.content;
           if (item.metadata !== undefined) {
+            const incomingMeta = flattenLegacyThemeWrite([...projectedTags], item.metadata, { forMerge: true })!;
             updates.metadata = mergeMetadata(
               existingNote.metadata as Record<string, unknown> | null | undefined,
-              item.metadata,
+              incomingMeta,
             );
           }
         } else {
           // "replace" — PUT semantics: content/metadata become exactly this
           // payload (empty default when omitted), never merged.
           updates.content = item.content ?? "";
-          updates.metadata = item.metadata ?? {};
+          updates.metadata = flattenLegacyThemeWrite([...projectedTags], item.metadata ?? {}, { forMerge: false }) ?? {};
         }
 
-        const incomingTags: string[] = item.tags ?? [];
-        const projectedTags = new Set<string>([...(existingNote.tags ?? []), ...incomingTags]);
         const projectedMetadata = updates.metadata ?? ((existingNote.metadata as Record<string, unknown>) ?? {});
         gateStrictWrite(store, host, writeCtx, { path: existingNote.path, tags: [...projectedTags], metadata: projectedMetadata, defaultTags: incomingTags, wasPublished: (existingNote.metadata as Record<string, unknown> | undefined)?.published === true, wasTags: existingNote.tags }, tagScope);
 
@@ -1840,12 +1841,13 @@ async function handleNotesInner(
             continue;
           }
 
+          const createMeta = flattenLegacyThemeWrite(item.tags, item.metadata, { forMerge: false });
           // Strict-schema gate (vault#299) — reject before any write so a
           // mid-batch violation rolls back the batch transaction.
           gateStrictWrite(store, host, writeCtx, {
             path: item.path,
             tags: item.tags,
-            metadata: item.metadata,
+            metadata: createMeta,
             defaultTags: item.tags,
           }, tagScope);
           let note: Note;
@@ -1855,7 +1857,7 @@ async function handleNotesInner(
               id: item.id,
               path: item.path,
               tags: item.tags,
-              metadata: item.metadata,
+              metadata: createMeta,
               created_at: item.created_at,
               ...(extension !== undefined ? { extension } : {}),
               // Write-attribution (vault#298) — REST batch create.
@@ -2838,10 +2840,15 @@ async function handleNotesInner(
           // before); one a record already has, hidden from this caller or not, is the same 409 as POST's.
           const upsertCreatedAt = validateCreatedAt(body.createdAt ?? body.created_at);
           if (body.createdAt !== undefined && body.createdAt !== null) validateCreatedAt(body.created_at);
+          const upsertMeta = flattenLegacyThemeWrite(
+            tagsArr,
+            body.metadata as Record<string, unknown> | undefined,
+            { forMerge: false },
+          );
           const createOpts: Parameters<Store["createNote"]>[1] = {
             ...(idLooksLikePath ? { path: explicitPath ?? idOrPathStr } : { id: idOrPathStr, ...(explicitPath !== undefined ? { path: explicitPath } : {}) }),
             ...(tagsArr.length > 0 ? { tags: tagsArr } : {}),
-            ...(body.metadata !== undefined ? { metadata: body.metadata as Record<string, unknown> } : {}),
+            ...(upsertMeta !== undefined ? { metadata: upsertMeta } : {}),
             ...(upsertCreatedAt !== undefined ? { created_at: upsertCreatedAt } : {}),
             ...(createExt !== undefined ? { extension: createExt } : {}),
             // Write-attribution (vault#298) — REST upsert-create branch.
@@ -3180,9 +3187,14 @@ async function handleNotesInner(
         const mergedSchemaMap = resolveNoteSchemas(resolvedSchemas, { tags: [...projectedForMerge] }).mergedFields;
         const schemaFields = new Map<string, SchemaField>();
         for (const [k, { spec }] of mergedSchemaMap) schemaFields.set(k, spec);
+        const incomingMeta = flattenLegacyThemeWrite(
+          [...projectedForMerge],
+          body.metadata as Record<string, unknown>,
+          { forMerge: true },
+        )!;
         updates.metadata = mergeMetadata(
           note.metadata as Record<string, unknown> | null | undefined,
-          body.metadata as Record<string, unknown>,
+          incomingMeta,
           { replaceFields, schemaFields },
         );
       }

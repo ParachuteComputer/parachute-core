@@ -3,7 +3,7 @@
 // the `docs` tool), and the three texts agree with each other.
 import { describe, expect, test } from "bun:test";
 import { APPLET_PART_NAMES, APPLET_PARTS, APPLET_PARTS_FROM } from "./applet-parts.generated.ts";
-import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, DOCS_APPLET_LINKS } from "./build-recipes.ts";
+import { APPLET_EXAMPLES_LIST, APPLET_RECIPE, appletExamples, appletLook, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, pageOrApplet, WEBSITE_RECIPE } from "./build-recipes.ts";
 import { BUILTINS, validateBuiltinRecord } from "./builtin-types.ts";
 import { OFFLINE_PAGES } from "./docs-tool.ts";
 import { pagesAndAppletsFiles } from "./skill-files.ts";
@@ -13,7 +13,10 @@ const partsIn = (code: string) => (/import\s*\{([^}]*)\}\s*from\s*"parachute"/.e
 describe("the applet recipe's parts and examples", () => {
   test("the skill carries the catalogue and the examples, and the recipe links to both", () => {
     const files = pagesAndAppletsFiles();
-    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "live-page.md"]);
+    expect(Object.keys(files).sort()).toEqual(["SKILL.md", "applet-examples.md", "applet-parts.md", "applet.md", "change-the-look.md", "live-page.md", "website.md"]);
+    // T-798, T-800: the choosing page links its website and look recipes as files, not docs topics
+    expect(files["SKILL.md"]).toContain("(website.md)");
+    expect(files["SKILL.md"]).toContain("(change-the-look.md)");
     expect(files["applet.md"]).toContain("(applet-parts.md)");
     expect(files["applet.md"]).toContain("(applet-examples.md)");
     expect(files["applet-examples.md"]).toContain("(applet-parts.md)");
@@ -56,13 +59,66 @@ describe("the applet recipe's parts and examples", () => {
     expect(look).toMatch(/no CSS at all/);
     expect(look).toMatch(/The look is the person's/);
     expect(look).toMatch(/when\.stamp\(Date\.now\(\)\)\.slice\(0, 10\)/);
-    // one applet's own colour: only ever as a theme variable's value (the app's colour rule reads `color: … #000`
-    // in a condition as a colour of the applet's own, so the condition names system colours)
+    // one applet's own colour: wrapped for Daylight (`data-daylight`) and only ever as a theme variable's value
     const css = /```css\n([\s\S]*?)```/.exec(look)![1]!;
-    expect(css).toContain("body { --primary: #2f5470; --accent: #2f5470; }");
-    for (const line of css.split("\n").filter((l) => /#[0-9a-f]{3,8}\b/i.test(l))) expect(line, line).toMatch(/^\s*body \{ --primary: [^;]+; --accent: [^;]+; \}$/);
+    expect(css).toContain(':root:not([data-daylight="true"]) body { --primary: #2f5470; --accent: #2f5470; }');
+    for (const line of css.split("\n").filter((l) => /#[0-9a-f]{3,8}\b/i.test(l))) {
+      expect(line, line).toMatch(/^\s*:root:not\(\[data-daylight="true"\]\) body \{ --primary: [^;]+; --accent: [^;]+; \}$/);
+    }
+    // T-798: no deflection to Settings › Look; allows requested custom styling under Daylight, still, and no-network rules
+    expect(look).not.toContain("Settings › Look");
+    expect(look).toContain("Parachute/Theme");
+    expect(look).toContain("### Your own style");
+    expect(look).toContain('data-daylight="true"');
+    expect(look).toContain("still()");
+    expect(look).toMatch(/Nothing fetched/i);
     // its first code fences stay the whole example's (the door's contract test reads them)
     for (const fence of ["```tsx", "```json\ncreate-record"]) expect(APPLET_RECIPE.indexOf(fence), fence).toBeGreaterThan(APPLET_RECIPE.indexOf("## A whole one"));
+  });
+
+  test("T-798 & T-800: page-or-applet, build/change-the-look, and build/a-website are served offline and accurate", () => {
+    const choose = pageOrApplet({
+      livePage: `\`docs {topic: "${BUILD_TOPICS.livePage}"}\``,
+      applet: `\`docs {topic: "${BUILD_TOPICS.applet}"}\``,
+      website: `\`docs {topic: "${BUILD_TOPICS.website}"}\``,
+      look: `\`docs {topic: "${BUILD_TOPICS.look}"}\``,
+    });
+    expect(choose).toContain("Wanting a different look is not a reason to leave Parachute");
+    expect(choose).toContain("A standalone website");
+    expect(choose).toContain(`docs {topic: "${BUILD_TOPICS.website}"}`);
+    expect(choose).toContain(`docs {topic: "${BUILD_TOPICS.look}"}`);
+    expect(choose).toContain("MCP App");
+
+    // build/change-the-look: schema-34+ accurate, no dropped tokens map or four looks
+    expect(OFFLINE_PAGES[BUILD_TOPICS.look]?.body).toBe(CHANGE_THE_LOOK_RECIPE);
+    expect(CHANGE_THE_LOOK_RECIPE).toContain("Parachute/Theme");
+    expect(CHANGE_THE_LOOK_RECIPE).toContain("parachute/theme");
+    expect(CHANGE_THE_LOOK_RECIPE).toContain('"paper"');
+    expect(CHANGE_THE_LOOK_RECIPE).toContain('"ink"');
+    expect(CHANGE_THE_LOOK_RECIPE).toContain("parachute/setup");
+    expect(CHANGE_THE_LOOK_RECIPE).not.toMatch(/\bfour\b/i);
+    // the accent presets and densities the app knows (app src/theme/derive.ts)
+    for (const v of ["terracotta", "slate", "sage", "plum", "ochre", "graphite", '"regular"']) expect(CHANGE_THE_LOOK_RECIPE).toContain(v);
+    // Validate the example create-record in CHANGE_THE_LOOK_RECIPE against the real parachute/theme schema
+    const themeDef = BUILTINS.find((b) => b.type === "parachute/theme")!;
+    const themeArgs = JSON.parse(/```json\ncreate-record (\{[\s\S]*?\n\})\n```/.exec(CHANGE_THE_LOOK_RECIPE)![1]!);
+    expect(themeArgs.types).toEqual(["parachute/theme"]);
+    expect(validateBuiltinRecord(themeDef, themeArgs.fields).violations).toEqual([]);
+
+    // build/a-website: only the published package, the real OAuth PKCE + DCR + REST endpoints
+    expect(OFFLINE_PAGES[BUILD_TOPICS.website]?.body).toBe(WEBSITE_RECIPE);
+    expect(WEBSITE_RECIPE).toContain("@openparachute/surface-client");
+    // a new client lands "pending" and the signed-in visitor's consent approves it (oauth-handlers.ts, single consent)
+    expect(WEBSITE_RECIPE).toContain("starts as **pending**");
+    expect(WEBSITE_RECIPE).not.toMatch(/no separate admin approval/i);
+    expect(WEBSITE_RECIPE).not.toContain("applet-kit");
+    expect(WEBSITE_RECIPE).toContain("/.well-known/oauth-authorization-server");
+    expect(WEBSITE_RECIPE).toContain("/oauth/register");
+    expect(WEBSITE_RECIPE).toContain("/oauth/authorize");
+    expect(WEBSITE_RECIPE).toContain("/oauth/token");
+    expect(WEBSITE_RECIPE).toContain("code_challenge_method=S256");
+    expect(WEBSITE_RECIPE).toContain("/oauth/callback");
+    expect(WEBSITE_RECIPE).toContain("/api/records");
   });
 
   test("the recipe matches docs/WRITE-AN-APPLET.md: Parachute/Applets paths, vocabulary, PARTS.md links and check-applet", () => {

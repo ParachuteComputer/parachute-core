@@ -58,6 +58,7 @@ import {
 } from "./schema-defaults.js";
 import {
   BUILTIN_TYPES,
+  flattenLegacyThemeWrite,
   isBuiltinTypeName,
   validateBuiltinRecord,
 } from "./builtin-types.js";
@@ -2183,25 +2184,35 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
           // "update" / "replace" both apply tags/links additively (union) —
           // they differ only in how content/metadata combine with the
           // existing values. See the tool description for the full contract.
+          const incomingTags = (item.tags as string[] | undefined) ?? [];
+          const projectedTags = new Set<string>([...(existingNote.tags ?? []), ...incomingTags]);
           const updates: { content?: string; metadata?: Record<string, unknown>; extension?: string } = {};
           if (mode === "update") {
             // null is an optional the caller isn't using (T-476: it crashed here).
             if (item.content != null) updates.content = item.content as string;
             if (item.metadata != null) {
+              const incomingMeta = flattenLegacyThemeWrite(
+                [...projectedTags],
+                item.metadata as Record<string, unknown>,
+                { forMerge: true },
+              )!;
               updates.metadata = noteOps.mergeMetadata(
                 existingNote.metadata as Record<string, unknown> | null | undefined,
-                item.metadata as Record<string, unknown>,
+                incomingMeta,
               );
             }
           } else {
             // "replace" — PUT semantics: content/metadata become exactly
             // this payload (empty default when omitted), never merged.
             updates.content = (item.content as string | undefined) ?? "";
-            updates.metadata = (item.metadata as Record<string, unknown> | undefined) ?? {};
+            updates.metadata =
+              flattenLegacyThemeWrite(
+                [...projectedTags],
+                (item.metadata as Record<string, unknown> | undefined) ?? {},
+                { forMerge: false },
+              ) ?? {};
           }
 
-          const incomingTags = (item.tags as string[] | undefined) ?? [];
-          const projectedTags = new Set<string>([...(existingNote.tags ?? []), ...incomingTags]);
           const projectedMetadata =
             updates.metadata ?? ((existingNote.metadata as Record<string, unknown>) ?? {});
           // An `access` already stored isn't this write's to refuse; one it writes (or a tag that makes it an applet) is.
@@ -2334,14 +2345,19 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               continue;
             }
 
-            refuseInvalidAppletAccess(item.tags, item.metadata, itemIndex);
-            refuseTakenAppletId(item.tags, item.metadata, item.path, item.extension, itemIndex);
+            const createMeta = flattenLegacyThemeWrite(
+              item.tags as string[] | undefined,
+              item.metadata as Record<string, unknown> | undefined,
+              { forMerge: false },
+            );
+            refuseInvalidAppletAccess(item.tags, createMeta, itemIndex);
+            refuseTakenAppletId(item.tags, createMeta, item.path, item.extension, itemIndex);
             // Strict-schema gate (vault#299) — reject before any write so a
             // mid-batch violation rolls back the batch transaction.
             enforceStrict({
               path: item.path as string | undefined,
               tags: item.tags as string[] | undefined,
-              metadata: item.metadata as Record<string, unknown> | undefined,
+              metadata: createMeta,
               defaultTags: item.tags as string[] | undefined,
             });
             let note: Note;
@@ -2349,7 +2365,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               note = await store.createNote(item.content as string ?? "", {
                 path: item.path as string | undefined,
                 tags: item.tags as string[] | undefined,
-                metadata: item.metadata as Record<string, unknown> | undefined,
+                metadata: createMeta,
                 created_at: item.created_at as string | undefined,
                 ...(extension !== undefined ? { extension } : {}),
                 actor: writeActor,
@@ -2730,10 +2746,15 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
                 const createPath = idLooksLikePath ? explicitPath ?? idOrPath : explicitPath;
                 // An applet (type `parachute/applet`) at `Applets/x.tsx`, or with a body, and no `extension` is code (as create-note).
                 const code = inferAppletCreateCode(createPath, createTags, item.extension, item.metadata, item.content);
+                const upsertMeta = flattenLegacyThemeWrite(
+                  createTags,
+                  item.metadata as Record<string, unknown> | undefined,
+                  { forMerge: false },
+                );
                 const createOpts: Parameters<Store["createNote"]>[1] = {
                   ...(idLooksLikePath ? { path: code?.path ?? createPath } : { id: idOrPath, ...(createPath !== undefined ? { path: code?.path ?? createPath } : {}) }),
                   ...(createTags ? { tags: createTags } : {}),
-                  ...(item.metadata !== undefined ? { metadata: item.metadata as Record<string, unknown> } : {}),
+                  ...(upsertMeta !== undefined ? { metadata: upsertMeta } : {}),
                   ...(item.created_at !== undefined ? { created_at: item.created_at as string } : {}),
                   ...(createExt !== undefined ? { extension: createExt } : code ? { extension: code.extension } : {}),
                   // Write-attribution (vault#298) — the if_missing:"create" upsert
@@ -2980,9 +3001,14 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               const mergedSchemaMap = resolveNoteSchemas(resolvedSchemas, { tags: [...projectedForMerge] }).mergedFields;
               const schemaFields = new Map<string, import("./schema-defaults.js").SchemaField>();
               for (const [k, { spec }] of mergedSchemaMap) schemaFields.set(k, spec);
+              const incomingMeta = flattenLegacyThemeWrite(
+                [...projectedForMerge],
+                item.metadata as Record<string, unknown>,
+                { forMerge: true },
+              )!;
               updates.metadata = noteOps.mergeMetadata(
                 note.metadata as Record<string, unknown> | null | undefined,
-                item.metadata as Record<string, unknown>,
+                incomingMeta,
                 { replaceFields, schemaFields },
               );
             }

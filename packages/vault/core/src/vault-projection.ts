@@ -422,11 +422,14 @@ export const SKILLS_LINE =
  * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
  * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
  * "their", never "person": vault.test.ts (the tag-scoped allowlist test) holds the brief clear of an out-of-scope tag of
- * that name.
+ * that name. T-800 (12-15): a host's own page only helps if it can call this connector live (a Claude artifact can; a
+ * canvas in another chat app may not), so an applet if it can't, or if asked. The phone, sharing and the look (T-798,
+ * build/change-the-look) are on the choosing page: the budget had one character to spare (vault-projection.test.ts,
+ * the cut-name case, fails at 320), and a bare topic name here would be no address without the docs tool.
  */
 export const LIVE_PAGE_BLOCK =
-  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: your own page (an " +
-  "applet if asked or for a phone): `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "A screen? First read https://parachute.computer/docs/build/page-or-applet/: your own page if it can call this " +
+  "live, else an applet (or if asked): `watchTool` on `query-records`, a Refresh button, `update-record` " +
   "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 /**
