@@ -338,7 +338,9 @@ describe("REST error responses carry canonical docs + hint (T-797)", () => {
       expect(noAdmin.status).toBe(403);
       const noAdminBody = (await noAdmin.json()) as any;
       expect(noAdminBody.error_type).toBe("insufficient_scope");
-      expect(noAdminBody.hint).toBeUndefined(); // the MCP person-steps are not for a script holding a key
+      // T-797 M6: a hint in a script's terms; the MCP person-steps (reconnect your AI app) are not for a key holder.
+      expect(noAdminBody.hint).toContain("admin key");
+      expect(noAdminBody.hint).not.toMatch(/reconnect/i);
       expect(noAdminBody.docs).toMatch(/^https:\/\/parachute\.computer\/docs\/v\/\d+\.\d+\/fix\/needs-admin\/#what-the-refusal-says$/);
 
       // 404 not_found

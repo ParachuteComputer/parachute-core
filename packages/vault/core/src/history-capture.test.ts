@@ -214,7 +214,7 @@ it("P12 blow-away round trip reattaches the existing version chains", async () =
     rmSync(outDir, { recursive: true, force: true });
   }
 });
-it("P20 re-create uses tombstone path/time, selected metadata, no tags", async () => {
+it("P20 re-create uses tombstone path/time, selected metadata, and the tags its delete kept (T-797 M3)", async () => {
   const n = await store.createNote("one", {
     path: "p",
     tags: ["work"],
@@ -229,7 +229,7 @@ it("P20 re-create uses tombstone path/time, selected metadata, no tags", async (
     path: "p",
     content: "one",
     metadata: { k: 1 },
-    tags: [],
+    tags: ["work"],
     createdAt: n.createdAt,
   });
   const rows = await store.listNoteVersions(n.id);

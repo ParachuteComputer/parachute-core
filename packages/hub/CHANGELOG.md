@@ -8,6 +8,11 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+### Fixed (T-797 L4)
+- `parachute auth mint-token` refuses a `vault:` scope with more than three parts (`vault:<name>:write:tags=a,b`):
+  it minted a token with `aud: "vault"` that every vault refused. The error points at `--permissions
+  '{"scoped_tags":[...]}'`.
+
 ### Added (T-668 Phase 2.3: the hub as a push sender)
 - `person` claim on every access token whose `sub` is a hub user (`jwt-sign.ts`); `mintOperatorToken` passes
   `person: false`; a caller's `extraClaims.person` is stripped.

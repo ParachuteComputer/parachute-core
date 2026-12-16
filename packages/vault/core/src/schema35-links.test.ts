@@ -372,7 +372,10 @@ describe("D7: a deleted record's links come back with it", () => {
     expect(inbound.map((r) => [r.source_id, r.state]).sort()).toEqual([[ada.id, "orphaned"], [other.id, "orphaned"]].sort());
     // The delete version keeps the outgoing links; a version read never shows them.
     const saved = db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND op = 'delete'").get(doc.id) as { links: string };
-    expect(JSON.parse(saved.links)).toHaveLength(6);
+    // Six links, and (T-797 M3) one entry no link reader takes: the record's types and plain tags.
+    const savedEntries = JSON.parse(saved.links) as { via: string }[];
+    expect(savedEntries.filter((e) => e.via !== "membership")).toHaveLength(6);
+    expect(savedEntries.filter((e) => e.via === "membership")).toHaveLength(1);
     const versions = await store.listNoteVersions(doc.id, { limit: 10 });
     expect(JSON.stringify(versions)).not.toContain("credits");
 
