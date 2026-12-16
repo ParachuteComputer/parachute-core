@@ -92,30 +92,41 @@ for (const m of chosen) {
     // The change goes into the copied workspace, never this checkout: patches and paths are relative to the
     // package (packages/vault or packages/hub), as they were to today's repos.
     const file = m.candidateFile ?? m.file;
+    if (m.edits && (m.edits.length === 0 || m.patch || m.find !== undefined)) throw new Error(`${m.name}: edits must be non-empty and not combined with patch or find/replace`);
+    const edits = m.patch ? [] : (m.edits ?? [{ file, find: m.find!, replace: m.replace! }]).map((e) => {
+      const f = e.file ?? file;
+      if (!f) throw new Error(`${m.name}: an edit names no file (set file on the edit or on the mutant)`);
+      return { file: f, find: e.find, replace: e.replace };
+    });
     const apply = async (lib: string) => {
       const pkg = join(lib, "packages", which);
-      if (file?.startsWith("packages/")) throw new Error(`${m.name}: ${which}/${file} is built at install (the snapshot is installed once)`);
+      for (const e of edits) {
+        if (e.file.startsWith("packages/")) throw new Error(`${m.name}: ${which}/${e.file} is built at install (the snapshot is installed once)`);
+      }
       if (m.patch) {
+        if (file?.startsWith("packages/")) throw new Error(`${m.name}: ${which}/${file} is built at install (the snapshot is installed once)`);
         const ap = await run(["git", "apply", join(import.meta.dir, m.patch)], { cwd: pkg });
         if (ap.code !== 0) throw new Error(`${m.name}: git apply ${m.patch} failed: ${ap.out}`);
       } else {
-        const path = join(pkg, file!);
-        const src = readFileSync(path, "utf8");
-        const hits = src.split(m.find!).length - 1;
-        if (hits !== 1) throw new Error(`${m.name}: expected the target text once in packages/${which}/${file}, found ${hits}`);
-        writeFileSync(path, src.replace(m.find!, m.replace!));
+        for (const e of edits) {
+          const path = join(pkg, e.file);
+          const src = readFileSync(path, "utf8");
+          const hits = src.split(e.find).length - 1;
+          if (hits !== 1) throw new Error(`${m.name}: expected the target text once in packages/${which}/${e.file}, found ${hits}`);
+          writeFileSync(path, src.replace(e.find, e.replace));
+        }
       }
     };
     const pkgRel = (f: string) => `packages/${which}/${f}`;
     const touches = m.patch
       ? [...readFileSync(join(import.meta.dir, m.patch), "utf8").matchAll(/^(?:---|\+\+\+) [^/\s]+\/(\S+)/gm)].map((x) => pkgRel(x[1]!))
-      : [pkgRel(file!)];
+      : [...new Set(edits.map((e) => pkgRel(e.file)))];
     if (touches.length === 0) throw new Error(`${m.name}: ${m.patch} names no file`);
     const edit = { label: `${m.kind} ${m.name}`, apply };
     const pm = m.processModel ? { processModel: m.processModel } : {};
     const t0 = Date.now();
     const derived = await deriveCandidate({ base, out: cand, touches, edit, ...pm });
-    const shape = `${m.patch ? "patch" : "find/replace"} on the ${m.processModel ?? "default"} build`;
+    const shape = `${m.patch ? "patch" : touches.length > 1 ? "multi-file find/replace" : "find/replace"} on the ${m.processModel ?? "default"} build`;
     if (!proved.has(shape)) {
       // Once per kind of edit: the derived tree must be the tree a full rebuild with the same change gives.
       const full = join(dir, "full");

@@ -82,6 +82,7 @@ async function restoreTarget(label: string): Promise<{ home: string; vault: stri
 
 describe("export, then import into a new vault", () => {
   let dir: string;
+  let v1: string;
   beforeAll(async () => {
     const op = operator();
     const t = await putType(op, TYPE, { fields: { status: { type: "string", enum: ENUM } } });
@@ -90,6 +91,8 @@ describe("export, then import into a new vault", () => {
     if (n.status !== 201) throw new Error(`setup: the note gave ${n.status}`);
     dir = join(SCRATCH, "export");
     await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    v1 = join(SCRATCH, "export-v1");
+    await run(s.home, ["export", v1, "--vault", s.vaultName, "--format", "1"]);
   });
 
   test("digests equal: every list item comes back the string it was", async () => {
@@ -106,8 +109,6 @@ describe("export, then import into a new vault", () => {
   // An importer from before the fix reads format 1 only (formats 2 and 3 came later and read lists by YAML's rule),
   // so the quoting is a format 1 promise: ask for format 1, as a box restoring onto an older program would.
   test("a format 1 export quotes them, so an importer from before the fix reads them right too", async () => {
-    const v1 = join(SCRATCH, "export-v1");
-    await run(s.home, ["export", v1, "--vault", s.vaultName, "--format", "1"]);
     const text = readFileSync(join(v1, `${path}.md`), "utf8");
     expect(text).toContain("- 'https://example.org/a'");
     expect(text).toContain("- 'room:ops'");
@@ -125,6 +126,10 @@ describe("export, then import into a new vault", () => {
     // Format 3 writes a record's fields flat at the top of the front matter (no `metadata:` block).
     expect(text).toContain("\nscalar: https://example.org/s\n");
     expect(text).toContain("- address: mailto:sam@example.org\n");
+    // Format 1 keeps scalars and object item values unquoted too (T-395: quoting every colon rewrites git mirrors).
+    const textV1 = readFileSync(join(v1, `${path}.md`), "utf8");
+    expect(textV1).toContain("\n  scalar: https://example.org/s\n");
+    expect(textV1).toContain("- address: mailto:sam@example.org\n");
   });
 });
 
