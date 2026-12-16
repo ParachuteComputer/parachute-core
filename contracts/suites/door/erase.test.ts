@@ -635,8 +635,13 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         const r = await deleteAsDave();
         locked = { status: r.status, text: await r.text() };
       } finally {
-        const rm = await lock("/remove", { current_pin: PIN });
-        removed = { status: rm.status, text: await rm.text() };
+        try {
+          const rm = await lock("/remove", { current_pin: PIN });
+          removed = { status: rm.status, text: await rm.text() };
+        } catch (err) {
+          removed = { status: 0, text: String(err) };
+        }
+        if (removed.status !== 200) console.warn(`[erase] removing this contract's PIN: ${removed.status} ${removed.text}`);
       }
       expect(locked.status, locked.text).toBe(423);
       expect((JSON.parse(locked.text) as { error?: unknown }).error).toBe("locked");
