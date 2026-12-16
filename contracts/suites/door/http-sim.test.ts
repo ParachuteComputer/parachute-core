@@ -41,8 +41,10 @@ describe("the records door, called cold", () => {
     expect(sub.body.did_you_mean).toBe("/api/types/sim%2Ftheme/effective");
     // The hint names only a sub-route the request's method serves: a GET is never sent to a DELETE-only route.
     const get = await api.get(`/records/${base}/Alex-Rivera/attachments/a1`);
+    expect(get.status).toBe(404);
     expect(get.body.did_you_mean).toBe(`/api/records/${enc(base)}%2FAlex-Rivera%2Fattachments%2Fa1`);
     const del = await api.del(`/records/${base}/Alex-Rivera/attachments/a1`);
+    expect(del.status).toBe(404);
     expect(del.body.did_you_mean).toBe(`/api/records/${enc(base)}%2FAlex-Rivera/attachments/a1`);
   });
 

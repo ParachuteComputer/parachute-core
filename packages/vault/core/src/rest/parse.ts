@@ -804,25 +804,28 @@ export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; wa
   if (v === "asc" || v === "desc") return { sort: v };
   // Whole words: `newest_first` is newest; `newest_last`, `least_recent` and `newest_reverse` are oldest; `-updated_at`
   // is descending; `desc_last_modified` is descending (a `last` that isn't the final word is a field's); `updated_at`
-  // is neither (a field: the message points at order_by). `nulls_first` / `nulls_last` (with any `-` before them) order
-  // nulls, not time: they are taken out before the words are read.
-  const t = v.replace(/(?:^|[^a-z])nulls[^a-z]*(?:first|last)(?![a-z])/g, " ").trim();
-  const words = t.split(/[^a-z]+/).filter(Boolean);
+  // is neither (a field: the message points at order_by). `nulls_first` / `nulls_last` order nulls, not time: they are
+  // taken out before the words are read. A leading `-` belongs to the word it is on (`-nulls_last` reverses nulls).
+  const lead = v.startsWith("-");
+  const body = lead ? v.slice(1) : v;
+  const NULLS = /(?:^|[^a-z])nulls[^a-z]*(?:first|last)(?![a-z])/g;
+  const words = body.replace(NULLS, " ").split(/[^a-z]+/).filter(Boolean);
+  const leadIsNulls = lead && /^nulls[^a-z]*(?:first|last)(?![a-z])/.test(body);
   const DIRECTION: Record<string, "asc" | "desc"> = {
     newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", down: "desc",
     oldest: "asc", old: "asc", older: "asc", earliest: "asc", asc: "asc", ascending: "asc", chronological: "asc", up: "asc",
   };
   const flip = (d: "asc" | "desc") => (d === "asc" ? "desc" : "asc");
   const at = words.findIndex((w) => Object.hasOwn(DIRECTION, w));
-  const reversed = t.startsWith("-") || words.includes("reverse") || words.includes("reversed");
+  const reversed = (lead && !leadIsNulls) || words.includes("reverse") || words.includes("reversed");
   let near: "asc" | "desc" | undefined;
   if (at >= 0) {
     near = DIRECTION[words[at]!]!;
     if (words[at - 1] === "least") near = flip(near);
     if (at < words.length - 1 && words[words.length - 1] === "last") near = flip(near);
     if (reversed) near = flip(near);
-  } else if (reversed || t === "last") near = "desc";
-  else if (t === "first") near = "asc";
+  } else if (reversed || (words.length === 1 && words[0] === "last")) near = "desc";
+  else if (words.length === 1 && words[0] === "first") near = "asc";
   return {
     sort: undefined,
     warning: {
