@@ -414,22 +414,28 @@ export function resolveForErase(
   }
 }
 
-/** The sub-route words after a record (`/records/<id>/versions`) and after a type (`/types/<name>/effective`). */
-export const RECORD_ROUTE_WORDS: ReadonlySet<string> = new Set(["attachments", "restore", "versions", "imports", "retry-transcription"]);
-export const TYPE_ROUTE_WORDS: ReadonlySet<string> = new Set(["effective", "conformance", "rename", "migrate", "promote"]);
+/**
+ * The sub-routes after a record (`/records/<id>/versions/3`) and after a type (`/types/<name>/effective`), by their
+ * whole shape: a folder that happens to be called `imports` is part of a path, not a route.
+ */
+export const RECORD_SUB_ROUTE = /^(?:versions(?:\/\d+)?|imports\/\d+|restore|attachments(?:\/[^/]+(?:\/transcript)?)?|retry-transcription)$/;
+export const TYPE_SUB_ROUTE = /^(?:effective|conformance|rename|migrate|promote)$/;
+/** A sub-route's word after a one-segment id (`/records/<id>/versions/`, `/types/<name>/effective/`): no slashed name. */
+const ROUTE_WORD = /^(?:versions|imports|restore|attachments|retry-transcription|effective|conformance|rename|migrate|promote)$/;
 
 /**
  * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
  * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme/effective`. The name
  * goes in one path segment with `/` sent as `%2F` (a sub-route after it stays as it is), or in the query. Built from
- * the request alone: it says nothing about whether such a record or type exists.
+ * the request alone: it says nothing about whether such a record or type exists. `null`: no slashed name here (a
+ * one-segment id followed by a route's word), so a plain 404.
  */
 export function slashedNameNotFound(
   what: "record" | "type" | "tag",
   rest: string,
   queryParam: "path" | "name" | "tag",
-  routeWords: ReadonlySet<string>,
-): Record<string, unknown> {
+  subRoute: RegExp,
+): Record<string, unknown> | null {
   let raw = rest;
   try {
     raw = decodeURIComponent(rest);
@@ -437,8 +443,10 @@ export function slashedNameNotFound(
     // left as sent
   }
   const parts = raw.split("/").filter((p) => p !== "");
-  // `Clients/Alex/versions/3`: the name is what comes before the first route word past its first two segments.
-  const at = parts.findIndex((p, i) => i >= 2 && routeWords.has(p));
+  if (parts.length < 2 || ROUTE_WORD.test(parts[1]!)) return null;
+  // `Clients/Alex/versions/3`: the name is what comes before the first tail, past its first two segments, that is a
+  // whole sub-route.
+  const at = parts.findIndex((_, i) => i >= 2 && subRoute.test(parts.slice(i).join("/")));
   const nameParts = at >= 0 ? parts.slice(0, at) : parts;
   const tail = at >= 0 ? `/${parts.slice(at).map(encodeURIComponent).join("/")}` : "";
   const name = nameParts.join("/");

@@ -201,7 +201,7 @@ import {
   resolveNote,
   skillsAreHidden,
   slashedNameNotFound,
-  RECORD_ROUTE_WORDS,
+  RECORD_SUB_ROUTE,
   vis,
   type RestDb,
 } from "./helpers.js";
@@ -2805,9 +2805,12 @@ async function handleNotesInner(
         }
         const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
         const restoredTypes = new Set(restored.types ?? []);
-        // A kept type is back when the name it reshapes to is on the record (a pre-v34 version may rename it).
+        // A kept type is back when a name it adds to the reshaped record is on it (a pre-v34 version may rename it; a
+        // built-in type the old tags or fields reshape to comes with no kept type and proves none back).
+        const shapedWithout = new Set(keptMembership ? shapeFor([]).types : []);
+        const addedBy = (t: string) => shapeFor([t]).types.filter((n) => !shapedWithout.has(n));
         const leftOff = keptMembership
-          ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !shapeFor([t]).types.some((n) => restoredTypes.has(n)))])]
+          ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !addedBy(t).some((n) => restoredTypes.has(n)))])]
           : [];
         const restoreWarnings = keptMembership && !keptMembership.kept
           ? [{
@@ -2844,7 +2847,7 @@ async function handleNotesInner(
 
   // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
   // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
-  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", RECORD_ROUTE_WORDS), 404);
+  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", RECORD_SUB_ROUTE) ?? { error: "Not found", error_type: "not_found" }, 404);
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {

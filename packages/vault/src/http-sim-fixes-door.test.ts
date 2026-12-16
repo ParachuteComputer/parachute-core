@@ -383,7 +383,7 @@ describe("T-797 review: the smaller edges", () => {
     expect(r.body.did_you_mean).not.toBe("required");
     const nf = await call(w, "GET", "/records?sort=newest_first");
     expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
-    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined };
+    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc" };
     for (const [given, want] of Object.entries(guesses)) {
       const g = await call(w, "GET", `/records?sort=${encodeURIComponent(given)}`);
       expect(g.warnings.find((x) => x.param === "sort")?.did_you_mean, given).toBe(want);
@@ -415,6 +415,16 @@ describe("T-797 review: the smaller edges", () => {
     expect(rec.body.did_you_mean).toBe("/api/records/H3Meetings%2FWeekly/versions");
     const plain = await call(w, "GET", "/records/H3Meetings/Weekly");
     expect(plain.body.did_you_mean).toBe("/api/records/H3Meetings%2FWeekly");
+    // A folder called `imports` is part of the path, not the git-import route.
+    const folder = await call(w, "GET", "/records/H3Projects/Site/imports/archive");
+    expect(folder.body.did_you_mean).toBe("/api/records/H3Projects%2FSite%2Fimports%2Farchive");
+    const version = await call(w, "GET", "/records/H3Projects/Site/versions/3");
+    expect(version.body.did_you_mean).toBe("/api/records/H3Projects%2FSite/versions/3");
+    // A one-segment id with a trailing slash after a route word is no slashed name.
+    const trailing = await call(w, "GET", `/records/${(await call(w, "POST", "/records", { path: "H3Edge/t", body: "x" })).body.id}/versions/`);
+    expect(trailing.status).toBe(404);
+    expect(trailing.body.did_you_mean).toBeUndefined();
+    expect((await call(w, "GET", "/types/h3client/effective/")).body.did_you_mean).toBeUndefined();
   });
 
   test("a tag-scoped read key changing a type is not told a write key would do", async () => {

@@ -802,21 +802,24 @@ export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; wa
   if (raw === null || raw === "") return { sort: undefined };
   const v = raw.trim().toLowerCase();
   if (v === "asc" || v === "desc") return { sort: v };
-  // Whole words: `newest_first` is newest, `newest_last` and `least_recent` are oldest, `-updated_at` is descending,
-  // `updated_at` is neither (a field: the message points at order_by).
+  // Whole words: `newest_first` is newest; `newest_last`, `least_recent` and `newest_reverse` are oldest; `-updated_at`
+  // is descending; `desc_last_modified` is descending (a `last` that isn't the final word is a field's); `updated_at`
+  // is neither (a field: the message points at order_by).
   const words = v.split(/[^a-z]+/).filter(Boolean);
   const DIRECTION: Record<string, "asc" | "desc"> = {
-    newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", reverse: "desc", down: "desc",
+    newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", down: "desc",
     oldest: "asc", old: "asc", older: "asc", earliest: "asc", asc: "asc", ascending: "asc", chronological: "asc", up: "asc",
   };
   const flip = (d: "asc" | "desc") => (d === "asc" ? "desc" : "asc");
   const at = words.findIndex((w) => w in DIRECTION);
+  const reversed = v.startsWith("-") || words.includes("reverse") || words.includes("reversed");
   let near: "asc" | "desc" | undefined;
   if (at >= 0) {
     near = DIRECTION[words[at]!]!;
     if (words[at - 1] === "least") near = flip(near);
-    if (words.slice(at + 1).includes("last")) near = flip(near);
-  } else if (v.startsWith("-") || words.includes("last")) near = "desc";
+    if (at < words.length - 1 && words[words.length - 1] === "last") near = flip(near);
+    if (reversed) near = flip(near);
+  } else if (reversed || words[words.length - 1] === "last" || (words.length === 1 && words[0] === "last")) near = "desc";
   else if (words.includes("first")) near = "asc";
   return {
     sort: undefined,

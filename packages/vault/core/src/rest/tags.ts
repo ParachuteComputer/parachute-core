@@ -63,7 +63,7 @@ import {
   tagScopeForbidden,
   tagVisibleInScope,
 } from "./scope.js";
-import { conflictResponse, slashedNameNotFound, TYPE_ROUTE_WORDS } from "./helpers.js";
+import { conflictResponse, slashedNameNotFound, TYPE_SUB_ROUTE } from "./helpers.js";
 import type { DoorHost, RestContext, TagScopeCtx, TagTokenReference } from "./host.js";
 
 // ---------------------------------------------------------------------------
@@ -554,9 +554,8 @@ export async function handleTags(
   // T-797 H3: `/types/parachute/theme` is no route; a name with a `/` goes in one segment, as %2F.
   if (!nameMatch) {
     // An empty name (`/types/`) is a plain 404; a name with a `/` gets the %2F form (a sub-route after it kept).
-    const parts = subpath.split("/").filter(Boolean);
-    if (parts.length < 2) return json({ error: "Not found", error_type: "not_found" }, 404);
-    return json(slashedNameNotFound(isTypesSpace ? "type" : "tag", parts.join("/"), isTypesSpace ? "name" : "tag", TYPE_ROUTE_WORDS), 404);
+    const slashed = slashedNameNotFound(isTypesSpace ? "type" : "tag", subpath.replace(/^\/+/, ""), isTypesSpace ? "name" : "tag", TYPE_SUB_ROUTE);
+    return json(slashed ?? { error: "Not found", error_type: "not_found" }, 404);
   }
   const tagName = decodeURIComponent(nameMatch[1]!);
 
