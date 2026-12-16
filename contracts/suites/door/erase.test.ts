@@ -539,16 +539,23 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
     const id = await userIdOf(adminHeaders, name);
     const erase = () =>
       safeFetch(`${d.issuer}/api/users/${enc(id)}/erase`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ confirm: name }) });
-    const cleanUp = async () => {
+    /** Erases the account if it is still there. True when nothing is left; never throws, so a test's own failure
+     *  is what's reported. A test that passed asserts it. */
+    const cleanUp = async (): Promise<boolean> => {
       try {
         const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
         const users = res.ok ? ((await res.json()) as { users?: { id: string }[] }).users : undefined;
-        if (!users) return console.warn(`[erase] clean-up: could not list users (${res.status}); ${name} may be left`);
-        if (!users.some((u) => u.id === id)) return;
+        if (!users) {
+          console.warn(`[erase] clean-up: could not list users (${res.status}); ${name} may be left`);
+          return false;
+        }
+        if (!users.some((u) => u.id === id)) return true;
         const gone = await erase();
         if (gone.status !== 200) console.warn(`[erase] clean-up: erasing ${name} answered ${gone.status}`);
+        return gone.status === 200;
       } catch (err) {
         console.warn(`[erase] clean-up of ${name} failed: ${err}`);
+        return false;
       }
     };
     try {
@@ -572,6 +579,7 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
   // used to keep working after its admin was erased, until it expired. It dies with the account.
   test("an erased admin's admin-app bearer is refused at once", async () => {
     const carol = await secondAdmin(runId("ea").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "carol");
+    let passed = false;
     try {
       const minted = await safeFetch(`${d.issuer}/admin/host-admin-token`, { headers: { cookie: carol.session.cookie } });
       expect(minted.status, await minted.clone().text()).toBe(200);
@@ -581,8 +589,10 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
       const erased = await carol.erase();
       expect(erased.status, await erased.clone().text()).toBe(200);
       expect((await asCarol()).status).toBe(401);
+      passed = true;
     } finally {
-      await carol.cleanUp();
+      const cleaned = await carol.cleanUp();
+      if (passed) expect(cleaned, `${carol.name} was left on the door`).toBe(true);
     }
   });
 
@@ -599,12 +609,14 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         headers: { "content-type": "application/json", origin: d.issuer, cookie: owner.cookie, "x-csrf-token": owner.csrf },
         body: JSON.stringify({ ...body, __csrf: owner.csrf }),
       });
-    // A run stopped between set and remove leaves this contract's PIN on a kept door: take it off first.
+    // The PIN is box-wide and may be the operator's own: when one is set, this contract neither guesses nor removes it.
     const status = await safeFetch(`${d.issuer}/api/admin-lock`, { headers: { cookie: owner.cookie } });
-    if (((await status.json()) as { configured?: boolean }).configured) {
-      const rm = await lock("/remove", { current_pin: PIN });
-      expect(rm.status, `a PIN this contract didn't set is on the door: ${await rm.clone().text()}`).toBe(200);
-    }
+    const statusText = await status.text();
+    expect(status.status, statusText).toBe(200);
+    expect(
+      (JSON.parse(statusText) as { configured?: boolean }).configured,
+      "an admin PIN is already set on this door (an operator's, or one a stopped run of this contract left: remove it in Settings); this contract sets its own",
+    ).toBe(false);
 
     const dave = await secondAdmin(runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "dave");
     const deleteAsDave = () =>
@@ -613,24 +625,28 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
         headers: { "content-type": "application/json", origin: d.issuer, cookie: dave.session.cookie, "x-csrf-token": dave.session.csrf },
         body: JSON.stringify({ confirm: dave.name, __csrf: dave.session.csrf }),
       });
+    let passed = false;
     try {
       const set = await lock("/set", { pin: PIN });
       expect(set.status, await set.clone().text()).toBe(201);
-      let lockedStatus: number;
-      let lockedError: unknown;
+      let locked = { status: 0, text: "" };
+      let removed = { status: 0, text: "" };
       try {
-        const locked = await deleteAsDave();
-        lockedStatus = locked.status;
-        lockedError = ((await locked.json()) as { error?: unknown }).error;
+        const r = await deleteAsDave();
+        locked = { status: r.status, text: await r.text() };
       } finally {
         const rm = await lock("/remove", { current_pin: PIN });
-        if (rm.status !== 200) console.warn(`[erase] removing the contract's PIN answered ${rm.status}: ${await rm.text()}`);
+        removed = { status: rm.status, text: await rm.text() };
       }
-      expect({ status: lockedStatus, error: lockedError }).toEqual({ status: 423, error: "locked" });
+      expect(locked.status, locked.text).toBe(423);
+      expect((JSON.parse(locked.text) as { error?: unknown }).error).toBe("locked");
+      expect(removed.status, `removing this contract's PIN: ${removed.text}`).toBe(200);
       const gone = await deleteAsDave();
       expect(gone.status, await gone.clone().text()).toBe(200);
+      passed = true;
     } finally {
-      await dave.cleanUp();
+      const cleaned = await dave.cleanUp();
+      if (passed) expect(cleaned, `${dave.name} was left on the door`).toBe(true);
     }
   });
 });
