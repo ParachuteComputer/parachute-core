@@ -129,7 +129,7 @@ export const API_MODULES_REQUIRED_SCOPE = "parachute:host:auth";
  * is gone.
  *
  * This constant survives only as a sort hint: shorts listed here float to the
- * top of the `core` group in the given order (vault first, scribe second).
+ * top of the `core` group in the given order.
  * Any `core`-tier module not named here still appears, sorted after these.
  * The install-path gate (`parseModulesPath`) now accepts any known short via
  * `isKnownModuleShort`, NOT membership in this tuple.
@@ -138,7 +138,7 @@ export const API_MODULES_REQUIRED_SCOPE = "parachute:host:auth";
  * lookup helpers (`getSpec`, `lookupModule`) that consume a short name — it
  * is no longer a closed enum of the only installable modules.
  */
-export const CURATED_MODULES = ["vault", "scribe"] as const;
+export const CURATED_MODULES = ["vault"] as const;
 export type CuratedModuleShort = string;
 
 export interface ApiModulesDeps {

@@ -1,0 +1,70 @@
+{
+  "engine_schema": 32,
+  "private_tags": [
+    "secret"
+  ],
+  "ids": {
+    "applet": "01M9D83FZTF9X0Z6MW7XK0SA11",
+    "component": "01M9D83FZXCSD4Q01GMXW1JJ41",
+    "bundle": "01M9D83FZYVSH66QGFEBMK55HZ",
+    "oldBundle": "01M9D83FZYVSH66QGFEBMK55J0",
+    "settings": "01M9D83G00RVRCP9VGH83Q3HFR",
+    "appletSettings": "01M9D83G03832FZS9VRG22BKPR",
+    "theme": "01M9D83G0444GPVNZC286GTJJP",
+    "pointer": "01M9D83G0444GPVNZC286GTJJQ",
+    "approval": "01M9D83G0HS610SADQ40VR6900",
+    "allowed": "01M9D83G0JS6WT47TZDACDPV8Y",
+    "heldClash": "01M9D83G0KJ6JT5ZMVWCQGBQ6X",
+    "heldStray": "01M9D83G0NK08NDX4F2VZ7VPTT",
+    "heldWasWhy": "01M9D83G0NK08NDX4F2VZ7VPTV",
+    "mood": "01M9D83G0PP5Q3Y0T7V0N5WQ9Y",
+    "moodSecret": "01M9D83G0PP5Q3Y0T7V0N5WQ9Z"
+  },
+  "scopes": [
+    {
+      "scoped_tags": [
+        "mood"
+      ],
+      "visible": [
+        "01M9D83G0PP5Q3Y0T7V0N5WQ9Y"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "applet"
+      ],
+      "visible": [
+        "01M9D83FZTF9X0Z6MW7XK0SA11",
+        "01M9D83G0KJ6JT5ZMVWCQGBQ6X"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "component"
+      ],
+      "visible": [
+        "01M9D83FZXCSD4Q01GMXW1JJ41"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "secret"
+      ],
+      "visible": [
+        "01M9D83G0PP5Q3Y0T7V0N5WQ9Z"
+      ]
+    },
+    {
+      "grant": "applet-helper",
+      "scoped_tags": [
+        "applet",
+        "mood"
+      ],
+      "visible": [
+        "01M9D83FZTF9X0Z6MW7XK0SA11",
+        "01M9D83G0KJ6JT5ZMVWCQGBQ6X",
+        "01M9D83G0PP5Q3Y0T7V0N5WQ9Y"
+      ]
+    }
+  ]
+}

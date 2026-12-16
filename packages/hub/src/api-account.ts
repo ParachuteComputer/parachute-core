@@ -55,6 +55,7 @@ import { POST_LOGIN_DEFAULT, safeNext } from "./admin-handlers.ts";
 import { renderAdminError } from "./admin-login-ui.ts";
 import { CSRF_FIELD_NAME, ensureCsrfToken, verifyCsrfToken } from "./csrf.ts";
 import { userHasExternalAiGrant } from "./grants.ts";
+import { emitTokensRevoked } from "./jwt-sign.ts";
 import { changePasswordRateLimiter } from "./rate-limit.ts";
 import { isHttpsRequest } from "./request-protocol.ts";
 import { findActiveSession } from "./sessions.ts";
@@ -403,6 +404,7 @@ export async function handleAccountChangePasswordPost(
   const now = deps.now ?? (() => new Date());
   const passwordHash = await argonHash(newPassword);
   const stamp = now().toISOString();
+  let revokedJtis: string[] = [];
   try {
     deps.db.transaction(() => {
       const result = deps.db
@@ -418,9 +420,12 @@ export async function handleAccountChangePasswordPost(
       // the token" gap — any token minted before the rotation dies with it. The
       // user re-mints under their own (now-rotated) password if they need one.
       // Same transaction as the hash write so the two are atomic.
-      deps.db
-        .prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-        .run(stamp, user.id);
+      revokedJtis = deps.db
+        .query<{ jti: string }, [string, string]>(
+          "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+        )
+        .all(stamp, user.id)
+        .map((r) => r.jti);
     })();
   } catch (err) {
     // The user row vanished between the session-resolve check above and
@@ -437,6 +442,7 @@ export async function handleAccountChangePasswordPost(
     }
     throw err;
   }
+  if (revokedJtis.length > 0) emitTokensRevoked(deps.db, revokedJtis);
 
   // Ops-visibility headers (no downstream consumer): surface password-
   // change events to hub log grep / monitoring without changing the

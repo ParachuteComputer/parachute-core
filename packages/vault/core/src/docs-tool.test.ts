@@ -132,8 +132,8 @@ describe("the server instructions name the docs tool and the version", () => {
     // with the docs tool listed, the guides are its topics (shorter, and for this version)
     expect(md).toContain('guide: `docs {topic: "build/scripts"}`');
     // T-476 sims: the section opens with when to read the choosing page, and who builds which (a chat app with no
-    // artifacts makes an applet): an AI that read "A Claude artifact reads with…" first took the line for Claude's only
-    expect(md).toContain('A screen for their records? First read `docs {topic: "build/page-or-applet"}`: an applet in the Parachute app; a live page if asked: `watchTool` on `query-records`');
+    // artifacts makes an applet); T-800: the host's own page only if it can call this connector live
+    expect(md).toContain('A screen? First read `docs {topic: "build/page-or-applet"}`: your own page if it can call this live, else an applet (or if asked): `watchTool` on `query-records`');
     expect(md).not.toContain("https://parachute.computer/docs/");
   });
   test("a self-hoster's own docs are named by their address; no newer release, no aside; no docs, no section", () => {
@@ -173,6 +173,17 @@ describe("when the site is down", () => {
     expect(list.note).toStartWith("Offline copy: https://docs.example/llms.txt");
     // a search still finds the fix page
     expect(((await tool.execute({ search: "needs admin" })) as { markdown: string }).markdown).toStartWith("- `fix/needs-admin`");
+    // T-798 & T-800: build/change-the-look and build/a-website resolve offline and are searchable
+    const lookPage = (await tool.execute({ topic: "build/change-the-look" })) as { markdown: string; note: string };
+    expect(lookPage.markdown).toStartWith("# Change the look");
+    expect(lookPage.markdown).toContain("Parachute/Theme");
+    expect(lookPage.note).toStartWith("Offline copy:");
+    const sitePage = (await tool.execute({ topic: "build/a-website" })) as { markdown: string; note: string };
+    expect(sitePage.markdown).toStartWith("# Build a standalone website on a vault");
+    expect(sitePage.markdown).toContain("@openparachute/surface-client");
+    expect(sitePage.note).toStartWith("Offline copy:");
+    expect(((await tool.execute({ search: "change the look theme" })) as { markdown: string }).markdown).toContain("`build/change-the-look`");
+    expect(((await tool.execute({ search: "standalone website oauth pkce" })) as { markdown: string }).markdown).toContain("`build/a-website`");
   });
 
   test("a site that has no fix pages yet (404): the built-in copy, said so; an older site's list naming no docs pages: the built-in list", async () => {

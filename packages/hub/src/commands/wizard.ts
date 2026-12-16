@@ -122,22 +122,19 @@ export interface RunCliWizardOpts {
    */
   exposeMode?: "localhost" | "tailnet" | "public";
   /**
-   * `~/.parachute` (or the PARACHUTE_HOME override) — where scribe's config
-   * lives. Required for the transcription step to write the chosen provider +
-   * key. Init passes its resolved configDir; when absent the transcription
-   * step is skipped (the wizard can still walk account / vault / expose).
+   * `~/.parachute` (or the PARACHUTE_HOME override). Required for the
+   * transcription step; init passes its resolved configDir, and when absent
+   * the transcription step is skipped.
    */
   configDir?: string;
   /**
-   * Pre-supply the transcription answer (non-interactive escape, mirrors the
-   * browser wizard's `scribe_provider`). `none` | `local` | `groq` | `openai`.
+   * Pre-supply the transcription answer (non-interactive escape). `none` skips;
+   * `local` (and legacy `groq`/`openai`) sets up local transcription.
    */
   transcribeMode?: "none" | "local" | "groq" | "openai";
-  /** Pre-supplied cloud transcription API key (groq / openai). */
-  transcribeApiKey?: string;
   /**
    * Test seam: replace the transcription step's subprocess runner so tests
-   * never install scribe / shell out. Threaded into `walkTranscriptionStep`.
+   * never shell out. Threaded into `walkTranscriptionStep`.
    */
   transcribeRunCommand?: WizardCommandRunner;
   /** Test seam: platform override for the transcription step. */
@@ -862,7 +859,6 @@ export async function runCliWizard(opts: RunCliWizardOpts): Promise<number> {
       // reader.
       ...(opts.prompt !== undefined ? { prompt: opts.prompt } : {}),
       ...(opts.transcribeMode !== undefined ? { transcribeMode: opts.transcribeMode } : {}),
-      ...(opts.transcribeApiKey !== undefined ? { transcribeApiKey: opts.transcribeApiKey } : {}),
       ...(opts.transcribeRunCommand !== undefined ? { runCommand: opts.transcribeRunCommand } : {}),
       ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
       ...(opts.availableRamMib !== undefined ? { availableRamMib: opts.availableRamMib } : {}),
@@ -990,10 +986,6 @@ export function parseWizardArgs(args: readonly string[]): ParsedWizardArgs | { e
         }
         out.opts.transcribeMode = value;
         break;
-      case "--transcribe-key":
-        if (!consumeValue()) return { error: `${key} requires a value` };
-        out.opts.transcribeApiKey = value;
-        break;
       case "--config-dir":
         if (!consumeValue()) return { error: `${key} requires a path` };
         out.opts.configDir = value;
@@ -1024,7 +1016,7 @@ export async function runSetupWizardCommand(args: readonly string[]): Promise<nu
         "                              [--vault-mode create|import|skip] [--vault-name <name>]\n" +
         "                              [--vault-import-url <url>] [--vault-import-pat <pat>] [--vault-import-replace]\n" +
         "                              [--semantic-search | --no-semantic-search]\n" +
-        "                              [--transcribe-mode none|local|groq|openai] [--transcribe-key <key>]\n" +
+        "                              [--transcribe-mode none|local|groq|openai]\n" +
         "                              [--config-dir <path>]\n" +
         "                              [--expose-mode localhost|tailnet|public]",
     );

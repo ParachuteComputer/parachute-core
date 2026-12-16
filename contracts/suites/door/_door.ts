@@ -26,6 +26,8 @@ export interface Door {
   issuer: string;
   /** The origin that serves /vault/<name>. The same as `issuer` on a box. */
   vaultOrigin: string;
+  /** The account-level MCP endpoint: `<issuer>/account/mcp` on a box, `<issuer>/mcp` on a cloud or personal door. */
+  accountMcp: string;
   /** Where this door's person opens the Parachute app (T-476): the origin its links stand on. A box is started
    *  with a made-up one; Parachute Cloud serves the app at its issuer. `null`: a door with no web app (a personal
    *  Cloudflare door serves none), which gives no links and says so. Left out (a door file written by hand): the
@@ -39,20 +41,24 @@ export interface Door {
   signIn: { how: "cookie"; cookie: string; csrf: string; cookieFile?: string } | { how: "nostr"; secretKey: string; secretKeyFile?: string };
   /** 0.9.1 doors: a made-up key the owner can sign in with (NIP-98), as hex. On a key-only door it is the sign-in. */
   ownerKey?: string;
+  /** Live probe results recorded once per door before the suites run (suites/door/_probes.ts). */
+  has?: Record<string, boolean>;
   /** Where this run may write its fingerprint (one JSON object per line). */
   fingerprint?: string;
 }
 
 let cached: Door | null = null;
+let cachedPath: string | null = null;
 export function door(): Door {
-  if (cached) return cached;
   const path = process.env.CONTRACT_DOOR;
   if (!path) throw new Error("CONTRACT_DOOR is not set: run the suite with `bun run doors` (harness/doors/run.ts)");
+  if (cached && cachedPath === path) return cached;
   const d: Door = JSON.parse(readFileSync(path, "utf8"));
+  if (!d.accountMcp) throw new Error(`door file ${path} names no accountMcp (the account door's MCP address); harness/doors/run.ts writes it`);
   // These contracts make and delete vaults. They run against a door on this machine's loopback, or against a
   // deployed door whose hosts the person running them has named (DOOR_REMOTE_HOSTS), and never Parachute Cloud.
   const named = (process.env.DOOR_REMOTE_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean);
-  for (const url of [d.issuer, d.vaultOrigin]) {
+  for (const url of [d.issuer, d.vaultOrigin, d.accountMcp]) {
     const host = new URL(url).hostname;
     if (/(^|\.)parachute\.computer$/.test(host)) throw new Error(`refused: ${host} is Parachute Cloud; the door contracts never run there`);
     if (host !== "127.0.0.1" && host !== "localhost" && !named.includes(host)) throw new Error(`refused: ${host} is not this machine and is not named in DOOR_REMOTE_HOSTS`);
@@ -63,8 +69,9 @@ export function door(): Door {
   if (d.signIn.how === "cookie" && !d.signIn.cookie && files.signIn.cookieFile) Object.assign(d.signIn, JSON.parse(readFileSync(files.signIn.cookieFile, "utf8")));
   if (!d.ownerKey && files.ownerKeyFile) d.ownerKey = readFileSync(files.ownerKeyFile, "utf8").trim();
   if (!d.ownerKey && d.signIn.how === "nostr") d.ownerKey = d.signIn.secretKey;
-  allowOrigins(d.issuer, d.vaultOrigin);
+  allowOrigins(d.issuer, d.vaultOrigin, new URL(d.accountMcp).origin);
   cached = d;
+  cachedPath = path;
   return d;
 }
 
@@ -231,6 +238,94 @@ export async function mcp(level: Level, opts: { url?: string; bearer?: string } 
   };
 }
 
+export interface AccountSession {
+  client: Awaited<ReturnType<typeof mcp>>["client"];
+  tools: Awaited<ReturnType<typeof mcp>>["tools"];
+  call: Awaited<ReturnType<typeof mcp>>["call"];
+  refused: Awaited<ReturnType<typeof mcp>>["refused"];
+  /** The bearer token authenticating this account-door session (for raw HTTP/JSON-RPC checks). */
+  bearer: string;
+  /** Close the MCP client and revoke the grant or key made for this session. */
+  close: () => Promise<void>;
+}
+
+/**
+ * Open an MCP session on `door().accountMcp` holding a credential every door accepts, the same kind on every door
+ * that has it so two doors' fingerprints compare like with like:
+ * - read/write: an OAuth connection with a level per vault (`connectAccount`), as an AI client holds one; on a door
+ *   without OAuth approval, a multi-vault key (`POST /account/keys {vaults}`).
+ * - admin (any level is `admin`): the level-less OAuth `account:vaults` grant, the owner's whole account; on a door
+ *   without OAuth approval, the plain account credential if it opens the account door.
+ *   Ask for one only where `!lacks("account-door-admin")`: a cloud-style door refuses the whole-account grant.
+ * `close()` closes the client and revokes what it made (the OAuth grant or the key).
+ */
+export async function accountSession(opts: { levels?: Record<string, Level> } = {}): Promise<AccountSession> {
+  const d = door();
+  const levels: Record<string, Level> = opts.levels ?? { [d.vault]: "write" };
+  const needsAdmin = Object.values(levels).includes("admin");
+  if (needsAdmin && Object.values(levels).some((l) => l !== "admin")) {
+    throw new Error("accountSession: an admin session is the whole account at admin; don't mix admin with other levels");
+  }
+  let bearer: string;
+  let cleanup: () => Promise<void> = async () => {};
+
+  if (!lacks("oauth-approval")) {
+    const { connectAccount } = await import("./_connect.ts");
+    const got = await connectAccount({ appName: `door-acct-${runId("app")}`, ...(needsAdmin ? {} : { levels }) });
+    if (!got.ok) throw new Error(`accountSession: the door refused the OAuth approval: ${got.refusal}`);
+    bearer = got.access;
+    const revoke = got.as?.revocation_endpoint;
+    if (typeof revoke === "string") {
+      const [tokenValue, hint] = got.refresh ? [got.refresh, "refresh_token"] : [got.access, "access_token"];
+      cleanup = async () => {
+        await safeFetch(revoke, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token: tokenValue, token_type_hint: hint, client_id: got.clientId }),
+        }).catch(() => {});
+      };
+    }
+  } else if (!needsAdmin && !lacks("account-door-key")) {
+    const name = `door-acct-${runId("k")}`;
+    const acct = await accountToken();
+    const made = await safeFetch(`${d.issuer}/account/keys`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${acct}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, vaults: levels }),
+    });
+    const key: any = await made.json().catch(() => ({}));
+    if (made.status !== 201 || typeof key.token !== "string") {
+      throw new Error(`accountSession: POST /account/keys gave ${made.status} ${JSON.stringify(key).slice(0, 200)}`);
+    }
+    bearer = key.token;
+    cleanup = async () => {
+      await safeFetch(`${d.issuer}/account/keys/${enc(name)}`, { method: "DELETE", headers: { authorization: `Bearer ${await accountToken()}` } }).catch(() => {});
+    };
+  } else if (needsAdmin && !lacks("account-door-account-credential")) {
+    bearer = await accountToken();
+  } else {
+    throw new Error(`accountSession: door ${d.label} has no ${needsAdmin ? "admin" : "read/write"} credential for ${d.accountMcp}`);
+  }
+
+  try {
+    const c = await mcp(needsAdmin ? "admin" : "write", { url: d.accountMcp, bearer });
+    return {
+      ...c,
+      bearer,
+      async close() {
+        try {
+          await c.close();
+        } finally {
+          await cleanup();
+        }
+      },
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
 // ── The fingerprint ─────────────────────────────────────────────────────────────────────────────────────────
 //
 // Passing the same contracts is half of "the same". The other half is what an app could branch on without any
@@ -309,18 +404,15 @@ export const mediaType = (h: Headers) => (h.get("content-type") ?? "").split(";"
 // ── What a door is allowed to lack ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Whether this door lacks a surface, by an entry in deliberate.json that says so (`lacks` lists the kinds). A
- * contract may skip itself only through this, so a missing surface is always a named, owned difference and never a
- * quiet skip. The answer is recorded, so the comparison shows it.
+ * Whether this door lacks a surface, from the live probes run once per door before the suites (`suites/door/_probes.ts`).
+ * Synchronous: reads `!door().has[id]` and throws for any id that has no probe, so dead or misspelled gates fail loudly.
  */
 export function lacks(id: string): boolean {
-  const all = JSON.parse(readFileSync(new URL("./deliberate.json", import.meta.url), "utf8")).differences as { id: string; lacks?: string[]; releases?: string[] }[];
-  const entry = all.find((d) => d.id === id);
-  // An entry for one release line says nothing about a door on another: nothing is recorded there.
-  if (entry?.releases && !entry.releases.includes(door().release)) return false;
-  const missing = !!entry?.lacks?.includes(door().kind);
-  fp(`has/${id}`, !missing);
-  return missing;
+  const has = door().has;
+  if (!has || !Object.prototype.hasOwnProperty.call(has, id)) {
+    throw new Error(`lacks: no probe answer for "${id}" (add a probe in suites/door/_probes.ts or remove the dead lacks() call)`);
+  }
+  return !has[id];
 }
 
 export function paths(notes: { path?: string }[]): string[] {

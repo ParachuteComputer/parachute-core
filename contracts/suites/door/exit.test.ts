@@ -16,7 +16,7 @@ const admin = rest("admin");
 /** The fixture: a type with an enum, three linked notes with unusual but supported fields, a file, a pathless note. */
 export async function writeFixture(): Promise<void> {
   if ((await api.get(`/notes/${FIXTURE}%2Fplan`)).status === 200) return;
-  const t = await admin.put(`/tags/exitfixture`, {
+  const t = await admin.put(`/types/exitfixture`, {
     description: "A made-up type for the exit contract",
     fields: { status: { type: "string", enum: ["open", "done", "a:b"], strict: true }, due: { type: "date" }, points: { type: "integer", indexed: true } },
   });
@@ -57,7 +57,7 @@ describe("the exit", () => {
     expect((await api.get(`/notes/${FIXTURE}%2Fplan`)).status).toBe(200);
   });
 
-  test.skipIf(lacks("export-over-http"))("the whole vault comes out as one tar over HTTP: notes, types and files", async () => {
+  test("the whole vault comes out as one tar over HTTP: notes, types and files", async () => {
     await writeFixture();
     const r = await safeFetch(`${vaultUrl()}/api/export`, { headers: { authorization: `Bearer ${await token("read")}` } });
     expect(r.status).toBe(200);
@@ -65,7 +65,7 @@ describe("the exit", () => {
     const files = untar(new Uint8Array(await r.arrayBuffer()));
     const names = files.map((f) => f.name);
     expect(names).toContain(".parachute/vault.yaml");
-    expect(names).toContain(".parachute/schemas/exitfixture.yaml");
+    expect(names).toContain(".parachute/types/exitfixture.yaml"); // export format 3 (schema 34)
     expect(names).toContain(`${FIXTURE}/plan.md`);
     const attached = files.find((f) => f.name.startsWith(".parachute/attachments/") && f.name.endsWith(".png") && f.bytes.length === FIXTURE_FILE.length);
     expect(attached, names.join(" ")).toBeTruthy();
@@ -109,7 +109,7 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
     const files = untar(new Uint8Array(await r.arrayBuffer()));
     const names = files.map((f) => f.name);
     expect(names).toContain(`${FIXTURE}/plan.md`);
-    expect(names).toContain(".parachute/schemas/exitfixture.yaml");
+    expect(names).toContain(".parachute/types/exitfixture.yaml"); // export format 3 (schema 34)
     const attached = files.find((f) => f.name.startsWith(".parachute/attachments/") && f.bytes.length === FIXTURE_FILE.length);
     expect(attached, names.join(" ")).toBeTruthy();
 
@@ -157,6 +157,8 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
       ["POST", "/api/records", { content: "x" }], ["POST", "/api/storage/upload", {}], ["POST", `/api/notes/${noteId}/attachments`, { path: "x", mimeType: "image/png" }],
       // Types, the vault's settings, admin
       ["PUT", "/api/tags/exitfixture", { description: "x" }], ["DELETE", "/api/tags/exitfixture"], ["POST", "/api/tags/merge", { sources: ["a"], target: "b" }],
+      // schema 34: the fixture's type lives at /api/types
+      ["GET", "/api/types/exitfixture"], ["PUT", "/api/types/exitfixture", { description: "x" }], ["DELETE", "/api/types/exitfixture"],
       ["GET", "/api/vault"], ["PATCH", "/api/vault", { description: "x" }], ["GET", "/api/triggers"], ["POST", "/api/triggers", {}],
       ["POST", "/api/history/compact", {}], ["DELETE", `/api/notes/${noteId}/versions`],
       // The export route itself takes only GET from this key
@@ -228,5 +230,45 @@ describe.skipIf(door().release !== "0.9.1" || lacks("export-key"))("the backup k
     const gone = await safeFetch(`${d.issuer}/account/keys/${encodeURIComponent(name)}`, { method: "DELETE", headers: await owner() });
     expect(gone.status).toBe(200);
     expect((await call(key, "GET", "/api/export")).status).toBe(401);
+  });
+});
+
+// R4-P0-03: a typed link's title in an export is its record's first line. A first line holding `]` (a wikilink, a
+// markdown link, a task box) was written as it stood, `[[file|South field. Next to [[Other]].]]`, and the importer,
+// which read a title only up to the first `]`, brought the link back as a waiting link to that whole string: its
+// record and fields lost. Every door's export now writes each link so the strict reader takes it: the record's file
+// whole, and a title without brackets. (The import side, and exports already on disk, are proven through the box's
+// own import in suites/safety/export-roundtrip.test.ts; no door imports over HTTP.)
+describe("the exit keeps a typed link whose record's first line holds brackets or a bar (R4-P0-03)", () => {
+  test("each link in the export names its record whole, with a title the strict reader takes, and keeps its fields", async () => {
+    const r = runId("brk");
+    const firstLines = ["South field. Next to [[Other]].", "[md](https://example.com) notes", "- [ ] todo", "a | b"];
+    const targets: string[] = [];
+    for (const [i, first] of firstLines.entries()) {
+      const made = await api.post("/notes", { path: `${r}/t${i}`, content: `${first}\nMore made-up text.\n` });
+      expect(made.status, made.text.slice(0, 200)).toBe(201);
+      targets.push(made.body.id);
+    }
+    const plan = await api.post("/notes", { path: `${r}/plan`, content: "A made-up plan.\n" });
+    expect(plan.status).toBe(201);
+    const add = targets.map((target, i) => ({ target, relationship: "covers", metadata: { order: i, role: `r${i}` } }));
+    const linked = await api.patch(`/notes/${plan.body.id}`, { links: { add }, if_updated_at: plan.body.updatedAt });
+    expect(linked.status, linked.text.slice(0, 300)).toBe(200);
+
+    const x = await safeFetch(`${vaultUrl()}/api/export`, { headers: { authorization: `Bearer ${await token("read")}` } });
+    expect(x.status).toBe(200);
+    const file = untar(new Uint8Array(await x.arrayBuffer())).find((f) => f.name === `${r}/plan.md`);
+    expect(file).toBeTruthy();
+    const text = new TextDecoder().decode(file!.bytes);
+    const fm = text.slice(0, text.indexOf("\n---", 4));
+    // YAML single-quoted scalars that are links: `''` is a quote inside one.
+    const words = [...fm.matchAll(/'(\[\[(?:[^']|'')*?\]\])'/g)].map((m) => m[1]!.replaceAll("''", "'"));
+    expect(words, fm).toHaveLength(firstLines.length);
+    const strict = /^\[\[([^\]|]+)(?:\|([^\]]*))?\]\]$/; // the importer's reader before R4-P0-03
+    expect(words.map((w) => strict.exec(w)?.[1]).sort(), fm).toEqual(firstLines.map((_, i) => `${r}/t${i}`).sort());
+    for (let i = 0; i < firstLines.length; i++) expect(fm).toContain(`role: r${i}`);
+    const back = await api.get(`/notes/${plan.body.id}?include_links=true`);
+    const items = (back.body.links?.out ?? []).flatMap((g: any) => g.items ?? []);
+    expect(items.map((it: any) => it.id).sort()).toEqual([...targets].sort());
   });
 });

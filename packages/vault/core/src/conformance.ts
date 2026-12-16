@@ -184,7 +184,7 @@ export function countConformanceViolations(
   for (const chunk of chunkForInClause(tagSet)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db
-      .prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${placeholders})`)
+      .prepare(`SELECT DISTINCT note_id FROM record_names WHERE name IN (${placeholders})`)
       .all(...chunk) as { note_id: string }[];
     for (const r of rows) idSet.add(r.note_id);
   }
@@ -288,7 +288,7 @@ export function findRetypeConflicts(
   opts: { sampleLimit?: number } = {},
 ): RetypeConflict[] {
   if (!proposedFields) return [];
-  const row = db.prepare("SELECT fields FROM tags WHERE name = ?").get(tag) as { fields: string | null } | null;
+  const row = db.prepare("SELECT fields FROM types WHERE name = ?").get(tag) as { fields: string | null } | null;
   const current = parseFieldsJson(row?.fields ?? null);
   const proposed = parseFieldsJson(JSON.stringify(proposedFields));
   const retyped = Object.keys(proposed).filter(
@@ -305,7 +305,7 @@ export function findRetypeConflicts(
     const tagSet = Array.from(getTagDescendants(loadTagHierarchy(db), tag));
     for (const chunk of chunkForInClause(tagSet)) {
       const rows = db
-        .prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${chunk.map(() => "?").join(", ")})`)
+        .prepare(`SELECT DISTINCT note_id FROM record_types WHERE type_name IN (${chunk.map(() => "?").join(", ")})`)
         .all(...chunk) as { note_id: string }[];
       for (const r of rows) idSet.add(r.note_id);
     }
@@ -323,7 +323,7 @@ export function findRetypeConflicts(
     const lookup: ReferenceTargetLookup = (value) => {
       const hit = resolveLinkTargetDetailed(db, value);
       if (!hit.resolved || !hit.note_id) return { status: "unresolved" };
-      const rows = db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ?").all(hit.note_id) as { tag_name: string }[];
+      const rows = db.prepare("SELECT name AS tag_name FROM record_names WHERE note_id = ?").all(hit.note_id) as { tag_name: string }[];
       return { status: "resolved", tags: rows.map((r) => r.tag_name) };
     };
     const strictOn = (status: ReturnType<typeof validateNote>) =>

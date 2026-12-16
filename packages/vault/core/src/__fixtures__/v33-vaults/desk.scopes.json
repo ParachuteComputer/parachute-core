@@ -1,0 +1,42 @@
+{
+  "engine_schema": 32,
+  "private_tags": [],
+  "ids": {
+    "draft": "01M9D83G1G406FAK6BD81QV7Y0",
+    "board": "01M9D83G1G406FAK6BD81QV7Y1",
+    "list": "01M9D83G1H9CQFNS15RQ1RQD7M",
+    "badView": "01M9D83G1JN8X0SW4PZ2WT1BN9"
+  },
+  "scopes": [
+    {
+      "scoped_tags": [
+        "draft"
+      ],
+      "visible": [
+        "01M9D83G1G406FAK6BD81QV7Y0"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "view"
+      ],
+      "visible": [
+        "01M9D83G1DQZJ3TFTZ6P5XWXDE",
+        "01M9D83G1EK195N8Q6B9MQNHX2",
+        "01M9D83G1EK195N8Q6B9MQNHX3",
+        "01M9D83G1FJD91YK78CG0B6AZZ",
+        "01M9D83G1G406FAK6BD81QV7Y1",
+        "01M9D83G1H9CQFNS15RQ1RQD7M",
+        "01M9D83G1JN8X0SW4PZ2WT1BN9"
+      ]
+    },
+    {
+      "scoped_tags": [
+        "pinned"
+      ],
+      "visible": [
+        "01M9D83G1H9CQFNS15RQ1RQD7M"
+      ]
+    }
+  ]
+}

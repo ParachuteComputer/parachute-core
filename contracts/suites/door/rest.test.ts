@@ -140,6 +140,93 @@ describe("notes", () => {
     expect(got.status).toBe(200);
     fp("rest/note.pathless", { path: got.body.path ?? null });
   });
+
+  test("malformed and wrong-shape JSON bodies are refused cleanly (400)", async () => {
+    const r = runId("badjson");
+    const malformed = await api.call("POST", "/api/notes", `{"path":"${r}/malformed",`, { "content-type": "application/json" });
+    expect(malformed.status).toBe(400);
+    expect(malformed.body?.error_type).toBe("invalid_json");
+    fp("rest/refusal.malformed-json", refusal(malformed));
+
+    const wrongArray = await api.call("POST", "/api/notes", JSON.stringify([{ path: `${r}/array`, content: "x" }]), { "content-type": "application/json" });
+    expect(wrongArray.status).toBe(400);
+    expect(wrongArray.body?.error_type).toBe("invalid_request");
+    fp("rest/refusal.wrong-shape-json", refusal(wrongArray));
+
+    for (const raw of ["null", "42"]) {
+      const bad = await api.call("POST", "/api/notes", raw, { "content-type": "application/json" });
+      expect(bad.status).toBe(400);
+      expect(bad.body?.error_type).toBe("invalid_request");
+    }
+
+    // The refused bodies named paths under this run's prefix; none of them made a note.
+    expect((await api.get(`/notes?path_prefix=${enc(`${r}/`)}`)).body).toEqual([]);
+  });
+
+  test("an oversized JSON write is refused (413) with or without Content-Length", async () => {
+    const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
+    const r = runId("bodycap");
+
+    // 1. Standard request (with Content-Length) over the 10 MiB cap.
+    const bigPath = `${r}/sized`;
+    const oversized = await api.post("/notes", { content: "x".repeat(MAX_JSON_BODY_BYTES + 1024), path: bigPath });
+    expect(oversized.status).toBe(413);
+    expect(oversized.body?.error_type).toBe("payload_too_large");
+    expect(oversized.body?.limit).toBe(MAX_JSON_BODY_BYTES);
+    expect(oversized.body?.got).toBeGreaterThan(MAX_JSON_BODY_BYTES);
+    fp("rest/refusal.body-too-large", refusal(oversized));
+    expect((await api.get(`/notes/${enc(bigPath)}`)).status).toBe(404);
+
+    // 2. Chunked stream (no Content-Length header) over the 10 MiB cap.
+    const chunkedPath = `${r}/chunked`;
+    const encoder = new TextEncoder();
+    const prefix = encoder.encode(`{"path":"${chunkedPath}","content":"`);
+    const suffix = encoder.encode('"}');
+    const chunk = new Uint8Array(256 * 1024).fill(0x78); // 'x'
+    let sent = 0;
+    const targetFill = MAX_JSON_BODY_BYTES + 2 * 1024 * 1024;
+    let phase: "prefix" | "fill" | "suffix" | "done" = "prefix";
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (phase === "prefix") {
+          phase = "fill";
+          controller.enqueue(prefix);
+          return;
+        }
+        if (phase === "fill") {
+          const remaining = targetFill - sent;
+          if (remaining > 0) {
+            const n = Math.min(chunk.byteLength, remaining);
+            sent += n;
+            controller.enqueue(n === chunk.byteLength ? chunk : chunk.subarray(0, n));
+            if (sent >= targetFill) phase = "suffix";
+            return;
+          }
+          phase = "suffix";
+        }
+        if (phase === "suffix") {
+          phase = "done";
+          controller.enqueue(suffix);
+          controller.close();
+        }
+      },
+    });
+    const bearer = await token("write");
+    const streamed = await safeFetch(`${vaultUrl()}/api/notes`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+      body: stream,
+    });
+    const streamedText = await streamed.text();
+    let streamedBody: any = streamedText;
+    try {
+      streamedBody = streamedText ? JSON.parse(streamedText) : null;
+    } catch {}
+    expect(streamed.status).toBe(413);
+    expect(streamedBody?.error_type).toBe("payload_too_large");
+    expect(streamedBody?.limit).toBe(MAX_JSON_BODY_BYTES);
+    expect((await api.get(`/notes/${enc(chunkedPath)}`)).status).toBe(404);
+  });
 });
 
 describe("who may do what", () => {

@@ -2,7 +2,8 @@
 //   - `/vault/<v>/api/records` answers as the MCP record tools do; Prism's probe (`GET /records?limit=1&include_body=false`)
 //     is a 2xx JSON array (prism apps/server/src/vault-door.ts).
 //   - The type additions land on /api/records only: `?type=` (a type and its subtypes; with ?tag, records carrying
-//     both; a plain tag refused with the fix), `/api/types` (every type and tag with its `kind`, as list-types) and
+//     both; a plain tag refused with the fix), `/api/types` (every type, as list-types; schema 34, T-643: types only and
+//     no `kind` column, plain tags at `/api/tags`) and
 //     `/api/types/<name>` (one in full, as list-types {name}; writing as manage-types: write may define a new type).
 //   - The record door's `tags` hold plain labels: a type's name there is refused with the fix, on REST as on MCP,
 //     and nothing is written. The note door keeps 0.8's behaviour.
@@ -79,7 +80,7 @@ describe("compat/types-rest: types", () => {
   const sub = `${type}/museum`;
   const label = `${R}-label`;
 
-  test("/api/types lists every type and tag with its kind, as list-types; /api/types/<name> reads one, as list-types {name}", async () => {
+  test("/api/types lists every type (no plain tag, no kind), as list-types; /api/tags the plain tags; /api/types/<name> reads one, as list-types {name}", async () => {
     // a write pass may define a type nobody has defined yet (T-476, write-defines-types.md "REST"); compat/types-write-rest
     expect((await writeApi.put(`/types/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
     expect((await adminApi.put(`/types/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
@@ -90,19 +91,29 @@ describe("compat/types-rest: types", () => {
     expect(list.status).toBe(200);
     expect(Array.isArray(list.body)).toBe(true);
     const row = (n: string) => list.body.find((t: any) => t.name === n);
-    expect(row(type)?.kind).toBe("type");
-    expect(row(sub)?.kind).toBe("type");
-    expect(row(label)?.kind).toBe("tag");
+    expect(row(type)).toBeTruthy();
+    expect(row(sub)).toBeTruthy();
+    expect(row(type)).not.toHaveProperty("kind");
+    expect(row(label)).toBeUndefined();
+    const tags = await readApi.get("/tags");
+    expect(tags.status).toBe(200);
+    const tagNames = tags.body.map((t: any) => t.name);
+    expect(tagNames).toContain(label);
+    expect(tagNames).not.toContain(type);
 
     const one = await readApi.get(`/types/${enc(type)}`);
     expect(one.status).toBe(200);
-    expect(one.body.kind).toBe("type");
+    expect(one.body).not.toHaveProperty("kind");
+    expect(one.body.name).toBe(type);
     expect(one.body.fields?.city?.type).toBe("string");
     expect((await readApi.get(`/types?name=${enc(type)}`)).body).toEqual(one.body);
 
     const c = await mcp(`${s.vaultViaHub}/mcp`, adminToken);
     try {
-      const rows = await c.call("list-types", {});
+      // schema 34: list-types answers {types, also: {tags, hidden}}; its rows are /api/types' rows
+      const listed = await c.call("list-types", {});
+      const rows = Array.isArray(listed) ? listed : listed.types;
+      expect(Array.isArray(listed) ? null : Object.keys(listed.also ?? {}).sort()).toEqual(Array.isArray(listed) ? null : ["hidden", "tags"]);
       const mcpRow = rows.find((t: any) => t.name === type);
       expect(keysOf(row(type))).toEqual(keysOf(mcpRow));
       expect(row(type)).toEqual(mcpRow);

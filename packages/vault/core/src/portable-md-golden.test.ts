@@ -43,6 +43,8 @@ describe("portable-md golden bytes — new exporter == old-exporter fixture", ()
         vaultDescription: "portable-md byte-stability fixture",
         exportedAt: GOLDEN_EXPORTED_AT,
         caseSensitiveOverride: true,
+        // The fixture is format 1 bytes, which a format 1 export must still write exactly (format 3 is the default).
+        format: 1,
       });
       const tree = serializeExportTree(outDir);
       // Compare as objects (per-file byte equality) — a keyed diff points

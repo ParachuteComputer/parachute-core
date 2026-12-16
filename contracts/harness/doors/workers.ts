@@ -18,6 +18,7 @@ import { freePort } from "../../suites/candidate-lib.ts";
 export interface WorkersDoor {
   issuer: string;
   vaultOrigin: string;
+  accountMcp: string;
   /** The identity worker's operator bearer for /ops/* (a file path, never the value). */
   opsTokenFile: string;
   state: string;
@@ -187,7 +188,7 @@ export async function startWorkersDoor(opts: {
     throw new Error(`${(err as Error).message}\n${tail.slice(-1500)}`);
   }
   // where the door's vaults answer for an app: the vault worker's own origin, or the issuer on a one-address door
-  return { issuer, vaultOrigin: oneAddress ? issuer : vaultOrigin, opsTokenFile, state, stop, logs };
+  return { issuer, vaultOrigin: oneAddress ? issuer : vaultOrigin, accountMcp: `${issuer}/mcp`, opsTokenFile, state, stop, logs };
 }
 
 function cookieVal(setCookies: string[], name: string): string | null {

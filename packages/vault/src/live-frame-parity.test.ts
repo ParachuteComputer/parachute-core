@@ -165,7 +165,7 @@ describe("sameTagScope — the WS re-auth tag-scope-delta gate", () => {
   });
 });
 
-describe("validateWsSubscribeQuery — same rejects as the SSE route (byte-identical bodies)", () => {
+describe("validateWsSubscribeQuery — same rejects as the SSE route (byte-identical bodies), plus a bad `snapshot` (WS only)", () => {
   const reject = async (q: string) => {
     const v = validateWsSubscribeQuery(new URL(`http://x/vault/v/api/subscribe?${q}`));
     expect("error" in v).toBe(true);

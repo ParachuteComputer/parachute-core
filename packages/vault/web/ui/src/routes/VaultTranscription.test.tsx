@@ -47,8 +47,8 @@ const MODELS: api.TranscriptionModelOption[] = [
 
 function settings(over: Partial<api.TranscriptionSettings> = {}): api.TranscriptionSettings {
   return {
-    provider: "whisper-cpp",
-    available_providers: ["whisper-cpp", "scribe-http"],
+    provider: "local",
+    available_providers: ["local", "http", "off"],
     model_id: "parakeet-tdt-0.6b-v3",
     model: MODELS[1]!,
     available_models: MODELS,
@@ -195,7 +195,7 @@ describe("model picker", () => {
   });
 
   it("saves the preference AND pins the provider, so the choice can take effect", async () => {
-    // Selecting a whisper-cpp model while the provider is still scribe-http
+    // Selecting a local model while the engine is still http
     // would save something inert — the picker sets both.
     vi.mocked(api.putTranscriptionSettings).mockResolvedValue(
       settings({ model_id: "whisper-tiny.en", restart_required: true, active: false }),
@@ -206,7 +206,7 @@ describe("model picker", () => {
     await waitFor(() =>
       expect(api.putTranscriptionSettings).toHaveBeenCalledWith("work", {
         model_id: "whisper-tiny.en",
-        provider: "whisper-cpp",
+        provider: "local",
       }),
     );
   });

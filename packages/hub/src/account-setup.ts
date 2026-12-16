@@ -61,6 +61,7 @@
  * every mint chokepoint via `vaultVerbsForRole` and at the vault by
  * scope-guard.
  */
+import { recordVaultOwner } from "./vault-owners.ts";
 import type { Database } from "bun:sqlite";
 import { recordLoginUnlock } from "./admin-lock.ts";
 import { renderAdminError, renderInviteSetup } from "./admin-login-ui.ts";
@@ -512,6 +513,11 @@ export async function handleAccountSetupPost(
         // confirmed freshly created above; `setVaultCap` is a plain upsert.
         if (invite.provisionVault && vaultName !== null && invite.vaultCapBytes !== null) {
           setVaultCap(deps.db, vaultName, invite.vaultCapBytes, now);
+        }
+        // (3c) The vault was freshly made for this person (checked above): they own it (T-751). Recorded here, not
+        // by provisionVault, because the account only exists from this transaction on.
+        if (invite.provisionVault && vaultName !== null) {
+          recordVaultOwner(deps.db, vaultName, newUserId, now);
         }
       },
     });

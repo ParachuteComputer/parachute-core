@@ -50,8 +50,19 @@
  */
 import type { Database } from "bun:sqlite";
 import { type AdminAuthError, adminAuthErrorResponse, requireScope } from "./admin-auth.ts";
-import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
+import { type DeleteVaultDeps, HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { SERVICES_MANIFEST_PATH } from "./config.ts";
+import {
+  EraseAmbiguousTargetError,
+  EraseConfirmMismatchError,
+  EraseGuardError,
+  EraseInProgressError,
+  EraseInvalidVaultError,
+  EraseUserNotFoundError,
+  type EraseUserDeps,
+  buildErasePlan,
+  eraseUser,
+} from "./erase-user.ts";
 import {
   InvalidUsernameError,
   PASSWORD_MAX_LEN,
@@ -88,6 +99,26 @@ export interface ApiUsersDeps {
   knownIssuers?: readonly string[];
   /** Override services.json path. Defaults to `~/.parachute/services.json`. */
   manifestPath?: string;
+  /** Override home/config directory for vault disk checks & backup hints. */
+  configDir?: string;
+  /** Connections store path for vault deletion cascade during erase. */
+  connectionsStorePath?: string;
+  /** Loopback origin for agent daemon (vault deletion cascade). */
+  agentOrigin?: string | null;
+  /** Resolve a vault's loopback origin (vault deletion cascade). */
+  resolveVaultOrigin?: (vaultName: string) => string | null;
+  /** Resolve a module's loopback origin by short name (vault deletion cascade). */
+  resolveModuleOrigin?: (short: string) => string | null;
+  /** Test seam for running `parachute-vault remove`. */
+  runCommand?: DeleteVaultDeps["runCommand"];
+  /** Test seam for fetch. */
+  fetchImpl?: typeof fetch;
+  /** Test seam for clock. */
+  now?: () => Date;
+  /** Override backup directory lookup (tests). */
+  backupDir?: string | null;
+  /** Test seam: invoked right after each erase phase updates the marker. */
+  onStepComplete?: EraseUserDeps["onStepComplete"];
 }
 
 /**
@@ -776,6 +807,8 @@ export const REVOCATION_LAG_SECONDS = 60;
  * scribe, etc.) cache the revocation list via scope-guard's
  * `REVOCATION_CACHE_TTL_MS = 60_000` — they may continue accepting
  * the revoked token for up to 60 seconds after this call returns.
+ * A vault live socket already open under the token closes on the vault's
+ * next check of it after that (every 10 s, T-700 B2), so up to ~70 s.
  *
  * - Friend-forgot-pw recovery path: fine. No adversary; the user
  *   re-authenticates and the lag is invisible.
@@ -965,4 +998,220 @@ export async function handlePromoteHubAdmin(
     status: 200,
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   });
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/users/:id/erase — resumable, verified person erasure (T-751)
+// ---------------------------------------------------------------------------
+
+interface EraseUserBody {
+  dry_run: boolean;
+  /** The retyped username; required to erase (not for a dry run). */
+  confirm: string;
+  also_vaults: string[];
+  keep_attribution: boolean;
+}
+
+async function parseEraseUserBody(
+  req: Request,
+): Promise<{ ok: true; body: EraseUserBody } | ParseErr> {
+  const text = await req.text();
+  if (text.trim().length === 0) {
+    return {
+      ok: true,
+      body: { dry_run: false, confirm: "", also_vaults: [], keep_attribution: false },
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_request",
+      description: `invalid JSON body: ${msg}`,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_request",
+      description: "request body must be a JSON object",
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const dryRun = obj.dry_run === undefined ? false : obj.dry_run;
+  if (typeof dryRun !== "boolean") {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_request",
+      description: '"dry_run" must be a boolean',
+    };
+  }
+  if (obj.confirm !== undefined && typeof obj.confirm !== "string") {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_request",
+      description: '"confirm" must be a string (the username)',
+    };
+  }
+  const confirm = typeof obj.confirm === "string" ? obj.confirm : "";
+  const keepAttribution = obj.keep_attribution === undefined ? false : obj.keep_attribution;
+  if (typeof keepAttribution !== "boolean") {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_request",
+      description: '"keep_attribution" must be a boolean',
+    };
+  }
+  let alsoVaults: string[] = [];
+  if (obj.also_vaults !== undefined && obj.also_vaults !== null) {
+    if (!Array.isArray(obj.also_vaults)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_request",
+        description: '"also_vaults" must be an array of vault names',
+      };
+    }
+    const seen = new Set<string>();
+    for (const v of obj.also_vaults) {
+      if (typeof v !== "string" || v.trim().length === 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_request",
+          description: '"also_vaults" entries must be non-empty strings',
+        };
+      }
+      const trimmed = v.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        alsoVaults.push(trimmed);
+      }
+    }
+  }
+  return {
+    ok: true,
+    body: { dry_run: dryRun, confirm, also_vaults: alsoVaults, keep_attribution: keepAttribution },
+  };
+}
+
+/**
+ * POST /api/users/:id/erase — plan or execute resumable, verified person erasure.
+ *
+ * Body (JSON): `{ confirm, dry_run?, also_vaults?, keep_attribution? }`. `confirm` is the person's username,
+ * retyped (like `DELETE /vaults/<name>`); a dry run doesn't need it. Requires `parachute:host:admin`. Refuses first/sole admin with 403.
+ */
+export async function handleEraseUser(
+  req: Request,
+  userId: string,
+  deps: ApiUsersDeps,
+): Promise<Response> {
+  if (req.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "use POST");
+  }
+  let actorSub: string;
+  try {
+    const auth = await requireScope(
+      deps.db,
+      req,
+      HOST_ADMIN_SCOPE,
+      deps.knownIssuers ?? [deps.issuer],
+    );
+    actorSub = auth.sub;
+  } catch (err) {
+    return adminAuthErrorResponse(err as AdminAuthError);
+  }
+
+  const parsed = await parseEraseUserBody(req);
+  if (!parsed.ok) {
+    return jsonError(parsed.status, parsed.error, parsed.description);
+  }
+
+  const eraseDeps: EraseUserDeps = {
+    db: deps.db,
+    issuer: deps.issuer,
+    ...(deps.knownIssuers ? { knownIssuers: deps.knownIssuers } : {}),
+    ...(deps.configDir ? { configDir: deps.configDir } : {}),
+    ...(deps.manifestPath ? { manifestPath: deps.manifestPath } : {}),
+    ...(deps.connectionsStorePath ? { connectionsStorePath: deps.connectionsStorePath } : {}),
+    ...(deps.agentOrigin !== undefined ? { agentOrigin: deps.agentOrigin } : {}),
+    ...(deps.resolveVaultOrigin ? { resolveVaultOrigin: deps.resolveVaultOrigin } : {}),
+    ...(deps.resolveModuleOrigin ? { resolveModuleOrigin: deps.resolveModuleOrigin } : {}),
+    ...(deps.runCommand ? { runCommand: deps.runCommand } : {}),
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.backupDir !== undefined ? { backupDir: deps.backupDir } : {}),
+    ...(deps.onStepComplete ? { onStepComplete: deps.onStepComplete } : {}),
+  };
+
+  try {
+    if (parsed.body.dry_run) {
+      const plan = buildErasePlan(userId, eraseDeps, {
+        alsoVaults: parsed.body.also_vaults,
+        keepAttribution: parsed.body.keep_attribution,
+      });
+      return new Response(JSON.stringify({ ok: true, ...plan }), {
+        status: 200,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
+
+    const receipt = await eraseUser(userId, eraseDeps, {
+      alsoVaults: parsed.body.also_vaults,
+      keepAttribution: parsed.body.keep_attribution,
+      actorSub,
+      confirm: parsed.body.confirm,
+    });
+    if (!receipt.verified) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: "erase_verification_failed",
+          error_description: `erasure verification found leftovers: ${receipt.leaks.join("; ")}`,
+          ...receipt,
+        }),
+        {
+          status: 500,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        },
+      );
+    }
+    console.log(
+      // The id only: the log outlives the erase, so it keeps no name.
+      `user erased: id=${receipt.user.id} vaults_erased=${receipt.vaults_erased.length}`,
+    );
+    return new Response(JSON.stringify({ ok: true, ...receipt }), {
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    });
+  } catch (err) {
+    if (err instanceof EraseUserNotFoundError) {
+      return jsonError(404, "not_found", err.message);
+    }
+    if (err instanceof EraseAmbiguousTargetError) {
+      return jsonError(409, "ambiguous_target", err.message);
+    }
+    if (err instanceof EraseInProgressError) {
+      return jsonError(409, "erase_in_progress", err.message);
+    }
+    if (err instanceof EraseConfirmMismatchError) {
+      return jsonError(400, "confirm_mismatch", err.message);
+    }
+    if (err instanceof EraseGuardError) {
+      return jsonError(403, err.code, err.message);
+    }
+    if (err instanceof EraseInvalidVaultError) {
+      return jsonError(400, "invalid_request", err.message);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return jsonError(500, "server_error", `failed to erase user: ${msg}`);
+  }
 }

@@ -29,6 +29,19 @@ const testDir = join(
   tmpdir(),
   `vault-routing-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
+// Save what this file overrides so afterAll can hand it back: a later file in the
+// same `bun test` process otherwise inherits a PARACHUTE_HOME this file deletes.
+const prevEnv = {
+  PARACHUTE_HOME: process.env.PARACHUTE_HOME,
+  PARACHUTE_HUB_ORIGIN: process.env.PARACHUTE_HUB_ORIGIN,
+  PARACHUTE_HUB_JWKS_ORIGIN: process.env.PARACHUTE_HUB_JWKS_ORIGIN,
+};
+function restoreEnv(saved: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
 process.env.PARACHUTE_HOME = testDir;
 
 // Dynamic import after env override so modules pick up the tmp dir.
@@ -191,8 +204,8 @@ beforeEach(() => {
 afterAll(() => {
   clearVaultStoreCache();
   hubServer?.stop(true);
-  delete process.env.PARACHUTE_HUB_ORIGIN;
-  delete process.env.PARACHUTE_HUB_JWKS_ORIGIN;
+  // Hand the next file in this process back the env it had, before the dir goes.
+  restoreEnv(prevEnv);
   if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
 });
 
@@ -1003,9 +1016,9 @@ describe("canonical root /mcp — token-derived vault dispatch (U1)", () => {
     const names = (rootList as { result: { tools: { name: string }[] } }).result.tools.map(
       (t) => t.name,
     );
-    expect(names).toContain("query-notes");
-    expect(names).not.toContain("create-note");
-    expect(names).not.toContain("manage-token");
+    expect(names).toContain("query-records");
+    expect(names).not.toContain("create-record");
+    expect(names).not.toContain("manage-keys");
   });
 
   test("a vault-A token ALWAYS lands in A through root /mcp — never another vault's data", async () => {
@@ -2328,7 +2341,112 @@ describe("scope enforcement on /api/*", () => {
     expect(body.violating_notes).toBe(1);
   });
 
-  test("PUT /api/tags/:name with replace_fields drops omitted fields (no merge resurrection)", async () => {
+  // ----- T-721: POST /api/applets/check, and applet findings on REST writes ---------
+
+  const APPLET_OK = 'import { Page, List } from "parachute";\nimport { Shelf } from "./shelf";\nexport default function Board() { return <Page title="Board"><List rows={[]} /><Shelf /></Page>; }\n';
+  const APPLET_MANIFEST = { contract: 2, slug: "board", name: "Board" };
+  const postJson = (token: string, path: string, body: unknown, method = "POST") =>
+    route(new Request(`http://localhost:1940${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), path);
+
+  test("POST /api/applets/check is read-only: a read token checks a dry run, and nothing is written", async () => {
+    createVault("journal");
+    const store = getVaultStore("journal");
+    const readToken = await mintToken("journal", { permission: "read", scopes: ["vault:read"] });
+    const path = "/vault/journal/api/applets/check";
+    const before = store.db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number };
+
+    const ok = await postJson(readToken, path, { body: APPLET_OK, extension: "tsx", fields: APPLET_MANIFEST });
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { ok: boolean; errors: string[]; warnings: string[]; imports: string[]; bytes: number };
+    expect(okBody).toEqual({ ok: true, errors: [], warnings: [], imports: ["react/jsx-runtime", "parachute", "./shelf"], bytes: APPLET_OK.length });
+
+    const broken = await postJson(readToken, path, { body: 'import { Modal } from "parachute";\nimport { Plus } from "lucide-react";\nexport function A() { return <Modal><Plus /> }' });
+    expect(broken.status).toBe(200);
+    const b = (await broken.json()) as { ok: boolean; errors: string[] };
+    expect(b.ok).toBe(false);
+    expect(b.errors.join(" | ")).toMatch(/doesn't compile: .* at line 3, column \d+/);
+    expect(b.errors.join(" | ")).toMatch(/takes "Modal" from "parachute".*use `Drawer`/);
+
+    const refused = await postJson(readToken, path, { id: "x", body: "y" });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error_type: string }).error_type).toBe("invalid_request");
+    const unknown = await postJson(readToken, path, { code: "x" });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { field: string }).field).toBe("code");
+
+    const huge = 'const row = <div className="r"><span>item</span></div>;\n'.repeat(20_000) + "export default () => <div />;\n";
+    const t0 = performance.now();
+    const oversized = await postJson(readToken, path, { body: huge, extension: "tsx" });
+    const oversizedBody = (await oversized.json()) as { ok: boolean; errors: string[] };
+    const elapsedMs = performance.now() - t0;
+    expect(oversized.status).toBe(200);
+    expect(oversizedBody.ok).toBe(false);
+    expect(oversizedBody.errors).toEqual([expect.stringMatching(/code is too large to check.*400,000/)]);
+    expect(elapsedMs).toBeLessThan(1_000);
+
+    expect((store.db.prepare("SELECT COUNT(*) AS n FROM notes").get() as { n: number }).n).toBe(before.n);
+  });
+
+  test("POST /api/applets/check {id} reads the record and its own files; a tag-scoped key sees only its own", async () => {
+    createVault("journal");
+    const store = getVaultStore("journal");
+    await store.createNote(APPLET_OK, { path: "Applets/Board", extension: "tsx", tags: ["parachute/applet", "work"], metadata: APPLET_MANIFEST });
+    const admin = await createAdminToken("journal");
+    const path = "/vault/journal/api/applets/check";
+
+    const missing = (await (await postJson(admin, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(missing.ok).toBe(false);
+    expect(missing.errors).toEqual(['it imports "./shelf", and there is no record "shelf" in its folder']);
+
+    await store.createNote('import { Modal } from "parachute";\nexport function Shelf() { return <Modal />; }', { path: "Applets/Board/shelf", extension: "tsx", tags: ["work"] });
+    const withFile = (await (await postJson(admin, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(withFile.errors).toEqual([expect.stringMatching(/^file "shelf" takes "Modal"/)]);
+
+    const notFound = await postJson(admin, path, { id: "Applets/Nothing" });
+    expect(notFound.status).toBe(404);
+    expect(((await notFound.json()) as { error?: string }).error).toBe('Record not found: "Applets/Nothing"');
+    // a key scoped to `work` sees the record, not its type: the answer is the one for a record without the type
+    const work = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["work"] });
+    const seen = (await (await postJson(work, path, { id: "Applets/Board" })).json()) as { ok: boolean; errors: string[] };
+    expect(seen.ok).toBe(false);
+    expect(seen.errors[0]).toMatch(/isn't typed `parachute\/applet`/);
+    const scoped = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:read"], scopedTags: ["home"] });
+    const hidden = await postJson(scoped, path, { id: "Applets/Board" });
+    expect(hidden.status).toBe(404);
+  });
+
+  test("POST and PATCH /api/notes on an applet carry the code's findings as a warning; the write lands", async () => {
+    createVault("journal");
+    const admin = await createAdminToken("journal");
+    const notes = "/vault/journal/api/notes";
+    const created = await postJson(admin, notes, { path: "Applets/Bad", extension: "tsx", tags: ["parachute/applet"], metadata: { ...APPLET_MANIFEST, slug: "bad" }, content: 'import _ from "lodash";\nexport default () => _.noop();' });
+    expect(created.status).toBe(201);
+    const c = (await created.json()) as { id: string; warnings?: { code: string; problems: string[] }[] };
+    const w = c.warnings?.find((x) => x.code === "applet_manifest");
+    expect(w?.problems.join(" | ")).toMatch(/imports "lodash", which no applet has.*write the few lines/);
+
+    const patched = await postJson(admin, `${notes}/${c.id}`, { content: 'export function A() { return null; }', force: true }, "PATCH");
+    expect(patched.status).toBe(200);
+    const p = (await patched.json()) as { warnings?: { code: string; problems: string[] }[] };
+    expect(p.warnings?.find((x) => x.code === "applet_manifest")?.problems).toEqual([expect.stringMatching(/has no default export/)]);
+
+    // A key scoped to a tag of the record, not to its type, never gets a reply that says it is an applet: it can't write
+    // one at all (a Parachute app record needs an unscoped key), and restAppletWarning drops the warning as MCP does.
+    const tagged = await postJson(admin, `${notes}/${c.id}`, { tags: { add: ["work"] }, force: true }, "PATCH");
+    expect(tagged.status).toBe(200);
+    const workWriter = await mintJwt({ vaultName: "journal", scopes: ["vault:journal:write"], scopedTags: ["work"] });
+    const scopedPatch = await postJson(workWriter, `${notes}/${c.id}`, { content: 'import _ from "lodash";\nexport default () => _.noop();', force: true }, "PATCH");
+    expect(scopedPatch.status).toBe(403);
+    expect(await scopedPatch.text()).not.toMatch(/applet_manifest/);
+
+    const fixed = await postJson(admin, `${notes}/${c.id}`, { content: "export default function A() { return null; }", force: true }, "PATCH");
+    expect(((await fixed.json()) as { warnings?: unknown[] }).warnings).toBeUndefined();
+    // a note that isn't an applet is untouched by the check
+    const plain = await postJson(admin, notes, { path: "Notes/a", content: 'import _ from "lodash";' });
+    expect(((await plain.json()) as { warnings?: unknown[] }).warnings).toBeUndefined();
+  });
+
+  test("PUT /api/types/:name with replace_fields drops omitted fields (no merge resurrection)", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("task", {
@@ -2336,7 +2454,23 @@ describe("scope enforcement on /api/*", () => {
     });
     const admin = await createAdminToken("journal");
 
-    const path = "/vault/journal/api/tags/task";
+    // Schema 34: `/api/tags` takes plain labels only; `fields` there is refused with the fix, and nothing changes.
+    const tagsPath = "/vault/journal/api/tags/task";
+    const refused = await route(
+      new Request(`http://localhost:1940${tagsPath}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+        body: JSON.stringify({ fields: { status: { type: "string" } }, replace_fields: true }),
+      }),
+      tagsPath,
+    );
+    expect(refused.status).toBe(422);
+    const refusal = (await refused.json()) as { error_type: string; hint?: string; error: string };
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.error).toContain("/api/types/task");
+    expect(Object.keys((await store.getTagRecord("task"))?.fields ?? {}).sort()).toEqual(["due", "status"]);
+
+    const path = "/vault/journal/api/types/task";
     // Send only `status` WITH replace_fields → `due` must be dropped.
     const res = await route(
       new Request(`http://localhost:1940${path}`, {
@@ -2352,7 +2486,7 @@ describe("scope enforcement on /api/*", () => {
     expect(rec?.fields?.due).toBeUndefined();
   });
 
-  test("PUT /api/tags/:name WITHOUT replace_fields preserves omitted fields (merge — MCP contract)", async () => {
+  test("PUT /api/types/:name WITHOUT replace_fields preserves omitted fields (merge — MCP contract)", async () => {
     createVault("journal");
     const store = getVaultStore("journal");
     await store.upsertTagRecord("task", {
@@ -2360,7 +2494,7 @@ describe("scope enforcement on /api/*", () => {
     });
     const admin = await createAdminToken("journal");
 
-    const path = "/vault/journal/api/tags/task";
+    const path = "/vault/journal/api/types/task";
     // Send only `status` WITHOUT the flag → `due` preserved (partial update).
     const res = await route(
       new Request(`http://localhost:1940${path}`, {

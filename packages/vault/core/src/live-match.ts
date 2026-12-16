@@ -56,6 +56,7 @@
 
 import type { Note, QueryOpts, Store } from "./types.js";
 import { SUPPORTED_OPS } from "./query-operators.js";
+import { expandTypePrefixNames, expandTypeQuerySets } from "./notes.js";
 
 const OPS_SET: ReadonlySet<string> = new Set<string>(SUPPORTED_OPS);
 
@@ -245,13 +246,37 @@ export async function buildLiveMatcher(store: Store, opts: QueryOpts): Promise<L
   }
   const excludeTags = opts.excludeTags ?? [];
 
+  // Schema 34 (T-643): mirror `opts.types` and `opts.excludeTypes` against `note.types`
+  // (expanded via `expandTypeQuerySets` / `expandTypePrefixNames`, matching `queryNotes`).
+  let typeSet: ReadonlySet<string> | null = null;
+  if (opts.types && opts.types.length > 0) {
+    if (store.db) {
+      const sets = expandTypeQuerySets(store.db, opts.types);
+      typeSet = new Set(sets.flat());
+    } else {
+      const expanded = new Set<string>();
+      for (const t of opts.types) {
+        const set = await store.expandTags([t], "both");
+        set.add(t);
+        for (const x of set) expanded.add(x);
+      }
+      typeSet = expanded;
+    }
+  }
+  let excludeTypeSet: ReadonlySet<string> | null = null;
+  if (opts.excludeTypes && opts.excludeTypes.length > 0) {
+    excludeTypeSet = new Set(
+      store.db ? expandTypePrefixNames(store.db, opts.excludeTypes) : opts.excludeTypes,
+    );
+  }
+
   const matcher: LiveMatcher = {
     opts,
     tagSets,
     tagMatch,
     excludeTags,
     match(note: Note): boolean {
-      return matchAgainst(note, opts, tagSets, tagMatch, excludeTags);
+      return matchAgainst(note, opts, tagSets, tagMatch, excludeTags, typeSet, excludeTypeSet);
     },
   };
   return matcher;
@@ -263,8 +288,21 @@ function matchAgainst(
   tagSets: string[][],
   tagMatch: "all" | "any",
   excludeTags: string[],
+  typeSet: ReadonlySet<string> | null,
+  excludeTypeSet: ReadonlySet<string> | null,
 ): boolean {
   const noteTags = note.tags ?? [];
+  const noteTypes = note.types ?? [];
+
+  // ---- types (Schema 34: ANY listed type or subtype/prefix against record_types) ----
+  if (typeSet !== null && typeSet.size > 0) {
+    if (!noteTypes.some((t) => typeSet.has(t))) return false;
+  }
+
+  // ---- excludeTypes (Schema 34: exclude any listed type or prefix) ----
+  if (excludeTypeSet !== null && excludeTypeSet.size > 0) {
+    if (noteTypes.some((t) => excludeTypeSet.has(t))) return false;
+  }
 
   // ---- tags ----
   if (tagSets.length > 0) {

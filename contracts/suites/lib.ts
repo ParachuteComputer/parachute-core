@@ -60,6 +60,27 @@ export function rest(base: string, token: string) {
 
 export const enc = encodeURIComponent;
 
+/**
+ * Declare (or change) a type the way the vault under test takes it: at `/api/types/<name>` where the vault has that
+ * route (schema 34, T-643: `/api/tags` holds plain labels and refuses `fields` with `use_types_endpoint`), else at
+ * `/api/tags/<name>` (today's pinned vault has no `/api/types`, so the route is a 404 there).
+ */
+export async function putType<T = any>(api: ReturnType<typeof rest>, name: string, body: unknown): Promise<Reply<T>> {
+  const r = await api.put<T>(`/types/${enc(name)}`, body);
+  return r.status === 404 && !isTypeRefusal(r.body) ? api.put<T>(`/tags/${enc(name)}`, body) : r;
+}
+
+/** Read one type's declaration the same way: `/api/types?tag=` where it exists, else `/api/tags?tag=`. */
+export async function getType<T = any>(api: ReturnType<typeof rest>, name: string): Promise<Reply<T>> {
+  const r = await api.get<T>(`/types?tag=${enc(name)}`);
+  return r.status === 404 && !isTypeRefusal(r.body) ? api.get<T>(`/tags?tag=${enc(name)}`) : r;
+}
+
+/** A 404 the vault answered about a type (it has the route, the name isn't there), not a missing route. */
+function isTypeRefusal(body: unknown): boolean {
+  return !!body && typeof body === "object" && /not found/i.test(String((body as { error?: unknown }).error ?? "")) && "tag" in (body as object);
+}
+
 /** The operator's client, through the hub (the door real clients use). */
 export function operator() {
   const s = services();

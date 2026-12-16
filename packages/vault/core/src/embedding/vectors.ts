@@ -11,6 +11,7 @@ import { Database } from "bun:sqlite";
 import { encodeVector } from "./vector-codec.js";
 import type { Chunk } from "./chunker.js";
 import type { ExistingVectorRow } from "./staleness.js";
+import { noEmbedTypeNames } from "../notifications.js";
 
 /**
  * SQL fragment: `<colRef>` (a `content` column reference — bare `content`
@@ -35,6 +36,18 @@ import type { ExistingVectorRow } from "./staleness.js";
  */
 export function nonBlankContentClause(colRef: string): string {
   return `TRIM(COALESCE(${colRef}, ''), char(32,9,10,11,12,13)) != ''`;
+}
+
+/**
+ * SQL fragment: the note is one that gets embedded at all. Non-blank (above), and not of a built-in type that says
+ * `embed: false` (T-668: `parachute/notification`), so those never count as pending and the sweep never picks them.
+ * `idRef` and `contentRef` are the note's `id` and `content` column references.
+ */
+export function embeddableClause(idRef: string, contentRef: string): string {
+  const skip = noEmbedTypeNames();
+  if (skip.length === 0) return nonBlankContentClause(contentRef);
+  const names = skip.map((t) => `'${t.replace(/'/g, "''")}'`).join(", ");
+  return `${nonBlankContentClause(contentRef)} AND NOT EXISTS (SELECT 1 FROM record_types rt_embed WHERE rt_embed.note_id = ${idRef} AND rt_embed.type_name IN (${names}))`;
 }
 
 /** Read a note's existing `note_vectors` rows — the shape `planStaleness` diffs against. */
@@ -97,7 +110,7 @@ export function upsertNoteVector(
  */
 export function countNotesPendingEmbedding(db: Database, model: string): { total: number; pending: number } {
   const total = (
-    db.prepare(`SELECT COUNT(*) AS n FROM notes WHERE ${nonBlankContentClause("content")}`).get() as { n: number }
+    db.prepare(`SELECT COUNT(*) AS n FROM notes WHERE ${embeddableClause("notes.id", "content")}`).get() as { n: number }
   ).n;
   const embedded = (
     db
@@ -129,7 +142,7 @@ export function getNotesPendingEmbedding(
 ): { id: string; content: string }[] {
   const sql = `SELECT id, content FROM notes
     WHERE id NOT IN (SELECT DISTINCT note_id FROM note_vectors WHERE model = ?)
-      AND ${nonBlankContentClause("content")}${typeof limit === "number" ? " LIMIT ?" : ""}`;
+      AND ${embeddableClause("notes.id", "content")}${typeof limit === "number" ? " LIMIT ?" : ""}`;
   const params: (string | number)[] = typeof limit === "number" ? [model, limit] : [model];
   return db.prepare(sql).all(...params) as { id: string; content: string }[];
 }

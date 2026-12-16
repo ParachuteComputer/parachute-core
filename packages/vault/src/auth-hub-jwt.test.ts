@@ -218,6 +218,15 @@ describe("authenticateVaultRequest — hub JWT integration", () => {
     }
   });
 
+  test("the token's exp is carried as expires_at (ms), so the live socket stops at it (T-700 B2)", async () => {
+    seedVault("journal");
+    const token = await signJwt(kp, { iss: fixture.origin, aud: "vault.journal", scope: "vault:journal:read", ttlSeconds: 120 });
+    const exp = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()).exp as number;
+    const result = await authenticateVaultRequest(bearer(token), readVaultConfig("journal")!);
+    expect("error" in result).toBe(false);
+    if (!("error" in result)) expect(result.expires_at).toBe(exp * 1000);
+  });
+
   test("narrowed read scope → permission='read'", async () => {
     seedVault("journal");
     const token = await signJwt(kp, {
@@ -879,6 +888,25 @@ describe("deriveVaultFromToken — root /mcp vault derivation (U1)", () => {
     expect(await deriveVaultFromToken(bearer("opaque-operator-secret"))).toEqual({
       error: "not_derivable",
     });
+  });
+
+  test("expired JWT → 401 with plain-English expired key message (R2-P2-05)", async () => {
+    seedVault("journal");
+    const token = await signJwt(kp, {
+      iss: fixture.origin,
+      aud: "vault.journal",
+      scope: "vault:journal:read",
+      ttlSeconds: -10,
+    });
+    const config = readVaultConfig("journal")!;
+    const result = await authenticateVaultRequest(bearer(token), config);
+    expect("error" in result).toBe(true);
+    if ("error" in result) {
+      expect(result.error.status).toBe(401);
+      const body = (await result.error.json()) as { error: string; message: string };
+      expect(body.error).toBe("Unauthorized");
+      expect(body.message).toBe("this token expired; sign in again, or make a new key with `parachute keys new`");
+    }
   });
 
   test("expired JWT → not_derivable (validated with the full trust kernel)", async () => {

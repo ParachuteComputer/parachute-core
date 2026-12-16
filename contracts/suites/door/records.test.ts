@@ -1,7 +1,7 @@
 // Surface H: the record door (0.9). "Record" is the noun: `body`, `fields`, `types`, plain `tags`. The note door of
 // 0.8 keeps answering over the same data through 0.9. Runs only on a 0.9 door.
 import { describe, expect, test } from "bun:test";
-import { door, enc, fp, lacks, mcp, refusal, rest, runId, safeFetch, sha, shape, token, vaultUrl } from "./_door.ts";
+import { door, enc, fp, mcp, refusal, rest, runId, safeFetch, sha, shape, token, vaultUrl } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const one = (r: any) => (Array.isArray(r) ? r[0] : r);
@@ -13,7 +13,10 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const tools = await c.tools();
       const names = tools.map((t) => t.name);
       for (const t of ["query-records", "create-record", "update-record", "delete-record", "list-types"]) expect(names).toContain(t);
+      // The note tools stay listed while Prism's agent allowlists name them (T-700 K-8); the other old names 1.0 removes
+      // are not listed, and still answer.
       for (const t of ["query-notes", "create-note", "update-note", "delete-note", "list-tags"]) expect(names).toContain(t);
+      for (const t of ["update-tag", "rename-tag", "merge-tags", "delete-tag", "prune-schema", "request-attachment-upload", "manage-token"]) expect(names).not.toContain(t);
       const listed = (await c.client.listTools()).tools.map((t) => t.name);
       // The order a model reads them in. A box's own key tools are named apart (deliberate.json).
       fp("records/mcp.order", listed.filter((n) => n !== "manage-keys" && n !== "manage-token"));
@@ -50,8 +53,26 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       expect([...n.tags].sort()).toEqual(["pinned", type].sort());
       const list = await c.call("query-records", { type, fields: { [miles]: { gte: 10 } } });
       expect(list.map((x: any) => x.path)).toEqual([path]);
+      // T-592 B1: aggregate honors 0.9 type, exclude_type, and fields (not counting unrelated types).
+      const otherType = runId("note");
+      expect((await c.call("manage-types", { tag: otherType, fields: { [miles]: { type: "integer", indexed: true } } })).tag).toBe(otherType);
+      const otherPath = `records/${runId("r")}`;
+      await c.call("create-record", { path: otherPath, types: [otherType], fields: { [miles]: 99 }, body: "Unrelated." });
+      expect(await c.call("query-records", { type, aggregate: { op: "count", group_by: miles } })).toEqual([{ group: 12, value: 1 }]);
+      expect(await c.call("query-records", { type: [type, otherType], exclude_type: otherType, aggregate: { op: "count" } })).toEqual([{ group: null, value: 1 }]);
+      expect(await c.call("query-records", { type: [type, otherType], fields: { [miles]: { gte: 50 } }, aggregate: { op: "count" } })).toEqual([{ group: null, value: 1 }]);
+      // T-592 F3: built-in strict validation reports each missing required field once (not twice).
+      const badApplet: any = await c.client.callTool({
+        name: "create-record",
+        arguments: { path: `Applets/${runId("bad")}`, extension: "tsx", types: ["parachute/applet"], fields: { name: "Bad" }, body: "export default function A() { return null; }" },
+      });
+      expect(badApplet?.isError).toBe(true);
+      expect(badApplet?.structuredContent?.error_type).toBe("schema_validation");
+      expect(badApplet?.structuredContent?.violations).toHaveLength(2);
       const t = await c.call("list-types", { name: type });
-      expect(t.kind).toBe("type");
+      // Schema 34 (T-643): list-types answers types only, so it carries no `kind` column.
+      expect(t.name).toBe(type);
+      expect(t).not.toHaveProperty("kind");
       fp("records/mcp.list-types.shape", shape(t));
       const clash: any = await c.client.callTool({ name: "create-record", arguments: { path: `${path}-x`, body: "x", content: "y" } });
       fp("records/mcp.old-word-beside-new", { refused: clash?.isError === true, type: clash?.structuredContent?.error_type ?? null });
@@ -86,12 +107,13 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
       // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
       // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
-      // names the applet for every AI, and a live page in the chat only when asked (T-592)
-      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: an applet in the Parachute app; a live page if asked:/);
+      // says where each lives (T-800, 12-15: the host's own page only if it can call this connector live, as a Claude
+      // artifact can; else an applet, and an applet if asked: T-592's lesson)
+      expect(section).toMatch(/^\s*A screen\? First read [^\n]*build\/page-or-applet[^\n]*: your own page if it can call this live, else an applet \(or if asked\): `watchTool`/);
       // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
       expect(section).not.toMatch(/\ba list\b/);
-      // no longer than the line it replaced (311 with the docs tool; a URL in its place is 15 more): the brief's budget
-      // (suites/mcp/budget.test.ts) had under a token left in the full run
+      // no longer than the line it replaced (311 with the docs tool, 308 since T-709; a URL in its place is 15 more): the
+      // brief's budget (suites/mcp/budget.test.ts) had under a token left in the full run
       expect(section.length).toBeLessThanOrEqual(330);
     } finally {
       await c.close();
@@ -128,13 +150,13 @@ describe.skipIf(!is09)("the record door over MCP", () => {
   });
 });
 
-describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST", () => {
+describe.skipIf(!is09)("the record door over REST", () => {
   const api = rest("write");
   const admin = rest("admin");
 
   test("create, read, filter by type and delete a record at /api/records", async () => {
     const type = runId("visit");
-    expect((await admin.put(`/tags/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
+    expect((await admin.put(`/types/${enc(type)}`, { fields: { city: { type: "string" } } })).status).toBe(200);
     const path = `records/${runId("r")}`;
     const made = await api.post("/records", { path, body: "Went there.", types: [type], tags: ["pinned"], fields: { city: "Lyon" } });
     fp("records/rest.create.status", made.status);
@@ -164,7 +186,7 @@ describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST"
 
   test("a type's name in `tags` on the record door answers the same way", async () => {
     const type = runId("kind");
-    expect((await admin.put(`/tags/${enc(type)}`, { fields: { a: { type: "string" } } })).status).toBe(200);
+    expect((await admin.put(`/types/${enc(type)}`, { fields: { a: { type: "string" } } })).status).toBe(200);
     const r = await api.post("/records", { path: `records/${runId("r")}`, body: "x", tags: [type] });
     // The spec refuses it with the fix. Recorded rather than required, so a door that still accepts it shows up in
     // the comparison instead of failing alone.
@@ -175,7 +197,7 @@ describe.skipIf(!is09 || lacks("records-over-rest"))("the record door over REST"
 
 // HEAD on one record: the same answer as GET without the body, so a client can ask "is it there, and has it changed?"
 // cheaply. Same keys as GET (0.9.3, T-463). The tag-scope case (hidden is 404) is in packages/vault/src/head-record.test.ts.
-describe.skipIf(!is09 || lacks("records-over-rest"))("HEAD on one record", () => {
+describe.skipIf(!is09)("HEAD on one record", () => {
   const api = rest("write");
   // `identity`: the length compared is the representation's own. A door behind a compressing edge (Cloudflare brotli)
   // sends no Content-Length for a compressed answer, on GET and HEAD alike.

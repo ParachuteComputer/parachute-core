@@ -8,7 +8,7 @@ import {
   readExposeState,
   writeExposeState,
 } from "../expose-state.ts";
-import { defaultPortProbe, readHubPort } from "../hub-control.ts";
+import { defaultPortProbe, readHubPort, runningHubPort } from "../hub-control.ts";
 import { deriveHubOrigin } from "../hub-origin.ts";
 import { HUB_UNIT_DEFAULT_PORT } from "../hub-unit.ts";
 import { HUB_PATH, writeHubFile } from "../hub.ts";
@@ -327,7 +327,7 @@ export async function exposeUp(layer: ExposeLayer, opts: ExposeOpts = {}): Promi
     // retired the detached `ensureHubRunning` bringup — a box with no hub unit
     // gets `ensureHubUnit`'s actionable "run `parachute migrate`" message, never
     // a detached spawn.
-    const probePort = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
+    const probePort = runningHubPort(configDir) ?? readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
     const ensured = await ensureHubUnitForExpose(sup, probePort, log);
     if (!ensured.ok) return 1;
     hubPort = ensured.port;

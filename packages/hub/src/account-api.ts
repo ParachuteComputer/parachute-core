@@ -43,6 +43,7 @@ import type { Database } from "bun:sqlite";
 // See RELEASING.md → "Releasing door-contract".
 import {
   type AccountBootstrap,
+  type AccountCapabilities,
   type ParachuteAccountDescriptor,
   validateVaultScopes,
 } from "@openparachute/door-contract";
@@ -53,9 +54,24 @@ import {
   adminAuthErrorResponse,
   extractBearerToken,
 } from "./admin-auth.ts";
+import { lockedResponse, requireUnlocked } from "./admin-lock.ts";
 import { HOST_ADMIN_SCOPE, provisionVault } from "./admin-vaults.ts";
 import { SERVICES_MANIFEST_PATH } from "./config.ts";
+import { CSRF_FIELD_NAME, verifyCsrfToken } from "./csrf.ts";
+import {
+  EraseConfirmMismatchError,
+  EraseGuardError,
+  EraseInProgressError,
+  EraseInvalidVaultError,
+  type EraseUserDeps,
+  buildErasePlan,
+  checkEraseAllowed,
+  classifyUserVaults,
+  eraseUser,
+} from "./erase-user.ts";
 import { activePublicSignupPath } from "./invites.ts";
+import { isSameOriginRequest } from "./origin-check.ts";
+import { buildSessionClearCookie, findActiveSession } from "./sessions.ts";
 import { inferAudience } from "./jwt-audience.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
@@ -70,7 +86,7 @@ import {
   ACCOUNT_SELF_WRITE_SCOPE,
 } from "./scope-explanations.ts";
 import { readManifestLenient } from "./services-manifest.ts";
-import { getUserById } from "./users.ts";
+import { getUserById, isHubAdmin } from "./users.ts";
 import { getVaultCap, setVaultCap } from "./vault-caps.ts";
 import { VAULT_NAME_CHARSET_RE } from "./vault-name.ts";
 import { isVaultEntry, vaultInstanceNameFor } from "./well-known.ts";
@@ -179,6 +195,22 @@ export interface AccountApiDeps {
     stdout: string;
     stderr: string;
   }>;
+  /** Optional home/config dir for `POST /account/delete` disk checks and backup hints. */
+  configDir?: string;
+  /** Optional connections store path for `POST /account/delete` vault cascade. */
+  connectionsStorePath?: string;
+  /** Optional agent origin for `POST /account/delete` vault cascade. */
+  agentOrigin?: string | null;
+  /** Optional vault origin resolver for `POST /account/delete` vault cascade. */
+  resolveVaultOrigin?: (vaultName: string) => string | null;
+  /** Optional module origin resolver for `POST /account/delete` vault cascade. */
+  resolveModuleOrigin?: (short: string) => string | null;
+  /** Optional fetch seam for `POST /account/delete` vault cascade. */
+  deleteFetchImpl?: typeof fetch;
+  /** Optional backup dir override for `POST /account/delete` (tests). */
+  backupDir?: string | null;
+  /** Optional crash/resume test seam for `POST /account/delete`. */
+  onStepComplete?: EraseUserDeps["onStepComplete"];
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +366,10 @@ export function handleAccountCapabilities(
   const issuer = deps.issuer.replace(/\/$/, "");
   const now = deps.now ? deps.now() : new Date();
   const signupPath = activePublicSignupPath(deps.db, now);
-  const descriptor: ParachuteAccountDescriptor & {
+  const descriptor: Omit<ParachuteAccountDescriptor, "capabilities"> & {
+    // HUB EXTRA — additive, not part of the door-contract pin (`checkAccountDescriptor` tolerates extra
+    // capabilities): `account_delete` says `POST /account/delete` erases the caller's own account (T-751).
+    capabilities: AccountCapabilities & { account_delete: boolean };
     features: {
       modules: boolean;
       expose: boolean;
@@ -351,7 +386,7 @@ export function handleAccountCapabilities(
     auth: { methods: ["password"], signin_path: "/login" },
     ...(signupPath ? { signup_path: signupPath } : {}),
     vault_url_template: `${issuer}/vault/{name}`,
-    capabilities: { vault_create: true, vault_rename: true, vault_delete: true },
+    capabilities: { vault_create: true, vault_rename: true, vault_delete: true, account_delete: true },
     plans: [],
     // Hub EXTRAS (kept — see the doc comment above).
     features: { modules: true, expose: true, import: true, export: true, billing: false },
@@ -548,6 +583,7 @@ export async function handleAccountCreateVault(
     db: deps.db,
     issuer: deps.issuer,
     manifestPath,
+    ...(getUserById(deps.db, auth.sub) ? { ownerUserId: auth.sub } : {}),
     ...(parsed.bare ? { bare: true } : {}),
     ...(deps.runCommand ? { runCommand: deps.runCommand } : {}),
   });
@@ -724,6 +760,17 @@ async function parseScopesBody(req: Request, vaultName: string): Promise<ScopesB
     return { ok: true, scopes: defaultScopes };
   }
   if (!raw || typeof raw !== "object") return { ok: true, scopes: defaultScopes };
+  // R3-P2-04 (parity with Cloud R2-P2-13): this mint makes no tag-scoped token. Silently minting an unscoped one
+  // would hand out more than was asked for, so a body naming `scoped_tags` is refused, with where to go instead.
+  if ("scoped_tags" in (raw as Record<string, unknown>)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "scoped_tags_unsupported",
+      message:
+        "This route mints whole-vault tokens and does not take scoped_tags. For a key that reaches only some records, make a typed key (POST /account/keys with \"types\") or a scoped vault key.",
+    };
+  }
   const requested = (raw as Record<string, unknown>).scopes;
 
   const result = validateVaultScopes(requested, vaultName);
@@ -948,4 +995,216 @@ export async function handleAccountSetVaultCaps(
     caps: { cap_bytes: cap.capBytes, created_at: cap.createdAt, updated_at: cap.updatedAt },
     caps_writable: true,
   });
+}
+
+// ---------------------------------------------------------------------------
+// POST /account/delete — self-service person erasure on a multi-person box
+// ---------------------------------------------------------------------------
+
+/**
+ * `POST /account/delete` — the authenticated user erases their own account and
+ * solely-owned vaults immediately (no 24-hour wait window on a box; its undo is
+ * its backup). Refused for the box's sole/first admin with a clear message:
+ * `"this is the box's only admin; remove the box instead"`.
+ *
+ * Auth:
+ *   - `Authorization: Bearer <jwt>` carrying `account:self:admin` or
+ *     `parachute:host:admin` (the gate of every `/account/*` mutation),
+ *     resolving to a real `users` row; OR
+ *   - Session cookie (`parachute_hub_session`) + same-origin + CSRF token
+ *     (`x-csrf-token` header or `__csrf` in the JSON body).
+ *
+ * Body (JSON): `{ confirm, dry_run?, also_vaults?, keep_attribution? }`. `confirm` is the caller's own username,
+ * retyped; nothing is erased without it (a dry run doesn't need it).
+ */
+export async function handleAccountDelete(
+  req: Request,
+  deps: AccountApiDeps,
+): Promise<Response> {
+  if (req.method !== "POST") return methodNotAllowed("POST");
+  const knownIssuers = deps.knownIssuers ?? [deps.issuer];
+
+  // Parse optional JSON body once so cookie CSRF (`__csrf`) and options both read it.
+  let rawObj: Record<string, unknown> = {};
+  const text = await req.text();
+  if (text.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return json(400, { error: "invalid_request", message: `invalid JSON body: ${msg}` });
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return json(400, { error: "invalid_request", message: "request body must be a JSON object" });
+    }
+    rawObj = parsed as Record<string, unknown>;
+  }
+
+  let userId: string;
+  let isCookie = false;
+
+  const authHeader = req.headers.get("authorization");
+  if (authHeader) {
+    // The same gate as every other /account/* mutation (account:self:admin or host admin): erasing the account is
+    // the most destructive of them, so no narrower app credential reaches it.
+    let sub: string;
+    try {
+      sub = (await requireAnyScope(deps.db, req, ACCOUNT_MUTATION_SCOPES, knownIssuers)).sub;
+    } catch (err) {
+      return adminAuthErrorResponse(err);
+    }
+    if (!getUserById(deps.db, sub)) {
+      return json(403, { error: "invalid_token", error_description: "bearer subject is not a hub user" });
+    }
+    userId = sub;
+  } else {
+    const session = findActiveSession(deps.db, req);
+    if (!session) {
+      return json(401, {
+        error: "unauthenticated",
+        error_description: "sign in, or send a bearer token",
+      });
+    }
+    if (!isSameOriginRequest(req, knownIssuers)) {
+      return json(403, { error: "foreign_origin", error_description: "cross-origin request" });
+    }
+    const headerCsrf = req.headers.get("x-csrf-token");
+    const bodyCsrf =
+      typeof rawObj[CSRF_FIELD_NAME] === "string" ? (rawObj[CSRF_FIELD_NAME] as string) : null;
+    if (!verifyCsrfToken(req, headerCsrf ?? bodyCsrf)) {
+      return json(403, { error: "csrf_failed", error_description: "missing or invalid CSRF token" });
+    }
+    // An admin's session erasing itself passes the admin screen-lock like every other admin act from the browser
+    // (T-592 S3-C2): a tab left open and locked must not be able to delete the account behind it.
+    if (isHubAdmin(deps.db, session.userId) && !requireUnlocked(deps.db, session.id).ok) {
+      return lockedResponse();
+    }
+    userId = session.userId;
+    isCookie = true;
+  }
+
+  // Sole/first admin guard.
+  const guard = checkEraseAllowed(deps.db, userId);
+  if (!guard.allowed) {
+    return json(403, { error: guard.code!, message: guard.message! });
+  }
+
+  // Validate body options.
+  const dryRun = rawObj.dry_run === undefined ? false : rawObj.dry_run;
+  if (typeof dryRun !== "boolean") {
+    return json(400, { error: "invalid_request", message: '"dry_run" must be a boolean' });
+  }
+  if (rawObj.confirm !== undefined && typeof rawObj.confirm !== "string") {
+    return json(400, { error: "invalid_request", message: '"confirm" must be a string (the username)' });
+  }
+  const confirm = typeof rawObj.confirm === "string" ? rawObj.confirm : "";
+  const keepAttribution = rawObj.keep_attribution === undefined ? false : rawObj.keep_attribution;
+  if (typeof keepAttribution !== "boolean") {
+    return json(400, {
+      error: "invalid_request",
+      message: '"keep_attribution" must be a boolean',
+    });
+  }
+  const alsoVaults: string[] = [];
+  if (rawObj.also_vaults !== undefined && rawObj.also_vaults !== null) {
+    if (!Array.isArray(rawObj.also_vaults)) {
+      return json(400, {
+        error: "invalid_request",
+        message: '"also_vaults" must be an array of vault names',
+      });
+    }
+    for (const v of rawObj.also_vaults) {
+      if (typeof v !== "string" || v.trim().length === 0) {
+        return json(400, {
+          error: "invalid_request",
+          message: '"also_vaults" entries must be non-empty strings',
+        });
+      }
+      alsoVaults.push(v.trim());
+    }
+  }
+
+  const callerIsAdmin = isHubAdmin(deps.db, userId);
+  // A non-admin erasing themselves cannot destroy vaults shared with or owned by others.
+  if (alsoVaults.length > 0 && !callerIsAdmin) {
+    const { soleOwned } = classifyUserVaults(deps.db, userId);
+    const soleSet = new Set(soleOwned);
+    const forbidden = alsoVaults.filter((v) => !soleSet.has(v));
+    if (forbidden.length > 0) {
+      return json(403, {
+        error: "not_owner",
+        message: `cannot erase vault(s) ${forbidden.map((v) => `"${v}"`).join(", ")}: not solely owned by this account`,
+      });
+    }
+  }
+
+  const eraseDeps: EraseUserDeps = {
+    db: deps.db,
+    issuer: deps.issuer,
+    knownIssuers,
+    ...(deps.configDir ? { configDir: deps.configDir } : {}),
+    ...(deps.manifestPath ? { manifestPath: deps.manifestPath } : {}),
+    ...(deps.connectionsStorePath ? { connectionsStorePath: deps.connectionsStorePath } : {}),
+    ...(deps.agentOrigin !== undefined ? { agentOrigin: deps.agentOrigin } : {}),
+    ...(deps.resolveVaultOrigin ? { resolveVaultOrigin: deps.resolveVaultOrigin } : {}),
+    ...(deps.resolveModuleOrigin ? { resolveModuleOrigin: deps.resolveModuleOrigin } : {}),
+    ...(deps.runCommand ? { runCommand: deps.runCommand } : {}),
+    ...(deps.deleteFetchImpl ? { fetchImpl: deps.deleteFetchImpl } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.backupDir !== undefined ? { backupDir: deps.backupDir } : {}),
+    ...(deps.onStepComplete ? { onStepComplete: deps.onStepComplete } : {}),
+  };
+
+  try {
+    // Where the box keeps its backups and files is the operator's business, not an account holder's.
+    const forCaller = <T extends { backups?: unknown; external_locations_note: string[] }>(r: T) => {
+      if (callerIsAdmin) return r;
+      const { backups: _b, external_locations_note: _n, ...rest } = r;
+      return rest;
+    };
+    if (dryRun) {
+      const plan = buildErasePlan(userId, eraseDeps, { alsoVaults, keepAttribution });
+      return json(200, { ok: true, ...forCaller(plan) });
+    }
+
+    const receipt = await eraseUser(userId, eraseDeps, {
+      alsoVaults,
+      keepAttribution,
+      actorSub: userId,
+      confirm,
+    });
+    if (!receipt.verified) {
+      return json(500, {
+        ok: false,
+        error: "server_error",
+        message: `erasure verification found leftovers: ${receipt.leaks.join("; ")}`,
+        ...forCaller(receipt),
+      });
+    }
+    // The id only: the log outlives the erase, so it keeps no name.
+    console.log(
+      `account self-erased: id=${receipt.user.id} vaults_erased=${receipt.vaults_erased.length}`,
+    );
+    return json(
+      200,
+      { ok: true, ...forCaller(receipt) },
+      isCookie ? { "set-cookie": buildSessionClearCookie() } : undefined,
+    );
+  } catch (err) {
+    if (err instanceof EraseGuardError) {
+      return json(403, { error: err.code, message: err.message });
+    }
+    if (err instanceof EraseInProgressError) {
+      return json(409, { error: "erase_in_progress", message: err.message });
+    }
+    if (err instanceof EraseConfirmMismatchError) {
+      return json(400, { error: "confirm_mismatch", message: err.message });
+    }
+    if (err instanceof EraseInvalidVaultError) {
+      return json(400, { error: "invalid_request", message: err.message });
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return json(500, { error: "server_error", message: `failed to erase account: ${msg}` });
+  }
 }

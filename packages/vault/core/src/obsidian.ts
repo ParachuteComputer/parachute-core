@@ -222,7 +222,7 @@ export function parseObsidianVault(vaultPath: string): {
 // Legacy import write adapter (contract C10)
 // ---------------------------------------------------------------------------
 
-import type { Note } from "./types.js";
+import type { Note, SkillAuthority } from "./types.js";
 
 /**
  * The Store surface `importObsidianNotes` needs. `SqliteStore` satisfies
@@ -235,22 +235,23 @@ export interface ImportWriteStore {
   getNoteByPath(path: string, extension?: string): Promise<Note | null>;
   createNoteRaw(
     content: string,
-    opts?: {
+    opts: {
       id?: string;
       path?: string;
       tags?: string[];
       metadata?: Record<string, unknown>;
       created_at?: string;
       extension?: string;
+      skillAuthority: SkillAuthority;
     },
   ): Promise<Note>;
   updateNote(
     id: string,
-    updates: { content?: string; path?: string; metadata?: Record<string, unknown> },
+    updates: { content?: string; path?: string; metadata?: Record<string, unknown>; skillAuthority: SkillAuthority },
   ): Promise<Note>;
-  tagNote(noteId: string, tags: string[]): Promise<void>;
-  untagNote(noteId: string, tags: string[]): Promise<void>;
-  restoreNoteTimestamps(id: string, createdAt: string, updatedAt: string): Promise<void>;
+  tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void>;
+  untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<void>;
+  restoreNoteTimestamps(id: string, createdAt: string, updatedAt: string, opts: { skillAuthority: SkillAuthority }): Promise<void>;
 }
 
 /**
@@ -300,19 +301,21 @@ export async function importObsidianNotes(
             content: note.content,
             ...(note.path ? { path: note.path } : {}),
             ...(metadata ? { metadata: metadata as Record<string, unknown> } : {}),
+            skillAuthority: "owner-below-door",
           });
-          if (existing.tags && existing.tags.length > 0) await store.untagNote(note.id, existing.tags);
-          if (note.tags.length > 0) await store.tagNote(note.id, note.tags);
+          if (existing.tags && existing.tags.length > 0) await store.untagNote(note.id, existing.tags, { skillAuthority: "owner-below-door" });
+          if (note.tags.length > 0) await store.tagNote(note.id, note.tags, { skillAuthority: "owner-below-door" });
         } else {
           await store.createNoteRaw(note.content, {
             id: note.id,
             path: note.path || undefined,
             tags: note.tags.length > 0 ? note.tags : undefined,
             metadata: metadata as Record<string, unknown>,
+            skillAuthority: "owner-below-door",
           });
         }
         if (note.createdAt) {
-          await store.restoreNoteTimestamps(note.id, note.createdAt, note.updatedAt ?? note.createdAt);
+          await store.restoreNoteTimestamps(note.id, note.createdAt, note.updatedAt ?? note.createdAt, { skillAuthority: "owner-below-door" });
         }
         if (note.path) seenPaths.add(note.path.toLowerCase());
         imported++;
@@ -332,10 +335,11 @@ export async function importObsidianNotes(
           path: note.path || undefined,
           tags: note.tags.length > 0 ? note.tags : undefined,
           metadata: metadata as Record<string, unknown>,
+          skillAuthority: "owner-below-door",
         });
         if (note.path) seenPaths.add(key);
         if (note.createdAt) {
-          await store.restoreNoteTimestamps(created.id, note.createdAt, note.updatedAt ?? note.createdAt);
+          await store.restoreNoteTimestamps(created.id, note.createdAt, note.updatedAt ?? note.createdAt, { skillAuthority: "owner-below-door" });
         }
         imported++;
       }

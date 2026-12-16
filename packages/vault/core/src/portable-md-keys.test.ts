@@ -37,9 +37,18 @@ describe("parseFrontmatter reads a quoted key", () => {
 describe("the exporter writes a key the plain rule can't read quoted, and it round-trips", () => {
   it.each(KEYS)("key %j", (key) => {
     const metadata = { [key]: "[[X]]", nested: { [key]: [{ [key]: 1, z: 2 }] }, plain_key: "p" };
-    const md = toPortableMarkdown({ id: "01M66HE43WKN0Z7EZ0766D7S6N", content: "b", metadata, created_at: "2026-11-01T00:00:00.000Z" });
+    const md = toPortableMarkdown({ id: "01M66HE43WKN0Z7EZ0766D7S6N", content: "b", metadata, created_at: "2026-11-01T00:00:00.000Z" }, 1);
     expect(md).toContain("  plain_key: p\n");
     expect(parseFrontmatter(md).frontmatter.metadata).toEqual(metadata);
+  });
+
+  it.each(KEYS)("key %j, format 3 (fields flat at the top level)", (key) => {
+    const metadata = { [key]: "[[X]]", nested: { [key]: [{ [key]: 1, z: 2 }] }, plain_key: "p" };
+    const md = toPortableMarkdown({ id: "01M66HE43WKN0Z7EZ0766D7S6N", content: "b", metadata, created_at: "2026-11-01T00:00:00.000Z" }, 3);
+    expect(md).toContain("\nplain_key: p\n");
+    const { parachute, ...fields } = parseFrontmatter(md, "export-2").frontmatter;
+    expect((parachute as Record<string, unknown>).id).toBe("01M66HE43WKN0Z7EZ0766D7S6N");
+    expect(fields).toEqual(metadata);
   });
 });
 

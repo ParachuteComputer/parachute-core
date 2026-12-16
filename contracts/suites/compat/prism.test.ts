@@ -191,12 +191,22 @@ for (const prefix of PREFIXES) describe(`compat/prism: REST on /api/${prefix}`, 
     expect([401, 403]).toContain(ro.status);
   });
 
-  test("tag schema: PUT /tags/:name with a write pass → 403, with an admin pass → 200", async () => {
+  // Schema 34 (T-643, decided by the owner): `/api/tags` holds plain labels, so a schema sent there is refused with the
+  // fix, even by admin, and the type is declared at `/api/types` (where, since 0.9.1, write may define a new type).
+  // This is the one call of Prism's suite that changes: Prism's tag-schema PUT must move to /api/types.
+  test("tag schema: PUT /tags/:name with a write pass → 403; with an admin pass → 422 naming /api/types; PUT /types/:name → 200", async () => {
     const schema = { description: "compat", fields: { compat_field: { type: "string" } } };
-    const tw = await api.put(`/tags/${enc(`${R}-schema`)}`, schema);
+    const name = `${R}-schema`;
+    const tw = await api.put(`/tags/${enc(name)}`, schema);
     expect(tw.status).toBe(403);
-    const ta = await rest(s.vaultViaHub, tokens.admin).put(`/tags/${enc(`${R}-schema`)}`, schema);
-    expect(ta.status).toBe(200);
+    const admin = rest(s.vaultViaHub, tokens.admin);
+    const ta = await admin.put(`/tags/${enc(name)}`, schema);
+    expect(ta.status).toBe(422);
+    expect(ta.body.error_type).toBe("use_types_endpoint");
+    expect(ta.body.hint).toBe(`use PUT /api/types/${enc(name)}`);
+    const typed = await admin.put(`/types/${enc(name)}`, schema);
+    expect(typed.status, JSON.stringify(typed.body).slice(0, 200)).toBe(200);
+    expect(Object.keys((await admin.get(`/types/${enc(name)}`)).body.fields ?? {})).toContain("compat_field");
   });
 
   test("DELETE /notes/:id → 2xx and the note is gone", async () => {
@@ -239,10 +249,19 @@ describe("compat/prism: MCP tools per scope", () => {
     expect(ADMIN_ONLY_TOOLS.filter((t) => names.includes(t))).toEqual([]);
   });
 
-  test("an admin pass sees the vault-rw allowlist and the admin-only tools", async () => {
+  // Benjamin's suite only notes whether an admin token sees the admin verbs (an INFO line, run.mjs); Prism keeps them
+  // from a write token by name. Since T-700 K-8 they are off tools/list (manage-types and manage-keys are listed) and
+  // still answer an admin pass by name.
+  test("an admin pass sees the vault-rw allowlist, and the admin-only tools still answer it", async () => {
     const names = await toolsFor("admin");
     expect(PRISM_VAULT_RW.filter((t) => !names.includes(t))).toEqual([]);
-    expect(ADMIN_ONLY_TOOLS.filter((t) => !names.includes(t))).toEqual([]);
+    const c = await mcp(`${s.vaultViaHub}/mcp`, tokens.admin);
+    try {
+      expect((await c.call("prune-schema", {})).dry_run).toBe(true);
+      expect(Array.isArray((await c.call("manage-token", { action: "list" })).tokens)).toBe(true);
+    } finally {
+      await c.close();
+    }
   });
 });
 

@@ -15,7 +15,55 @@
  * errs closed.
  */
 
-export const ENFORCED_PERMISSION_KEYS: readonly string[] = ["scoped_tags", "principal_pubkey"];
+export const ENFORCED_PERMISSION_KEYS: readonly string[] = ["scoped_tags", "principal_pubkey", "skills_pin"];
+
+const SKILLS_PIN_RE = /^[0-9a-f]{64}$/;
+const isValidSkillsPin = (v: unknown): v is string => v === "none" || (typeof v === "string" && SKILLS_PIN_RE.test(v));
+
+/**
+ * Why `permissions.skills_pin` can't be signed, or null when absent or fine. A pin is one vault's skills revision, so
+ * the pass must name exactly one vault (`vault:<name>:<verb>` scopes only): on any other vault the pin would never
+ * match and would hide that vault's skills.
+ */
+export function skillsPinProblem(permissions: Record<string, unknown> | undefined, scopes: readonly string[] = []): string | null {
+  if (!permissions || !("skills_pin" in permissions) || permissions.skills_pin === undefined) return null;
+  if (!isValidSkillsPin(permissions.skills_pin)) {
+    return 'permissions.skills_pin must be "none" or a 64-character lowercase SHA-256 hex digest';
+  }
+  const vaultScopes = scopes.filter((s) => s.startsWith("vault:"));
+  const names = new Set(vaultScopes.map((s) => /^vault:([^:]+):[^:]+$/.exec(s)?.[1] ?? "*"));
+  if (names.size !== 1 || names.has("*")) {
+    return "permissions.skills_pin is one vault's skills revision: mint it on a pass whose scopes name exactly one vault (vault:<name>:<verb>)";
+  }
+  return null;
+}
+
+/**
+ * Why a pass carrying `minterPermissions` may not mint a pass asking for `askedPermissions.skills_pin`,
+ * or null when it may (T-641 K2 attenuation — a pinned minter may never mint a wider or unpinned pass).
+ */
+export function skillsPinWiderThanMinter(
+  minterPermissions: unknown,
+  askedPermissions: Record<string, unknown> | undefined,
+): string | null {
+  const held =
+    minterPermissions && typeof minterPermissions === "object" && !Array.isArray(minterPermissions)
+      ? (minterPermissions as Record<string, unknown>).skills_pin
+      : undefined;
+  if (held === undefined) return null;
+  if (!isValidSkillsPin(held)) return "the minting pass's permissions.skills_pin is malformed";
+  const asked = askedPermissions?.skills_pin;
+  if (!isValidSkillsPin(asked)) {
+    return `a pass pinned with skills_pin=${JSON.stringify(held)} can only mint passes carrying the same skills_pin or "none"`;
+  }
+  if (held === "none" && asked !== "none") {
+    return 'a pass with permissions.skills_pin="none" can only mint passes with permissions.skills_pin="none"';
+  }
+  if (asked !== held && asked !== "none") {
+    return `permissions.skills_pin (${JSON.stringify(asked)}) does not match the minting pass's pin (${JSON.stringify(held)})`;
+  }
+  return null;
+}
 
 /**
  * Keys the vault enforces that only the hub sets, from the key being minted, never from a request (the write stamp,
@@ -98,4 +146,46 @@ export function scopedAdminProblem(scopes: readonly string[], permissions: unkno
   const admin = scopes.filter((s) => /^vault:(?:[^:]+:)?admin$/.test(s));
   if (admin.length === 0) return null;
   return `a pass limited to tags (permissions.scoped_tags) can't hold vault admin (${admin.join(", ")}): admin acts on the whole vault. Mint it with read or write, or mint an admin pass with no tag limit.`;
+}
+
+const UNSCOPEABLE_BUILTINS = new Set([
+  "parachute/settings",
+  "parachute/applet-settings",
+  "parachute/pointer",
+  "parachute/receipt",
+  "parachute/approval",
+  "parachute/keys",
+  "parachute/allowed",
+  "parachute/held",
+  "parachute-settings",
+  "parachute-applet-settings",
+  "parachute-pointer",
+  "parachute-receipt",
+  "parachute-approval",
+  "parachute-keys",
+  "parachute-allowed",
+]);
+
+/**
+ * Schema 34 (T-643 §2.4): scoped keys and grants may never name the root `parachute` namespace or any shell/trust
+ * built-in type. Builder/open/admin built-ins may be named explicitly (`parachute/applet`, `parachute/setup`, etc.).
+ */
+export function scopedBuiltinProblem(permissions: unknown): string | null {
+  const tags =
+    permissions && typeof permissions === "object" && !Array.isArray(permissions)
+      ? (permissions as Record<string, unknown>).scoped_tags
+      : undefined;
+  if (!Array.isArray(tags) || tags.length === 0) return null;
+  for (const raw of tags) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.replace(/^#/, "").trim();
+    const lower = clean.toLowerCase();
+    if (lower === "parachute" || lower === "parachute/") {
+      return `permissions.scoped_tags cannot name "parachute": name specific built-in types instead (e.g. "parachute/setup")`;
+    }
+    if (UNSCOPEABLE_BUILTINS.has(lower)) {
+      return `permissions.scoped_tags cannot name "${clean}": shell and trust built-in records cannot be reached by scoped keys or grants`;
+    }
+  }
+  return null;
 }

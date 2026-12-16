@@ -66,8 +66,8 @@ describe("0.9.2 doctor additions", () => {
     // One letter deleted, so neither name contains the other and a finding must name both.
     const base = `ledger${runId("n")}`;
     const near = base.replace("ledger", "ledgr");
-    must((await api.put(`/tags/${enc(base)}`, { fields: { amount_due: { type: "integer" } } })).status === 200, "setup: the first type");
-    must((await api.put(`/tags/${enc(near)}`, { fields: { amount_due: { type: "integer" } } })).status === 200, "setup: the second type");
+    must((await api.put(`/types/${enc(base)}`, { fields: { amount_due: { type: "integer" } } })).status === 200, "setup: the first type");
+    must((await api.put(`/types/${enc(near)}`, { fields: { amount_due: { type: "integer" } } })).status === 200, "setup: the second type");
     const doc = await api.get("/doctor");
     const mine = findings(doc.body).filter((x) => said(x).includes(base) && said(x).includes(near));
     must(mine.length > 0, `doctor: no near-name finding for ${base} and ${near}: ${said(findings(doc.body).map((x) => x.type))}`);
@@ -89,15 +89,15 @@ describe("0.9.2 doctor additions", () => {
     const other = rest("admin", door().otherVault);
     const tag = runId("ix");
     const fields: Record<string, unknown> = {};
-    const have = (await other.get("/tags?include_schema=true")).body;
+    const have = (await other.get("/types?include_schema=true")).body;
     const already = new Set<string>();
     for (const t of Array.isArray(have) ? have : []) for (const [k, v] of Object.entries<any>(t.fields ?? {})) if (v?.indexed) already.add(k);
     for (let i = 0; already.size + Object.keys(fields).length < 88; i++) fields[`ix${i}_${runId("f")}`] = { type: "string", indexed: true };
-    const put = await other.put(`/tags/${enc(tag)}`, { fields });
+    const put = await other.put(`/types/${enc(tag)}`, { fields });
     must(put.status === 200, `setup: declaring 88 indexed fields gave ${put.status} ${said(put.body).slice(0, 200)}`);
     const doc = await other.get("/doctor");
     must(numbersUnder(doc.body, /indexed/).includes(88), `doctor: no indexed-field count of 88: ${said(doc.body).slice(0, 400)}`);
-    const over = await other.put(`/tags/${enc(`${tag}b`)}`, { fields: { [`ix_over_${runId("f")}`]: { type: "string", indexed: true } } });
+    const over = await other.put(`/types/${enc(`${tag}b`)}`, { fields: { [`ix_over_${runId("f")}`]: { type: "string", indexed: true } } });
     must(over.status >= 400 && over.status < 500, `the 89th indexed field was accepted: ${over.status}`);
     must(/prune|unused/i.test(said(over.body)), `the refusal doesn't say what to prune: ${said(over.body).slice(0, 300)}`);
   });

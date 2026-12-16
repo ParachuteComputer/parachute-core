@@ -89,6 +89,10 @@ describe("embedded/issuer", () => {
         must((await first.stop()) === 0, "the first serve did not stop cleanly");
       }
 
+      // While stopped (no run/ready.json), the CLI still takes the issuer from embedded.json (not :1939).
+      const whileStopped = (await mintJwt(home, `vault:${first.vaultName}:read`)).token;
+      must(claims(whileStopped)?.iss === firstIss, `while stopped, mint-token iss is ${claims(whileStopped)?.iss}, want ${firstIss}`);
+
       const second = await serveEmbedded(home);
       try {
         const nowIss = `http://127.0.0.1:${second.hubPort}`;
@@ -127,13 +131,17 @@ describe("embedded/issuer", () => {
       } finally {
         await e.stop();
       }
+      // After stop (no run/ready.json), the CLI still reads embedded.json — never expose-state.json or hub/run/hub.port.
+      const wantAfter = `http://127.0.0.1:${e.hubPort}`;
+      const afterStop = await mintJwt(home, `vault:${e.vaultName}:read`);
+      must(claims(afterStop.token)?.iss === wantAfter, `after stop, mint-token iss is ${claims(afterStop.token)?.iss}, want ${wantAfter}`);
     },
   );
 
   test(
     "box: on a non-default hub port with only PARACHUTE_HUB_ORIGIN set (no hub.port, no JWKS env), the CLI's tokens verify at the vault the hub started",
     async () => {
-      const r = await inOwnNetwork("box-issuer.run.ts", { hubPortFile: false });
+      const r = await inOwnNetwork("box-issuer.run.ts", { hubPortFile: false, distinctOrigin: true });
       must(!r.hubPortFile, "hub/run/hub.port was written");
       must(r.iss === r.origin, `mint-token iss is ${r.iss}, want ${r.origin}`);
       must(r.status === 200, `the vault refused a token its own hub signed: HTTP ${r.status} ${r.body}`);

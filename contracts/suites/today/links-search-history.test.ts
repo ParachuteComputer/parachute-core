@@ -1,13 +1,14 @@
 // Links between notes, full-text search, and the history every note keeps.
 import { describe, expect, test } from "bun:test";
 import { enc, operator, pass, paths, rest, runId, services } from "../lib.ts";
+import { linkEdges, type Edge } from "../_links.ts";
 
 const api = operator();
 
-async function linksOf(id: string): Promise<{ sourceId: string; targetId: string }[]> {
+async function linksOf(id: string): Promise<Edge[]> {
   const r = await api.get(`/notes/${id}?include_links=true`);
   expect(r.status).toBe(200);
-  return r.body.links ?? [];
+  return linkEdges(id, r.body.links);
 }
 
 describe("links", () => {
@@ -40,6 +41,20 @@ describe("links", () => {
     expect((await linksOf(s.body.id)).length).toBe(1);
     await api.patch(`/notes/${s.body.id}`, { content: "no links now", if_updated_at: s.body.updatedAt });
     expect(await linksOf(s.body.id)).toEqual([]);
+  });
+
+  test("include_links=0 (or false) means no links, on a read and on an update's reply", async () => {
+    const r = runId("links");
+    await api.post("/notes", { content: "t", path: `${r}/T` });
+    const s = await api.post("/notes", { content: `[[${r}/T]]`, path: `${r}/S` });
+    for (const off of ["0", "false"]) {
+      const got = await api.get(`/notes/${s.body.id}?include_links=${off}`);
+      expect(got.status).toBe(200);
+      expect(got.body.links).toBeUndefined();
+    }
+    const upd = await api.patch(`/notes/${s.body.id}?include_links=0`, { content: `[[${r}/T]] again`, if_updated_at: s.body.updatedAt });
+    expect(upd.status).toBe(200);
+    expect(upd.body.links).toBeUndefined();
   });
 
   test("a note's neighbourhood follows links two steps out", async () => {

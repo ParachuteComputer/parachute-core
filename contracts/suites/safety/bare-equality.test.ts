@@ -10,7 +10,7 @@
 // binding true as 1 alone would find both. `text` holds the strings, which these filters always found; a typed fix
 // that drops them would empty a caller's results the same silent way.
 import { beforeAll, describe, expect, test } from "bun:test";
-import { enc, mcp, operator, paths, runId, services } from "../lib.ts";
+import { enc, mcp, operator, paths, putType, runId, services } from "../lib.ts";
 import { subscribe } from "./_lib.ts";
 
 const s = services();
@@ -26,10 +26,10 @@ const text = `${R}/text`;
 
 beforeAll(async () => {
   const op = operator();
-  const made = await op.put(`/tags/${TYPE}`, {
+  const made = await putType(op, TYPE, {
     fields: { [ACTIVE]: { type: "boolean", indexed: true }, [LEVEL]: { type: "integer", indexed: true } },
   });
-  if (made.status >= 300) throw new Error(`setup: declaring the type gave ${made.status}`);
+  if (made.status >= 300) throw new Error(`setup: declaring the type gave ${made.status}: ${JSON.stringify(made.body)}`);
   const rows: [string, Record<string, unknown>][] = [
     [yes, { done: true, streak: 4, score: 1.5, [ACTIVE]: true, [LEVEL]: 4 }],
     [no, { done: false, streak: 5, score: 2.5, [ACTIVE]: false, [LEVEL]: 5 }],

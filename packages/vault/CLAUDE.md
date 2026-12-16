@@ -18,8 +18,8 @@ one-command setup; one Bun server (port 1940) hosts many vaults, each its own SQ
 - Bare primitives: no default tag schema — clients bring their own. Since T-476, a new
   vault starts empty (0 notes, 0 tags); the welcome lives in the app's empty state and
   `getting_started` / the connect-time brief point at the live docs at parachute.computer. Opt-in seed
-  packs live in `core/src/seed-packs.ts` (`add-pack <name>`). External data packs
-  use `packs add|list|remove` (see `docs/external-packs.md`); state is in each
+  packs live in `core/src/seed-packs.ts` (`parachute vault pack add <name>`; `add-pack <name>` still works). External
+  data packs use `parachute vault pack add|list|rm` (see `docs/external-packs.md`); state is in each
   vault's `packs/`, migrated from legacy `modules/`. Connector/views declarations
   are inert hub module data. SQLite data_version invalidates schema/hierarchy
   caches after external CLI writes, without restarting the daemon.
@@ -57,7 +57,7 @@ one-command setup; one Bun server (port 1940) hosts many vaults, each its own SQ
   An explicit `--autostart` / `--no-autostart` persists in `config.yaml`; the hub-present
   default is a per-run inference. A box with a previously persisted `autostart: true`
   keeps self-registering even under a hub — clear it once with
-  `parachute-vault init --no-autostart`.
+  `parachute vault init --no-autostart`.
 - **Test isolation of `PARACHUTE_HOME` is unconditional, on purpose.**
   `core/src/test-preload.ts` (loaded via `bunfig.toml`) always points the suite at a fresh
   temp dir — it does *not* defer to an inherited value, because the inherited value on a

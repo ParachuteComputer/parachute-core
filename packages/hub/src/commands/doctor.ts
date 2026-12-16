@@ -47,6 +47,7 @@
  * network/manager/db call — same discipline as `status.ts`.
  */
 
+import { backupHealth } from "../backup-health.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -60,7 +61,7 @@ import { CHANNEL_GRANT_VIA_PREFIX } from "../channel-reconciler.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { unfencedOldUnits } from "../core-host.ts";
 import { type ExposeState, readExposeState } from "../expose-state.ts";
-import { HUB_SVC, readHubPort } from "../hub-control.ts";
+import { HUB_SVC, hubPort, recordedHubPort } from "../hub-control.ts";
 import { GRANT_ATTRIBUTION_MIGRATION, hubDbPath } from "../hub-db.ts";
 import {
   HIJACK_INCIDENT_REF,
@@ -70,7 +71,6 @@ import {
   readHubInstanceFile,
 } from "../hub-instance.ts";
 import {
-  HUB_UNIT_DEFAULT_PORT,
   type HubUnitDeps,
   type HubUnitStateResult,
   defaultHubUnitDeps,
@@ -99,6 +99,7 @@ import { scopedAdminProblem } from "../permissions-claim.ts";
 import {
   type DataDeps,
   applyDataFixes,
+  checkDatabases,
   dataChecks,
   describeDataFixes,
   findDataProblems,
@@ -124,7 +125,7 @@ export interface CheckResult {
 }
 
 /** A logical group of checks in the human report. */
-const GROUP_ORDER = ["Hub", "Modules", "Configuration", "Grants", "Migration", "Exposure", "Data"] as const;
+const GROUP_ORDER = ["Hub", "Modules", "Configuration", "Grants", "Migration", "Exposure", "Data", "Backups"] as const;
 type Group = (typeof GROUP_ORDER)[number];
 
 interface GroupedCheck extends CheckResult {
@@ -523,18 +524,8 @@ function resolveDeps(d: DoctorDeps | undefined): ResolvedDeps {
  *   - manager `inactive`/`no-unit` + no `/health` → FAIL ("hub is not running").
  * Never throws — a manager-query failure degrades to the `/health` verdict.
  */
-/**
- * The hub port doctor checks: the running hub's own record first; then PORT, which `serve` takes its port from
- * (parachute.yaml's server.port is copied there before any hub command runs, 0.9.3); then the default.
- */
-function doctorHubPort(configDir: string): number {
-  const raw = process.env.PORT ?? "";
-  const envPort = /^\d+$/.test(raw) ? Number(raw) : NaN;
-  return readHubPort(configDir) ?? (envPort > 0 && envPort <= 65535 ? envPort : HUB_UNIT_DEFAULT_PORT);
-}
-
 async function checkHubReachable(configDir: string, deps: ResolvedDeps): Promise<CheckResult> {
-  const port = doctorHubPort(configDir);
+  const port = hubPort(configDir);
   let healthy = false;
   try {
     healthy = await deps.probeHubHealth(port);
@@ -613,7 +604,7 @@ async function checkHubReachable(configDir: string, deps: ResolvedDeps): Promise
  * Never throws — every read is bounded + degrades to a benign verdict.
  */
 async function checkLoopbackHijack(configDir: string, deps: ResolvedDeps): Promise<CheckResult> {
-  const port = doctorHubPort(configDir);
+  const port = hubPort(configDir);
   const title = `No loopback hijack on :${port}`;
 
   let record: HubInstanceRecord | null = null;
@@ -1064,7 +1055,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "pass",
       detail:
-        "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute auth set-password` when ready)",
+        "no operator.token yet — fine for a box that hasn't created its first admin (run `parachute user password` when ready)",
     };
   }
   if (token.length === 0) {
@@ -1088,7 +1079,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "fail",
       detail: `operator.token at ${path} is not a decodable JWT`,
-      fix: "parachute auth rotate-operator",
+      fix: "parachute user password",
     };
   }
   if (!iss) {
@@ -1097,7 +1088,7 @@ function checkOperatorToken(
       title: "operator.token valid + issuer matches",
       status: "fail",
       detail: "operator.token has no `iss` claim",
-      fix: "parachute auth rotate-operator",
+      fix: "parachute user password",
     };
   }
 
@@ -1112,7 +1103,7 @@ function checkOperatorToken(
         title: "operator.token valid + issuer matches",
         status: "fail",
         detail: `operator.token (jti=${jti}) was REVOKED at ${revokedAt} — the JWT still parses and its issuer may still match, but the hub rejects it, so module-ops (start/stop/restart/upgrade) will 401`,
-        fix: "parachute auth rotate-operator",
+        fix: "parachute user password",
       };
     }
   }
@@ -1120,7 +1111,7 @@ function checkOperatorToken(
   // Build the issuer set the live auth path validates against (loopback aliases
   // ∪ expose-state public origin ∪ platform origin). Seed with the resolved
   // loopback issuer so a never-exposed box still has its own loopback in the set.
-  const seedIssuer = `http://127.0.0.1:${doctorHubPort(configDir)}`;
+  const seedIssuer = `http://127.0.0.1:${recordedHubPort(configDir)}`;
   let knownIssuers: readonly string[] = [];
   try {
     knownIssuers = buildKnownIssuersForOperatorToken(configDir, seedIssuer);
@@ -1140,7 +1131,7 @@ function checkOperatorToken(
     title: "operator.token valid + issuer matches",
     status: "fail",
     detail: `operator.token issuer (${iss}) doesn't match any origin this hub answers on — the "not signed in to the hub" class. Expected one of: ${knownIssuers.join(", ")}`,
-    fix: "parachute start hub  # self-heals the issuer; or `parachute auth rotate-operator`",
+    fix: "parachute start hub  # self-heals the issuer; or `parachute user password`",
   };
 }
 
@@ -1633,7 +1624,7 @@ export function checkScopedAdminKeys(configDir: string): CheckResult {
       fix: names.map((n) => `parachute keys revoke ${n}`).join(" && ") + "  (then mint a read or write key with the tags)",
     };
   } catch {
-    return { ...base, status: "pass", detail: "keys could not be read (an older hub database); nothing to check" };
+    return { ...base, status: "pass", detail: "keys could not be read (hub.db can't be read as this hub reads it); nothing to check" };
   } finally {
     try {
       db?.close();
@@ -1669,6 +1660,17 @@ async function runChecks(
   const migration = checkMigration(configDir, manifestPath, deps);
   const grants = checkGrants(configDir, deps);
   const versionDrift = checkVersionDrift(manifest);
+  // Each database by itself (T-700 P1-4): a missing or damaged one is what the hub and key checks trip over, so they
+  // name it rather than "the hub is not running" or "an older hub database".
+  const dbs = checkDatabases(configDir, !!backupHealth()?.last_ok_at);
+  const brokenDb = dbs.find((c) => c.status === "fail");
+  // What can stop serve: hub.db missing or damaged, or a damaged vault.db (a vault whose vault.db is gone is served as 503).
+  const stopsServe = dbs.find((c) => c.status === "fail" && (c.name === "database:hub" || c.detail.includes(" is damaged")));
+  if (stopsServe && hub.status !== "pass") {
+    hub.detail = `${hub.detail}; ${stopsServe.detail.split(". ")[0]}, which stops it (see Data)`;
+    hub.fix = stopsServe.fix;
+  }
+  if (brokenDb?.name === "database:hub" && scopedAdminKeys.status === "pass") scopedAdminKeys.detail = "keys could not be read: hub.db is missing or damaged (see Data)";
 
   const grouped: GroupedCheck[] = [];
   const add = (group: Group, checks: CheckResult[]) => {
@@ -1680,8 +1682,31 @@ async function runChecks(
   add("Grants", grants);
   add("Migration", [...migration, ...checkOldUnits(configDir)]);
   add("Exposure", [exposure, versionDrift]);
-  add("Data", dataChecks(findDataProblems(configDir, deps.data)));
+  add("Data", [...dbs, ...dataChecks(findDataProblems(configDir, deps.data))]);
+  add("Backups", checkBackup());
   return grouped;
+}
+
+/**
+ * The home's backup (T-700 F6, §5.5), from core's probe: ok passes; off, never, stale and same-disk warn; a failed last
+ * run fails. Nothing when the hub runs without core.
+ */
+function checkBackup(): CheckResult[] {
+  const b = backupHealth();
+  if (!b) return [];
+  const status: CheckStatus = b.status === "ok" ? "pass" : b.status === "failed" ? "fail" : "warn";
+  // A vault with no vault.db, or a damaged one, needs a restore whatever else the backup says.
+  const lost = [...(b.vaults_missing ?? []), ...(b.vaults_damaged ?? [])];
+  const fix = lost.length
+    ? lost.map((v) => `parachute restore <snapshot> --vault ${v} --as ${v}-recovered`).join("; ")
+    : b.status === "same-disk"
+      ? "parachute config set backup.dir <a folder on another disk>, or set backup.post_hook (docs/BACKUPS.md)"
+      : b.status === "off"
+        ? "parachute backup schedule on"
+        : b.status === "ok"
+          ? undefined
+          : "parachute backup now";
+  return [{ name: "backup", title: `Home backup: ${b.status}`, status, detail: `${b.detail} (folder ${b.dir})`, ...(fix ? { fix } : {}) }];
 }
 
 const MARK: Record<CheckStatus, string> = { pass: "✓", warn: "⚠", fail: "✗" };

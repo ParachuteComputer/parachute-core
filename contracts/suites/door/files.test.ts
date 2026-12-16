@@ -2,7 +2,7 @@
 // same with a ticket it can hand to a shell. Bytes are compared exactly.
 import { describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { door, enc, fp, lacks, mcp, mediaType, refusal, rest, runId, safeFetch, shape, token, vaultUrl } from "./_door.ts";
+import { accountToken, door, enc, fp, lacks, mcp, mediaType, refusal, rest, runId, safeFetch, shape, token, vaultUrl, type Reply } from "./_door.ts";
 
 const api = rest("write");
 const reader = rest("read");
@@ -49,6 +49,57 @@ describe("files", () => {
     fp("files/detach.reply", { status: det.status, shape: shape(det.body) });
   });
 
+  // T-700: the name a file was uploaded under is kept for display, never as a path: its last segment, cleaned. An
+  // original_name that isn't a string is refused, and nothing is attached.
+  test("an attachment keeps the name it came with, cut to its last segment; a name that isn't a string is refused", async () => {
+    const up = await upload(png(), "budget.png", "image/png");
+    expect(up.status, up.text.slice(0, 200)).toBe(201);
+    const note = await api.post("/notes", { content: "has a named file", path: `${runId("files")}/named` });
+    const att = await api.post(`/notes/${note.body.id}/attachments`, { path: up.body.path, mimeType: "image/png", original_name: "../private/Budget 2026.png" });
+    expect(att.status, JSON.stringify(att.body)).toBe(201);
+    expect(att.body.metadata?.original_name).toBe("Budget 2026.png");
+    const withFiles = await reader.get(`/notes/${note.body.id}?include_attachments=true`);
+    expect(withFiles.body.attachments.map((a: { metadata?: { original_name?: string } }) => a.metadata?.original_name)).toEqual(["Budget 2026.png"]);
+    const bad = await api.post(`/notes/${note.body.id}/attachments`, { path: up.body.path, mimeType: "image/png", original_name: 42 });
+    expect(bad.status, JSON.stringify(bad.body)).toBe(400);
+    expect(bad.body).toMatchObject({ error_type: "invalid_request", field: "original_name" });
+    expect((await reader.get(`/notes/${note.body.id}/attachments`)).body).toHaveLength(1);
+  });
+
+  // T-592 S5-1: shipped Parachute Apps attach with a `metadata` object beside the documented keys (their outbox, their
+  // applets' vault, the applet kit on the web). A door that refuses it parks every upload those Apps queued for good.
+  // The same body on the record door, where 0.9 has one; there the record word `fields` names the same object.
+  test("the attach body a shipped Parachute App sends is taken, metadata and all", async () => {
+    const is09 = door().release.startsWith("0.9");
+    for (const base of is09 ? ["/notes", "/records"] : ["/notes"]) {
+      const note = await api.post("/notes", { content: "an app's sketch", path: `${runId("files")}/app${base.slice(1)}` });
+      const pic = await upload(png(), "Owl sketch.png", "image/png");
+      const att = await api.post(`${base}/${note.body.id}/attachments`, {
+        path: pic.body.path,
+        mimeType: "image/png",
+        original_name: "Owl sketch.png",
+        metadata: { name: "Owl sketch.png", width: 640, height: 480 },
+      });
+      expect({ base, status: att.status, error: att.body?.error_type ?? null }).toEqual({ base, status: 201, error: null });
+      const sound = await upload(new Uint8Array(randomBytes(256)), "voice.m4a", "audio/mp4");
+      expect(sound.status, sound.text.slice(0, 200)).toBe(201);
+      const part = await api.post(`${base}/${note.body.id}/attachments`, {
+        path: sound.body.path,
+        mimeType: "audio/mp4",
+        transcribe: false,
+        segment_index: 0,
+        metadata: { name: "voice.m4a", seconds: 12 },
+      });
+      expect({ base, status: part.status, error: part.body?.error_type ?? null }).toEqual({ base, status: 201, error: null });
+      const listed = await reader.get(`/notes/${note.body.id}/attachments`);
+      expect((Array.isArray(listed.body) ? listed.body : listed.body.attachments).map((a: { path: string }) => a.path).sort()).toEqual([pic.body.path, sound.body.path].sort());
+      if (base === "/records") {
+        const viaFields = await api.post(`/records/${note.body.id}/attachments`, { path: pic.body.path, mimeType: "image/png", fields: { name: "Owl sketch.png" } });
+        expect({ status: viaFields.status, error: viaFields.body?.error_type ?? null }).toEqual({ status: 201, error: null });
+      }
+    }
+  });
+
   test("a file that could run in a browser is refused; no credential, no file", async () => {
     const svg = await upload(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"), "x.svg", "image/svg+xml");
     expect(svg.status).toBe(400);
@@ -76,7 +127,10 @@ describe("files", () => {
     const c = await mcp("write");
     try {
       const names = (await c.tools()).map((t) => t.name);
-      expect(names).toContain("request-attachment-upload");
+      // T-700 K-8: request-attachment-upload is attachment-url's old name: not listed, still callable. Prism's
+      // allowlist names request-attachment-download, which stays listed until Prism names attachment-url.
+      expect(names).toContain("attachment-url");
+      expect(names).not.toContain("request-attachment-upload");
       expect(names).toContain("request-attachment-download");
       const bytes = png();
       const note = await api.post("/notes", { content: "ticketed", path: `${runId("files")}/t` });
@@ -192,4 +246,110 @@ describe("files", () => {
       await c.close();
     }
   });
+
+  test.skipIf(door().release !== "0.9.1")(
+    "a tag-scoped key cannot attach to an out-of-scope note, steal an out-of-scope file, or escape assets",
+    async () => {
+      const r = runId("attscope");
+      const allowedTag = `open-${r}`;
+      const secretTag = `secret-${r}`;
+      const admin = rest("admin");
+      expect((await admin.put(`/tags/${enc(allowedTag)}`, { description: "in-scope type" })).status).toBeLessThan(300);
+      expect((await admin.put(`/tags/${enc(secretTag)}`, { description: "out-of-scope type" })).status).toBeLessThan(300);
+
+      // Mint a write key restricted to `allowedTag`.
+      const keyName = `att-${r}`;
+      const keyRes = await safeFetch(`${door().issuer}/account/keys`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: keyName, vault: door().vault, can: "write", types: [allowedTag] }),
+      });
+      expect(keyRes.status, (await keyRes.clone().text()).slice(0, 200)).toBe(201);
+      const scopedToken = ((await keyRes.json()) as { token: string }).token;
+
+      async function asScoped(method: string, path: string, body?: unknown): Promise<Reply> {
+        const isRaw = body instanceof FormData || body instanceof Uint8Array || typeof body === "string";
+        const res = await safeFetch(`${vaultUrl()}${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${scopedToken}`,
+            ...(body === undefined || isRaw ? {} : { "content-type": "application/json" }),
+          },
+          body: body === undefined ? undefined : isRaw ? (body as any) : JSON.stringify(body),
+        });
+        const text = await res.text();
+        let parsed: any = text;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {}
+        return { status: res.status, body: parsed, headers: res.headers, text };
+      }
+
+      // Owner creates an in-scope note, an out-of-scope note, and attaches a secret file to the out-of-scope note.
+      const inNote = await api.post("/notes", { content: "visible", path: `${r}/in`, tags: [allowedTag] });
+      const outNote = await api.post("/notes", { content: "hidden", path: `${r}/out`, tags: [secretTag] });
+      expect(inNote.status).toBe(201);
+      expect(outNote.status).toBe(201);
+
+      const secretBytes = png();
+      const secretUp = await upload(secretBytes, "secret.png", "image/png");
+      expect(secretUp.status).toBe(201);
+      expect((await api.post(`/notes/${outNote.body.id}/attachments`, { path: secretUp.body.path, mimeType: "image/png" })).status).toBe(201);
+
+      // Scoped key uploads its own fresh file.
+      const ownBytes = png();
+      const ownForm = new FormData();
+      ownForm.set("file", new File([ownBytes as unknown as BlobPart], "own.png", { type: "image/png" }));
+      const ownUp = await asScoped("POST", "/api/storage/upload", ownForm);
+      expect(ownUp.status, ownUp.text.slice(0, 200)).toBe(201);
+
+      // 1. Scoped key cannot attach a file to an out-of-scope note (404, reveals nothing).
+      const onOutNote = await asScoped("POST", `/api/notes/${outNote.body.id}/attachments`, {
+        path: ownUp.body.path,
+        mimeType: "image/png",
+      });
+      expect(onOutNote.status).toBe(404);
+      expect(onOutNote.body?.error_type).toBe("not_found");
+      fp("files/refusal.attach-out-of-scope-note", refusal(onOutNote));
+
+      // 2. Scoped key cannot steal an out-of-scope note's storage path by attaching it to its own note (T-684 0.1).
+      const stealPath = await asScoped("POST", `/api/notes/${inNote.body.id}/attachments`, {
+        path: secretUp.body.path,
+        mimeType: "image/png",
+      });
+      expect(stealPath.status).toBe(404);
+      expect(stealPath.body?.error_type).toBe("not_found");
+      expect(stealPath.body?.field).toBe("path");
+      fp("files/refusal.attach-out-of-scope-path", refusal(stealPath));
+
+      // Confirm the secret file remains unreadable to the scoped key and unattached to the in-scope note.
+      const readSecret = await safeFetch(`${vaultUrl()}/api/storage/${secretUp.body.path}`, {
+        headers: { authorization: `Bearer ${scopedToken}` },
+      });
+      expect(readSecret.status).toBe(404);
+      const inAttsBefore = await reader.get(`/notes/${inNote.body.id}/attachments`);
+      expect((Array.isArray(inAttsBefore.body) ? inAttsBefore.body : inAttsBefore.body.attachments).length).toBe(0);
+
+      // 3. Path traversal escaping the assets folder is refused (T-684 0.5).
+      const badPath = await asScoped("POST", `/api/notes/${inNote.body.id}/attachments`, {
+        path: "../escape.png",
+        mimeType: "image/png",
+      });
+      expect(badPath.status).toBe(400);
+      expect(badPath.body?.error_type).toBe("invalid_path");
+      fp("files/refusal.attach-invalid-path", refusal(badPath));
+
+      // 4. Positive control: the scoped key CAN attach its own fresh upload to its in-scope note.
+      const ownAtt = await asScoped("POST", `/api/notes/${inNote.body.id}/attachments`, {
+        path: ownUp.body.path,
+        mimeType: "image/png",
+      });
+      expect(ownAtt.status, ownAtt.text.slice(0, 200)).toBe(201);
+      const gotOwn = await safeFetch(`${vaultUrl()}/api/storage/${ownUp.body.path}`, {
+        headers: { authorization: `Bearer ${scopedToken}` },
+      });
+      expect(gotOwn.status).toBe(200);
+      expect(sha256(new Uint8Array(await gotOwn.arrayBuffer()))).toBe(sha256(ownBytes));
+    },
+  );
 });

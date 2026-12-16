@@ -265,6 +265,27 @@ describe("registerEmbeddingHook", () => {
     expect(getNoteVectorRows(db, note.id).length).toBe(1);
   });
 
+  it("T-668: never kicks the worker for a notification (embed: false)", async () => {
+    const hooks = new HookRegistry({ concurrency: 4, logger: silentLogger });
+    const hookedStore = new SqliteStore(db, { hooks });
+    registerEmbeddingHook(hooks, worker, () => "default", silentLogger);
+
+    const note = await hookedStore.createNote("Water the ferns on the porch", {
+      types: ["parachute/notification"],
+      metadata: { title: "Plants" },
+      via: "key:reminders",
+      skillAuthority: "caller-may-not",
+      standing: { person: "alice", via: "key:reminders" },
+    });
+    const plain = await hookedStore.createNote("an ordinary note", { path: "plain", skillAuthority: "caller-may" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await hooks.drain();
+
+    expect(getNoteVectorRows(db, note.id).length).toBe(0);
+    expect(getNoteVectorRows(db, plain.id).length).toBe(1);
+  });
+
   it("logs (doesn't throw) when the vault can't be resolved", async () => {
     const hooks = new HookRegistry({ concurrency: 4, logger: silentLogger });
     const hookedStore = new SqliteStore(db, { hooks });

@@ -54,6 +54,7 @@ const door = {
   release,
   issuer,
   vaultOrigin,
+  accountMcp: `${issuer}/mcp`,
   signIn: { how: "cookie", cookieFile: join(out, "session.json") },
   ...(release.startsWith("0.9") ? { ownerKeyFile: join(out, "owner.key") } : {}),
 };

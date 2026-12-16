@@ -52,6 +52,7 @@ import QRCode from "qrcode";
 import { handleAccountPubkeys } from "./api-account-pubkeys.ts";
 import { handleAccountTokens } from "./api-account-tokens.ts";
 import { verifyCsrfToken } from "./csrf.ts";
+import { emitTokensRevoked } from "./jwt-sign.ts";
 import { changePasswordRateLimiter, totpEnrollConfirmRateLimiter } from "./rate-limit.ts";
 import { findActiveSession } from "./sessions.ts";
 import { generateTotpSecret, otpauthUrlFor, verifyTotpCode } from "./totp.ts";
@@ -439,6 +440,7 @@ async function handlePassword(
   const now = deps.now ?? (() => new Date());
   const passwordHash = await argonHash(newPassword);
   const stamp = now().toISOString();
+  let revokedJtis: string[] = [];
   try {
     deps.db.transaction(() => {
       const result = deps.db
@@ -447,9 +449,12 @@ async function handlePassword(
         )
         .run(passwordHash, stamp, user.id);
       if (result.changes === 0) throw new UserNotFoundError(user.id);
-      deps.db
-        .prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
-        .run(stamp, user.id);
+      revokedJtis = deps.db
+        .query<{ jti: string }, [string, string]>(
+          "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+        )
+        .all(stamp, user.id)
+        .map((r) => r.jti);
     })();
   } catch (err) {
     if (err instanceof UserNotFoundError) {
@@ -457,5 +462,6 @@ async function handlePassword(
     }
     throw err;
   }
+  if (revokedJtis.length > 0) emitTokensRevoked(deps.db, revokedJtis);
   return json(200, { ok: true });
 }

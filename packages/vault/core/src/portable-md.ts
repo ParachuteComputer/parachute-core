@@ -79,25 +79,46 @@
 
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync, openSync, readSync, closeSync } from "fs";
 import { basename, join, relative, extname, dirname, posix, resolve as resolvePath, sep as pathSep } from "path";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { Store, Note, Link, Attachment } from "./types.js";
 import type { TagRecord } from "./tag-schemas.js";
-import { ParentCycleError } from "./tag-schemas.js";
+import { getPlainTag, listPlainTags, ParentCycleError, upsertPlainTag } from "./tag-schemas.js";
+import { normalizePath } from "./paths.js";
 import { IndexedFieldLimitError, pruneOrphanedIndexedFields } from "./indexed-fields.js";
-import { transactionAsync } from "./txn.js";
+import {
+  BUILTIN_TYPES,
+  builtinsIn,
+  BuiltinTypeLockedError,
+  type BuiltinDef,
+  heldFields,
+  isBuiltinType,
+  isLegacyParachuteName,
+  renamedBuiltin,
+  pathMatchesPinned,
+  pinnedTrustTypeForPath,
+  reshape,
+  validateBuiltinRecord,
+} from "./builtin-types.js";
+import type { BuiltinWriteStanding } from "./store.js";
+import { afterCommit, transactionAsync } from "./txn.js";
 import { timestampToMs } from "./cursor.js";
 import { computeDisplayTitle } from "./display-title.js";
+import { vaultId, storedVaultId, vaultHasBeenUsed } from "./vault-id.js";
+import { restoreLinkScope, scopeView } from "./wikilinks.js";
+import { walkNotesPaged } from "./notes.js";
 
 // ---------------------------------------------------------------------------
 // Format constants
 // ---------------------------------------------------------------------------
 
-/** Bumped if/when the export format makes a backward-incompatible change. */
-export const EXPORT_FORMAT_VERSION = 1;
+/** Bumped when the export format makes a backward-incompatible change. Schema 35 ships Format 4 as default: Format 3
+ *  with a record's own links as a `parachute.links` map (T-655 D10). */
+export const EXPORT_FORMAT_VERSION = 4;
 
-/** The export formats this program writes (`--format`): 1 is the default; 2 is the opt-in flat-fields layout. The
- *  importer reads both. */
-export type ExportFormat = 1 | 2;
-export const READABLE_FORMATS: readonly number[] = [1, 2];
+/** The export formats this program writes (`--format`): 3 is the default (flat fields + separate `types:` / `tags:`);
+ *  1 and 2 remain writable on explicit request and readable forever. */
+export type ExportFormat = 1 | 2 | 3 | 4;
+export const READABLE_FORMATS: readonly number[] = [1, 2, 3, 4];
 
 /** Sidecar directory name. Dot-prefixed so it matches Obsidian's `.obsidian/`
  *  convention — directory walkers that skip dot-dirs (including our own
@@ -171,8 +192,14 @@ export interface PortableNote {
    */
   extension?: string;
   metadata?: Record<string, unknown>;
+  /** Schema 34 (Format 3): the record's types (`record_types`). */
+  types?: string[];
   tags?: string[];
   links?: PortableLink[];
+  /** Format 4 (T-655 D10): the record's own links (added with `links`, not its body's or fields'), any state. */
+  direct_links?: PortableDirectLink[];
+  /** Format 4: the narrow views the record's body and field links were written in (D1/D3). */
+  link_scopes?: PortableLinkScope[];
   attachments?: PortableAttachmentRef[];
   created_at: string;
   updated_at?: string;
@@ -185,6 +212,36 @@ export interface PortableLink {
   target: string;
   relationship: string;
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * A record's own link in a Format 4 export (T-655 D10). In the file it is one value of `parachute.links`, a map from
+ * relationship to a value or a list of them: `"[[file|Title]]"`, `{link: "[[file|Title]]", metadata?, scope?}`, or a
+ * link out `{href, label?, metadata?}`. `file` is the record's path (its id when it has none); a link still waiting
+ * for its record is `[[words]]`, the words it was written with. On import the file resolves as a link's target does.
+ */
+export interface PortableDirectLink {
+  relationship: string;
+  /** The record: its path or id, or the words a waiting link was written with. */
+  file?: string;
+  title?: string;
+  href?: string;
+  label?: string;
+  metadata?: Record<string, unknown>;
+  /** The narrow view the link was written in; kept on import into the same vault only (D3). */
+  scope?: string;
+}
+
+/**
+ * A body or field link a narrow key wrote, in a Format 4 export: `parachute.link_scopes` lists `{via, relationship,
+ * words, scope}`. The link itself comes back from the text or the field; this says whose view it lives in, so an
+ * import into the same vault resolves it in that view again (D1, D3).
+ */
+export interface PortableLinkScope {
+  via: "body" | "field";
+  relationship: string;
+  words: string;
+  scope: string;
 }
 
 /** Attachment reference in frontmatter. Binary file lives at
@@ -214,6 +271,9 @@ export interface PortableAttachmentRef {
 export interface PortableVaultMeta {
   name?: string;
   description?: string;
+  /** Format 4 (T-655 D3): the exporting vault's id, so an import can tell it is going home. Absent from a never-used
+   * vault's export (no records, live or deleted). */
+  vault_id?: string;
   export_format_version: number;
   exported_at: string;
 }
@@ -479,6 +539,10 @@ const V2_BLOCK_KEY = "parachute";
 const V2_RESERVED_FIELD = /^_*(?:tags|parachute)$/;
 const V2_ESCAPED_FIELD = /^_+(?:tags|parachute)$/;
 
+const V3_TYPES_KEY = "types";
+const V3_RESERVED_FIELD = /^_*(?:types|tags|parachute)$/;
+const V3_ESCAPED_FIELD = /^_+(?:types|tags|parachute)$/;
+
 /** A record field's name as written at the top level of a format 2 file. */
 export function v2FieldKey(field: string): string {
   return V2_RESERVED_FIELD.test(field) ? `_${field}` : field;
@@ -487,6 +551,16 @@ export function v2FieldKey(field: string): string {
 /** The record field a top-level key of a format 2 file stands for. */
 export function v2FieldFromKey(key: string): string {
   return V2_ESCAPED_FIELD.test(key) ? key.slice(1) : key;
+}
+
+/** A record field's name as written at the top level of a format 3 file (escapes `types`, `tags`, `parachute`). */
+export function v3FieldKey(field: string): string {
+  return V3_RESERVED_FIELD.test(field) ? `_${field}` : field;
+}
+
+/** The record field a top-level key of a format 3 file stands for. */
+export function v3FieldFromKey(key: string): string {
+  return V3_ESCAPED_FIELD.test(key) ? key.slice(1) : key;
 }
 
 /** What a YAML double-quoted string has to escape: controls, DEL and the C1 controls (NEL included), the Unicode line
@@ -620,6 +694,136 @@ function decodeFrontmatterV2(fm: Record<string, unknown>): Record<string, unknow
   };
 }
 
+/** Format 3 frontmatter (Schema 34 §2.7): `types:`, `tags:` (plain labels only), flat fields, and `parachute:` block. */
+function emitFrontmatterV3(note: PortableNote, alwaysExtension: boolean, format: ExportFormat = 3): string {
+  const entries: Array<[string, unknown]> = [];
+  const types = (note.types ?? []).length > 0 ? [...new Set(note.types)].sort() : [];
+  const typeSet = new Set(types);
+  const plainTags = (note.tags ?? []).filter((t) => !typeSet.has(t));
+  if (types.length > 0) entries.push([V3_TYPES_KEY, types]);
+  if (plainTags.length > 0) entries.push([V2_TAGS_KEY, [...new Set(plainTags)].sort()]);
+  const fields = note.metadata ?? {};
+  const keyed = Object.keys(fields)
+    .map((field) => [v3FieldKey(field), field] as const)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (const [key, field] of keyed) entries.push([key, fields[field]]);
+  const own: Record<string, unknown> = { id: note.id, created_at: note.created_at };
+  if (note.path) own.path = note.path;
+  if (alwaysExtension || (note.extension && note.extension !== "md")) own.extension = note.extension ?? "md";
+  if (format >= 4) {
+    const map = directLinksMap(note.direct_links ?? []);
+    if (map) own.links = map;
+    if (note.link_scopes && note.link_scopes.length > 0) own.link_scopes = note.link_scopes;
+  } else if (note.links && note.links.length > 0) own.links = note.links;
+  if (note.attachments && note.attachments.length > 0) own.attachments = note.attachments;
+  if (note.updated_at) own.updated_at = note.updated_at;
+  entries.push([V2_BLOCK_KEY, own]);
+  return v2Lines(entries);
+}
+
+/**
+ * `[[file|Title]]` (just `[[file]]` when the title says nothing more). The title is the record's first line, shown to
+ * a reader and never read back, so it goes out without brackets and on one line: a first line holding `]` (a
+ * wikilink, a markdown link, a task box) can't end the link early, and an importer from before R4-P0-03 reads it too.
+ */
+function linkWords(file: string, title?: string): string {
+  const shown = title?.replace(/[[\]]/g, "").replace(/\s+/g, " ").trim();
+  return shown && shown !== file ? `[[${file}|${shown}]]` : `[[${file}]]`;
+}
+
+/**
+ * Read `[[file|Title]]` or `[[file]]`: the file runs to the first `|`, the title is anything up to the closing `]]`.
+ * An export from before R4-P0-03 wrote the title as it stood, brackets and all, and still reads (R4-P0-03).
+ */
+function readLinkWords(s: string): { file: string; title?: string } | null {
+  const m = /^\[\[([^|\n]+?)(?:\|([\s\S]*))?\]\]$/.exec(s.trim());
+  if (!m || m[1]!.trim() === "") return null;
+  return { file: m[1]!.trim(), ...(m[2] ? { title: m[2] } : {}) };
+}
+
+/** Format 4's `parachute.links`: relationship → one value, or a list when there are several (T-655 D10). */
+export function directLinksMap(links: PortableDirectLink[]): Record<string, unknown> | null {
+  if (links.length === 0) return null;
+  const by = new Map<string, unknown[]>();
+  const sorted = [...links].sort((a, b) =>
+    a.relationship.localeCompare(b.relationship) || (a.href ?? a.file ?? "").localeCompare(b.href ?? b.file ?? ""));
+  for (const l of sorted) {
+    let value: unknown;
+    const meta = l.metadata && Object.keys(l.metadata).length > 0 ? l.metadata : undefined;
+    if (l.href) value = { href: l.href, ...(l.label ? { label: l.label } : {}), ...(meta ? { metadata: meta } : {}) };
+    else {
+      const words = linkWords(l.file ?? "", l.title);
+      value = meta || l.scope ? { link: words, ...(meta ? { metadata: meta } : {}), ...(l.scope ? { scope: l.scope } : {}) } : words;
+    }
+    const list = by.get(l.relationship);
+    if (list) list.push(value);
+    else by.set(l.relationship, [value]);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [rel, values] of by) out[rel] = values.length === 1 ? values[0] : values;
+  return out;
+}
+
+/** Read Format 4's `parachute.link_scopes`; an entry it can't read is left out. */
+function linkScopesFrom(raw: unknown): PortableLinkScope[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PortableLinkScope[] = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object") continue;
+    const { via, relationship, words, scope } = e as Record<string, unknown>;
+    if ((via === "body" || via === "field") && typeof relationship === "string" && typeof words === "string" && typeof scope === "string" && scope !== "") {
+      out.push({ via, relationship, words, scope });
+    }
+  }
+  return out;
+}
+
+/** Read Format 4's `parachute.links` map back into links; anything it can't read is left out and named. */
+export function directLinksFromMap(map: unknown, onSkip?: (relationship: string, why: string) => void): PortableDirectLink[] {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return [];
+  const out: PortableDirectLink[] = [];
+  for (const [relationship, raw] of Object.entries(map as Record<string, unknown>)) {
+    for (const v of Array.isArray(raw) ? raw : [raw]) {
+      if (typeof v === "string") {
+        out.push({ relationship, ...(readLinkWords(v) ?? { file: v.trim() }) });
+        continue;
+      }
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        onSkip?.(relationship, "a link is \"[[file|Title]]\", {link, metadata?} or {href, label?, metadata?}");
+        continue;
+      }
+      const o = v as Record<string, unknown>;
+      const metadata = o.metadata && typeof o.metadata === "object" && !Array.isArray(o.metadata) ? (o.metadata as Record<string, unknown>) : undefined;
+      if (typeof o.href === "string") {
+        out.push({ relationship, href: o.href, ...(typeof o.label === "string" ? { label: o.label } : {}), ...(metadata ? { metadata } : {}) });
+      } else if (typeof o.link === "string") {
+        out.push({
+          relationship, ...(readLinkWords(o.link) ?? { file: o.link.trim() }),
+          ...(metadata ? { metadata } : {}), ...(typeof o.scope === "string" ? { scope: o.scope } : {}),
+        });
+      } else onSkip?.(relationship, "a link object names `link` or `href`");
+    }
+  }
+  return out;
+}
+
+/** Decode a Format 3 frontmatter/sidecar object back into canonical import fields (`types`, `tags`, `metadata`, `own`). */
+export function decodeFrontmatterV3(fm: Record<string, unknown>): Record<string, unknown> {
+  const block = fm[V2_BLOCK_KEY];
+  const own = block && typeof block === "object" && !Array.isArray(block) ? (block as Record<string, unknown>) : {};
+  const metadata: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(fm)) {
+    if (key === V3_TYPES_KEY || key === V2_TAGS_KEY || key === V2_BLOCK_KEY) continue;
+    metadata[v3FieldFromKey(key)] = value;
+  }
+  return {
+    ...own,
+    ...(fm[V3_TYPES_KEY] !== undefined ? { types: fm[V3_TYPES_KEY] } : {}),
+    ...(fm[V2_TAGS_KEY] !== undefined ? { tags: fm[V2_TAGS_KEY] } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Frontmatter emitter (note-level)
 // ---------------------------------------------------------------------------
@@ -683,13 +887,15 @@ function emitFrontmatterKeys(fm: Record<string, unknown>): string {
  *     raw content as-is (no frontmatter prepend). The metadata lives in
  *     `.parachute/notes-meta/<id>.yaml`; see `toSidecarYaml`.
  *
- * Trailing-newline: frontmatter form always ends with `\n`. Raw content
+ * Trailing-newline: the frontmatter form ends with the content's own bytes in
+ * formats 2+ (import reads them back verbatim); format 1 adds a `\n` when the
+ * content lacks one. Raw content
  * form is returned verbatim — if the note's content has no trailing
  * newline, the file ends without one. Callers wanting strict
  * trailing-newline normalization (re-emit invariant) should add it
  * outside this function.
  */
-export function toPortableMarkdown(note: PortableNote, format: ExportFormat = 1): string {
+export function toPortableMarkdown(note: PortableNote, format: ExportFormat = EXPORT_FORMAT_VERSION): string {
   const ext = note.extension ?? "md";
   if (!supportsInlineFrontmatter(ext)) {
     // Sidecar-required: content goes out as-is. No frontmatter, no
@@ -698,11 +904,17 @@ export function toPortableMarkdown(note: PortableNote, format: ExportFormat = 1)
     return note.content;
   }
   let out = "---\n";
-  out += format === 2 ? emitFrontmatterV2(note, false) : emitFrontmatterKeys(buildFrontmatter(note));
+  out += format >= 3
+    ? emitFrontmatterV3(note, false, format)
+    : format === 2
+      ? emitFrontmatterV2(note, false)
+      : emitFrontmatterKeys(buildFrontmatter(note));
   out += "---\n";
-  // Preserve content as-is; ensure exactly one trailing newline if missing.
+  // Preserve content byte-for-byte in formats 2+ (which import with verbatimBody: true)
+  // so export → import round-trips never append a synthetic trailing newline.
+  // Format 1 retains its historical trailing newline (pinned by portable-md-golden.test.ts).
   out += note.content;
-  if (!out.endsWith("\n")) out += "\n";
+  if (format === 1 && !out.endsWith("\n")) out += "\n";
   return out;
 }
 
@@ -718,7 +930,8 @@ export function toPortableMarkdown(note: PortableNote, format: ExportFormat = 1)
  * which omits it for `md` to keep legacy diffs clean) — the sidecar is
  * a new artifact, the omit-default optimization buys nothing.
  */
-export function toSidecarYaml(note: PortableNote, format: ExportFormat = 1): string {
+export function toSidecarYaml(note: PortableNote, format: ExportFormat = EXPORT_FORMAT_VERSION): string {
+  if (format >= 3) return emitFrontmatterV3(note, true, format);
   if (format === 2) return emitFrontmatterV2(note, true);
   // Build a "full" frontmatter — same as buildFrontmatter, but always
   // emit the extension. The sidecar's purpose is exactly to record
@@ -996,11 +1209,20 @@ function isRelativeAttachmentTarget(target: string, att: { id: string; path: str
 export async function noteToPortable(
   note: Note,
   store: Store,
+  excludeNote?: (note: Note) => boolean,
 ): Promise<PortableNote> {
   // Typed links only (exclude wikilink — that's the content's job).
   const allLinks = await store.getLinks(note.id, { direction: "outbound" });
-  const typedLinks: PortableLink[] = allLinks
-    .filter((l) => l.relationship !== "wikilink")
+  const visibleLinks: typeof allLinks = [];
+  for (const l of allLinks) {
+    if (l.relationship === "wikilink") continue;
+    if (excludeNote) {
+      const target = await store.getNote(l.targetId);
+      if (target && excludeNote(target)) continue;
+    }
+    visibleLinks.push(l);
+  }
+  const typedLinks: PortableLink[] = visibleLinks
     .map((l) => ({
       target: l.targetId,
       relationship: l.relationship,
@@ -1009,6 +1231,47 @@ export async function noteToPortable(
     .sort((a, b) =>
       a.relationship.localeCompare(b.relationship) || a.target.localeCompare(b.target),
     );
+
+  // Format 4 (T-655 D10): the record's own links, in every state, from its direct rows only. Its body's and fields'
+  // links come back from its text and fields on import, so they aren't written twice.
+  const rows = store.db.prepare(
+    "SELECT relationship, written, state, target_id, scope, metadata FROM links WHERE source_id = ? AND via = 'direct'",
+  ).all(note.id) as { relationship: string; written: string; state: string; target_id: string | null; scope: string | null; metadata: string | null }[];
+  const directLinks: PortableDirectLink[] = [];
+  for (const r of rows) {
+    let metadata: Record<string, unknown> | undefined;
+    try {
+      const m = JSON.parse(r.metadata ?? "{}");
+      if (m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length > 0) metadata = m;
+    } catch {}
+    if (r.state === "external") {
+      const label = typeof metadata?.label === "string" ? (metadata.label as string) : undefined;
+      if (metadata && label !== undefined) {
+        const { label: _l, ...rest } = metadata;
+        metadata = Object.keys(rest).length > 0 ? rest : undefined;
+      }
+      directLinks.push({ relationship: r.relationship, href: r.written, ...(label ? { label } : {}), ...(metadata ? { metadata } : {}) });
+      continue;
+    }
+    let file = r.written;
+    let title: string | undefined;
+    if (r.state === "bound" && r.target_id) {
+      const target = await store.getNote(r.target_id);
+      if (target && excludeNote?.(target)) continue;
+      if (target) {
+        file = target.path ?? target.id;
+        title = computeDisplayTitle(target.content) ?? undefined;
+        if (!title && target.path) title = target.path.split("/").pop();
+      }
+    }
+    directLinks.push({ relationship: r.relationship, file, ...(title ? { title } : {}), ...(metadata ? { metadata } : {}), ...(r.scope ? { scope: r.scope } : {}) });
+  }
+
+  // A narrow key's body and field links: which view each lives in (the link comes back from the text or field).
+  const linkScopes = (store.db.prepare(
+    "SELECT via, relationship, written, scope FROM links WHERE source_id = ? AND via IN ('body', 'field') AND scope IS NOT NULL ORDER BY via, relationship, text_key",
+  ).all(note.id) as { via: "body" | "field"; relationship: string; written: string; scope: string }[])
+    .map((r) => ({ via: r.via, relationship: r.relationship, words: r.written, scope: r.scope }));
 
   const atts = await store.getAttachments(note.id);
   const attachments: PortableAttachmentRef[] = atts
@@ -1031,8 +1294,11 @@ export async function noteToPortable(
     content: note.content,
     ...(extension ? { extension } : {}),
     ...(note.metadata && Object.keys(note.metadata).length > 0 ? { metadata: note.metadata } : {}),
+    ...(note.types && note.types.length > 0 ? { types: [...note.types].sort() } : {}),
     ...(note.tags && note.tags.length > 0 ? { tags: [...note.tags].sort() } : {}),
     ...(typedLinks.length > 0 ? { links: typedLinks } : {}),
+    ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
+    ...(linkScopes.length > 0 ? { link_scopes: linkScopes } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     created_at: note.createdAt,
     ...(note.updatedAt ? { updated_at: note.updatedAt } : {}),
@@ -1091,7 +1357,7 @@ export interface ExportOptions {
    * would block the operator's actual work.
    */
   failOnCaseCollision?: boolean;
-  /** Export format (default 1). 2 is the flat-fields layout; see {@link ExportFormat}. A whole-vault export only. */
+  /** Export format (default 3, schema 34). 1 is the 0.9.0 layout, 2 the flat-fields one; see {@link ExportFormat}. A whole-vault export only. */
   format?: ExportFormat;
 }
 
@@ -1219,7 +1485,8 @@ export class FsExportSink implements ExportSink {
     mkdirSync(this.root, { recursive: true });
     const sidecar = join(this.root, SIDECAR_DIR);
     mkdirSync(sidecar, { recursive: true });
-    mkdirSync(join(sidecar, "schemas"), { recursive: true });
+    // Definition folders (`schemas/`, or `types/` and `tags/`) are made by their first write: which ones an export
+    // has depends on its format, and an empty one would only be noise in a mirror.
     // attachments dir only when assetsDir is wired (caller opted in).
     if (opts.assetsDir) {
       mkdirSync(join(sidecar, "attachments"), { recursive: true });
@@ -1331,6 +1598,13 @@ export class FsExportSink implements ExportSink {
   }
 }
 
+/** The keys a file's frontmatter (or a sidecar) holds about the note itself: `id`, `path`, `extension`… A format 2 or
+ *  3 file keeps them under `parachute:`, where a top-level `id` is a record field; a format 1 file at the top. */
+function ownKeysOf(fm: Record<string, unknown>): Record<string, unknown> {
+  const own = fm[V2_BLOCK_KEY];
+  return own && typeof own === "object" && !Array.isArray(own) && "id" in own ? (own as Record<string, unknown>) : fm;
+}
+
 /** The frontmatter `id` of a note file, reading only its head when the
  *  frontmatter closes there (the git mirror lists `_unpathed/` on every flush). */
 function frontmatterId(file: string): unknown {
@@ -1342,11 +1616,7 @@ function frontmatterId(file: string): unknown {
   } finally {
     closeSync(fd);
   }
-  // A format 2 file keeps the note's id under `parachute:`; a top-level `id` there is a record field.
-  const idOf = (fm: Record<string, unknown>): unknown => {
-    const own = fm[V2_BLOCK_KEY];
-    return own && typeof own === "object" && !Array.isArray(own) && "id" in own ? (own as Record<string, unknown>).id : fm.id;
-  };
+  const idOf = (fm: Record<string, unknown>): unknown => ownKeysOf(fm).id;
   const fromHead = idOf(parseFrontmatter(head.subarray(0, read).toString("utf-8")).frontmatter);
   if (fromHead !== undefined || read < head.length) return fromHead;
   return idOf(parseFrontmatter(readFileSync(file, "utf-8")).frontmatter);
@@ -1400,11 +1670,12 @@ function safeFileStem(raw: string): string {
  * note's file holds gets ` 2`, ` 3`… Every other note keeps the place format 1 gives it. Whole-vault: the claim is
  * made over every note, in `(created_at, id)` order, so two runs name a file the same.
  */
-async function planFormat2Layout(store: Store): Promise<Map<string, string>> {
+async function planFormat2Layout(store: Store, excludeNote?: (note: Note) => boolean): Promise<Map<string, string>> {
   const held = new Set<string>();
   // Only what the claim needs is kept, not the notes: a vault of records is mostly body-less.
   const moving: Array<{ id: string; type: string; createdAt: string; path?: string; ext: string }> = [];
   for await (const note of iterateAllNotes(store)) {
+    if (excludeNote?.(note)) continue;
     const ext = note.extension ?? "md";
     if (supportsInlineFrontmatter(ext) && note.content.trim() === "" && (note.types?.[0] ?? "") !== "") {
       moving.push({ id: note.id, type: [...note.types!].sort()[0]!, createdAt: note.createdAt, path: note.path, ext });
@@ -1442,6 +1713,8 @@ export interface ExportEngineOptions {
   exportedAt?: string;
   failOnCaseCollision?: boolean;
   format?: ExportFormat;
+  /** Optional note exclusion predicate (T-641 K2: hide withheld skills from export). */
+  excludeNote?: (note: Note) => boolean;
 }
 
 /**
@@ -1456,22 +1729,28 @@ export async function exportVault(
   sink: ExportSink,
   opts: ExportEngineOptions = {},
 ): Promise<ExportStats> {
-  const format: ExportFormat = opts.format ?? 1;
-  if (format !== 1 && format !== 2) {
-    throw new Error(`export format ${String(format)} is not one this program writes (1 or 2)`);
+  const format: ExportFormat = opts.format ?? EXPORT_FORMAT_VERSION;
+  if (format !== 1 && format !== 2 && format !== 3 && format !== 4) {
+    throw new Error(`export format ${String(format)} is not one this program writes (1, 2, 3 or 4)`);
   }
   if (format === 2 && opts.since) {
     throw new Error("export format 2 is a whole vault export: a moved record's old file would stay behind, so --since is not offered");
   }
-  const layout = format === 2 ? await planFormat2Layout(store) : new Map<string, string>();
+  const excludeNote = opts.excludeNote;
+  const layout = format === 2 ? await planFormat2Layout(store, excludeNote) : new Map<string, string>();
 
   // 1. vault.yaml — vault meta + export format version. Trailing
   // export-time timestamp is the one place where re-exports legitimately
   // produce different bytes; callers wanting byte-equiv re-export pass
   // `exportedAt` explicitly (tests do).
+  // The vault's id goes out with an export of a vault that has had records, live or deleted (made then, if it has none
+  // yet), the same test an import's "fresh" uses. A never-used vault's export makes none, so a restore into that vault
+  // later still takes its backup's id.
+  const exportId = format < 4 ? null : vaultHasBeenUsed(store.db) ? vaultId(store.db) : storedVaultId(store.db);
   const vaultMeta: PortableVaultMeta = {
     export_format_version: format,
     exported_at: opts.exportedAt ?? new Date().toISOString(),
+    ...(exportId ? { vault_id: exportId } : {}),
     ...(opts.vaultName ? { name: opts.vaultName } : {}),
     ...(opts.vaultDescription ? { description: opts.vaultDescription } : {}),
   };
@@ -1492,36 +1771,68 @@ export async function exportVault(
     );
   }
 
-  // 2. Per-tag schemas. Only tags carrying at least one schema-shaped
-  // field (description, fields, relationships, parent_names) get a file;
-  // tags that are just-a-name don't pollute the sidecar. Schemas are
-  // structural too — a dropped schema sidecar silently loses a tag's
-  // definition from the backup — so a write failure here also fails loudly
-  // (and never increments `schemasWritten` on a failed write).
+  // 2. Definitions: types, and plain tags that carry a description. Definitions are structural — a dropped sidecar
+  // silently loses a type's or tag's definition from the backup — so a write failure here fails loudly (and never
+  // increments `schemasWritten` on a failed write).
+  //   - Format 3 (Schema 34 §2.7): a user type goes to `.parachute/types/<name>.yaml` (every one, fields or not: the
+  //     folder says it is a type), a plain tag with a description to `.parachute/tags/<name>.yaml`.
+  //   - Formats 1 and 2: both go to `.parachute/schemas/<name>.yaml` as they always did; a type with no fields or
+  //     parents says `kind: type`, or a format 1/2 reader would take it for a plain tag.
+  //   - A built-in type's definition is the engine's and is never exported. Only the fields a person added to one
+  //     are (`types.fields` of a built-in row holds only those), under the folder its format uses.
   const tagRecords = await store.listTagRecords();
   const recordedTypes = await store.recordedTypeNames();
   let schemasWritten = 0;
+  const builtinUserFields = new Map<string, Record<string, unknown>>();
+  for (const row of store.db.prepare("SELECT name, fields FROM types WHERE origin = 'builtin'").all() as Array<{ name: string; fields: string | null }>) {
+    try {
+      const parsed = JSON.parse(row.fields ?? "{}") as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+        builtinUserFields.set(row.name, parsed as Record<string, unknown>);
+      }
+    } catch {
+      // A corrupt fields column holds nothing a person can get back; doctor reports it.
+    }
+  }
+  const writeDefinition = (dir: "schemas" | "types" | "tags", name: string, doc: Record<string, unknown>): void => {
+    const relPath = join(SIDECAR_DIR, dir, sanitizeTagFilename(name) + ".yaml");
+    const write = sink.writeText(relPath, emitYamlDoc(doc));
+    if (!write.ok) {
+      const what = dir === "schemas" ? "schema" : dir === "types" ? "type" : "tag";
+      throw new Error(
+        `export aborted: failed to write ${what} sidecar "${relPath}" for "${name}": ${write.reason}. ` +
+        `Definitions are structural — a partial export would silently drop one — so this fails loudly.`,
+      );
+    }
+    schemasWritten++;
+  };
+  const definitions: Array<{ name: string; dir: "schemas" | "types" | "tags"; doc: Record<string, unknown> }> = [];
   for (const tag of tagRecords) {
-    if (!writesSchemaSidecar(tag, recordedTypes)) continue;
-    const filename = sanitizeTagFilename(tag.tag) + ".yaml";
+    if (isBuiltinType(tag.tag) || tag.origin === "builtin") {
+      const added = builtinUserFields.get(tag.tag);
+      if (added) definitions.push({ name: tag.tag, dir: format >= 3 ? "types" : "schemas", doc: { name: tag.tag, fields: added } });
+      continue;
+    }
+    if (format < 3 && !writesSchemaSidecar(tag, recordedTypes)) continue;
     const doc: Record<string, unknown> = { name: tag.tag };
     if (tag.description !== undefined) doc.description = tag.description;
     if (tag.fields !== undefined) doc.fields = tag.fields;
     if (tag.relationships !== undefined) doc.relationships = tag.relationships;
-    if (tag.parent_names !== undefined && tag.parent_names.length > 0) {
-      doc.parent_names = tag.parent_names;
+    if (tag.parent_names !== undefined && tag.parent_names.length > 0) doc.parent_names = tag.parent_names;
+    if (format >= 3) {
+      if (tag.hidden === true) doc.hidden = true;
+    } else if (isBareType(tag, recordedTypes)) {
+      doc.kind = "type";
     }
-    if (isBareType(tag, recordedTypes)) doc.kind = "type";
-    const schemaPath = join(SIDECAR_DIR, "schemas", filename);
-    const schemaWrite = sink.writeText(schemaPath, emitYamlDoc(doc));
-    if (!schemaWrite.ok) {
-      throw new Error(
-        `export aborted: failed to write schema sidecar "${schemaPath}" for tag "${tag.tag}": ${schemaWrite.reason}. ` +
-        `Tag schemas are structural — a partial export would silently drop a schema definition — so this fails loudly.`,
-      );
-    }
-    schemasWritten++;
+    definitions.push({ name: tag.tag, dir: format >= 3 ? "types" : "schemas", doc });
   }
+  for (const plain of listPlainTags(store.db)) {
+    if (!plain.description) continue;
+    definitions.push({ name: plain.name, dir: format >= 3 ? "tags" : "schemas", doc: { name: plain.name, description: plain.description } });
+  }
+  // One name, one space, so names never collide; sorted so the write order (and any failure) is the same each run.
+  definitions.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const { name, dir, doc } of definitions) writeDefinition(dir, name, doc);
 
   // 3. Per-note files — streamed in `EXPORT_BATCH_SIZE` batches (no
   // full-corpus load). If `since` is set, filter by updated_at >= since
@@ -1560,7 +1871,8 @@ export async function exportVault(
   if (opts.failOnCaseCollision && !caseSensitive) {
     const groups = new Map<string, Array<{ note_id: string; path: string; extension: string }>>();
     for await (const note of iterateAllNotes(store)) {
-      const portable = await noteToPortable(note, store);
+      if (excludeNote?.(note)) continue;
+      const portable = await noteToPortable(note, store, excludeNote);
       if (!portable.path || layout.has(portable.id)) continue; // UnpathedNames never folds two pathless notes into one name
       const ext = portable.extension ?? "md";
       const key = `${portable.path.toLowerCase()}|${ext.toLowerCase()}`;
@@ -1580,17 +1892,24 @@ export async function exportVault(
 
   // Pathless markdown notes are named after their title (T-318 #16). The
   // reserved names are every pathed note under `_unpathed/` (not
-  // since-filtered: an unchanged one still owns its file).
-  const reservedUnpathed = (await store.queryNotes({ pathPrefix: `${UNPATHED_DIR}/`, limit: 1_000_000 }))
-    .map((n) => ({ relPath: `${n.path}.${n.extension ?? "md"}`, id: n.id }));
+  // since-filtered: an unchanged one still owns its file). Paged so a huge
+  // `_unpathed/` folder never materializes at once (T-700 K-5).
+  const reservedUnpathed: { relPath: string; id: string }[] = [];
+  for await (const batch of walkNotesPaged(store, { pathPrefix: `${UNPATHED_DIR}/` }, undefined, EXPORT_BATCH_SIZE)) {
+    for (const n of batch) {
+      if (excludeNote?.(n)) continue;
+      reservedUnpathed.push({ relPath: `${n.path}.${n.extension ?? "md"}`, id: n.id });
+    }
+  }
   const unpathedNames = new UnpathedNames(sink.listNoteFiles?.(UNPATHED_DIR) ?? [], reservedUnpathed);
 
   // One note's files. Called for each note the walk exports, then for a
   // note displaced by a pathed note's file (below).
   const exportedIds = new Set<string>();
   const exportNote = async (note: Note): Promise<void> => {
+    if (excludeNote?.(note)) return;
     exportedIds.add(note.id);
-    const portable = await noteToPortable(note, store);
+    const portable = await noteToPortable(note, store, excludeNote);
     let relPath = layout.get(portable.id) ?? (!portable.path && supportsInlineFrontmatter(portable.extension ?? "md")
       ? unpathedNames.claim(portable)
       : portableExportFilePath(portable));
@@ -1696,6 +2015,7 @@ export async function exportVault(
   };
 
   for await (const note of iterateAllNotes(store)) {
+    if (excludeNote?.(note)) continue;
     if (since && !shouldIncludeForSince(note, since)) continue;
     await exportNote(note);
   }
@@ -1705,7 +2025,7 @@ export async function exportVault(
   for (const id of unpathedNames.displaced) {
     if (exportedIds.has(id)) continue;
     const note = await store.getNote(id);
-    if (note) await exportNote(note);
+    if (note && !excludeNote?.(note)) await exportNote(note);
   }
   if (skipped.length > 0) {
     // Surface to the caller without aborting — partial export is more useful
@@ -1821,8 +2141,12 @@ export interface PruneOrphansOptions {
   outDir: string;
   /** Note IDs that should be kept (everything else under the export gets removed). */
   validNoteIds: Set<string>;
-  /** Tag names that should be kept (other schema sidecars under `.parachute/schemas/` get removed). */
+  /** Type (and, for a format 1/2 export, tag) names to keep: other definition sidecars under `.parachute/schemas/`
+   *  and `.parachute/types/` get removed. */
   validTagNames: Set<string>;
+  /** Plain tag names to keep under `.parachute/tags/` (format 3) and `.parachute/schemas/`. When absent, `tags/` is
+   *  left alone. */
+  validPlainTagNames?: Set<string>;
   /** Attachment IDs that should be kept (other dirs under `.parachute/attachments/` get removed). */
   validAttachmentIds: Set<string>;
   /**
@@ -1850,9 +2174,10 @@ export interface PruneOrphansOptions {
  *      An orphaned sidecar (no matching content file) is also removed,
  *      and an orphaned content file (no matching sidecar) without a
  *      parseable frontmatter is left as unparseable.
- *   3. Walk `.parachute/schemas/`. Each file is `<tag>.yaml` (after
+ *   3. Walk `.parachute/schemas/` and `.parachute/types/` (and `.parachute/tags/`
+ *      when `validPlainTagNames` is given). Each file is `<name>.yaml` (after
  *      filename sanitization). Parse the `name:` field; compare against
- *      `validTagNames`. Mismatch → remove.
+ *      the keep-set. Mismatch → remove.
  *   4. Walk `.parachute/attachments/`. Each subdir name IS the
  *      attachment id (per `exportVaultToDir`'s layout). Compare against
  *      `validAttachmentIds`. Mismatch → recursive remove.
@@ -1946,10 +2271,10 @@ export function pruneOrphans(opts: PruneOrphansOptions): PruneOrphansStats {
         sidecarFilesById.set(id, full);
         try {
           const text = readFileSync(full, "utf-8");
-          const { frontmatter } = parseFrontmatter(`---\n${text}---\n`);
+          const own = ownKeysOf(parseFrontmatter(`---\n${text}---\n`).frontmatter);
           sidecarById.set(id, {
-            path: typeof frontmatter.path === "string" ? (frontmatter.path as string) : null,
-            extension: typeof frontmatter.extension === "string" ? (frontmatter.extension as string) : null,
+            path: typeof own.path === "string" ? (own.path as string) : null,
+            extension: typeof own.extension === "string" ? (own.extension as string) : null,
           });
         } catch (err) {
           stats.unparseable_files.push({
@@ -1978,8 +2303,8 @@ export function pruneOrphans(opts: PruneOrphansOptions): PruneOrphansStats {
       // Parse frontmatter, read id.
       try {
         const raw = readFileSync(filepath, "utf-8");
-        const { frontmatter } = parseFrontmatter(raw);
-        const id = typeof frontmatter.id === "string" ? (frontmatter.id as string) : null;
+        const own = ownKeysOf(parseFrontmatter(raw).frontmatter);
+        const id = typeof own.id === "string" ? (own.id as string) : null;
         if (!id) {
           stats.unparseable_files.push({
             path: filepath,
@@ -2056,28 +2381,29 @@ export function pruneOrphans(opts: PruneOrphansOptions): PruneOrphansStats {
     });
   }
 
-  // ---- 3. Schema sidecars ----
-  if (existsSync(schemasRoot)) {
+  // ---- 3. Definition sidecars ----
+  // `schemas/` (formats 1 and 2) and `types/` (format 3) are kept by `validTagNames`; `tags/` (format 3) by
+  // `validPlainTagNames`, and left alone when the caller passes none (no destructive guesses).
+  const definitionDirs: Array<{ root: string; keep: ReadonlySet<string> }> = [
+    {
+      root: schemasRoot,
+      keep: opts.validPlainTagNames ? new Set([...opts.validTagNames, ...opts.validPlainTagNames]) : opts.validTagNames,
+    },
+    { root: join(sidecarRoot, "types"), keep: opts.validTagNames },
+    ...(opts.validPlainTagNames ? [{ root: join(sidecarRoot, "tags"), keep: opts.validPlainTagNames }] : []),
+  ];
+  for (const { root, keep } of definitionDirs) {
+    if (!existsSync(root)) continue;
     try {
-      for (const entry of readdirSync(schemasRoot)) {
+      for (const entry of readdirSync(root)) {
         if (!entry.endsWith(".yaml")) continue;
-        const full = join(schemasRoot, entry);
+        const full = join(root, entry);
         try {
           const text = readFileSync(full, "utf-8");
           const { frontmatter } = parseFrontmatter(`---\n${text}---\n`);
-          const name = typeof frontmatter.name === "string" ? (frontmatter.name as string) : null;
-          if (!name) {
-            // Fall back to filename — sanitizeTagFilename replaces `/`
-            // with `__`, so reverse for the lookup.
-            const fromFilename = entry.slice(0, -5).replace(/__/g, "/");
-            if (!opts.validTagNames.has(fromFilename)) {
-              safeRm(full, () => {
-                stats.schemas_removed++;
-              });
-            }
-            continue;
-          }
-          if (!opts.validTagNames.has(name)) {
+          // No `name:`: fall back to the filename (sanitizeTagFilename turns `/` into `__`).
+          const name = typeof frontmatter.name === "string" ? (frontmatter.name as string) : entry.slice(0, -5).replace(/__/g, "/");
+          if (!keep.has(name)) {
             safeRm(full, () => {
               stats.schemas_removed++;
             });
@@ -2091,7 +2417,7 @@ export function pruneOrphans(opts: PruneOrphansOptions): PruneOrphansStats {
       }
     } catch (err) {
       stats.unparseable_files.push({
-        path: schemasRoot,
+        path: root,
         reason: `schemas walk failed: ${(err as Error).message ?? err}`,
       });
     }
@@ -2347,6 +2673,15 @@ export interface ImportOptions {
    * count "would-create" / "would-update" so the operator can audit.
    */
   dryRun?: boolean;
+  /**
+   * Shell records (`parachute/settings`, `parachute/applet-settings`, `parachute/pointer`, `parachute/receipt`) on a
+   * merge into a vault that already has records (T-700 F5): each one is imported unless the vault has its own (the
+   * same record, or a singleton or unique value it already holds), which is kept, and the import's copy reported in
+   * `skipped_builtins`. `includeShell: true` imports every one over the vault's own, as a blow-away does. Into an
+   * empty vault every shell record is imported. Held records (`parachute/held`) are always imported. Carried Allows
+   * (`parachute/allowed`) are ALWAYS skipped on every import.
+   */
+  includeShell?: boolean;
 }
 
 export interface ImportStats {
@@ -2407,6 +2742,13 @@ export interface ImportStats {
    * (queries fall back to full scans). See the import re-declare fix.
    */
   indexes_declared: number;
+  /** Schema 34 (§2.7): imported built-in records that failed validation/pin/uniqueness and were kept whole as `parachute/held`. */
+  held_records?: Array<{ id: string; path?: string; was: string[]; why: string }>;
+  /**
+   * Built-in records not imported, each with why (§2.7, T-700 F5): carried Allows always; on a merge into a vault that
+   * has records, a shell record the vault already has its own of. `kind` is the built-in type.
+   */
+  skipped_builtins?: Array<{ id: string; path?: string; kind: string; types: string[]; reason: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2424,6 +2766,10 @@ export interface ImportStats {
 export interface ImportSource {
   /** `*.yaml` schema docs under `.parachute/schemas/` (name + raw text). */
   readSchemaFiles(): Array<{ name: string; text: string }>;
+  /** Format 3: `*.yaml` type definitions under `.parachute/types/` (name + raw text). */
+  readTypeFiles?(): Array<{ name: string; text: string }>;
+  /** Format 3: `*.yaml` plain tag descriptions under `.parachute/tags/` (name + raw text). */
+  readTagFiles?(): Array<{ name: string; text: string }>;
   /** Each `*.yaml` sidecar under `.parachute/notes-meta/` (file name + raw text); the name is for warnings. */
   readNotesMetaFiles(): Array<{ name: string; text: string }>;
   /** Content files as export-root-relative POSIX paths (sorted, dot-dirs
@@ -2510,6 +2856,14 @@ export class FsImportSource implements ImportSource {
     return this.readSidecarYamls(join(this.sidecar, "schemas"));
   }
 
+  readTypeFiles(): Array<{ name: string; text: string }> {
+    return this.readSidecarYamls(join(this.sidecar, "types"));
+  }
+
+  readTagFiles(): Array<{ name: string; text: string }> {
+    return this.readSidecarYamls(join(this.sidecar, "tags"));
+  }
+
   readNotesMetaFiles(): Array<{ name: string; text: string }> {
     return this.readSidecarYamls(join(this.sidecar, NOTES_META_DIR)).filter((f) => !f.name.startsWith("."));
   }
@@ -2557,6 +2911,9 @@ export class FsImportSource implements ImportSource {
 export interface ImportEngineOptions {
   blowAway?: boolean;
   dryRun?: boolean;
+  /** Import shell records over the vault's own on a merge (default false: a merge into a vault with records keeps the
+   *  vault's own and reports the import's; T-700 F5). Always true on blowAway. */
+  includeShell?: boolean;
   /**
    * Awaited while the import replays: after each wipe batch, every
    * {@link IMPORT_CHECKPOINT_NOTES} notes and attachments, every
@@ -2617,6 +2974,8 @@ export async function importVault(
     skipped_duplicate_ids: [],
     notes_wiped: 0,
     indexes_declared: 0,
+    held_records: [],
+    skipped_builtins: [],
   };
 
   // Blow-away is all-or-nothing (vault#589 / FIX 1). A blow-away import wipes
@@ -2641,11 +3000,18 @@ export async function importVault(
   // see ImportEngineOptions.checkpoint). Its import runs unwrapped, as it always
   // did in effect: before the DO backend gave transactionAsync a real
   // transaction (audit L2-05) this wrapper was a no-op there.
+  // T-684: the wipe keeps the files of the attachments it deletes, since the import restores rows to the same
+  // paths. Once it is done, the files it didn't restore go, as a delete's would.
+  const wipedPaths = opts.blowAway && !opts.dryRun
+    ? (store.db.prepare("SELECT DISTINCT path FROM attachments").all() as { path: string }[]).map((r) => r.path)
+    : [];
   if (opts.blowAway && !opts.dryRun && !opts.checkpoint) {
     await transactionAsync(store.db, () => importVaultReplay(store, source, opts, stats));
   } else {
     await importVaultReplay(store, source, opts, stats);
   }
+  // After the commit, should a caller ever run the import inside a transaction of its own.
+  if (wipedPaths.length > 0) afterCommit(store.db, () => store.releaseUnreferencedAttachmentFiles?.(wipedPaths));
 
   return stats;
 }
@@ -2667,56 +3033,101 @@ async function importVaultReplay(
   // snapshot the old exporter wrote restores its metadata exactly.
   const reading = exportScalarReading(source);
   const format = exportFormatOf(source);
-  // Notes of a format 2 export are read for numbers in exponent form too; its schema files stay as written.
-  const noteReading: ScalarReading = format === 2 ? "export-2" : reading;
-  // 1. Optional wipe. Notes are deleted via the public Store API so hooks
-  // fire (callers depend on `attachment.deleted` hooks for assets-dir
-  // cleanup; we don't bypass that on blow-away). Deleted in bounded batches
-  // — always take the first N remaining rows, so deletion never has to
-  // materialize the whole corpus (the pre-seam `limit: 1_000_000` load).
+  // Notes of format 2 and format 3 exports use full YAML 1.2 scalar reading and verbatim bodies.
+  const noteReading: ScalarReading = format >= 2 ? "export-2" : reading;
+  const belowDoorStanding: BuiltinWriteStanding = {
+    admin: true,
+    scoped: false,
+    member: false,
+    shell: true,
+    requireShellClaim: false,
+    actor: null,
+    via: "import",
+  };
+  // A restore into a fresh vault takes the export's id back (step 4b); a blow-away import over a vault in use keeps
+  // its own, so another vault's scopes don't come along. Fresh: no records, live or deleted (no history), and no id
+  // of its own (only an export of a vault that has had records makes one, so a vault whose id has gone out never takes another).
+  const freshVault = !vaultHasBeenUsed(store.db) && storedVaultId(store.db) === null;
+  // T-700 F5: a merge into a vault that has records keeps the vault's own shell records (settings and the like) where
+  // the import carries one too; into a vault with none, nothing clashes and every one is imported.
+  const keepOwnShell = !opts.blowAway && !opts.includeShell && store.db.prepare("SELECT 1 FROM notes LIMIT 1").get() != null;
   if (opts.blowAway && !opts.dryRun) {
     for (;;) {
-      const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE });
+      const batch = await store.queryNotes({ sort: "asc", limit: EXPORT_BATCH_SIZE, includeHidden: true });
       if (batch.length === 0) break;
       for (const note of batch) {
-        await store.deleteNote(note.id, { captureHistory: false });
+        await store.deleteNote(note.id, { captureHistory: false, keepAttachmentFiles: true, skillAuthority: "owner-below-door", standing: belowDoorStanding });
         stats.notes_wiped++;
       }
-      // A retry into a half-imported vault wipes thousands of notes: chunk it too.
       if (opts.checkpoint) await opts.checkpoint();
     }
-    // Clear tag rows too — `deleteNote` clears note_tags via FK cascade but
-    // leaves the `tags` table rows in place (orphaned schemas). `cascade:
-    // true` is REQUIRED here (vault#552): a blow-away is a full wipe, and
-    // `listTagRecords` returns rows `ORDER BY name`, so a namespace parent
-    // (`task`) sorts before its child (`task/work`) and is visited while the
-    // child's `parent_names` still references it — without `cascade`,
-    // `deleteTag` would RETURN `{error: "tag_referenced_as_parent"}` (it no
-    // longer throws) and silently leave the parent's row behind, defeating
-    // the "clean slate." Since we're deleting every tag anyway, cascading the
-    // parent_names strip is exactly right.
+    // Clear type rows too: `deleteNote` clears memberships but leaves the definitions. `cascade: true` is REQUIRED
+    // (vault#552): rows come back in name order, so a parent (`task`) is visited while its child (`task/work`) still
+    // names it, and without `cascade` deleteTag returns `tag_referenced_as_parent` and leaves the parent behind.
     const tagRecords = await store.listTagRecords();
     for (const tag of tagRecords) {
+      if (isBuiltinType(tag.tag) || tag.origin === "builtin") {
+        // Built-in rows stay; clear any user-added fields on a clean slate.
+        store.db.prepare("UPDATE types SET fields = '{}' WHERE name = ? AND origin = 'builtin'").run(tag.tag);
+        continue;
+      }
       await store.deleteTag(tag.tag, { cascade: true });
     }
-    // Indexed fields whose declarer was already gone (the gitcoin defect)
-    // survive deleteTag; on a clean slate they'd count against the
-    // indexed-field limit and cost the export's own fields their index.
+    for (const plain of listPlainTags(store.db)) {
+      await store.deletePlainTag(plain.name);
+    }
+    // Indexed fields whose declarer was already gone (the gitcoin defect) survive deleteTag; on a clean slate they'd
+    // count against the indexed-field limit and cost the export's own fields their index.
     pruneOrphanedIndexedFields(store.db, { dryRun: false });
   }
 
-  // 2. Tag schemas — restore before notes so any tag a note carries can
-  // validate against its schema on insert.
-  for (const { name, text } of source.readSchemaFiles()) {
-    // Reuse the frontmatter parser by wrapping the doc in `---`s. The schema
-    // file is a YAML doc (no `---` markers); pad with them so
-    // `parseFrontmatter` can chew on it via the same code path.
-    const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
-    const { frontmatter } = parseFrontmatter(wrapped, reading, importKeyWarning(`schema ${name}`));
-    const tagName = typeof frontmatter.name === "string" ? frontmatter.name : null;
+  // 2. Type definitions (`.parachute/types/*.yaml` for Format 3, `.parachute/schemas/*.yaml` for Formats 1 & 2)
+  //    and plain tag descriptions (`.parachute/tags/*.yaml` for Format 3).
+  const schemaEntries = [
+    ...(source.readTypeFiles?.() ?? []).map((f) => ({ ...f, fromTypesDir: true })),
+    ...source.readSchemaFiles().map((f) => ({ ...f, fromTypesDir: false })),
+  ].map((entry) => {
+    const wrapped = `---\n${entry.text}${entry.text.endsWith("\n") ? "" : "\n"}---\n`;
+    const { frontmatter } = parseFrontmatter(wrapped, reading, importKeyWarning(`${entry.fromTypesDir ? "type" : "schema"} ${entry.name}`));
+    return { ...entry, frontmatter };
+  });
+  // T-700 F5: a format 1/2 export comes from before schema 34, where a skill was a record of the user type `skill`
+  // (or of a type under it). The in-place upgrade (migrateToV34) makes those `parachute/skill`; an import of such an
+  // export does the same, or a Cloud vault's skills would land on a box as plain records. Lower-cased, as there.
+  const skillSubtypes = format <= 2 ? legacySkillSubtypes(schemaEntries.map((e) => e.frontmatter)) : new Set<string>();
+  for (const { fromTypesDir, frontmatter: rawFrontmatter } of schemaEntries) {
+    let frontmatter = rawFrontmatter;
+    // a built-in renamed since the export (T-734) takes its added fields to the new name
+    const tagName = typeof frontmatter.name === "string" ? renamedBuiltin(frontmatter.name) : null;
     if (!tagName) continue;
+    // Legacy format 1/2 platform names (`parachute-*`) are already registered as `parachute/*` built-ins.
+    if (!fromTypesDir && isLegacyParachuteName(tagName)) continue;
+    if (format <= 2 && !fromTypesDir) {
+      // The legacy `skill` type is `parachute/skill` now; a type under it keeps its own name and loses `skill` as a
+      // parent (built-ins have no subtypes), as migrateToV34 does.
+      if (tagName.toLowerCase() === "skill") continue;
+      if (skillSubtypes.has(tagName.toLowerCase()) && Array.isArray(frontmatter.parent_names)) {
+        // It named a parent, so it was a type; it stays one without `skill`.
+        frontmatter = { ...frontmatter, kind: "type", parent_names: (frontmatter.parent_names as unknown[]).filter((p) => typeof p !== "string" || p.toLowerCase() !== "skill") };
+      }
+    }
     if (opts.dryRun) {
       stats.schemas_restored++;
+      continue;
+    }
+    if (isBuiltinType(tagName)) {
+      // Built-ins only import user-added fields; their own definition is owned by the engine (§2.7).
+      const addedFields = frontmatter.fields && typeof frontmatter.fields === "object" && !Array.isArray(frontmatter.fields)
+        ? (frontmatter.fields as Record<string, any>)
+        : null;
+      if (addedFields && Object.keys(addedFields).length > 0) {
+        try {
+          await store.upsertTagRecord(tagName, { fields: addedFields });
+          stats.schemas_restored++;
+        } catch (err) {
+          if (!(err instanceof BuiltinTypeLockedError)) throw err;
+        }
+      }
       continue;
     }
     const parentNames = (frontmatter.parent_names as string[] | null | undefined) ?? null;
@@ -2725,7 +3136,10 @@ async function importVaultReplay(
       fields: (frontmatter.fields as Record<string, unknown> | null | undefined) as any ?? null,
       relationships: (frontmatter.relationships as Record<string, unknown> | null | undefined) as any ?? null,
       parent_names: parentNames,
-      ...(frontmatter.kind === "type" ? { kind: "type" as const } : {}),
+      // Everything under `.parachute/types/` is a type, fields or not (format 3). A format 1/2 schema file says so
+      // with `kind: type`, or by declaring fields or parents.
+      ...(fromTypesDir || frontmatter.kind === "type" ? { kind: "type" as const } : {}),
+      ...(frontmatter.hidden === true ? { hidden: true } : {}),
     };
     // Retries until the schema lands. Each retry drops one thing, so it ends.
     let attempt: typeof patch = patch;
@@ -2734,31 +3148,23 @@ async function importVaultReplay(
         await store.upsertTagRecord(tagName, attempt);
         break;
       } catch (err) {
-        // vault#552: the write-time cycle guard rejects a `parent_names` that
-        // would close a hierarchy cycle. An OLD export carrying a mutual-cycle
-        // fixture (accepted before the guard shipped) must still import —
-        // dropping the offending `parent_names` and warning, not aborting the
-        // whole import mid-flight (import isn't atomic; on a blow-away replace
-        // the vault was already wiped in step 1, so an uncaught throw here
-        // would leave it EMPTY). Retry WITHOUT parent_names so the tag's
-        // description/fields/relationships still land; record a skip warning
-        // mirroring the skipped_links/skipped_attachments/skipped_sidecars
-        // precedent. Any OTHER error still propagates.
+        if (err instanceof BuiltinTypeLockedError) break;
+        // vault#552: the write-time cycle guard rejects a `parent_names` that would close a hierarchy cycle. An old
+        // export carrying one (accepted before the guard shipped) must still import: drop the offending
+        // `parent_names` and warn, never abort mid-flight (on a blow-away the vault is already wiped, so a throw here
+        // would leave it empty). The record named parents, so it was a type: it stays one without them.
         if (err instanceof ParentCycleError && attempt.parent_names !== null) {
           stats.skipped_schema_parents.push({
             tag: tagName,
             parent_names: parentNames ?? [],
             reason: `parent_names would create a hierarchy cycle (${err.cycle.join(" → ")}); dropped on import`,
           });
-          attempt = { ...attempt, parent_names: null };
+          attempt = { ...attempt, parent_names: null, kind: "type" as const };
           continue;
         }
-        // 0.9.2 ceiling: an export from a vault over INDEXED_FIELD_LIMIT
-        // still imports whole. The field and its values land; only its index
-        // is left off (it stays filterable, by a scan). Same reason as above:
-        // a throw here could leave a wiped vault empty.
-        // The refusal names every new field the write asked for and how many
-        // the vault holds, so one retry keeps what fits and turns off the rest.
+        // 0.9.2 ceiling: an export from a vault over INDEXED_FIELD_LIMIT still imports whole. The field and its values
+        // land; only its index is left off. The refusal names every new field the write asked for and how many the
+        // vault holds, so one retry keeps what fits and turns off the rest.
         if (err instanceof IndexedFieldLimitError && attempt.fields) {
           const room = Math.max(0, err.limit - err.got);
           const over = err.fields.slice(room);
@@ -2779,6 +3185,35 @@ async function importVaultReplay(
       }
     }
     stats.schemas_restored++;
+  }
+
+  // A parent is a type. A format 1/2 export can name a parent whose own schema file only describes it (a plain tag
+  // on import) or that has no file at all; make each one a type, so the hierarchy reads as it did.
+  if (!opts.dryRun) {
+    const records = await store.listTagRecords();
+    const typeNames = new Set(records.map((t) => t.tag));
+    for (const record of records) {
+      for (const parent of record.parent_names ?? []) {
+        if (typeNames.has(parent) || isBuiltinType(parent)) continue;
+        await store.upsertTagRecord(parent, { kind: "type" });
+        typeNames.add(parent);
+      }
+    }
+  }
+
+  for (const { name, text } of source.readTagFiles?.() ?? []) {
+    const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
+    const { frontmatter } = parseFrontmatter(wrapped, reading, importKeyWarning(`tag ${name}`));
+    const tagName = typeof frontmatter.name === "string" ? frontmatter.name : null;
+    if (!tagName || isBuiltinType(tagName)) continue;
+    if (opts.dryRun) continue;
+    try {
+      upsertPlainTag(store.db, tagName, {
+        description: (frontmatter.description as string | null | undefined) ?? null,
+      });
+    } catch {
+      // If a user type already owns this name, skip plain tag upsert.
+    }
   }
 
   // 3. Notes. Walk every content file (dot-dirs already excluded by the
@@ -2803,8 +3238,12 @@ async function importVaultReplay(
     // The sidecar is a bare YAML doc (no `---`); wrap to reuse the shared
     // frontmatter parser.
     const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
-    const parsedSidecar = parseFrontmatter(wrapped, noteReading, importKeyWarning(`${NOTES_META_DIR}/${name}`), { verbatimBody: format === 2 });
-    const frontmatter = format === 2 ? decodeFrontmatterV2(parsedSidecar.frontmatter) : parsedSidecar.frontmatter;
+    const parsedSidecar = parseFrontmatter(wrapped, noteReading, importKeyWarning(`${NOTES_META_DIR}/${name}`), { verbatimBody: format >= 2 });
+    const frontmatter = format >= 3
+      ? decodeFrontmatterV3(parsedSidecar.frontmatter)
+      : format === 2
+        ? decodeFrontmatterV2(parsedSidecar.frontmatter)
+        : parsedSidecar.frontmatter;
     const sidecarId = typeof frontmatter.id === "string" ? frontmatter.id : null;
     const sidecarPath = typeof frontmatter.path === "string" ? frontmatter.path : null;
     const sidecarExt = typeof frontmatter.extension === "string" ? frontmatter.extension : null;
@@ -2824,6 +3263,15 @@ async function importVaultReplay(
   // Track per-import (id → portable) so we can replay typed links after all
   // notes exist.
   const seenNotes = new Map<string, PortableNote>();
+  // T-700 F5: the normalized path and extension of each record this import has taken in, so a shell record at a path
+  // another record of the export took is found before the write (a dry run lists it too). Exact case, as the store's
+  // unique index: an export of a vault that holds case-twins brings both back. (Against the vault's own records the
+  // shell check folds case, so a shell record never adds a case-twin of a path the vault had.)
+  const importPaths = new Map<string, string>();
+  const importPathKey = (p: string | undefined, ext: string): string | null => {
+    const norm = normalizePath(p);
+    return norm ? `${norm}\u0000${ext}` : null;
+  };
   const fileOfId = new Map<string, string>();
   let sinceCheckpoint = 0;
   for (const relPath of source.listContentFiles()) {
@@ -2843,9 +3291,13 @@ async function importVaultReplay(
     let content: string;
     if (supportsInlineFrontmatter(fileExt)) {
       const raw = source.readContentFile(relPath);
-      // Format 2 keeps the body's bytes as written (CRLF included); format 1 has always read it line by line.
-      const parsed = parseFrontmatter(raw, noteReading, importKeyWarning(`"${relPath}"`), { verbatimBody: format === 2 });
-      frontmatter = format === 2 ? decodeFrontmatterV2(parsed.frontmatter) : parsed.frontmatter;
+      // Formats 2 and 3 keep the body's bytes as written (CRLF included); format 1 has always read it line by line.
+      const parsed = parseFrontmatter(raw, noteReading, importKeyWarning(`"${relPath}"`), { verbatimBody: format >= 2 });
+      frontmatter = format >= 3
+        ? decodeFrontmatterV3(parsed.frontmatter)
+        : format === 2
+          ? decodeFrontmatterV2(parsed.frontmatter)
+          : parsed.frontmatter;
       content = parsed.content;
     } else {
       // Resolve which sidecar this content file belongs to. Two sources of
@@ -2922,11 +3374,99 @@ async function importVaultReplay(
     const extension = typeof frontmatter.extension === "string"
       ? frontmatter.extension
       : fileExt || "md";
-    const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags.filter((t): t is string => typeof t === "string") : undefined;
-    const metadata = (frontmatter.metadata && typeof frontmatter.metadata === "object" && !Array.isArray(frontmatter.metadata))
+    const rawTypes = Array.isArray(frontmatter.types)
+      ? frontmatter.types.filter((t): t is string => typeof t === "string")
+      : undefined;
+    const rawTags = Array.isArray(frontmatter.tags)
+      ? frontmatter.tags.filter((t): t is string => typeof t === "string")
+      : undefined;
+    const rawMetadata = (frontmatter.metadata && typeof frontmatter.metadata === "object" && !Array.isArray(frontmatter.metadata))
       ? frontmatter.metadata as Record<string, unknown>
       : undefined;
+    // Schema 34 (§8.2): Format 1 and 2 imports reshape platform records into Schema 34 shape, as migrateToV34 does
+    // in place: legacy skills become `parachute/skill` and path-only applet settings `parachute/applet-settings`
+    // (T-700 F5).
+    let importedTypes: string[] = rawTypes ? [...rawTypes] : [];
+    let importedTags: string[] = rawTags ? [...rawTags] : [];
+    let importedMeta: Record<string, unknown> | undefined = rawMetadata ? { ...rawMetadata } : undefined;
+    if (format === 1 || format === 2) {
+      const reshaped = reshape({
+        path: path ?? null,
+        extension,
+        types: importedTypes,
+        tags: importedTags,
+        fields: importedMeta ?? {},
+      }, { migrateSkills: true, skillSubtypes, migrateAppletSettingsByPath: true });
+      importedTypes = reshaped.types;
+      importedTags = reshaped.tags;
+      importedMeta = Object.keys(reshaped.fields).length > 0 ? reshaped.fields : rawMetadata ? {} : undefined;
+    }
+    // T-734: an export from before a built-in's rename names the old type (`parachute/bundle` is `parachute/setup`).
+    importedTypes = [...new Set(importedTypes.map(renamedBuiltin))];
+
+    // Schema 34 (§2.7): Built-in import policy table:
+    // - Carried Allows (`parachute/allowed`): ALWAYS skipped (no write stamp in export).
+    // - Held records (`parachute/held`): always imported; they are a person's own data set aside.
+    // - Other shell records (`settings`, `applet-settings`, `pointer`, `receipt`; T-700 F5): imported, except on a
+    //   merge into a vault with records, which keeps its own where it has one (`keepOwnShell`, below) and reports the
+    //   import's copy. Before, a merge dropped every one, even into an empty vault, without a word.
+    // - Builder, open, admin, signed trust (`approval`, `keys`): kept.
+    const builtinDefs = builtinsIn([...importedTypes, ...importedTags]);
+    if (builtinDefs.some((d) => d.type === "parachute/allowed")) {
+      stats.skipped_builtins?.push({
+        id,
+        path,
+        kind: "parachute/allowed",
+        types: importedTypes,
+        reason: "carried Allows (parachute/allowed) are skipped on import because exports carry no hub write stamp",
+      });
+      continue;
+    }
+    const shellDef = builtinDefs.find((d) => d.cls === "shell" && d.type !== "parachute/held");
+
+    // Schema 34 (§2.7): Validate imported built-in records (and trust paths); any non-conforming or hand-edited
+    // built-in lands whole as `parachute/held` (never dropped, never aborts).
+    const holdRecord = (why: string) => {
+      const was = [...new Set([...importedTypes, ...importedTags])];
+      const wasStr = nonHeldBuiltins[0]?.type ?? was[0] ?? "unknown";
+      importedMeta = heldFields(importedMeta ?? {}, wasStr, why);
+      importedTypes = ["parachute/held"];
+      importedTags = [];
+      stats.held_records?.push({ id, path, was, why });
+    };
+    const pinnedPathType = pinnedTrustTypeForPath(path);
+    const nonHeldBuiltins = builtinDefs.filter((d) => d.type !== "parachute/held");
+    if (nonHeldBuiltins.length > 1) {
+      holdRecord(`record carried multiple built-in types: ${nonHeldBuiltins.map((d) => d.type).join(", ")}`);
+    } else if (nonHeldBuiltins.length === 1) {
+      const def = nonHeldBuiltins[0]!;
+      const fieldsObj = importedMeta ?? {};
+      if (def.pinned && !pathMatchesPinned(def.pinned, path)) {
+        holdRecord(`${def.type} must be at its pinned path (got ${path ?? "(no path)"})`);
+      } else if (def.cls === "trust" && (importedTypes.some((t) => t !== def.type) || importedTags.length > 0)) {
+        holdRecord(`trust record ${def.type} cannot carry extra types or tags`);
+      } else if (def.cls === "trust" && Object.keys(fieldsObj).some((k) => !(k in def.fields))) {
+        const extra = Object.keys(fieldsObj).filter((k) => !(k in def.fields));
+        holdRecord(`trust record ${def.type} carried undeclared field(s): ${extra.join(", ")}`);
+      } else {
+        const v = validateBuiltinRecord(def, fieldsObj);
+        if (v.violations.length > 0) {
+          holdRecord(v.violations.map((e) => e.message).join("; "));
+        }
+      }
+    } else if (pinnedPathType && !importedTypes.includes("parachute/held")) {
+      holdRecord(`record at pinned trust path "${path}" does not carry ${pinnedPathType}`);
+    }
+
+    const types = importedTypes.length > 0 ? importedTypes : undefined;
+    const tags = importedTags.length > 0 ? importedTags : undefined;
+    const metadata = importedMeta;
     const links = Array.isArray(frontmatter.links) ? frontmatter.links : undefined;
+    // Format 4 (T-655 D10): the record's own links are a map; Format 1–3 lists (by target id) are read as ever.
+    const directLinks = format >= 4 && !Array.isArray(frontmatter.links)
+      ? directLinksFromMap(frontmatter.links, (rel, why) => console.warn(`[import] "${relPath}": a link under "${rel}" was left out: ${why}`))
+      : [];
+    const linkScopes = format >= 4 ? linkScopesFrom(frontmatter.link_scopes) : [];
     let attachments = Array.isArray(frontmatter.attachments) ? frontmatter.attachments : undefined;
     // Undo the export's attachment-link rewrite, exactly where it recorded one.
     if (attachments) ({ content, attachments } = fromExportedAttachmentLinks(content, attachments, extension));
@@ -2938,9 +3478,12 @@ async function importVaultReplay(
       updated_at,
       extension,
       ...(path ? { path } : {}),
+      ...(types && types.length > 0 ? { types } : {}),
       ...(tags && tags.length > 0 ? { tags } : {}),
       ...(metadata ? { metadata } : {}),
       ...(links ? { links: links as PortableLink[] } : {}),
+      ...(directLinks.length > 0 ? { direct_links: directLinks } : {}),
+      ...(linkScopes.length > 0 ? { link_scopes: linkScopes } : {}),
       ...(attachments ? { attachments: attachments as PortableAttachmentRef[] } : {}),
     };
 
@@ -2985,7 +3528,57 @@ async function importVaultReplay(
       console.warn(`[import] skipped "${relPath}": duplicate id "${id}" (kept the first file's note; this file's content is NOT imported)`);
       continue;
     }
+    // T-700 F5: a shell record at a path another record of this export took is left out and reported, in every mode;
+    // and a merge into a vault with records keeps the vault's own shell records. Each is left out here, before
+    // `seenNotes` (so no later pass adds its links or files to anything) and before the dry-run count (so a dry run
+    // lists it too). A clash with a record this import wrote is not the vault's own: it is written as before (a
+    // built-in clash held; a path clash caught below, in a real run only).
+    const heldRec = [...(types ?? []), ...(tags ?? [])].includes("parachute/held");
+    if (shellDef && nonHeldBuiltins.length === 1 && !heldRec) {
+      const twinKey = importPathKey(path, extension);
+      const twin = twinKey ? importPaths.get(twinKey) : undefined;
+      if (twin) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `another record of this export (${twin}) is at the same path; left out`,
+        });
+        continue;
+      }
+      const own = keepOwnShell ? vaultOwnShellClash(store.db, shellDef, { id, path, extension, metadata }, seenNotes) : null;
+      if (own) {
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `${own}; a merge keeps the vault's own (import with include-shell, or blow-away, to replace it)`,
+        });
+        continue;
+      }
+    }
+    // A held copy of a shell record the vault holds live under the same id: a merge keeps the live one (an update by id would
+    // turn it back into the held copy) and reports the held one.
+    if (keepOwnShell && heldRec && store.db.prepare(
+      `SELECT 1 FROM record_types WHERE note_id = ? AND type_name IN (${SHELL_TYPES.map(() => "?").join(", ")})`,
+    ).get(id, ...SHELL_TYPES)) {
+      // The import may have just set this record aside as held (a bad field, say): it was never written, so drop that.
+      const heldAt = stats.held_records?.findIndex((h) => h.id === id) ?? -1;
+      const heldWhy = heldAt >= 0 ? stats.held_records!.splice(heldAt, 1)[0]!.why : null;
+      stats.skipped_builtins?.push({
+        id,
+        path,
+        kind: "parachute/held",
+        types: importedTypes,
+        reason: `${heldWhy ? `held on import (${heldWhy}), and ` : ""}this vault holds this record live under the same id; a merge keeps it (import with include-shell, or blow-away, to replace it)`,
+      });
+      continue;
+    }
     seenNotes.set(id, portable);
+    const pathKey = importPathKey(path, extension);
+    if (pathKey && !importPaths.has(pathKey)) importPaths.set(pathKey, id);
 
     if (opts.dryRun) {
       const existing = await store.getNote(id);
@@ -2998,62 +3591,128 @@ async function importVaultReplay(
     // seenNotes drops repeated ids), so skip the lookup (T-318: it is one of the
     // per-note costs that kept a 2,700-note import over cloud's limits).
     const existing = opts.blowAway ? null : await store.getNote(id);
-    if (existing) {
-      // **Upsert merge policy** (vault#319 F2 — pinned here so future edits
-      // don't drift):
-      //
-      //   - `content`:   ALWAYS replaced from the import. (Required — the
-      //                  import always has content, even if empty string,
-      //                  and that's the unambiguous source of truth on a
-      //                  non-blow-away upsert.)
-      //   - `tags`:      REPLACED WHOLESALE — existing tags removed, imported
-      //                  set applied. The export is the source of truth for
-      //                  the current tag set.
-      //   - `path`:      REPLACED if the frontmatter declares one; otherwise
-      //                  the existing vault path is preserved. This is
-      //                  upsert-by-field, NOT replace-by-id.
-      //   - `metadata`:  REPLACED if the frontmatter declares one; otherwise
-      //                  existing metadata is preserved. Same upsert-by-field
-      //                  asymmetry as `path`.
-      //
-      // For a strict replace-by-id, use `--blow-away`. Store-level updateNote
-      // has no `if_updated_at` set → always succeeds (precondition gate lives
-      // at the HTTP/MCP layer; the Store accepts unconditional writes from
-      // importer/internal callers).
-      await store.updateNote(id, {
-        content,
-        ...(path !== undefined ? { path } : {}),
-        ...(metadata ? { metadata } : {}),
-        extension,
-      });
-      // Tags: delete existing, re-tag with imported set.
-      if (existing.tags && existing.tags.length > 0) {
-        await store.untagNote(id, existing.tags);
+    const writeNoteToStore = async (
+      finalTypes: string[] | undefined,
+      finalTags: string[] | undefined,
+      finalMeta: Record<string, unknown> | undefined,
+      atPath: string | undefined = path,
+    ) => {
+      if (existing) {
+        await store.updateNote(id, {
+          content,
+          ...(atPath !== undefined ? { path: atPath } : {}),
+          ...(finalMeta ? { metadata: finalMeta } : {}),
+          extension,
+          skillAuthority: "owner-below-door",
+          standing: belowDoorStanding,
+        });
+        // Upsert merge policy (vault#319 F2): content always replaced; path and metadata replaced when the file
+        // declares them, else kept; types and tags replaced wholesale by the imported sets. For a strict
+        // replace-by-id, use blow-away.
+        if (existing.tags && existing.tags.length > 0) {
+          await store.untagNote(id, existing.tags, { skillAuthority: "owner-below-door", standing: belowDoorStanding });
+        }
+        // tagNote files a name that is a type under the record's types, any other under its tags; so first make
+        // sure each of the file's types is one in this vault.
+        for (const t of finalTypes ?? []) {
+          if (!isBuiltinType(t) && !(await store.getTagRecord(t))) await store.upsertTagRecord(t, { kind: "type" });
+        }
+        const names = [...new Set([...(finalTypes ?? []), ...(finalTags ?? [])])];
+        if (names.length > 0) {
+          await store.tagNote(id, names, { skillAuthority: "owner-below-door", standing: belowDoorStanding });
+        }
+        stats.notes_updated++;
+      } else {
+        await store.createNote(content, {
+          id,
+          ...(atPath ? { path: atPath } : {}),
+          ...(finalTypes && finalTypes.length > 0 ? { types: finalTypes } : {}),
+          ...(finalTags && finalTags.length > 0 ? { tags: finalTags } : {}),
+          ...(finalMeta ? { metadata: finalMeta } : {}),
+          created_at,
+          extension,
+          deferWikilinkSync: true,
+          skillAuthority: "owner-below-door",
+          standing: belowDoorStanding,
+        });
+        stats.notes_created++;
       }
-      if (tags && tags.length > 0) {
-        await store.tagNote(id, tags);
+    };
+    // A merge import into a vault where a name the file calls a type is still a plain tag: the export is the truth
+    // for what the name is, so promote it (its other records move with it) rather than refuse the record.
+    if (!opts.blowAway) {
+      for (const t of types ?? []) {
+        if (!isBuiltinType(t) && getPlainTag(store.db, t)) await store.upsertTagRecord(t, { kind: "type" });
       }
-      stats.notes_updated++;
-    } else {
-      await store.createNote(content, {
-        id,
-        ...(path ? { path } : {}),
-        ...(tags && tags.length > 0 ? { tags } : {}),
-        ...(metadata ? { metadata } : {}),
-        created_at,
-        extension,
-        // Step 6's syncAllWikilinks resolves every note once all exist; doing
-        // it here too misses on each forward reference (T-318).
-        deferWikilinkSync: true,
-      });
-      stats.notes_created++;
     }
-    // Restore both timestamps explicitly. Two reasons:
-    //   1. createNote sets updated_at = created_at; we want the exported
-    //      updated_at (may differ if the note was edited).
-    //   2. update path bumped updated_at to now(); we want to peg it back to
-    //      the exported value.
-    await store.restoreNoteTimestamps(id, created_at, updated_at);
+    // A held record is never left out for its path (T-700 F5): when it is taken, it lands at `<path> (held <its id>)` (with
+    // its id in it, so no other record of the export is at it), or with no path if even that is taken, and its
+    // held_records entry says where. A dry run writes nothing, so it can't show the move.
+    const writeHeld = async (finalTypes: string[] | undefined, finalTags: string[] | undefined, finalMeta: Record<string, unknown> | undefined): Promise<void> => {
+      try {
+        await writeNoteToStore(finalTypes, finalTags, finalMeta);
+        return;
+      } catch (err: any) {
+        const base = normalizePath(path);
+        if (!(err && err.code === "PATH_CONFLICT" && base)) throw err;
+        // The record itself keeps where it was (in its `why`), so a repair can put it back once the stats are gone.
+        const priorWhy = typeof finalMeta?.why === "string" ? finalMeta.why : "";
+        const movedMeta = { ...(finalMeta ?? {}), why: `${priorWhy}${priorWhy ? "; " : ""}its path "${base}" was taken on import` };
+        let at: string | undefined = `${base} (held ${id})`;
+        try {
+          await writeNoteToStore(finalTypes, finalTags, movedMeta, at);
+        } catch (again: any) {
+          if (!(again && again.code === "PATH_CONFLICT")) throw again;
+          at = undefined;
+          await writeNoteToStore(finalTypes, finalTags, movedMeta, "");
+        }
+        if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
+        const atKey = importPathKey(at, extension);
+        if (atKey && !importPaths.has(atKey)) importPaths.set(atKey, id);
+        const why = at ? `its path "${base}" was taken, so it was imported at "${at}"` : `its path "${base}" was taken, so it was imported with no path`;
+        const entry = stats.held_records?.find((h) => h.id === id);
+        if (entry) {
+          entry.path = at;
+          entry.why = `${entry.why}; ${why}`;
+        } else {
+          stats.held_records?.push({ id, path: at, was: ["parachute/held"], why });
+        }
+      }
+    };
+    // A record replacing the vault's held copy of it takes none of the held copy's fields (`was`, `why`, the bad
+    // value), even when its file declares no metadata.
+    const repairsHeld = !heldRec && !!existing && [...(existing.types ?? []), ...(existing.tags ?? [])].includes("parachute/held");
+    try {
+      if (heldRec) await writeHeld(types, tags, metadata);
+      else await writeNoteToStore(types, tags, metadata ?? (repairsHeld ? {} : undefined));
+    } catch (err: any) {
+      // A shell record whose path is taken after all (one the checks above couldn't see) is left out and reported,
+      // never aborting the import (T-700 F5). Before, a merge left out every shell record without a word. Other records
+      // abort on a taken path, as they always have.
+      if (err && err.code === "PATH_CONFLICT" && shellDef && nonHeldBuiltins.length === 1) {
+        seenNotes.delete(id);
+        if (pathKey && importPaths.get(pathKey) === id) importPaths.delete(pathKey);
+        stats.skipped_builtins?.push({
+          id,
+          path,
+          kind: shellDef.type,
+          types: importedTypes,
+          reason: `${err.message || String(err)}; left out`,
+        });
+        continue;
+      }
+      // Singleton / unique / pinned conflict on an imported built-in -> hold whole as `parachute/held` (§2.7).
+      if (err && err.name === "BuiltinRecordError" && nonHeldBuiltins.length > 0) {
+        const why = err.message || String(err);
+        const was = [...new Set([...(types ?? []), ...(tags ?? [])])];
+        const heldMeta = heldFields(metadata ?? {}, nonHeldBuiltins[0]!.type, why);
+        stats.held_records?.push({ id, path, was, why });
+        await writeHeld(["parachute/held"], [], heldMeta);
+      } else {
+        throw err;
+      }
+    }
+    await store.restoreNoteTimestamps(id, created_at, updated_at, { skillAuthority: "owner-below-door" });
   }
 
   // 3b. Drain remaining sidecars (vault#330 S2). Any entry still in
@@ -3103,7 +3762,41 @@ async function importVaultReplay(
         stats.links_restored++;
         continue;
       }
-      await store.createLink(sourceId, link.target, link.relationship, link.metadata);
+      await store.createLink(sourceId, link.target, link.relationship, link.metadata, { skillAuthority: "owner-below-door" });
+      stats.links_restored++;
+    }
+  }
+
+  // 4b. Format 4 (T-655 D10): a record's own links, by their words — a record's path resolves to it, a waiting link
+  // waits again — so none is skipped. Its `scope` (the narrow view it was written in) is kept only on an import into
+  // the vault the export came from (D3): another vault's keys aren't this one's.
+  const exportedVaultId = exportVaultIdOf(source);
+  // A blow-away import into a fresh vault is a restore: the vault takes back the id it was exported with, so its links
+  // keep their scope and a re-export reads the same.
+  const adopt = !!(opts.blowAway && exportedVaultId && freshVault);
+  if (adopt && !opts.dryRun) {
+    vaultId(store.db);
+    store.db.prepare("UPDATE vault_meta SET value = ? WHERE key = 'vault_id'").run(exportedVaultId);
+  }
+  // An import reads the id without making one: a vault with no id yet isn't the one the export came from.
+  const sameVault = exportedVaultId !== null && (adopt || exportedVaultId === storedVaultId(store.db));
+  for (const [sourceId, portable] of seenNotes) {
+    if (!portable.direct_links) continue;
+    for (const link of portable.direct_links) {
+      if (opts.checkpoint && ++linksSinceCheckpoint >= IMPORT_CHECKPOINT_LINKS) {
+        linksSinceCheckpoint = 0;
+        await opts.checkpoint();
+      }
+      if (opts.dryRun) {
+        stats.links_restored++;
+        continue;
+      }
+      // A narrow key's link is written again as that key: resolved in its view, so a link that waited for a record
+      // the key can't see waits again rather than binding to it (D1).
+      const scoped = link.scope && sameVault && !link.href ? { linkVisible: scopeView(store.db, link.scope), linkScope: link.scope } : {};
+      await store.addLink(sourceId, link.href
+        ? { href: link.href, relationship: link.relationship, metadata: link.metadata ?? null, ...(link.label ? { label: link.label } : {}) }
+        : { target: link.file ?? "", relationship: link.relationship, metadata: link.metadata ?? null }, { skillAuthority: "owner-below-door", ...scoped });
       stats.links_restored++;
     }
   }
@@ -3133,6 +3826,7 @@ async function importVaultReplay(
         att.path,
         att.mime_type,
         att.metadata,
+        { skillAuthority: "owner-below-door" },
       );
 
       // File copy: from sidecar to assetsDir. Source uses the EXPORTED
@@ -3158,6 +3852,14 @@ async function importVaultReplay(
     await store.syncAllWikilinks(opts.checkpoint ? { checkpoint: opts.checkpoint } : undefined);
   }
 
+  // 6b. Format 4: a narrow key's body and field links, rebuilt above as the importer's, go back to that key's view
+  // (D1, D3: into the vault the export came from only), so one that waited for a record the key can't see waits again.
+  if (!opts.dryRun && sameVault) {
+    for (const [sourceId, portable] of seenNotes) {
+      for (const l of portable.link_scopes ?? []) restoreLinkScope(store.db, sourceId, l.via, l.relationship, l.words, l.scope);
+    }
+  }
+
   // 7. Re-declare indexed fields (belt-and-suspenders + authoritative count).
   // Step 2 restored tag schemas via `store.upsertTagRecord`, which already
   // materializes the backing generated columns + indexes as it persists each
@@ -3172,7 +3874,7 @@ async function importVaultReplay(
     // applied `reconcileDeclaredIndexes` skips un-indexable types — so the
     // dry-run can over-count. It's a "how much indexing work" signal, not a
     // row-exact promise.
-    for (const { text } of source.readSchemaFiles()) {
+    for (const { text } of [...(source.readTypeFiles?.() ?? []), ...source.readSchemaFiles()]) {
       const wrapped = `---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`;
       const { frontmatter } = parseFrontmatter(wrapped, reading);
       const fields = frontmatter.fields;
@@ -3206,7 +3908,7 @@ export async function importPortableVault(
     );
   }
   const source = new FsImportSource({ inDir: opts.inDir, assetsDir: opts.assetsDir });
-  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun });
+  return importVault(store, source, { blowAway: opts.blowAway, dryRun: opts.dryRun, includeShell: opts.includeShell });
 }
 
 // ---------------------------------------------------------------------------
@@ -3316,6 +4018,104 @@ function exportScalarReading(source: ImportSource): ScalarReading {
  * exports didn't). A format this program doesn't read is refused up front, with the ones it does, rather than read
  * as if it were format 1.
  */
+/** The exporting vault's id, from a Format 4 export's `.parachute/vault.yaml` (null before Format 4). */
+function exportVaultIdOf(source: ImportSource): string | null {
+  try {
+    const text = source.readContentFile(`${SIDECAR_DIR}/vault.yaml`);
+    const id = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.vault_id;
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The shell built-in types (settings, applet settings, pointers, receipts), held aside. */
+const SHELL_TYPES = Object.values(BUILTIN_TYPES).filter((d) => d.cls === "shell" && d.type !== "parachute/held").map((d) => d.type);
+
+/**
+ * Why a shell record from an import clashes with a record the vault had before the import, or null when it doesn't
+ * (T-700 F5): the vault holds the same record, the record's path, the type's one record (a singleton), or a unique
+ * value of it. Records this import wrote (`seen`) don't count: they are not the vault's own.
+ */
+function vaultOwnShellClash(
+  db: Database,
+  def: BuiltinDef,
+  rec: { id: string; path: string | undefined; extension: string; metadata: Record<string, unknown> | undefined },
+  seen: ReadonlyMap<string, unknown>,
+): string | null {
+  // A held copy the vault has of this record is not its own: the export's record replaces it, by id, as a repair.
+  const heldCopy = !!db.prepare("SELECT 1 FROM record_types WHERE note_id = ? AND type_name = 'parachute/held'").get(rec.id);
+  const own = (rows: { id: string; path: string | null }[]) => rows.find((r) => !seen.has(r.id) && !(heldCopy && r.id === rec.id));
+  if (!heldCopy && db.prepare("SELECT 1 FROM notes WHERE id = ?").get(rec.id)) return `this vault already has this ${def.type} record`;
+  // The normalized path, as the store stores it, in any (ASCII) case: path lookups (getNoteByPath, wikilinks, if_exists)
+  // fold case, so a shell record at a case-twin of the vault's path is the vault's own too. Shell records only; other
+  // records merge by path as they always have.
+  const path = normalizePath(rec.path);
+  if (path) {
+    const holder = own(db.prepare("SELECT id, path FROM notes WHERE path = ? COLLATE NOCASE AND extension = ?").all(path, rec.extension) as { id: string; path: string | null }[]);
+    if (holder) return `the vault's record ${holder.id} already holds the path "${holder.path}"`;
+  }
+  const ofType = (extra = "", ...args: SQLQueryBindings[]) =>
+    db.prepare(`SELECT n.id, n.path FROM record_types rt JOIN notes n ON n.id = rt.note_id WHERE rt.type_name = ?${extra}`).all(def.type, ...args) as { id: string; path: string | null }[];
+  if (def.singleton) {
+    const one = own(ofType());
+    if (one) return `this vault has its own ${def.type} ("${one.path ?? one.id}"), and a vault holds one`;
+  }
+  for (const [field, spec] of Object.entries(def.fields)) {
+    const value = rec.metadata?.[field];
+    if (!(spec as { unique?: boolean }).unique || value === undefined || value === null || typeof value === "object") continue;
+    const taken = own(ofType(" AND json_extract(n.metadata, ?) = ?", `$.${field}`, value as SQLQueryBindings));
+    if (taken) return `the vault's ${def.type} "${taken.path ?? taken.id}" already has ${field} ${JSON.stringify(value)}`;
+  }
+  return null;
+}
+
+/**
+ * The lower-cased names of every type under the legacy `skill` type, at any depth, from a format 1/2 export's schema
+ * files (`parent_names`). migrateToV34 collects the same set from the vault's own types.
+ */
+function legacySkillSubtypes(schemas: Record<string, unknown>[]): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const fm of schemas) {
+    if (typeof fm.name !== "string" || !Array.isArray(fm.parent_names)) continue;
+    for (const p of fm.parent_names) {
+      if (typeof p !== "string") continue;
+      const key = p.toLowerCase();
+      const list = childrenByParent.get(key);
+      if (list) list.push(fm.name.toLowerCase());
+      else childrenByParent.set(key, [fm.name.toLowerCase()]);
+    }
+  }
+  const out = new Set<string>();
+  const stack = ["skill"];
+  while (stack.length > 0) {
+    for (const child of childrenByParent.get(stack.pop()!) ?? []) {
+      if (child === "skill" || out.has(child)) continue;
+      out.add(child);
+      stack.push(child);
+    }
+  }
+  return out;
+}
+
+/**
+ * The export format an export's `.parachute/vault.yaml` text states (1 when it names none), or why this program
+ * can't read it. Pure, so a caller checks an export before it makes anything for it (T-700 P1-5: a restore made the
+ * new vault first, then the import refused the format, and the empty vault stayed).
+ */
+export function readExportFormat(vaultYaml: string): { format: number } | { problem: string } {
+  const version = parseFrontmatter(`---\n${vaultYaml}${vaultYaml.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.export_format_version;
+  if (version === undefined) return { format: 1 };
+  if (typeof version !== "number" || !READABLE_FORMATS.includes(version)) {
+    return {
+      problem:
+        `this export is format ${String(version)}; this program reads ${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}. ` +
+        `Update Parachute, or export it again with an older program.`,
+    };
+  }
+  return { format: version };
+}
+
 function exportFormatOf(source: ImportSource): number {
   let text: string;
   try {
@@ -3323,15 +4123,9 @@ function exportFormatOf(source: ImportSource): number {
   } catch {
     return 1;
   }
-  const version = parseFrontmatter(`---\n${text}${text.endsWith("\n") ? "" : "\n"}---\n`).frontmatter.export_format_version;
-  if (version === undefined) return 1;
-  if (typeof version !== "number" || !READABLE_FORMATS.includes(version)) {
-    throw new Error(
-      `this export is format ${String(version)}; this program reads ${READABLE_FORMATS.slice(0, -1).join(", ")} and ${READABLE_FORMATS[READABLE_FORMATS.length - 1]}. ` +
-      `Update Parachute, or export it again with an older program.`,
-    );
-  }
-  return version;
+  const r = readExportFormat(text);
+  if ("problem" in r) throw new Error(r.problem);
+  return r.format;
 }
 
 interface ParseResult {

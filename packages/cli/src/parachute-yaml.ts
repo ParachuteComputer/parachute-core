@@ -7,6 +7,17 @@
 //   server.origin               the issuer (`iss`) the hub signs with   env PARACHUTE_HUB_ORIGIN
 //   server.accepted_issuers     older issuers that stay valid           env PARACHUTE_HUB_ORIGINS (comma-separated)
 //   vaults.<name>.description   what the vault serves as its description (vault.yaml's `description`)
+//   backup.schedule             off, or the daily HH:MM the server backs up   env PARACHUTE_BACKUP_SCHEDULE
+//   backup.dir                  the backup folder (beside the home by default) env PARACHUTE_BACKUP_DIR
+//   backup.post_hook            a command run after each backup, with the snapshot's path   env PARACHUTE_BACKUP_POST_HOOK
+//   transcription.engine        local | http | off                            env TRANSCRIPTION_ENGINE (legacy TRANSCRIPTION_PROVIDER)
+//   transcription.model         model id for local or http engine             env TRANSCRIPTION_MODEL
+//   transcription.url           base URL for the http engine                  env TRANSCRIPTION_URL (legacy SCRIBE_URL)
+//   transcription.http_extensions send Parachute diarize/context form parts   env TRANSCRIPTION_HTTP_EXTENSIONS (default true)
+//   transcription.cleanup.url   OpenAI-compatible chat-completions URL        env TRANSCRIPTION_CLEANUP_URL (default off)
+//   transcription.cleanup.model model id for the optional cleanup pass        env TRANSCRIPTION_CLEANUP_MODEL
+//   push.trusted_hosts          push servers on the owner's own network the hub may send to (host names)
+//                                                                              env PARACHUTE_TRUSTED_PUSH_HOSTS (comma-separated)
 //
 // Precedence: an env var, then parachute.yaml, then the old files (vault.yaml), then the default.
 //
@@ -32,15 +43,19 @@ export class SettingsError extends Error {
 
 // ── known keys ───────────────────────────────────────────────────────────────────────────────────────────────
 
-type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text";
+type Kind = "port" | "host" | "origin" | "app-origin" | "origins" | "text" | "schedule" | "path" | "transcription-engine" | "http-url" | "boolean" | "hosts";
 export interface KeyInfo {
   /** `vaults.<name>.description` for every vault. */
   pattern: string;
   kind: Kind;
   /** The env var that overrides it, if any. */
   env?: string;
+  /** Legacy env var alias still read for one release, if any. */
+  legacyEnv?: string;
   /** What it is when nothing sets it (shown by `get`). */
   default: string;
+  /** Read when used (backup.ts), never copied into the env at start: a running server sees an edit. */
+  live?: true;
 }
 
 const FIXED: Record<string, KeyInfo> = {
@@ -49,6 +64,17 @@ const FIXED: Record<string, KeyInfo> = {
   "server.origin": { pattern: "server.origin", kind: "origin", env: "PARACHUTE_HUB_ORIGIN", default: "(not set: the hub uses the exposed or request origin)" },
   "server.app_origin": { pattern: "server.app_origin", kind: "app-origin", env: "PARACHUTE_APP_ORIGIN", default: "(not set: the hub's own origin when it serves the Parachute app at its front page, else no app links)" },
   "server.accepted_issuers": { pattern: "server.accepted_issuers", kind: "origins", env: "PARACHUTE_HUB_ORIGINS", default: "(not set)" },
+  "backup.schedule": { pattern: "backup.schedule", kind: "schedule", env: "PARACHUTE_BACKUP_SCHEDULE", default: "03:00", live: true },
+  "backup.dir": { pattern: "backup.dir", kind: "path", env: "PARACHUTE_BACKUP_DIR", default: "(<home>-backups beside the home; a set folder must exist)", live: true },
+  "backup.post_hook": { pattern: "backup.post_hook", kind: "text", env: "PARACHUTE_BACKUP_POST_HOOK", default: "(not set)", live: true },
+  "transcription.engine": { pattern: "transcription.engine", kind: "transcription-engine", env: "TRANSCRIPTION_ENGINE", legacyEnv: "TRANSCRIPTION_PROVIDER", default: "local" },
+  "transcription.model": { pattern: "transcription.model", kind: "text", env: "TRANSCRIPTION_MODEL", default: "(not set: default local model)" },
+  "transcription.url": { pattern: "transcription.url", kind: "http-url", env: "TRANSCRIPTION_URL", legacyEnv: "SCRIBE_URL", default: "(not set)" },
+  "transcription.http_extensions": { pattern: "transcription.http_extensions", kind: "boolean", env: "TRANSCRIPTION_HTTP_EXTENSIONS", default: "true" },
+  "transcription.cleanup.url": { pattern: "transcription.cleanup.url", kind: "http-url", env: "TRANSCRIPTION_CLEANUP_URL", default: "(not set: cleanup off)" },
+  "transcription.cleanup.model": { pattern: "transcription.cleanup.model", kind: "text", env: "TRANSCRIPTION_CLEANUP_MODEL", default: "(not set)" },
+  // T-668 Phase 2.3 (hub push-ssrf.ts): a push server on a private address the hub may still send to, e.g. a self-hosted ntfy.
+  "push.trusted_hosts": { pattern: "push.trusted_hosts", kind: "hosts", env: "PARACHUTE_TRUSTED_PUSH_HOSTS", default: "(not set: push servers on private addresses are refused)" },
 };
 const VAULT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const FIXED_KEYS = Object.keys(FIXED);
@@ -121,7 +147,59 @@ export function checkValue(key: string, raw: string | string[]): string | string
       if (!v) throw new SettingsError(`${key} must not be empty; use "unset" to clear it`);
       return v;
     }
+    case "schedule": {
+      const v = one().toLowerCase();
+      const m = /^(\d{1,2}):(\d{2})$/.exec(v);
+      if (v === "off") return v;
+      if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new SettingsError(`${key} must be "off" or a daily time such as 03:00, not "${v}"`);
+      return `${m[1]!.padStart(2, "0")}:${m[2]}`;
+    }
+    case "path": {
+      const v = one();
+      if (!v.startsWith("/") && v !== "~" && !v.startsWith("~/")) throw new SettingsError(`${key} must be an absolute path (or start with ~/), not "${v}"`);
+      return v;
+    }
+    case "transcription-engine": {
+      const v = one().toLowerCase();
+      if (v === "local" || v === "whisper-cpp") return "local";
+      if (v === "http" || v === "scribe-http") return "http";
+      if (v === "off") return "off";
+      throw new SettingsError(`${key} must be one of: local, http, off, not "${v}"`);
+    }
+    case "http-url":
+      return httpUrlOf(key, one());
+    case "hosts": {
+      const items = Array.isArray(raw) ? raw : raw.split(",");
+      const out = items.map((i) => i.trim().toLowerCase()).filter(Boolean);
+      if (out.length === 0) throw new SettingsError(`${key} needs at least one host name; use "unset" to clear it`);
+      for (const h of out) {
+        if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) {
+          throw new SettingsError(`${key} takes host names such as ntfy.example.ts.net (no scheme, port, path or wildcard), not "${h}"`);
+        }
+      }
+      return out;
+    }
+    case "boolean": {
+      const v = one().toLowerCase();
+      if (v === "true") return "true";
+      if (v === "false") return "false";
+      throw new SettingsError(`${key} must be true or false, not "${v}"`);
+    }
   }
+}
+
+function httpUrlOf(key: string, v: string): string {
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    throw new SettingsError(`${key} must be an http or https URL such as http://127.0.0.1:8080 or https://api.openai.com, not "${v}"`);
+  }
+  if (!/^https?:$/.test(u.protocol) || u.search || u.hash || u.username || u.password) {
+    throw new SettingsError(`${key} must be an http or https URL without query, fragment, or credentials, not "${v}"`);
+  }
+  const path = u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "");
+  return `${u.origin}${path}`;
 }
 
 function originOf(key: string, v: string): string {
@@ -453,7 +531,11 @@ export function fileWarnings(text: string): string[] {
   const out: string[] = [];
   for (const [path, sp] of p.spans) {
     const segs = path.split(".");
-    const leafLevel = (segs[0] === "server" && segs.length === 2) || (segs[0] === "vaults" && segs.length === 3);
+    const isKnownParent = path === "transcription.cleanup" && sp.frame;
+    const leafLevel =
+      (!isKnownParent && (segs[0] === "server" || segs[0] === "backup" || segs[0] === "transcription") && segs.length === 2) ||
+      (segs[0] === "transcription" && segs[1] === "cleanup" && segs.length === 3) ||
+      (segs[0] === "vaults" && segs.length === 3);
     if (!leafLevel || keyInfo(path)) continue;
     const msg = unknownKey(path).message.replace(/ Known settings:.*$/, "");
     out.push(`${FILE_NAME}: line ${sp.start + 1}: ${msg}; ignored`);

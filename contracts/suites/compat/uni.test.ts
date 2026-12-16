@@ -20,7 +20,7 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import { hubCli } from "../../harness/services.ts";
-import { enc, must, rest, runId, safeFetch, services } from "../lib.ts";
+import { enc, must, putType, rest, runId, safeFetch, services } from "../lib.ts";
 import { firstDifference, type Logged, type Prefix, PREFIXES, prefixed } from "./_prefix.ts";
 import { nip98, nostrKey, schnorrSign, xonly } from "./_lib.ts";
 import manifest from "./uni-writers.json";
@@ -43,7 +43,7 @@ beforeAll(async () => {
   // fields indexed; uni's vault declares them on its type tags. Same here, with the admin pass.
   const admin = rest(s.vaultViaHub, adminToken);
   for (const [tag, field] of [["task", "state"], ["event", "uid"], ["meeting", "fireflies_id"]]) {
-    const r = await admin.put(`/tags/${tag}`, { fields: { [field!]: { type: "string", indexed: true } } });
+    const r = await putType(admin, tag!, { fields: { [field!]: { type: "string", indexed: true } } });
     if (r.status !== 200) throw new Error(`declaring ${tag}.${field} failed: ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
   }
 });
@@ -129,8 +129,12 @@ describe("compat/uni: NIP-98 sign-in", () => {
     expect(init.body.result.serverInfo.name).toBe("parachute-account");
     const list = await d.rpc("tools/list");
     const tools = list.body.result.tools.map((t: any) => t.name);
-    for (const t of ["query-notes", "create-note", "update-note", "list-vaults", "request-attachment-upload", "doctor"]) expect(tools).toContain(t);
-    const create = list.body.result.tools.find((t: any) => t.name === "create-note");
+    // Since T-700 K-8 the account door lists no old name (query-notes, create-note, update-note,
+    // request-attachment-upload): it lists the record tools and attachment-url. Hermes still calls the old names by
+    // name, with `vault`, and they still answer (the probes below).
+    for (const t of ["query-records", "create-record", "update-record", "list-vaults", "attachment-url", "doctor"]) expect(tools).toContain(t);
+    for (const t of ["query-notes", "create-note", "update-note", "request-attachment-upload"]) expect(tools).not.toContain(t);
+    const create = list.body.result.tools.find((t: any) => t.name === "create-record");
     expect(Object.keys(create.inputSchema.properties)).toContain("vault"); // the `vault` selector every call carries
   });
 
@@ -325,7 +329,11 @@ for (const prefix of PREFIXES) describe(`compat/uni: REST clients (Bearer script
     expect(paged).toEqual([[`${R}/Calendar/e1`, "made-up event"], [`${R}/Calendar/e2`, "another event"]]);
   });
 
-  test("the door: cursor pages {notes,next_cursor}, meta[uid][eq], batch POST, PATCH tags{add,remove}, 409 path_conflict, DELETE, PUT /tags with admin", async () => {
+  // Schema 34 (T-643, decided): the door's `PUT /tags/<name>` with fields and its `GET /tags?include_schema=true` read
+  // of a type no longer work: /api/tags holds plain labels and refuses `fields` with the fix, and types (with their
+  // fields) are at /api/types. The-door and uni-tasks (uni-writers.json) must move to /api/types before uni's box
+  // takes schema 34; this probe holds the refusal and the new home.
+  test("the door: cursor pages {notes,next_cursor}, meta[uid][eq], batch POST, PATCH tags{add,remove}, 409 path_conflict, DELETE, PUT /tags with admin → the fix, PUT /types", async () => {
     const root = `${R}/Door`;
     const batch = await api.post("/notes", { notes: [
       { path: `${root}/ev-a`, content: "A", tags: ["event"], metadata: { uid: `${R}-a`, last_op: "create" } },
@@ -348,9 +356,18 @@ for (const prefix of PREFIXES) describe(`compat/uni: REST clients (Bearer script
     expect((await api.get(`/notes/${enc(`${root}/ev-b`)}`)).status).toBe(200); // GET by path, urlencoded
     expect((await api.del(`/notes/${enc(a.id)}`)).status).toBeLessThan(300);
     expect((await api.get(`/notes/${enc(a.id)}`)).status).toBe(404);
-    const schema = await rest(s.vaultViaHub, adminToken).put(`/tags/${enc(`${R}-booking-request`)}`, { description: "made up", fields: { idempotency_key: { type: "string" } } });
-    expect(schema.status).toBe(200);
-    const read = await api.get(`/tags?include_schema=true`);
+    const adminApi = rest(s.vaultViaHub, adminToken);
+    const booking = `${R}-booking-request`;
+    const decl = { description: "made up", fields: { idempotency_key: { type: "string" } } };
+    const refused = await adminApi.put(`/tags/${enc(booking)}`, decl);
+    expect(refused.status).toBe(422);
+    expect(refused.body.error_type).toBe("use_types_endpoint");
+    expect(refused.body.hint).toBe(`use PUT /api/types/${enc(booking)}`);
+    expect((await adminApi.put(`/types/${enc(booking)}`, decl)).status).toBe(200);
+    const plain = await api.get(`/tags?include_schema=true`);
+    expect(plain.status).toBe(200);
+    expect(plain.body.map((t: any) => t.name)).not.toContain("event"); // a type, so not a plain tag
+    const read = await adminApi.get(`/types?include_schema=true`);
     expect(read.status).toBe(200);
     const event = read.body.find((t: any) => t.name === "event");
     expect(event?.fields?.uid).toMatchObject({ type: "string", indexed: true }); // declared in beforeAll

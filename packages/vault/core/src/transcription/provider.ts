@@ -1,20 +1,21 @@
 /**
- * Transcription provider seam (scribe-fold Phase 1).
+ * Transcription provider seam.
  *
  * A `TranscriptionProvider` is the single, runtime-agnostic contract for
- * turning an audio blob into text. It exists so vault's transcription worker
- * doesn't hard-code "POST to scribe" — the worker resolves a provider and
- * calls `transcribe()`, and the provider owns HOW the bytes become text.
+ * turning an audio blob into text. The worker resolves an engine (`local`,
+ * `http`, or `off`) and calls `transcribe()`, while the provider owns how the
+ * bytes become text.
  *
  * ## Why this lives in core (not src)
  *
  * The interface must be importable from BOTH runtimes without dragging in
  * Bun- or Node-only APIs:
  *
- *   - the Bun vault (`src/transcription/providers/scribe-http.ts` — the
- *     whisper-compatible remote provider that reproduces today's scribe call);
- *   - the cloud vault (a future Cloudflare Workers-AI provider implemented
- *     against THIS interface for the metered voice build).
+ *   - the Bun vault (`src/transcription/providers/http.ts` for OpenAI-compatible
+ *     HTTP transcription servers and `src/transcription/providers/whisper-cpp.ts`
+ *     for local whisper.cpp binaries);
+ *   - the cloud vault (Cloudflare Workers-AI provider implemented against THIS
+ *     interface for the metered voice build).
  *
  * So it is pure types + one dependency-free error class — no `fs`, no
  * `FormData` serialization, no `fetch`. `audio` arrives as a `Uint8Array`
@@ -22,24 +23,15 @@
  * package `exports` map, so consumers import the src subpath directly
  * (`../core/src/transcription/provider.ts`), the same convention as
  * `core/src/seed-packs.ts`.
- *
- * ## The fold (context)
- *
- * Ratified 2026-07-03 (Aaron): scribe folds into vault as a built-in
- * transcription feature. Phase 1 (this seam) is behavior-preserving — the
- * default `scribe-http` provider does EXACTLY what today's `callScribe` did,
- * so existing scribe installs keep working unchanged. Phase 2 moves local-ASR
- * backends behind the same interface. See
- * `design/2026-07-03-transcription-provider-seam.md`.
  */
 
 /**
  * A single context entry attached alongside the audio (person/project notes,
  * etc.). Structurally identical to `src/context.ts`'s `ContextEntry` — the
- * same shape scribe already consumes over the `context` multipart part — so a
- * `ContextPayload` produced there is assignable here without conversion. The
- * interface stays runtime-agnostic: a provider decides whether/how to
- * serialize it.
+ * same shape HTTP transcription servers consume over the `context` multipart
+ * part — so a `ContextPayload` produced there is assignable here without
+ * conversion. The interface stays runtime-agnostic: a provider decides
+ * whether/how to serialize it.
  */
 export interface TranscriptionContextEntry {
   /** Note path basename, or note id if no path. */
@@ -53,10 +45,44 @@ export interface TranscriptionContext {
   entries: TranscriptionContextEntry[];
 }
 
+/** Caller / vault hint for speaker diarization (T-701 C6). */
+export type DiarizeHint = boolean | "auto";
+
+/** Per-upload transcription options accepted on attach & upload-ticket routes (T-701 C6). */
+export interface TranscriptionAttachOptions {
+  diarize?: DiarizeHint;
+}
+
+/** A single timestamped (and optionally speaker-attributed) transcript segment. */
+export interface TranscriptSegment {
+  start: number;
+  end: number;
+  text: string;
+  speaker?: string;
+}
+
+/** Window-level progress reported during long-audio server windowing (T-701 C5). */
+export interface TranscribeProgress {
+  /** Number of windows completed so far. */
+  done: number;
+  /** Total number of windows planned for this recording. */
+  of: number;
+}
+
 /** The audio + descriptors handed to a provider for one transcription. */
 export interface TranscribeInput {
-  /** Raw audio bytes. Both runtimes expose `Uint8Array`; a `Buffer` is one. */
-  audio: Uint8Array;
+  /**
+   * Raw audio bytes. Both runtimes expose `Uint8Array`; a `Buffer` is one.
+   * Optional when `audioPath` is supplied (the box worker passes the stored
+   * file path so multi-hour recordings are never buffered twice in RAM).
+   */
+  audio?: Uint8Array;
+  /**
+   * On-disk path to the stored audio file (box/Bun runtime). When provided,
+   * providers stream directly from disk (ffmpeg reads the path; HTTP streams
+   * via `Bun.file`) without loading the whole file into JS memory.
+   */
+  audioPath?: string;
   /** Original filename (used for the multipart `file` part / provider hints). */
   filename: string;
   /** MIME type of the audio (e.g. `audio/webm`). */
@@ -66,6 +92,21 @@ export interface TranscribeInput {
    * audio so the provider/model can use it. `null`/`undefined` means none.
    */
   context?: TranscriptionContext | null;
+  /** Optional model override forwarded to HTTP providers. */
+  model?: string;
+  /** Optional ISO-639-1 language hint forwarded to HTTP providers. */
+  language?: string;
+  /** Optional prompt / vocabulary hint forwarded to HTTP providers. */
+  prompt?: string;
+  /** Parachute extension: request speaker diarization (gated on `http_extensions`). */
+  diarize?: boolean;
+  /** Known audio duration in seconds (used to scale HTTP request timeouts). */
+  audioDurationSec?: number;
+  /**
+   * Optional progress callback for multi-window transcription (T-701 C5).
+   * Called after each window finishes with `{ done, of }`.
+   */
+  onProgress?: (progress: TranscribeProgress) => void | Promise<void>;
 }
 
 /** What a provider returns on a successful transcription. */
@@ -79,14 +120,42 @@ export interface TranscribeResult {
    * unset. NOT the wall-clock request time — the worker measures that itself.
    */
   audioSeconds?: number;
+  /** Audio duration in seconds reported by the engine (e.g. `verbose_json` `duration`). */
+  duration?: number;
+  /** Language reported by the engine (e.g. `verbose_json` `language`). */
+  language?: string;
+  /** Timestamped (and optionally speaker-attributed) segments from `verbose_json`. */
+  segments?: TranscriptSegment[];
+  /** Distinct speaker labels reported by the engine (e.g. `verbose_json` `speakers`). */
+  speakers?: string[];
+  /** Model id reported or used by the engine, when known. */
+  model?: string;
+  /**
+   * True when a multi-window job ended early after a window failed all retry
+   * attempts, preserving the words transcribed from earlier windows in `text`.
+   */
+  partial?: boolean;
+  /** Error message describing the window failure when `partial` is true. */
+  partialError?: string;
+  /** Stable machine error code for the window failure when `partial` is true. */
+  partialErrorCode?: string;
+  /** Seconds of audio the words cover when `partial` is true (where the failed window starts). */
+  partialSeconds?: number;
 }
 
 /** Provider readiness probe result. */
 export interface ProviderAvailability {
   /** True when the provider can service `transcribe()` calls right now. */
   ok: boolean;
-  /** Human-readable cause when `ok` is false (e.g. "no scribe URL configured"). */
+  /**
+   * Optional machine-readable state/error code when `ok` is false (e.g.
+   * `"starting"`, `"engine_broken"`, `"missing_provider"`).
+   */
+  code?: string;
+  /** Human-readable cause when `ok` is false (e.g. "no transcription URL configured"). */
   reason?: string;
+  /** Actionable repair command when the operator can fix it (e.g. "parachute setup transcription"). */
+  fixCommand?: string;
 }
 
 /**
@@ -95,8 +164,15 @@ export interface ProviderAvailability {
  * retention — none of which belong here.
  */
 export interface TranscriptionProvider {
-  /** Stable provider identifier, surfaced on the capability flag (e.g. "scribe-http"). */
+  /** Stable provider/engine identifier, surfaced on the capability flag (e.g. "local", "http"). */
   readonly name: string;
+  /** Configured model id, when known by this provider instance. */
+  readonly model?: string;
+  /**
+   * True when this provider instance can perform speaker diarization (e.g.
+   * `http` with `http_extensions: true`). False/omitted when it cannot.
+   */
+  readonly supportsDiarize?: boolean;
   /** Turn audio into text (or throw — see `TranscriptionError` for the retry contract). */
   transcribe(input: TranscribeInput): Promise<TranscribeResult>;
   /**

@@ -11,14 +11,13 @@
 // grant. A vault's own admin credential may do all three for that vault, which is how the app's Sharing screen does it.
 //
 // Written red first in suites/door-v1 (a box refused `types` with 400 and a vault admin credential with 403), and
-// moved here by the change that made them pass. A door without typed keys names that in deliberate.json (`typed-keys`).
+// moved here by the change that made them pass.
 import { describe, expect, test } from "bun:test";
 import { declareType, ids, must, records, statements } from "../door-v1/_grants.ts";
 import { randomBytes } from "node:crypto";
 import { accountToken, door, enc, lacks, mcp, rest, runId, safeFetch, token, vaultUrl, type Reply } from "./_door.ts";
 import { connect } from "./_connect.ts";
 
-const without = lacks("typed-keys");
 const owner = records("write");
 
 async function reply(r: Response): Promise<Reply> {
@@ -75,7 +74,7 @@ function theWorld(): Promise<World> {
   return world;
 }
 
-describe.skipIf(without)("setup holds today", () => {
+describe("setup holds today", () => {
   test("the owner reads the journal entry by id, path and search, its history, and the links between it and the recipe", async () => {
     const w = await theWorld();
     expect((await owner.get(w.j1)).status).toBe(200);
@@ -97,7 +96,7 @@ describe.skipIf(without)("setup holds today", () => {
   });
 });
 
-describe.skipIf(without)("a key for an AI that reads and adds recipes", () => {
+describe("a key for an AI that reads and adds recipes", () => {
   test("at the REST door it adds and reads recipes, and the journal is as if it didn't exist", async () => {
     const w = await theWorld();
     const key = await typedKey([w.R]);
@@ -199,7 +198,33 @@ describe.skipIf(without)("a key for an AI that reads and adds recipes", () => {
   });
 });
 
-describe.skipIf(without)("who reaches the vault, and ending it", () => {
+// Found by the R4 door run: without a cursor, a narrow key's list read one page of the whole vault and dropped what
+// the key can't see after, so a key whose records sat past others got a short page, or `[]`, and no sign of more.
+describe("a typed key's list without a cursor", () => {
+  test("finds every record it reaches, past 230 it can't see, oldest first and newest first", async () => {
+    const T = await declareType("far");
+    const made: string[] = [];
+    const make = async () => {
+      const r = await owner.make({ types: [T], body: "made up" });
+      must(r.status === 201, `setup: a record gave ${r.status}`);
+      made.push(r.body.id);
+    };
+    await make();
+    await make();
+    const hidden = await rest("write").post("/notes", { notes: Array.from({ length: 230 }, (_, i) => ({ path: `${runId("far")}/h${i}`, content: "hidden" })) });
+    must(hidden.status === 201 || hidden.status === 200, `setup: the hidden records gave ${hidden.status} ${hidden.text.slice(0, 200)}`);
+    await make();
+    await make();
+    const ai = records({ bearer: (await typedKey([T], "read")).token });
+    for (const sort of ["asc", "desc"]) {
+      const r = await ai.call("GET", `/notes?limit=100&sort=${sort}`);
+      expect(r.status).toBe(200);
+      expect(ids(r), sort).toEqual([...made].sort());
+    }
+  });
+});
+
+describe("who reaches the vault, and ending it", () => {
   test("the list names the key, what it may do, to which types, and when it ends", async () => {
     const w = await theWorld();
     const key = await typedKey([w.R]);
@@ -213,6 +238,26 @@ describe.skipIf(without)("who reaches the vault, and ending it", () => {
     const reader = await typedKey([w.R], "read");
     const again = await list();
     expect(again.body.grants.find((x: any) => x.id === reader.name).types).toEqual({ [w.R]: ["read"] });
+  });
+
+  // T-292 G6: the box's tag-change guard read only hub keys limited to tags, so a type a key reached through its
+  // grant could be renamed or deleted under it with no warning. Fixed in packages/vault src/tag-change-guard.ts.
+  test("renaming or deleting a type a key reaches is refused without force, naming the key, until the key ends", async () => {
+    const T = await declareType("guarded");
+    const key = await typedKey([T], "read");
+    const admin = rest("admin");
+    for (const [what, r] of [
+      ["renaming", await admin.post(`/types/${enc(T)}/rename`, { new_name: `${T}x` })],
+      ["deleting", await admin.del(`/types/${enc(T)}`)],
+    ] as const) {
+      expect(r.status, `${what} the key's type: ${r.text.slice(0, 200)}`).toBe(409);
+      expect(r.body.error_type).toBe("tag_in_use");
+      expect(r.text).toContain(key.name);
+      must(!r.text.includes(key.token), `${what}: the refusal carries the key's secret`);
+    }
+    expect((await end(key.name)).status).toBe(200);
+    const after = await admin.post(`/types/${enc(T)}/rename`, { new_name: `${T}x` });
+    expect(after.status, after.text.slice(0, 200)).toBe(200);
   });
 
   test("ending it in the list fails its next request, at REST and at MCP, and the row says so", async () => {
@@ -309,6 +354,27 @@ describe.skipIf(without)("who reaches the vault, and ending it", () => {
     expect(frames.length).toBe(before);
     const spent = await safeFetch(url, { method: ticket.method ?? "PUT", headers: { "content-type": "image/png" }, body: bytes });
     expect(spent.status).toBe(404);
+
+    // Ending a grant directly at the vault (DELETE /api/grants/:id, without hub jti revocation) closes its live socket too.
+    const key2 = await typedKey([w.R]);
+    const frames2: any[] = [];
+    let closed2 = false;
+    const ws2 = new WebSocket(`${vaultUrl().replace(/^http/, "ws")}/api/subscribe?tag=${enc(w.R)}`);
+    try {
+      const shut2 = new Promise<void>((resolve) => ws2.addEventListener("close", () => { closed2 = true; resolve(); }));
+      await new Promise<void>((resolve, reject) => { ws2.addEventListener("open", () => resolve()); ws2.addEventListener("error", () => reject(new Error("socket error"))); });
+      ws2.addEventListener("message", (e) => { try { frames2.push(JSON.parse(String(e.data))); } catch { frames2.push(e.data); } });
+      ws2.send(JSON.stringify({ type: "auth", token: key2.token }));
+      for (let i = 0; i < 50 && !frames2.length; i++) await Bun.sleep(100);
+      expect(frames2.length, "the second socket answered its subscription").toBeGreaterThan(0);
+      expect(closed2).toBe(false);
+      expect((await rest("admin").del(`/grants/${enc(key2.name)}`)).status).toBe(200);
+      await Promise.race([shut2, Bun.sleep(2500)]);
+      expect(closed2, "the socket closed when its grant ended directly at the vault").toBe(true);
+    } finally {
+      ws2.close();
+      await end(key2.name).catch(() => {});
+    }
   });
 
   // A door with no consent screen (the personal door's owner signs in with a key: `oauth-approval` in deliberate.json)

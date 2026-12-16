@@ -476,7 +476,7 @@ function CreatedBanner({ result, onDone }: { result: CreateVaultResult; onDone: 
           {result.tokenGuidance ??
             "It is short-lived — don't bank it as a durable credential. You don't need it for the OAuth connect path."}{" "}
           For a durable header-auth token, mint a scope-narrow one with{" "}
-          <code>parachute auth mint-token --scope vault:{result.name}:read</code>.
+          <code>parachute keys new &lt;name&gt; --vault {result.name} --can read</code>.
         </p>
         <div className="token-box">
           <code>{result.token}</code>
@@ -507,7 +507,7 @@ function CreatedBanner({ result, onDone }: { result: CreateVaultResult; onDone: 
             <span className="muted"> (no bootstrap token was minted)</span>
           )}
           . Connect over OAuth (no token needed), or mint a scope-narrow header-auth token with{" "}
-          <code>parachute auth mint-token --scope vault:{result.name}:read</code>.
+          <code>parachute keys new &lt;name&gt; --vault {result.name} --can read</code>.
         </p>
         <button type="button" onClick={onDone}>
           Done

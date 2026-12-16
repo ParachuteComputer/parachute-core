@@ -32,6 +32,7 @@ import { homedir } from "os";
 import { join } from "path";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync } from "fs";
 import crypto from "node:crypto";
+import { currentStarterDescription } from "../core/src/seed-packs.ts";
 
 import {
   // vault#400: only the PARSE side is used here now — to detect a legacy
@@ -120,6 +121,11 @@ function globalConfigPath(): string {
 
 function envFilePath(): string {
   return join(vaultHomePath(), ".env");
+}
+
+/** The ecosystem root (`PARACHUTE_HOME`, else `~/.parachute`), read now. */
+export function configRoot(): string {
+  return configDirPath();
 }
 
 export const CONFIG_DIR = configDirPath();
@@ -231,24 +237,26 @@ export interface VaultConfig {
    */
   audio_retention?: "keep" | "until_transcribed" | "never";
   /**
-   * Transcription worker settings for this vault. Today only `context` is
-   * honored — a list of context predicates the worker attaches to each
-   * transcription POST so scribe sees person/project context alongside the
-   * audio. Same shape as triggers' `action.include_context`.
+   * Transcription worker settings for this vault.
+   * - `context`: context predicates the worker attaches to each HTTP
+   *   transcription POST (same shape as triggers' `action.include_context`).
+   * - `diarize` (T-701 C6): per-vault speaker diarization default
+   *   (`true | false | "auto"`, default `false` when unset).
    */
   transcription?: {
     context?: TriggerIncludeContext[];
+    diarize?: boolean | "auto";
   };
   /**
    * Per-vault auto-transcribe override (vault#353 follow-up). When set, this
    * vault's value takes precedence over the server-wide
    * `GlobalConfig.auto_transcribe.enabled`. Resolution at the decision point
-   * (`shouldAutoTranscribe`) is **per-vault → global → true**: a vault that
+   * (`decideAttachmentTranscription`) is **per-vault → global → true**: a vault that
    * sets `enabled` here uses it; a vault that leaves it unset falls back to
    * the global toggle, which itself defaults ON.
    *
    * This is what makes scribe's "link to vault X" genuinely per-vault —
-   * `PATCH /vault/X/api/vault {auto_transcribe:{enabled:true}}` flips only
+   * `PATCH /vault/X/api/vault {config:{auto_transcribe:{enabled:true}}}` flips only
    * vault X, never the whole server. URL + bearer are still resolved per-
    * process (services.json / SCRIBE_AUTH_TOKEN); only the on/off toggle is
    * per-vault.
@@ -315,9 +323,11 @@ export interface TriggerWhen {
  *
  * - `"json"` (default): POST `{ trigger, event, note }` as JSON. Response is
  *   the standard webhook response `{ content?, metadata?, attachments? }`.
- * - `"attachment"`: Read the first audio attachment from the vault assets dir,
- *   POST it as multipart/form-data (`file` field). Response is `{ text }`.
- *   Used for Whisper-compatible transcription services.
+ * - `"attachment"` (**deprecated** — kept until 1.0): Read the first audio
+ *   attachment from the vault assets dir, POST it as multipart/form-data
+ *   (`file` field). Response is `{ text }`. Migrate to the built-in `http`
+ *   transcription engine (`transcription.engine: http`) plus the
+ *   `attachment.transcribed` trigger event (`send: "json"`).
  * - `"content"`: POST `{ model?, voice?, input: note.content }` as JSON.
  *   Response is binary audio bytes. Used for OpenAI-compatible TTS services.
  */
@@ -366,11 +376,14 @@ export interface TriggerAuth {
   bearer?: string;
 }
 
+/** Supported webhook trigger event names. */
+export type TriggerEventName = "created" | "updated" | "attachment.transcribed";
+
 export interface TriggerConfig {
   /** Human-readable name, also used as the metadata prefix for markers. */
   name: string;
   /** Which hook events to listen for. Default ["created", "updated"]. */
-  events?: Array<"created" | "updated">;
+  events?: TriggerEventName[];
   /** Predicate — all conditions must be true. */
   when: TriggerWhen;
   /** What to do when the predicate matches. */
@@ -461,18 +474,14 @@ export interface GlobalConfig {
    */
   default_mirror?: "internal" | "off";
   /**
-   * Auto-transcribe configuration for the vault↔scribe handoff (vault#353,
-   * design 2026-05-21 Part 2). When `enabled: true` AND scribe is discoverable
-   * (`services.json` or `SCRIBE_URL` env), audio attachments uploaded to any
-   * vault are automatically sent to scribe and the resulting transcript lands
-   * as a sibling `<attachment-path>.transcript.md` note.
+   * Auto-transcribe policy toggle. When `enabled: true` (default) AND a
+   * transcription engine (`local` or `http`) is ready, audio attachments
+   * uploaded to any vault are automatically transcribed and the transcript
+   * lands as a sibling `<attachment-path>.transcript.md` note.
    *
-   * URL + bearer are not stored here — URL is resolved per-process from
-   * `services.json` via `scribe-discovery.ts`, and bearer comes from the
-   * `SCRIBE_AUTH_TOKEN` env var (persisted in `~/.parachute/vault/.env`).
-   * The schema's `autoTranscribe.scribeUrl` / `autoTranscribe.scribeBearer`
-   * fields are projection of those resolved values (readOnly / writeOnly),
-   * not separate storage.
+   * Engine settings (`transcription.engine`, `transcription.model`,
+   * `transcription.url`, `transcription.http_extensions`) live in
+   * `parachute.yaml` / env vars; `TRANSCRIPTION_TOKEN` lives in `.env`.
    */
   auto_transcribe?: {
     /** Master toggle. Default false; the worker is a no-op when unset. */
@@ -622,16 +631,21 @@ function serializeVaultConfig(config: VaultConfig): string {
     lines.push(`  auto_hybrid: ${config.search.auto_hybrid}`);
   }
 
-  if (config.transcription?.context?.length) {
+  if (config.transcription?.diarize !== undefined || config.transcription?.context?.length) {
     lines.push("transcription:");
-    lines.push("  context:");
-    for (const entry of config.transcription.context) {
-      lines.push(`    - tag: ${entry.tag}`);
-      if (entry.exclude_tag) {
-        lines.push(`      exclude_tag: ${entry.exclude_tag}`);
-      }
-      if (entry.include_metadata?.length) {
-        lines.push(`      include_metadata: [${entry.include_metadata.map((v) => `"${v}"`).join(", ")}]`);
+    if (config.transcription.diarize !== undefined) {
+      lines.push(`  diarize: ${config.transcription.diarize}`);
+    }
+    if (config.transcription.context?.length) {
+      lines.push("  context:");
+      for (const entry of config.transcription.context) {
+        lines.push(`    - tag: ${entry.tag}`);
+        if (entry.exclude_tag) {
+          lines.push(`      exclude_tag: ${entry.exclude_tag}`);
+        }
+        if (entry.include_metadata?.length) {
+          lines.push(`      include_metadata: [${entry.include_metadata.map((v) => `"${v}"`).join(", ")}]`);
+        }
       }
     }
   }
@@ -911,10 +925,10 @@ function parseVaultConfig(yaml: string, name: string): VaultConfig {
   // Parse tag_schemas
   config.tag_schemas = parseTagSchemas(yaml);
 
-  // Parse transcription.context (same shape as triggers' include_context)
-  const transcriptionContext = parseTranscriptionContext(yaml);
-  if (transcriptionContext) {
-    config.transcription = { context: transcriptionContext };
+  // Parse transcription section (`diarize` + `context`)
+  const transcription = parseTranscriptionSection(yaml);
+  if (transcription) {
+    config.transcription = transcription;
   }
 
   // Parse the per-vault auto_transcribe block — currently single boolean
@@ -974,11 +988,11 @@ function parseVaultConfig(yaml: string, name: string): VaultConfig {
 }
 
 /**
- * Parse the `transcription: { context: [...] }` section from vault.yaml.
- * Shape matches triggers' `action.include_context` so callers can reuse the
- * same `ContextPredicate` helpers from src/context.ts.
+ * Parse the `transcription: { diarize?, context?: [...] }` section from vault.yaml.
+ * `context` shape matches triggers' `action.include_context` so callers can reuse
+ * the same `ContextPredicate` helpers from src/context.ts.
  */
-function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | undefined {
+function parseTranscriptionSection(yaml: string): VaultConfig["transcription"] | undefined {
   const startMatch = yaml.match(/^transcription:\s*$/m);
   if (!startMatch) return undefined;
 
@@ -986,7 +1000,9 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
   const lines = yaml.slice(startIdx).split("\n");
 
   const entries: TriggerIncludeContext[] = [];
+  let diarize: boolean | "auto" | undefined;
   let inContext = false;
+  let contextIndent = 0;
   let current: TriggerIncludeContext | null = null;
 
   const pushCurrent = () => {
@@ -1000,8 +1016,28 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
     if (line.trim().length === 0) continue;
 
     const trimmed = line.trim();
+    const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
 
-    if (trimmed === "context:") { inContext = true; continue; }
+    if (trimmed.startsWith("#")) continue;
+    // A section key (`context:`, `diarize:`, ...) is any non-list line outside
+    // `context:` or at/left of its indent; list items may sit at the same indent.
+    if (!inContext || (indent <= contextIndent && !trimmed.startsWith("-"))) {
+      if (trimmed === "context:") {
+        inContext = true;
+        contextIndent = indent;
+        continue;
+      }
+      const diarizeMatch = trimmed.match(/^diarize:\s*["']?(true|false|auto)["']?\s*(?:#.*)?$/);
+      if (diarizeMatch) {
+        inContext = false;
+        const val = diarizeMatch[1]!;
+        diarize = val === "true" ? true : val === "false" ? false : "auto";
+        continue;
+      }
+      inContext = false;
+      continue;
+    }
+
     if (!inContext) continue;
 
     const itemStart = trimmed.match(/^-\s+(\w+):\s*(.*)$/);
@@ -1019,7 +1055,11 @@ function parseTranscriptionContext(yaml: string): TriggerIncludeContext[] | unde
   }
 
   pushCurrent();
-  return entries.length > 0 ? entries : undefined;
+  if (diarize === undefined && entries.length === 0) return undefined;
+  return {
+    ...(diarize !== undefined ? { diarize } : {}),
+    ...(entries.length > 0 ? { context: entries } : {}),
+  };
 }
 
 /**
@@ -1188,7 +1228,7 @@ function parseTriggers(yaml: string): TriggerConfig[] | undefined {
     // Top-level trigger field
     const eventsMatch = trimmed.match(/^events:\s*\[([^\]]*)\]/);
     if (eventsMatch) {
-      current.events = parseYamlList(eventsMatch[1]!) as Array<"created" | "updated">;
+      current.events = parseYamlList(eventsMatch[1]!) as TriggerEventName[];
       continue;
     }
 
@@ -1889,9 +1929,13 @@ export function setVaultOverrides(overrides: Map<string, { description?: string 
   for (const [name, o] of overrides) servedOverrides.set(name, o);
 }
 
-/** The description a vault serves: parachute.yaml's if it sets one, else the stored one (vault.yaml). */
+/**
+ * The description a vault serves: parachute.yaml's if it sets one, else the stored one (vault.yaml). A starter text an
+ * earlier release stored is served in today's wording (T-573: the old ones say to set it with `vault-info`).
+ */
 export function servedDescription(name: string, stored: string | null | undefined): string | undefined {
-  return servedOverrides.get(name)?.description ?? stored ?? undefined;
+  const served = servedOverrides.get(name)?.description ?? stored ?? undefined;
+  return served === undefined ? undefined : currentStarterDescription(served);
 }
 
 export class UnreadablePrivateTagsError extends Error {
@@ -1899,6 +1943,23 @@ export class UnreadablePrivateTagsError extends Error {
     super("vault.yaml has an unreadable private_tags key; fix it by hand before editing this vault's config");
     this.name = "UnreadablePrivateTagsError";
   }
+}
+
+/**
+ * The vaults this process is making (wrote the first vault.yaml of, database not yet opened), by database path
+ * (T-700 P0-1). Only the process making a vault opens its database before there is one; anywhere else a vault.yaml without its vault.db is a vault
+ * whose data is missing, never one to make again empty (vault-store.ts VaultDataMissingError).
+ */
+const madeHere = new Set<string>();
+
+/** Whether this process is making the vault (wrote its first vault.yaml, hasn't opened its vault.db yet). */
+export function vaultMadeHere(name: string): boolean {
+  return madeHere.has(vaultDbPath(name));
+}
+
+/** The vault's database is made: from here on, its vault.db going missing is data missing, here too. */
+export function vaultDbMade(name: string): void {
+  madeHere.delete(vaultDbPath(name));
 }
 
 export function writeVaultConfig(config: VaultConfig, nameOnlySource?: string): void {
@@ -1911,6 +1972,7 @@ export function writeVaultConfig(config: VaultConfig, nameOnlySource?: string): 
   const dir = vaultDir(config.name);
   mkdirSync(dir, { recursive: true });
   const configPath = vaultConfigPath(config.name);
+  if (!existsSync(configPath)) madeHere.add(vaultDbPath(config.name));
   // Rename changes only identity. Preserve even unknown fields and raw YAML
   // (including private_tags) that this version's serializer cannot round-trip.
   const yaml = nameOnlySource === undefined ? serializeVaultConfig(config)

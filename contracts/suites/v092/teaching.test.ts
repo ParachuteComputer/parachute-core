@@ -2,8 +2,8 @@
 // only what is deterministic at the door, so the eval and the door can't drift apart.
 //   - the nearest existing name when a new type or field is close to one (a warning, never a refusal);
 //   - the tag map in `vault-info` capped, saying how many types there are;
-//   - the four field options that exist but aren't taught (`reference`, `required`, `strict`, `cardinality`) are in
-//     manage-types' own schema, which an AI reads without asking for help;
+//   - the four field options that exist but aren't taught (`reference`, `required`, `strict`, and a list: `many`, the
+//     schema-34 name for `cardinality: "many"`, which stays an alias) are in manage-types' own schema, which an AI reads without asking for help;
 //   - query-records says search needs every word.
 // "Invent a type when none fits" is words only, judged by the eval (reported apart), so it has no contract here.
 import { describe, expect, test } from "bun:test";
@@ -17,7 +17,7 @@ describe("0.9.2 teaching", () => {
   test("a new type one letter from an existing type is accepted with a warning naming the existing one", async () => {
     const base = `meeting${runId("n")}`;
     const near = base.replace("meeting", "meetng");
-    expect((await api.put(`/tags/${enc(base)}`, { fields: { held_on: { type: "date" } } })).status).toBe(200);
+    expect((await api.put(`/types/${enc(base)}`, { fields: { held_on: { type: "date" } } })).status).toBe(200);
     const m = await mcp("write");
     try {
       const made: any = await m.call("create-record", { path: `${runId("t")}/x`, types: [near], fields: { held_on: "2026-11-10" } });
@@ -31,7 +31,7 @@ describe("0.9.2 teaching", () => {
     const tag = runId("t");
     const field = `status_${runId("f")}`;
     const near = field.replace("status", "statu"); // one letter deleted
-    expect((await api.put(`/tags/${enc(tag)}`, { fields: { [field]: { type: "string" } } })).status).toBe(200);
+    expect((await api.put(`/types/${enc(tag)}`, { fields: { [field]: { type: "string" } } })).status).toBe(200);
     const made = await rest("write").post("/notes", { content: "", path: `${runId("t")}/y`, tags: [tag], metadata: { [near]: "open" } });
     expect(made.status).toBe(201);
     expect(made.body.metadata[near]).toBe("open");
@@ -61,7 +61,7 @@ describe("0.9.2 teaching", () => {
     }
   });
 
-  test("manage-types' own schema teaches reference, required, strict and cardinality, without a call to help", async () => {
+  test("manage-types' own schema teaches reference, required, strict and many (a list), without a call to help", async () => {
     // The full reference (`vault-info {help: "manage-types"}`) already has all four; an AI that doesn't ask for it
     // sees only the tool's description and input schema, and that is where they're missing today.
     // An admin session: manage-types changes types, so a read or write session isn't shown it at all (as written
@@ -70,7 +70,10 @@ describe("0.9.2 teaching", () => {
     try {
       must(!!(await m.tools()).find((t) => t.name === "manage-types"), "setup: an admin session lists manage-types");
       const tool = said((await m.tools()).find((t) => t.name === "manage-types"));
-      const missing = ["reference", "required", "strict", "cardinality"].filter((w) => !tool.includes(w));
+      // A list is `many` since schema 34 (SPEC §2.5; `cardinality: "many"` is its alias, so either teaches it). `many`
+      // as an option (`many?`, `many:`, `"many"`), not the word in prose ("how many").
+      const missing = ["reference", "required", "strict"].filter((w) => !tool.includes(w));
+      if (!/\bmany\?|\bmany\b\\?"?:|\\?"many\\?"|cardinality/.test(tool)) missing.push("many (a list)");
       must(missing.length === 0, `untaught: ${missing.join(", ")}`);
     } finally {
       await m.close();

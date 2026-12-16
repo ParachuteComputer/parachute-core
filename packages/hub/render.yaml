@@ -80,7 +80,7 @@ services:
 
       # Modules installed via admin SPA cascade to this channel by
       # default. `latest` is the right default for most operators
-      # (stable releases of vault / app / scribe / runner). Flip to
+      # (stable releases of vault / app / surface). Flip to
       # `rc` in your Render dashboard if you want the rc cascade
       # (pre-release modules; useful for dev/testing). Per-call
       # `--channel` and `--tag` still override on the install command.

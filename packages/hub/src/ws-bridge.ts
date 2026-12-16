@@ -44,6 +44,9 @@
  * outside `ws.data`, so a dropped socket leaks nothing.
  */
 
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 
 /**
@@ -53,6 +56,211 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
  * slow or stalled consumer can pin in hub memory per connection.
  */
 export const DEFAULT_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+
+/**
+ * An upstream WebSocket already opened by `dialUpstreamForUpgrade` before the
+ * hub upgraded the client socket (P1-6). Buffers any early frames/close/error
+ * emitted between upstream `open` and `ws-bridge`'s `open(ws)` attaching so
+ * nothing can slip through the handoff window.
+ */
+export interface PreconnectedUpstream {
+  socket: WebSocket;
+  earlyMessages: (string | ArrayBuffer)[];
+  earlyClose: { code: number; reason: string } | null;
+  earlyError: boolean;
+  detach(): void;
+}
+
+/** Result of dialing the upstream before calling `server.upgrade()`. */
+export type UpstreamUpgradeAttempt =
+  | { kind: "open"; preconnected: PreconnectedUpstream }
+  | { kind: "refused"; response: Response }
+  | { kind: "connect_error" };
+
+const DEFAULT_UPSTREAM_DIAL_TIMEOUT_MS = 5_000;
+const MAX_REFUSAL_BODY_BYTES = 1024 * 1024;
+const REFUSAL_HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function probeUpstreamUpgradeRefusal(
+  upstreamUrl: string,
+  upstreamHeaders: Record<string, string>,
+  fallbackStatus: number,
+  timeoutMs: number,
+): Promise<Response> {
+  return new Promise<Response>((resolve) => {
+    const parsed = new URL(upstreamUrl);
+    const req = (parsed.protocol === "wss:" ? https : http).request({
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "wss:" ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "GET",
+      headers: {
+        ...upstreamHeaders,
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": randomBytes(16).toString("base64"),
+      },
+      timeout: timeoutMs,
+    });
+    let settled = false;
+    const finish = (res: Response) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    req.on("response", (res) => {
+      const status = res.statusCode ?? fallbackStatus;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer) => {
+        if (total >= MAX_REFUSAL_BODY_BYTES) return;
+        const take = chunk.subarray(0, MAX_REFUSAL_BODY_BYTES - total);
+        chunks.push(take);
+        total += take.length;
+      });
+      res.on("end", () => {
+        const headers = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (val === undefined) continue;
+          if (REFUSAL_HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
+          if (Array.isArray(val)) {
+            for (const v of val) headers.append(key, v);
+          } else {
+            headers.set(key, val);
+          }
+        }
+        headers.delete("content-length");
+        finish(new Response(Buffer.concat(chunks), { status, headers }));
+      });
+      res.on("error", () => finish(new Response(null, { status })));
+    });
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      finish(new Response(null, { status: fallbackStatus }));
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish(new Response(null, { status: fallbackStatus }));
+    });
+    req.on("error", () => finish(new Response(null, { status: fallbackStatus })));
+    req.end();
+  });
+}
+
+/**
+ * Dial the upstream WebSocket BEFORE upgrading the client socket so that an
+ * HTTP 4xx/5xx refusal from the upstream (for example the vault's `400
+ * invalid_query` on `snapshot=bogus`, `401`, `403`, `404`, `503`) is returned
+ * directly to the client with its exact HTTP status, headers, and body instead
+ * of upgrading to `101` and immediately closing with `1011 upstream error`.
+ */
+export function dialUpstreamForUpgrade(
+  upstreamUrl: string,
+  upstreamHeaders: Record<string, string>,
+  opts: { timeoutMs?: number } = {},
+): Promise<UpstreamUpgradeAttempt> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_UPSTREAM_DIAL_TIMEOUT_MS;
+  return new Promise<UpstreamUpgradeAttempt>((resolve) => {
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(upstreamUrl, { headers: upstreamHeaders } as unknown as string[]);
+    } catch {
+      resolve({ kind: "connect_error" });
+      return;
+    }
+    socket.binaryType = "arraybuffer";
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanupHandshake();
+      closeQuietly(() => socket.close(1000, ""));
+      resolve({ kind: "connect_error" });
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    const onOpen = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupHandshake();
+
+      const earlyMessages: (string | ArrayBuffer)[] = [];
+      const preconnected: PreconnectedUpstream = {
+        socket,
+        earlyMessages,
+        earlyClose: null,
+        earlyError: false,
+        detach() {
+          socket.removeEventListener("message", onEarlyMessage);
+          socket.removeEventListener("close", onEarlyClose);
+          socket.removeEventListener("error", onEarlyError);
+        },
+      };
+      const onEarlyMessage = (ev: MessageEvent) => {
+        earlyMessages.push(ev.data as string | ArrayBuffer);
+      };
+      const onEarlyClose = (ev: CloseEvent) => {
+        preconnected.earlyClose = { code: ev.code, reason: ev.reason };
+      };
+      const onEarlyError = () => {
+        preconnected.earlyError = true;
+      };
+      socket.addEventListener("message", onEarlyMessage);
+      socket.addEventListener("close", onEarlyClose);
+      socket.addEventListener("error", onEarlyError);
+
+      resolve({ kind: "open", preconnected });
+    };
+
+    const onError = (ev: Event) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupHandshake();
+      const rawMessage = (ev as unknown as { message?: unknown }).message;
+      const message = typeof rawMessage === "string" ? rawMessage : "";
+      const m = /Expected 101 status code:\s*(\d{3})/.exec(message);
+      const status = m ? Number(m[1]) : 0;
+      if (status >= 400 && status < 600) {
+        void probeUpstreamUpgradeRefusal(upstreamUrl, upstreamHeaders, status, timeoutMs).then(
+          (response) => resolve({ kind: "refused", response }),
+        );
+        return;
+      }
+      resolve({ kind: "connect_error" });
+    };
+
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupHandshake();
+      resolve({ kind: "connect_error" });
+    };
+
+    const cleanupHandshake = () => {
+      socket.removeEventListener("open", onOpen);
+      socket.removeEventListener("error", onError);
+      socket.removeEventListener("close", onClose);
+    };
+
+    socket.addEventListener("open", onOpen);
+    socket.addEventListener("error", onError);
+    socket.addEventListener("close", onClose);
+  });
+}
 
 /**
  * Per-connection payload attached at `server.upgrade(req, { data })` time by
@@ -76,6 +284,12 @@ export interface WsBridgeData {
    * have to care about caps.
    */
   releaseCap?: () => void;
+  /**
+   * Pre-connected upstream WebSocket opened before `server.upgrade()` (P1-6).
+   * Consumed once by `open(ws)` so the bridge avoids opening a second upstream
+   * connection on the happy path.
+   */
+  preconnectedUpstream?: PreconnectedUpstream;
   /** Internal bridge state — attached by `open()`, owned by this module. */
   _bridge?: BridgeState;
 }
@@ -163,19 +377,26 @@ export function createWsBridgeHandlers(opts: WsBridgeOptions = {}): WebSocketHan
 
   return {
     open(ws) {
+      const pre = ws.data.preconnectedUpstream;
+      ws.data.preconnectedUpstream = undefined;
       let upstream: WebSocket;
-      try {
-        upstream = connect(ws.data.upstreamUrl, ws.data.upstreamHeaders);
-      } catch (err) {
-        logger.warn(
-          `[ws-bridge] upstream connect threw for ${ws.data.upstreamUrl}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-        closeQuietly(() => ws.close(1011, "upstream connect failed"));
-        return;
+      if (pre) {
+        pre.detach();
+        upstream = pre.socket;
+      } else {
+        try {
+          upstream = connect(ws.data.upstreamUrl, ws.data.upstreamHeaders);
+        } catch (err) {
+          logger.warn(
+            `[ws-bridge] upstream connect threw for ${ws.data.upstreamUrl}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+          closeQuietly(() => ws.close(1011, "upstream connect failed"));
+          return;
+        }
+        upstream.binaryType = "arraybuffer";
       }
-      upstream.binaryType = "arraybuffer";
       const state: BridgeState = { upstream, pending: [], pendingBytes: 0, closed: false };
       ws.data._bridge = state;
 
@@ -211,6 +432,30 @@ export function createWsBridgeHandlers(opts: WsBridgeOptions = {}): WebSocketHan
         // a no-op afterwards thanks to the `closed` latch.
         closeBoth(ws, state, 1011, "upstream error");
       });
+
+      if (pre) {
+        for (const data of pre.earlyMessages) {
+          if (state.closed) break;
+          ws.send(typeof data === "string" ? data : new Uint8Array(data));
+          if (ws.getBufferedAmount() > cap) {
+            closeBoth(ws, state, 1011, "bridge backpressure cap exceeded");
+            break;
+          }
+        }
+        if (!state.closed) {
+          if (pre.earlyError) {
+            closeBoth(ws, state, 1011, "upstream error");
+          } else if (pre.earlyClose) {
+            state.closed = true;
+            closeQuietly(() =>
+              ws.close(
+                sendableCloseCode(pre.earlyClose!.code),
+                trimReason(pre.earlyClose!.reason),
+              ),
+            );
+          }
+        }
+      }
     },
 
     message(ws, message) {
@@ -242,6 +487,14 @@ export function createWsBridgeHandlers(opts: WsBridgeOptions = {}): WebSocketHan
       // one teardown funnel every accepted socket passes through. The
       // closure latches, so re-entry is harmless.
       ws.data.releaseCap?.();
+      // A socket that closed before open() took its pre-dialed upstream: close that one too, or the vault keeps an
+      // idle subscribe socket holding one of its slots.
+      const pre = ws.data.preconnectedUpstream;
+      if (pre) {
+        ws.data.preconnectedUpstream = undefined;
+        pre.detach();
+        closeQuietly(() => pre.socket.close(1000, ""));
+      }
       // Client → upstream close propagation. Bun 1.3.13 delivered the
       // close CODE but an empty `reason` on this callback; Bun 1.4
       // forwards the reason. The bridge already passes both through.

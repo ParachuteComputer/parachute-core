@@ -49,7 +49,7 @@ const setCookie = (r: Response, name: string) => {
 };
 
 /** The person approves the app on the door's own consent screen. Returns where the door sends the browser. */
-async function approve(authorizeEndpoint: string, params: Record<string, string>, form: Record<string, string> = {}): Promise<string> {
+export async function approve(authorizeEndpoint: string, params: Record<string, string>, form: Record<string, string> = {}): Promise<string> {
   const d = door();
   if (d.signIn.how !== "cookie") throw new Error("approve: this door's owner signs in with a key; the consent screen needs a browser session");
   const first = await safeFetch(`${authorizeEndpoint}?${new URLSearchParams(params)}`, { headers: { cookie: d.signIn.cookie } });
@@ -183,28 +183,46 @@ export async function connect(opts: { scope?: (vault: string) => string; appName
   return { ...disc, clientId, access: body.access_token, refresh: body.refresh_token, scope: body.scope, tokenEndpoint: as.token_endpoint, revocationEndpoint: as.revocation_endpoint, tokenReply: body };
 }
 
-/**
- * The account door's consent, per vault (0.9.1 "one multi-vault door"): an app asks for the account door
- * (`account:vaults`, as its protected-resource document says), and the person chooses a level for each vault:
- * none, read or write. The form posts `account_vault_levels=1` and one `vault_level:<vault>` = `none|read|write`
- * per vault; a vault not posted is none. Returns the token reply, or the refusal when the door refuses the choice.
- */
-export async function connectAccount(opts: { appName: string; levels: Record<string, string>; scope?: string }): Promise<
-  { ok: true; access: string; scope: string } | { ok: false; refusal: string }
-> {
+/** Cold request to the account door (`door().accountMcp`): 401 -> PRM -> authorization server metadata. */
+export async function discoverAccount(): Promise<Discovery & { prmUrl: string }> {
   const d = door();
-  const resource = `${d.issuer}/account/mcp`;
+  const resource = d.accountMcp;
   const cold = await safeFetch(resource, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   });
   expect(cold.status).toBe(401);
-  const prmUrl = (cold.headers.get("www-authenticate") ?? "").match(/resource_metadata="([^"]+)"/)?.[1];
+  const challenge = cold.headers.get("www-authenticate") ?? "";
+  const prmUrl = challenge.match(/resource_metadata="([^"]+)"/)?.[1];
   expect(prmUrl).toBeString();
-  const prm = await (await safeFetch(prmUrl!)).json();
+  const prmRes = await safeFetch(prmUrl!);
+  expect(prmRes.status).toBe(200);
+  const prm = await prmRes.json();
+  expect(prm.resource).toBe(resource);
+  expect(prm.authorization_servers?.[0]).toBe(d.issuer);
   expect(prm.scopes_supported).toContain("account:vaults");
-  const as = await (await safeFetch(`${d.issuer}/.well-known/oauth-authorization-server`)).json();
+  const asOrigin = String(prm.authorization_servers[0]).replace(/\/$/, "");
+  const asRes = await safeFetch(`${asOrigin}/.well-known/oauth-authorization-server`);
+  expect(asRes.status).toBe(200);
+  const as = await asRes.json();
+  expect(as.issuer).toBe(d.issuer);
+  return { prm, as, challenge, prmUrl: prmUrl! };
+}
+
+/**
+ * The account door's consent (0.9.1 "one multi-vault door"): an app asks for the account door (`account:vaults`, as
+ * its protected-resource document says). When `levels` is given, the form posts `account_vault_levels=1` and one
+ * `vault_level:<vault>` = `none|read|write` per vault; a vault not posted is none. When `levels` is omitted, the
+ * person approves the level-less `account:vaults` grant (the owner's full account-door session).
+ */
+export async function connectAccount(opts: { appName: string; levels?: Record<string, string>; scope?: string }): Promise<
+  | { ok: true; access: string; scope: string; refresh?: string; clientId: string; tokenReply: Record<string, unknown>; prm: any; as: any; challenge: string; prmUrl: string }
+  | { ok: false; refusal: string }
+> {
+  const d = door();
+  const resource = d.accountMcp;
+  const { prm, as, challenge, prmUrl } = await discoverAccount();
   const reg = await safeFetch(as.registration_endpoint, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -212,6 +230,7 @@ export async function connectAccount(opts: { appName: string; levels: Record<str
   });
   expect([200, 201]).toContain(reg.status);
   const clientId = (await reg.json()).client_id;
+  expect(clientId).toBeString();
   const verifier = randomBytes(32).toString("base64url");
   const state = randomBytes(8).toString("hex");
   const params = {
@@ -224,8 +243,11 @@ export async function connectAccount(opts: { appName: string; levels: Record<str
     state,
     resource,
   };
-  const form: Record<string, string> = { account_vault_levels: "1" };
-  for (const [v, level] of Object.entries(opts.levels)) form[`vault_level:${v}`] = level;
+  const form: Record<string, string> = {};
+  if (opts.levels) {
+    form.account_vault_levels = "1";
+    for (const [v, level] of Object.entries(opts.levels)) form[`vault_level:${v}`] = level;
+  }
   let location: string;
   try {
     location = await approve(as.authorization_endpoint, params, form);
@@ -242,5 +264,5 @@ export async function connectAccount(opts: { appName: string; levels: Record<str
   });
   expect(tok.status, (await tok.clone().text()).slice(0, 300)).toBe(200);
   const body = await tok.json();
-  return { ok: true, access: body.access_token, scope: body.scope };
+  return { ok: true, access: body.access_token, scope: body.scope, refresh: body.refresh_token, clientId, tokenReply: body, prm, as, challenge, prmUrl };
 }

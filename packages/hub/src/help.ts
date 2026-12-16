@@ -38,15 +38,15 @@ Usage:
                                     (a git-native PAT for pushing to a surface)
   parachute hub set-origin <url>    set the canonical public hub origin (OAuth issuer)
                                     — for reverse-proxy / Caddy-direct boxes
-  parachute vault <args...>         vault-specific ops (tokens, 2fa, config, init,
-                                    etc.) — forwards to parachute-vault.
-                                    For lifecycle, use \`parachute start|stop|restart|logs vault\`.
-                                    \`vault remove <name>\` is routed through the hub's
+  parachute vault <args...>         vault-specific ops (list, new, rename, rm, import,
+                                    export, history, schema, pack, channel).
+                                    For lifecycle, use \`parachute start|stop|restart|logs\`.
+                                    \`vault rm <name>\` is routed through the hub's
                                     identity cascade (revokes the vault's tokens/grants),
                                     not the raw mechanics-only delete.
-                                    \`vault attach-channel|detach-channel|list-channels\`
-                                    are hub-side: they bind a Buzz channel to a vault.
-                                    \`vault sync-channels\` runs one membership reconcile pass now.
+                                    \`vault channel attach|detach|list|sync\`
+                                    are hub-side: they bind a Buzz channel to a vault and
+                                    reconcile membership.
 
 Flags:
   --help, -h                        show this help (also per-subcommand: \`parachute <cmd> --help\`)
@@ -84,21 +84,20 @@ Usage:
   parachute install all       [--channel rc|latest] [--tag <name>] [--no-start]
 
 Services:
-  ${knownServices().join(", ")}
-  all                               install every known service in turn
+  ${knownServices().filter(isInstallableShort).join(", ")}
+  all                               install every installable service in turn
 
 What it does:
   1. bun add -g @openparachute/<service>[@<tag>]
   2. register + start the module under the hub supervisor (LIGHT by default —
      no interactive interview; for vault: no vault-name / MCP / token prompts
      and no competing standalone daemon). Pass \`--interactive\` to run the
-     service's own full setup (e.g. \`parachute-vault init\`) instead.
+     service's own full setup instead.
   3. assign a canonical port (1939–1949) and reflect it in
      \`~/.parachute/services.json\` — the single source of truth at boot
      (services follow a 4-tier resolvePort ladder; services.json wins).
   4. verify the service registered itself in ~/.parachute/services.json
-  5. for scribe in a TTY: prompt for transcription provider + API key
-  6. start the service in the background (idempotent — no-op if already up)
+  5. start the service in the background (idempotent — no-op if already up)
 
 Flags:
   --channel rc|latest       npm dist-tag channel for the install. Defaults to
@@ -121,26 +120,19 @@ Flags:
                             crash-loop, #580) — prefer the light default + manage
                             from the admin UI unless you specifically want the
                             old interview.
-                            Known: parakeet-mlx (default), onnx-asr, whisper, groq, openai.
-                            Skips the interactive picker.
-                            Stored in ~/.parachute/scribe/.env. Only meaningful for
-                            cloud providers (groq → GROQ_API_KEY, openai → OPENAI_API_KEY).
 
 Environment:
   PARACHUTE_INSTALL_CHANNEL=rc|latest
                             cluster-wide default channel. Lets a Render deploy
-                            running the hub at \`@rc\` cascade rc to vault / surface /
-                            scribe installed via the admin SPA — without
-                            an explicit \`--channel\` per call. Loses to \`--channel\`
-                            and \`--tag\`. Defaults to \`latest\` when unset.
+                            running the hub at \`@rc\` cascade rc to vault / surface
+                            installed via the admin SPA — without an explicit
+                            \`--channel\` per call. Loses to \`--channel\` and
+                            \`--tag\`. Defaults to \`latest\` when unset.
 
 Examples:
   parachute install vault                                   # light: installs + starts vault, points you at the admin UI
   parachute install vault --interactive                     # full interactive vault init (name / MCP / token prompts)
   parachute install surface                                 # installs surface (auto-bootstraps Notes)
-  parachute install notes                                   # legacy notes-daemon — deprecated; use \`parachute install surface\` instead
-  parachute install scribe                                  # installs, prompts for provider, starts scribe
-                                                            # non-interactive scribe setup
   parachute install vault --channel rc                      # pin to rc dist-tag
   PARACHUTE_INSTALL_CHANNEL=rc parachute install vault      # same, env-driven
   parachute install vault --tag 0.3.0-rc.1                  # pin to an exact version (wins over --channel)
@@ -169,7 +161,7 @@ What it does:
   Fresh-install front door, one command for both laptops AND remote
   servers (EC2, DigitalOcean, Hetzner, any VPS). The admin SPA already
   walks operators through the rest (install vault, set up the admin
-  user, install scribe / surface); this command's only job is to
+  user, install surface); this command's only job is to
   get you to that wizard.
 
   Idempotent — every re-run is safe:
@@ -203,16 +195,16 @@ Flags:
                             vault below the hub. Also honors PARACHUTE_CHANNEL /
                             PARACHUTE_INSTALL_CHANNEL env when the flag is absent.
   --hub-origin <url>        set the canonical public origin (OAuth issuer) BEFORE
-                            the hub + modules start, so vault/scribe come up
+                            the hub + modules start, so vault comes up
                             accepting it in one pass. For reverse-proxy /
                             Caddy-direct boxes that bind loopback but are reached
                             over a public HTTPS URL (e.g. https://<ip>.sslip.io).
   --vault-name <name>       create the first vault in one shot (#478 Part 2).
-                            Runs \`parachute-vault create <name>\` after the hub
-                            is up. Non-fatal on re-run — \`create\` exits
-                            non-zero if the vault already exists, and that's
-                            tolerated. Must be a valid vault name: lowercase
-                            alphanumeric + hyphens/underscores, 2–32 chars.
+                            Runs \`parachute vault new <name>\` after the hub
+                            is up. Non-fatal on re-run — exits non-zero if the
+                            vault already exists, and that's tolerated. Must be
+                            a valid vault name: lowercase alphanumeric +
+                            hyphens/underscores, 2–32 chars.
                             Without this flag, the wizard owns vault creation
                             (the default experience is unchanged).
   --cli-wizard              skip the "browser or CLI?" prompt and walk the wizard
@@ -310,14 +302,13 @@ What it does:
   1. surveys ~/.parachute/services.json — already-installed services are
      reported, then skipped from the picker
   2. shows a numbered multi-select for the remaining first-party services
-     (vault, app, scribe; channel is exploratory and only offered by name)
+     (vault, app, surface)
   3. pre-collects all interactive answers up front so the installs can run
      without further prompting:
        - vault: vault name (default \`default\`)
-       - scribe: transcription provider + API key for cloud providers
   4. iterates \`parachute install <svc>\` per pick, threading the collected
      answers and the shared --tag / --no-start flags
-  5. prints a summary banner with the running URLs (hub, vault, app, scribe)
+  5. prints a summary banner with the running URLs (hub, vault, app)
      and a hint for connecting Claude Code
 
 Behavior:
@@ -441,10 +432,9 @@ What it does:
 Flags:
   --json     emit a single JSON object instead of the human report
   --fix      repair canonical-port drift in services.json, rebuild stale
-             history hints of a vault (was \`parachute-vault history
-             rebuild-state\`) and delete OAuth clients nothing uses (was
-             \`parachute auth reap-clients\`) — and ONLY those. It is NOT a
-             "fix everything" flag; every other check stays report-only.
+             history hints of a vault, and delete unused OAuth clients — and
+             ONLY those. It is NOT a "fix everything" flag; every other check
+             stays report-only.
              Shows what changes first, then confirms before writing (a TTY
              prompts; --yes skips the prompt; a non-TTY without --yes lists
              what it would do and changes nothing). Idempotent.
@@ -583,12 +573,10 @@ Flags:
 
 Examples:
   parachute start                   bring everything up
-  parachute start vault             just vault, via the supervisor
-  parachute logs vault              watch what just started
+  parachute logs                    watch what just started
 
 Module start commands (run by the supervisor under \`serve\`):
-  vault     parachute-vault serve
-  scribe    parachute-scribe serve
+  vault     runs inside \`parachute serve\` itself (no separate process)
   surface   parachute-surface serve
   app       bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]> --package @openparachute/app
   notes     bun <cli>/bundle-serve.ts --port <configured> --mount <paths[0]>   # back-compat: legacy notes-daemon
@@ -702,9 +690,8 @@ export function logsHelp(): string {
   return `parachute logs — print service logs
 
 Usage:
-  parachute logs <service>          print the last 200 lines
-  parachute logs <service> -f       tail the log (like \`tail -f\`)
-  parachute logs hub                the full hub log (every module interleaved)
+  parachute logs [-f]               print the last 200 lines (-f to tail)
+  parachute logs <service> [-f]     filter logs to one service
 
 Where logs live:
   Supervised modules (the normal shape — hub-as-supervisor) write through
@@ -712,11 +699,11 @@ Where logs live:
   ~/.parachute/hub/logs/hub.log with a \`[<service>]\` line prefix.
   \`parachute logs <service>\` reads that stream filtered to the service's
   lines, prefix stripped (-n caps the MATCHING lines, not raw hub-log
-  lines; \`logs hub\` is unfiltered). A legacy per-service file
+  lines; \`parachute logs\` is unfiltered). A legacy per-service file
   (~/.parachute/<service>/logs/<service>.log) is read instead when it is
   fresher than the hub log — the pre-supervised install shape.
 
-If no log lines exist yet, prints a hint to \`parachute start <service>\`.
+If no log lines exist yet, prints a hint to \`parachute start\`.
 `;
 }
 
@@ -744,7 +731,7 @@ Flags:
                                     process with its vault, in the host's home,
                                     on 127.0.0.1 only, offline, managed by the
                                     host. Set it up with
-                                    \`parachute bootstrap --embedded\`.
+                                    \`parachute setup --embedded\`.
   --vault-listen 127.0.0.1:<port>   (embedded) the vault's port (default the
                                     home's vault/config.yaml, then 1940)
 
@@ -905,7 +892,7 @@ token revoke <jti>         revoke a deploy token by jti (find it via \`token lis
                            Effective immediately — the git endpoint rejects it on
                            the next push (per-request revocation check). Idempotent.
                            Refuses non-deploy-token jtis — use
-                           \`parachute auth revoke-token\` for those.
+                           \`parachute keys revoke <name|jti>\` for those.
 
 The remote-client setup (git-native, no \`gh\`, no parachute install needed):
 
@@ -923,7 +910,7 @@ The remote-client setup (git-native, no \`gh\`, no parachute install needed):
 Auth:
   mint / list / revoke require the on-disk operator token to carry
   \`parachute:host:auth\` (the \`auth\` or \`admin\` scope-set) — the same gate as
-  \`parachute auth mint-token\`. Run \`parachute auth set-password\` (first run) or
-  \`parachute auth rotate-operator\` if you don't have one.
+  \`parachute keys new\`. Run \`parachute user password\` if you don't have an
+  operator credential.
 `;
 }

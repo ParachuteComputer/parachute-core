@@ -40,6 +40,11 @@ on:
     branches: [main, next]
   pull_request:
   workflow_dispatch:
+    inputs:
+      nightly:
+        description: "the nightly run (nightly.yml): also fail on a drift entry in deliberate.json past its review_by"
+        type: boolean
+        default: false
 
 concurrency:
   # A newer push cancels a stale fast run on the same PR or on next. A release's full run is never cancelled: on a
@@ -67,6 +72,9 @@ jobs:
         run: bun scripts/check-dependency-tree.ts . packages/vault/bun.lock packages/hub/bun.lock
       - name: the agent-facing docs (AGENTS.md, CLAUDE.md, PROCESS.md) name only paths that exist
         run: bun scripts/check-doc-paths.ts
+      # core's copy against itself (names, catalogue, checker); against the app's next: applet-parts-drift.yml
+      - name: the synced applet parts catalogue and the code checker's parachute exports agree
+        run: bun scripts/sync-applet-parts.ts --self-check
       - name: typecheck (cli, vault, hub)
         run: |
           bun run --cwd packages/cli typecheck
@@ -217,6 +225,9 @@ jobs:
           CANDIDATE_DIR: ${{ runner.temp }}/build/candidate
           DOOR_RESULTS: ${{ runner.temp }}/doors-v1
         run: bun run doors -- --doors box suites/door-v1
+      - name: no drift in deliberate.json is past its review_by date (the nightly run only; a pull request or a manual run never fails for the calendar)
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.nightly }}
+        run: bun run doors:expired
       - name: what failed (the box's output and the comparison)
         if: failure()
         shell: bash

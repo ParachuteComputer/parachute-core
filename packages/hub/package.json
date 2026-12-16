@@ -1,6 +1,6 @@
 {
   "name": "@openparachute/hub",
-  "version": "0.9.1-pre.1",
+  "version": "0.9.1-pre.2",
   "description": "parachute — the local hub for the Parachute ecosystem (discovery, ports, lifecycle, soon OAuth).",
   "homepage": "https://github.com/ParachuteComputer/parachute-hub#readme",
   "license": "AGPL-3.0",
@@ -13,6 +13,12 @@
     "parachute": "src/cli.ts"
   },
   "workspaces": ["packages/*"],
+  "imports": {
+    "#push": {
+      "types": "./src/vendor/push/types/index.d.ts",
+      "default": "./src/vendor/push/src/index.ts"
+    }
+  },
   "files": ["src", "web/ui/dist", "scripts/git-credential-parachute", "README.md", "LICENSE"],
   "repository": {
     "type": "git",

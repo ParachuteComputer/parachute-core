@@ -1,452 +1,245 @@
 /**
- * Transcription provider selection + `transcribe-cpp` path resolution
- * (scribe-fold Phase 2a).
+ * Transcription engine, model, and HTTP extension selection.
  *
- * Vault now ships TWO transcription providers behind the Phase 1
- * `TranscriptionProvider` seam:
- *
- *   - `scribe-http` — the remote/compat provider (the DEFAULT; existing scribe
- *     installs are unchanged);
- *   - `transcribe-cpp` — a local, no-Python provider that subprocesses the
- *     prebuilt `transcribe-cli` (opt-in via `transcription install` + config).
- *
- * The active provider is chosen by the `TRANSCRIPTION_PROVIDER` env var
- * (persisted in `~/.parachute/vault/.env`), resolved here so the worker boot
- * (`server.ts`) and the capability flag (`capability.ts`) agree on one source
- * of truth. Unset ⇒ `whisper-cpp` UNLESS a scribe is actually reachable, in
- * which case `scribe-http` (see `resolveTranscriptionProviderName`).
- *
- * The `transcribe-cli` binary, GGUF model, and runtime shared libraries live
- * under `$PARACHUTE_HOME/transcription/` (parallel to the vault's other
- * ecosystem state), written there by `transcription install`. NOTE:
- * transcribe.cpp v0.1.1 ships a *library*, not a prebuilt CLI, so after an
- * install the `libs/` + `models/` are present but `bin/transcribe-cli` may be
- * absent until a CLI is built or `TRANSCRIBE_CPP_BIN` is set — the readiness
- * checks below gate on the binary existing. Paths are resolved per-call so
- * `PARACHUTE_HOME` overrides (tests, Docker) apply.
+ * Unified configuration vocabulary (T-701 Slice C3):
+ *   - `transcription.engine` / `TRANSCRIPTION_ENGINE`: `"local"` | `"http"` | `"off"`
+ *     (falls back to legacy `TRANSCRIPTION_PROVIDER` for one release, mapping
+ *     `"whisper-cpp"` → `"local"` and `"scribe-http"` → `"http"`).
+ *   - `transcription.model` / `TRANSCRIPTION_MODEL`: model id (defaults to the
+ *     catalog default for `local`; omitted for `http` unless explicitly set).
+ *   - `transcription.url` / `TRANSCRIPTION_URL` (fallback: legacy `SCRIBE_URL`).
+ *   - `TRANSCRIPTION_TOKEN` (`.env` secret; fallback: legacy `SCRIBE_AUTH_TOKEN`).
+ *   - `transcription.http_extensions` / `TRANSCRIPTION_HTTP_EXTENSIONS`: boolean
+ *     (default `true` on a box).
  */
 
-import { join } from "path";
-import { homedir } from "os";
-import { existsSync, readFileSync } from "fs";
-import { DEFAULT_MODEL_ID } from "./models.ts";
-import { resolveScribeUrl } from "../scribe-discovery.ts";
+import { DEFAULT_MODEL_ID, findModel } from "./models.ts";
+import { resolveTranscriptionUrl } from "../scribe-discovery.ts";
 
-export const TRANSCRIPTION_PROVIDERS = [
-  "whisper-cpp",
-  "scribe-http",
+export const TRANSCRIPTION_ENGINES = [
+  "local",
+  "http",
+  "off",
+] as const;
+export type TranscriptionEngineName = (typeof TRANSCRIPTION_ENGINES)[number];
+
+/** Back-compat alias for callers importing `TRANSCRIPTION_PROVIDERS`. */
+export const TRANSCRIPTION_PROVIDERS = TRANSCRIPTION_ENGINES;
+export type TranscriptionProviderName = TranscriptionEngineName;
+
+/**
+ * Engines that take a long recording whole, without the client slicing it (T-701 C5): `local` cuts it into
+ * windows on the server, `http` sends the whole file with a timeout scaled to its length. The one source for the
+ * `long_audio` flag on `GET /api/vault` and on the transcription snapshot.
+ */
+export function engineSupportsLongAudio(engine: string): boolean {
+  const name = normalizeTranscriptionEngine(engine);
+  return name === "local" || name === "http";
+}
+
+/**
+ * Engines that can perform speaker diarization inline (T-701 C6): only `http`
+ * when Parachute extensions (`transcription.http_extensions`, default `true`)
+ * are enabled. `local` (whisper.cpp) and strict OpenAI-compatible HTTP
+ * endpoints cannot diarize inline and instead record `transcribe_diarize:
+ * "wanted"` when diarization was requested.
+ */
+export function engineSupportsDiarize(
+  engine: string,
+  httpExtensions: boolean = resolveTranscriptionHttpExtensions(),
+): boolean {
+  const name = normalizeTranscriptionEngine(engine);
+  return name === "http" && httpExtensions;
+}
+
+/** Legacy provider names accepted for one release and normalized to canonical engine names. */
+export const LEGACY_ENGINE_ALIASES: Readonly<Record<string, TranscriptionEngineName>> = {
+  "whisper-cpp": "local",
+  "scribe-http": "http",
+};
+
+/**
+ * Normalize a canonical engine name or one-release legacy alias into the
+ * canonical engine name (`"local" | "http" | "off"`), or `undefined` if unknown.
+ */
+export function normalizeTranscriptionEngine(raw: string): TranscriptionEngineName | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  if ((TRANSCRIPTION_ENGINES as readonly string[]).includes(trimmed)) {
+    return trimmed as TranscriptionEngineName;
+  }
+  return LEGACY_ENGINE_ALIASES[trimmed];
+}
+
+/**
+ * Legacy provider names removed in T-701 Slice C2. Checked explicitly so
+ * CLI flags, API writes, and old `.env` files surface a clear message naming
+ * the supported engines instead of failing opaquely.
+ */
+export const REMOVED_TRANSCRIPTION_PROVIDERS = [
   "transcribe-cpp",
   "parakeet-mlx",
   "onnx-asr",
 ] as const;
-export type TranscriptionProviderName = (typeof TRANSCRIPTION_PROVIDERS)[number];
 
-/**
- * Default models for the Python-based local providers (scribe-fold Phase 2b —
- * the ratified RAM-tier table, 2026-07-03).
- *
- *   - parakeet-mlx drives the `parakeet-mlx` CLI (MLX, Apple Silicon); the
- *     model is an mlx-community HuggingFace repo fetched into the HF cache on
- *     first use (~2.5GB).
- *   - onnx-asr drives the `onnx-asr` CLI (ONNX Runtime, CPU); the model id is
- *     onnx-asr's own registry name for NVIDIA Parakeet TDT 0.6b v3 (int8 ONNX,
- *     ~670MB), fetched on first use / warm-pulled at install.
- */
-export const DEFAULT_PARAKEET_MLX_MODEL = "mlx-community/parakeet-tdt-0.6b-v3";
-export const DEFAULT_ONNX_ASR_MODEL = "nemo-parakeet-tdt-0.6b-v3";
+export function isRemovedTranscriptionProvider(name: string): boolean {
+  return (REMOVED_TRANSCRIPTION_PROVIDERS as readonly string[]).includes(name);
+}
 
-/** Injection seam: "is a scribe actually reachable from here?" */
+/** Injection seam: "is an HTTP transcription endpoint configured?" */
 export interface ProviderResolveDeps {
   scribeConfiguredImpl?: () => boolean;
 }
 
 /**
- * The default provider when nothing is configured.
+ * The default engine when nothing is configured.
  *
- * This used to be an unconditional `scribe-http`, which was the wrong default
- * the moment scribe stopped shipping: a fresh box resolved to a provider with
- * no backend, so it accepted audio and transcribed nothing (vault#643 made that
- * visible; it did not make it correct). `whisper-cpp` is the right default —
- * it's local, and `transcription install` now installs a binary + model and
- * verifies a real transcription before claiming success (vault#636), which is
- * the precondition this flip was waiting on.
- *
- * But flipping unconditionally would break the boxes that DO have a working
- * scribe: their config is the absence of config, so "unset" can't be read as
- * "wants local". So the default asks whether a scribe is actually reachable —
- * the same `SCRIBE_URL`-then-`services.json` resolution the provider itself
- * uses — and defers to it when one is. A working box keeps working; a box with
- * nothing gets the provider it can actually install.
- *
- * Deliberately NOT a migration that writes `TRANSCRIPTION_PROVIDER` to `.env`:
- * pinning a value at upgrade time would freeze whichever answer was true that
- * day, and an operator who later removes scribe would stay pinned to a dead
- * provider — the exact failure being fixed here.
+ * `local` is the default on a fresh box with no configured HTTP endpoint. When
+ * a `TRANSCRIPTION_URL`, legacy `SCRIBE_URL`, or `services.json` scribe row is
+ * present, unset defers to `http` so existing boxes keep working unchanged.
  */
-function defaultProviderName(
+function defaultEngineName(
   env: NodeJS.ProcessEnv,
   deps: ProviderResolveDeps,
-): TranscriptionProviderName {
-  const scribeConfigured =
-    deps.scribeConfiguredImpl ?? (() => resolveScribeUrl(env, undefined, { warn: undefined }) !== undefined);
-  return scribeConfigured() ? "scribe-http" : "whisper-cpp";
+): TranscriptionEngineName {
+  const httpConfigured =
+    deps.scribeConfiguredImpl ?? (() => resolveTranscriptionUrl(env, undefined, { warn: undefined }) !== undefined);
+  return httpConfigured() ? "http" : "local";
 }
 
+/** Values already warned about, per logger, so a bad `.env` line warns once. */
+const warnedValues = new WeakMap<object, Set<string>>();
+
 /**
- * Resolve the configured provider name. `TRANSCRIPTION_PROVIDER` selects it;
- * unset (or blank) ⇒ {@link defaultProviderName}. An unrecognized value warns
- * once and falls back rather than failing boot — a typo shouldn't take
- * transcription offline hard.
+ * Resolve the configured transcription engine (`"local"` | `"http"` | `"off"`).
+ *
+ * Precedence:
+ *   1. `TRANSCRIPTION_ENGINE` (populated from `parachute.yaml` `transcription.engine` or env)
+ *   2. Legacy `TRANSCRIPTION_PROVIDER` (`"whisper-cpp"` → `"local"`, `"scribe-http"` → `"http"`)
+ *   3. Default (`"http"` if an HTTP URL / legacy scribe row is configured, else `"local"`).
+ *
+ * A removed or unrecognized value warns once (naming the supported engines)
+ * and falls back rather than crashing boot.
  */
-export function resolveTranscriptionProviderName(
+export function resolveTranscriptionEngine(
   env: NodeJS.ProcessEnv = process.env,
   logger: { warn?: (...args: unknown[]) => void } = console,
   deps: ProviderResolveDeps = {},
-): TranscriptionProviderName {
-  const raw = env.TRANSCRIPTION_PROVIDER?.trim();
-  if (!raw) return defaultProviderName(env, deps);
-  if ((TRANSCRIPTION_PROVIDERS as readonly string[]).includes(raw)) {
-    return raw as TranscriptionProviderName;
+): TranscriptionEngineName {
+  const fromEngine = env.TRANSCRIPTION_ENGINE?.trim();
+  const fromLegacy = env.TRANSCRIPTION_PROVIDER?.trim();
+  const raw = fromEngine || fromLegacy;
+  const envKey = fromEngine ? "TRANSCRIPTION_ENGINE" : "TRANSCRIPTION_PROVIDER";
+
+  if (!raw) return defaultEngineName(env, deps);
+  const normalized = normalizeTranscriptionEngine(raw);
+  if (normalized) return normalized;
+  // A bad canonical value must not hide a good legacy one (it still warns below).
+  const legacy = fromEngine && fromLegacy ? normalizeTranscriptionEngine(fromLegacy) : undefined;
+
+  const fallback = legacy ?? defaultEngineName(env, deps);
+  let seen = warnedValues.get(logger);
+  if (!seen) warnedValues.set(logger, (seen = new Set()));
+  if (seen.has(raw)) return fallback;
+  seen.add(raw);
+  if (isRemovedTranscriptionProvider(raw)) {
+    logger.warn?.(
+      `[transcribe] ${envKey}="${raw}" was removed — falling back to ${fallback}. ` +
+        `Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}. ` +
+        (fallback === "local" ? "Run `parachute-vault transcription install` to set it up, and remove " : "Remove ") +
+        `${envKey}=${raw} from the vault .env.`,
+    );
+  } else {
+    logger.warn?.(
+      `[transcribe] unknown ${envKey}="${raw}" — falling back to ${fallback}. ` +
+        `Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
+    );
   }
-  const fallback = defaultProviderName(env, deps);
-  logger.warn?.(
-    `[transcribe] unknown TRANSCRIPTION_PROVIDER="${raw}" — falling back to ${fallback}. ` +
-      `Valid values: ${TRANSCRIPTION_PROVIDERS.join(", ")}.`,
-  );
   return fallback;
 }
 
-/** The ecosystem root (shared with `config.ts`'s `configDirPath`), per-call so
- * `PARACHUTE_HOME` overrides apply in tests / Docker. */
-function ecosystemRoot(env: NodeJS.ProcessEnv): string {
-  return env.PARACHUTE_HOME ?? join(homedir(), ".parachute");
-}
-
-/** The cache dir for transcribe-cpp's binary + models: `<root>/transcription/`. */
-export function transcriptionHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return join(ecosystemRoot(env), "transcription");
-}
-
-/** Resolved filesystem locations for the transcribe-cpp install. */
-export interface TranscribeCppPaths {
-  /** `<root>/transcription/`. */
-  dir: string;
-  /** `<dir>/bin/`. */
-  binDir: string;
-  /** The `transcribe-cli` binary path (env `TRANSCRIBE_CPP_BIN` overrides).
-   *  May not exist on disk — v0.1.1 ships a library, not a CLI. */
-  binPath: string;
-  /** `<dir>/libs/` — the extracted runtime shared libraries (libtranscribe +
-   *  libggml) the CLI links against. */
-  libsDir: string;
-  /** `<dir>/models/`. */
-  modelsDir: string;
-  /** `<dir>/install.json` — the install manifest. */
-  manifestPath: string;
-  /**
-   * The active GGUF model path, or `undefined` when nothing is installed.
-   * Env `TRANSCRIBE_CPP_MODEL` overrides; otherwise resolved from the
-   * manifest's `modelFile` under `modelsDir`.
-   */
-  modelPath: string | undefined;
-}
-
-/** Persisted `install.json` shape (written by `transcription install`). */
-export interface TranscribeCppManifest {
-  version: string;
-  asset: string;
-  /** Binary filename under `bin/` (usually "transcribe-cli"). */
-  binFile: string;
-  /** Model id (e.g. "whisper-small.en"). */
-  model: string;
-  /** GGUF filename under `models/`. */
-  modelFile: string;
-  /** Runtime shared-library filenames extracted under `libs/` (libtranscribe +
-   *  libggml). v0.1.1 ships these instead of a CLI. */
-  libFiles?: string[];
-  /** When the `transcribe-cli` was built from source at install, the pinned
-   *  upstream source ref it was compiled from. Absent when no CLI was built
-   *  (build skipped/failed, or an operator-supplied `TRANSCRIBE_CPP_BIN`). */
-  binBuiltFrom?: string;
-  os: string;
-  arch: string;
-  ram_gb: number;
-  installedAt: string;
-}
+/** Back-compat alias for callers importing `resolveTranscriptionProviderName`. */
+export const resolveTranscriptionProviderName = resolveTranscriptionEngine;
 
 /**
- * Resolve the transcribe-cpp binary + model paths. Env overrides
- * (`TRANSCRIBE_CPP_BIN`, `TRANSCRIBE_CPP_MODEL`) win; otherwise the binary is
- * `<dir>/bin/transcribe-cli` and the model comes from the install manifest.
- */
-export function resolveTranscribeCppPaths(
-  env: NodeJS.ProcessEnv = process.env,
-): TranscribeCppPaths {
-  const dir = transcriptionHomeDir(env);
-  const binDir = join(dir, "bin");
-  const libsDir = join(dir, "libs");
-  const modelsDir = join(dir, "models");
-  const manifestPath = join(dir, "install.json");
-
-  const binPath = env.TRANSCRIBE_CPP_BIN?.trim() || join(binDir, "transcribe-cli");
-
-  let modelPath = env.TRANSCRIBE_CPP_MODEL?.trim() || undefined;
-  if (!modelPath) {
-    const manifest = readManifest(manifestPath);
-    if (manifest?.modelFile) modelPath = join(modelsDir, manifest.modelFile);
-  }
-
-  return { dir, binDir, binPath, libsDir, modelsDir, manifestPath, modelPath };
-}
-
-/** Read + parse the install manifest, or `null` when absent/unreadable. */
-export function readManifest(manifestPath: string): TranscribeCppManifest | null {
-  try {
-    if (!existsSync(manifestPath)) return null;
-    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as TranscribeCppManifest;
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Cheap, spawn-free readiness check: a runnable `transcribe-cli` binary AND a
- * model both exist on disk. Used by the worker-boot gate (`server.ts`) and
- * mirrors the provider's `available()`. Because v0.1.1 ships a library (no CLI),
- * this stays `false` after an install until a CLI is built or
- * `TRANSCRIBE_CPP_BIN` points at one — so the worker never starts only to
- * terminal-fail every item.
- */
-export function transcribeCppInstalled(
-  paths: TranscribeCppPaths = resolveTranscribeCppPaths(),
-): boolean {
-  return existsSync(paths.binPath) && !!paths.modelPath && existsSync(paths.modelPath);
-}
-
-/** Outcome of the EXECUTED runnable probe (`probeTranscribeCliRunnable`). */
-export interface RunnableProbeResult {
-  ok: boolean;
-  /** Why the probe failed, for the `runnable: no (<reason>)` print. */
-  reason?: string;
-}
-
-/**
- * EXECUTED runnable probe: actually launch `transcribe-cli --help` and check
- * the exit code. Cheap (no model load, no inference — upstream's `--help`
- * prints usage and exits 0) but honest where a stat can't be: it catches a
- * binary whose shared libraries don't resolve (broken/missing `libs/`, a bad
- * rpath), a wrong-arch or corrupt binary, and a missing exec bit — all cases
- * where `existsSync` says "yes" while every real run fails (the vault#534
- * honesty bug: Linux installs reported `runnable: yes` while the CLI exited 1
- * on every transcription).
- *
- * Deliberately NOT used by the per-request capability gate or the provider's
- * `available()` (both are documented spawn-free); this is for the human-paced
- * paths — `transcription status` and the install verb's activation check.
- */
-export async function probeTranscribeCliRunnable(
-  binPath: string,
-  opts: { timeoutMs?: number } = {},
-): Promise<RunnableProbeResult> {
-  const timeoutMs = opts.timeoutMs ?? 10_000;
-  let proc: ReturnType<typeof Bun.spawn>;
-  try {
-    proc = Bun.spawn([binPath, "--help"], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `could not launch ${binPath}: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    proc.kill("SIGKILL"); // diagnostic probe — no graceful shutdown to preserve
-  }, timeoutMs);
-  try {
-    const exitCode = await proc.exited;
-    if (timedOut) return { ok: false, reason: `--help did not exit within ${timeoutMs}ms` };
-    // stderr normally EOFs at exit; the race guards against a wrapper-script
-    // binary whose orphaned grandchild still holds the pipe open.
-    const stderr = await Promise.race([
-      new Response(proc.stderr as ReadableStream).text(),
-      new Promise<string>((resolve) => setTimeout(resolve, 2_000, "")),
-    ]);
-    const detail = stderr.trim().split("\n")[0]?.slice(0, 200);
-    if (proc.signalCode) {
-      // e.g. macOS dyld aborts with SIGABRT when a linked dylib is missing.
-      return { ok: false, reason: `--help died on ${proc.signalCode}${detail ? `: ${detail}` : ""}` };
-    }
-    if (exitCode !== 0) {
-      return { ok: false, reason: `--help exited ${exitCode}${detail ? `: ${detail}` : ""}` };
-    }
-    return { ok: true };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Python-based local providers (parakeet-mlx / onnx-asr) — scribe-fold 2b
-// ---------------------------------------------------------------------------
-
-/**
- * The dedicated venv `transcription install` creates for the Python-based
- * providers: `<root>/transcription/venv/`. A deliberate deviation from
- * scribe's installer (which preferred `uv tool install` + a `~/.venvs`
- * fallback and then had to caveat "add the venv to your PATH"): vault resolves
- * the venv binary by ABSOLUTE path, so the daemon needs no PATH surgery and
- * the whole install is sandboxed under `PARACHUTE_HOME` (tests, Docker).
- */
-export function pythonVenvDir(env: NodeJS.ProcessEnv = process.env): string {
-  return join(transcriptionHomeDir(env), "venv");
-}
-
-/** `<root>/transcription/install-python.json` — the python-provider install manifest. */
-export function pythonManifestPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(transcriptionHomeDir(env), "install-python.json");
-}
-
-/** Persisted manifest for a python-provider install (written by `transcription install`). */
-export interface PythonInstallManifest {
-  /** Which provider this install set up ("parakeet-mlx" | "onnx-asr"). */
-  provider: string;
-  /** The pip install target (e.g. "onnx-asr[cpu,hub]"). */
-  pipTarget: string;
-  /** Resolved binary path at install time. */
-  bin: string;
-  /** The venv the package landed in ("" when the binary came from PATH). */
-  venv: string;
-  /** Model id the provider was configured with. */
-  model: string;
-  os: string;
-  arch: string;
-  ram_gb: number;
-  installedAt: string;
-}
-
-/** Read + parse the python install manifest, or `null` when absent/unreadable. */
-export function readPythonManifest(
-  manifestPath: string = pythonManifestPath(),
-): PythonInstallManifest | null {
-  try {
-    if (!existsSync(manifestPath)) return null;
-    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as PythonInstallManifest;
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Injection seams for binary resolution (tests stub the fs + PATH probes). */
-export interface BinResolveDeps {
-  existsImpl?: (p: string) => boolean;
-  whichImpl?: (bin: string) => string | null;
-}
-
-/**
- * Resolve a python-provider binary. Ladder (first hit wins):
- *
- *   1. an explicit env override (`PARAKEET_MLX_BIN` / `ONNX_ASR_BIN`) —
- *      returned verbatim, existence-checked by the caller (mirrors
- *      `TRANSCRIBE_CPP_BIN`'s contract);
- *   2. the managed venv binary `<root>/transcription/venv/bin/<bin>` when it
- *      exists (vault's own install — deterministic under the daemon);
- *   3. a PATH-installed binary via `Bun.which` (an operator's own
- *      `uv tool install` / pipx install keeps working).
- *
- * Returns `undefined` when nothing is found — the provider reports itself
- * unavailable and the worker-boot gate stays closed.
- */
-function resolvePythonBin(
-  envVar: string,
-  bin: string,
-  env: NodeJS.ProcessEnv,
-  deps: BinResolveDeps,
-): string | undefined {
-  const override = env[envVar]?.trim();
-  if (override) return override;
-  const exists = deps.existsImpl ?? existsSync;
-  const which = deps.whichImpl ?? ((b: string) => Bun.which(b));
-  const venvBin = join(pythonVenvDir(env), "bin", bin);
-  if (exists(venvBin)) return venvBin;
-  return which(bin) ?? undefined;
-}
-
-/** Resolve the `parakeet-mlx` binary (env `PARAKEET_MLX_BIN` → venv → PATH). */
-export function resolveParakeetMlxBin(
-  env: NodeJS.ProcessEnv = process.env,
-  deps: BinResolveDeps = {},
-): string | undefined {
-  return resolvePythonBin("PARAKEET_MLX_BIN", "parakeet-mlx", env, deps);
-}
-
-/** Resolve the `onnx-asr` binary (env `ONNX_ASR_BIN` → venv → PATH). */
-export function resolveOnnxAsrBin(
-  env: NodeJS.ProcessEnv = process.env,
-  deps: BinResolveDeps = {},
-): string | undefined {
-  return resolvePythonBin("ONNX_ASR_BIN", "onnx-asr", env, deps);
-}
-
-/** Model resolution: env override → install manifest → ratified default. */
-function resolvePythonModel(
-  envVar: string,
-  provider: string,
-  fallback: string,
-  env: NodeJS.ProcessEnv,
-): string {
-  const override = env[envVar]?.trim();
-  if (override) return override;
-  const manifest = readPythonManifest(pythonManifestPath(env));
-  if (manifest?.provider === provider && manifest.model) return manifest.model;
-  return fallback;
-}
-
-/** The parakeet-mlx model id (`PARAKEET_MLX_MODEL` → manifest → default v3). */
-export function resolveParakeetMlxModel(env: NodeJS.ProcessEnv = process.env): string {
-  return resolvePythonModel("PARAKEET_MLX_MODEL", "parakeet-mlx", DEFAULT_PARAKEET_MLX_MODEL, env);
-}
-
-/** The onnx-asr model id (`ONNX_ASR_MODEL` → manifest → default parakeet v3 int8). */
-export function resolveOnnxAsrModel(env: NodeJS.ProcessEnv = process.env): string {
-  return resolvePythonModel("ONNX_ASR_MODEL", "onnx-asr", DEFAULT_ONNX_ASR_MODEL, env);
-}
-
-/**
- * Cheap, spawn-free readiness check for a python provider: a resolved binary
- * that exists on disk. (The MODEL is fetched into the HF cache on first use —
- * there is no cheap on-disk check for it, so readiness is binary-only,
- * matching the providers' `available()`.) Used by the worker-boot gate and
- * `transcription status`.
- */
-export function parakeetMlxInstalled(
-  env: NodeJS.ProcessEnv = process.env,
-  deps: BinResolveDeps = {},
-): boolean {
-  const bin = resolveParakeetMlxBin(env, deps);
-  return !!bin && (deps.existsImpl ?? existsSync)(bin);
-}
-
-/** See `parakeetMlxInstalled`. */
-export function onnxAsrInstalled(
-  env: NodeJS.ProcessEnv = process.env,
-  deps: BinResolveDeps = {},
-): boolean {
-  const bin = resolveOnnxAsrBin(env, deps);
-  return !!bin && (deps.existsImpl ?? existsSync)(bin);
-}
-
-/**
- * Resolve the configured model id for the `whisper-cpp` provider.
+ * Resolve the configured model id for the `local` (`whisper-cpp`) engine.
  * `TRANSCRIPTION_MODEL` selects it; unset ⇒ the catalog default.
- *
- * Unlike the provider name, an unknown value is NOT silently coerced — the
- * caller reports it, because a typo'd model id should be visible rather than
- * quietly transcribing with something the operator didn't choose.
  */
 export function resolveTranscriptionModelId(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.TRANSCRIPTION_MODEL?.trim();
   return raw && raw.length > 0 ? raw : DEFAULT_MODEL_ID;
+}
+
+/**
+ * The `model` the `http` engine sends: an explicitly configured
+ * `TRANSCRIPTION_MODEL`, with no catalog default substituted, so the server
+ * uses its own default unless the operator set one. A local whisper.cpp
+ * catalog id (left behind by `transcription install` or the model picker
+ * before a switch to http) is not a model any HTTP server knows; sending it
+ * would turn every request into a terminal 4xx, so it is not sent. One id
+ * overlaps a hosted one (`whisper-large-v3-turbo`, also Groq's); a box can't
+ * tell a leftover from a choice, so for Groq set `whisper-large-v3`.
+ */
+export function resolveExplicitTranscriptionModel(
+  env: NodeJS.ProcessEnv = process.env,
+  logger: { warn?: (...args: unknown[]) => void } = console,
+): string | undefined {
+  const raw = env.TRANSCRIPTION_MODEL?.trim();
+  if (!raw) return undefined;
+  if (!findModel(raw)) return raw;
+  if (!warnedWithheldModels.has(raw)) {
+    warnedWithheldModels.add(raw);
+    logger.warn?.(
+      `[transcribe] TRANSCRIPTION_MODEL="${raw}" is a local whisper.cpp model; the http engine sends no model, so the ` +
+        "server uses its default. Set a model your server knows (for Groq: whisper-large-v3) to send one.",
+    );
+  }
+  return undefined;
+}
+const warnedWithheldModels = new Set<string>();
+
+/**
+ * Whether the `http` engine sends Parachute extension multipart fields
+ * (`diarize`, `context`). Defaults to `true` on a box; set
+ * `transcription.http_extensions: false` (`TRANSCRIPTION_HTTP_EXTENSIONS=false`)
+ * for strict OpenAI-compatible third-party APIs.
+ */
+export function resolveTranscriptionHttpExtensions(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.TRANSCRIPTION_HTTP_EXTENSIONS?.trim().toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "no" || raw === "off") return false;
+  return true;
+}
+
+/** Resolved optional transcript-cleanup endpoint settings (default OFF on a box). */
+export interface ResolvedTranscriptionCleanupConfig {
+  url: string;
+  token?: string;
+  model?: string;
+}
+
+/**
+ * Resolve optional post-transcription cleanup settings (`transcription.cleanup.url` /
+ * `TRANSCRIPTION_CLEANUP_URL`, optional `TRANSCRIPTION_CLEANUP_TOKEN` and
+ * `transcription.cleanup.model` / `TRANSCRIPTION_CLEANUP_MODEL`).
+ *
+ * Returns `undefined` when no cleanup URL is configured (default OFF on a box) or it isn't an http(s) URL.
+ */
+export function resolveTranscriptionCleanupConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedTranscriptionCleanupConfig | undefined {
+  const url = env.TRANSCRIPTION_CLEANUP_URL?.trim();
+  if (!url) return undefined;
+  // An http(s) URL, as parachute.yaml requires of `transcription.cleanup.url`; anything else leaves cleanup off.
+  try {
+    const u = new URL(url);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return undefined;
+  } catch {
+    return undefined;
+  }
+  const token = env.TRANSCRIPTION_CLEANUP_TOKEN?.trim() || undefined;
+  const model = env.TRANSCRIPTION_CLEANUP_MODEL?.trim() || undefined;
+  return {
+    url,
+    ...(token ? { token } : {}),
+    ...(model ? { model } : {}),
+  };
 }

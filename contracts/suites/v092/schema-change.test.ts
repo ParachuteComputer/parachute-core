@@ -7,7 +7,7 @@
 // at 94k a PUT on a type with a reference field returns in about 3 s today (BENCH-0.9.2.md).
 //
 // Wire shape assumed (proposed, not decided; change it here first if the build picks another):
-//   PUT  /api/tags/<type> that retypes a field some records disagree with → 409 {error: "retype_conflict", field,
+//   PUT  /api/types/<type> that retypes a field some records disagree with → 409 {error: "retype_conflict", field,
 //        count, hint}; the type is unchanged.
 //   POST /api/tags/<type>/migrate {field, transform: {kind: "to_string"|"to_int"|…}, apply?: false} → 200 a plan:
 //        {would_change, errored, sample}; writes nothing unless `apply: true` (admin).
@@ -26,7 +26,7 @@ const [count, label] = [`count_${f}`, `label_${f}`];
 const r = runId("s");
 
 beforeAll(async () => {
-  const put = await api.put(`/tags/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string" } } });
+  const put = await api.put(`/types/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string" } } });
   if (put.status !== 200) throw new Error(`setup: ${put.status} ${said(put.body)}`);
   for (const [i, n] of [3, 8, 13].entries()) {
     const made = await writer.post("/notes", { content: "", path: `${r}/${i}`, tags: [tag], metadata: { [count]: n, [label]: `item ${n}` } });
@@ -37,22 +37,22 @@ beforeAll(async () => {
 describe("0.9.2 safe schema change", () => {
   test("a retype every record already meets is accepted (it stays accepted)", async () => {
     // `label` holds strings everywhere; declaring it a strict string again changes nothing for the data.
-    const put = await api.put(`/tags/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string", strict: true } } });
+    const put = await api.put(`/types/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string", strict: true } } });
     expect(put.status, said(put.body)).toBe(200);
   });
 
   test("a retype that would strand records is refused, says how many, and leaves the type as it was", async () => {
-    const put = await api.put(`/tags/${enc(tag)}`, { fields: { [count]: { type: "date", indexed: true }, [label]: { type: "string", strict: true } } });
+    const put = await api.put(`/types/${enc(tag)}`, { fields: { [count]: { type: "date", indexed: true }, [label]: { type: "string", strict: true } } });
     try {
       must(put.status >= 400 && put.status < 500, `accepted: ${put.status}`);
       must(said(put.body).includes(count), `the refusal doesn't name the field: ${said(put.body).slice(0, 300)}`);
       // The count, as a JSON number or in words: not a digit inside a name.
       must(/:\s*3[,}\]]|\b3 records?\b/.test(said(put.body)), `the refusal doesn't say how many records disagree (3): ${said(put.body).slice(0, 300)}`);
-      const now = await api.get(`/tags/${enc(tag)}`);
+      const now = await api.get(`/types/${enc(tag)}`);
       must(now.body.fields?.[count]?.type === "integer", `the type changed anyway: ${said(now.body.fields)}`);
     } finally {
       // Today the retype lands: put it back so the next contracts start from the declared type.
-      if (put.status === 200) await api.put(`/tags/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string", strict: true } } });
+      if (put.status === 200) await api.put(`/types/${enc(tag)}`, { fields: { [count]: { type: "integer", indexed: true }, [label]: { type: "string", strict: true } } });
     }
   });
 

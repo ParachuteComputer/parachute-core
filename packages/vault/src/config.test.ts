@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { statSync, readFileSync } from "fs";
+import { statSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import {
   writeVaultConfig,
@@ -168,6 +168,22 @@ describe("config", () => {
     });
   });
 
+  test("transcription section: hand-written list at the context indent, diarize, and the next top-level key", () => {
+    writeVaultConfig({ name: "testvault", api_keys: [], created_at: "2026-01-01T00:00:00.000Z" });
+    const file = join(vaultDir("testvault"), "vault.yaml");
+    const before = readFileSync(file, "utf8");
+    writeFileSync(
+      file,
+      `${before.trimEnd()}\ntranscription:\n  context:\n  # people first\n  - tag: person\n    include_metadata: ["summary"]\n  - tag: project\n  diarize: auto\naudio_retention: never\n`,
+    );
+    const loaded = readVaultConfig("testvault")!;
+    expect(loaded.transcription).toEqual({
+      diarize: "auto",
+      context: [{ tag: "person", include_metadata: ["summary"] }, { tag: "project" }],
+    });
+    expect(loaded.audio_retention).toBe("never");
+  });
+
   test("vault config without transcription.context loads cleanly", () => {
     const config: VaultConfig = {
       name: "testvault",
@@ -182,7 +198,7 @@ describe("config", () => {
   test("round-trips per-vault auto_transcribe.enabled (true + false)", () => {
     // The PATCH /api/vault handler persists the per-vault toggle via
     // writeVaultConfig; confirm it survives a read-back — this is the exact
-    // field shouldAutoTranscribe reads per-vault (per-vault → global → true).
+    // field decideAttachmentTranscription reads per-vault (per-vault → global → true).
     const base: VaultConfig = {
       name: "testvault",
       api_keys: [],

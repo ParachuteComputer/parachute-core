@@ -204,6 +204,42 @@ interface RegisteredTagHook extends TagHook {
 }
 
 /**
+ * Payload emitted whenever an attachment reaches a terminal transcription state
+ * (`done` or `failed`) — via the background worker, attach-time refusal, or the
+ * `PUT /api/notes/:id/attachments/:attachmentId/transcript` write-back route
+ * (T-701 C6 §4.3).
+ */
+export interface AttachmentTranscribedEvent {
+  vault: string;
+  note_id: string;
+  note_path: string | null;
+  attachment_id: string;
+  path: string;
+  mime_type: string;
+  status: "done" | "failed";
+  transcribe_diarize: string | null;
+  audio_seconds: number | null;
+  /**
+   * What reached the terminal state: the background `worker`, an `attach`-time
+   * refusal, or a `writeback` through the transcript route. An enricher that
+   * writes back filters on this so its own write does not wake it again.
+   */
+  source: "worker" | "attach" | "writeback";
+}
+
+export interface AttachmentTranscribedHook {
+  /** Optional sync predicate on the transcribed event payload. */
+  when?: (event: AttachmentTranscribedEvent) => boolean;
+  /** Async handler — runs off the request/worker path under the hook semaphore. */
+  handler: (
+    event: AttachmentTranscribedEvent,
+    store: Store,
+  ) => Promise<void> | void;
+  /** Optional label for logs. */
+  name?: string;
+}
+
+/**
  * Tiny async semaphore — FIFO waiters, no dependencies.
  * Used to cap concurrent handler execution across all hooks.
  */
@@ -246,6 +282,7 @@ export class HookRegistry {
   private hooks: RegisteredHook[] = [];
   private attachmentHooks: RegisteredAttachmentHook[] = [];
   private tagHooks: RegisteredTagHook[] = [];
+  private attachmentTranscribedHooks: AttachmentTranscribedHook[] = [];
   private semaphore: Semaphore;
   private inFlight = new Set<Promise<void>>();
   private logger: { error: (...args: unknown[]) => void };
@@ -327,16 +364,34 @@ export class HookRegistry {
     };
   }
 
+  /**
+   * Register a handler for `attachment.transcribed` events (terminal `done` or
+   * `failed` transcription outcomes, T-701 C6). Returns an unregister function.
+   */
+  onAttachmentTranscribed(hook: AttachmentTranscribedHook): () => void {
+    this.attachmentTranscribedHooks.push(hook);
+    return () => {
+      const idx = this.attachmentTranscribedHooks.indexOf(hook);
+      if (idx >= 0) this.attachmentTranscribedHooks.splice(idx, 1);
+    };
+  }
+
   /** Remove all registered hooks. Mostly for tests. */
   clear(): void {
     this.hooks = [];
     this.attachmentHooks = [];
     this.tagHooks = [];
+    this.attachmentTranscribedHooks = [];
   }
 
-  /** Count of currently registered hooks (notes + attachments + tags). */
+  /** Count of currently registered hooks (notes + attachments + tags + attachment.transcribed). */
   get size(): number {
-    return this.hooks.length + this.attachmentHooks.length + this.tagHooks.length;
+    return (
+      this.hooks.length +
+      this.attachmentHooks.length +
+      this.tagHooks.length +
+      this.attachmentTranscribedHooks.length
+    );
   }
 
   /** Count of currently in-flight handler executions. */
@@ -469,6 +524,41 @@ export class HookRegistry {
     });
   }
 
+  /**
+   * Dispatch an `attachment.transcribed` event (T-701 C6). Same post-commit /
+   * microtask contract as the other dispatchers: callers are never blocked on
+   * handler execution and handlers run under the shared semaphore.
+   */
+  dispatchAttachmentTranscribed(
+    event: AttachmentTranscribedEvent,
+    store: Store,
+  ): void {
+    if (this.attachmentTranscribedHooks.length === 0) return;
+
+    const matches: AttachmentTranscribedHook[] = [];
+    for (const hook of this.attachmentTranscribedHooks) {
+      try {
+        if (hook.when && !hook.when(event)) continue;
+      } catch (err) {
+        this.logger.error(
+          `[hooks] predicate threw for ${hook.name ?? "anonymous"} on attachment.transcribed ${event.attachment_id}:`,
+          err,
+        );
+        continue;
+      }
+      matches.push(hook);
+    }
+    if (matches.length === 0) return;
+
+    queueMicrotask(() => {
+      for (const hook of matches) {
+        const task = this.runAttachmentTranscribedHandler(hook, event, store);
+        this.inFlight.add(task);
+        task.finally(() => this.inFlight.delete(task));
+      }
+    });
+  }
+
   private async runHandler(
     hook: RegisteredHook,
     event: HookEvent,
@@ -538,6 +628,24 @@ export class HookRegistry {
     } catch (err) {
       this.logger.error(
         `[hooks] tag handler ${hook.name ?? "anonymous"} threw on ${event} ${tag}:`,
+        err,
+      );
+    } finally {
+      release();
+    }
+  }
+
+  private async runAttachmentTranscribedHandler(
+    hook: AttachmentTranscribedHook,
+    event: AttachmentTranscribedEvent,
+    store: Store,
+  ): Promise<void> {
+    const release = await this.semaphore.acquire();
+    try {
+      await hook.handler(event, store);
+    } catch (err) {
+      this.logger.error(
+        `[hooks] attachment.transcribed handler ${hook.name ?? "anonymous"} threw on ${event.attachment_id}:`,
         err,
       );
     } finally {

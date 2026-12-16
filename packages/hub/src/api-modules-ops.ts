@@ -1367,8 +1367,15 @@ export async function handleUninstall(
   // fallback to the local provider (vault#640). Machine-written config gets
   // machine-removed.
   if (short === "scribe") {
+    const row = before.services.find((s) => s.name === spec.manifestName) as
+      | { port?: unknown; origin?: unknown }
+      | undefined;
+    const scribeUrls: string[] = [];
+    if (typeof row?.origin === "string" && row.origin) scribeUrls.push(row.origin);
+    if (typeof row?.port === "number") scribeUrls.push(`http://127.0.0.1:${row.port}`);
     const unwired = unwireScribeAuth({
       configDir: deps.configDir,
+      scribeUrls,
       log: (line) => log.push(line),
     });
     if (!unwired.changed) log.push("no scribe keys in vault .env — nothing to unwire");

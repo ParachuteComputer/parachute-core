@@ -162,24 +162,23 @@ describe("v5 and v18 against each state of the path indexes", () => {
     db.close();
   });
 
-  test("a vault 0.8 opened last (current stamp, the path index, no kind column) gets the kind column once", async () => {
-    // What 0.8 (core next with T-412) leaves: SCHEMA_VERSION stamped, idx_notes_path_nocase, and tags with no `kind`
-    // (0.9 adds it with no version bump). The fast path must not take that vault as current (audit L2-01): every type
-    // lookup read t.kind and failed. lifecycle/upgrade proves the same on a vault the real 0.8 build made.
+  test("a vault stamped current whose tags table still has a retired column is split once, then opens as a no-op", async () => {
+    // Schema 34 (T-643): `tags` holds plain labels only; `unnumberedStepsDone` treats a `kind` column on it as an
+    // unfinished split, so the fast path can't take that vault as current.
     await makeVault(5);
     let db = new Database(file);
     const store = new SqliteStore(db);
     await store.upsertTagSchema("person", { fields: { email: { type: "string" } } });
     await store.createNote("made up", { path: "people/Ada", tags: ["person", "pinned"] });
-    db.exec("ALTER TABLE tags DROP COLUMN kind");
-    db.query("INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION, "2999-01-01T00:00:00.000Z");
+    db.exec("ALTER TABLE tags ADD COLUMN kind TEXT");
     db.close();
     db = new Database(file);
     const reopened = new SqliteStore(db);
     const cols = (db.query("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name);
-    expect(cols).toContain("kind");
+    expect(cols).not.toContain("kind");
     const note = await reopened.getNoteByPath("people/Ada");
     expect(note?.types).toEqual(["person"]);
+    expect(note?.tags?.sort()).toEqual(["person", "pinned"]);
     const after = cookie(db);
     db.close();
     // And the open after that is a no-op again.
@@ -204,7 +203,8 @@ describe("v5 and v18 against each state of the path indexes", () => {
     new SqliteStore(db);
     const cols = (db.query("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["created_by", "created_via"]));
-    expect((db.query("SELECT created_by FROM tags WHERE name = 'person'").get() as { created_by: string | null }).created_by).toBeNull();
+    // person is a type (schema 34: in `types`, which keeps its own creator stamp)
+    expect((db.query("SELECT created_by FROM types WHERE name = 'person'").get() as { created_by: string | null }).created_by).toBeNull();
     const after = cookie(db);
     db.close();
     db = new Database(file);
@@ -255,7 +255,7 @@ describe("v5 and v18 against each state of the path indexes", () => {
     db.close();
     db = new Database(file);
     const reopened = new SqliteStore(db);
-    expect((db.query("PRAGMA table_info(notes_fts)").all() as { name: string }[]).map((c) => c.name)).toEqual(["path", "content", "fields"]);
+    expect((db.query("PRAGMA table_info(notes_fts)").all() as { name: string }[]).map((c) => c.name)).toEqual(["path", "content", "fields", "transcripts"]);
     expect((await reopened.searchNotes("quokkaword")).map((n) => n.path)).toEqual(["notes/one"]);
     const after = cookie(db);
     db.close();
@@ -279,19 +279,23 @@ describe("v5 and v18 against each state of the path indexes", () => {
 });
 
 /** sha256 of SCHEMA_SQL as of SCHEMA_VERSION 32 with T-412 (idx_notes_path left out of it) and 0.9's `kind` on tags, 0.9.1's `via_kind` on revisions, 0.9.3's field values in search (notes_fts_source, notes_field_text, three-column notes_fts; its insert trigger clears a leftover field-text row). */
-const SCHEMA_SQL_HASH_AT_32 = "303461b150891f04e27e0ba7aa5651109df704ed42707956f043ae5c3e26cb67";
+/** Schema 35 (T-655 Phase 2): one `links` table with a state per row (link-schema.ts), `note_versions.links`. */
+/** T-701 C8: attachment transcripts in search (notes_attachment_text, four-column notes_fts, triggers on attachments); its fast-path case: search-attachment-transcripts.test.ts, "backfills existing transcripts on open, once". */
+const SCHEMA_SQL_HASH_AT_35 = "c103152a6a53c764d333359a1e739410c25ee4267257315c8e69fd3703fd324b";
 
-/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields, T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"). */
-const INIT_SCHEMA_HASH_AT_32 = "89c752c0b668303537441ba4d67d2fa2186081ee2d56fe4037abee2453edaa8f";
+/** sha256 of initSchema's code and its fast-path check (comments and spacing left out) as of SCHEMA_VERSION 32 with T-412, 0.9's ensureTagKinds 0.9.1's ensureRevisionKeyKind and 0.9.2's ensureFtsFields (now ensureFtsColumns), T-460's open-as-is of a newer readable schema, and T-476's ensureTagCreators and ensureKeyNames (its fast-path case: key-names.test.ts, "a vault opened without the table"), and T-684's ensureAttachmentsPathIndex (its fast-path case: attachments-path-index.test.ts). */
+/** Schema 35 (T-655 Phase 2): migrateToV35 after migrateToV34. */
+/** T-701 C8: ensureFtsFields becomes ensureFtsColumns, and the fast path checks for the `transcripts` column. */
+const INIT_SCHEMA_HASH_AT_35 = "8df529123c57a68c0989f538efbd1628d41e7c39c86ee1a732889bb1b3663fa4";
 
 describe("the fast path's promise", () => {
   // initSchema skips SCHEMA_SQL and every migration on a vault stamped SCHEMA_VERSION (with the path index). So a
   // change to SCHEMA_SQL that doesn't bump SCHEMA_VERSION would reach only new vaults, silently. If this fails: bump
   // SCHEMA_VERSION (and give the change a migration), or, for something an older engine must still open with no
   // bump, add its own check to initSchema's fast path as ensurePathNocaseIndex did. Then update the hash.
-  test("SCHEMA_SQL is the one SCHEMA_VERSION 32 was stamped with", () => {
+  test("SCHEMA_SQL is the one SCHEMA_VERSION 35 was stamped with", () => {
     const hash = new Bun.CryptoHasher("sha256").update(SCHEMA_SQL).digest("hex");
-    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 32, hash: SCHEMA_SQL_HASH_AT_32 });
+    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 35, hash: SCHEMA_SQL_HASH_AT_35 });
   });
 
   // The same promise for the steps initSchema runs: a migration or every-open step added without a bump (as
@@ -299,10 +303,10 @@ describe("the fast path's promise", () => {
   // out of the hash; any change to the calls or to the fast path's condition (unnumberedStepsDone) shows here. If
   // this fails for a new un-numbered step: give it its check in unnumberedStepsDone and a test like "a vault 0.8
   // opened last" above, then update the hash.
-  test("initSchema's steps are the ones SCHEMA_VERSION 32 was stamped with", () => {
+  test("initSchema's steps are the ones SCHEMA_VERSION 35 was stamped with", () => {
     const code = (initSchema.toString() + unnumberedStepsDone.toString()).replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ");
     const hash = new Bun.CryptoHasher("sha256").update(code).digest("hex");
-    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 32, hash: INIT_SCHEMA_HASH_AT_32 });
+    expect({ version: SCHEMA_VERSION, hash }).toEqual({ version: 35, hash: INIT_SCHEMA_HASH_AT_35 });
   });
 });
 
@@ -398,13 +402,14 @@ describe("a tag filter beside an indexed equality", () => {
       const main = [...db.seen].find((s) => /FROM notes n\b/.test(s) && /meta_player/.test(s))!;
       expect(main).toBeTruthy();
       const plan = (db.query(`EXPLAIN QUERY PLAN ${main}`).all() as { detail: string }[]).map((p) => p.detail);
-      // idx_note_tags_tag (tag_name, note_id) is how SQLite lists a whole tag.
-      expect(plan.filter((d) => /idx_note_tags_tag\b/.test(d))).toEqual([]);
+      // idx_note_tags_tag (tag_name, note_id) and, since schema 34, record_types_by_type (type_name, note_id) are how
+      // SQLite lists a whole tag or type.
+      expect(plan.filter((d) => /idx_note_tags_tag\b|record_types_by_type\b/.test(d))).toEqual([]);
       expect(plan.some((d) => /USING INDEX idx_meta_player\b/.test(d))).toBe(true);
     }
     // With no indexed equality, the tag still drives (its ids are walked, not every note).
     await found({});
-    const tagOnly = [...db.seen].find((s) => /FROM notes n\b/.test(s) && /note_tags/.test(s))!;
+    const tagOnly = [...db.seen].find((s) => /FROM notes n\b/.test(s) && /note_tags|record_names|record_types/.test(s))!;
     const plan = (db.query(`EXPLAIN QUERY PLAN ${tagOnly}`).all() as { detail: string }[]).map((p) => p.detail);
     expect(plan.some((d) => /^SCAN n\b/.test(d) && !/USING/.test(d))).toBe(false);
     db.close();

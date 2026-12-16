@@ -32,7 +32,8 @@ const plainObject = (x: unknown): x is Record<string, unknown> => !!x && typeof 
 
 export function opensOf(applet: { metadata?: Record<string, unknown> | null }): Opens[] {
   const raw = applet.metadata?.opens;
-  const manifest = applet.metadata?.applet;
+  // Schema 34 (T-643): the manifest's keys are the record's own top-level fields (`access`, `screens`).
+  const manifest = applet.metadata;
   if (!Array.isArray(raw) || raw.length > 8 || !plainObject(manifest)) return [];
   // the folders the manifest may read, and its screens
   const access = Array.isArray(manifest.access) && plainObject(manifest.access[0]) && Array.isArray(manifest.access[0].allow) ? manifest.access[0].allow : [];

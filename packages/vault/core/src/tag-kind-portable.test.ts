@@ -28,9 +28,8 @@ describe("a type with no fields survives export and import", () => {
     await run(src.tools, "create-note", { path: "p/alder", content: "Alder", tags: ["project"] });
     await run(src.tools, "create-note", { path: "m/one", content: "One", types: ["meeting"] });
     await run(src.tools, "create-note", { path: "x", content: "x", tags: ["pinned"] });
-    await run(src.tools, "create-note", { path: "e", content: "e", tags: ["event"] });
+    await run(src.tools, "create-note", { path: "e", content: "e", types: ["event"] });
     await run(src.tools, "update-tag", { tag: "event/meeting", parent_names: ["event"] });
-    // A parent is read as a type, never written as one: it must not become a recorded type on the way through.
     expect(Object.fromEntries(tagKinds(src.db))).toMatchObject({ project: "type", meeting: "type", pinned: "tag", event: "type" });
 
     const dir = mkdtempSync(join(tmpdir(), "kind-portable-"));
@@ -45,10 +44,9 @@ describe("a type with no fields survives export and import", () => {
       expect((Array.isArray(q) ? q : q.notes).map((n: any) => n.path)).toEqual(["p/alder"]);
       const made = await run(dst.tools, "create-note", { path: "m/two", content: "Two", types: ["meeting"] });
       expect(made.types).toEqual(["meeting"]);
-      // Being a parent stays read, not recorded: dropping the last child makes event a plain tag again, as before export.
+      // Schema 34: types live in `types`, plain tags in `tags` — removing a child's parent_names leaves `event` a type.
       await run(dst.tools, "update-tag", { tag: "event/meeting", parent_names: [] });
-      const stored = dst.db.prepare("SELECT kind FROM tags WHERE name = 'event'").get() as { kind: string | null } | null;
-      expect(stored?.kind ?? "tag").toBe("tag");
+      expect(tagKinds(dst.db).get("event")).toBe("type");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

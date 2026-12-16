@@ -4,11 +4,12 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
 import * as linkOps from "./links.js";
+import { applyLinkRemovals, mergeRelationships as mergeLinkRelationships, type LinkEditPlan, type MergeRelationshipsResult } from "./link-writes.js";
 import * as tagSchemaOps from "./tag-schemas.js";
 import { recordedTypeNames } from "./tag-kind.js";
 import * as indexedFieldOps from "./indexed-fields.js";
@@ -26,20 +27,29 @@ import {
   wikilinkRenameCandidates,
   resolveUnresolvedWikilinks,
   resolveOrQueueLink,
-  clearQueuedLink,
-  clearQueuedLinkTarget,
-  clearAmbiguousLink,
-  clearAmbiguousLinkTarget,
   refreshAmbiguousLinks,
   noteResolutionKeys,
   pathResolutionKeys,
-  requeueInboundWikilinksForDelete,
+  syncFieldLinks,
+  snapshotLinks,
+  restoreSavedLinks,
+  snapshotMembership,
+  deletedMembership,
+  type SavedLink,
+  healOrphansOf,
+  readRows,
+  addDirectLink,
+  type ResolveOrQueueOutcome,
+  isExternalUri,
+  setLinkScopeResolver,
+  type LinkWriter,
+  type LinkScopeResolver,
   resolveLinkTargetDetailed,
 } from "./wikilinks.js";
 import { normalizePath } from "./paths.js";
 import { chunkForInClause } from "./sql-in.js";
 import { timestampToMs } from "./cursor.js";
-import { afterCommit, transaction } from "./txn.js";
+import { afterCommit, afterTxnEnd, transaction } from "./txn.js";
 import { HookRegistry } from "./hooks.js";
 import {
   loadTagHierarchy,
@@ -69,9 +79,52 @@ import { runDoctorScan, type DoctorReport, type DoctorScanOpts } from "./doctor.
 import { EmbeddingError, type EmbeddingProvider } from "./embedding/provider.js";
 import { normalize } from "./embedding/vector-codec.js";
 import { QueryError } from "./query-operators.js";
-import { isSkillTags, skillTypeNames } from "./skills.js";
+import { allowsSkillWrite, isSkillTags, refuseSkillWrite, skillTypeNames, SkillWriteError, type SkillAuthority } from "./skills.js";
 import { declaresFromRecords, fieldsFromRecords, type DeclaredFields } from "./type-declare.js";
 import { stampTypeCreator, typeIsUndefined } from "./type-write.js";
+import {
+  BuiltinRecordError,
+  builtinOf,
+  renamedBuiltin,
+  builtinsIn,
+  isBuiltinType,
+  pathMatchesPinned,
+  pinnedTrustTypeForPath,
+  reshape,
+  typedOf,
+  type BuiltinDef,
+} from "./builtin-types.js";
+import {
+  NOTIFICATION_LIMITS,
+  NOTIFICATION_TYPE,
+  checkNotificationDelete,
+  checkNotificationUpdate,
+  namesNotification,
+  noticeEvent,
+  notificationSource,
+  notificationPath,
+  prepareNotificationCreate,
+  readEvent,
+  type NotificationOutbox,
+} from "./notifications.js";
+
+/** Caller standing for store-level built-in write-class enforcement (§6.2). */
+export interface BuiltinWriteStanding {
+  admin?: boolean;
+  scoped?: boolean;
+  member?: boolean;
+  shell?: boolean;
+  requireShellClaim?: boolean;
+  actor?: string | null;
+  via?: string | null;
+  /**
+   * T-668: the account the caller signed in as, from a door's signed claim (cloud's token, the hub's JWT). Only a
+   * caller with a person may create a `parachute/notification` (it is written `for` them) or mark one read.
+   */
+  person?: string | null;
+  /** Optional visibility predicate for `unique` field checks so a scoped caller never sees out-of-scope records. */
+  isVisible?: (note: Note) => boolean;
+}
 
 /**
  * Normalize a `type: "reference"` field value (scalar OR array — see
@@ -110,6 +163,14 @@ function setsEqual(a: Set<string>, b: Set<string>): boolean {
  */
 /** Notes per checkpoint in {@link BunSqliteStore.syncAllWikilinks}. */
 export const SYNC_ALL_WIKILINKS_CHECKPOINT = 200;
+
+/**
+ * {@link BunSqliteStore.holdUpdated} for code that holds a `Store`: a store without it (a test double) runs `fn` as is.
+ */
+export function holdUpdated<T>(store: Store, ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+  const s = store as Store & { holdUpdated?: BunSqliteStore["holdUpdated"] };
+  return typeof s.holdUpdated === "function" ? s.holdUpdated(ids, fn) : fn();
+}
 
 export class BunSqliteStore implements Store {
   public readonly hooks: HookRegistry;
@@ -161,11 +222,47 @@ export class BunSqliteStore implements Store {
    */
   public readonly embeddingDisabledReason?: string;
 
+  /**
+   * T-668 outbox seam: called synchronously INSIDE the SQLite write transaction when a live write makes a
+   * `parachute/notification` (`notice`) or marks one read (`read`), so a door's outbox row commits atomically with
+   * the record. A throw rolls the write back. Never called for imports, restores, seed packs or other writes below
+   * the door. Every notice is reported, `priority: "low"` too; whether it pushes is the outbox consumer's choice.
+   */
+  public onNotification?: NotificationOutbox;
+
+  /**
+   * T-684 0.2 file seam: called after a delete commits, once for each attachment path that no attachment row
+   * references any more (a record's permanent delete, its erase, a notification's purge, or removing one
+   * attachment). The door removes the bytes: bun unlinks the file under the vault's assets folder; Cloud deletes
+   * the object in R2 asynchronously. Core never touches files itself. A sync throw or rejected promise is logged,
+   * never undoes the delete. When the hook returns a promise, it is handed to {@link afterResponse} (e.g. a
+   * Durable Object's `ctx.waitUntil`). Unset: the bytes stay, as before.
+   */
+  public releaseAttachmentFile?: (path: string) => void | Promise<void>;
+
+  /**
+   * Optional background-work registration hook (e.g. Cloudflare Durable Object `ctx.waitUntil`).
+   * Used when an async post-commit hook such as {@link releaseAttachmentFile} returns a promise so the host
+   * keeps the runtime alive until the cleanup settles. Unset on the box (no behaviour change).
+   */
+  public afterResponse?: (p: Promise<unknown>) => void;
+
   constructor(
     public readonly db: Database,
-    opts?: { history?: Partial<HistoryPolicy>; hooks?: HookRegistry; embeddingProvider?: EmbeddingProvider; embeddingDisabledReason?: string },
+    opts?: {
+      history?: Partial<HistoryPolicy>;
+      hooks?: HookRegistry;
+      embeddingProvider?: EmbeddingProvider;
+      embeddingDisabledReason?: string;
+      onNotification?: NotificationOutbox;
+      releaseAttachmentFile?: (path: string) => void | Promise<void>;
+      afterResponse?: (p: Promise<unknown>) => void;
+    },
   ) {
     initSchema(db);
+    this.onNotification = opts?.onNotification;
+    this.releaseAttachmentFile = opts?.releaseAttachmentFile;
+    this.afterResponse = opts?.afterResponse;
     this.historyPolicy = resolveHistoryPolicy(opts?.history);
     this.hooks = opts?.hooks ?? new HookRegistry();
     this.embeddingProvider = opts?.embeddingProvider;
@@ -231,7 +328,7 @@ export class BunSqliteStore implements Store {
         if (!target || !opts.isVisible(target)) return { status: "unresolved" };
       }
       const rows = this.db
-        .prepare("SELECT tag_name FROM note_tags WHERE note_id = ?")
+        .prepare("SELECT name AS tag_name FROM record_names WHERE note_id = ?")
         .all(hit.note_id) as { tag_name: string }[];
       return { status: "resolved", tags: rows.map((r) => r.tag_name) };
     });
@@ -289,171 +386,28 @@ export class BunSqliteStore implements Store {
   private syncReferenceFieldLinks(
     note: Note,
     priorMetadata: Record<string, unknown> | undefined,
-    /** Scope gap 1: the writer's visibility; a hidden target resolves as a miss (see `resolveOrQueueLink`). */
-    linkVisible?: (noteId: string) => boolean,
+    /** The writer (scope gap 1, D1): a narrow key's view and name; a hidden target resolves as a miss. */
+    writer?: LinkWriter,
   ): void {
     const resolution = resolveNoteSchemas(this.getSchemaConfig(), { tags: note.tags ?? [] });
-    if (resolution.mergedFields.size === 0) return;
-
-    const metadata = note.metadata ?? {};
-    const prior = priorMetadata ?? {};
-
+    const references = new Set<string>();
+    const declared = new Set<string>();
     for (const [fieldName, { spec }] of resolution.mergedFields) {
-      if (spec.type !== "reference") continue;
-
-      const nextValue = metadata[fieldName];
-      const priorValue = prior[fieldName];
-
-      if (Array.isArray(nextValue) || Array.isArray(priorValue)) {
-        this.syncReferenceFieldArrayLinks(note.id, fieldName, nextValue, priorValue, linkVisible);
-        continue;
-      }
-
-      if (nextValue === priorValue) continue; // unchanged — link (if any) already reflects it
-
-      // Re-establish this field's link from scratch: drop whatever it
-      // previously pointed at (a resolved link, and/or a queued forward-ref)
-      // before applying the new value. See this method's doc comment for why
-      // "clear then recreate" is safe and simpler than tracking the prior
-      // resolved target.
-      linkOps.deleteLinksBySourceRelationship(this.db, note.id, fieldName);
-      clearQueuedLink(this.db, note.id, fieldName);
-      // vault#581 twin: a recorded ambiguity for the OLD value must go too,
-      // or the field would keep reporting a collision it no longer has.
-      clearAmbiguousLink(this.db, note.id, fieldName);
-
-      if (typeof nextValue === "string" && nextValue.trim() !== "") {
-        // Resolves now, or queues a lazy forward-ref on a miss — same
-        // contract as a structured `links` entry (core/src/mcp.ts,
-        // src/routes.ts). A queued forward-ref backfills automatically via
-        // `resolveUnresolvedWikilinks` the moment a matching note is
-        // created, and surfaces to callers today via the existing
-        // `has_broken_links`/`broken_links` query-notes filters (both read
-        // the same `unresolved_wikilinks` table this queues into) — see the
-        // design doc for the follow-up to also surface an inline
-        // `unresolved_link`/`ambiguous_link` warning on the create/update
-        // response itself. An `"ambiguous"` outcome (vault#570 — the field's
-        // value matched ≥2 notes, e.g. two notes sharing an H1 title) is
-        // treated the same as a miss here: no link is created, and nothing
-        // is queued (mirrors `resolveOrQueueLink`'s own "don't guess"
-        // contract for structured links).
-        const outcome = resolveOrQueueLink(this.db, note.id, nextValue, fieldName, linkVisible);
-        if (outcome.status === "resolved") {
-          linkOps.createLink(this.db, note.id, outcome.note_id, fieldName);
-        }
-      }
+      declared.add(fieldName);
+      if (spec.type === "reference") references.add(fieldName);
     }
-  }
-
-  /**
-   * The `cardinality: "many"` counterpart of the scalar sync above (vault
-   * typed-reference-field gap #2, docs/design/typed-reference-field.md).
-   * ONE link per array element, all sharing `relationship = fieldName` — the
-   * `links` table's `UNIQUE(source_id, target_id, relationship)` naturally
-   * dedupes distinct elements resolving to the same target, and distinct
-   * elements resolving to distinct targets coexist as separate rows under
-   * the same relationship name.
-   *
-   * `nextValue`/`priorValue` are read as SETS of non-empty, trimmed string
-   * elements (via {@link referenceValueToSet}) — a non-array scalar
-   * contributes a one-element set (so a cardinality transition diffs
-   * correctly), non-string/empty elements are dropped (they can never
-   * resolve to a link target; `valueMatchesType` already flags them via the
-   * normal `type_mismatch` path if the schema disagrees), and DUPLICATE
-   * elements collapse to one (a `["carol","carol"]` array creates exactly
-   * one edge to carol, matching how `createLink`'s own UNIQUE constraint
-   * would collapse it anyway).
-   *
-   * Reconciles against the RESOLVED next-set, NOT a raw-value diff (round-4
-   * review NIT 3). Resolving every element of the new array yields the exact
-   * set of `target_id`s the field's edges under this relationship SHOULD
-   * point at; existing edges are then reconciled TO that set:
-   * - Delete every existing edge under `(noteId, relationship)` whose
-   *   `target_id` is NOT in the resolved next-set. Reconciling on resolved
-   *   TARGETS (not by re-resolving each removed raw string) is what makes
-   *   the three corners the raw-value diff got wrong come out right:
-   *   (a) a removed element whose target was renamed/deleted since — its
-   *   edge's `target_id` is simply absent from the next-set, so it's
-   *   dropped (the raw-value approach re-resolved the stale string, missed,
-   *   and left the edge forever); (b) a removed element now ambiguous —
-   *   same, dropped by target; (c) two elements ALIASING the same target
-   *   (a path and its H1 title both resolving to one note) — removing one
-   *   alias keeps the shared edge, because the surviving alias still
-   *   resolves that `target_id` INTO the next-set (the raw-value approach
-   *   deleted the shared edge when it processed the removed alias, then
-   *   never recreated it because the surviving alias looked "unchanged").
-   * - Create every resolved next-set edge via `createLink`'s `INSERT OR
-   *   IGNORE` — an already-present edge (an element unchanged across the
-   *   update) is untouched, so it KEEPS its original `created_at`.
-   * - A next-set element that doesn't resolve is queued exactly like a
-   *   scalar reference (self-links and ambiguous matches follow the same
-   *   contract: a self element creates a self-loop; an ambiguous one is
-   *   neither linked nor queued, vault#570). Queued forward-refs for
-   *   elements DROPPED from the array (in prior, absent from next) are
-   *   cleared per-element via {@link clearQueuedLinkTarget} — NOT the
-   *   blanket {@link clearQueuedLink}, which would also drop OTHER elements'
-   *   still-pending queue rows under the same relationship.
-   *
-   * Two sets that are IDENTICAL (regardless of original order/duplicates in
-   * either array) short-circuit to a no-op — mirrors the scalar path's
-   * unchanged-value fast path.
-   */
-  private syncReferenceFieldArrayLinks(
-    noteId: string,
-    fieldName: string,
-    nextValue: unknown,
-    priorValue: unknown,
-    linkVisible?: (noteId: string) => boolean,
-  ): void {
-    const nextSet = referenceValueToSet(nextValue);
-    const priorSet = referenceValueToSet(priorValue);
-
-    if (setsEqual(nextSet, priorSet)) return; // same membership — nothing to do
-
-    // Resolve the ENTIRE next-set (queuing misses) → the target ids the
-    // field's edges under this relationship should point at right now.
-    const existing = linkOps.getLinks(this.db, noteId, { direction: "outbound" });
-    const desiredTargetIds = new Set<string>();
-    for (const value of nextSet) {
-      // Scope gap 1 (round-1 review): an element still in the list whose link,
-      // made by someone who could see its note, already exists is kept as it
-      // is. A tag-scoped writer's edit must not delete a link it can't see.
-      if (linkVisible) {
-        const held = resolveLinkTargetDetailed(this.db, value);
-        if (held.resolved && !linkVisible(held.note_id!) && existing.some((l) => l.relationship === fieldName && l.targetId === held.note_id)) {
-          desiredTargetIds.add(held.note_id!);
-          continue;
-        }
+    const metadata = note.metadata ?? {};
+    // On an update, only the fields whose value changed: an unchanged value's link stays as it is (D2), with no
+    // resolving on every unrelated write. A create looks at every field.
+    let only: Set<string> | undefined;
+    if (priorMetadata) {
+      only = new Set();
+      for (const k of new Set([...Object.keys(metadata), ...Object.keys(priorMetadata)])) {
+        if (JSON.stringify(metadata[k]) !== JSON.stringify(priorMetadata[k])) only.add(k);
       }
-      const outcome = resolveOrQueueLink(this.db, noteId, value, fieldName, linkVisible);
-      if (outcome.status === "resolved") desiredTargetIds.add(outcome.note_id);
+      if (only.size === 0) return;
     }
-
-    // Reconcile existing edges to the desired target set (see the doc comment
-    // for why deleting by resolved TARGET, not by re-resolved raw value, is
-    // what fixes the rename / ambiguous / aliasing corners).
-    for (const link of existing) {
-      if (link.relationship !== fieldName) continue;
-      if (!desiredTargetIds.has(link.targetId)) {
-        linkOps.deleteLink(this.db, noteId, link.targetId, fieldName);
-      }
-    }
-
-    // Create every desired edge — INSERT OR IGNORE keeps an unchanged
-    // element's row (and its `created_at`) intact.
-    for (const targetId of desiredTargetIds) {
-      linkOps.createLink(this.db, noteId, targetId, fieldName);
-    }
-
-    // Drop queued forward-refs for elements removed from the array. A
-    // still-present-but-unresolved element stays queued (re-queued
-    // idempotently above).
-    for (const value of priorSet) {
-      if (!nextSet.has(value)) {
-        clearQueuedLinkTarget(this.db, noteId, fieldName, value);
-        clearAmbiguousLinkTarget(this.db, noteId, fieldName, value); // vault#581 twin
-      }
-    }
+    syncFieldLinks(this.db, note.id, metadata, { references, declared }, writer, only);
   }
 
   /**
@@ -507,7 +461,7 @@ export class BunSqliteStore implements Store {
     for (const chunk of chunkForInClause(tagSet)) {
       const placeholders = chunk.map(() => "?").join(", ");
       const rows = this.db.prepare(
-        `SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${placeholders})`,
+        `SELECT DISTINCT note_id FROM record_types WHERE type_name IN (${placeholders})`,
       ).all(...chunk) as { note_id: string }[];
       for (const r of rows) idSet.add(r.note_id);
     }
@@ -550,12 +504,9 @@ export class BunSqliteStore implements Store {
    * lose its already-built edge — round-4 review NIT 5).
    */
   private backfillOneReferenceField(noteId: string, fieldName: string, value: unknown): void {
-    for (const element of referenceValueToSet(value)) {
-      const outcome = resolveOrQueueLink(this.db, noteId, element, fieldName);
-      if (outcome.status === "resolved") {
-        linkOps.createLink(this.db, noteId, outcome.note_id, fieldName);
-      }
-    }
+    // Schema 35: the field's own rows, diffed by value (D2): a value's existing link is kept as it is.
+    const names = new Set([fieldName]);
+    syncFieldLinks(this.db, noteId, { [fieldName]: value }, { references: names, declared: names }, undefined, names);
   }
 
   /**
@@ -576,6 +527,305 @@ export class BunSqliteStore implements Store {
     }
   }
 
+  /**
+   * K0 (T-641): store-level skill-protection gate. Every mutation touching a note, its tags, its versions, or its
+   * attachments requires an explicit `skillAuthority` (no default). Only `"caller-may"` (unscoped admin) or
+   * `"owner-below-door"` (packs, imports, CLI, backup restore) may mutate a skill record or give a record a skill type.
+   */
+  private assertSkillAuthorityForNote(
+    noteId: string,
+    authority: SkillAuthority | undefined,
+    what: string,
+    opts?: { failClosedIfHistoryWithoutLiveNote?: boolean },
+  ): void {
+    if (allowsSkillWrite(authority)) return;
+    const skillTypes = skillTypeNames(this.db);
+    if (isSkillTags(noteOps.getNoteTypes(this.db, noteId), skillTypes)) {
+      throw new SkillWriteError(what);
+    }
+    if (opts?.failClosedIfHistoryWithoutLiveNote && !noteOps.getNote(this.db, noteId) && countNoteVersions(this.db, noteId) > 0) {
+      throw new SkillWriteError("erase a deleted record's history (it may have been a skill)");
+    }
+  }
+
+  /**
+   * Store-level built-in write-class and shape enforcement (§6.2).
+   * Runs below every route (REST, MCP, restore, field migration, triggers) so no path can bypass class or shape rules.
+   * Bypassed only for explicit `"owner-below-door"` operations (imports, seed packs, CLI).
+   */
+  private assertBuiltinWriteRules(params: {
+    op: "create" | "update" | "delete" | "retype";
+    noteId?: string;
+    existing?: Note | null;
+    nextTypes: string[];
+    nextPlainTags: string[];
+    nextPath?: string | null;
+    nextExtension?: string | null;
+    nextMetadata?: Record<string, unknown>;
+    skillAuthority: SkillAuthority | undefined;
+    standing?: BuiltinWriteStanding;
+  }): void {
+    if (params.skillAuthority === "owner-below-door") return;
+    const st = params.standing;
+    const isAdmin = st?.admin ?? (params.skillAuthority === "caller-may");
+    const isScoped = st?.scoped === true;
+    const isMember = st?.member === true;
+    const hasShell = st?.shell === true;
+    const requireShell = st?.requireShellClaim === true;
+
+    const existingTypes = params.existing?.types ?? [];
+    const existingMeta = params.existing?.metadata ?? {};
+    const existingBuiltin = typedOf(existingTypes);
+    const nextBuiltins = builtinsIn(params.nextTypes);
+
+    // Rule 0 (§4.1): at most one `parachute/*` type per record
+    if (nextBuiltins.length > 1) {
+      throw new BuiltinRecordError(
+        `A record can carry at most one parachute/* built-in type (got ${nextBuiltins.map((b) => b.type).join(", ")}).`,
+        { error_type: "multiple_builtin_types", status: 400, field: "types" },
+      );
+    }
+    const nextBuiltin = nextBuiltins[0] ?? null;
+
+    // Resolve effective class for a built-in (for `parachute/held`, class is that of `was`, §4.2)
+    const effectiveBuiltin = (b: BuiltinDef | null, meta: Record<string, unknown>): BuiltinDef | null => {
+      if (!b) return null;
+      if (b.type === "parachute/held" && typeof meta.was === "string") {
+        // a record held as a `parachute/bundle` is a held setup (T-734)
+        return builtinOf(renamedBuiltin(meta.was)) ?? b;
+      }
+      return b;
+    };
+
+    const isCreator = (): boolean => {
+      if (!params.existing || !st) return false;
+      if (st.actor && st.via) {
+        return params.existing.createdBy === st.actor && params.existing.createdVia === st.via;
+      }
+      if (st.actor) return params.existing.createdBy === st.actor;
+      return false;
+    };
+
+    const checkClass = (target: BuiltinDef, action: "write" | "remove"): void => {
+      switch (target.cls) {
+        case "admin":
+          if (!allowsSkillWrite(params.skillAuthority)) {
+            throw new SkillWriteError(action === "remove" ? "remove a skill" : "write a skill");
+          }
+          return;
+        case "open":
+          // A notification's delete rule is its own (checkNotificationDelete): the member it is for may delete it.
+          if (action === "remove" && isMember && !isCreator() && target.type !== NOTIFICATION_TYPE) {
+            throw new BuiltinRecordError(
+              `Only the owner or the writer who created this ${target.type} record may delete or untype it.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          return;
+        case "builder":
+          if (isMember) {
+            throw new BuiltinRecordError(
+              `A member of a shared vault cannot ${action === "remove" ? "delete or untype" : "write"} ${target.type} records.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          if (isScoped) {
+            // No type name: the record may carry a type this key can't see, and the refusal must not reveal it.
+            throw new BuiltinRecordError(
+              `A tag-scoped key cannot ${action === "remove" ? "delete or untype" : "write"} this record: it is a Parachute app record, and those need an unscoped key.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          if (action === "remove" && !isAdmin && !isCreator()) {
+            throw new BuiltinRecordError(
+              `Deleting or untyping ${target.type} requires an admin key or the key that created it.`,
+              { error_type: "builtin_class_forbidden", status: 403 },
+            );
+          }
+          return;
+        case "shell":
+          if (requireShell) {
+            if (!hasShell) {
+              throw new BuiltinRecordError(
+                `Writing ${target.type} requires a Parachute app token with the shell claim. Sign in again if your app holds an older token.`,
+                { error_type: "shell_claim_required", status: 403, hint: "sign in again from the Parachute app" },
+              );
+            }
+            if (isMember && target.type !== "parachute/applet-settings") {
+              throw new BuiltinRecordError(
+                `A shared-vault member's Parachute app may write parachute/applet-settings, not ${target.type}.`,
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+          }
+          return;
+        case "trust":
+          if (requireShell) {
+            if (!hasShell) {
+              throw new BuiltinRecordError(
+                `Writing ${target.type} requires a Parachute app token with the shell claim. Sign in again if your app holds an older token.`,
+                { error_type: "shell_claim_required", status: 403, hint: "sign in again from the Parachute app" },
+              );
+            }
+            if (isMember) {
+              throw new BuiltinRecordError(
+                `A member of a shared vault cannot write ${target.type} trust records.`,
+                { error_type: "builtin_class_forbidden", status: 403 },
+              );
+            }
+          }
+          return;
+      }
+    };
+
+    // Class enforcement on existing built-in (deleting, removing, or modifying)
+    if (existingBuiltin) {
+      const effExisting = effectiveBuiltin(existingBuiltin, existingMeta)!;
+      const removing = params.op === "delete" || !nextBuiltin || nextBuiltin.type !== existingBuiltin.type;
+      // Repairing a held record by swapping parachute/held -> was counts as a write on `was`, not a delete
+      const repairingHeld = existingBuiltin.type === "parachute/held" && typeof existingMeta.was === "string" && nextBuiltin?.type === renamedBuiltin(existingMeta.was);
+      checkClass(effExisting, removing && !repairingHeld ? "remove" : "write");
+    }
+
+    // Class enforcement on target built-in (creating or adding)
+    if (nextBuiltin && params.op !== "delete") {
+      const effNext = effectiveBuiltin(nextBuiltin, params.nextMetadata ?? existingMeta)!;
+      checkClass(effNext, "write");
+    }
+
+    // T-668: a notification is sealed. Its type is fixed at create, its tags and types never change, and only the
+    // person it is for, the vault's owner, or the key that wrote it deletes it.
+    const wasNotification = existingTypes.includes(NOTIFICATION_TYPE);
+    if (params.op === "delete") {
+      if (wasNotification && params.existing) checkNotificationDelete(params.existing, st, isCreator());
+    } else if (params.op !== "create") {
+      const isNotification = params.nextTypes.includes(NOTIFICATION_TYPE);
+      const existingPlain = (params.existing?.tags ?? []).filter((t) => !existingTypes.includes(t));
+      const same = (a: readonly string[], b: readonly string[]) => [...new Set(a)].sort().join("\n") === [...new Set(b)].sort().join("\n");
+      if (wasNotification !== isNotification || (wasNotification && (!same(existingTypes, params.nextTypes) || !same(existingPlain, params.nextPlainTags)))) {
+        throw new BuiltinRecordError(
+          wasNotification
+            ? "A notification is fixed once made: its types and tags can't change."
+            : "A record can't become a notification after it is made; write a new one.",
+          { code: "notification_sealed", error_type: "notification_sealed", status: 422, field: "types" },
+        );
+      }
+    }
+
+    if (params.op === "delete") return;
+
+    const finalPath = params.nextPath !== undefined ? params.nextPath : (params.existing?.path ?? null);
+    const finalMeta = params.nextMetadata ?? existingMeta;
+
+    // Shape Rule 1 (§6.2): Pinned trust paths (both directions!)
+    if (nextBuiltin?.pinned && !pathMatchesPinned(nextBuiltin.pinned, finalPath)) {
+      const expected = "exact" in nextBuiltin.pinned ? nextBuiltin.pinned.exact : `${nextBuiltin.pinned.prefix}...`;
+      throw new BuiltinRecordError(
+        `${nextBuiltin.type} must live at "${expected}" (got "${finalPath ?? ""}").`,
+        { error_type: "pinned_path_mismatch", status: 422, field: "path" },
+      );
+    }
+    const pinnedTypeAtPath = pinnedTrustTypeForPath(finalPath);
+    if (pinnedTypeAtPath) {
+      const isHeldForIt = nextBuiltin?.type === "parachute/held" && typeof finalMeta.was === "string" && renamedBuiltin(finalMeta.was) === pinnedTypeAtPath;
+      if (nextBuiltin?.type !== pinnedTypeAtPath && !isHeldForIt) {
+        throw new BuiltinRecordError(
+          `Path "${finalPath}" is reserved for ${pinnedTypeAtPath} trust records.`,
+          { error_type: "pinned_path_mismatch", status: 422, field: "path" },
+        );
+      }
+    }
+
+    // Shape Rule 3 (§6.2): Trust records carry no other type, no tags, and no undeclared fields
+    if (nextBuiltin?.cls === "trust") {
+      const extraTypes = params.nextTypes.filter((t) => t !== nextBuiltin.type);
+      if (extraTypes.length > 0) {
+        throw new BuiltinRecordError(
+          `Trust record ${nextBuiltin.type} cannot carry other types (${extraTypes.join(", ")}).`,
+          { error_type: "trust_record_shape", status: 422, field: "types" },
+        );
+      }
+      if (params.nextPlainTags.length > 0) {
+        throw new BuiltinRecordError(
+          `Trust record ${nextBuiltin.type} cannot carry tags (${params.nextPlainTags.join(", ")}).`,
+          { error_type: "trust_record_shape", status: 422, field: "tags" },
+        );
+      }
+      for (const k of Object.keys(finalMeta)) {
+        if (!(k in nextBuiltin.fields)) {
+          throw new BuiltinRecordError(
+            `Trust record ${nextBuiltin.type} cannot carry undeclared field "${k}".`,
+            { error_type: "trust_record_shape", status: 422, field: k },
+          );
+        }
+      }
+    }
+
+    // Shape Rule 2 (§6.2): Singletons (`parachute/settings`, `parachute/keys`)
+    if (nextBuiltin?.singleton) {
+      const conflict = this.db
+        .prepare("SELECT note_id FROM record_types WHERE type_name = ? AND note_id != ? LIMIT 1")
+        .get(nextBuiltin.type, params.noteId ?? "") as { note_id: string } | null;
+      if (conflict) {
+        throw new BuiltinRecordError(
+          `Only one ${nextBuiltin.type} record may exist in a vault (existing record id: ${conflict.note_id}).`,
+          { error_type: "singleton_conflict", status: 409, field: "types" },
+        );
+      }
+    }
+
+    // Shape Rule 2 (§6.2 & §2.5): Unique scalar fields (`slug`, `subject`, or user-declared `unique: true`)
+    const uniqueFieldsToCheck: { typeName: string; field: string }[] = [];
+    if (nextBuiltin) {
+      for (const [fname, fspec] of Object.entries(nextBuiltin.fields)) {
+        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: nextBuiltin.type, field: fname });
+      }
+    }
+    const schemaCfg = this.getSchemaConfig();
+    // A user type may arrive in `tags` (the note door folds them); only declared types have fields here, so walking
+    // both lists checks every type the record will carry.
+    for (const t of new Set([...params.nextTypes, ...params.nextPlainTags])) {
+      if (isBuiltinType(t)) continue;
+      const fields = schemaCfg.tagToFields.get(t);
+      if (!fields) continue;
+      for (const [fname, fspec] of Object.entries(fields)) {
+        if (fspec.unique) uniqueFieldsToCheck.push({ typeName: t, field: fname });
+      }
+    }
+    for (const { typeName, field } of uniqueFieldsToCheck) {
+      const val = finalMeta[field];
+      if (val === undefined || val === null || val === "") continue;
+      const rows = this.db
+        .prepare(
+          `SELECT n.id, n.path, n.extension, n.metadata
+             FROM notes n JOIN record_types rt ON rt.note_id = n.id
+            WHERE rt.type_name = ? AND n.id != ?`,
+        )
+        .all(typeName, params.noteId ?? "") as { id: string; path: string | null; extension: string | null; metadata: string | null }[];
+      const finalExt = params.nextExtension !== undefined ? params.nextExtension : (params.existing?.extension ?? "md");
+      for (const row of rows) {
+        if (typeName === "parachute/applet") {
+          // T-476: only an applet that can run holds its slug. A markdown copy an earlier write left never opens and
+          // must not block the corrected write; the record at this very path and extension is path_conflict's to refuse.
+          if (!["tsx", "jsx", "html"].includes((row.extension ?? "md").toLowerCase())) continue;
+          const here = finalPath ? normalizePath(finalPath) : null;
+          if (here && row.path === here && (row.extension ?? "md") === (finalExt ?? "md")) continue;
+        }
+        let m: Record<string, unknown> = {};
+        try { m = JSON.parse(row.metadata ?? "{}"); } catch {}
+        if (m[field] !== val) continue;
+        if (st?.isVisible) {
+          const other = noteOps.getNote(this.db, row.id);
+          if (!other || !st.isVisible(other)) continue;
+        }
+        throw new BuiltinRecordError(
+          `Another ${typeName} record already uses ${field}="${String(val)}".`,
+          { error_type: "unique_conflict", status: 409, field },
+        );
+      }
+    }
+  }
+
   // ---- Notes ----
 
   /**
@@ -586,26 +836,63 @@ export class BunSqliteStore implements Store {
    * `syncWikilinks` recomputes a note's wikilink rows, unresolved and ambiguous
    * rows from scratch, so the final pass gives the same result.
    */
-  async createNote(content: string, opts?: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean }): Promise<Note> {
-    // Normalize `date`-typed field values to canonical UTC ISO form BEFORE
-    // the write (vault#date-field-type — mixed-offset TEXT-compare
-    // corruption). COPY-ON-WRITE (round 2) — reassign the local `opts`
-    // binding from the returned value rather than mutating the caller's
-    // object; see `normalizeDateFields`'s doc comment.
+  async createNote(content: string, opts: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null; deferWikilinkSync?: boolean; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<Note> {
+    const allIncomingNames = [...(opts?.types ?? []), ...(opts?.tags ?? [])];
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ tags: allIncomingNames }, false, skillTypeNames(this.db));
+    }
+    // Determine effective types vs plain tags for built-in store enforcement
+    const incomingTypes = [...new Set([
+      ...(opts?.types ?? []).map(stripTagHash).filter(Boolean),
+      ...(opts?.tags ?? []).map(stripTagHash).filter((t) => t && isBuiltinType(t)),
+    ])];
+    const incomingPlainTags = (opts?.tags ?? []).map(stripTagHash).filter((t) => t && !incomingTypes.includes(t));
+    // T-668: a live write making a notification: the engine writes `for` and places it; the limits run in the
+    // transaction below, and the outbox hears of it there. Below the door (imports, seed packs) it lands as written.
+    const liveNotification = incomingTypes.includes(NOTIFICATION_TYPE) && opts?.skillAuthority !== "owner-below-door";
+    if (liveNotification) {
+      const now = new Date();
+      const metadata = prepareNotificationCreate(opts, opts.standing, now);
+      // One source for the place, the stamp and the limits: the write's via, else the caller's.
+      const via = notificationSource(opts.via, opts.standing?.via);
+      opts = { ...opts, metadata, via, path: notificationPath(String(metadata.for), via, opts.path, now) };
+    }
+    this.assertBuiltinWriteRules({
+      op: "create",
+      noteId: opts?.id,
+      nextTypes: incomingTypes,
+      nextPlainTags: incomingPlainTags,
+      nextPath: opts?.path ?? null,
+      nextExtension: opts?.extension ?? null,
+      nextMetadata: opts?.metadata ?? {},
+      skillAuthority: opts?.skillAuthority,
+      standing: opts?.standing,
+    });
     if (opts?.metadata) {
-      const normalized = normalizeDateFields(this.getSchemaConfig(), { tags: opts.tags, metadata: opts.metadata });
+      const normalized = normalizeDateFields(this.getSchemaConfig(), { tags: allIncomingNames, metadata: opts.metadata });
       if (normalized !== opts.metadata) opts = { ...opts, metadata: normalized };
     }
 
+    const evicted: Note[] = [];
     const note = this.transaction(() => {
+      if (liveNotification) {
+        this.purgeExpiredNotificationRows(new Date(), evicted);
+        this.makeRoomForNotification(String(opts.metadata!.for), opts.via ?? null, evicted);
+        // Once the limits pass: prune the history of notifications that crossed 30 days since deletion in the last day
+        // (bounded reads, so a vault sending notifications keeps up; the upkeep on open takes the rest). Inside the
+        // create, so a refused create changes nothing.
+        pruneNotificationHistory(this.db, new Date(), 86_400_000);
+      }
       const created = noteOps.createNote(this.db, content, opts);
       // Explicit IDs may recreate a deleted note with retained history.
       refreshCompactState(this.db, created.id);
+      if (liveNotification) this.onNotification?.(noticeEvent(created));
       return created;
     });
+    for (const gone of evicted) this.afterDelete(gone.id, gone);
 
     if (content && !opts?.deferWikilinkSync) {
-      syncWikilinks(this.db, note.id, content, opts?.linkVisible);
+      syncWikilinks(this.db, note.id, content, opts?.linkVisible, opts?.linkScope);
     }
 
     if (note.path) {
@@ -619,7 +906,7 @@ export class BunSqliteStore implements Store {
     // Reference-field auto-link (vault#typed-reference-field) — no prior
     // metadata on a fresh create. Cheap no-op when nothing on the note's
     // effective schema declares `type: "reference"`.
-    this.syncReferenceFieldLinks(note, undefined, opts?.linkVisible);
+    this.syncReferenceFieldLinks(note, undefined, { visible: opts?.linkVisible, scope: opts?.linkScope ?? null });
 
     this.invalidateConfigCachesForPath(note.path);
     // Inside a batch (transactionAsync) the note exists only once the batch commits: no hook may hear of it before,
@@ -639,6 +926,69 @@ export class BunSqliteStore implements Store {
 
   async getNotes(ids: string[]): Promise<Note[]> {
     return noteOps.getNotes(this.db, ids);
+  }
+
+  /** Notes whose `updated` event waits (R3-P1-01/02): id → how many holds are open on it. */
+  private readonly updatedHolds = new Map<string, number>();
+  /** Held notes that were updated meanwhile: each gets one event when its last hold ends. */
+  private readonly updatedPending = new Set<string>();
+  /** Released notes whose event waits for another request's transaction to end; a dispatch meanwhile announces them. */
+  private readonly updatedWaiting = new Set<string>();
+
+  /** Fire `updated` for a note, read as committed now; or note it for later while a hold is open on it. */
+  private dispatchUpdated(id: string, fallback: Note): void {
+    if (this.updatedHolds.has(id)) {
+      this.updatedPending.add(id);
+      return;
+    }
+    this.hooks.dispatch("updated", noteOps.getNote(this.db, id) ?? fallback, this);
+    // After: if that read or dispatch throws, the waiting release still fires. dispatch can't re-arm it meanwhile: it
+    // runs only the synchronous `when` checks (handlers are queued), and a release only comes after an await.
+    this.updatedWaiting.delete(id);
+  }
+
+  /**
+   * Run `fn` (several writes to these notes: an update, then tag/type add and remove, links) with their `updated`
+   * events held, then fire one per note that changed, with the note as it then stands (R3-P1-01/02). No transaction is
+   * held, so nothing another request writes meanwhile is tied to this one; only these notes' events wait. If `fn`
+   * fails part-way, what it committed is still announced. Call it outside any transaction (REST and MCP do).
+   */
+  async holdUpdated<T>(ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+    const held = [...new Set(ids)];
+    for (const id of held) this.updatedHolds.set(id, (this.updatedHolds.get(id) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const release: string[] = [];
+      for (const id of held) {
+        const n = (this.updatedHolds.get(id) ?? 1) - 1;
+        if (n > 0) {
+          this.updatedHolds.set(id, n);
+        } else {
+          this.updatedHolds.delete(id);
+          if (this.updatedPending.delete(id)) release.push(id);
+        }
+      }
+      // Once no transaction is open on the connection: one open now is another request's, so reading inside it could
+      // announce its uncommitted writes, and afterCommit would lose the event with its rollback. A note is only pending
+      // once its own write committed.
+      for (const id of release) {
+        this.updatedWaiting.add(id);
+        afterTxnEnd(this.db, () => {
+          if (!this.updatedWaiting.delete(id)) return; // that transaction's commit announced it already
+          if (this.updatedHolds.has(id)) {
+            this.updatedPending.add(id); // a new hold opened meanwhile: its release announces it
+            return;
+          }
+          try {
+            const fresh = noteOps.getNote(this.db, id);
+            if (fresh) this.hooks.dispatch("updated", fresh, this);
+          } catch (err) {
+            console.error("[store] updated event after a hold failed:", err);
+          }
+        });
+      }
+    }
   }
 
   async updateNote(
@@ -692,19 +1042,49 @@ export class BunSqliteStore implements Store {
        * verbatim. Ignored when `updates.metadata` is undefined.
        */
       tagsForSchemaResolution?: string[];
-      /** T-476: a rename rewrites links in skills only when the writer may write skills (types.ts Store.updateNote). */
-      maySkills?: boolean;
+      /** T-641 K0: required caller standing for skill writes (no default). Also governs rename cascades into skills. */
+      skillAuthority: SkillAuthority;
+      /** T-643 §6.2: caller standing for store-level built-in write-class enforcement. */
+      standing?: BuiltinWriteStanding;
       /**
        * Scope gap 1: which notes a tag-scoped writer may see. A `[[wikilink]]`
        * or reference-field value naming a note outside that set resolves as
        * one that matched nothing (queued, no link). Never reaches SQL.
        */
       linkVisible?: (noteId: string) => boolean;
+      /** The narrow writer's key (its `via`), kept on the link rows its write introduces (D1). */
+      linkScope?: string | null;
     },
   ): Promise<Note> {
+    const maySkills = allowsSkillWrite(updates?.skillAuthority);
+    if (!maySkills) this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
+    const existingForGuard = noteOps.getNote(this.db, id);
+    if (existingForGuard) {
+      const projNames = updates.tagsForSchemaResolution ?? existingForGuard.tags ?? [];
+      const projTypes = projNames.filter((n) => isBuiltinType(n) || (existingForGuard.types ?? []).includes(n));
+      const projPlain = projNames.filter((n) => !projTypes.includes(n));
+      this.assertBuiltinWriteRules({
+        op: "update",
+        noteId: id,
+        existing: existingForGuard,
+        nextTypes: projTypes,
+        nextPlainTags: projPlain,
+        nextPath: updates.path !== undefined ? updates.path : existingForGuard.path,
+        nextExtension: updates.extension !== undefined ? updates.extension : existingForGuard.extension,
+        nextMetadata: updates.metadata ?? existingForGuard.metadata ?? {},
+        skillAuthority: updates.skillAuthority,
+        standing: updates.standing,
+      });
+    }
+    // T-668: after create a notification changes only by being marked read, by the person it is for.
+    let markedRead = false;
+    if (existingForGuard?.types?.includes(NOTIFICATION_TYPE) && updates.skillAuthority !== "owner-below-door") {
+      markedRead = checkNotificationUpdate(existingForGuard, updates, updates.standing).readAt !== null && updates.historyOp !== "restore";
+    }
     const linkVisible = updates.linkVisible;
-    if (linkVisible) {
-      const { linkVisible: _drop, ...rest } = updates;
+    const linkScope = updates.linkScope ?? null;
+    if (linkVisible || "linkScope" in updates) {
+      const { linkVisible: _drop, linkScope: _dropScope, ...rest } = updates;
       updates = rest;
     }
     let oldPath: string | undefined;
@@ -749,25 +1129,27 @@ export class BunSqliteStore implements Store {
     // they get their own post-commit `updated` dispatch below.
     const rewritten = new Set<string>();
     const note = this.transaction(() => {
+      if (!maySkills) this.assertSkillAuthorityForNote(id, updates?.skillAuthority, "change a skill");
       if (willWriteNoteRow(updates)) {
         const prior = readPriorNoteRow(this.db, id);
         if (prior) captureVersion(this.db, prior, { actor: updates.actor ?? null, via: updates.via ?? null, op: historyOpFor(updates), policy: this.historyPolicy, next: { path: updates.path, extension: updates.extension } });
       }
       const note = noteOps.updateNote(this.db, id, updates);
+      if (markedRead && typeof note.metadata?.read_at === "string") this.onNotification?.(readEvent(note, note.metadata.read_at));
 
       // Wikilink sync runs against the *resulting* content. For append/prepend
       // we don't have the new value pre-write — read it back off the returned
       // note so a `[[Foo]]` introduced via append still creates the link.
       if (updates.content !== undefined || updates.append !== undefined || updates.prepend !== undefined) {
-        syncWikilinks(this.db, id, note.content, linkVisible);
+        syncWikilinks(this.db, id, note.content, linkVisible, linkScope);
       }
 
       if (updates.path !== undefined && note.path) {
         if (cascadePlan && oldPath && oldPath !== note.path) {
-          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, updates.maySkills === true);
+          this.cascadeRename(cascadePlan, note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
         }
         if (oldPath && oldPath !== note.path) {
-          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, updates.maySkills === true);
+          this.repairReferenceFieldPaths(note, oldPath, { actor: updates.actor ?? null, via: updates.via ?? null }, rewritten, maySkills);
         }
         resolveUnresolvedWikilinks(this.db, note.path, id);
         // vault#581 — a rename is one of the two ways an ambiguity stops being
@@ -783,7 +1165,7 @@ export class BunSqliteStore implements Store {
       // when this call actually touched `metadata` — see the read above for
       // why a content/tags/path-only update is skipped.
       if (updates.metadata !== undefined) {
-        this.syncReferenceFieldLinks(note, priorMetadataForRefs, linkVisible);
+        this.syncReferenceFieldLinks(note, priorMetadataForRefs, { visible: linkVisible, scope: linkScope });
       }
 
       refreshCompactState(this.db, id);
@@ -796,12 +1178,15 @@ export class BunSqliteStore implements Store {
     // post-commit; afterCommit carries these through to the outer boundary.
     afterCommit(this.db, () => {
       this.invalidateConfigCachesForPath(note.path, oldPath);
-      this.hooks.dispatch("updated", note, this);
+      // Read after commit (R3-P1-01/02): a REST PATCH or MCP update-note runs this update, then its tag/type
+      // add/remove, inside one transaction; the event must carry the note as it stands once all of them landed,
+      // never the half-applied row this update returned.
+      this.dispatchUpdated(id, note);
       for (const otherId of rewritten) {
         if (otherId === id) continue;
         // Read after commit: a note both cascades touched dispatches once, final state.
         const other = noteOps.getNote(this.db, otherId);
-        if (other) this.hooks.dispatch("updated", other, this);
+        if (other) this.dispatchUpdated(otherId, other);
       }
     });
 
@@ -820,8 +1205,8 @@ export class BunSqliteStore implements Store {
    * (`relationship = 'wikilink'`) — an index-driven prefilter that already
    * excludes the two classes the old basename-matching cascade corrupted:
    *   - AMBIGUOUS brackets (`[[Rename]]` with `keep/Rename` AND `move/Rename`
-   *     present) never get a `links` row at all — they live in
-   *     `ambiguous_wikilinks` (vault#581/#707) and are healed by
+   *     present) never get a bound `links` row — their row is
+   *     `ambiguous` (vault#581/#707) and are healed by
    *     `refreshAmbiguousLinks` after the rename, not by a text rewrite.
    *   - brackets that resolved to a DIFFERENT same-basename note, whose
    *     `links` row points elsewhere.
@@ -873,9 +1258,8 @@ export class BunSqliteStore implements Store {
    * only when the NEW basename would no longer resolve back to this note —
    * i.e. the move created a fresh collision.
    *
-   * Each rewritten source is re-parsed via `syncWikilinks`, so `links`,
-   * `unresolved_wikilinks` and `ambiguous_wikilinks` stay consistent with
-   * the new text.
+   * Each rewritten source is re-parsed via `syncWikilinks`, so its `links`
+   * rows and their states stay consistent with the new text.
    */
   private cascadeRename(plan: Map<string, string[]>, note: Note, oldPath: string, attr: { actor: string | null; via: string | null }, rewritten?: Set<string>, maySkills = false): void {
     if (plan.size === 0 || !note.path) return;
@@ -1001,23 +1385,40 @@ export class BunSqliteStore implements Store {
 
   async listNoteVersions(id: string, opts?: { limit?: number; offset?: number }) { return listVersions(this.db, id, opts); }
   async getNoteVersion(id: string, versionIx: number) { return getVersion(this.db, id, versionIx); }
-  async eraseNoteHistory(id: string) { return eraseHistory(this.db, id); }
+  async eraseNoteHistory(id: string, opts: { skillAuthority: SkillAuthority }) {
+    this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "erase a skill's history", { failClosedIfHistoryWithoutLiveNote: true });
+    return eraseHistory(this.db, id);
+  }
   sweepDeletedHistory() { return sweepDeletedHistory(this.db, this.historyPolicy); }
   async countNoteVersions(id: string) { return countNoteVersions(this.db, id); }
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string }): Promise<Note> {
-    if (noteOps.getNote(this.db, id)) {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; membership?: { types: string[]; tags: string[] } }): Promise<Note> {
+    const liveNote = noteOps.getNote(this.db, id);
+    if (liveNote) {
+      this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
       const v = getVersion(this.db, id, versionIx);
       if (!v) throw new HistoryNotFoundError(id, versionIx);
       if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
       if (opts.if_updated_at === undefined) throw new HistoryPreconditionRequiredError(id);
+      // §8.2: restoring a pre-v34 version reshapes it through `reshape(record)` first!
+      const reshaped = reshape({
+        types: liveNote.types ?? [],
+        tags: noteOps.getNotePlainTags(this.db, id),
+        fields: v.metadata ?? {},
+        path: v.path ?? liveNote.path ?? null,
+        extension: v.extension ?? liveNote.extension ?? null,
+      });
       return await this.updateNote(id, {
-        content: v.content!, metadata: v.metadata, extension: v.extension ?? undefined,
+        content: v.content!, metadata: reshaped.fields, extension: v.extension ?? undefined,
         actor: opts.actor ?? null, via: opts.via ?? null,
         ...(opts.if_updated_at !== undefined ? { if_updated_at: opts.if_updated_at } : {}),
         historyOp: "restore",
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+        // A restore resolves links with the restoring key's scope, as any write does (T-655 Phase 0 follow-up).
+        ...(opts.linkVisible ? { linkVisible: opts.linkVisible, linkScope: opts.linkScope ?? null } : {}),
       });
     }
     const tomb = latestTombstone(this.db, id);
@@ -1026,25 +1427,74 @@ export class BunSqliteStore implements Store {
     if (!v) throw new HistoryNotFoundError(id, versionIx);
     if (v.encoding === "overflow") throw new HistoryUnrecoverableError(id, versionIx);
     if (opts.if_updated_at !== undefined) throw new noteOps.ConflictError(id, tomb.path, null, opts.if_updated_at);
+    // T-797 M3: the types and plain tags its delete kept come back with it (a record deleted before they were kept has
+    // none to give). A name that is no longer a type stays off: restoring must not make a type someone deleted.
+    // The door may have chosen less (opts.membership: types whose rules the old fields break, left off).
+    const kept = opts.membership ?? restorableMembership(this.db, deletedMembership(this.db, id, tomb.version_ix));
+    // A skill type the caller may not write stays off: the record returns plain, as it did before types were kept.
+    const skillTypes = skillTypeNames(this.db);
+    const keptTypes = allowsSkillWrite(opts?.skillAuthority) ? kept.types : kept.types.filter((t) => !isSkillTags([t], skillTypes));
+    const shape = (types: string[]) => reshape({
+      types,
+      tags: kept.tags,
+      fields: v.metadata ?? {},
+      path: tomb.path ?? null,
+      extension: v.extension ?? null,
+    });
+    const rules = (r: ReturnType<typeof shape>) => this.assertBuiltinWriteRules({
+      op: "create",
+      noteId: id,
+      nextTypes: r.types,
+      nextPlainTags: r.tags,
+      nextPath: tomb.path ?? null,
+      nextMetadata: r.fields,
+      skillAuthority: opts?.skillAuthority,
+      standing: opts?.standing,
+    });
+    // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
+    const passes = (types: string[]) => {
+      try {
+        rules(shape(types));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let restoreTypes = keptTypes;
+    if (keptTypes.length > 0 && !passes(keptTypes)) {
+      // A built-in type's rules today that the old record breaks: that type stays off (the others come back); if
+      // the ones that pass alone still fail together, it returns without types, as before T-797.
+      restoreTypes = keptTypes.filter((t) => passes([t]));
+      if (restoreTypes.length === keptTypes.length || !passes(restoreTypes)) restoreTypes = [];
+    }
+    const reshapedDeleted = shape(restoreTypes);
+    rules(reshapedDeleted);
     return this.transaction(() => {
       const note = noteOps.createNote(this.db, v.content!, {
-        id, path: tomb.path ?? undefined, metadata: v.metadata,
+        id, path: tomb.path ?? undefined, metadata: reshapedDeleted.fields,
+        types: reshapedDeleted.types, tags: reshapedDeleted.tags,
         extension: v.extension ?? undefined, created_at: v.created_at ?? tomb.superseded_at,
         actor: opts.actor ?? null, via: opts.via ?? null,
       });
       appendRestoreMarker(this.db, id, tomb, { actor: opts.actor ?? null, via: opts.via ?? null }, this.historyPolicy);
-      // Put back now is a change made now (T-476): createNote set updated_at to the old created_at, so a reader asking
-      // what changed since (a sync, a "what changed" view) never saw the note come back.
       const now = new Date().toISOString();
       this.db.prepare("UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?").run(now, timestampToMs(now) ?? Date.now(), id);
-      if (note.content) syncWikilinks(this.db, id, note.content);
+      const writer: LinkWriter = { visible: opts.linkVisible, scope: opts.linkVisible ? opts.linkScope ?? null : null };
+      if (note.content) syncWikilinks(this.db, id, note.content, writer.visible, writer.scope);
+      // A deleted record's links went with it; its body and reference fields bring theirs back, as a create does, and
+      // its delete version gives back the rest (D7): direct links, each row's metadata and saved scope.
+      this.syncReferenceFieldLinks(note, undefined, writer);
+      this.replayDeletedLinks(id, tomb.version_ix, writer);
+      // Links elsewhere that pointed at it (orphaned by its delete) bind again; words waiting for its name too.
       if (note.path) resolveUnresolvedWikilinks(this.db, note.path, id);
+      else healOrphansOf(this.db, id);
       refreshCompactState(this.db, id);
       return { ...note, updatedAt: now };
     });
   }
 
-  async restoreNoteTimestamps(id: string, createdAt: string, updatedAt: string): Promise<void> {
+  async restoreNoteTimestamps(id: string, createdAt: string, updatedAt: string, opts: { skillAuthority: SkillAuthority }): Promise<void> {
+    this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "change a skill");
     // Import-only: direct UPDATE so the importer can restore a note's
     // historical `created_at`/`updated_at` from the portable-md export
     // bytes. `updateNote` either bumps `updated_at` to wall-clock-now or
@@ -1070,36 +1520,148 @@ export class BunSqliteStore implements Store {
   async listKeyNames() { return listKeyNames(this.db); }
   rememberWriter(key: StampKey, label: string | null) { rememberWriter(this.db, key, label); }
 
-  async forgetNote(id: string, opts?: { actor?: string | null; via?: string | null }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
+  async forgetNote(id: string, opts: { actor?: string | null; via?: string | null; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<{ deleted: boolean; versionsDeleted: number; blobsDeleted: number }> {
     const existing = noteOps.getNote(this.db, id);
     const erased = this.transaction(() => {
-      if (existing) this.deleteNoteRows(id, existing, { ...opts, captureHistory: false });
+      this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill", { failClosedIfHistoryWithoutLiveNote: true });
+      if (existing) {
+        this.assertBuiltinWriteRules({
+          op: "delete",
+          noteId: id,
+          existing,
+          nextTypes: [],
+          nextPlainTags: [],
+          skillAuthority: opts?.skillAuthority,
+          standing: opts?.standing,
+        });
+        this.deleteNoteRows(id, existing, { ...opts, captureHistory: false });
+      }
       return eraseNoteVersions(this.db, id);
     });
     if (existing) this.afterDelete(id, existing);
     return { deleted: existing !== null, ...erased };
   }
 
-  async deleteNote(id: string, opts?: { actor?: string | null; via?: string | null; captureHistory?: boolean }): Promise<void> {
-    // Read before delete so we can invalidate config caches on the way out
-    // AND so the post-delete hook dispatch carries the minimum payload
-    // ({ id, path }). The full note can't be reconstructed post-delete —
-    // by design, hooks subscribing to "deleted" receive a DeletedNoteRef,
-    // not a Note.
+  async deleteNote(id: string, opts: { actor?: string | null; via?: string | null; captureHistory?: boolean; keepAttachmentFiles?: boolean; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
     const existing = noteOps.getNote(this.db, id);
-    // LB6: re-queue inbound wikilink edges BEFORE the FK cascade drops the
-    // `links` rows, so recreating a note at this path/title auto-heals the
-    // edge instead of leaving every referencing note's `[[link]]` dead until
-    // it's individually re-saved. See requeueInboundWikilinksForDelete's doc
-    // comment for why this must run pre-delete and what it deliberately
-    // excludes (typed `links`, not just wikilinks).
-    this.transaction(() => this.deleteNoteRows(id, existing, opts));
+    this.transaction(() => {
+      this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "remove a skill");
+      if (existing) {
+        this.assertBuiltinWriteRules({
+          op: "delete",
+          noteId: id,
+          existing,
+          nextTypes: [],
+          nextPlainTags: [],
+          skillAuthority: opts?.skillAuthority,
+          standing: opts?.standing,
+        });
+      }
+      this.deleteNoteRows(id, existing, opts);
+    });
     this.afterDelete(id, existing);
   }
 
+  /**
+   * T-668 upkeep: delete every `parachute/notification` whose `expires_at` has passed (with a history tombstone,
+   * which `sweepDeletedHistory` prunes 30 days on). Runs when a vault opens and before each new notification; a door
+   * with its own clock (cloud's alarm) may call it too. Returns how many went.
+   */
+  purgeExpiredNotifications(now = new Date()): number {
+    const gone: Note[] = [];
+    this.transaction(() => this.purgeExpiredNotificationRows(now, gone));
+    for (const n of gone) this.afterDelete(n.id, n);
+    // The history of a deleted notification goes 30 days on: here, every version past that line is read.
+    pruneNotificationHistory(this.db, now);
+    return gone.length;
+  }
+
+  private purgeExpiredNotificationRows(now: Date, out: Note[]): void {
+    const rows = this.db
+      .prepare(
+        `SELECT n.id, json_extract(n.metadata, '$.expires_at') AS expires_at FROM notes n
+           JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+          WHERE json_extract(n.metadata, '$.expires_at') IS NOT NULL`,
+      )
+      .all(NOTIFICATION_TYPE) as { id: string; expires_at: unknown }[];
+    for (const r of rows) {
+      const at = typeof r.expires_at === "string" ? Date.parse(r.expires_at) : NaN;
+      if (Number.isNaN(at) || at > now.getTime()) continue;
+      const existing = noteOps.getNote(this.db, r.id);
+      this.deleteNoteRows(r.id, existing, { actor: null, via: null });
+      if (existing) out.push(existing);
+    }
+  }
+
+  /**
+   * T-668 limits, inside the create's transaction: 200 a day per (person, source) and 400 a day per person (deleted
+   * ones count: a key can't refill its budget by deleting), 200 unread per (person, source), and 500 live per person,
+   * where the oldest read notification makes room and an unread one never does.
+   */
+  private makeRoomForNotification(person: string, source: string | null, out: Note[]): void {
+    const L = NOTIFICATION_LIMITS;
+    const since = new Date(Date.now() - 86_400_000).toISOString();
+    const live = (extra: string, ...args: (string | null)[]) =>
+      (this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM notes n JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+            WHERE json_extract(n.metadata, '$.for') = ? ${extra}`,
+        )
+        .get(NOTIFICATION_TYPE, person, ...args) as { n: number }).n;
+    // Deleted today: a tombstone whose path the engine placed for this person (and source). A record made in the last
+    // day was deleted in it too, so only the last day's versions are read (by superseded_at's index), never them all.
+    const deleted = (prefix: string) =>
+      (this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT v.note_id) AS n FROM note_versions v INDEXED BY idx_note_versions_superseded
+            WHERE v.superseded_at >= ? AND v.op = 'delete' AND v.created_at >= ? AND substr(v.path, 1, ?) = ?
+              AND json_extract(v.metadata, '$.for') = ? AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.id = v.note_id)`,
+        )
+        .get(since, since, prefix.length, prefix, person) as { n: number }).n;
+    const personPrefix = notificationPath(person, "x", "x").split("/").slice(0, 2).join("/") + "/";
+    const sourcePrefix = notificationPath(person, source, "x").split("/").slice(0, 3).join("/") + "/";
+    const budget = (message: string): never => {
+      throw new BuiltinRecordError(message, { code: "notification_budget", error_type: "notification_budget", status: 429 });
+    };
+    if (live("AND n.created_via IS ? AND n.created_at >= ?", source, since) + deleted(sourcePrefix) >= L.perSourceDaily) {
+      budget(`This key has sent ${L.perSourceDaily} notifications to this person in the last day; try again tomorrow.`);
+    }
+    if (live("AND n.created_at >= ?", since) + deleted(personPrefix) >= L.perPersonDaily) {
+      budget(`This person has had ${L.perPersonDaily} notifications in the last day; try again tomorrow.`);
+    }
+    const full = (message: string): never => {
+      throw new BuiltinRecordError(message, { code: "notification_inbox_full", error_type: "notification_inbox_full", status: 429 });
+    };
+    if (live("AND n.created_via IS ? AND json_extract(n.metadata, '$.read_at') IS NULL", source) >= L.unreadPerSource) {
+      full(`This key has ${L.unreadPerSource} unread notifications waiting for this person; send more once they read some.`);
+    }
+    let count = live("");
+    while (count >= L.livePerPerson) {
+      const oldest = this.db
+        .prepare(
+          `SELECT n.id FROM notes n JOIN record_types rt ON rt.note_id = n.id AND rt.type_name = ?
+            WHERE json_extract(n.metadata, '$.for') = ? AND json_extract(n.metadata, '$.read_at') IS NOT NULL
+            ORDER BY n.created_at ASC, n.id ASC LIMIT 1`,
+        )
+        .get(NOTIFICATION_TYPE, person) as { id: string } | null;
+      if (!oldest) full(`This person has ${L.livePerPerson} notifications and has read none of them; send more once they read some.`);
+      const existing = noteOps.getNote(this.db, oldest!.id);
+      this.deleteNoteRows(oldest!.id, existing, { actor: null, via: null });
+      if (existing) out.push(existing);
+      count--;
+    }
+  }
+
   /** deleteNote's writes, for one transaction (forgetNote shares them). */
-  private deleteNoteRows(id: string, existing: Note | null, opts?: { actor?: string | null; via?: string | null; captureHistory?: boolean }): void {
-    requeueInboundWikilinksForDelete(this.db, id);
+  private deleteNoteRows(id: string, existing: Note | null, opts?: { actor?: string | null; via?: string | null; captureHistory?: boolean; keepAttachmentFiles?: boolean }): void {
+    // T-684 0.2: the record's attachment rows go with it (ON DELETE CASCADE); its files go too once the delete has
+    // committed and no other row references them. A blow-away import keeps them: it restores rows to the same paths.
+    const attachmentPaths = opts?.keepAttachmentFiles
+      ? []
+      : (this.db.prepare("SELECT DISTINCT path FROM attachments WHERE note_id = ?").all(id) as { path: string }[]).map((r) => r.path);
+    if (attachmentPaths.length > 0) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles(attachmentPaths));
+    // D7: the outgoing links this record wrote, read before they go (ON DELETE CASCADE), kept on its delete version.
+    const savedLinks = snapshotLinks(this.db, id);
     // vault#581 — the deleted note's resolution keys, captured BEFORE the row
     // goes away and swept AFTER, so a `[[Dup]]` that was ambiguous only
     // because of THIS note resolves (or, if it was the last candidate,
@@ -1107,12 +1669,68 @@ export class BunSqliteStore implements Store {
     const ambiguityKeys = noteResolutionKeys(existing);
     if (opts?.captureHistory !== false) {
       const prior = readPriorNoteRow(this.db, id);
+      // The delete version this call captures, if it captures one (history off, or no history tables: none). Only that
+      // row is written: never an older delete's, whose saved links belong to an earlier life of the record.
+      const newestVersion = () => historyTablesPresent(this.db)
+        ? ((this.db.prepare("SELECT MAX(version_ix) AS ix FROM note_versions WHERE note_id = ?").get(id) as { ix: number | null } | null)?.ix ?? null)
+        : null;
+      const before = prior ? newestVersion() : null;
       if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
+      const captured = prior ? newestVersion() : null;
+      // T-797 M3: and its types and plain tags, as one more entry no link reader takes (wikilinks.ts SavedMembership).
+      if (captured !== null && captured !== before) {
+        this.db.prepare("UPDATE note_versions SET links = ? WHERE note_id = ? AND version_ix = ? AND op = 'delete'")
+          .run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id)]), id, captured);
+      }
     }
     noteKeyName(this.db, opts?.via ?? null);
     noteOps.deleteNote(this.db, id);
     refreshAmbiguousLinks(this.db, ambiguityKeys);
     refreshCompactState(this.db, id);
+  }
+
+  /** D7: give a restored deleted record the outgoing links its delete version kept. */
+  private replayDeletedLinks(id: string, versionIx: number, writer: LinkWriter): void {
+    const row = this.db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND version_ix = ?").get(id, versionIx) as { links: string | null } | null;
+    if (!row?.links) return;
+    let saved: SavedLink[];
+    try {
+      saved = JSON.parse(row.links);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(saved)) return;
+    restoreSavedLinks(this.db, id, saved, writer);
+  }
+
+  /**
+   * T-684 0.2: hand each path no attachment row references any more to the door's {@link releaseAttachmentFile}.
+   * The deletes call it after their commit, so a delete that rolls back releases nothing and a path another row still
+   * holds stays; a blow-away import calls it once the import is done, for the paths it wiped. A row whose file audio
+   * retention already let go (`metadata.file_released`) doesn't hold the file.
+   */
+  releaseUnreferencedAttachmentFiles(paths: Iterable<string>): void {
+    const release = this.releaseAttachmentFile;
+    if (!release) return;
+    const stillReferenced = this.db.prepare(`SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`);
+    for (const path of new Set(paths)) {
+      if (stillReferenced.get(path)) continue;
+      try {
+        const result = release(path);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          const handled = Promise.resolve(result).catch((err) => {
+            console.warn(`[vault] could not remove attachment file ${path}:`, err);
+          });
+          try {
+            this.afterResponse?.(handled);
+          } catch (err) {
+            console.warn(`[vault] afterResponse could not take the removal of ${path}:`, err);
+          }
+        }
+      } catch (err) {
+        console.warn(`[vault] could not remove attachment file ${path}:`, err);
+      }
+    }
   }
 
   /** What follows a delete's commit: config caches and the `deleted` hook. */
@@ -1154,8 +1772,17 @@ export class BunSqliteStore implements Store {
     return next;
   }
 
-  async queryNotes(opts: QueryOpts): Promise<Note[]> {
-    return noteOps.queryNotes(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)));
+  async queryNotes(opts: QueryOpts, visible?: (note: Note) => boolean): Promise<Note[]> {
+    const expanded = this.expandQueryTags(this.normalizeQueryTags(opts));
+    // `visible`: the page holds the first `limit` notes the caller may see, not a page of all notes filtered after.
+    return visible ? noteOps.queryVisibleNotes(this.db, expanded, visible) : noteOps.queryNotes(this.db, expanded);
+  }
+
+  async listMatchingNoteIds(
+    opts: QueryOpts,
+    visibility?: { tagFilter?: string[]; excludeTags?: string[] },
+  ): Promise<string[]> {
+    return noteOps.listMatchingNoteIds(this.db, this.expandQueryTags(this.normalizeQueryTags(opts)), visibility);
   }
 
   async queryNotesPaged(opts: QueryOpts, visible?: (note: Note) => boolean): Promise<QueryNotesPage> {
@@ -1385,14 +2012,98 @@ export class BunSqliteStore implements Store {
     return { notes, meaning: meaningNotes ? "ok" : "unavailable", meaningReason, pendingCount, totalCandidates };
   }
 
-  // ---- Tags ----
+  // ---- Tags & Types ----
 
-  async tagNote(noteId: string, tags: string[]): Promise<void> {
+  async tagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      const skillTypes = skillTypeNames(this.db);
+      refuseSkillWrite({ wasTags, tags: [...wasTags, ...tags] }, false, skillTypes);
+    }
+    if (existing) {
+      const stripped = tags.map(stripTagHash).filter(Boolean);
+      const nextTypes = [...new Set([...(existing.types ?? []), ...stripped.filter((t) => isBuiltinType(t))])];
+      const nextPlain = [...new Set([...noteOps.getNotePlainTags(this.db, noteId), ...stripped.filter((t) => !nextTypes.includes(t))])];
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: nextPlain,
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
     noteOps.tagNote(this.db, noteId, tags);
   }
 
-  async untagNote(noteId: string, tags: string[]): Promise<void> {
+  async untagNote(noteId: string, tags: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTags = existing?.tags ?? noteOps.getNoteTags(this.db, noteId);
+    const removing = new Set(tags.map((t) => stripTagHash(t).toLowerCase()));
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      const skillTypes = skillTypeNames(this.db);
+      const nextTags = wasTags.filter((t) => !removing.has(stripTagHash(t).toLowerCase()));
+      refuseSkillWrite({ wasTags, tags: nextTags }, false, skillTypes);
+    }
+    if (existing) {
+      const nextTypes = (existing.types ?? []).filter((t) => !removing.has(t.toLowerCase()));
+      const nextPlain = noteOps.getNotePlainTags(this.db, noteId).filter((t) => !removing.has(t.toLowerCase()));
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: nextPlain,
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
     noteOps.untagNote(this.db, noteId, tags);
+  }
+
+  async typeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTypes = existing?.types ?? noteOps.getNoteTypes(this.db, noteId);
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ wasTags: wasTypes, tags: [...wasTypes, ...types] }, false, skillTypeNames(this.db));
+    }
+    if (existing) {
+      const nextTypes = [...new Set([...wasTypes, ...types.map(stripTagHash).filter(Boolean)])];
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: noteOps.getNotePlainTags(this.db, noteId),
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
+    noteOps.typeNote(this.db, noteId, types);
+  }
+
+  async untypeNote(noteId: string, types: string[], opts: { skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding }): Promise<void> {
+    const existing = noteOps.getNote(this.db, noteId);
+    const wasTypes = existing?.types ?? noteOps.getNoteTypes(this.db, noteId);
+    const removing = new Set(types.map((t) => stripTagHash(t).toLowerCase()));
+    const nextTypes = wasTypes.filter((t) => !removing.has(t.toLowerCase()));
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ wasTags: wasTypes, tags: nextTypes }, false, skillTypeNames(this.db));
+    }
+    if (existing) {
+      this.assertBuiltinWriteRules({
+        op: "retype",
+        noteId,
+        existing,
+        nextTypes,
+        nextPlainTags: noteOps.getNotePlainTags(this.db, noteId),
+        skillAuthority: opts?.skillAuthority,
+        standing: opts?.standing,
+      });
+    }
+    noteOps.untypeNote(this.db, noteId, types);
   }
 
   async expandTagsWithDescendants(tags: string[]): Promise<Set<string>> {
@@ -1413,6 +2124,32 @@ export class BunSqliteStore implements Store {
 
   async listTags(): Promise<{ name: string; count: number; expanded_count: number }[]> {
     return noteOps.listTags(this.db);
+  }
+
+  async listPlainTags(): Promise<{ name: string; count: number; description?: string }[]> {
+    return noteOps.listPlainTags(this.db);
+  }
+
+  async listTypes(opts?: { includeHidden?: boolean; builtin?: boolean; hiddenOnly?: boolean }) {
+    return noteOps.listTypes(this.db, opts);
+  }
+
+  async promoteTagToType(name: string): Promise<{ promoted: boolean; records_moved: number }> {
+    const res = noteOps.promoteTagToType(this.db, name);
+    if (res.promoted) {
+      this._tagHierarchy = null;
+      this._schemaConfig = null;
+    }
+    return res;
+  }
+
+  async deletePlainTag(name: string): Promise<{ deleted: boolean; notes_untagged: number }> {
+    const res = noteOps.deletePlainTag(this.db, name);
+    if (res.deleted) {
+      this._tagHierarchy = null;
+      this.hooks.dispatchTag("deleted", name, this);
+    }
+    return res;
   }
 
   async deleteTag(name: string, opts?: noteOps.DeleteTagOpts): Promise<noteOps.DeleteTagResult> {
@@ -1485,12 +2222,53 @@ export class BunSqliteStore implements Store {
 
   // ---- Links ----
 
-  async createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>): Promise<Link> {
+  async createLink(sourceId: string, targetId: string, relationship: string, metadata?: Record<string, unknown>, opts?: { skillAuthority?: SkillAuthority }): Promise<Link> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
     return linkOps.createLink(this.db, sourceId, targetId, relationship, metadata);
   }
 
-  async deleteLink(sourceId: string, targetId: string, relationship: string): Promise<void> {
+  async deleteLink(sourceId: string, targetId: string, relationship: string, opts?: { skillAuthority?: SkillAuthority }): Promise<void> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
     linkOps.deleteLink(this.db, sourceId, targetId, relationship);
+  }
+
+  /**
+   * Add a direct link (`links.add`, `links` on create; T-655 Phase 2): to a record by id or words, or out by `href`.
+   * The writer's view decides what it binds to (D1); its key's name rides the row (`linkScope`) so the link later heals
+   * only onto records that key can see.
+   */
+  async addLink(
+    sourceId: string,
+    link: { target?: string; href?: string; relationship: string; metadata?: Record<string, unknown> | null; label?: string },
+    opts?: { skillAuthority?: SkillAuthority; linkVisible?: (noteId: string) => boolean; linkScope?: string | null },
+  ): Promise<ResolveOrQueueOutcome> {
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
+    const writer: LinkWriter | undefined = opts?.linkVisible ? { visible: opts.linkVisible, scope: opts.linkScope ?? null } : undefined;
+    return addDirectLink(this.db, sourceId, link, writer);
+  }
+
+  /** Delete link rows a write's `links.remove` planned (link-writes.ts planLinkEdits). */
+  async removeLinkRows(sourceId: string, rows: LinkEditPlan["rows"], opts?: { skillAuthority?: SkillAuthority }): Promise<number> {
+    if (rows.length === 0) return 0;
+    this.assertLinksMayChange(sourceId, opts?.skillAuthority);
+    return applyLinkRemovals(this.db, rows);
+  }
+
+  /** D8: merge relationship `from` into `into` (direct links), optionally read the other way (`reverse`). */
+  async mergeRelationships(from: string, into: string, reverse = false): Promise<MergeRelationshipsResult> {
+    return mergeLinkRelationships(this.db, from, into, reverse);
+  }
+
+  /** T-668: a notification's links are fixed at create (its `target`); only a write below the door (import) adds one. */
+  private assertLinksMayChange(sourceId: string, authority: SkillAuthority | undefined): void {
+    if (authority === "owner-below-door") return;
+    if (!noteOps.getNoteTypes(this.db, sourceId).includes(NOTIFICATION_TYPE)) return;
+    throw new BuiltinRecordError("A notification is fixed once made: its links can't change.", {
+      code: "notification_sealed",
+      error_type: "notification_sealed",
+      status: 422,
+      field: "links",
+    });
   }
 
   async getLinks(noteId: string, opts?: { direction?: "outbound" | "inbound" | "both" }): Promise<Link[]> {
@@ -1503,7 +2281,11 @@ export class BunSqliteStore implements Store {
 
   // ---- Bulk Operations ----
 
-  async createNotes(inputs: noteOps.BulkNoteInput[]): Promise<Note[]> {
+  async createNotes(inputs: noteOps.BulkNoteInput[], opts: { skillAuthority: SkillAuthority }): Promise<Note[]> {
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      const skillTypes = skillTypeNames(this.db);
+      for (const input of inputs) refuseSkillWrite({ tags: input.tags }, false, skillTypes);
+    }
     // Same pre-write `date`-field normalization as singleton createNote
     // (vault#date-field-type) — this bulk path bypasses it otherwise.
     // COPY-ON-WRITE (round 2) — build a new array with only the items that
@@ -1530,11 +2312,30 @@ export class BunSqliteStore implements Store {
     return notes;
   }
 
-  async batchTag(noteIds: string[], tags: string[]): Promise<number> {
+  async batchTag(noteIds: string[], tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<number> {
+    if (!allowsSkillWrite(opts?.skillAuthority) && noteIds.length > 0) {
+      const skillTypes = skillTypeNames(this.db);
+      refuseSkillWrite({ tags }, false, skillTypes);
+      const tagsById = noteOps.getNoteTagsForNotes(this.db, noteIds);
+      for (const noteId of noteIds) {
+        const wasTags = tagsById.get(noteId) ?? [];
+        refuseSkillWrite({ wasTags, tags: [...wasTags, ...tags] }, false, skillTypes);
+      }
+    }
     return noteOps.batchTag(this.db, noteIds, tags);
   }
 
-  async batchUntag(noteIds: string[], tags: string[]): Promise<number> {
+  async batchUntag(noteIds: string[], tags: string[], opts: { skillAuthority: SkillAuthority }): Promise<number> {
+    if (!allowsSkillWrite(opts?.skillAuthority) && noteIds.length > 0) {
+      const skillTypes = skillTypeNames(this.db);
+      const removing = new Set(tags.map((t) => stripTagHash(t).toLowerCase()));
+      const tagsById = noteOps.getNoteTagsForNotes(this.db, noteIds);
+      for (const noteId of noteIds) {
+        const wasTags = tagsById.get(noteId) ?? [];
+        const nextTags = wasTags.filter((t) => !removing.has(stripTagHash(t).toLowerCase()));
+        refuseSkillWrite({ wasTags, tags: nextTags }, false, skillTypes);
+      }
+    }
     return noteOps.batchUntag(this.db, noteIds, tags);
   }
 
@@ -1696,6 +2497,7 @@ export class BunSqliteStore implements Store {
       fields?: Record<string, tagSchemaOps.TagFieldSchema> | null;
       relationships?: tagSchemaOps.TagRelationshipMap | null;
       parent_names?: string[] | null;
+      hidden?: boolean;
       kind?: "type" | "tag";
     },
   ) {
@@ -1806,7 +2608,7 @@ export class BunSqliteStore implements Store {
       result = this.transaction(() => {
         const record = tagSchemaOps.upsertTagRecord(this.db, tag, patch);
 
-        if (patch.fields !== undefined) {
+        if (patch.fields !== undefined && !isBuiltinType(tag)) {
           // Release first (0.9.2 ceiling): a write that swaps one indexed
           // field for another frees its column before the new one is counted
           // against INDEXED_FIELD_LIMIT. The two sets are disjoint, so the
@@ -1898,7 +2700,10 @@ export class BunSqliteStore implements Store {
    * `syncAllWikilinks`, so adding the cache rebuild there is the natural
    * place.)
    */
-  async createNoteRaw(content: string, opts?: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string }): Promise<Note> {
+  async createNoteRaw(content: string, opts: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; skillAuthority: SkillAuthority }): Promise<Note> {
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      refuseSkillWrite({ tags: opts?.tags }, false, skillTypeNames(this.db));
+    }
     // Same pre-write `date`-field normalization as createNote
     // (vault#date-field-type) — the legacy Obsidian importer (obsidian.ts)
     // funnels through this path and bypasses createNote's copy otherwise.
@@ -1964,7 +2769,8 @@ export class BunSqliteStore implements Store {
 
   // ---- Attachments ----
 
-  async addAttachment(noteId: string, filePath: string, mimeType: string, metadata?: Record<string, unknown>): Promise<Attachment> {
+  async addAttachment(noteId: string, filePath: string, mimeType: string, metadata: Record<string, unknown> | undefined, opts: { skillAuthority: SkillAuthority }): Promise<Attachment> {
+    this.assertSkillAuthorityForNote(noteId, opts?.skillAuthority, "add an attachment to a skill");
     const id = noteOps.generateId();
     const now = new Date().toISOString();
     const metadataJson = metadata ? JSON.stringify(metadata) : "{}";
@@ -2001,7 +2807,9 @@ export class BunSqliteStore implements Store {
   async deleteAttachment(
     noteId: string,
     attachmentId: string,
+    opts: { skillAuthority: SkillAuthority },
   ): Promise<{ deleted: boolean; path: string | null; orphaned: boolean }> {
+    this.assertSkillAuthorityForNote(noteId, opts?.skillAuthority, "remove an attachment from a skill");
     // Scope by noteId so a token authorized for note A can't delete note B's attachments.
     const row = this.db.prepare(
       "SELECT path FROM attachments WHERE id = ? AND note_id = ?",
@@ -2012,7 +2820,7 @@ export class BunSqliteStore implements Store {
 
     // Orphan check: caller uses this to decide whether to unlink the file on disk.
     const other = this.db.prepare(
-      "SELECT 1 FROM attachments WHERE path = ? LIMIT 1",
+      `SELECT 1 FROM attachments WHERE path = ? AND ${HOLDS_FILE} LIMIT 1`,
     ).get(row.path);
 
     // Post-delete event for downstream consumers (e.g. the git-mirror's
@@ -2024,6 +2832,14 @@ export class BunSqliteStore implements Store {
       { id: attachmentId, noteId, path: row.path },
       this,
     );
+    // T-684 0.2: the file goes with its last row (the door's releaseAttachmentFile; was an unlink in the REST route).
+    if (!other) afterCommit(this.db, () => this.releaseUnreferencedAttachmentFiles([row.path]));
+
+    // T-701 C6: a derived row (e.g. `<audio>.transcript.json`, `metadata.transcript_of`) goes with its source.
+    const derived = this.db.prepare(
+      "SELECT id FROM attachments WHERE note_id = ? AND json_valid(metadata) AND json_extract(metadata, '$.role') = 'transcript-segments' AND json_extract(metadata, '$.transcript_of') = ?",
+    ).all(noteId, attachmentId) as { id: string }[];
+    for (const d of derived) await this.deleteAttachment(noteId, d.id, opts);
 
     return { deleted: true, path: row.path, orphaned: !other };
   }
@@ -2084,7 +2900,11 @@ export class BunSqliteStore implements Store {
    * merged object — this is a set, not a patch, so partial-field updates
    * don't silently drop other keys.
    */
-  async setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>): Promise<void> {
+  async setAttachmentMetadata(attachmentId: string, metadata: Record<string, unknown>, opts: { skillAuthority: SkillAuthority }): Promise<void> {
+    if (!allowsSkillWrite(opts?.skillAuthority)) {
+      const owner = this.db.prepare("SELECT note_id FROM attachments WHERE id = ?").get(attachmentId) as { note_id: string } | null;
+      if (owner) this.assertSkillAuthorityForNote(owner.note_id, opts?.skillAuthority, "change a skill's attachment");
+    }
     const json = JSON.stringify(metadata);
     this.db.prepare("UPDATE attachments SET metadata = ? WHERE id = ?").run(json, attachmentId);
   }
@@ -2123,6 +2943,12 @@ export class BunSqliteStore implements Store {
   }
 }
 
+/**
+ * An attachment row that still holds its file: not one whose bytes audio retention already let go
+ * (`metadata.file_released`, T-684), which stays only so its transcript is addressable.
+ */
+const HOLDS_FILE = "(CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata, '$.file_released'), 0) ELSE 0 END) != 1";
+
 /** @deprecated Renamed to `BunSqliteStore` to make the runtime split explicit. Kept as an alias for backward compatibility. */
 export const SqliteStore = BunSqliteStore;
 /** @deprecated Renamed to `BunSqliteStore`. */
@@ -2141,3 +2967,22 @@ function historyOpFor(u: Parameters<Store["updateNote"]>[1]): HistoryOp {
 }
 export { HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES };
 export type { HistoryPolicy, HistoryOp, VersionRow, CompactResult, CompactSummary };
+
+/**
+ * T-797 M3: of the types and plain tags a deleted record's delete version kept, what a restore gives back: a type that
+ * is still a type (or a built-in), a plain tag as a plain tag, or as a type if it was made one since. A type deleted
+ * or made a plain tag since is left off (`left`), never made again by the restore.
+ */
+export function restorableMembership(
+  db: Database,
+  kept: { types: string[]; tags: string[] } | null,
+): { types: string[]; tags: string[]; left: string[]; kept: boolean } {
+  if (!kept) return { types: [], tags: [], left: [], kept: false };
+  const isType = (n: string) => isBuiltinType(n) || !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(n);
+  const types: string[] = [];
+  const tags: string[] = [];
+  const left: string[] = [];
+  for (const t of kept.types) (isType(t) ? types : left).push(t);
+  for (const t of kept.tags) (isType(t) ? types : tags).push(t);
+  return { types: [...new Set(types)], tags: [...new Set(tags)], left, kept: true };
+}

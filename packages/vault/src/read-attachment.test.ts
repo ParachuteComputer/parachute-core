@@ -301,7 +301,7 @@ describe("read-attachment — image family (D3)", () => {
   });
 });
 
-describe("read-attachment — audio/video family (D4): never bytes", () => {
+describe("read-attachment — audio/video family (D4): never bytes; the transcript as text (T-684 0.4)", () => {
   test("no transcribe_status at all → audio_bytes_not_supported", async () => {
     const vaultName = freshVault("ra-audio-none");
     const { attachmentId } = await makeAttachment(vaultName, "d/voice.m4a", Buffer.from([1, 2, 3]), "audio/mp4");
@@ -319,23 +319,27 @@ describe("read-attachment — audio/video family (D4): never bytes", () => {
     expect(result.transcribe_status).toBe("pending");
     expect(result.note_id).toBe(noteId);
     expect(result.transcript_note).toBeUndefined();
+    expect(result.content).toBeNull();
+    expect(result.hint).toContain("isn't ready");
   });
 
   test("transcribe_status: failed → returns the pointer with failed status, not an error", async () => {
     const vaultName = freshVault("ra-audio-failed");
     const { attachmentId, noteId } = await makeAttachment(vaultName, "d/voice.m4a", Buffer.from([1, 2, 3]), "audio/mp4", {
-      metadata: { transcribe_status: "failed" },
+      metadata: { transcribe_status: "failed", transcribe_error: "made-up provider error" },
     });
     const result = await callTool(vaultName, "read-attachment", { attachment_id: attachmentId });
     expect(result.transcribe_status).toBe("failed");
     expect(result.note_id).toBe(noteId);
+    expect(result.transcribe_error).toBe("made-up provider error");
+    expect(result.content).toBeNull();
   });
 
-  test("transcribe_status: done + a resolvable sibling transcript note → transcript_note {id, path}", async () => {
+  test("transcribe_status: done + a resolvable sibling transcript note → the transcript as content, and transcript_note {id, path}", async () => {
     const vaultName = freshVault("ra-audio-done");
     const relPath = "d/voice.m4a";
     const { attachmentId, noteId } = await makeAttachment(vaultName, relPath, Buffer.from([1, 2, 3]), "audio/mp4", {
-      metadata: { transcribe_status: "done" },
+      metadata: { transcribe_status: "done", transcript: "the transcript text" },
     });
     const store = getVaultStore(vaultName);
     const transcriptNote = await store.createNote("the transcript text", {
@@ -347,9 +351,45 @@ describe("read-attachment — audio/video family (D4): never bytes", () => {
     expect(result.transcribe_status).toBe("done");
     expect(result.note_id).toBe(noteId);
     expect(result.transcript_note).toEqual({ id: transcriptNote.id, path: transcriptNote.path });
-    // Never the raw transcript bytes/text.
-    expect(result.content).toBeUndefined();
+    // The transcript text (T-684 0.4), in the text window's fields; never the audio's bytes.
+    expect(result.content).toBe("the transcript text");
+    expect(result.content_offset).toBe(0);
+    expect(result.content_total_length).toBe(19);
+    expect(result.content_next_offset).toBeNull();
     expect(result.transcript).toBeUndefined();
+    expect(result._mcpImage).toBeUndefined();
+  });
+
+  test("a long transcript pages with content_offset/content_length, whole characters in each window", async () => {
+    const vaultName = freshVault("ra-audio-window");
+    // Made-up words with two-byte characters, so a window boundary falls inside one.
+    const transcript = Array.from({ length: 400 }, (_, i) => `wörd${i}`).join(" ");
+    const { attachmentId } = await makeAttachment(vaultName, "d/long.m4a", Buffer.from([1, 2, 3]), "audio/mp4", {
+      metadata: { transcribe_status: "done", transcript },
+    });
+    const total = new TextEncoder().encode(transcript).length;
+    let offset = 0;
+    let text = "";
+    for (let calls = 0; calls < 20; calls++) {
+      const r = await callTool(vaultName, "read-attachment", { attachment_id: attachmentId, content_offset: offset, content_length: 1001 });
+      expect(r.content_total_length).toBe(total);
+      expect(r.content).not.toContain("\uFFFD");
+      text += r.content;
+      if (r.content_next_offset === null) break;
+      expect(r.content_next_offset).toBeGreaterThan(offset);
+      offset = r.content_next_offset;
+    }
+    expect(text).toBe(transcript);
+  });
+
+  test("a bad window on a transcript is refused as on text (invalid content_length)", async () => {
+    const vaultName = freshVault("ra-audio-badwindow");
+    const { attachmentId } = await makeAttachment(vaultName, "d/v.m4a", Buffer.from([1]), "audio/mp4", {
+      metadata: { transcribe_status: "done", transcript: "made up" },
+    });
+    await expect(
+      callTool(vaultName, "read-attachment", { attachment_id: attachmentId, content_length: 10_000_000 }),
+    ).rejects.toThrow();
   });
 
   test("transcribe_status: done but NO sibling note resolves → note_id pointer only, no transcript_note key", async () => {
@@ -361,6 +401,9 @@ describe("read-attachment — audio/video family (D4): never bytes", () => {
     expect(result.transcribe_status).toBe("done");
     expect(result.note_id).toBe(noteId);
     expect(result.transcript_note).toBeUndefined();
+    // No transcript text recorded on the row: no content, and says so.
+    expect(result.content).toBeNull();
+    expect(result.hint).toContain("no transcript text");
   });
 
   test("video mime is treated the same as audio (never bytes)", async () => {

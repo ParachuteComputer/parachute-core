@@ -11,8 +11,11 @@
  * connections: admin, which the owner may have given to someone who runs the vault with them.
  *
  * Pure: no door imports, so a box and the cloud door hold the same rule. The write check runs in the engine's one
- * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. The tag ops that
- * could turn records into skills or back (rename, merge, delete a type) already need admin at both doors.
+ * pre-write gate (`enforceStrictWrite`, mcp.ts) on every create and update at both doors, MCP and REST. Under it, every
+ * store write that can make, change or remove a record, its tags, versions or files takes a required `skillAuthority`
+ * (T-641, below), so a path that skips the door's check (delete, forget, restore, attachments, triggers, transcription)
+ * is refused in the store. The tag ops that could turn records into skills or back (rename, merge, delete a type)
+ * need admin at both doors and are checked there, not in the store.
  *
  * A record whose path lies under another skill record's path is a file of that skill (`Skills/brand/voice`, a `voice.md`
  * beside `Skills/brand`'s SKILL.md), so a skill's files are skill records too and the one type check covers them.
@@ -20,9 +23,9 @@
 import type { Database } from "bun:sqlite";
 import { getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 
-/** The type that makes a record a skill. Made like any type, on the first write that names it; its one field that
- *  matters is `description` (a skill without one isn't listed), and `name` may override the name taken from the path. */
-export const SKILL_TYPE = "skill";
+/** The built-in type that makes a record a skill (T-643 schema 34: `parachute/skill`).
+ *  Its `description` field is what clients list and match a task against, and `name` may override the path slug. */
+export const SKILL_TYPE = "parachute/skill";
 
 /** Does this tag list make a record a skill? Any case and a leading `#` count, so `#Skill` can't slip past the rule. */
 export function hasSkillType(tags: readonly unknown[] | null | undefined): boolean {
@@ -41,6 +44,30 @@ export class SkillWriteError extends Error {
     super(`Only an admin key can ${what}: ${WHY}.`);
     this.name = "SkillWriteError";
   }
+}
+
+/**
+ * Caller standing for mutating skill records (T-641, K0). Required — with NO default — on every `Store` method that
+ * creates, updates, deletes, forgets, erases history, tags/untags, restores a version, or adds/removes/edits an
+ * attachment on a record, so TypeScript forces every call site to choose explicitly:
+ * - `"caller-may"` — caller holds unscoped `admin` (may create/edit/delete/attach/restore/tag skills).
+ * - `"caller-may-not"` — caller is write-only, shared-vault member, tag-scoped, or a background worker/trigger
+ *   acting on untrusted input (any mutation touching a skill record or adding a skill type/tag is refused).
+ * - `"owner-below-door"` — explicit server-side owner operations below the door: seed packs, imports, backup restore, CLI.
+ */
+export type SkillAuthority = "caller-may" | "caller-may-not" | "owner-below-door";
+
+/**
+ * Does `authority` permit mutating a skill record? Only `"caller-may"` or `"owner-below-door"`.
+ * Accepts `undefined` at runtime so untyped callers that omit the parameter fail closed.
+ */
+export function allowsSkillWrite(authority: SkillAuthority | undefined): boolean {
+  return authority === "caller-may" || authority === "owner-below-door";
+}
+
+/** Map a door's boolean `maySkills` standing into a caller `SkillAuthority`. */
+export function skillAuthorityFromMay(maySkills: boolean | undefined): "caller-may" | "caller-may-not" {
+  return maySkills === true ? "caller-may" : "caller-may-not";
 }
 
 /**
@@ -102,7 +129,7 @@ export function refuseSkillRelabel(db: Database, tags: readonly string[]): void 
     }
     const names = [...coming];
     const row = db
-      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM note_tags WHERE lower(tag_name) IN (SELECT lower(value) FROM json_each(?))`)
+      .prepare(`SELECT COUNT(DISTINCT note_id) AS n FROM record_names WHERE lower(name) IN (SELECT lower(value) FROM json_each(?))`)
       .get(JSON.stringify(names)) as { n: number } | null;
     if (row && row.n > 0) throw new SkillRelabelError(tag, row.n);
   }
@@ -175,4 +202,16 @@ export function refuseSkillWrite(
   if (wasSkill && isSkill) throw new SkillWriteError("change a skill");
   if (wasSkill) throw new SkillWriteError("take the skill type off a record");
   if (isSkill) throw new SkillWriteError("make a record a skill");
+}
+
+/** Slugify a record path's last segment into an Agent Skills name (`Skills/Style Guide` → `style-guide`). */
+export function skillName(path: string): string {
+  const last = path.split("/").pop() ?? "";
+  return last
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
 }

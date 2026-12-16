@@ -33,6 +33,8 @@ describe.skipIf(!is09)("shape: the brief, the map's kinds, a path-less write, a 
         expect(text, level).toContain("This vault is the person's memory, shared by every chat and AI they connect.");
         expect(text, level).toMatch(/^## Shape$/m);
         expect(text, level).toContain("One record per thing, at `Folder/Title`");
+        // T-678: 6 of 6 cold agents added a body's [[mention]] again as a `links` entry; the brief says it is the link.
+        expect(text, level).toContain("`[[Folder/Name]]` in the body is a link; don't add it to `links` too.");
       } finally {
         await c.close();
       }

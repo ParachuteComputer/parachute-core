@@ -15,8 +15,8 @@ describe("shapeHintsFor", () => {
     expect(shapeHintsFor({ ...bare, path: "  " })).toHaveLength(1);
     expect(shapeHintsFor({ ...bare, path: "Books/Piranesi" })).toEqual([]);
   });
-  test("the server's own records (skill, applet, template) get nothing", () => {
-    for (const t of ["skill", "applet", "template"]) expect(shapeHintsFor({ ...bare, tags: [t] })).toEqual([]);
+  test("the server's own records (parachute/skill, parachute/applet, template) get nothing", () => {
+    for (const t of ["parachute/skill", "parachute/applet", "template"]) expect(shapeHintsFor({ ...bare, tags: [t] })).toEqual([]);
   });
 });
 

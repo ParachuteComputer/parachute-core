@@ -85,8 +85,17 @@ describe("validateVaultName", () => {
       if (!result.ok) expect(result.error).toContain("reserved");
     });
 
-    test("the exported set carries exactly the four consolidated names", () => {
-      expect([...RESERVED_VAULT_NAMES].sort()).toEqual(["admin", "assets", "list", "new"]);
+    test("the exported set is Box's four route names plus Cloud's reserved names (R3-P2-09), the same as hub's", async () => {
+      for (const n of ["admin", "assets", "list", "new", "notes", "api", "account", "oauth", "well-known", "settings"]) {
+        expect(RESERVED_VAULT_NAMES.has(n)).toBe(true);
+      }
+      const hub = await import("../../hub/src/vault-name.ts");
+      expect([...RESERVED_VAULT_NAMES].sort()).toEqual([...hub.RESERVED_VAULT_NAMES].sort());
+    });
+
+    test("'notes' is refused, as on Cloud (R3-P2-09); 'default' still passes", () => {
+      expect(validateVaultName("notes").ok).toBe(false);
+      expect(validateVaultName("default").ok).toBe(true);
     });
 
     test.each(["adminx", "admin2", "newer", "asset", "listing"])(

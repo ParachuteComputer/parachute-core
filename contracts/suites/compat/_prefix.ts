@@ -130,9 +130,10 @@ function routeOf(method: string, path: string, runIds: string[]): string {
 export function prefixed(base: string, token: string, prefix: Prefix, log?: Logged[], runIds: string[] = []) {
   const plain = rest(base, token);
   async function typeNames(): Promise<Set<string>> {
-    const r = await plain.get("/types");
+    const r = await plain.get("/types?include_hidden=true");
     if (r.status !== 200 || !Array.isArray(r.body)) throw new Error(`GET /types: ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
-    return new Set(r.body.filter((t: any) => t?.kind === "type").map((t: any) => t.name));
+    // 0.9.1 lists types and tags with `kind`; schema 34 (T-643) lists types only, with no `kind` (and hidden ones on ask).
+    return new Set(r.body.filter((t: any) => t?.kind === undefined || t?.kind === "type").map((t: any) => t.name));
   }
   async function call<T = any>(method: string, path: string, body?: unknown): Promise<Reply<T>> {
     const notesPath = /^\/notes(\/|\?|$)/.test(path);

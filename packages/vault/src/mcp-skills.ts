@@ -47,31 +47,46 @@ export interface VaultSkillsInput {
   queryRecords: McpToolDef | undefined;
   /** Where problems go (a skipped record, a bad name). Default: console.warn. */
   onWarning?: (message: string) => void;
+  /**
+   * T-641 K2: live `skills_pin` check. When it returns true, vault skill records (`skill://vault/...`) are
+   * withheld across `list`, `get`, `read`, and `listResources` (TOCTOU-safe even if a skill edit lands mid-request).
+   * Server skills (`vault-guide`, `pages-and-applets`) remain available.
+   */
+  isWithheld?: () => boolean;
 }
+
+const isVaultSkillUri = (uri: string): boolean => uri.startsWith(`skill://${VAULT_PREFIX}/`);
 
 /** A `SkillSource` over one vault for one request. Built lazily on the first skills call, then reused. */
 export function vaultSkillSource(input: VaultSkillsInput): SkillSource {
   let built: Promise<BuiltSkill[]> | null = null;
   const all = () => (built ??= buildSkills(input));
+  const visible = async () => {
+    const list = await all();
+    return input.isWithheld?.() ? list.filter((s) => !isVaultSkillUri(s.entry.uri)) : list;
+  };
   const files = async () => {
     const map = new Map<string, string>();
-    for (const s of await all()) for (const [uri, text] of s.files) map.set(uri, text);
+    for (const s of await visible()) for (const [uri, text] of s.files) map.set(uri, text);
     return map;
   };
   return {
     async list() {
-      return { skills: (await all()).map((s) => s.entry) };
+      return { skills: (await visible()).map((s) => s.entry) };
     },
     async get(uri) {
-      return (await all()).find((s) => s.entry.uri === uri)?.entry;
+      if (isVaultSkillUri(uri) && input.isWithheld?.()) return undefined;
+      return (await visible()).find((s) => s.entry.uri === uri)?.entry;
     },
     async read(uri): Promise<SkillReadResult | undefined> {
+      if (isVaultSkillUri(uri) && input.isWithheld?.()) return undefined;
       const text = (await files()).get(uri);
+      if (isVaultSkillUri(uri) && input.isWithheld?.()) return undefined;
       return text === undefined ? undefined : { text, mimeType: mimeTypeOf(uri) };
     },
     // Each SKILL.md also appears in resources/list, so a client without the extension can still find and read them.
     async listResources() {
-      return (await all()).map((s) => ({
+      return (await visible()).map((s) => ({
         uri: s.entry.uri,
         name: s.entry.frontmatter.name,
         description: s.entry.frontmatter.description,
@@ -98,6 +113,8 @@ async function buildSkills(input: VaultSkillsInput): Promise<BuiltSkill[]> {
   };
 
   for (const skill of serverSkills(input.vaultName, await input.projection())) await add(SERVER_PREFIX, skill.name, skill.files);
+
+  if (input.isWithheld?.()) return out;
 
   for (const skill of vaultSkills(await readSkillRecords(input.queryRecords, warn), warn)) {
     if (taken.has(skill.name)) {

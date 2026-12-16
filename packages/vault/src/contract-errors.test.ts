@@ -12,8 +12,14 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BunStore } from "./vault-store.ts";
-import { handleNotes, handleTags } from "./routes.ts";
+import { handleNotes, handleTags, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { generateMcpTools, PreconditionRequiredError } from "../core/src/mcp.ts";
+
+// Schema 34 (T-643): mark a request as one built for `/api/types…`, as records-rest.ts does.
+function typesSpace(req: Request): Request {
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
+}
 
 let db: Database;
 let store: BunStore;
@@ -175,7 +181,7 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
     expect(caught).toBeInstanceOf(PreconditionRequiredError);
   });
 
-  it("REST PUT /api/tags/:name reports ALL cross-tag field violations in one call and states no changes were applied (#553 messaging, mirrors the MCP tool)", async () => {
+  it("REST PUT /api/types/:name reports ALL cross-tag field violations in one call and states no changes were applied (#553 messaging, mirrors the MCP tool)", async () => {
     // Tag "a" declares two fields; tag "b" redeclares BOTH with conflicting
     // specs in the SAME PUT — a NON-indexed type conflict on "x" and an
     // indexed-flag conflict on "y" (both were silent 200s on main; the
@@ -191,7 +197,7 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
       },
     });
 
-    const req = new Request("http://localhost/api/tags/b", {
+    const req = new Request("http://localhost/api/types/b", {
       method: "PUT",
       body: JSON.stringify({
         fields: {
@@ -200,7 +206,7 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
         },
       }),
     });
-    const res = await handleTags(req, store, "/b");
+    const res = await handleTags(typesSpace(req), store, "/b");
     expect(res.status).toBe(422);
     const body: any = await res.json();
     expect(body.error_type).toBe("tag_field_conflict");
@@ -217,23 +223,23 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
     expect(bRecord?.fields ?? null).toBeFalsy();
   });
 
-  it("REST PUT /api/tags/:name still returns 400 invalid_indexed_field for a solo bad field name (vault#478 contract unchanged)", async () => {
+  it("REST PUT /api/types/:name still returns 400 invalid_indexed_field for a solo bad field name (vault#478 contract unchanged)", async () => {
     // No cross-tag conflict here — "meeting-type" is invalid on its OWN
     // (kebab-case). This must stay on the pre-existing 400/invalid_indexed_field
     // path, NOT the new 422/tag_field_conflict path — the cross-tag pre-check
     // is deliberately scoped to type/indexed-flag agreement only (see
     // `collectCrossTagFieldViolations`'s doc comment in core/src/tag-schemas.ts).
-    const req = new Request("http://localhost/api/tags/meeting", {
+    const req = new Request("http://localhost/api/types/meeting", {
       method: "PUT",
       body: JSON.stringify({ fields: { "meeting-type": { type: "string", indexed: true } } }),
     });
-    const res = await handleTags(req, store, "/meeting");
+    const res = await handleTags(typesSpace(req), store, "/meeting");
     expect(res.status).toBe(400);
     const body: any = await res.json();
     expect(body.error_type).toBe("invalid_indexed_field");
   });
 
-  it("REST PUT /api/tags/:name: a BOTH-INDEXED cross-tag type conflict stays 400 invalid_indexed_field, NOT 422 (wire-contract floor — pre-existing declareField behavior)", async () => {
+  it("REST PUT /api/types/:name: a BOTH-INDEXED cross-tag type conflict stays 400 invalid_indexed_field, NOT 422 (wire-contract floor — pre-existing declareField behavior)", async () => {
     // Exact regression from the wire review: tag "a" declares x
     // string+indexed; tag "b" PUTs x integer+indexed. On main this
     // returned 400 invalid_indexed_field (declareField's cross-declarer
@@ -245,11 +251,11 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
       fields: { x: { type: "string", indexed: true } },
     });
 
-    const req = new Request("http://localhost/api/tags/b", {
+    const req = new Request("http://localhost/api/types/b", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer", indexed: true } } }),
     });
-    const res = await handleTags(req, store, "/b");
+    const res = await handleTags(typesSpace(req), store, "/b");
     expect(res.status).toBe(400);
     const body: any = await res.json();
     expect(body.error_type).toBe("invalid_indexed_field");
@@ -266,12 +272,12 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
   // anywhere: `mapFieldType` (the only prior type check) ran solely on
   // `indexed: true` fields. `update-tag{fields:{weird:{type:"frobnicator"}}}`
   // used to be silently accepted and persisted verbatim.
-  it("REST PUT /api/tags/:name rejects an unrecognized field type with 422 tag_field_conflict / invalid_type", async () => {
-    const req = new Request("http://localhost/api/tags/widget", {
+  it("REST PUT /api/types/:name rejects an unrecognized field type with 422 tag_field_conflict / invalid_type", async () => {
+    const req = new Request("http://localhost/api/types/widget", {
       method: "PUT",
       body: JSON.stringify({ fields: { weird: { type: "frobnicator" } } }),
     });
-    const res = await handleTags(req, store, "/widget");
+    const res = await handleTags(typesSpace(req), store, "/widget");
     expect(res.status).toBe(422);
     const body: any = await res.json();
     expect(body.error_type).toBe("tag_field_conflict");
@@ -290,8 +296,8 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
   // (a single-violation 400, silently dropping every OTHER bad field in the
   // same call). Now bundled with invalid_type (and any cross-tag
   // violations) into ONE 422 report — every invalid field at once.
-  it("REST PUT /api/tags/:name reports a bad default AND an unrecognized type together, not first-only", async () => {
-    const req = new Request("http://localhost/api/tags/widget", {
+  it("REST PUT /api/types/:name reports a bad default AND an unrecognized type together, not first-only", async () => {
+    const req = new Request("http://localhost/api/types/widget", {
       method: "PUT",
       body: JSON.stringify({
         fields: {
@@ -300,7 +306,7 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
         },
       }),
     });
-    const res = await handleTags(req, store, "/widget");
+    const res = await handleTags(typesSpace(req), store, "/widget");
     expect(res.status).toBe(422);
     const body: any = await res.json();
     expect(body.error_type).toBe("tag_field_conflict");
@@ -317,8 +323,8 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
 
   // Positive control — every one of the recognized types (indexable or
   // not) is accepted without complaint.
-  it("REST PUT /api/tags/:name accepts every recognized field type", async () => {
-    const req = new Request("http://localhost/api/tags/widget", {
+  it("REST PUT /api/types/:name accepts every recognized field type", async () => {
+    const req = new Request("http://localhost/api/types/widget", {
       method: "PUT",
       body: JSON.stringify({
         fields: {
@@ -333,7 +339,7 @@ describe("contract: error taxonomy — #554 (flipped from todo)", () => {
         },
       }),
     });
-    const res = await handleTags(req, store, "/widget");
+    const res = await handleTags(typesSpace(req), store, "/widget");
     expect(res.status).toBe(200);
   });
 });

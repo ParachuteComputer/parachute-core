@@ -937,7 +937,7 @@ describe("expose public up", () => {
       // friendly "strongly recommended" framing and the real `parachute auth
       // 2fa enroll` path.
       expect(joined).toContain("Strongly recommended: turn on two-factor authentication");
-      expect(joined).toContain("parachute auth 2fa enroll");
+      expect(joined).toContain("parachute user 2fa enroll");
       // /login pointer uses the canonical https://<fqdn> origin.
       expect(joined).toContain("https://parachute.taildf9ce2.ts.net/login");
     } finally {

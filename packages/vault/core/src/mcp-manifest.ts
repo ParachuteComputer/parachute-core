@@ -83,6 +83,8 @@ Defaults: include_content=true for single note, false for lists. include_links=f
 
 Each result carries \`validation_status\` when any tag it carries declares \`fields\` (vault#555) — same advisory-warnings shape create-note/update-note attach, now also on reads (an out-of-enum value on a non-strict field is stored and findable, but still surfaces its \`enum_mismatch\` warning here, not just on the write that introduced it). Absent entirely when no tag on the note declares a schema.
 
+Who wrote (T-709): each result carries \`createdVia\`/\`lastUpdatedVia\` (the key or channel of the first and latest write) and, when that key has a name (the one the person approved for that app), \`createdViaName\`/\`lastUpdatedViaName\` beside it; a version carries \`via_name\` beside its \`via\`. Only the writers of what you're shown are named.
+
 Large notes: pass \`content_offset\` / \`content_length\` (UTF-8 bytes) for a bounded read of note content — the response carries the slice plus \`content_total_length\` and \`content_next_offset\` (null when complete). Loop, feeding \`content_next_offset\` back as \`content_offset\`, to read a note too large for one response.
 
 Link expansion: pass \`expand_links: true\` to inline [[wikilinks]] from returned content. Tune with \`expand_depth\` (1–3, default 1) and \`expand_mode\` ("full" inlines full content, "summary" inlines only metadata.summary). Expansions are deduplicated across the query and cycle-guarded.
@@ -101,7 +103,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
 
 \`search\` is literal-by-default (vault#551): your text is escaped and phrase-quoted before it reaches FTS5, so ordinary punctuation ("didn't", "eleven-day", "18.6") is matched as literal content instead of being parsed as query syntax (a bare hyphen used to mean NOT; an apostrophe or decimal point used to break the parse and silently return \`[]\`). Pass \`search_mode: "advanced"\` to opt back into raw FTS5 syntax (AND/OR/NOT, manual phrase quoting, prefix \`*\`) — a malformed advanced query now throws a structured error instead of silently returning \`[]\`. \`sort\` is honored under \`search\` too: omit it for relevance ranking (default), or pass "asc"/"desc" to order by \`created_at\` instead.
 
-\`search\` indexes BOTH a note's title (\`path\`) and its \`content\` (vault#551 WS2C, schema v25) — a title match is weighted far above a passing body mention, so a dedicated note on a topic outranks another note that merely references it. Field values (the text of every metadata value) are searched too, ranked below title and body hits. Every result carries a \`score\` field (higher = more relevant; only meaningful as a RELATIVE comparison within one result set). Word matching also stems regular English affixes ("firefighter" matches "firefighters", "microbe" matches "microbes") — irregular plurals with a consonant change ("wolf"/"wolves") aren't covered by stemming. A literal search of 2+ words that no note holds ALL of answers with the notes holding SOME of them, best matches first, and a \`search_any_word\` warning (so an empty page really means none of the words is there; one-word and \`advanced\` searches never fall back). A search that still returns ZERO results may carry a \`search_did_you_mean\` warning suggesting the closest indexed term when one looks like a likely typo (only unscoped sessions — tag-scoped tokens never see it, since the suggestion is computed vault-wide).`,
+\`search\` indexes BOTH a note's title (\`path\`) and its \`content\` (vault#551 WS2C, schema v25) — a title match is weighted far above a passing body mention, so a dedicated note on a topic outranks another note that merely references it. Field values (the text of every metadata value) are searched too, ranked below title and body hits. So are the transcripts of a record's attachments (finished, or the words a failed run saved), so a voice memo is found by what was said; a record found only through a transcript ranks just below one found in its body. Every result carries a \`score\` field (higher = more relevant; only meaningful as a RELATIVE comparison within one result set). Word matching also stems regular English affixes ("firefighter" matches "firefighters", "microbe" matches "microbes") — irregular plurals with a consonant change ("wolf"/"wolves") aren't covered by stemming. A literal search of 2+ words that no note holds ALL of answers with the notes holding SOME of them, best matches first, and a \`search_any_word\` warning (so an empty page really means none of the words is there; one-word and \`advanced\` searches never fall back). A search that still returns ZERO results may carry a \`search_did_you_mean\` warning suggesting the closest indexed term when one looks like a likely typo (only unscoped sessions — tag-scoped tokens never see it, since the suggestion is computed vault-wide).`,
       inputSchema: {
         type: "object",
         properties: {
@@ -112,6 +114,24 @@ Response shape (vault#550 — three variants, pick by what you passed):
               { type: "array", items: { type: "string" } },
             ],
             description: "Filter by tag(s)",
+          },
+          type: {
+            oneOf: [
+              { type: "string" },
+              { type: "array", items: { type: "string" } },
+            ],
+            description: "Filter by type(s) (match any; subtypes included)",
+          },
+          exclude_type: {
+            oneOf: [
+              { type: "string" },
+              { type: "array", items: { type: "string" } },
+            ],
+            description: "Exclude records of these type(s) (or root prefix, e.g. 'parachute')",
+          },
+          include_hidden: {
+            type: "boolean",
+            description: "Include records of hidden types (built-ins and user hidden types) in an unnamed query",
           },
           tag_match: { type: "string", enum: ["any", "all"], description: "How to match multiple tags: 'any' (OR, default) or 'all' (AND)" },
           expand: {
@@ -146,8 +166,9 @@ Response shape (vault#550 — three variants, pick by what you passed):
           },
           has_tags: { type: "boolean", description: "Presence filter: true = only notes with at least one tag; false = only untagged notes. Ignored when `tag` is set." },
           has_links: { type: "boolean", description: "Presence filter: true = only notes with at least one inbound or outbound link; false = only orphaned notes (no links in either direction). For a TAG-SCOPED session both endpoints must be visible. Both polarities are decided after the page is drawn, so a scoped page may be shorter than `limit` while more results remain; this filter does not participate in a scoped cursor query hash." },
-          has_broken_links: { type: "boolean", description: "Presence filter (vault#555): true = only notes with at least one dangling outbound link — a [[wikilink]] or structured `links` target that never resolved to a note; false = only notes with none. Backed by the unresolved_wikilinks table (same data `doctor`/list-unresolved surfaces); safe on a vault where no link has ever gone unresolved (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see (vault#239): a target whose candidates are ALL out of scope matches nothing in that session's sub-vault, so it counts as broken there even though the vault-wide record calls it ambiguous or a content wikilink resolves to an invisible note. Resolved structured links cannot recover the original caller string and are not named as broken — otherwise the note would only become broken once the last invisible candidate was deleted. Decided after the page is drawn, so a scoped page may come back shorter than `limit` while more results remain." },
-          has_ambiguous_links: { type: "boolean", description: "Presence filter (vault#581): true = only notes with at least one AMBIGUOUS outbound link — a [[wikilink]] or structured `links` target that matched TWO OR MORE notes, so no link was created and none was guessed at; false = only notes with none. Disjoint from `has_broken_links` (dangling = matched nothing; ambiguous = matched too much). Backed by the ambiguous_wikilinks table — the same source `create-note`/`update-note`'s `ambiguous_link` warning draws from; safe on a vault where no link has ever been ambiguous (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see — a collision between a visible and an invisible note is neither reported by `true` nor excluded by `false` — so a scoped page may come back shorter than `limit` while more results remain." },
+          has_broken_links: { type: "boolean", description: "Presence filter (vault#555): true = only notes with at least one dangling outbound link — a [[wikilink]] or structured `links` target that never resolved to a note; false = only notes with none. Backed by the links table's missing and orphaned rows (same data `doctor`/list-unresolved surfaces); safe on a vault where no link has ever gone unresolved (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see (vault#239): a target whose candidates are ALL out of scope matches nothing in that session's sub-vault, so it counts as broken there even though the vault-wide record calls it ambiguous or a content wikilink resolves to an invisible note. A structured link resolved to an invisible note is not named as broken, so the hidden note's path is never disclosed. Decided after the page is drawn, so a scoped page may come back shorter than `limit` while more results remain." },
+          href: { type: "string", description: "Only notes with a link out of the vault to exactly this URI (as written: in the body as [label](uri) or <uri>, in a field, or added with `links.add [{href}]`). For a TAG-SCOPED session, only notes it can see." },
+          has_ambiguous_links: { type: "boolean", description: "Presence filter (vault#581): true = only notes with at least one AMBIGUOUS outbound link — a [[wikilink]] or structured `links` target that matched TWO OR MORE notes, so no link was created and none was guessed at; false = only notes with none. Disjoint from `has_broken_links` (dangling = matched nothing; ambiguous = matched too much). Backed by the links table's ambiguous rows — the same source `create-note`/`update-note`'s `ambiguous_link` warning draws from; safe on a vault where no link has ever been ambiguous (true matches nothing, false is a no-op). For a TAG-SCOPED session both polarities are answered on the notes the session can see — a collision between a visible and an invisible note is neither reported by `true` nor excluded by `false` — so a scoped page may come back shorter than `limit` while more results remain." },
           path: { type: "string", description: "Exact path match (case-insensitive)" },
           path_prefix: { type: "string", description: "Path prefix match (e.g., 'Projects/')" },
           exclude_path_prefix: {
@@ -174,7 +195,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
           search: {
             type: "string",
             description:
-              'Full-text search query, matched against a note\'s title (path), its content and its field values — a title match ranks far above a passing body mention, and a field-only match comes after title and body matches. (vault#551): your text is escaped and phrase-quoted before reaching FTS5, so punctuation ("didn\'t", "eleven-day", "18.6") is matched as literal content rather than parsed as FTS5 query syntax. Pass `search_mode: "advanced"` for raw FTS5 syntax (boolean/phrase/prefix operators). `sort` is honored under a literal or advanced search (see below) — default is relevance ranking. ' + HYBRID_TEXT.refSearch + '. Matching stems regular affixes ("firefighter"/"firefighters") but not irregular plurals ("wolf"/"wolves"). Results carry a `score` field (higher = more relevant, relative within this result set only). A literal search of 2+ words that no note holds all of answers with the notes holding some of them (best matches first) and a `search_any_word` warning; one that matches nothing may carry a `search_did_you_mean` warning (unscoped sessions only).',
+              'Full-text search query, matched against a note\'s title (path), its content, its field values and its attachments\' transcripts — a title match ranks far above a passing body mention, a transcript hit ranks just below a body hit, and a field-only match comes after title, body and transcript matches. (vault#551): your text is escaped and phrase-quoted before reaching FTS5, so punctuation ("didn\'t", "eleven-day", "18.6") is matched as literal content rather than parsed as FTS5 query syntax. Pass `search_mode: "advanced"` for raw FTS5 syntax (boolean/phrase/prefix operators). `sort` is honored under a literal or advanced search (see below) — default is relevance ranking. ' + HYBRID_TEXT.refSearch + '. Matching stems regular affixes ("firefighter"/"firefighters") but not irregular plurals ("wolf"/"wolves"). Results carry a `score` field (higher = more relevant, relative within this result set only). A literal search of 2+ words that no note holds all of answers with the notes holding some of them (best matches first) and a `search_any_word` warning; one that matches nothing may carry a `search_did_you_mean` warning (unscoped sessions only).',
           },
           search_mode: {
             type: "string",
@@ -194,13 +215,13 @@ Response shape (vault#550 — three variants, pick by what you passed):
           },
           metadata: {
             type: "object",
-            description: "Filter by metadata values. Each value is either a primitive (exact match by JSON type, so `{done: true}` and `{streak: 4}` find a stored boolean and number; a stored string that reads the same also matches, but a string filter like `{streak: \"4\"}` finds only the string) or an operator object: `{eq|ne|gt|gte|lt|lte|in|not_in|exists: value}`. Operator objects require the field to be declared `indexed: true` in a tag schema — they route through the backing B-tree index. Multiple operators on one field AND together (e.g. `{gt: 5, lt: 10}`). `in`/`not_in` take arrays; `exists` takes a boolean.",
+            description: "Filter by metadata values. Each value is either a primitive (exact match by JSON type, so `{done: true}` and `{streak: 4}` find a stored boolean and number; a stored string that reads the same also matches, but a string filter like `{streak: \"4\"}` finds only the string) or an operator object: `{eq|ne|gt|gte|lt|lte|in|not_in|exists: value}`. Operators work on any field: an indexed one (declared `indexed: true`) routes through its B-tree index, any other is read in full and the reply warns `scan`. `{exists: false}` finds notes that lack the field (e.g. meetings with no follow_up). Multiple operators on one field AND together (e.g. `{gt: 5, lt: 10}`). `in`/`not_in` take arrays; `exists` takes a boolean.",
           },
           created_by: { type: "string", description: "Write-attribution filter (vault#298): only notes whose FIRST write was attributed to this principal (a JWT subject, an operator/token label, or `<key name>:<id>` for a key writing on behalf of someone). Exact match; indexed. Legacy/unattributed notes (NULL) never match." },
           last_updated_by: { type: "string", description: "Write-attribution filter (vault#298): only notes whose MOST RECENT write was attributed to this principal. Exact match; indexed." },
           created_via: { type: "string", description: "Write-attribution filter (vault#298): only notes FIRST written through this interface/channel — e.g. `mcp`, `key:<name>` (a named key), `surface:<name>`, `agent:<id>`, `nostr:<64-hex-pubkey>`, `operator`, `api`. `nostr:<pubkey>` (vault#698) is the Nostr key that SIGNED the request, and is the axis that tells two agents apart when they share one hub user (`created_by`). Emitted by BOTH doors — self-hosted hub (parachute-hub#937) and cloud (parachute-cloud#277). Exact match; indexed." },
           last_updated_via: { type: "string", description: "Write-attribution filter (vault#298): only notes whose MOST RECENT write came through this interface/channel — same vocabulary as `created_via`, including `nostr:<64-hex-pubkey>` for the signing key. Exact match; indexed." },
-          order_by: { type: "string", description: "Sort by an indexed metadata field instead of `created_at`. Field must be declared `indexed: true`; errors otherwise. Two special values need no declaration: `link_count` sorts by link DEGREE (both-directions raw row count), matching the `include_link_count` field for unscoped both-direction counts. Under tag scope ordering still uses GLOBAL degree and may disagree with `linkCount`; `updated_at` (vault#585) sorts on the integer `updated_at_ms` mirror column — correct on non-canonical/imported timestamps — with `id` as the tiebreaker. Direction is taken from `sort` (default 'asc'); for other fields `created_at` is appended as a stable tiebreaker." },
+          order_by: { type: "string", description: "Sort by an indexed metadata field instead of `created_at`. Field must be declared `indexed: true`; errors otherwise. Two special values need no declaration: `link_count` sorts by visible link DEGREE (both-directions row count, counting only edges whose endpoints are visible under tag scope), matching the `include_link_count` field; `updated_at` (vault#585) sorts on the integer `updated_at_ms` mirror column — correct on non-canonical/imported timestamps — with `id` as the tiebreaker. Direction is taken from `sort` (default 'asc'); for other fields `created_at` is appended as a stable tiebreaker." },
           since: { type: "string", description: "What changed since then: notes made OR edited at or after this time (ISO). Shorthand for `date_filter: { field: 'updated_at', from }`. For only the notes made since then, use `date_from`." },
           date_from: { type: "string", description: "Start date (ISO, inclusive). Filters on `created_at` (vault ingestion time), so it misses edits to older notes; for what changed, use `since`. Shorthand for `date_filter: { field: 'created_at', from }`." },
           date_to: { type: "string", description: "End date (ISO, exclusive). Filters on `created_at` (vault ingestion time). Shorthand for `date_filter: { field: 'created_at', to }`." },
@@ -266,7 +287,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
             description:
               'Sort by created_at. Under a structured query this is the only ordering (default "asc"). Under `search` (vault#551): omit for FTS5 relevance ranking (default, unchanged) — pass "asc"/"desc" to EXPLICITLY switch to created_at ordering instead of relevance.',
           },
-          limit: { type: "number", description: "Max results (default 50)" },
+          limit: { type: "number", description: "Max results (default 50, at most 1000: a larger limit returns 1000 with a `limit_clamped` warning; page with `cursor` for more)" },
           offset: { type: "number", description: "Pagination offset (default 0)" },
           cursor: {
             type: "string",
@@ -298,8 +319,8 @@ Response shape (vault#550 — three variants, pick by what you passed):
             ],
             description: "Control metadata in response: true (all, default), false (none), or array of field names to include",
           },
-          include_links: { type: "boolean", description: "Include inbound + outbound links per note (default: false)" },
-          include_broken_links: { type: "boolean", description: "Include each note's dangling outbound links as `broken_links: [{target, relationship}]` (default: false; vault#555). `target` is the unresolved path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string for a structured link. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_broken_links` (same backing table) and `include_links`. For a TAG-SCOPED session this also lists a target whose candidates are all out of scope, including a content wikilink resolved to an invisible note (vault#239, vault#714). Resolved structured links to invisible targets are suppressed but not named as broken: their original caller string is no longer stored, and the hidden target path must not be disclosed." },
+          include_links: { oneOf: [{ type: "boolean" }, { type: "object", properties: { direction: { type: "string", enum: ["out", "in"] }, relationship: { type: "string" }, via: { type: "string", enum: ["body", "field", "direct"] }, limit: { type: "number" }, offset: { type: "number" }, context: { type: "boolean" } } }], description: "A note's links (default: none). `true` on one note: `links: {out, in}`, each a list of groups `{relationship, via, count, more?, items}` (via: body = a [[link]] in the text, field = a field's value, direct = added with `links`). A group counts up to 100 (`more: true` past that) and shows 5 items `{id, path, types?, metadata?}`, or `{href, label?}` for a link out of the vault; at most 12 groups each way, the rest summed in `also`; `more: true` on the whole when the read stopped at 2,000 links. `true` on a list: each note's first 5 links each way as items with `relationship` and `via`, no counts. An object `{direction: \"out\"|\"in\", relationship?, via?, limit? (default 20, at most 100), offset?, context?}`: one page of that slice, `{items, next_offset?, more?}` (`more: true`: the read stopped before the page filled); `context: true` adds the line of text a body link sits in; `limit: 0` gives the counts only. For the notes around one note use `near`, for the route between two use `path_between`." },
+          include_broken_links: { type: "boolean", description: "Include each note's dangling outbound links as `broken_links: [{target, relationship}]` (default: false; vault#555). `target` is the unresolved path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string for a structured link. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_broken_links` (same backing table) and `include_links`. For a TAG-SCOPED session this also lists a target whose candidates are all out of scope, including a content wikilink resolved to an invisible note (vault#239, vault#714). Resolved structured links to invisible targets are suppressed but not named as broken: the hidden target must not be disclosed." },
           include_ambiguous_links: { type: "boolean", description: "Include each note's ambiguous outbound links as `ambiguous_links: [{target, relationship, candidate_count}]` (default: false; vault#581). `target` is the path/title the [[wikilink]] or structured `links` entry named; `relationship` is \"wikilink\" for content-parsed links or the caller's own relationship string; `candidate_count` is how many notes it matched. For a TAG-SCOPED session the candidates are re-counted within the session's scope, and a target with fewer than two visible candidates is omitted — a scoped reader gets exactly what an unscoped one would get on a vault holding only the notes it can see. Empty array when the note has none. One batched query per request regardless of page size — mirrors `has_ambiguous_links` (same backing table) and `include_broken_links`." },
           include_link_count: {
             type: "boolean",
@@ -310,7 +331,7 @@ Response shape (vault#550 — three variants, pick by what you passed):
             type: "string",
             enum: ["both", "outbound", "inbound"],
             description:
-              "Which edges `include_link_count` counts: both (default), outbound only (source_id), or inbound only (target_id). For tag-scoped tokens only edges with both endpoints visible count in all three directions. order_by=link_count always uses GLOBAL both-directions degree, even under scope, and may disagree with linkCount.",
+              "Which edges `include_link_count` counts: both (default), outbound only (source_id), or inbound only (target_id). For tag-scoped tokens only edges with both endpoints visible count in all three directions, and order_by=link_count ranks by that same visible both-directions degree.",
           },
           include_attachments: { type: "boolean", description: "Include attachment records (default: false)" },
           expand_links: { type: "boolean", description: "Inline [[wikilinks]] in returned content (default: false). Has no effect if content is not included (e.g., default list mode with include_content=false); wikilinks inside fenced or inline code are not expanded." },
@@ -349,17 +370,24 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
               type: "object",
               properties: {
                 target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                relationship: { type: "string", description: "Relationship type (e.g., mentions, related-to)" },
+                href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                label: { type: "string", description: "With `href`: the link's text." },
+                relationship: { type: "string", description: "What the link means, as a kebab-case verb phrase read from this note to the target (Maya `mentors` Jonas; a note `part-of` a project). The names the vault already uses fit best. A `[[wikilink]]` in the content is already a link (relationship \"wikilink\"): a mention needs no entry here." },
+                metadata: { type: "object", description: "Facts about the link itself (since, role), kept on the link. Adding a link that exists merges these into its facts; null deletes a key." },
               },
-              required: ["target", "relationship"],
+              required: ["relationship"],
             },
-            description: "Links to create from this note. `target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback. A target created LATER in the same `notes` batch, or by a future call, resolves automatically (queued + backfilled) — the response carries an `unresolved_link` warning naming the target in the meantime; never silently dropped.",
+            description: "Links to create from this note (each with `target`, or `href` for a link out). `target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback. A target created LATER in the same `notes` batch, or by a future call, resolves automatically (queued + backfilled) — the response carries an `unresolved_link` warning naming the target in the meantime; never silently dropped.",
           },
           created_at: { type: "string", description: "ISO timestamp (defaults to now)" },
           if_exists: {
             type: "string",
             enum: ["error", "ignore", "update", "replace"],
             description: "What to do when `path` already names an existing note (vault#555). See the tool description for the full contract of each mode. Default \"error\" — unchanged path_conflict behavior.",
+          },
+          if_skills_rev: {
+            type: "string",
+            description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match.",
           },
           summary: {
             type: "boolean",
@@ -400,10 +428,10 @@ A note's response carries \`existed\` (true/false) whenever ITS \`if_exists\` wa
   - \`content_edit: [ … ]\` — several of either kind in one call (up to 100). Each is located in the content as it was before the call, so their order doesn't matter and line numbers don't shift between them; edits that touch the same text are refused (\`content_edit_overlap\`); all are applied or none.
   - Every \`content_edit\`, \`append\` and \`prepend\` reply carries \`changed: [{from, to, text}]\` (the lines each edit left, numbered, with one line of context each side; a long block shows its first and last lines, a line over 400 characters is cut short) \`total_lines\` and the new \`body_rev\` (for the next edit by line number), so the edit can be checked without reading the note again. A \`content_edit\` reply also has \`replaced\` (how many places changed), \`changed_more: true\` when more places changed than the 40 blocks \`changed\` shows, and \`lines_shifted\` (how many lines the content grew or shrank by) when its line count moved: line numbers read earlier are then stale below the first change, so read again before another edit by line number.
 - \`tags: { add: ["x"], remove: ["y"] }\` — add/remove tags
-- \`links: { add: [{ target, relationship }], remove: [{ target, relationship }] }\` — add/remove links
-- When removing a wikilink-type link, \`[[brackets]]\` are also removed from content.
+- \`links: { add: [{ target (or href), relationship, metadata? }], remove: [{ target (or href), relationship? }], point: [{ words, target }] }\` — add/remove links (\`metadata\`: facts about the link itself); \`point\` says which note a body link's words mean
+- A removed link goes wherever it lives: a body link loses its \`[[brackets]]\`, a field link its value.
 - For batch: pass a \`notes\` array, each with an \`id\` field.
-- **Optimistic concurrency is required by default.** Pass \`if_updated_at\` with the note's \`updatedAt\` as you last read it — the update is rejected with a conflict error if the note has changed since. Re-read, reconcile, and retry. To skip the safety check (e.g. bulk migration), pass \`force: true\` instead; the update then runs unconditionally. \`force\` only waives the *requirement to supply* \`if_updated_at\` — if you pass both, the precondition you supplied still applies and a mismatch returns a conflict error. \`append\` / \`prepend\` only updates are exempt from the precondition (no-conflict-by-design). **Batch default (vault#554):** a top-level \`force\` and/or \`if_updated_at\` alongside a \`notes\` array applies as the DEFAULT for every item that doesn't set its own — e.g. \`{force: true, notes: [{id: "a", content: "..."}, {id: "b", content: "...", if_updated_at: "..."}]}\` forces item "a" but still enforces the precondition on item "b" (its own \`if_updated_at\` wins). Per-item values always take precedence over the top-level default.
+- **Optimistic concurrency is required by default.** Pass \`if_updated_at\` with the note's \`updatedAt\` as you last read it — the update is rejected with a conflict error if the note has changed since. Re-read, reconcile, and retry. To skip the safety check (e.g. bulk migration), pass \`force: true\` instead; the update then runs unconditionally. \`force\` only waives the *requirement to supply* \`if_updated_at\` — if you pass both, the precondition you supplied still applies and a mismatch returns a conflict error. \`append\` / \`prepend\` only updates are exempt from the precondition (no-conflict-by-design); an append or prepend that also changes links, metadata, tags, types or the path needs it like any other change. **Batch default (vault#554):** a top-level \`force\` and/or \`if_updated_at\` alongside a \`notes\` array applies as the DEFAULT for every item that doesn't set its own — e.g. \`{force: true, notes: [{id: "a", content: "..."}, {id: "b", content: "...", if_updated_at: "..."}]}\` forces item "a" but still enforces the precondition on item "b" (its own \`if_updated_at\` wins). Per-item values always take precedence over the top-level default.
 - **Idempotent upsert via \`if_missing: "create"\`** — when the note doesn't exist, create it from this same payload (content/path/tags/metadata become the create fields; OC precondition skipped — nothing to conflict with). Response carries \`created: true\`. Useful for nightly sync loops that don't know ahead of time whether the note exists. Default \`"fail"\` (current behavior — missing note errors). See vault#309.
 - \`include_content\` (default \`true\`) — set \`false\` to receive a lean index shape (\`id\`, \`path\`, \`createdAt\`, \`updatedAt\`, \`createdBy\`, \`createdVia\`, \`lastUpdatedBy\`, \`lastUpdatedVia\`, \`tags\`, \`metadata\`, \`byteSize\`, \`preview\`, \`displayTitle\`) instead of full content. Useful for agents making frequent small edits to large notes (e.g. via \`append\` or \`content_edit\`) where re-receiving the body is the dominant cost. \`validation_status\` is preserved on the lean shape when present. \`displayTitle\` is the note's first non-empty content line (heading markers stripped, ~120 chars max), \`null\` when content is empty — never stored, computed fresh from content already in hand.
 
@@ -425,6 +453,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           created_at: { type: "string", description: "New created_at timestamp" },
           if_updated_at: { type: "string", description: "Optimistic concurrency check: the note's `updatedAt` as you last read it. Rejects with a conflict error if the note has been modified since. Required unless `force: true` is set, the call is `append`/`prepend`-only, or a body-only edit carries `if_body_rev`." },
           if_body_rev: { type: "string", description: "Body-revision concurrency check (core #200): the `body_rev` returned by a `lines`/`find` read or a prior edit reply. Rejects with a `conflict` error if the body changed since — including machine writes (transcripts, triggers) that leave `updatedAt` untouched. Required for line-number edits (`{from, to, text}`); `force` and `if_updated_at` alone don't cover them." },
+          if_skills_rev: { type: "string", description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match." },
           force: { type: "boolean", description: "Waive the *requirement to supply* `if_updated_at` and run the update unconditionally. Use only for bulk migrations or scripted writes where concurrency is known-safe. Note: this does not override an `if_updated_at` you actually pass — if you supply both, the precondition still applies and a mismatch returns a conflict error." },
           if_missing: { type: "string", enum: ["fail", "create"], description: "What to do when the note (by `id`/path) doesn't exist. `\"fail\"` (default) — error, current behavior. `\"create\"` — create the note from this same payload (content/path/tags/metadata become the create fields; the response carries `created: true`). Skips the `if_updated_at` precondition on the create branch (nothing to conflict with). Idempotent for sync loops that don't know ahead of time whether the note exists. See vault#309." },
           state_transition: {
@@ -454,9 +483,12 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                   type: "object",
                   properties: {
                     target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                    relationship: { type: "string" },
+                    href: { type: "string", description: "A link out of the vault instead of `target`: a URI with a scheme (https://…, mailto:…, doi:…). Kept as written." },
+                    label: { type: "string", description: "With `href`: the link's text." },
+                    relationship: { type: "string", description: "A kebab-case verb phrase read from this note to the target (`mentors`, `part-of`); names already in use fit best. A relationship that is a field of this note (a reference field, or a field holding links) is refused (`link_is_field`) with the update that writes it in the field." },
+                    metadata: { type: "object", description: "Facts about the link itself (since, role). Re-adding an existing link merges these; null deletes a key." },
                   },
-                  required: ["target", "relationship"],
+                  required: ["relationship"],
                 },
               },
               remove: {
@@ -464,14 +496,26 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 items: {
                   type: "object",
                   properties: {
-                    target: { type: "string", description: "Target note ID, path, or (fallback) H1 title" },
-                    relationship: { type: "string" },
+                    target: { type: "string", description: "Target note ID, path, or (fallback) H1 title; or the words a waiting link was written with" },
+                    href: { type: "string", description: "A link out, by its URI" },
+                    relationship: { type: "string", description: "Only links of this relationship (any when left out)" },
                   },
-                  required: ["target", "relationship"],
                 },
               },
+              point: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    words: { type: "string", description: "The words of a [[link]] in the body" },
+                    target: { type: "string", description: "The note they mean (ID, path or title)" },
+                  },
+                  required: ["words", "target"],
+                },
+                description: "Say which note a body link's words mean: `[[Ada]]` becomes `[[People/Ada|Ada]]`, so the text reads the same. For words that name two notes (an `ambiguous_link`), or the wrong one. Words not in the body, or a target that isn't one note, come back as a `link_not_pointed` warning.",
+              },
             },
-            description: "Links to add/remove. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop.",
+            description: "Links to add/remove. A link lives where it was written: in the body as [[words]], in a field, or in the note's own list (`add`). `remove` takes it out wherever it lives: a body link loses its brackets (the words stay), a field link its value, a listed link its entry. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop. `add[].target` resolves with the SAME semantics as a [[wikilink]] (vault#555) — ID, then exact path, then basename, then (only on a clean miss, and only when exactly one note matches) an H1-title fallback — and lazily backfills (queued) when the target arrives later; the response carries an `unresolved_link` warning naming the target in the meantime, never a silent drop.",
           },
           include_content: {
             type: "boolean",
@@ -479,7 +523,12 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           },
           include_links: {
             type: "boolean",
-            description: "Echo the note's hydrated inbound + outbound links on the response (vault feedback #8). Links are *also* echoed automatically whenever the update itself mutated links (`links.add`/`links.remove`), so you rarely need to set this — its purpose is to fetch the current link set on an update that didn't touch links. Default: `false` (and absent from the response unless mutated or requested). Mirrors `query-notes`'s `include_links`. This top-level flag applies to the single-note form only; for a batch, set `include_links` on each note object in `notes` (a top-level `include_links` is ignored when `notes` is present).",
+            description: "Echo the note's links on the response, grouped each way as `query-notes {include_links: true}` gives them (vault feedback #8). Links are *also* echoed automatically whenever the update itself mutated links (`links.add`/`links.remove`/`links.point`), so you rarely need to set this — its purpose is to fetch the current link set on an update that didn't touch links. Default: `false` (and absent from the response unless mutated or requested). Mirrors `query-notes`'s `include_links`. This top-level flag applies to the single-note form only; for a batch, set `include_links` on each note object in `notes` (a top-level `include_links` is ignored when `notes` is present).",
+          },
+          replace_fields: {
+            type: "array",
+            items: { type: "string" },
+            description: "Top-level field names to replace whole instead of deep-merging under RFC 7386 JSON Merge Patch",
           },
           // Batch
           notes: {
@@ -502,6 +551,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 path: { type: "string" },
                 extension: { type: "string", description: "Change the note's file extension (vault#328). See top-level docs." },
                 metadata: { type: "object" },
+                replace_fields: { type: "array", items: { type: "string" } },
                 created_at: { type: "string" },
                 if_updated_at: { type: "string", description: "Optimistic concurrency check for this item; rejects with a conflict error if the note has been modified since. Required unless `force: true` is set on this item, the item is `append`/`prepend`-only, or a body-only edit carries `if_body_rev`." },
                 if_body_rev: { type: "string", description: "Body-revision concurrency check for this item (`body_rev` from a `lines`/`find` read or edit reply). Required for line-number edits." },
@@ -519,7 +569,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 },
                 tags: { type: "object" },
                 links: { type: "object" },
-                include_links: { type: "boolean", description: "Per-item: echo hydrated links on this item's response (vault feedback #8). Also implied when this item mutates links." },
+                include_links: { type: "boolean", description: "Per-item: echo this item's links, grouped as query-notes' `include_links: true` gives them (vault feedback #8). Also implied when this item mutates links." },
               },
               required: ["id"],
             },
@@ -546,6 +596,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           id: { type: "string", description: "Note ID, path, or (fallback, only when id/path both miss and exactly one note matches) its H1 title" },
           ids: { type: "array", items: { type: "string" }, description: "Several notes (IDs or paths), instead of `id`; up to 500" },
           erase_history: { type: "boolean", description: "Also erase every saved version, so the vault can't restore the note (default false; a git mirror or backup keeps its own copy). Needs admin scope. Takes only an exact id or path." },
+          if_skills_rev: { type: "string", description: "Skills revision precondition (from GET /api/skills). Rejects with a `skills_changed` conflict when the vault's skills revision does not match." },
         },
       },
       condition: "core",
@@ -559,6 +610,8 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
         properties: {
           tag: { type: "string", description: "Get details for a single tag" },
           include_schema: { type: "boolean", description: "Include full tag record (description, fields, relationships, parent_names, timestamps) for each tag (default: false)" },
+          builtin: { type: "boolean", description: "List builder built-in types" },
+          hidden: { type: "boolean", description: "List user hidden types" },
         },
       },
       condition: "core",
@@ -592,7 +645,8 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
                 indexed: { type: "boolean", description: "When true, a generated column + index are maintained on notes.metadata.<field>, making it queryable via metadata operator objects and order_by. Global: all tags declaring the field must agree on both type and indexed. Only string/integer/boolean/reference/date are indexable. Indexed ⇒ a type-mismatched write is HARD-REJECTED (schema_validation), not just warned — vault#553." },
                 strict: { type: "boolean", description: "vault#299. Default false (advisory). When true, ALL of this field's declared constraints (type + enum + required + cardinality) are ENFORCED — a violating write is rejected with a schema_validation error, not just warned. All-or-nothing per field; free-form fields on a strict tag simply leave strict off. Note: `indexed: true` fields enforce their TYPE constraint regardless of this flag (vault#553)." },
                 required: { type: "boolean", description: "vault#299. The field must be present + non-null on a note with this tag. Advisory unless `strict: true`." },
-                target_tags: { type: "array", items: { type: "string" }, description: "`reference` fields only. Opt-in target-type check: the referenced note must carry one of these tags (or a subtype via parent_names). Mismatch → `target_tag_mismatch` warning (advisory) or schema_validation rejection when `strict: true`. A value that does not resolve to a note yet → advisory `unresolved_reference` only (never rejected; the queued forward-ref still backfills)." },
+                target_types: { type: "array", items: { type: "string" }, description: "`reference` fields only. Opt-in target-type check: the referenced note must be of one of these types (or a subtype via parent_names). Mismatch → `target_tag_mismatch` warning (advisory) or schema_validation rejection when `strict: true`. A value that does not resolve to a note yet → advisory `unresolved_reference` only (never rejected; the queued forward-ref still backfills). `target_tags` is its old name, still taken." },
+                target_tags: { type: "array", items: { type: "string" }, description: "Old name of `target_types`, still taken." },
                 cardinality: { type: "string", enum: ["one", "many"], description: "vault#299. 'one' (scalar, default) or 'many' (array). Advisory unless `strict: true`." },
               },
               required: ["type"],
@@ -607,6 +661,14 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             type: "array",
             items: { type: "string" },
             description: "Tag names this tag is a child of, for the query-time hierarchy. Replaces any prior parent list. Pass [] (empty array) or null to clear. E.g., parent_names: [\"manual\", \"note\"] makes this tag a descendant of both.",
+          },
+          hidden: {
+            type: "boolean",
+            description: "Hide this user type from connect briefs, default list-types, and unnamed queries",
+          },
+          replace_fields: {
+            type: "boolean",
+            description: "Replace the type's entire field map instead of merging",
           },
         },
         required: ["tag"],
@@ -674,6 +736,8 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
         properties: {
           sources: { type: "array", items: { type: "string" }, description: "Tag names to merge away into target." },
           target: { type: "string", description: "The tag that survives; sources are retagged onto it and dropped." },
+          kind: { type: "string", enum: ["tag", "type", "relationship"], description: "\"relationship\" (T-655 D8): merge link relationships instead. Each source's direct links move to target; a link that meets its twin under target becomes one when their metadata agrees, and is left as it is (listed in `skipped`) when it disagrees. Links written in a body or a field stay (`left_in_text`): rename the field." },
+          reverse: { type: "boolean", description: "With kind \"relationship\": each source is target read the other way (mentored-by into mentors), so A -source-> B becomes B -target-> A." },
         },
         required: ["sources", "target"],
       },
@@ -695,23 +759,55 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       condition: "core",
     },
     {
-      name: "vault-info",
-      // `read` so vault:read callers can fetch stats. The
-      // description-update branch performs an inner ADMIN-check (see
-      // overrideVaultInfo in src/mcp-tools.ts) — do not promote this to
-      // `admin` or read-only callers lose the stats projection. Was an
-      // inner write-check pre-this-PR; writing the vault's own
-      // description/config is curation, not content, so it moved to the
-      // same admin tier as the other structure-curation tools (update-tag
-      // et al) — see the `generateMcpTools` doc comment above.
+      name: "check-applet",
       requiredVerb: "read",
-      description: "Get a comprehensive vault projection: name, description, `coordinates` (this vault's own REST/MCP URL templates — `{name, base_url, rest_api, mcp}`, always present), tags-with-schemas (own + effective parents/fields per #270 inheritance), indexed metadata fields catalog, query hints, `map` (front-door structural orientation, always present — see below), and (when docs are enabled) a `getting_started` docs URL (`https://parachute.computer/docs/`). Pass `include_stats: true` to add note/tag/link counts and the monthly distribution as a `stats` field. Pass `description` to update the vault description (changes how AI agents behave in future sessions) — requires the `vault:admin` scope for this vault even though the tool itself is read-gated (vault#555 originally required `vault:write` here; a later PR tightened it to `vault:admin` since a description edit is curation, not content — a `vault:read`-or-`vault:write`-only caller passing `description` gets a `Forbidden` rejection, not a silent no-op). Call this anytime mid-session to refresh schema context. NOTE (vault#555): the stats `tagCount` counts only tags at least one note currently carries (`COUNT(DISTINCT tag_name)` over note-tag memberships) — `list-tags`'s row count can run higher because it also lists zero-membership tags (an identity row from a declared schema or a since-untagged tag). Neither is wrong; they answer different questions. `map` — `{ total_notes, tags: [{name, count}], path_buckets: [{name, count}], unfiled_notes }` — is a compact, counts-only structural rollup (no content) meant to orient a fresh reader in this ONE call, no `include_stats` needed: every tag currently in use with its membership count, and every top-level path segment (the text before the first `/`) with how many notes live under it, plus how many notes carry no path at all. For a tag-scoped token, `map.tags`/`map.path_buckets`/`map.total_notes`/`map.unfiled_notes` cover only notes reachable through an in-scope tag — same confidentiality posture as the `tags`/`indexed_fields` catalogs above.",
+      description:
+        "Check an applet (a `parachute/applet` record) the way the Parachute app will run it, without writing anything (T-721). Call it before writing an applet, with the code you mean to write, or after, with the record's `id`. Pass `{id}` (a record's id or path: the record as it is, with the records beside it in its folder, which its `import … from \"./name\"` loads) or `{body, extension?, fields?, path?, types?, tags?}` (a dry run: `fields` is the manifest; left out, only the code is checked; `extension` defaults to the one a create would infer, else tsx). It compiles TSX/JSX with the app's compiler (sucrase) and reads what the app's frame reads. Returns `{ok, errors, warnings, imports, bytes}`; `ok` is true when `errors` is empty. Errors keep the app from running it: the manifest's problems (contract, slug, name, access), a syntax error (with its line and column), no default export, an import no applet has (an applet may import react, react-dom, react-dom/client, react/jsx-runtime, parachute, yaml, its own files and component:<id>), a name `\"parachute\"` hasn't got (`Modal`, `Spinner`: its parts are Page, List, Card, Button, Field, Write, Drawer and the rest of the parts catalogue), and TSX/JSX too large to check (past 400,000 characters, or 1,000,000 with its own files: not compiled, so not known to fail; a write gives it as advice). Warnings are what runs but not right: advice on the manifest and `queryRecords`, a top-level name that shadows an import, CSS an older phone's WebView can't read (`:has(`, `color-mix(`, `light-dark(`), and code past 200,000 characters. A create-record or update-record of an applet carries the same findings in its `applet_manifest` warning. The same check is `POST /api/applets/check`.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "A record's id or path: check it as it is in the vault, with its own files. Not with `body`." },
+          body: { type: "string", description: "The applet's code, to check before writing it" },
+          extension: { type: "string", enum: ["tsx", "jsx", "html"], description: "Its code's kind (default: inferred from `path` or the body, else tsx)" },
+          fields: { type: "object", description: "The manifest, as create-record's `fields`: contract, slug, name, access… Left out, only the code is checked." },
+          path: { type: "string", description: "Where it would be written (a path ending .tsx/.jsx/.html sets the extension)" },
+          types: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "Its types (parachute/applet is assumed)" },
+          tags: { oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "Its tags" },
+        },
+      },
+      condition: "core",
+    },
+    {
+      name: "vault-info",
+      // Strictly read-only at every level (T-573). Setting or clearing the
+      // vault's description lives on the admin-only `update-vault` tool.
+      requiredVerb: "read",
+      description: "Get a comprehensive read-only vault projection: name, description, `coordinates` (this vault's own REST/MCP URL templates — `{name, base_url, rest_api, mcp}`, always present), tags-with-schemas (own + effective parents/fields per #270 inheritance), indexed metadata fields catalog, query hints, `map` (front-door structural orientation, always present — see below), and (when docs are enabled) a `getting_started` docs URL (`https://parachute.computer/docs/`). Pass `include_stats: true` to add note/tag/link counts and the monthly distribution as a `stats` field. Call this anytime mid-session to refresh schema context. Changing the vault description is done through the admin-only `update-vault` tool or the Parachute app. NOTE (vault#555): the stats `tagCount` counts only tags at least one note currently carries (`COUNT(DISTINCT tag_name)` over note-tag memberships) — `list-tags`'s row count can run higher because it also lists zero-membership tags (an identity row from a declared schema or a since-untagged tag). Neither is wrong; they answer different questions. `map` — `{ total_notes, tags: [{name, count}], path_buckets: [{name, count}], unfiled_notes }` — is a compact, counts-only structural rollup (no content) meant to orient a fresh reader in this ONE call, no `include_stats` needed: every tag currently in use with its membership count, and every top-level path segment (the text before the first `/`) with how many notes live under it, plus how many notes carry no path at all. For a tag-scoped token, `map.tags`/`map.path_buckets`/`map.total_notes`/`map.unfiled_notes` cover only notes reachable through an in-scope tag — same confidentiality posture as the `tags`/`indexed_fields` catalogs above.",
       inputSchema: {
         type: "object",
         properties: {
           include_stats: { type: "boolean", description: "Include note count, tag count, attachment/link counts, and the monthly note distribution (default: false)" },
-          description: { type: "string", description: "If provided, updates the vault description" },
         },
+      },
+      // execute is overridden in mcp-tools.ts where vault config is available
+      condition: "core",
+    },
+    {
+      name: "update-vault",
+      // `admin` — vault description is handed to every AI connection on
+      // initialize, so updating or clearing it is vault-wide admin curation
+      // (unscoped, non-member admin only; T-573).
+      requiredVerb: "admin",
+      description: "Set or clear the vault description (`description: string | null`). The vault description is handed to every AI connection in its initialize instructions, so updating it requires unscoped `vault:admin` access (never read, write, tag-scoped keys, or shared-vault members). Pass a string to set the description, or `null` to clear it. Returns `{ name, description }`.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          description: {
+            oneOf: [{ type: "string" }, { type: "null" }],
+            description: "The new vault description, or null to clear it",
+          },
+        },
+        required: ["description"],
       },
       // execute is overridden in mcp-tools.ts where vault config is available
       condition: "core",
@@ -731,6 +827,19 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
             description: "Execute the prune. Default false (dry-run — report what would be dropped without changing anything).",
           },
         },
+      },
+      condition: "core",
+    },
+    {
+      name: "promote-tag",
+      requiredVerb: "admin",
+      description: "Promote a plain tag to a type, moving its memberships from note_tags to record_types in one transaction. Reached via manage-types {action: 'promote', name}.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tag: { type: "string", description: "Tag name to promote to a type" },
+        },
+        required: ["tag"],
       },
       condition: "core",
     },
@@ -785,7 +894,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       name: "request-attachment-upload",
       requiredVerb: "write",
       description:
-        "Mint a short-lived, single-use upload URL for a note attachment. Bytes never pass through this tool — you get back a URL (+ a ready-to-run `curl_example`) your runtime's shell spends directly; no MCP session credential is needed to spend it. If your runtime can't reach this host (a code sandbox, as in claude.ai), use add-attachment instead. Provide the target `note` (id or path), the `filename`, and its exact `size_bytes` — declared here and enforced at spend (a mismatch, or exceeding the 100 MiB REST upload cap, fails the mint or the upload). `mime_type` is inferred from the filename's extension when omitted. Pass `transcribe: true` for an audio file to enqueue it exactly like the REST attach flow does; `segment_index` additionally splits one recording across several attachments on the same note (voice W2 — see that field's description). The ticket's `expires_at` scales with declared size (10 minutes base + 10s per MiB, capped at 30 minutes) and can be spent exactly once — a failed curl means re-minting, not retrying the same URL.",
+        "Mint a short-lived, single-use upload URL for a note attachment. Bytes never pass through this tool — you get back a URL (+ a ready-to-run `curl_example`) your runtime's shell spends directly; no MCP session credential is needed to spend it. If your runtime can't reach this host (a code sandbox, as in claude.ai), use add-attachment instead. Provide the target `note` (id or path) and the `filename`; `size_bytes` is optional — when you declare it, it is the cap the upload is held to (a larger upload, or a declared size over the 100 MiB REST upload cap, fails the mint or the upload); when you leave it out, the upload is held to the 100 MiB cap and the attachment records the size that arrived. `mime_type` is inferred from the filename's extension when omitted. Pass `transcribe: true` for an audio file to enqueue it exactly like the REST attach flow does; `segment_index` additionally splits one recording across several attachments on the same note (voice W2 — see that field's description). The ticket's `expires_at` scales with declared size (10 minutes base + 10s per MiB, capped at 30 minutes; with no declared size, as for 100 MiB) and can be spent exactly once — a failed curl means re-minting, not retrying the same URL.",
       inputSchema: {
         type: "object",
         properties: {
@@ -793,16 +902,23 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           filename: { type: "string", description: "Original filename — sanitized for a blocked extension (active-content types: .html/.svg/.xml/.js/.css/…) and used to infer the MIME type when `mime_type` is omitted." },
           size_bytes: {
             type: "number",
-            description: `Declared upload size in bytes. Must be > 0 and <= ${MAX_TICKET_UPLOAD_BYTES} (100 MiB — the same ceiling REST's own /storage/upload enforces). The spend endpoint rejects (413) any upload that exceeds this declared size.`,
+            description: `Optional declared upload size in bytes. When given, must be > 0 and <= ${MAX_TICKET_UPLOAD_BYTES} (100 MiB — the same ceiling REST's own /storage/upload enforces), and the spend endpoint rejects (413) any upload that exceeds it. When omitted, the spend endpoint holds the upload to that 100 MiB ceiling.`,
           },
           mime_type: { type: "string", description: "MIME type to store on the attachment row. Inferred from `filename`'s extension when omitted (`application/octet-stream` for an uncurated extension)." },
           transcribe: { type: "boolean", description: "Opt into transcription for an audio attachment — mirrors the REST `POST /notes/:id/attachments` `transcribe` flag." },
+          transcription: {
+            type: "object",
+            description: "Optional transcription hints (e.g. `{ diarize: true | false | \"auto\" }`).",
+            properties: {
+              diarize: { oneOf: [{ type: "boolean" }, { const: "auto" }] },
+            },
+          },
           segment_index: {
             type: "number",
             description: "Only meaningful alongside `transcribe: true`. An integer >= 0 that marks this attachment as one part of a multi-part recording linked to the same note — each part resolves into its own `_Transcript pending (part N)._` marker (N = segment_index + 1) instead of overwriting a shared bare marker. A malformed value (non-integer, negative, non-number) is silently ignored, falling back to the un-segmented bare marker.",
           },
         },
-        required: ["note", "filename", "size_bytes"],
+        required: ["note", "filename"],
       },
       condition: "attachment-tickets",
     },
@@ -830,6 +946,13 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           record: { type: "string", description: "The record's id or path" },
           file: FILE_INPUT,
           transcribe: { type: "boolean", description: "Transcribe an audio file, as attachment-url's upload does" },
+          transcription: {
+            type: "object",
+            description: "Optional transcription hints (e.g. `{ diarize: true | false | \"auto\" }`).",
+            properties: {
+              diarize: { oneOf: [{ type: "boolean" }, { const: "auto" }] },
+            },
+          },
         },
         required: ["record", "file"],
       },
@@ -839,7 +962,7 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
       name: "read-attachment",
       requiredVerb: "read",
       description:
-        "Read an attachment's content directly into this conversation (the model lane — bytes DO pass through this tool, unlike request-attachment-upload/download). Behavior depends on mime type: text/* (+ json/ndjson/yaml — csv/markdown are already text/*) returns a byte-windowed `content` slice using the exact query-notes content_offset/content_length/content_next_offset pagination contract (default 65536 bytes / 64 KiB, max 262144 / 256 KiB per call — loop, feeding content_next_offset back as content_offset, for more). image/* returns a real image you can see, capped at 4 MiB raw (over-cap refuses with a pointer to request-attachment-download; content_offset/content_length don't apply to images). audio/video never send bytes — you get back a transcript pointer (transcribe_status, note_id, and a transcript_note when one exists) instead of the audio itself. PDF and other binary formats aren't directly readable here — mint a download ticket with request-attachment-download and process the file with your own runtime.",
+        "Read an attachment's content directly into this conversation (the model lane — bytes DO pass through this tool, unlike request-attachment-upload/download). Behavior depends on mime type: text/* (+ json/ndjson/yaml — csv/markdown are already text/*) returns a byte-windowed `content` slice using the exact query-notes content_offset/content_length/content_next_offset pagination contract (default 65536 bytes / 64 KiB, max 262144 / 256 KiB per call — loop, feeding content_next_offset back as content_offset, for more). image/* returns a real image you can see, capped at 4 MiB raw (over-cap refuses with a pointer to request-attachment-download; content_offset/content_length don't apply to images). audio/video never send bytes: once transcribed (transcribe_status: done) you get the transcript as `content`, byte-windowed with the same content_offset/content_length contract as text, plus note_id and a transcript_note when one exists; while it is pending or failed you get transcribe_status (and transcribe_error) with `content: null`. PDF and other binary formats aren't directly readable here — mint a download ticket with request-attachment-download and process the file with your own runtime.",
       inputSchema: {
         type: "object",
         properties: {
@@ -849,11 +972,11 @@ Write-attribution (vault#298): every result carries \`createdBy\`/\`createdVia\`
           },
           content_offset: {
             type: "number",
-            description: "Text attachments only. Byte offset to start reading from (UTF-8 bytes). Defaults to 0.",
+            description: "Text attachments and audio/video transcripts. Byte offset to start reading from (UTF-8 bytes). Defaults to 0.",
           },
           content_length: {
             type: "number",
-            description: "Text attachments only. Byte budget for this call. Defaults to 65536 (64 KiB); max 262144 (256 KiB).",
+            description: "Text attachments and audio/video transcripts. Byte budget for this call. Defaults to 65536 (64 KiB); max 262144 (256 KiB).",
           },
         },
         required: ["attachment_id"],

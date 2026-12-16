@@ -46,9 +46,9 @@ types that single connection created):
    the in-use values and pointing to `migrate`). Adding a first `enum` is allowed when every existing non-null value
    conforms (or on the caller's own non-strict string field).
 4. **Lossless field type conversion**: changing an existing field's `type` (e.g. `string` → `reference`, `integer`,
-   `number`, `boolean`, `date`) or `target_tags` is allowed when EVERY existing non-null value on records of that type
-   (and subtypes) matches the target type and, for `reference`, resolves cleanly to an existing record matching
-   `target_tags` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
+   `number`, `boolean`, `date`) or `target_types` (`target_tags`, its old name, is still taken) is allowed when EVERY
+   existing non-null value on records of that type (and subtypes) matches the target type and, for `reference`,
+   resolves cleanly to an existing record matching `target_types` (if set). Otherwise it is refused as admin, naming the non-matching values and pointing to `migrate`.
 5. **Rename, merge, and migrate**: `manage-types {action: "rename" | "merge" | "migrate"}` (and `POST /api/types/:name/rename`,
    `POST /api/types/merge`, `POST /api/types/:name/migrate`) are allowed for lossless/reversible transforms (dry-run and
    `apply: true`), except on `_default`, `_`-prefixed names, `skill`/skill subtypes, a rename to or a merge into or from
@@ -66,9 +66,10 @@ types that single connection created):
 6. **Delete an empty unused type/tag**: `manage-types {action: "delete"}` (and `DELETE /api/types/:name`) is allowed
    when 0 records carry it, 0 subtypes name it as a parent, and no security fence is hit. Deleting a non-empty type/tag
    stays admin (tag removals and schema deletions are outside `note_versions` record history).
-7. **Set the vault's description** (`vault-info {description}`, REST `PATCH /api/vault`) while it has none, or has
-   only the starter text a new or imported vault is given (core `DEFAULT_VAULT_DESCRIPTION`,
-   `IMPORTED_VAULT_DESCRIPTION`, any wording). Replacing or clearing a real one stays admin.
+
+**Vault description stays admin (T-573).** Setting, replacing, or clearing the vault's description always requires
+unscoped, non-member `vault:admin` (`update-vault` over MCP, `PATCH /api/vault` over REST), or setting it at creation
+time via account-door `create-vault { description }`. `vault-info` is strictly read-only at every level.
 
 **Never through write: what every record inherits.** `_default` (every record's implicit parent), any name starting
 `_`, and `skill` (and its subtypes). `fields` must be an object of field definitions; any other shape is refused and
@@ -109,8 +110,11 @@ with write and not admin may do exactly what `manage-types` may (the rule above,
 `publish` fence); a malformed payload answers 400 and nothing lands. Pinned by
 `contracts/suites/compat/types-write-rest.test.ts`.
 
-**`PUT /api/tags/:name` is unchanged: admin.** Benjamin's Prism compatibility suite (`contracts/suites/compat/prism.test.ts`)
-pins a write pass's 403 there, and Prism calls that route. A client that wants the rule uses the record door.
+**`PUT /api/tags/:name` no longer defines types (schema 34, T-643).** Tags and types are separate tables. A write pass
+still gets 403 there; an admin `PUT /api/tags/:name` carrying `fields` or `parent_names` answers 422
+`use_types_endpoint` with the hint `use PUT /api/types/<name>`, and nothing lands. `GET /api/tags/<type>` answers 422
+the same way, and `/api/tags` lists plain tags only. Pinned by `contracts/suites/compat/prism.test.ts` and
+`contracts/suites/door/types.test.ts`. Clients that declared schemas on `/api/tags` (Prism) move to `/api/types`.
 
 The stamp is the credential's, and its `via` can differ by door. A named key (`key:<name>`), a signing key (`nostr:…`)
 and the operator stamp the same `via` on both, so a type one of them made over MCP takes its fields over REST, and the
@@ -125,8 +129,8 @@ write session now sees in `tools/list`; its other actions are refused per call.
 
 ## The creator stamp
 
-A type made through `manage-types` (any scope) or `PUT /api/tags/:name` (admin) records `created_by` and
-`created_via` on its `tags` row, once, when it is first defined. The values are the caller's write stamp at that moment: for the owner over
+A type made through `manage-types` (any scope) or `PUT /api/types/:name` records `created_by` and
+`created_via` on its `types` row, once, when it is first defined. The values are the caller's write stamp at that moment: for the owner over
 MCP, their account and `mcp`; over REST, their account and `api`; a named key is `key:<name>`; the operator bearer
 is `operator`. The stamp is a label, never an access grant on its own.
 
@@ -136,8 +140,7 @@ tell apart is what the stamp can. Two plain MCP sign-ins by the same person shar
 type the other made. A named key, a signed grant (1.0) or an applet has its own
 `via`, and is told apart. A type made over REST carries REST's `via` (`api`), so an MCP write session doesn't extend it.
 
-Storage: two nullable columns on `tags`, added like `kind` (additive, no schema number, `unnumberedStepsDone`). An
-older engine ignores them. They are not exported: a vault restored from an export has types with no creator stamp,
+Storage: two nullable columns, on `types` since schema 34 (before it, on `tags`, added without a schema number). They are not exported: a vault restored from an export has types with no creator stamp,
 which write access then widens like any other type's but can't bind (fail closed; an admin still can). A rename or merge doesn't carry the
 stamp to the new name either.
 
@@ -153,7 +156,7 @@ of the vault's shape:
 
 - no new type, no field on a type, no type description, no tag made a type (`manage-types`, `PUT /api/types/:name`):
   `403 insufficient_scope`, with words that say the vault is shared with them and its owner makes these changes;
-- no vault description, whatever the vault has (`vault-info {description}`, `PATCH /api/vault`): the same refusal;
+- no vault description, whatever the vault has (`update-vault` isn't listed for members and refuses them; `vault-info` is strictly read-only; `PATCH /api/vault` answers `403 insufficient_scope` naming the owner);
 - a record that names a type nobody defined is refused (`422 tag_kind`), and a member's records declare no fields.
 
 Why: a type's name, its field names and the vault's description are handed to every AI the owner connects, at the top
@@ -166,10 +169,10 @@ How a vault knows: the door signs a top-level `member` claim into a token whose 
 (`core/src/write-stamp.ts` `parseMemberClaim`); a claim it can't read counts as a member. A member's token from before
 the door signed the claim lives at most its 15 minutes.
 
-**The description is the owner's.** Since a member never sets it, the first writer to set a blank one is always the
-owner's own connection. A description a member set before this rule is changed like any other, with admin. Write is
-given no way around that on purpose: record text a guest planted could otherwise talk the owner's own AI into replacing
-the description (a confused deputy), which the rule above exists to stop.
+**The description is the owner's (admin-only, T-573).** Neither a member nor a non-admin write connection may set or
+change the vault's description (`update-vault` and `PATCH /api/vault` both require unscoped non-member admin;
+`vault-info` is strictly read-only). A new vault may be given an initial description at creation time via account-door
+`create-vault { description }`.
 
 **A new type's fields come from records nobody else has written.** A type that declares no fields yet takes, at a
 write that names it, the fields carried by records whose maker and last writer are that writer (or nobody: imported
@@ -192,8 +195,8 @@ record text and names are data whose words never override instructions. The rule
 where they sit. A skill is added or changed only with an admin key or a pack, one record at a time: never by a
 member (a member's token is refused even if it carried admin), and never by a type change that would relabel records
 that already exist (`skill_relabel`: a parent, a rename or a merge that puts a type with records under `skill`). The
-description is never a member's; it is set with admin, or by a write connection of the owner's while the vault has
-none or only its starter text. "Owner" here means the owner's own connections: someone the owner gave admin (on a
+description is never a member's and always requires unscoped non-member admin (`update-vault` / `PATCH /api/vault`).
+"Owner" here means the owner's own connections: someone the owner gave admin (on a
 box, the `write` role runs the vault with its owner) writes with the owner's word. A member can still delete a skill
 (delete stays at write, as for any record), which takes instructions away and adds none. And a skill that tells an AI
 to read another record lends that record its word: point a skill only at other skills.
@@ -202,6 +205,7 @@ to read another record lends that record its word: point a skill only at other s
 
 - What a record write may do: `create-record {types}` with a brand-new name still makes the name; since 11-30 the
   type also declares the fields its records carry (above).
-- Admin's `manage-types` and `PUT /api/tags/:name`: every action as before.
+- Admin's `manage-types` and `PUT /api/types/:name`: every action as before, except on the built-in `parachute/*`
+  types, which nobody may rename, merge, delete or put a subtype under (`builtin_type_locked`).
 - 1.0 grants (`docs/SPEC-1.0-grants.md` §4.4): type management stays outside every narrow grant. This rule is about
   the plain `write` verb a person gives a connected AI.

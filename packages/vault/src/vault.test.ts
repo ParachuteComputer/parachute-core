@@ -11,14 +11,31 @@ import { BunStore } from "./vault-store.ts";
 import { generateMcpTools } from "../core/src/mcp.ts";
 import { getLinksHydrated } from "../core/src/links.ts";
 import { buildVaultProjection, ROLE_LINE } from "../core/src/vault-projection.ts";
-import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES } from "./routes.ts";
+import { handleNotes, handleTags, handleFindPath, handleVault, handleUnresolvedWikilinks, MAX_JSON_BODY_BYTES, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import { expandTokenTagScope } from "./tag-scope.ts";
+import { removeAssetFile } from "./asset-paths.ts";
 import type { TagScopeCtx } from "./routes.ts";
 import { extractApiKey } from "./auth.ts";
 import { startTranscriptionWorker } from "./transcription-worker.ts";
-import { setTranscriptionWorker } from "./transcription-registry.ts";
+import {
+  getTranscriptionWorker,
+  getTranscriptionWorkerProvider,
+  setTranscriptionReadiness,
+  setTranscriptionReprobe,
+  setTranscriptionWorker,
+} from "./transcription-registry.ts";
+import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import { clearScribeUrlCache } from "./scribe-discovery.ts";
 import type { Store } from "../core/src/types.ts";
+
+
+/** T-655 D11: flatten a record's grouped `links` ({out, in} of groups) to edges. */
+function linkEdges(links: any, recordId: string): { sourceId: string; targetId: string; relationship: string }[] {
+  const edges: { sourceId: string; targetId: string; relationship: string }[] = [];
+  for (const g of links?.out ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: recordId, targetId: i.id, relationship: g.relationship });
+  for (const g of links?.in ?? []) for (const i of g.items) if (i.id) edges.push({ sourceId: i.id, targetId: recordId, relationship: g.relationship });
+  return edges;
+}
 
 let db: Database;
 let store: BunStore;
@@ -146,7 +163,7 @@ const edgeScopedPins: { name: string; shape?: string; run: (f: EdgeFixture) => P
     f.store.db.prepare("DELETE FROM links WHERE source_id = ?").run("work-src");
     await f.store.createLink("work-src", f.hidden.id, "wikilink");
     const stale = await f.query({ id: "work-src", include_broken_links: true, include_link_count: true, include_links: true });
-    f.leak(stale); expect(stale.broken_links).toEqual([]); expect(stale.linkCount).toBe(0); expect(stale.links).toEqual([]);
+    f.leak(stale); expect(stale.broken_links).toEqual([]); expect(stale.linkCount).toBe(0); expect(stale.links).toEqual({ out: [], in: [] });
   } },
   { name: "has_broken_links true includes hidden target", run: async (f) => {
     const r = await f.query({ has_broken_links: true }); f.leak(r); expect(r.map((n: any) => n.id)).toContain("work-src");
@@ -156,12 +173,12 @@ const edgeScopedPins: { name: string; shape?: string; run: (f: EdgeFixture) => P
   } },
   { name: "structured hidden edge suppressed without naming it broken", shape: "structured", run: async (f) => {
     const r = await f.query({ id: "work-src", include_link_count: true, include_broken_links: true, include_links: true }); f.leak(r);
-    expect(r.broken_links).toEqual([]); expect(r.links).toEqual([]); expect(r.linkCount).toBe(0);
+    expect(r.broken_links).toEqual([]); expect(r.links).toEqual({ out: [], in: [] }); expect(r.linkCount).toBe(0);
     expect(await f.query({ has_links: true })).toEqual([]);
     expect((await f.query({ has_links: false })).map((n: any) => n.id)).toContain("work-src");
   } },
   { name: "confirming include_links and near stay walled", run: async (f) => {
-    const r = await f.query({ id: "work-src", include_links: true }); f.leak(r); expect(r.links).toEqual([]);
+    const r = await f.query({ id: "work-src", include_links: true }); f.leak(r); expect(r.links).toEqual({ out: [], in: [] });
     const near = await f.query({ near: { note_id: "work-src", depth: 1 } }); f.leak(near);
     if (f.door === "MCP") { const path = await f.find("p1/Dup"); f.leak(path); expect(path).toBeNull(); }
   } },
@@ -627,7 +644,7 @@ describe("deeper link queries", async () => {
 describe("MCP tools", async () => {
   test("generates the consolidated tool set", () => {
     const tools = generateMcpTools(store);
-    expect(tools.length).toBe(14);
+    expect(tools.length).toBe(17);
 
     const names = tools.map((t) => t.name);
     expect(names).toContain("query-notes");
@@ -636,9 +653,12 @@ describe("MCP tools", async () => {
     expect(names).toContain("delete-note");
     expect(names).toContain("list-tags");
     expect(names).toContain("update-tag");
+    // promote-tag (schema 34, T-643) — turns a plain tag into a type in one step.
+    expect(names).toContain("promote-tag");
     expect(names).toContain("delete-tag");
     expect(names).toContain("find-path");
     expect(names).toContain("vault-info");
+    expect(names).toContain("update-vault");
     // prune-schema (admin) — drops orphaned indexed-field columns.
     expect(names).toContain("prune-schema");
     // rename-tag / merge-tags (vault#552) — MCP parity with the pre-existing
@@ -2177,9 +2197,9 @@ describe("scoped MCP wrapper", async () => {
     const query = tools.find((t) => t.name === "query-notes")!;
     const result = await query.execute({ id: work.id, include_links: true }) as any;
 
-    const links = (result.links ?? []) as any[];
+    const links = linkEdges(result.links, work.id);
     expect(links.length).toBe(1);
-    expect(JSON.stringify(links)).toContain(secret.id);
+    expect(JSON.stringify(result.links)).toContain(secret.id);
 
     closeAllStores();
   });
@@ -2473,6 +2493,13 @@ function mkReq(method: string, path: string, body?: unknown): Request {
     init.headers = { "Content-Type": "application/json" };
   }
   return new Request(`${BASE}${path}`, init);
+}
+
+// Schema 34 (T-643): a request in the types space, as records-rest.ts marks one built for `/api/types…`.
+function mkTypesReq(method: string, path: string, body?: unknown): Request {
+  const req = mkReq(method, path, body);
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
 }
 
 describe("HTTP /notes", async () => {
@@ -3298,24 +3325,156 @@ describe("HTTP /notes", async () => {
   });
 
   describe("POST /notes/:id/attachments with transcribe flag", async () => {
-    test("transcribe: true seeds pending status and marks note as stub", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/v1/attachments", {
-          path: "memos/memo-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/v1/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.transcribe_status).toBe("pending");
-      expect(att.metadata?.transcribe_requested_at).toBeTruthy();
+    async function withReadyWorker<T>(fn: () => Promise<T>): Promise<T> {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker({ stop: async () => {}, tick: async () => 0, kick: async () => {} }, "scribe-http");
+      try {
+        return await fn();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
+    }
 
-      const note = await store.getNote("v1");
-      expect((note!.metadata as any)?.transcribe_stub).toBe(true);
+    test("transcribe: true seeds pending status and marks note as stub when provider is ready", async () => {
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1/attachments", {
+            path: "memos/memo-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("pending");
+        expect(att.metadata?.transcribe_requested_at).toBeTruthy();
+
+        const note = await store.getNote("v1");
+        expect((note!.metadata as any)?.transcribe_stub).toBe(true);
+      });
+    });
+
+    test("T-701 C1 (B12): transcribe: true with no provider fails immediately with missing_provider and replaces pending marker", async () => {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const prevScribeUrl = process.env.SCRIBE_URL;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      delete process.env.SCRIBE_URL;
+      clearScribeUrlCache();
+      setTranscriptionWorker(null);
+      try {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1-unavail" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1-unavail/attachments", {
+            path: "memos/memo-unavail.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1-unavail/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("failed");
+        expect(att.metadata?.transcribe_error_code).toBe("missing_provider");
+        expect(att.metadata?.transcribe_origin).toBe("legacy");
+        expect(att.metadata?.transcribe_error).toMatch(/no transcription provider/i);
+
+        const note = await store.getNote("v1-unavail");
+        expect(note!.content).toBe("# 🎙️ Voice memo\n\n_Transcription unavailable._");
+        expect((note!.metadata as any)?.transcribe_stub).toBeUndefined();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+        if (prevScribeUrl === undefined) delete process.env.SCRIBE_URL;
+        else process.env.SCRIBE_URL = prevScribeUrl;
+        clearScribeUrlCache();
+      }
+    });
+
+    test("T-701 C1 (B12): transcribe: true when engine_broken fails immediately with engine_broken, and retry works once fixed", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "memos"), { recursive: true });
+      writeFileSync(join(assetsRoot, "memos/broken-retry.webm"), Buffer.from([1, 2, 3, 4]));
+      process.env.ASSETS_DIR = assetsRoot;
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+      setTranscriptionWorker(null);
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      });
+      try {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "v1-broken" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/v1-broken/attachments", {
+            path: "memos/broken-retry.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v1-broken/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.transcribe_status).toBe("failed");
+        expect(att.metadata?.transcribe_error_code).toBe("engine_broken");
+        expect(att.metadata?.transcribe_error).toContain("parachute setup transcription");
+        expect(att.metadata?.transcribe_origin).toBe("legacy");
+
+        const failedNote = await store.getNote("v1-broken");
+        expect(failedNote!.content).toBe("# 🎙️ Voice memo\n\n_Transcription unavailable._");
+
+        // Operator fixes transcription and hits retry → succeeds and replaces marker!
+        setTranscriptionReadiness(null);
+        const worker = startTranscriptionWorker({
+          vaultList: () => ["default"],
+          getStore: () => store as unknown as Store,
+          scribeUrl: "http://scribe.test",
+          resolveAssetsDir: () => assetsRoot,
+          pollIntervalMs: 10_000_000,
+          fetchImpl: (async () => new Response(
+            JSON.stringify({ text: "Recovered transcript after repair." }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof fetch,
+          logger: { error: () => {}, info: () => {} },
+        });
+        setTranscriptionWorker(worker, "scribe-http");
+        try {
+          const retryRes = await handleNotes(
+            mkReq("POST", "/notes/v1-broken/retry-transcription", {}),
+            store,
+            "/v1-broken/retry-transcription",
+            "default",
+          );
+          expect(retryRes.status).toBe(202);
+          await worker.tick();
+          const recovered = await store.getNote("v1-broken");
+          expect(recovered!.content).toBe("# 🎙️ Voice memo\n\nRecovered transcript after repair.");
+        } finally {
+          await worker.stop();
+        }
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
     });
 
     // vault#643: audio with no explicit `transcribe` flag takes the AUTO path.
@@ -3438,40 +3597,59 @@ describe("HTTP /notes", async () => {
     });
 
     test("transcribe: true preserves other note metadata", async () => {
-      await store.createNote("body", { id: "v3", metadata: { summary: "keep me" } });
-      await handleNotes(
-        mkReq("POST", "/notes/v3/attachments", {
-          path: "memos/memo-3.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/v3/attachments",
-      );
-      const note = await store.getNote("v3");
-      const meta = note!.metadata as any;
-      expect(meta?.summary).toBe("keep me");
-      expect(meta?.transcribe_stub).toBe(true);
+      await withReadyWorker(async () => {
+        await store.createNote("body", { id: "v3", metadata: { summary: "keep me" } });
+        await handleNotes(
+          mkReq("POST", "/notes/v3/attachments", {
+            path: "memos/memo-3.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/v3/attachments",
+        );
+        const note = await store.getNote("v3");
+        const meta = note!.metadata as any;
+        expect(meta?.summary).toBe("keep me");
+        expect(meta?.transcribe_stub).toBe(true);
+      });
     });
   });
 
   describe("POST /notes/:id/attachments with segment_index (voice W2)", async () => {
+    async function withReadyWorker<T>(fn: () => Promise<T>): Promise<T> {
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker({ stop: async () => {}, tick: async () => 0, kick: async () => {} }, "scribe-http");
+      try {
+        return await fn();
+      } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+      }
+    }
+
     test("valid segment_index (integer >= 0) lands on the attachment's metadata", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending (part 1)._", { id: "seg1" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/seg1/attachments", {
-          path: "memos/part-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 0,
-        }),
-        store,
-        "/seg1/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBe(0);
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending (part 1)._", { id: "seg1" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/seg1/attachments", {
+            path: "memos/part-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 0,
+          }),
+          store,
+          "/seg1/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBe(0);
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     test.each([
@@ -3479,41 +3657,45 @@ describe("HTTP /notes", async () => {
       ["non-integer", 1.5],
       ["string", "1"],
     ])("invalid segment_index (%s) is dropped, not stored, same as cloud's fallback", async (_label, bad) => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: `seg-bad-${_label}` });
-      const res = await handleNotes(
-        mkReq("POST", `/notes/seg-bad-${_label}/attachments`, {
-          path: "memos/bad.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: bad,
-        }),
-        store,
-        `/seg-bad-${_label}/attachments`,
-      );
-      // Malformed segment_index is NOT a request error — it silently falls
-      // back to the un-segmented path (mirrors cloud's notes.ts validSegment
-      // check), so linking still succeeds.
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBeUndefined();
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: `seg-bad-${_label}` });
+        const res = await handleNotes(
+          mkReq("POST", `/notes/seg-bad-${_label}/attachments`, {
+            path: "memos/bad.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: bad,
+          }),
+          store,
+          `/seg-bad-${_label}/attachments`,
+        );
+        // Malformed segment_index is NOT a request error — it silently falls
+        // back to the un-segmented path (mirrors cloud's notes.ts validSegment
+        // check), so linking still succeeds.
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBeUndefined();
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     test("absent segment_index leaves the un-segmented path byte-unchanged", async () => {
-      await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "seg-absent" });
-      const res = await handleNotes(
-        mkReq("POST", "/notes/seg-absent/attachments", {
-          path: "memos/bare.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-        }),
-        store,
-        "/seg-absent/attachments",
-      );
-      expect(res.status).toBe(201);
-      const att = await res.json() as any;
-      expect(att.metadata?.segment_index).toBeUndefined();
-      expect(att.metadata?.transcribe_status).toBe("pending");
+      await withReadyWorker(async () => {
+        await store.createNote("# 🎙️ Voice memo\n\n_Transcript pending._", { id: "seg-absent" });
+        const res = await handleNotes(
+          mkReq("POST", "/notes/seg-absent/attachments", {
+            path: "memos/bare.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+          }),
+          store,
+          "/seg-absent/attachments",
+        );
+        expect(res.status).toBe(201);
+        const att = await res.json() as any;
+        expect(att.metadata?.segment_index).toBeUndefined();
+        expect(att.metadata?.transcribe_status).toBe("pending");
+      });
     });
 
     // ---- The join test, not just the door's half ------------------------
@@ -3551,33 +3733,6 @@ describe("HTTP /notes", async () => {
         { id: "seg-e2e", metadata: { transcribe_stub: true } },
       );
 
-      // Link both parts through the REAL REST endpoint, exactly as the
-      // (now-fixed) app will call it: top-level segment_index, not nested.
-      const res0 = await handleNotes(
-        mkReq("POST", "/notes/seg-e2e/attachments", {
-          path: "memos/e2e-0.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 0,
-        }),
-        store,
-        "/seg-e2e/attachments",
-      );
-      const res1 = await handleNotes(
-        mkReq("POST", "/notes/seg-e2e/attachments", {
-          path: "memos/e2e-1.webm",
-          mimeType: "audio/webm",
-          transcribe: true,
-          segment_index: 1,
-        }),
-        store,
-        "/seg-e2e/attachments",
-      );
-      expect(res0.status).toBe(201);
-      expect(res1.status).toBe(201);
-      const att0 = await res0.json() as any;
-      const att1 = await res1.json() as any;
-
       const worker = startTranscriptionWorker({
         vaultList: () => ["default"],
         getStore: () => store as unknown as Store,
@@ -3591,7 +3746,39 @@ describe("HTTP /notes", async () => {
         )) as typeof fetch,
         logger: { error: () => {}, info: () => {} },
       });
+      const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+      const oldWorker = getTranscriptionWorker();
+      const oldProvider = getTranscriptionWorkerProvider();
+      process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+      setTranscriptionWorker(worker, "scribe-http");
       try {
+        // Link both parts through the REAL REST endpoint, exactly as the
+        // (now-fixed) app will call it: top-level segment_index, not nested.
+        const res0 = await handleNotes(
+          mkReq("POST", "/notes/seg-e2e/attachments", {
+            path: "memos/e2e-0.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 0,
+          }),
+          store,
+          "/seg-e2e/attachments",
+        );
+        const res1 = await handleNotes(
+          mkReq("POST", "/notes/seg-e2e/attachments", {
+            path: "memos/e2e-1.webm",
+            mimeType: "audio/webm",
+            transcribe: true,
+            segment_index: 1,
+          }),
+          store,
+          "/seg-e2e/attachments",
+        );
+        expect(res0.status).toBe(201);
+        expect(res1.status).toBe(201);
+        const att0 = await res0.json() as any;
+        const att1 = await res1.json() as any;
+
         // Complete part 2 first, then part 1 — out of order, same as the
         // original bug report.
         await worker.kick("default", att1);
@@ -3616,6 +3803,9 @@ describe("HTTP /notes", async () => {
         // so this test doesn't silently rely on behavior this PR didn't add.
         expect((final!.metadata as any)?.transcribe_stub).toBe(true);
       } finally {
+        setTranscriptionWorker(oldWorker, oldProvider);
+        if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+        else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
         await worker.stop();
         delete process.env.ASSETS_DIR;
       }
@@ -3630,6 +3820,8 @@ describe("HTTP /notes", async () => {
       const filePath = join(assetsRoot, relPath);
       writeFileSync(filePath, Buffer.from([1, 2, 3]));
       process.env.ASSETS_DIR = assetsRoot;
+      // The file goes through the store's release seam (T-684 0.2), which the vault's own store wires to this.
+      store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
 
       const n = await store.createNote("x", { id: "n1" });
       const att = await store.addAttachment(n.id, relPath, "image/png");
@@ -3696,6 +3888,7 @@ describe("HTTP /notes", async () => {
       const filePath = join(assetsRoot, relPath);
       writeFileSync(filePath, Buffer.from([9]));
       process.env.ASSETS_DIR = assetsRoot;
+      store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
 
       const a = await store.createNote("a", { id: "sa" });
       const b = await store.createNote("b", { id: "sb" });
@@ -4927,6 +5120,616 @@ describe("HTTP /notes", async () => {
       expect((after!.metadata as any)?.transcribe_stub).toBe(true);
       delete process.env.ASSETS_DIR;
     });
+
+    // ---- P1-9: retry-transcription refuses 409 on latched broken/unavailable engine,
+    // and auto-re-probes when engine files changed on disk -----------------
+    test("P1-9: refuses with 409 engine_broken (both legacy & auto) when engine stays broken, leaving attachment failed", async () => {
+      const { noteId: legacyId, attachmentId: legacyAttId } = await seedLegacyFailedMemo({ noteId: "p19-legacy-broken" });
+      const { transcriptId: autoId, attachmentId: autoAttId } = await seedFailedTranscript({
+        noteId: "p19-auto-src",
+        transcriptId: "p19-auto-broken",
+        audioPath: "p19-auto/voice.webm",
+      });
+
+      setTranscriptionReadiness({
+        status: "engine_broken",
+        provider: "local",
+        reason: "parakeet-cli failed startup probe (exit 132): Illegal instruction",
+        fixCommand: "parachute setup transcription",
+      });
+      setTranscriptionReprobe(null);
+
+      try {
+        // Legacy in-body memo retry → 409 engine_broken, attachment untouched, stub NOT re-armed.
+        const legacyRes = await handleNotes(
+          mkReq("POST", `/notes/${legacyId}/retry-transcription`),
+          store,
+          `/${legacyId}/retry-transcription`,
+          "default",
+        );
+        expect(legacyRes.status).toBe(409);
+        const legacyBody = await legacyRes.json() as any;
+        expect(legacyBody.error).toBe("engine_broken");
+        expect(legacyBody.code).toBe("engine_broken");
+        expect(legacyBody.fix_command).toBe("parachute setup transcription");
+        expect(legacyBody.message).toContain("Illegal instruction");
+        const legacyAtt = await store.getAttachment(legacyAttId);
+        expect(legacyAtt?.metadata?.transcribe_status).toBe("failed");
+        const legacyNote = await store.getNote(legacyId);
+        expect((legacyNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+
+        // Auto-origin transcript note retry → 409 engine_broken, attachment stays failed.
+        const autoRes = await handleNotes(
+          mkReq("POST", `/notes/${autoId}/retry-transcription`),
+          store,
+          `/${autoId}/retry-transcription`,
+          "default",
+        );
+        expect(autoRes.status).toBe(409);
+        const autoBody = await autoRes.json() as any;
+        expect(autoBody.error).toBe("engine_broken");
+        expect(autoBody.code).toBe("engine_broken");
+        const autoAtt = await store.getAttachment(autoAttId);
+        expect(autoAtt?.metadata?.transcribe_status).toBe("failed");
+      } finally {
+        setTranscriptionReadiness(null);
+        setTranscriptionReprobe(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("P1-9: refuses with 409 missing_provider when running server has unavailable engine", async () => {
+      const { noteId, attachmentId } = await seedLegacyFailedMemo({ noteId: "p19-missing" });
+      setTranscriptionReadiness({
+        status: "unavailable",
+        provider: "off",
+        code: "missing_provider",
+        reason: "Transcription is turned off (transcription.engine=off).",
+        fixCommand: "parachute config set transcription.engine local",
+      });
+      try {
+        const res = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(res.status).toBe(409);
+        const body = await res.json() as any;
+        expect(body.error).toBe("missing_provider");
+        expect(body.code).toBe("missing_provider");
+        expect(body.message).toContain("transcription.engine=off");
+        const att = await store.getAttachment(attachmentId);
+        expect(att?.metadata?.transcribe_status).toBe("failed");
+      } finally {
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("P1-9: when binary is fixed on disk, retry-transcription re-probes automatically, clears engine_broken, and enqueues (202)", async () => {
+      const { noteId, attachmentId } = await seedLegacyFailedMemo({ noteId: "p19-recover" });
+      let fp = "broken-bin-v1";
+      let fixed = false;
+      let probeSpawns = 0;
+
+      const provider = new WhisperCppProvider({
+        binPath: "/bin/parakeet-cli",
+        engine: "parakeet",
+        modelId: "parakeet-tdt-0.6b-v3",
+        modelPath: "/models/parakeet.bin",
+        existsImpl: () => true,
+        whichImpl: () => "/usr/bin/ffmpeg",
+        readHeaderImpl: () => null,
+        fingerprintImpl: () => fp,
+        spawn: async (cmd) => {
+          if (cmd[0] === "ffmpeg") return { exitCode: 0, stdout: "", stderr: "" };
+          if (cmd.some((a) => a.includes("parachute-boot-probe-"))) {
+            probeSpawns++;
+            return fixed
+              ? { exitCode: 0, stdout: "", stderr: "" }
+              : { exitCode: 132, stdout: "", stderr: "Illegal instruction" };
+          }
+          return { exitCode: 0, stdout: "Recovered after binary replacement!\n", stderr: "" };
+        },
+        tmpDir,
+      });
+
+      // Initial boot probe fails and latches engine_broken.
+      const bootRes = await provider.startBootProbe();
+      expect(bootRes.ok).toBe(false);
+      expect(provider.getProbeState().status).toBe("engine_broken");
+      expect(probeSpawns).toBe(1);
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        resolveAssetsDir: () => process.env.ASSETS_DIR!,
+        provider,
+        pollIntervalMs: 10_000_000,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      const liveReadiness = () => {
+        const st = provider.getProbeState();
+        if (st.status === "engine_broken") {
+          return {
+            status: "engine_broken" as const,
+            provider: "local",
+            reason: st.reason,
+            fixCommand: st.fixCommand,
+            fingerprint: st.fingerprint,
+          };
+        }
+        return { status: "ready" as const, provider: "local" };
+      };
+
+      setTranscriptionWorker(worker, "local", liveReadiness, async () => {
+        const res = await provider.reprobeIfChanged();
+        if (!res.ok) {
+          return { ok: false, code: "engine_broken", reason: res.reason, fixCommand: res.fixCommand };
+        }
+        return { ok: true };
+      });
+
+      try {
+        // 1. Retry while binary is still unchanged → 409, no extra probe spawn!
+        const r1 = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(r1.status).toBe(409);
+        expect((await r1.json() as any).code).toBe("engine_broken");
+        expect(probeSpawns).toBe(1);
+
+        // 2. Operator replaces binary on disk (fingerprint changes) → retry re-probes automatically,
+        // clears engine_broken, returns 202 queued, and transcribes cleanly!
+        fp = "fixed-bin-v2";
+        fixed = true;
+        const r2 = await handleNotes(
+          mkReq("POST", `/notes/${noteId}/retry-transcription`),
+          store,
+          `/${noteId}/retry-transcription`,
+          "default",
+        );
+        expect(r2.status).toBe(202);
+        const body2 = await r2.json() as any;
+        expect(body2.status).toBe("queued");
+        expect(body2.worker).toBe("kicked");
+        expect(probeSpawns).toBe(2);
+        expect(provider.getProbeState().status).toBe("ready");
+
+        // Wait briefly for the kicked worker (or run tick) and confirm recovery.
+        await worker.tick();
+        const attAfter = await store.getAttachment(attachmentId);
+        // Wait until in-flight kick completes if still running.
+        for (let i = 0; i < 20 && (await store.getAttachment(attachmentId))?.metadata?.transcribe_status !== "done"; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const finalAtt = await store.getAttachment(attachmentId);
+        expect(finalAtt?.metadata?.transcribe_status).toBe("done");
+        expect(finalAtt?.metadata?.transcript).toBe("Recovered after binary replacement!");
+        expect(finalAtt?.metadata?.transcribe_engine).toBe("local");
+        expect(finalAtt?.metadata?.transcribe_model).toBe("parakeet-tdt-0.6b-v3");
+        const finalNote = await store.getNote(noteId);
+        expect(finalNote!.content).toContain("Recovered after binary replacement!");
+        expect(finalNote!.content).not.toContain("_Transcription unavailable._");
+        void attAfter;
+      } finally {
+        await worker.stop();
+        setTranscriptionWorker(null);
+        setTranscriptionReadiness(null);
+        setTranscriptionReprobe(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    // ---- T-701 C7 (B21): per-attachment on-demand transcription & multi-failure retry parity ----
+    test("C7: per-attachment { attachment_id } queues never-transcribed audio on a plain note without corrupting body or creating a sidecar note", async () => {
+      const audioPath = "c7-plain/memo.webm";
+      const plainBody = "# Meeting notes\n\nManual bullet points stay untouched.";
+      await store.createNote(plainBody, { id: "c7-plain-note", tags: ["meeting"] });
+      const att = await store.addAttachment("c7-plain-note", audioPath, "audio/webm", {
+        original_name: "memo.webm",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-plain"), { recursive: true });
+      writeFileSync(join(assetsRoot, audioPath), Buffer.from([1, 2, 3, 4]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      const transcribedEvents: Array<{ attachment_id: string; status: string; note_id: string }> = [];
+      const unsub = store.hooks!.onAttachmentTranscribed({
+        name: "c7-plain-observer",
+        handler: (ev) => {
+          transcribedEvents.push({
+            attachment_id: ev.attachment_id,
+            status: ev.status,
+            note_id: ev.note_id,
+          });
+        },
+      });
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        scribeUrl: "http://scribe.test",
+        resolveAssetsDir: () => assetsRoot,
+        pollIntervalMs: 10_000_000,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              text: "On-demand voice memo words.",
+              duration: 4.2,
+              segments: [{ start: 0, end: 4.2, text: "On-demand voice memo words." }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof fetch,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      try {
+        // Queue without worker registered first so we inspect the queued state deterministically.
+        setTranscriptionWorker(null);
+        const res = await handleNotes(
+          mkReq("POST", "/notes/c7-plain-note/retry-transcription", { attachment_id: att.id }),
+          store,
+          "/c7-plain-note/retry-transcription",
+          "default",
+        );
+        expect(res.status).toBe(202);
+        const body = (await res.json()) as any;
+        expect(body.status).toBe("queued");
+        expect(body.attachment_id).toBe(att.id);
+        expect(body.attachment_ids).toEqual([att.id]);
+        expect(body.queued).toBe(1);
+        expect(body.transcript_note_id).toBe("c7-plain-note");
+
+        // Plain note must NOT have transcribe_stub stamped.
+        const queuedNote = await store.getNote("c7-plain-note");
+        expect((queuedNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+        const queuedAtt = await store.getAttachment(att.id);
+        expect(queuedAtt?.metadata?.transcribe_status).toBe("pending");
+        expect(queuedAtt?.metadata?.transcribe_origin).toBe("legacy");
+
+        // Run the worker: transcript + segments land on the attachment, event fires,
+        // note body stays untouched, and no fake sidecar transcript note is invented.
+        await worker.tick();
+        await store.hooks!.drain();
+
+        const doneAtt = await store.getAttachment(att.id);
+        expect(doneAtt?.metadata?.transcribe_status).toBe("done");
+        expect(doneAtt?.metadata?.transcript).toBe("On-demand voice memo words.");
+        expect((doneAtt?.metadata?.transcript_segments as any)?.count).toBe(1);
+
+        const afterNote = await store.getNote("c7-plain-note");
+        expect(afterNote!.content).toBe(plainBody);
+        expect((afterNote!.metadata as any)?.transcribe_stub).toBeUndefined();
+
+        const sidecar = await store.getNoteByPath(`${audioPath}.transcript`);
+        expect(sidecar).toBeNull();
+
+        expect(transcribedEvents).toEqual([
+          { attachment_id: att.id, status: "done", note_id: "c7-plain-note" },
+        ]);
+      } finally {
+        unsub();
+        await worker.stop();
+        setTranscriptionWorker(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: per-attachment { attachment_id } preserves stored diarize or applies explicit diarize override", async () => {
+      const audioPath = "c7-diarize/clip.webm";
+      await store.createNote("Plain note", { id: "c7-diarize-note" });
+      const att = await store.addAttachment("c7-diarize-note", audioPath, "audio/webm", {
+        transcribe_status: "done",
+        transcript: "old words",
+        transcribe_diarize: "wanted",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-diarize"), { recursive: true });
+      writeFileSync(join(assetsRoot, audioPath), Buffer.from([1, 2, 3]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      try {
+        // Re-requesting an already-done attachment preserves stored transcribe_diarize: "wanted".
+        const res1 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", { attachment_id: att.id }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res1.status).toBe(202);
+        let updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_status).toBe("pending");
+        expect(updated?.metadata?.transcribe_diarize).toBe("wanted");
+
+        // Flip back to done and re-request with explicit `{ transcription: { diarize: "auto" } }`.
+        await store.setAttachmentMetadata(att.id, { ...(updated!.metadata ?? {}), transcribe_status: "done" });
+        const res2 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", {
+            attachment_id: att.id,
+            transcription: { diarize: "auto" },
+          }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res2.status).toBe(202);
+        updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_diarize).toBe("auto");
+
+        // Flip back to done and re-request with top-level `{ diarize: false }`.
+        await store.setAttachmentMetadata(att.id, { ...(updated!.metadata ?? {}), transcribe_status: "done" });
+        const res3 = await handleNotes(
+          mkReq("POST", "/notes/c7-diarize-note/retry-transcription", {
+            attachment_id: att.id,
+            diarize: false,
+          }),
+          store,
+          "/c7-diarize-note/retry-transcription",
+          "default",
+        );
+        expect(res3.status).toBe(202);
+        updated = await store.getAttachment(att.id);
+        expect(updated?.metadata?.transcribe_diarize).toBe("off");
+      } finally {
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: per-attachment { attachment_id } validation and refusal semantics (404, 400, 409)", async () => {
+      await store.createNote("Note A", { id: "c7-val-a" });
+      await store.createNote("Note B", { id: "c7-val-b" });
+      const audioA = await store.addAttachment("c7-val-a", "c7-val/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+      });
+      const audioB = await store.addAttachment("c7-val-b", "c7-val/b.webm", "audio/webm", {});
+      const imageA = await store.addAttachment("c7-val-a", "c7-val/pic.png", "image/png", {});
+      const derivedA = await store.addAttachment("c7-val-a", "c7-val/a.webm.transcript.json", "application/json", {
+        role: "transcript-segments",
+        transcript_of: audioA.id,
+      });
+      const failedA = await store.addAttachment("c7-val-a", "c7-val/failed.webm", "audio/webm", {
+        transcribe_status: "failed",
+      });
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-val"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-val/a.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-val/b.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-val/failed.webm"), Buffer.from([1, 2]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      try {
+        // 404 not_found: unknown attachment_id
+        const rMissing = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: "does-not-exist" }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rMissing.status).toBe(404);
+        expect(((await rMissing.json()) as any).error_type).toBe("not_found");
+
+        // 404 not_found: attachment belongs to a DIFFERENT note
+        const rWrongNote = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: audioB.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rWrongNote.status).toBe(404);
+        expect(((await rWrongNote.json()) as any).error_type).toBe("not_found");
+
+        // 400 invalid_query: non-string / empty / whitespace attachment_id
+        for (const badId of ["", "   ", 123, null, {}]) {
+          const rBad = await handleNotes(
+            mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: badId }),
+            store,
+            "/c7-val-a/retry-transcription",
+            "default",
+          );
+          expect(rBad.status).toBe(400);
+          expect(((await rBad.json()) as any).error_type).toBe("invalid_query");
+        }
+
+        // 400 invalid_query: non-audio attachment (image/png) and derived segments attachment
+        for (const nonAudioId of [imageA.id, derivedA.id]) {
+          const rNonAudio = await handleNotes(
+            mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: nonAudioId }),
+            store,
+            "/c7-val-a/retry-transcription",
+            "default",
+          );
+          expect(rNonAudio.status).toBe(400);
+          expect(((await rNonAudio.json()) as any).error_type).toBe("invalid_query");
+        }
+
+        // 409 transcription_pending: currently queued/in-flight attachment
+        const rPending = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: audioA.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rPending.status).toBe(409);
+        expect(((await rPending.json()) as any).error_type).toBe("transcription_pending");
+
+        // 409 engine_broken: P1-9 readiness refusal still applies with { attachment_id }
+        setTranscriptionReadiness({
+          status: "engine_broken",
+          provider: "local",
+          reason: "binary broken",
+          fixCommand: "parachute setup transcription",
+        });
+        const rBroken = await handleNotes(
+          mkReq("POST", "/notes/c7-val-a/retry-transcription", { attachment_id: failedA.id }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rBroken.status).toBe(409);
+        expect(((await rBroken.json()) as any).code).toBe("engine_broken");
+        expect((await store.getAttachment(failedA.id))?.metadata?.transcribe_status).toBe("failed");
+
+        // 400 invalid_json on malformed JSON body
+        const rMalformed = await handleNotes(
+          new Request("http://localhost/notes/c7-val-a/retry-transcription", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{not-json",
+          }),
+          store,
+          "/c7-val-a/retry-transcription",
+          "default",
+        );
+        expect(rMalformed.status).toBe(400);
+        expect(((await rMalformed.json()) as any).error_type).toBe("invalid_json");
+      } finally {
+        setTranscriptionReadiness(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: note-level retry without attachment_id re-queues EVERY failed transcribable attachment on a multi-attachment note", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-multi"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-multi/p1.webm"), Buffer.from([1, 2]));
+      writeFileSync(join(assetsRoot, "c7-multi/p2.webm"), Buffer.from([3, 4]));
+      writeFileSync(join(assetsRoot, "c7-multi/ok.webm"), Buffer.from([5, 6]));
+      writeFileSync(join(assetsRoot, "c7-multi/pic.png"), Buffer.from([7, 8]));
+      process.env.ASSETS_DIR = assetsRoot;
+
+      await store.createNote(
+        "# Multi-part memo\n\n_Transcription unavailable (part 1)._\n\n_Transcription unavailable (part 2)._\n",
+        { id: "c7-multi-note" },
+      );
+      const att1 = await store.addAttachment("c7-multi-note", "c7-multi/p1.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+        transcribe_attempts: 3,
+        segment_index: 0,
+      });
+      const attDone = await store.addAttachment("c7-multi-note", "c7-multi/ok.webm", "audio/webm", {
+        transcribe_status: "done",
+        transcript: "already done",
+      });
+      const attImg = await store.addAttachment("c7-multi-note", "c7-multi/pic.png", "image/png", {});
+      const att2 = await store.addAttachment("c7-multi-note", "c7-multi/p2.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+        transcribe_attempts: 3,
+        segment_index: 1,
+      });
+      // A failed row whose audio retention already removed: left out, and named in `skipped`.
+      const attGone = await store.addAttachment("c7-multi-note", "c7-multi/gone.webm", "audio/webm", {
+        transcribe_status: "failed",
+        transcribe_error: "timeout",
+      });
+
+      const worker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        scribeUrl: "http://scribe.test",
+        resolveAssetsDir: () => assetsRoot,
+        pollIntervalMs: 10_000_000,
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const form = init?.body as FormData | undefined;
+          const file = form?.get("file") as File | null;
+          const label = file?.name?.endsWith("p1.webm") ? "First part words." : "Second part words.";
+          return new Response(JSON.stringify({ text: label }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }) as typeof fetch,
+        logger: { error: () => {}, info: () => {} },
+      });
+
+      try {
+        setTranscriptionWorker(null);
+        const res = await handleNotes(
+          mkReq("POST", "/notes/c7-multi-note/retry-transcription"),
+          store,
+          "/c7-multi-note/retry-transcription",
+          "default",
+        );
+        expect(res.status).toBe(202);
+        const body = (await res.json()) as any;
+        expect(body.status).toBe("queued");
+        expect(body.queued).toBe(2);
+        expect(body.attachment_ids).toEqual([att1.id, att2.id]);
+        expect(body.attachment_id).toBe(att1.id);
+        expect(body.attachment_path).toBe("c7-multi/p1.webm");
+        expect(body.transcript_note_id).toBe("c7-multi-note");
+        expect(body.skipped).toEqual([{ attachment_id: attGone.id, reason: "audio_missing" }]);
+        expect((await store.getAttachment(attGone.id))?.metadata?.transcribe_status).toBe("failed");
+
+        // Both failed audio attachments reset to pending; done audio and image untouched.
+        expect((await store.getAttachment(att1.id))?.metadata?.transcribe_status).toBe("pending");
+        expect((await store.getAttachment(att2.id))?.metadata?.transcribe_status).toBe("pending");
+        expect((await store.getAttachment(attDone.id))?.metadata?.transcribe_status).toBe("done");
+        expect((await store.getAttachment(attImg.id))?.metadata?.transcribe_status).toBeUndefined();
+
+        // Worker transcribes BOTH parts and replaces both markers in place!
+        await worker.tick();
+        const afterNote = await store.getNote("c7-multi-note");
+        expect(afterNote!.content).toContain("First part words.");
+        expect(afterNote!.content).toContain("Second part words.");
+        expect(afterNote!.content).not.toContain("_Transcription unavailable");
+        expect((await store.getAttachment(att1.id))?.metadata?.transcribe_status).toBe("done");
+        expect((await store.getAttachment(att2.id))?.metadata?.transcribe_status).toBe("done");
+      } finally {
+        await worker.stop();
+        setTranscriptionWorker(null);
+        delete process.env.ASSETS_DIR;
+      }
+    });
+
+    test("C7: { attachment_id } re-arms a row waiting out a transient failure's backoff, but refuses one being run", async () => {
+      const assetsRoot = join(tmpDir, "assets");
+      mkdirSync(join(assetsRoot, "c7-backoff"), { recursive: true });
+      writeFileSync(join(assetsRoot, "c7-backoff/a.webm"), Buffer.from([1, 2]));
+      process.env.ASSETS_DIR = assetsRoot;
+      await store.createNote("Plain", { id: "c7-backoff-note" });
+      const backingOff = await store.addAttachment("c7-backoff-note", "c7-backoff/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+        transcribe_attempts: 3,
+        transcribe_backoff_until: new Date(Date.now() + 30 * 60_000).toISOString(),
+      });
+      const running = await store.addAttachment("c7-backoff-note", "c7-backoff/a.webm", "audio/webm", {
+        transcribe_status: "pending",
+        transcribe_attempts: 1,
+        transcribe_backoff_until: new Date(Date.now() - 60_000).toISOString(),
+      });
+      try {
+        setTranscriptionWorker(null);
+        const ok = await handleNotes(
+          mkReq("POST", "/notes/c7-backoff-note/retry-transcription", { attachment_id: backingOff.id }),
+          store,
+          "/c7-backoff-note/retry-transcription",
+          "default",
+        );
+        expect(ok.status).toBe(202);
+        const meta = (await store.getAttachment(backingOff.id))?.metadata as any;
+        expect(meta.transcribe_status).toBe("pending");
+        expect(meta.transcribe_backoff_until).toBeUndefined();
+        expect(meta.transcribe_attempts).toBeUndefined();
+
+        const busy = await handleNotes(
+          mkReq("POST", "/notes/c7-backoff-note/retry-transcription", { attachment_id: running.id }),
+          store,
+          "/c7-backoff-note/retry-transcription",
+          "default",
+        );
+        expect(busy.status).toBe(409);
+        expect(((await busy.json()) as any).error_type).toBe("transcription_pending");
+      } finally {
+        delete process.env.ASSETS_DIR;
+      }
+    });
   });
 });
 
@@ -5100,7 +5903,12 @@ describe("HTTP tag-scope confidentiality (security review)", async () => {
       const hidden = await handleFindPath(req(), f.store, f.scope);
       expect(hidden.status).toBe(404);
       const before = await hidden.text(); f.leak(JSON.parse(before));
-      expect(JSON.parse(before)).toEqual({ error: 'Note not found: "Dup"', error_type: "not_found", note_id: "Dup" });
+      expect(JSON.parse(before)).toEqual({
+        error: 'Note not found: "Dup"',
+        error_type: "not_found",
+        note_id: "Dup",
+        docs: expect.stringMatching(/\/docs\/v\/\d+\.\d+\/fix\/not-found\/#not_found$/),
+      });
       await f.store.deleteNote(f.hidden.id);
       const absent = await handleFindPath(req(), f.store, f.scope);
       expect(absent.status).toBe(404); expect(await absent.text()).toBe(before);
@@ -5229,7 +6037,7 @@ describe("HTTP tag-scope confidentiality (security review)", async () => {
       NO_SCOPE,
     );
     const body = await res.json() as any;
-    expect((body.links ?? []).length).toBe(1);
+    expect(linkEdges(body.links, work.id).length).toBe(1);
     expect(JSON.stringify(body.links)).toContain(secret.id);
   });
 
@@ -5977,16 +6785,10 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
     );
     expect(res.status).toBe(200);
     const body = await res.json() as any;
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    const link = body.links[0];
-    expect(link.sourceId).toBe("a");
-    expect(link.targetId).toBe("b");
-    expect(link.relationship).toBe("mentions");
-    // Hydrated shape matches GET / query-notes: targetNote summary present.
-    expect(link.targetNote.id).toBe("b");
-    expect(link.targetNote.path).toBe("People/Bob");
-    expect(link.targetNote.tags).toEqual(["person"]);
+    // T-655 D11: grouped, as GET / query-notes give it; the far end's id and path ride each item.
+    expect(body.links.out).toHaveLength(1);
+    expect(body.links.out[0]).toMatchObject({ relationship: "mentions", via: "direct", count: 1 });
+    expect(body.links.out[0].items[0]).toMatchObject({ id: "b", path: "People/Bob" });
   });
 
   test("PATCH links.remove echoes the post-removal link set", async () => {
@@ -6001,9 +6803,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
       "/a",
     );
     const body = await res.json() as any;
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    expect(body.links[0].targetId).toBe("c");
+    expect(linkEdges(body.links, "a").map((e) => e.targetId)).toEqual(["c"]);
   });
 
   // vault#555 — REST PATCH links.add gets the same basename/title
@@ -6182,9 +6982,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
     );
     const body = await res.json() as any;
     expect(body.content).toBe("updated");
-    expect(Array.isArray(body.links)).toBe(true);
-    expect(body.links).toHaveLength(1);
-    expect(body.links[0].targetId).toBe("b");
+    expect(linkEdges(body.links, "a").map((e) => e.targetId)).toEqual(["b"]);
   });
 
   test("PATCH resolves note by path", async () => {
@@ -6571,7 +7369,7 @@ describe("HTTP PATCH /notes/:idOrPath (update)", async () => {
 describe("HTTP GET /notes — validation_status on reads (vault#555)", async () => {
   test("GET /notes/:id surfaces validation_status (enum_mismatch on an indexed field)", async () => {
     const res0 = await handleTags(
-      mkReq("PUT", "/tags/widget555", { fields: { status: { type: "string", enum: ["a", "b"], indexed: true } } }),
+      mkTypesReq("PUT", "/types/widget555", { fields: { status: { type: "string", enum: ["a", "b"], indexed: true } } }),
       store,
       "/widget555",
     );
@@ -6980,7 +7778,7 @@ describe("HTTP GET /notes — has_ambiguous_links / include_ambiguous_links (vau
     body = await (await handleNotes(mkReq("GET", "/notes?has_ambiguous_links=true"), store, "")).json() as any[];
     expect(body).toEqual([]);
     const linked = await (await handleNotes(mkReq("GET", "/notes?id=rest-amb-heal&include_links=true"), store, "")).json() as any;
-    expect(linked.links.map((l: any) => l.targetId)).toEqual([keep.id]);
+    expect(linkEdges(linked.links, linked.id).map((l) => l.targetId)).toEqual([keep.id]);
   });
 });
 
@@ -7223,26 +8021,44 @@ describe("HTTP /tags", async () => {
     expect(daily.count).toBe(2);
   });
 
-  test("GET /tags?tag=name returns single tag detail with schema", async () => {
+  test("GET /types?tag=name returns single type detail with schema", async () => {
     await store.createNote("A", { tags: ["person"] });
     await store.upsertTagSchema("person", { description: "A person", fields: { name: { type: "string" } } });
-    const res = await handleTags(mkReq("GET", "/tags?tag=person"), store);
+    const res = await handleTags(mkTypesReq("GET", "/types?tag=person"), store);
     const body = await res.json() as any;
     expect(body.name).toBe("person");
     expect(body.count).toBe(1);
     expect(body.description).toBe("A person");
     expect(body.fields.name.type).toBe("string");
+    // The plain-tag door refuses a type's name and points at /api/types.
+    const plain = await handleTags(mkReq("GET", "/tags?tag=person"), store);
+    expect(plain.status).toBe(422);
+    const refusal = await plain.json() as any;
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.hint).toContain("/api/types/person");
   });
 
-  test("PUT /tags/:name upserts schema", async () => {
+  test("PUT /types/:name upserts schema", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { description: "A person", fields: { name: { type: "string" } } }),
+      mkTypesReq("PUT", "/types/person", { description: "A person", fields: { name: { type: "string" } } }),
       store,
       "/person",
     );
     const body = await res.json() as any;
     expect(body.tag).toBe("person");
     expect(body.description).toBe("A person");
+    // `/api/tags` takes plain labels only: `fields` there is refused with the fix.
+    const viaTags = await handleTags(
+      mkReq("PUT", "/tags/other", { fields: { name: { type: "string" } } }),
+      store,
+      "/other",
+    );
+    expect(viaTags.status).toBe(422);
+    const refusal = await viaTags.json() as any;
+    expect(refusal.error_type).toBe("use_types_endpoint");
+    expect(refusal.field).toBe("fields");
+    expect(refusal.error).toContain("/api/types/other");
+    expect(await store.getTagRecord("other")).toBeNull();
   });
 
   // P1 regression (vault#398 review) — the REST PUT path calls
@@ -7257,12 +8073,12 @@ describe("HTTP /tags", async () => {
       .filter((n) => n.startsWith("meta_"));
   }
 
-  test("PUT /tags/:name with a bad indexed-field name returns 400 + leaves schema unchanged (vault#478)", async () => {
+  test("PUT /types/:name with a bad indexed-field name returns 400 + leaves schema unchanged (vault#478)", async () => {
     // kebab-case indexed field violates [A-Za-z0-9_]. Pre-fix this persisted
     // the declaration then 500'd on index creation, leaving a tag claiming an
     // index the engine couldn't build (the "lying schema" loop).
     const res = await handleTags(
-      mkReq("PUT", "/tags/meeting", { fields: { "meeting-type": { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/meeting", { fields: { "meeting-type": { type: "string", indexed: true } } }),
       store,
       "/meeting",
     );
@@ -7279,10 +8095,10 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("meeting-type");
   });
 
-  test("PUT /tags/:name {fields:null} drops the orphaned generated column", async () => {
+  test("PUT /types/:name {fields:null} drops the orphaned generated column", async () => {
     // Declare an indexed field via REST PUT — column materializes.
     await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: true } } }),
       store,
       "/project",
     );
@@ -7291,7 +8107,7 @@ describe("HTTP /tags", async () => {
 
     // Clear all fields via REST PUT {fields:null} — column must drop.
     const res = await handleTags(
-      mkReq("PUT", "/tags/project", { fields: null }),
+      mkTypesReq("PUT", "/types/project", { fields: null }),
       store,
       "/project",
     );
@@ -7302,9 +8118,9 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("status");
   });
 
-  test("PUT /tags/:name indexed:false toggle drops the generated column", async () => {
+  test("PUT /types/:name indexed:false toggle drops the generated column", async () => {
     await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: true } } }),
       store,
       "/project",
     );
@@ -7313,7 +8129,7 @@ describe("HTTP /tags", async () => {
     // Re-PUT the same field with indexed:false — REST merges, so the field
     // stays in the schema but loses its index → column drops.
     const res = await handleTags(
-      mkReq("PUT", "/tags/project", { fields: { status: { type: "string", indexed: false } } }),
+      mkTypesReq("PUT", "/types/project", { fields: { status: { type: "string", indexed: false } } }),
       store,
       "/project",
     );
@@ -7322,19 +8138,19 @@ describe("HTTP /tags", async () => {
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).not.toContain("status");
   });
 
-  test("PUT /tags/:name respects the co-declaration guard (keeps column for a live co-declarer)", async () => {
+  test("PUT /types/:name respects the co-declaration guard (keeps column for a live co-declarer)", async () => {
     await handleTags(
-      mkReq("PUT", "/tags/asset", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/asset", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
       store,
       "/asset",
     );
     await handleTags(
-      mkReq("PUT", "/tags/storyboard", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
+      mkTypesReq("PUT", "/types/storyboard", { fields: { aspect_ratio: { type: "string", indexed: true } } }),
       store,
       "/storyboard",
     );
     // Clear asset's fields — storyboard still declares aspect_ratio → keep.
-    await handleTags(mkReq("PUT", "/tags/asset", { fields: null }), store, "/asset");
+    await handleTags(mkTypesReq("PUT", "/types/asset", { fields: null }), store, "/asset");
     expect(notesMetaCols()).toContain("meta_aspect_ratio");
     expect(buildVaultProjection(db).indexed_fields.map((f) => f.name)).toContain("aspect_ratio");
   });
@@ -7344,7 +8160,7 @@ describe("HTTP /tags", async () => {
   // returns it byte-for-byte. Only a top-level non-map (array/primitive)
   // or non-serializable input is rejected with invalid_relationships.
 
-  test("PUT /tags/:name persists the opaque vocabulary map; GET returns it verbatim (vault#428)", async () => {
+  test("PUT /types/:name persists the opaque vocabulary map; GET returns it verbatim (vault#428)", async () => {
     const vocab = {
       "works-on": { from: "person", to: "project" },
       "member-of": { from: "person", to: "organization" },
@@ -7352,13 +8168,13 @@ describe("HTTP /tags", async () => {
       "based-at": { from: "project", to: "place" },
     };
     const put = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: vocab }),
+      mkTypesReq("PUT", "/types/person", { relationships: vocab }),
       store,
       "/person",
     );
     expect(put.status).toBe(200);
 
-    const get = await handleTags(mkReq("GET", "/tags/person"), store, "/person");
+    const get = await handleTags(mkTypesReq("GET", "/types/person"), store, "/person");
     expect(get.status).toBe(200);
     const body = await get.json() as any;
     // Byte-for-byte: serialize both sides and compare exactly.
@@ -7366,35 +8182,35 @@ describe("HTTP /tags", async () => {
     expect(body.relationships).toEqual(vocab);
   });
 
-  test("PUT /tags/:name still accepts the historical typed relationships shape (backwards-compat)", async () => {
+  test("PUT /types/:name still accepts the historical typed relationships shape (backwards-compat)", async () => {
     const typed = { owned_by: { target_tag: "person", cardinality: "one", description: "DRI" } };
     const put = await handleTags(
-      mkReq("PUT", "/tags/project", { relationships: typed }),
+      mkTypesReq("PUT", "/types/project", { relationships: typed }),
       store,
       "/project",
     );
     expect(put.status).toBe(200);
-    const get = await handleTags(mkReq("GET", "/tags/project"), store, "/project");
+    const get = await handleTags(mkTypesReq("GET", "/types/project"), store, "/project");
     const body = await get.json() as any;
     expect(body.relationships).toEqual(typed);
   });
 
-  test("PUT /tags/:name round-trips nested arbitrary relationship values verbatim", async () => {
+  test("PUT /types/:name round-trips nested arbitrary relationship values verbatim", async () => {
     const vocab = { rel: { from: "a", to: "b", note: "freeform", weight: 3, tags: ["x", "y"] } };
     const put = await handleTags(
-      mkReq("PUT", "/tags/thing", { relationships: vocab }),
+      mkTypesReq("PUT", "/types/thing", { relationships: vocab }),
       store,
       "/thing",
     );
     expect(put.status).toBe(200);
-    const get = await handleTags(mkReq("GET", "/tags/thing"), store, "/thing");
+    const get = await handleTags(mkTypesReq("GET", "/types/thing"), store, "/thing");
     const body = await get.json() as any;
     expect(body.relationships).toEqual(vocab);
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for a top-level array", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for a top-level array", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: ["not", "a", "map"] }),
+      mkTypesReq("PUT", "/types/person", { relationships: ["not", "a", "map"] }),
       store,
       "/person",
     );
@@ -7405,9 +8221,9 @@ describe("HTTP /tags", async () => {
     expect(body.error.length).toBeGreaterThan(0);
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for a top-level primitive", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for a top-level primitive", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: "just-a-string" as unknown as Record<string, unknown> }),
+      mkTypesReq("PUT", "/types/person", { relationships: "just-a-string" as unknown as Record<string, unknown> }),
       store,
       "/person",
     );
@@ -7416,9 +8232,9 @@ describe("HTTP /tags", async () => {
     expect(body.error_type).toBe("invalid_relationships");
   });
 
-  test("PUT /tags/:name returns 400 invalid_relationships for an empty relationship key", async () => {
+  test("PUT /types/:name returns 400 invalid_relationships for an empty relationship key", async () => {
     const res = await handleTags(
-      mkReq("PUT", "/tags/person", { relationships: { "": { from: "a", to: "b" } } }),
+      mkTypesReq("PUT", "/types/person", { relationships: { "": { from: "a", to: "b" } } }),
       store,
       "/person",
     );
@@ -7429,10 +8245,10 @@ describe("HTTP /tags", async () => {
     expect(body.error.length).toBeGreaterThan(0);
   });
 
-  test("DELETE /tags/:name removes tag and schema", async () => {
+  test("DELETE /types/:name removes tag and schema", async () => {
     await store.createNote("A", { tags: ["doomed"] });
     await store.upsertTagSchema("doomed", { description: "will be deleted" });
-    const res = await handleTags(mkReq("DELETE", "/tags/doomed"), store, "/doomed");
+    const res = await handleTags(mkTypesReq("DELETE", "/types/doomed"), store, "/doomed");
     const body = await res.json() as any;
     expect(body.deleted).toBe(true);
     expect((await store.listTags()).some((t) => t.name === "doomed")).toBe(false);
@@ -7748,10 +8564,11 @@ describe("stateless MCP transport", async () => {
     expect(toolNames).toContain("request-attachment-download");
     expect(toolNames).not.toContain("request-attachment-upload");
     expect(toolNames).toContain("read-attachment");
-    // Read tier: 7 tools in the eleven-tool shape (T-318 §4; T-476 docs) plus the four
+    // Read tier: 8 tools in the eleven-tool shape (T-318 §4; T-476 docs; T-721 check-applet) plus the four
     // read-tier aliases (query-notes, list-tags, find-path, request-attachment-download).
     expect(toolNames).toContain("docs");
-    expect(toolNames.length).toBe(11);
+    expect(toolNames).toContain("check-applet");
+    expect(toolNames.length).toBe(12);
     // T-407: the mutation tools are hidden under their record names too.
     expect(toolNames).toContain("query-records");
     expect(toolNames).not.toContain("create-record");
@@ -7763,7 +8580,7 @@ describe("stateless MCP transport", async () => {
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:read scope is refused", async () => {
+  test("tools/call of vault-info with description arg is refused at read, write, and admin (read-only tool, T-573)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -7776,131 +8593,143 @@ describe("stateless MCP transport", async () => {
       description: "original description",
     });
 
-    const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "vault-info",
-          arguments: { description: "hijacked description" },
+    for (const [label, auth] of [
+      ["read", { permission: "read" as const, scopes: ["vault:read"], legacyDerived: false, scoped_tags: null }],
+      ["write", { permission: "full" as const, scopes: ["vault:read", "vault:write"], legacyDerived: false, scoped_tags: null }],
+      ["admin", { permission: "full" as const, scopes: ["vault:read", "vault:write", "vault:admin"], legacyDerived: false, scoped_tags: null }],
+    ] as const) {
+      const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "accept": "application/json, text/event-stream",
         },
-      }),
-    });
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "vault-info",
+            arguments: { description: `attempted by ${label}` },
+          },
+        }),
+      });
 
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "read",
-      scopes: ["vault:read"],
-      legacyDerived: false,
-      scoped_tags: null,
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json() as any;
-    // The tool call must surface as an error (isError: true) and mention
-    // the required scope — the inner guard fired even though the outer tool
-    // gate allowed read-only callers through for stats.
-    expect(body.result.isError).toBe(true);
-    expect(body.result.content[0].text).toContain("vault:admin");
-    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
-
-    // And critically: the vault description must NOT have been mutated.
-    const cfg = readVaultConfig(vaultName);
-    expect(cfg?.description).toBe("original description");
+      const res = await handleScopedMcp(req, vaultName, auth);
+      expect(res.status).toBe(200);
+      const body = await res.json() as any;
+      expect(body.result.isError).toBe(true);
+      expect(body.result.structuredContent.error_type).toBe("invalid_query");
+      expect(body.result.structuredContent.field).toBe("description");
+      expect(body.result.content[0].text).toContain("update-vault");
+      expect(readVaultConfig(vaultName)?.description).toBe("original description");
+    }
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:write scope is refused (re-tier: description-write now needs admin)", async () => {
+  test("tools/call of update-vault with vault:read or vault:write scope is refused (not listed, admin-only)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-write-${Date.now()}`;
+    const vaultName = `scope-update-vault-write-${Date.now()}`;
     writeVaultConfig({
       name: vaultName,
       api_keys: [],
       created_at: new Date().toISOString(),
-      description: "original",
+      description: null,
     });
 
-    const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "vault-info",
-          arguments: { description: "updated via write scope" },
+    for (const scopes of [["vault:read"], ["vault:read", "vault:write"]]) {
+      const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "accept": "application/json, text/event-stream",
         },
-      }),
-    });
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "update-vault",
+            arguments: { description: "updated without admin" },
+          },
+        }),
+      });
 
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "full",
-      scopes: ["vault:read", "vault:write"],
-      legacyDerived: false,
-      scoped_tags: null,
-    });
+      const res = await handleScopedMcp(req, vaultName, {
+        permission: "full",
+        scopes,
+        legacyDerived: false,
+        scoped_tags: null,
+      });
 
-    expect(res.status).toBe(200);
-    const body = await res.json() as any;
-    // Was `isError: false` pre-re-tier — a plain vault:write session could
-    // update the vault's own description. Now needs vault:admin.
-    expect(body.result.isError).toBe(true);
-    expect(body.result.content[0].text).toContain("vault:admin");
-    expect(body.result.structuredContent.error_type).toBe("insufficient_scope");
-    expect(readVaultConfig(vaultName)?.description).toBe("original");
+      expect(res.status).toBe(200);
+      const body = await res.json() as any;
+      expect(body.result.isError).toBe(true);
+      expect(body.result.structuredContent.error_type).toBe("unknown_tool");
+      expect(readVaultConfig(vaultName)?.description ?? null).toBeNull();
+    }
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg from a tag-scoped admin is refused as tag_scope_violation", async () => {
+  test("tools/call of update-vault from a tag-scoped admin or member is refused (and defense-in-depth throws directly)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
+    const { generateScopedMcpTools } = await import("./mcp-tools.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-tagadmin-${Date.now()}`;
+    const vaultName = `scope-update-vault-tagadmin-${Date.now()}`;
     writeVaultConfig({ name: vaultName, api_keys: [], created_at: new Date().toISOString(), description: "original" });
+
+    const scopedAuth = {
+      permission: "full" as const,
+      scopes: ["vault:read", "vault:write", "vault:admin"],
+      legacyDerived: false,
+      scoped_tags: ["work"],
+    };
     const req = new Request(`http://localhost:1940/vault/${vaultName}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json", "accept": "application/json, text/event-stream" },
       body: JSON.stringify({
         jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "vault-info", arguments: { description: "updated by a tag-scoped admin" } },
+        params: { name: "update-vault", arguments: { description: "updated by a tag-scoped admin" } },
       }),
     });
-    const res = await handleScopedMcp(req, vaultName, {
-      permission: "full",
-      scopes: ["vault:read", "vault:write", "vault:admin"],
-      legacyDerived: false,
-      scoped_tags: ["work"],
-    } as any);
+    const res = await handleScopedMcp(req, vaultName, scopedAuth as any);
     const body = await res.json() as any;
     expect(body.error).toBeUndefined();
     expect(body.result.isError).toBe(true);
-    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation");
+    expect(body.result.structuredContent.error_type).toBe("tag_scope_violation"); // K-8: the reason is named (an unscoped admin has the tool)
+    expect(readVaultConfig(vaultName)?.description).toBe("original");
+
+    // Defense-in-depth: invoking the tool directly bypasses mcp-http's visibleTools filter and still refuses.
+    const scopedDirect = generateScopedMcpTools(vaultName, scopedAuth as any).find((t) => t.name === "update-vault")!;
+    await expect(scopedDirect.execute({ description: "direct scoped" })).rejects.toMatchObject({ error_type: "tag_scope_violation" });
+
+    const memberAuth = {
+      permission: "full" as const,
+      scopes: ["vault:read", "vault:write", "vault:admin"],
+      legacyDerived: false,
+      scoped_tags: null,
+      member: true,
+    };
+    const memberDirect = generateScopedMcpTools(vaultName, memberAuth as any).find((t) => t.name === "update-vault")!;
+    await expect(memberDirect.execute({ description: "direct member" })).rejects.toMatchObject({ error_type: "insufficient_scope" });
     expect(readVaultConfig(vaultName)?.description).toBe("original");
 
     closeAllStores();
   });
 
-  test("tools/call of vault-info with description arg and vault:admin scope is allowed", async () => {
+  test("tools/call of update-vault with description arg and vault:admin scope is allowed", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
-    const vaultName = `scope-vault-info-admin-${Date.now()}`;
+    const vaultName = `scope-update-vault-admin-${Date.now()}`;
     writeVaultConfig({
       name: vaultName,
       api_keys: [],
@@ -7919,7 +8748,7 @@ describe("stateless MCP transport", async () => {
         id: 1,
         method: "tools/call",
         params: {
-          name: "vault-info",
+          name: "update-vault",
           arguments: { description: "updated via admin scope" },
         },
       }),
@@ -7935,26 +8764,24 @@ describe("stateless MCP transport", async () => {
     expect(res.status).toBe(200);
     const body = await res.json() as any;
     expect(body.result.isError).toBeFalsy();
+    expect(JSON.parse(body.result.content[0].text)).toEqual({ name: vaultName, description: "updated via admin scope" });
     expect(readVaultConfig(vaultName)?.description).toBe("updated via admin scope");
 
     closeAllStores();
   });
 
-  // vault#669: the MCP door's `description` write had no runtime type check
-  // (an `as string` cast), so a write/admin caller could persist a non-string
-  // and poison the next `initialize` (serverInstruction's `description.trim()`
-  // throws → -32603 INTERNAL, the first frame, unrepairable in-session — the
-  // bun half of cloud#87). The guard rejects non-string/non-null as an
-  // isError refusal (`error_type: invalid_description`, `field: description`),
-  // the same shape every other MCP refusal takes. `null` still clears.
-  describe("vault-info description type guard (vault#669 / cloud#87)", () => {
+  // vault#669 / T-573: `update-vault`'s `description` write runtime-guards
+  // non-string/non-null values so a caller cannot persist a non-string and
+  // poison the next `initialize`. Rejects as an isError refusal
+  // (`error_type: invalid_description`, `field: description`). `null` still clears.
+  describe("update-vault description type guard (vault#669 / cloud#87 / T-573)", () => {
     for (const [label, value] of [
       ["a number", 123],
       ["an object", { text: "nope" }],
       ["an array", ["a", "b"]],
       ["a boolean", true],
     ] as const) {
-      test(`tools/call vault-info with ${label} description → isError invalid_description refusal, nothing persisted`, async () => {
+      test(`tools/call update-vault with ${label} description → isError invalid_description refusal, nothing persisted`, async () => {
         const { handleScopedMcp } = await import("./mcp-http.ts");
         const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
         const { closeAllStores } = await import("./vault-store.ts");
@@ -7977,7 +8804,7 @@ describe("stateless MCP transport", async () => {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: "vault-info", arguments: { description: value } },
+            params: { name: "update-vault", arguments: { description: value } },
           }),
         });
 
@@ -8031,7 +8858,7 @@ describe("stateless MCP transport", async () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "vault-info", arguments: { description: 123 } },
+          params: { name: "update-vault", arguments: { description: 123 } },
         }),
       });
       const poisonRes = await handleScopedMcp(poisonReq, vaultName, admin as any);
@@ -8080,7 +8907,7 @@ describe("stateless MCP transport", async () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name: "vault-info", arguments: { description: null } },
+          params: { name: "update-vault", arguments: { description: null } },
         }),
       });
 
@@ -8095,6 +8922,7 @@ describe("stateless MCP transport", async () => {
       const body = await res.json() as any;
       expect(body.error).toBeUndefined();
       expect(body.result.isError).toBeFalsy();
+      expect(JSON.parse(body.result.content[0].text)).toEqual({ name: vaultName, description: null });
       // Cleared — readVaultConfig returns null (or undefined) for a cleared
       // description, never the old string.
       expect(readVaultConfig(vaultName)?.description ?? null).toBeNull();
@@ -8234,13 +9062,14 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     return names;
   }
 
-  // T-318 §4: the eleven-tool shape, then the old names still listed as aliases through 0.9.
-  // T-407: the record tools lead; the note-named tools follow as aliases through 0.9.
-  test("vault:read sees the 7 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
+  // T-318 §4: the eleven-tool shape. T-407: the record tools lead. T-700 K-8: of the old names, only the ones Prism's
+  // agent allowlists name stay listed (core mcp-surface.ts OLD_NAMES_PRISM_LISTS); every old name stays callable.
+  test("vault:read sees the 8 read tools, then the read-tier aliases (query-notes, list-tags, find-path, request-attachment-download)", async () => {
     const names = await listToolNames(["vault:read"]);
     expect(names).toEqual([
       "query-records",
       "list-types",
+      "check-applet", // T-721: an applet checked as the app would run it
       "vault-info",
       "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
@@ -8253,7 +9082,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     ]);
   });
 
-  test("vault:read + vault:write sees the 12 writer tools, then the aliases a writer may call", async () => {
+  test("vault:read + vault:write sees the 13 writer tools, then the old names Prism lists", async () => {
     const names = await listToolNames(["vault:read", "vault:write"]);
     expect(names).toEqual([
       "query-records",
@@ -8261,6 +9090,7 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
       "update-record",
       "delete-record",
       "list-types",
+      "check-applet",
       "vault-info",
       "docs", // T-476: Parachute's docs for this version, at every level
       "doctor",
@@ -8275,9 +9105,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
       "delete-note",
       "list-tags",
       "find-path",
-      "request-attachment-upload",
       "request-attachment-download",
     ]);
+    // T-700 K-8: unlisted, still callable (attachment-url {action: "upload"} replaces it).
+    expect(names).not.toContain("request-attachment-upload");
     expect(names).not.toContain("manage-token");
     // Re-tier (this PR): update-tag/delete-tag/rename-tag/merge-tags are now
     // admin-tier — structure/taxonomy curation, not content authorship.
@@ -8289,26 +9120,24 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     expect(names).toContain("delete-note");
   });
 
-  test("vault:admin sees all 27 (13 tools + 14 aliases) including manage-token + prune-schema + the tag-schema tools + all four attachment tools", async () => {
+  test("vault:admin sees all 15 tools and the 7 old names Prism lists (22), including update-vault + manage-keys + all attachment tools", async () => {
     const names = await listToolNames(["vault:read", "vault:write", "vault:admin"]);
-    expect(names).toContain("manage-token");
-    expect(names).toContain("prune-schema");
+    expect(names).toContain("update-vault");
     expect(names).toContain("doctor");
-    expect(names).toContain("update-tag");
-    expect(names).toContain("delete-tag");
-    expect(names).toContain("rename-tag");
-    expect(names).toContain("merge-tags");
-    expect(names).toContain("request-attachment-upload");
+    // T-700 K-8: the old names Prism doesn't list are unlisted, still callable.
+    for (const old of ["manage-token", "prune-schema", "update-tag", "delete-tag", "rename-tag", "merge-tags", "request-attachment-upload"]) {
+      expect(names).not.toContain(old);
+    }
     expect(names).toContain("request-attachment-download");
     expect(names).toContain("read-attachment");
     expect(names).toContain("add-attachment");
     expect(names).toContain("manage-types");
     expect(names).toContain("manage-keys");
     expect(names).toContain("docs");
-    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
+    expect(names.length).toBe(22); // 15 tools + the 7 old names Prism lists (T-700 K-8)
   });
 
-  test("legacy-derived full token sees all 27 (back-compat)", async () => {
+  test("legacy-derived full token sees all 22 (back-compat)", async () => {
     const { handleScopedMcp } = await import("./mcp-http.ts");
     const { writeVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
@@ -8342,9 +9171,10 @@ describe("MCP tools/list scope tiers (vault#376)", () => {
     const body = await res.json() as any;
     const names: string[] = body.result.tools.map((t: any) => t.name);
     expect(names).toContain("docs");
-    expect(names.length).toBe(27); // 13 tools + 14 aliases (T-407: the five note-named tools; T-476: add-attachment, docs)
-    expect(names).toContain("manage-token");
-    expect(names).toContain("prune-schema");
+    expect(names).toContain("update-vault");
+    expect(names.length).toBe(22); // 15 tools + the 7 old names Prism lists (T-700 K-8)
+    expect(names).toContain("manage-keys");
+    expect(names).not.toContain("prune-schema");
     expect(names).toContain("doctor");
     closeAllStores();
   });
@@ -8480,22 +9310,27 @@ describe("MCP write/admin re-tier — scope enforcement at the tools/call layer"
     closeAllStores();
   });
 
-  test("vault:write is DENIED the vault-info description write (now admin-tier)", async () => {
+  test("vault:write is DENIED both vault-info {description} and update-vault (admin-only, T-573)", async () => {
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { closeAllStores } = await import("./vault-store.ts");
 
     const vaultName = `retier-write-vaultinfo-${Date.now()}`;
     writeVaultConfig({ name: vaultName, api_keys: [], created_at: new Date().toISOString(), description: "orig" });
 
-    const result = await callTool(vaultName, ["vault:read", "vault:write"], "vault-info", { description: "nope" });
-    expect(result.result?.isError).toBe(true);
-    expect(result.result.content[0].text).toContain("vault:admin");
+    const viaInfo = await callTool(vaultName, ["vault:read", "vault:write"], "vault-info", { description: "nope" });
+    expect(viaInfo.result?.isError).toBe(true);
+    expect(viaInfo.result.content[0].text).toContain("update-vault");
+    expect(readVaultConfig(vaultName)?.description).toBe("orig");
+
+    const viaUpdate = await callTool(vaultName, ["vault:read", "vault:write"], "update-vault", { description: "nope" });
+    expect(viaUpdate.result?.isError).toBe(true);
+    expect(viaUpdate.result.structuredContent?.error_type).toBe("unknown_tool");
     expect(readVaultConfig(vaultName)?.description).toBe("orig");
 
     closeAllStores();
   });
 
-  test("vault:admin CAN do all of the above — create-note, rename/merge/delete/update-tag, doctor, and the vault-info description write", async () => {
+  test("vault:admin CAN do all of the above — create-note, rename/merge/delete/update-tag, doctor, and update-vault", async () => {
     const { writeVaultConfig, readVaultConfig } = await import("./config.ts");
     const { getVaultStore, closeAllStores } = await import("./vault-store.ts");
 
@@ -8517,8 +9352,8 @@ describe("MCP write/admin re-tier — scope enforcement at the tools/call layer"
     const doctor = await callTool(vaultName, ADMIN, "doctor", {});
     expect(doctor.result?.isError).toBeFalsy();
 
-    const vinfo = await callTool(vaultName, ADMIN, "vault-info", { description: "updated via admin" });
-    expect(vinfo.result?.isError).toBeFalsy();
+    const vupd = await callTool(vaultName, ADMIN, "update-vault", { description: "updated via admin" });
+    expect(vupd.result?.isError).toBeFalsy();
     expect(readVaultConfig(vaultName)?.description).toBe("updated via admin");
 
     const merge = await callTool(vaultName, ADMIN, "merge-tags", { sources: ["b"], target: "a" });

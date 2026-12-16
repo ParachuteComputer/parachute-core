@@ -18,5 +18,7 @@
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  // The vendored @openparachute/push is checked as its own package upstream; here it is typed by its .d.ts (#push).
+  "exclude": ["src/vendor/push/src"]
 }

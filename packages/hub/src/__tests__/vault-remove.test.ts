@@ -341,7 +341,7 @@ describe("vaultRemove — missing operator token", () => {
     });
     expect(code).not.toBe(0);
     expect(calls).toHaveLength(0);
-    expect(sinks.errText()).toContain("rotate-operator");
+    expect(sinks.errText()).toContain("parachute user password");
   });
 
   test("expired operator token → same actionable error, no DELETE sent", async () => {
@@ -353,7 +353,7 @@ describe("vaultRemove — missing operator token", () => {
         // The real error carries its actionable message at the throw site; assert
         // the handler surfaces it verbatim (not a raw 401).
         throw new OperatorTokenExpiredError(
-          "operator token expired — run `parachute auth rotate-operator`",
+          "operator token expired — run `parachute user password`",
         );
       },
       fetch,
@@ -362,7 +362,7 @@ describe("vaultRemove — missing operator token", () => {
     });
     expect(code).not.toBe(0);
     expect(calls).toHaveLength(0);
-    expect(sinks.errText()).toContain("rotate-operator");
+    expect(sinks.errText()).toContain("parachute user password");
   });
 });
 

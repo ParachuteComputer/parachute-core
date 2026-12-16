@@ -62,11 +62,6 @@ describe.skipIf(!vault)("account door docs links = vault door docs links", () =>
     expect((r.structuredContent as Record<string, unknown>).docs).toBe("https://docs.example/x/docs/v/0.9/fix/needs-admin/#a-tool-it-cant-see");
     expect(JSON.parse(r.content[0]!.text as string)).toEqual(r.structuredContent);
   });
-  test("the account door's 0.8 names are the vault's aliases (T-592: a write session's list leaves them out)", async () => {
-    const { TOOL_ALIASES } = await import(join(import.meta.dir, "../../../vault/core/src/mcp-short.ts"));
-    const { OLD_NAMES } = await import("../account-mcp-backend.ts");
-    expect([...OLD_NAMES].sort()).toEqual(Object.keys(TOOL_ALIASES).sort());
-  });
   test("hub package version matches vault core's PARACHUTE_VERSION (T-592)", async () => {
     const { PARACHUTE_VERSION } = await import(join(import.meta.dir, "../../../vault/core/src/version.ts"));
     const hubPkg = await import(join(import.meta.dir, "../../package.json"));

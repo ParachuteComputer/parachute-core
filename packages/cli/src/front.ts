@@ -1,7 +1,7 @@
 // The 0.9 front door (DESIGN-0.9 §1, §6): one command, about a dozen verbs you can guess.
 //
 //   parachute setup | serve | start | stop | restart | status | logs | doctor | vault | keys | user | backup
-//             | upgrade | changes | version
+//             | restore | upgrade | changes | version
 //
 // Each new verb runs code that is already here (the hub's and the vault's commands); this file only maps names.
 // Every old name keeps working through 0.9: it runs as it did and prints one line on stderr saying what replaced it,
@@ -66,14 +66,15 @@ export interface Door {
 type Rewrite = (rest: string[]) => string[];
 
 /**
- * New verbs, mapped onto today's commands (longest prefix first). `keys` and `changes` are answered by core itself
- * (keys.ts, changes below), so they pass through unchanged.
+ * New verbs, mapped onto today's commands (longest prefix first). `keys`, `changes`, `backup` and `restore` are
+ * answered by core itself (keys.ts, changes below, backup.ts, restore.ts), so they pass through unchanged.
  */
 const VERBS: [string[], Rewrite][] = [
   [["user", "list"], (r) => ["auth", "list-users", ...r]],
   [["user", "password"], (r) => ["auth", "set-password", ...r]],
   [["user", "2fa"], (r) => ["auth", "2fa", ...r]],
   [["user", "pubkey", "add"], (r) => ["auth", "link-pubkey", ...r]],
+  [["user", "erase"], (r) => ["auth", "erase-user", ...r]],
   [["setup", "expose"], (r) => ["expose", ...r]],
   // `setup mcp [claude]`: the vault's MCP installer, which wires Claude Code (its one client today).
   [["setup", "mcp"], (r) => ["vault", "mcp-install", ...(["claude", "claude-code"].includes(r[0] ?? "") ? r.slice(1) : r)]],
@@ -85,11 +86,6 @@ const VERBS: [string[], Rewrite][] = [
   [["vault", "channel", "detach"], (r) => ["vault", "detach-channel", ...r]],
   [["vault", "channel", "list"], (r) => ["vault", "list-channels", ...r]],
   [["vault", "channel", "sync"], (r) => ["vault", "sync-channels", ...r]],
-  [["backup", "now"], (r) => ["vault", "backup", ...r]],
-  [["backup", "list"], (r) => ["vault", "backup", "status", ...r]],
-  [["backup", "status"], (r) => ["vault", "backup", "status", ...r]],
-  [["backup", "schedule"], (r) => ["vault", "backup", "--schedule", ...r]],
-  [["backup"], (r) => ["vault", "backup", ...r]],
   // `tokens` is what agents type looking for their keys (DESIGN §1, real use): an alias of `keys`, with no notice.
   [["tokens"], (r) => ["keys", ...r]],
 ];
@@ -198,6 +194,20 @@ export function announce(n: Notice, home: string, now = new Date()): void {
   }
 }
 
+/** `parachute user --help`: the people who sign in. */
+export function userHelp(): string {
+  return [
+    "parachute user — manage the people who sign in",
+    "",
+    "  parachute user list [--json]            list hub accounts",
+    "  parachute user password                 set or change an account password",
+    "  parachute user 2fa <status|enroll|disenroll>   manage two-factor authentication",
+    "  parachute user pubkey add <pubkey>      link a Nostr pubkey to an account",
+    "  parachute user erase <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]",
+    "                                          permanently erase a person and their solely-owned vaults",
+  ].join("\n");
+}
+
 /** `parachute help`: the front door, in four groups. `help --all` adds every command today's names still answer. */
 export function frontHelp(): string {
   return [
@@ -217,11 +227,12 @@ export function frontHelp(): string {
     "  config get|set|unset          the settings file, parachute.yaml (port, origin, vault descriptions)",
     "",
     "Safety",
-    "  backup [now|list|schedule]    the vaults' backups",
+    "  backup [now|status|list|verify|schedule]   the whole home, nightly (docs/BACKUPS.md)",
+    "  restore [<snapshot>] [--vault <name> --as <new>]   put a snapshot or an export back",
     "  doctor [--fix]                check, and repair what is safe to repair",
     "",
     "About",
-    "  user list|password|2fa|pubkey add   the people who sign in",
+    "  user list|password|2fa|pubkey add|erase   the people who sign in",
     "  changes [--json] [<old name>]       what 0.9 renamed, and what replaced it",
     "  version [--json]",
     "",

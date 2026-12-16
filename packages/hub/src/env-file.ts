@@ -1,14 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /**
  * Minimal `.env` round-tripping for files we own.
  *
  * Used by:
- *   - auto-wire (writing SCRIBE_AUTH_TOKEN / SCRIBE_URL into vault .env)
- *   - scribe provider setup (writing GROQ_API_KEY etc. into scribe .env)
- *   - lifecycle.start (reading scribe .env values into the spawn env so the
- *     process actually sees the keys it was configured with)
+ *   - `vault-hub-origin-env` (syncing `PARACHUTE_HUB_ORIGIN` into vault `.env`)
+ *   - `serve-boot` (reading per-service `.env` values into the spawn env)
+ *   - `unwireScribeAuth` (cleaning up legacy scribe keys on `uninstall scribe`)
+ *   - the CLI's scribe-row migration (`packages/cli/src/scribe-migration.ts`)
  *
  * Scope intentionally narrow:
  *   - `KEY=value` lines (`=` is the first character, value is everything after)
@@ -81,6 +81,8 @@ export function removeEnvLine(lines: string[], key: string): string[] {
 export function writeEnvFile(path: string, lines: readonly string[]): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, `${lines.join("\n")}\n`);
+  // These files hold secrets (tokens): owner-only, as the vault's own writer leaves them.
+  writeFileSync(tmp, `${lines.join("\n")}\n`, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
   renameSync(tmp, path);
 }

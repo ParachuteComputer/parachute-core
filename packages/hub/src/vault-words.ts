@@ -22,7 +22,7 @@ import { HOST_ADMIN_SCOPE } from "./admin-vaults.ts";
 import { validateAccessToken } from "./jwt-sign.ts";
 import { personLevelOnVault } from "./key-level.ts";
 import { openInvites } from "./share-invites.ts";
-import { isHubAdmin } from "./users.ts";
+import { isHubAdmin, vaultVerbsForRole } from "./users.ts";
 
 export interface VaultWords {
   for: string | null;
@@ -84,6 +84,26 @@ export function sharedWith(db: Database, userId: string, vault: string, now: Dat
   const others = db.query<{ role: string }, [string, string]>("SELECT role FROM user_vaults WHERE vault_name = ? AND user_id <> ?").all(vault, userId);
   const rows = [...legacy, ...others];
   return { shared: rows.length > 0, othersWrite: rows.some((r) => r.role !== "read") };
+}
+
+/**
+ * Is a shared `vault` still `userId`'s own (T-641: "your shared vault", `BriefVault.owned`)? Its skills steer their AI
+ * only if nobody else can write a skill there, so erring the other way from `sharedWith`: owned only when they are the
+ * box's one hub admin, no one else holds a role that may mint admin on it (`write` does, vaultVerbsForRole; `member`
+ * and `read` don't), no open older invite would hand one out, and it is bound to no channel (whose roster the hub
+ * doesn't rule). A vault theirs alone is owned without asking.
+ */
+export function ownsShared(db: Database, userId: string, vault: string, now: Date = new Date()): boolean {
+  if (!isHubAdmin(db, userId)) return false;
+  if (db.query("SELECT 1 FROM users WHERE hub_role = 'admin' AND id <> ? LIMIT 1").get(userId)) return false;
+  if (db.query("SELECT 1 FROM channel_vaults WHERE vault = ? LIMIT 1").get(vault)) return false;
+  const others = db.query<{ role: string }, [string, string]>("SELECT role FROM user_vaults WHERE vault_name = ? AND user_id <> ?").all(vault, userId);
+  const legacy = db
+    .query<{ role: string }, [string, string]>(
+      "SELECT role FROM invites WHERE vault_name = ? AND provision_vault = 0 AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses",
+    )
+    .all(vault, now.toISOString());
+  return ![...others, ...legacy].some((r) => vaultVerbsForRole(r.role).includes("admin"));
 }
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });

@@ -4,7 +4,7 @@
 // vault's words), and never a reply that looks like data (`{error, error_type}` could be taken for a record).
 // Only the protocol's own errors (bad JSON, an unknown method) stay JSON-RPC errors.
 import { describe, expect, test } from "bun:test";
-import { accountToken, door, fp, lacks, mcp, runId, safeFetch, token } from "./_door.ts";
+import { accountSession, door, fp, lacks, mcp, runId, safeFetch, token } from "./_door.ts";
 
 /** A raw tools/call, so a JSON-RPC error can't hide behind the SDK's throw. */
 async function call(url: string, bearer: string, name: string, args: Record<string, unknown>): Promise<any> {
@@ -83,6 +83,7 @@ describe("one way to refuse", () => {
       // the record door speaks of records, and hands back what a writer needs to try again
       expect(stale.result.structuredContent.record_id).toBe(made.id);
       expect(stale.result.structuredContent.current_updated_at).toBeString();
+      expect(stale.result.structuredContent.hint).toContain("updatedAt");
       oneShape("blind-write", await call(url, w, "update-note", { id: path, content: "blind" }), "precondition_required");
       oneShape("missing-record", await call(url, w, "query-records", { id: `${path}-nope` }), "not_found");
       oneShape("missing-note", await call(url, w, "query-notes", { id: `${path}-nope` }), "not_found");
@@ -113,10 +114,9 @@ describe("one way to refuse", () => {
   });
 
   // The box's 2026-07-28 door is its own code (mcp-modern.ts, SDK v2) beside the 2025 one, and it is the door Claude
-  // Code reaches for skills. It refuses as the 2025 door does, word for word. It comes with the Skills extension, so a
-  // door without that isn't asked here (Cloud's own 2026-07-28 handler serves it since parachute-cloud #449); the 2025
-  // test above holds every door. No fingerprints: the 2025 door's are the record, and this one must equal them.
-  test.skipIf(lacks("skills-extension"))("the vault door on a 2026-07-28 connection: the same refusals, the same words", async () => {
+  // Code reaches for skills. It refuses as the 2025 door does, word for word (Cloud's own 2026-07-28 handler serves it
+  // since parachute-cloud #449). No fingerprints: the 2025 door's are the record, and this one must equal them.
+  test("the vault door on a 2026-07-28 connection: the same refusals, the same words", async () => {
     const url = `${door().vaultOrigin}/vault/${door().vault}/mcp`;
     const w = await token("write");
     const c = await mcp("write");
@@ -147,23 +147,27 @@ describe("one way to refuse", () => {
     }
   });
 
-  // The account door with the account credential: a cloud-style door's account door doesn't take it for tools yet
-  // (deliberate.json multi-vault-door, as annotations.test.ts); its own refusals are held by its own tests there.
-  test.skipIf(lacks("multi-vault-door"))("the account door: an unknown tool and a vault's refusal through it", async () => {
-    const url = `${door().issuer}/account/mcp`;
-    const bearer = await accountToken();
-    oneShape("account.unknown-tool", await call(url, bearer, "no-such-tool", {}), "unknown_tool");
-    // a vault's refusal comes through the account door as the vault said it
-    const missing = await call(url, bearer, "query-records", { vault: door().vault, id: `${runId("refuse")}/nope` });
-    const rows = missing.result?.isError ? null : JSON.parse(missing.result?.content?.[0]?.text ?? "null");
-    if (rows?.results) {
-      // the fan-out (query-records across vaults): each vault's refusal is its row, with the vault's own type
-      const row = rows.results.find((x: any) => x.vault === door().vault);
-      expect(row?.error_type).toBe("not_found");
-      expect(typeof row?.error).toBe("string");
-      fp("refusals/account.fan-out-row", Object.keys(row).sort());
-    } else {
-      oneShape("account.vault-refusal", missing, "not_found");
+  // The account door through a session every door accepts (accountSession).
+  test.skipIf(lacks("account-door-key") && lacks("oauth-approval"))("the account door: an unknown tool and a vault's refusal through it", async () => {
+    const d = door();
+    const s = await accountSession({ levels: { [d.vault]: "write" } });
+    try {
+      const url = d.accountMcp;
+      oneShape("account.unknown-tool", await call(url, s.bearer, "no-such-tool", {}), "unknown_tool");
+      // a vault's refusal comes through the account door as the vault said it
+      const missing = await call(url, s.bearer, "query-records", { vault: d.vault, id: `${runId("refuse")}/nope` });
+      const rows = missing.result?.isError ? null : JSON.parse(missing.result?.content?.[0]?.text ?? "null");
+      if (rows?.results) {
+        // the fan-out (query-records across vaults): each vault's refusal is its row, with the vault's own type
+        const row = rows.results.find((x: any) => x.vault === d.vault);
+        expect(row?.error_type).toBe("not_found");
+        expect(typeof row?.error).toBe("string");
+        fp("refusals/account.fan-out-row", Object.keys(row).sort());
+      } else {
+        oneShape("account.vault-refusal", missing, "not_found");
+      }
+    } finally {
+      await s.close();
     }
   });
 });

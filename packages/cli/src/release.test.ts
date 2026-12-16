@@ -4,7 +4,7 @@
 // the real 0.8 in the contract (lifecycle/upgrade "rollback --restore").
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keepRevocations, SourceUnusable, type NotCarried, defaultChannel } from "./release.ts";
@@ -91,4 +91,29 @@ describe("the channel a home follows when nothing says", () => {
     expect(defaultChannel("0.9.0-pre.4")).toBe("next");
     expect(defaultChannel("0.9.0")).toBe("latest");
   });
+});
+
+describe("a fresh home is never taken for 0.8 (T-700 P1-1)", () => {
+  // The real program on a home that doesn't exist yet: its first command makes it (and a vault), its second must not
+  // read it as a 0.8 home and back it up as an upgrade.
+  const CORE = join(import.meta.dir, "parachute-core.ts");
+  const run = (home: string, args: string[]) => {
+    const r = Bun.spawnSync([process.execPath, CORE, ...args], { env: { ...process.env, PARACHUTE_HOME: home, HOME: join(dir, "user") }, stdout: "pipe", stderr: "pipe" });
+    return { code: r.exitCode ?? 1, out: `${r.stdout.toString()}${r.stderr.toString()}` };
+  };
+
+  test("vault new on a fresh home, then any command: no 0.8 → 0.9 step, no upgrade backup; recorded as this release's", () => {
+    const base = mkdtempSync(join(dir, "fresh-"));
+    const home = join(base, ".parachute");
+    const made = run(home, ["vault", "new", "alpha", "--no-mirror"]);
+    expect(made.code, made.out).toBe(0);
+    const second = run(home, ["vault", "list"]);
+    expect(second.code, second.out).toBe(0);
+    expect(second.out).not.toContain("backing up its databases first");
+    expect(second.out).not.toMatch(/0\.8 → /);
+    expect(existsSync(join(base, "parachute-upgrade"))).toBe(false);
+    const r = JSON.parse(readFileSync(join(home, "run", "release.json"), "utf8"));
+    expect(r.previous).toBeNull();
+    expect(r.backup).toBeNull();
+  }, 60_000);
 });

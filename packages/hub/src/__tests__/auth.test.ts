@@ -691,7 +691,7 @@ describe("parachute auth rotate-operator", () => {
       };
       const { code, stderr } = await captureOutput(() => auth(["rotate-operator"], deps));
       expect(code).toBe(1);
-      expect(stderr).toContain("set-password");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -1375,6 +1375,23 @@ describe("parachute auth mint-token", () => {
     }
   });
 
+  test("a vault scope with a fourth part is refused, pointing at --permissions (T-797 L4: it minted an unusable aud)", async () => {
+    const tmp = makeTmp();
+    try {
+      const deps: AuthDeps = { dbPath: tmp.dbPath, configDir: tmp.dir, isInteractive: () => false };
+      await captureOutput(() => auth(["set-password", "--password", "pw"], deps));
+      const { code, stdout, stderr } = await captureOutput(() =>
+        auth(["mint-token", "--scope", "vault:work:write:tags=client,session"], deps),
+      );
+      expect(code).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("vault:<name>:<verb>");
+      expect(stderr).toContain("scoped_tags");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
   test("no operator.token on disk is an actionable error", async () => {
     const tmp = makeTmp();
     try {
@@ -1386,7 +1403,7 @@ describe("parachute auth mint-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("operator.token");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -1567,7 +1584,7 @@ describe("parachute auth mint-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("lacks parachute:host:auth scope");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
       expect(stdout).toBe("");
     } finally {
       tmp.cleanup();
@@ -2438,7 +2455,7 @@ describe("parachute auth revoke-token", () => {
       const { code, stderr } = await captureOutput(() => auth(["revoke-token", "any-jti"], deps));
       expect(code).toBe(1);
       expect(stderr).toContain("lacks parachute:host:auth scope");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -2452,7 +2469,7 @@ describe("parachute auth revoke-token", () => {
       );
       expect(code).toBe(1);
       expect(stderr).toContain("operator.token");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
     } finally {
       tmp.cleanup();
     }
@@ -2488,7 +2505,7 @@ describe("parachute auth revoke-token", () => {
       // The error NAMES the reason, and the remedy.
       expect(stderr).toContain("live operator token");
       expect(stderr).toContain("module-ops");
-      expect(stderr).toContain("rotate-operator");
+      expect(stderr).toContain("parachute user password");
       expect(stderr).toContain("--break-glass");
 
       // The row is untouched — the guard refuses, it doesn't half-revoke.

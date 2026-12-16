@@ -15,14 +15,22 @@ server:
 vaults:
   notes:
     description: "What this vault is for."  # beats `description` in vault/data/notes/vault.yaml
+backup:                           # the home's nightly backup (docs/BACKUPS.md)
+  schedule: "03:00"               # or "off" (env PARACHUTE_BACKUP_SCHEDULE)
+  dir: /mnt/second-disk/parachute # default: <home>-backups beside the home; must exist (env PARACHUTE_BACKUP_DIR)
+  post_hook: restic backup "$1"   # run after each backup with the snapshot's path (env PARACHUTE_BACKUP_POST_HOOK)
 ```
 
 ## Which value wins
 
-1. an environment variable (`PORT`, `PARACHUTE_BIND_HOST`, `PARACHUTE_HUB_ORIGIN`, `PARACHUTE_APP_ORIGIN`, `PARACHUTE_HUB_ORIGINS`);
+1. an environment variable (`PORT`, `PARACHUTE_BIND_HOST`, `PARACHUTE_HUB_ORIGIN`, `PARACHUTE_APP_ORIGIN`, `PARACHUTE_HUB_ORIGINS`,
+   `PARACHUTE_BACKUP_SCHEDULE`, `PARACHUTE_BACKUP_DIR`, `PARACHUTE_BACKUP_POST_HOOK`);
 2. `parachute.yaml`;
 3. the old file (`vault.yaml`'s `description`);
-4. the default (port 1939, bind 127.0.0.1, nothing for the others).
+4. the default (port 1939, bind 127.0.0.1, backups daily at 03:00 beside the home, nothing for the others).
+
+The `backup.*` settings are read each time a backup runs, so a running server sees an edit without a restart. The
+others take effect at the next start.
 
 One exception: for the hub's own issuer, an origin set on the admin page (`hub_settings.hub_origin`) wins over both the env var and the file. Tokens minted by CLI commands use the env var, then the file. `config get server.origin` does not read the admin page's value.
 
@@ -60,7 +68,7 @@ valid YAML stops `parachute serve` with `parachute.yaml: line N: …`; other com
 
 A small YAML subset: nested maps by indentation (spaces), `key: value`, `- item` lists (indented under their key) or
 `[a, b]`, plain, `"double"` or `'single'` quoted text, `|` block text, and `#` comments. Anchors, folded text (`>`) and
-tabs are errors, and so is a dotted key (`server.port: 1`): nest it. A misspelt key under `server` or a vault (`prot:`) is ignored with a warning naming the nearest setting; other unknown keys are left alone silently.
+tabs are errors, and so is a dotted key (`server.port: 1`): nest it. A misspelt key under `server`, `backup` or a vault (`prot:`) is ignored with a warning naming the nearest setting; other unknown keys are left alone silently.
 
 ## Not in the file yet
 

@@ -215,23 +215,38 @@ describe("safety/on-behalf: REST", () => {
 
   test("a via or by in the body or in any other header changes nothing", async () => {
     const forged = { "Parachute-Via": "key:other", "X-Parachute-Via": "key:other", "Parachute-By": "someone", "X-On-Behalf-Of": "client-1", "Parachute-Acts-For": "unforced.dev" };
-    const body = (path: string) => ({ content: "forged?", path, createdBy: "someone", createdVia: "key:other", created_by: "someone", created_via: "key:other", actor: "someone", via: "key:other" });
+    const forgedBody = (path: string) => ({ content: "forged?", path, createdBy: "someone", createdVia: "key:other", created_by: "someone", created_via: "key:other", actor: "someone", via: "key:other" });
     for (const [token, extra, by] of [
       [plain, {}, null],
       [granted, {}, null],
       [granted, { [HEADER]: "client-1" }, `${granted.name}:client-1`],
     ] as const) {
-      const path = `onbehalf/forge/${id()}`;
-      const r = await api(token.token, "POST", "/notes", body(path), { ...forged, ...extra });
-      if (r.status === 201) {
-        const n = (await record(path)).body;
-        expect(n.createdVia).toBe(`key:${token.name}`);
-        if (by) expect(n.createdBy).toBe(by);
+      // Forged headers on a valid write must succeed and leave via/by untouched (never masked by body-key 400s).
+      const path = `onbehalf/forge-hdr/${id()}`;
+      const r = await api(token.token, "POST", "/notes", { content: "forged?", path }, { ...forged, ...extra });
+      expect(r.status, r.text.slice(0, 200)).toBe(201);
+      const n = (await record(path)).body;
+      expect(n.createdVia).toBe(`key:${token.name}`);
+      if (by) expect(n.createdBy).toBe(by);
+      else {
+        expect(n.createdBy).not.toContain("someone");
+        expect(n.createdBy).not.toContain(":");
+      }
+      // Forged body fields must either be refused (400, nothing written) or ignored.
+      const bPath = `onbehalf/forge-body/${id()}`;
+      const rb = await api(token.token, "POST", "/notes", forgedBody(bPath), { ...forged, ...extra });
+      if (rb.status === 201) {
+        const nb = (await record(bPath)).body;
+        expect(nb.createdVia).toBe(`key:${token.name}`);
+        if (by) expect(nb.createdBy).toBe(by);
         else {
-          expect(n.createdBy).not.toContain("someone");
-          expect(n.createdBy).not.toContain(":");
+          expect(nb.createdBy).not.toContain("someone");
+          expect(nb.createdBy).not.toContain(":");
         }
-      } else expect(r.status).toBe(400);
+      } else {
+        expect(rb.status).toBe(400);
+        expect((await record(bPath)).status).toBe(404);
+      }
     }
   });
 });

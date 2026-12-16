@@ -16,7 +16,7 @@
 // from `auth mint-token` does. Type scopes and denies (`--types`, `--deny`) are refused until 0.9.1 enforces them, so
 // no key is ever broader than what was asked for.
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { hubDbPath, openHubDb } from "@openparachute/hub/src/hub-db.ts";
 import { KEY_NAME_RE, listKeys, onBehalfNameProblem, type KeyView } from "@openparachute/hub/src/keys.ts";
@@ -66,7 +66,27 @@ function value(args: string[], i: number, flag: string): string {
   return v;
 }
 
+function existingVaults(home: string): string[] {
+  const dataDir = join(home, "vault", "data");
+  if (!existsSync(dataDir)) return [];
+  try {
+    return readdirSync(dataDir)
+      .filter(
+        (n) =>
+          !n.startsWith(".") &&
+          (existsSync(join(dataDir, n, "vault.yaml")) || existsSync(join(dataDir, n, "vault.db"))),
+      )
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
 function keysNew(args: string[]): KeysResult {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(usage().split("\n")[1]);
+    return { exit: 0 };
+  }
   const [name, ...rest] = args;
   if (!name || name.startsWith("-")) {
     console.error("parachute keys new: name the key, e.g. `parachute keys new uni-tasks --vault uni --can write`");
@@ -119,6 +139,15 @@ function keysNew(args: string[]): KeysResult {
       return { exit: 2 };
     }
   }
+  const vaults = existingVaults(homeDir());
+  if (!vaults.includes(vault)) {
+    const available =
+      vaults.length > 0
+        ? `existing vaults: ${vaults.join(", ")}`
+        : "no vaults exist yet (create one with `parachute vault new <name>`)";
+    console.error(`parachute keys new: vault '${vault}' does not exist (${available})`);
+    return { exit: 1 };
+  }
   holdKeysLock();
   const taken = withHubDb((db) => db.prepare("SELECT 1 FROM keys WHERE name = ?").get(name));
   if (taken) {
@@ -129,15 +158,40 @@ function keysNew(args: string[]): KeysResult {
   return { argv: ["auth", "mint-token", "--scope", levels.map((l) => `vault:${vault}:${l}`).join(" "), "--label", name, ...pass] };
 }
 
+const REVOKE_FLAGS = new Set(["--json", "--break-glass"]);
+
 function keysRevoke(args: string[]): KeysResult {
-  const target = args.find((a) => !a.startsWith("-"));
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(usage().split("\n")[2]);
+    return { exit: 0 };
+  }
+  const unknownFlag = args.find((a) => a.startsWith("-") && !REVOKE_FLAGS.has(a));
+  if (unknownFlag) {
+    console.error(`parachute keys revoke: unknown flag '${unknownFlag}'\nusage: ${usage().split("\n")[2]}`);
+    return { exit: 2 };
+  }
+  const positionals = args.filter((a) => !a.startsWith("-"));
   const flags = args.filter((a) => a.startsWith("-"));
-  if (!target) {
+  if (positionals.length === 0) {
     console.error("parachute keys revoke: name the key (parachute keys list) or give its jti");
     return { exit: 2 };
   }
-  const row = withHubDb((db) => db.prepare("SELECT jti FROM keys WHERE name = ?").get(target) as { jti: string } | null);
-  return { argv: ["auth", "revoke-token", row?.jti ?? target, ...flags] };
+  if (positionals.length > 1) {
+    console.error(`parachute keys revoke: unexpected argument '${positionals[1]}'\nusage: ${usage().split("\n")[2]}`);
+    return { exit: 2 };
+  }
+  const target = positionals[0]!;
+  const found = withHubDb((db) => {
+    const byName = db.prepare("SELECT jti FROM keys WHERE name = ?").get(target) as { jti: string } | null;
+    if (byName) return byName.jti;
+    const byJti = db.prepare("SELECT jti FROM tokens WHERE jti = ?").get(target) as { jti: string } | null;
+    return byJti ? byJti.jti : null;
+  });
+  if (!found) {
+    console.error(`parachute keys revoke: no key or token '${target}' found (run \`parachute keys list --all\` to see keys)`);
+    return { exit: 1 };
+  }
+  return { argv: ["auth", "revoke-token", found, ...flags] };
 }
 
 function show(keys: KeyView[], users: Map<string, string>): string[] {

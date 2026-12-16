@@ -78,11 +78,11 @@ export function printPublic2FAWarning(opts: Public2FAWarningOpts): boolean {
   log("  your authenticator app) materially raises the bar:");
   log("");
   log(`    ${opts.publicUrl}/account/2fa     # scan a QR code in your browser`);
-  log("    parachute auth 2fa enroll         # or enroll from the terminal");
+  log("    parachute user 2fa enroll         # or enroll from the terminal");
   log("");
   log("  It's a recommendation, not a requirement — your hub is up either way.");
   log("  While you're at it, make sure your owner password is a strong one:");
   log("");
-  log("    parachute auth set-password");
+  log("    parachute user password");
   return true;
 }

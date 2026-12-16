@@ -81,11 +81,11 @@ A mental model for "where is my data?" and "what can I poke at?" after the one-c
 
 `config.yaml` is the one file written at 0600 because it holds the bcrypt owner-password hash and the plaintext TOTP secret (legacy fields kept for hub's expose-posture-check; the standalone consent flow they used to gate was retired in 0.4.x — workstream E). `.env` is written with your umask default (typically 0644); if you add webhook API keys there, tighten the mode yourself. SQLite DBs follow your umask.
 
-The vault SQLite database runs in **WAL** (write-ahead logging) journal mode for multi-process concurrent access — the daemon, CLI tools, and out-of-process consumers (e.g. `parachute-runner` polling `tag:job`) can read concurrently while the daemon writes, without lock contention. WAL adds two sidecar files alongside `vault.db`: `vault.db-wal` (the journal) and `vault.db-shm` (shared-memory index). Both are recreated on demand; **don't back them up separately** — `parachute-vault backup` snapshots only `vault.db` via `VACUUM INTO`, which produces a consistent full-DB copy without needing the sidecars. If you copy a vault by hand, `vault.db` alone is sufficient on a checkpointed database; if you must capture an in-flight write, copy all three files. If WAL can't be enabled (NFS, some FUSE / Docker volume drivers don't support the `-shm` region), vault logs `[vault] WAL mode could not be enabled` on startup and falls back to the legacy single-writer mode.
+The vault SQLite database runs in **WAL** (write-ahead logging) journal mode for multi-process concurrent access — the daemon, CLI tools, and out-of-process consumers (e.g. `parachute-runner` polling `tag:job`) can read concurrently while the daemon writes, without lock contention. WAL adds two sidecar files alongside `vault.db`: `vault.db-wal` (the journal) and `vault.db-shm` (shared-memory index). Both are recreated on demand; **don't back them up separately** — `parachute backup` snapshots only `vault.db` via `VACUUM INTO`, which produces a consistent full-DB copy without needing the sidecars. If you copy a vault by hand, `vault.db` alone is sufficient on a checkpointed database; if you must capture an in-flight write, copy all three files. If WAL can't be enabled (NFS, some FUSE / Docker volume drivers don't support the `-shm` region), vault logs `[vault] WAL mode could not be enabled` on startup and falls back to the legacy single-writer mode.
 
 ### Registered externally
 
-- **macOS**: a launchd user agent labelled `computer.parachute.vault` (plus `computer.parachute.vault.backup` if you ran `vault backup --schedule`).
+- **macOS**: a launchd user agent labelled `computer.parachute.vault` (an older `computer.parachute.vault.backup` agent is removed by `parachute serve` and by `uninstall`).
 - **Linux + systemd**: a user service named `parachute-vault.service` (managed via `systemctl --user`).
 - **Neither of the above**: `vault init` prints a reminder to start the server yourself (`bun src/server.ts` or Docker). No service registration.
 
@@ -246,24 +246,25 @@ parachute-vault restart                    # apply config changes (bounces the d
 parachute-vault serve                      # run the server in the foreground (no daemon)
 parachute-vault logs                       # stream vault.log + vault.err (tail -f)
 
-# Backup
-parachute-vault backup                         # one-shot backup to configured destinations
-parachute-vault backup --schedule daily        # hourly | daily | weekly | manual (macOS launchd)
-parachute-vault backup status                  # schedule, last run, destinations, next run
+# Backup (the whole home; docs/BACKUPS.md)
+parachute backup now                           # back up now; the server also does it nightly at 03:00
+parachute backup status                        # ok, never, stale, failed, off, same-disk or degraded (a vault.db missing: exit 1)
 ```
 
 ## MCP tools (13 core, + attachments + admin)
 
 **0.9 (T-318, T-407):** `tools/list` leads with eleven tools: `query-records`, `create-record`, `update-record`,
 `delete-record`, `list-types`, `vault-info`, `doctor`, `read-attachment`, `attachment-url`, `manage-types`,
-`manage-keys`, and `add-attachment` for a writer (T-476), and `docs` at every level (T-476). The record tools speak `body` and `fields` for what the note tools call `content` and `metadata`. The
-names below stay listed and working as deprecated aliases through 0.9 and go at 1.0; each use is counted in the
+`update-vault` and `manage-keys` for an admin (T-573), and `add-attachment` for a writer (T-476), and `docs` at every level (T-476). The record tools speak `body` and `fields` for what the note tools call `content` and `metadata`. The
+names below keep working as deprecated aliases through 0.9 and go at 1.0 (since T-700 K-8 only the seven Prism's
+allowlists name stay on `tools/list`: `query-notes`, `create-note`, `update-note`, `delete-note`, `list-tags`,
+`find-path`, `request-attachment-download`; the rest are callable but unlisted); each use is counted in the
 home's `run/deprecations.json` (`parachute changes` prints the counts).
 
 **Notes**: `query-notes` (universal read — single by ID/path, filter, search, graph neighborhood), `create-note` (single or batch), `update-note` (single or batch — content, tags, links, metadata), `delete-note` (single or a list; `erase_history` with admin forgets every version)
 **Tags**: `list-tags` (with optional schema detail), `update-tag` (upsert description + schema fields), `delete-tag`, `rename-tag`, `merge-tags`
 **Graph**: `find-path` (BFS between two notes)
-**Vault**: `vault-info` (get/update description + stats)
+**Vault**: `vault-info` (description, types and stats; only reads), `update-vault` (set or clear the description; admin, T-573)
 **Admin**: `prune-schema`, `doctor` (taxonomy/metadata integrity scan), `manage-token`
 **Docs** (T-476): `docs` reads Parachute's docs for the version this box runs, as markdown: `docs {search: "…"}`
 finds pages, `docs {topic: "fix/needs-admin"}` reads one (`/docs/v/<major.minor>/<topic>.md` on the site, else the
@@ -376,15 +377,26 @@ triggers:
       webhook: https://example.com/announce
 ```
 
+Besides `created` and `updated`, `events` may list `attachment.transcribed`: the trigger then POSTs the event (`json`
+only) when one of a matching note's recordings finishes or fails transcription. Its `when.metadata` sees the event's
+fields as `event.status`, `event.source` and so on; it skips write-back events unless it names `event.source`.
+
 **Two-phase markers**: On match, the trigger sets `<name>_pending_at` metadata before calling the webhook, then replaces it with `<name>_rendered_at` on success. This prevents re-entry and concurrent runs.
 
 #### Send modes
 
 | Mode | Request format | Response format | Use case |
 |---|---|---|---|
-| `json` (default) | POST `{ trigger, event, note }` as JSON | `{ content?, metadata?, attachments?, skipped_reason? }` | General-purpose webhooks |
-| `attachment` | POST first audio attachment as multipart/form-data (Whisper API format) | `{ text }` — written to note.content | Transcription (e.g., scribe on :3200) |
+| `json` (default) | POST `{ trigger, event, note }` as JSON | `{ content?, metadata?, attachments?, skipped_reason? }` | General-purpose webhooks (including `attachment.transcribed`) |
+| `attachment` *(deprecated)* | POST first audio attachment as multipart/form-data (Whisper API format) | `{ text }` — written to note.content | Legacy transcription hook — **deprecated until 1.0**; migrate to `transcription.engine: http` + `attachment.transcribed` (`send: json`) |
 | `content` | POST `{ input: note.content, model, voice }` as JSON (OpenAI TTS format) | Binary audio — saved as attachment | Text-to-speech (e.g., narrate on :3100) |
+
+> **Deprecation notice:** `send: attachment` remains functional until 1.0 for backward compatibility, and logs a deprecation warning at boot and when such a trigger is created or updated. Use the built-in `http` transcription engine (`transcription.engine: http`) together with a `send: json` trigger subscribed to `events: [attachment.transcribed]` instead.
+
+A `json` answer's `attachments: [{path, mimeType}]` may name only a file the note already has, or one written in the
+last hour in the upload shape (`<YYYY-MM-DD>/<ms>-<uuid><ext>` under the vault's assets folder, as
+`POST /api/storage/upload` writes it). Any other path is skipped, and the note gets `<name>_attachments_refused: <count>`
+(T-684): an answer can't hang another record's file on a note.
 
 **Example flow — voice note transcription:**
 1. Daily app uploads audio via `POST /api/storage/upload`, creates note tagged `voice` with no content
@@ -407,42 +419,89 @@ Webhook servers (scribe, narrate) are stateless — they don't need vault's API 
 Two paths feed the same transcription worker; they differ in how the
 result surfaces.
 
-**Auto-transcribe (vault#353).** When the operator flips
-`auto_transcribe.enabled: true` in vault's config AND scribe is
-reachable (registered in `~/.parachute/services.json`, or pointed at
-via `SCRIBE_URL`), any audio attachment uploaded to the vault is
-automatically queued for transcription. The worker writes a sibling
-`<attachment-path>.transcript.md` note with the transcript text +
-frontmatter linking back to the audio (`transcript_of`,
-`transcript_status`, `transcript_duration_ms`, etc.). Failures land as
-the same note with `transcript_status: failed` and the cause in
-`transcript_error`; the original audio is preserved. Operators can
-retry a failed transcript via `POST /vault/<name>/api/notes/<note-id>/retry-transcription`.
+**Auto-transcribe.** When `auto_transcribe.enabled` is true (default) and a
+transcription engine is ready (`local` or `http`), any audio attachment
+uploaded to the vault is automatically queued for transcription. The worker
+writes a sibling `<attachment-path>.transcript.md` note with the transcript
+text + frontmatter linking back to the audio (`transcript_of`,
+`transcript_status`, `transcript_duration_ms`, etc.). Failures land as the
+same note with `transcript_status: failed` and the cause in
+`transcript_error`; the original audio is preserved. Operators can retry
+failed transcriptions — or trigger on-demand transcription for a specific
+audio/video attachment via `{ "attachment_id": "<id>" }` — using
+`POST /vault/<name>/api/records/<id>/retry-transcription` (or `/api/notes/<id>/retry-transcription`).
+Without `attachment_id`, a note-level retry re-queues every failed transcribable
+attachment on the note.
 
-**Explicit `transcribe: true` (legacy, Lens flow).** Callers that already
-know at upload time that an audio file should be transcribed pass
-`transcribe: true` to `POST /api/notes/{id}/attachments`. The vault
-stamps the attachment with `transcribe_status: "pending"` and the note
-with `transcribe_stub: true`. The worker replaces the literal
-`_Transcript pending._` placeholder in the note body with the transcript
-on success (or the whole body if no placeholder is present).
+**Explicit `transcribe: true` (voice memo flow).** Callers that want the
+transcript in the note body pass `transcribe: true` to
+`POST /api/notes/{id}/attachments` (or on an upload ticket). The vault stamps
+the attachment with `transcribe_status: "pending"` and the note with
+`transcribe_stub: true`. The worker replaces the literal `_Transcript pending._`
+placeholder in the note body with the transcript on success (or appends if the
+user edited the note while pending).
 
-Service discovery is automatic — when scribe lands in
-`~/.parachute/services.json` (the canonical hub-maintained registry),
-vault picks up its URL on next restart. The `SCRIBE_URL` env var still
-wins when set. The shared bearer for vault→scribe auth is generated
-once at first boot and persisted to `~/.parachute/vault/.env` as
-`SCRIBE_AUTH_TOKEN`; mirror that value into scribe's
-`SCRIBE_AUTH_TOKEN` env so scribe accepts the Authorization header.
+**Engines and configuration (`parachute.yaml` / env):**
 
-The worker POSTs audio as multipart to
-`${SCRIBE_URL}/v1/audio/transcriptions` and expects `{ text: string }`
-back. On success it records `transcript` + `transcribe_done_at` +
-`transcribe_duration_ms` on the attachment row regardless of the
-result-surface path. Failures retry with exponential backoff up to three
-attempts before flipping `transcribe_status` to `"failed"`; 4xx
-responses carrying `error_code` (e.g. `missing_provider`) are treated as
-terminal on the first failure.
+- `transcription.engine` (`TRANSCRIPTION_ENGINE`): `local` (default; whisper.cpp
+  via `parachute-vault transcription install`), `http` (any OpenAI-compatible
+  `/v1/audio/transcriptions` server), or `off`. Legacy `TRANSCRIPTION_PROVIDER`
+  (`whisper-cpp` → `local`, `scribe-http` → `http`) is accepted for one release.
+- `transcription.model` (`TRANSCRIPTION_MODEL`): model id (catalog default for
+  `local`; forwarded as the `model` multipart field for `http` when set, unless
+  it is a local whisper.cpp catalog id; for Groq use `whisper-large-v3`).
+- `transcription.url` (`TRANSCRIPTION_URL`): base URL for the `http` engine
+  (a trailing `/v1` is fine; falls back to legacy `SCRIBE_URL` for one release).
+- `TRANSCRIPTION_TOKEN` (`.env` secret): optional Bearer token for the `http`
+  engine (falls back to legacy `SCRIBE_AUTH_TOKEN` for one release).
+- `transcription.http_extensions` (`TRANSCRIPTION_HTTP_EXTENSIONS`, default
+  `true` on a box): sends Parachute extension form parts (`diarize`, `context`)
+  on `http` requests. Set `false` for strict third-party OpenAI-compatible APIs.
+- `transcription.cleanup.url` (`TRANSCRIPTION_CLEANUP_URL`, default **off** on a
+  box): optional OpenAI-compatible chat-completions endpoint for punctuation,
+  casing, and hesitation-filler cleanup. Every cleanup output is checked by a
+  deterministic word-preservation faithfulness guard; any added, altered,
+  reordered, or dropped content word (or endpoint error) falls back to the raw
+  transcript.
+- `transcription.cleanup.model` (`TRANSCRIPTION_CLEANUP_MODEL`): optional model
+  id forwarded to the cleanup endpoint.
+- `TRANSCRIPTION_CLEANUP_TOKEN` (`.env` secret): optional Bearer token for the
+  cleanup endpoint.
+
+The `http` engine POSTs multipart audio with `response_format=verbose_json` to
+`${TRANSCRIPTION_URL}/v1/audio/transcriptions` and accepts both `verbose_json`
+(`{ text, duration?, language?, segments?, speakers? }`) and plain `{ text }`.
+A box that still has a `parachute-scribe` row in `services.json` is migrated
+once, at `parachute serve`: `TRANSCRIPTION_ENGINE=http`, `TRANSCRIPTION_URL` and
+(from `SCRIBE_AUTH_TOKEN`) `TRANSCRIPTION_TOKEN` are written to
+`~/.parachute/vault/.env`, unless an engine is already chosen; `parachute
+uninstall scribe` removes them again. With `transcription.engine: off`, uploads
+are not transcribed and no failed transcript notes are written.
+
+Request timeouts scale with audio duration (the upload's `duration_ms`: `max(120 s, 2 × duration)`, capped
+at 60 min). On success the worker records the unified attachment metadata contract on the attachment row:
+`transcript` (always the raw ASR words, even when cleaned text was written to the note body),
+`transcribe_cleaned` (`true` only when cleaned text passed the faithfulness guard), `transcribe_audio_seconds`
+(`number | null`, from provider duration when reported), `transcribe_duration_ms`, `transcribe_engine`
+(`"local"` or `"http"`), `transcribe_model` (`string | null`), and `transcribe_done_at`. Failures retry 5xx /
+network errors with exponential backoff up to three attempts before flipping `transcribe_status` to `"failed"`
+with `transcribe_error` and `transcribe_error_code`; 4xx responses are treated as terminal.
+
+The `local` engine transcribes a recording longer than 10 minutes in windows cut at a pause, one at a time; while it
+runs, the attachment carries `transcribe_progress: { done, of }`. A window that keeps failing ends the job `failed`
+with `transcribe_partial: true`, the words so far in `transcript` (and in the transcript note's body, or for a voice
+memo in its own body, followed by `_Transcription incomplete: earlier words kept; retry to finish._`) and
+`transcribe_partial_seconds`, how much audio they cover. A successful retry replaces that block whole. Until a retry succeeds, a failed retry leaves them and the
+note's body alone; a retry that ends partial replaces them only if it covers at least as much audio. `GET /api/vault` reports `transcription.long_audio: true` when the ready engine takes
+a long recording whole (`local` or `http`), so a client need not slice it.
+
+Speakers (T-701 C6): an attach can ask `transcription: { diarize: true | false | "auto" }`, and `vault.yaml`'s
+`transcription.diarize` sets the default (`false`). An engine that can diarize (`http` with extensions, reported as
+`transcription.diarize: true` on `GET /api/vault`) gets the request and the note gets one paragraph per speaker; one
+that can't transcribes plainly and leaves `transcribe_diarize: "wanted"` for a later enricher. Timed segments are kept
+as `<audio path>.transcript.json`, an attachment hidden from listings unless `?include=derived`. An enricher writes
+back with `PUT /api/notes/:id/attachments/:attachmentId/transcript`, and every finished or failed transcription emits
+`attachment.transcribed` to live subscribers and to triggers listening for it (see `docs/HTTP_API.md`).
 
 Per-vault `audio_retention` controls what happens to the audio file on disk once the worker reaches a terminal state. It's readable and mutable at runtime via `GET` / `PATCH /api/vault` (under `config.audio_retention`), or by hand-editing `vault.yaml`.
 
@@ -454,48 +513,19 @@ In every mode the attachment row (and any stored transcript) is preserved; only 
 
 ### Backing up your vault
 
-Your vault is just SQLite DBs + a handful of YAML files under `~/.parachute/vault/`. `parachute-vault backup` snapshots everything into a single timestamped tarball, for a one-shot or a scheduled run.
+`parachute serve` backs up the whole home every night at 03:00: every vault's database and attachment files, the hub's
+accounts and keys, and the settings, into a folder beside the home (`~/.parachute` → `~/.parachute-backups`). Nothing to install or schedule.
 
 ```bash
-parachute-vault backup                         # one-shot — snapshot + ship to destinations
-parachute-vault backup --schedule daily        # register a launchd agent (macOS)
-parachute-vault backup --schedule manual       # stop scheduled backups
-parachute-vault backup status                  # schedule, last run, destinations, next run
+parachute backup now          # back up now
+parachute backup status       # ok, never, stale, failed, off, same-disk or degraded
+parachute backup schedule off # or on, or a time such as 04:30
 ```
 
-Configure destinations in `~/.parachute/vault/config.yaml`:
-
-```yaml
-backup:
-  schedule: daily       # hourly | daily | weekly | manual
-  retention:
-    daily: 7            # last 7 daily snapshots
-    weekly: 4           # last-of-week for 4 weeks
-    monthly: 12         # last-of-month for 12 months
-    yearly: null        # last-of-year, unbounded (null = keep every year forever)
-  destinations:
-    - kind: local
-      path: ~/Library/Mobile Documents/com~apple~CloudDocs/parachute-backups
-```
-
-**Retention is tiered** (grandfather / father / son). After each run, the pruner keeps the union of four tiers:
-
-| Tier    | What it keeps                                          |
-|---------|--------------------------------------------------------|
-| daily   | The N most recent snapshots.                           |
-| weekly  | The last snapshot of each of the last N ISO weeks.     |
-| monthly | The last snapshot of each of the last N calendar months.|
-| yearly  | The last snapshot of each year — `null` means unbounded.|
-
-A snapshot that qualifies for multiple tiers is kept once. Set any tier to `0` to disable it; sparse data (days without a backup) just means some tiers contribute nothing that day. Bucketing uses your local timezone, so calendars line up with what you see, not UTC.
-
-**What's in a snapshot**: atomic `VACUUM INTO` copies of every `vaults/<name>/vault.db`, your `config.yaml`, and each vault's `vault.yaml`, bundled as `parachute-backup-<timestamp>.tar.gz`. Safe under concurrent reads/writes — no need to stop the daemon.
-
-**Restore**: extract the tarball into a fresh `~/.parachute/vault/` and run `parachute-vault init` to re-register the daemon. The DBs and configs drop in place; you don't need any special restore command (for now — a dedicated `vault restore` is coming soon).
-
-Destination kinds shipping in this release: `local` (any filesystem path — including iCloud Drive, a mounted external disk, or an rsync/Syncthing-backed folder). `s3`, `rsync`, and `cloud` destinations are planned but not yet implemented.
-
-On Linux, scheduled runs via systemd timers are a follow-up; for now `parachute-vault backup` works on Linux but you'll need to wire the cron yourself.
+`parachute-vault backup [status] [--schedule]` still answers, and runs the same home backup. The old tarball backup,
+its `backup:` destinations in `config.yaml`, and the macOS launchd agent are gone; `parachute serve` removes the agent
+at its first start. Where the backups go, what's kept, and how to copy them off the machine (`backup.post_hook` with
+restic, rclone or rsync): [docs/BACKUPS.md](../../docs/BACKUPS.md).
 
 #### Pull a backup with cron (0.9.3)
 
@@ -910,8 +940,6 @@ The checks, in the order they're emitted:
 | bun on PATH | `bun` is resolvable via your shell's PATH. Not required once the daemon is installed (`start.sh` embeds an absolute bun path at init time) but missing bun is the #1 first-time-user failure. | `curl -fsSL https://bun.sh/install \| bash` and restart the shell. |
 | MCP entry in `~/.claude.json` | An entry is present. When it is, two follow-ups: the URL's port matches the running vault's port, and the MCP URL is reachable over HTTP (any response — even 401 — counts as reachable). | `parachute-vault mcp-install` to rewrite the entry, or `parachute-vault restart` if the daemon is down. |
 | port `1940` availability | Probes via `lsof` / `ss` and classifies: free, held by our daemon (pass), held by a foreign process (warn), or unknown (tool unavailable → check silently omitted). | Stop the conflicting process, or set a different `PORT` in `~/.parachute/vault/.env` and re-run `vault init`. |
-| backup agent (macOS, only when `backup.schedule != manual`) | The scheduled-backup launchd agent is loaded. | `parachute-vault backup --schedule <hourly\|daily\|weekly>` to reinstall the agent. |
-| backup destinations (only when `backup.schedule != manual`) | At least one destination is configured; each configured destination is writable. | Edit `~/.parachute/vault/config.yaml` under `backup.destinations`, or fix the path's permissions. |
 
 ### Common failure modes
 
@@ -919,7 +947,7 @@ The checks, in the order they're emitted:
 - **MCP entry is stale after moving the repo.** launchd/systemd keeps pointing at the old path. `doctor` flags this as a failed `server.ts at pointer target` check; `parachute-vault init` from the new location rewrites the pointer, wrapper, and daemon registration.
 - **Claude Code shows no vault tools.** Check in order: (1) is the daemon up (`parachute-vault status`)? (2) does `~/.claude.json` have a `parachute-vault` entry with both `url` and a valid `Authorization` header? (3) does the URL's vault name match an existing vault? `parachute-vault doctor` catches the first two. A missing or stale `Authorization` header after a bare `vault mcp-install` is the usual culprit for #2 — see the Claude Code section of [Connecting a client](#connecting-a-client) for how to rewrite it.
 - **Claude Desktop / Daily won't connect via OAuth.** Check the hub is installed and running (`parachute status hub`) — OAuth runs there, not on vault. If you're upgrading from a standalone-vault install where vault used to render its own consent page, run `parachute install hub` to bring up the issuer. See [`UPGRADING.md`](UPGRADING.md#workstream-e--standalone-oauth-retired).
-- **Scheduled backups aren't running.** On macOS: `doctor` flags `backup agent: not loaded` when `schedule` isn't `manual` but the launchd agent is missing — rerun `parachute-vault backup --schedule <freq>` to reinstall it. On Linux: systemd-timer support for backup isn't shipped yet, so `--schedule daily` silently skips the scheduler. Run `parachute-vault backup` from cron (or similar) until that lands.
+- **Backups aren't running.** `parachute doctor` (not `parachute-vault doctor`) has a Backups check, and `parachute backup status` says why: off, never, stale, failed or same-disk. See [docs/BACKUPS.md](../../docs/BACKUPS.md).
 - **Manual `curl` against `/vault/<name>/mcp` returns `406 Not Acceptable`.** The MCP HTTP transport requires both `application/json` and `text/event-stream` in the `Accept` header (it negotiates between the JSON response and the SSE streaming variant). Claude Code's `--mcp-config` http transport sets this automatically — the symptom only shows up when you probe the endpoint by hand. The fix:
 
   ```bash

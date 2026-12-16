@@ -26,11 +26,11 @@
  * let in to write, adds records and uses the types the vault has, and changes none of this.
  */
 import type { Database } from "bun:sqlite";
-import { getTagRecord, listTagSchemas, VALID_FIELD_TYPES } from "./tag-schemas.js";
+import { getPlainTag, getTagRecord, getTypeRecord, listTagSchemas, VALID_FIELD_TYPES } from "./tag-schemas.js";
 import { DEFAULT_TAG_NAME, getTagDescendants, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { hasSkillType, isSkillTypeName, skillTypeNames } from "./skills.js";
 import { reservedType } from "./app-links.js";
-import { DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION } from "./seed-packs.js";
+import { builtinOf, isBuiltinType, isReservedParachuteName } from "./builtin-types.js";
 import { chunkForInClause } from "./sql-in.js";
 import { getNotes, getNoteTagsForNotes } from "./notes.js";
 import { loadSchemaConfig, tagsSatisfyTargets, valueMatchesType, type SchemaField } from "./schema-defaults.js";
@@ -91,7 +91,7 @@ function empty(v: unknown): boolean {
 
 /** The type's creator stamp, or null when it has none (made before this rule, by tagging, or imported). */
 export function typeCreator(db: Database, name: string): TypeWriter | null {
-  const row = db.prepare("SELECT created_by, created_via FROM tags WHERE name = ?").get(name) as
+  const row = db.prepare("SELECT created_by, created_via FROM types WHERE name = ?").get(name) as
     | { created_by: string | null; created_via: string | null }
     | null;
   if (!row || (row.created_by === null && row.created_via === null)) return null;
@@ -100,17 +100,22 @@ export function typeCreator(db: Database, name: string): TypeWriter | null {
 
 /** Does any type name `name` among its parents (whether or not `name` has a row)? Fields flow to a parent's children. */
 export function namedAsParent(db: Database, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM tags t, json_each(CASE WHEN json_valid(t.parent_names) THEN t.parent_names ELSE '[]' END) p WHERE p.value = ? LIMIT 1").get(name);
+  return !!db.prepare("SELECT 1 FROM types t, json_each(CASE WHEN json_valid(t.parents) THEN t.parents ELSE '[]' END) p WHERE p.value = ? LIMIT 1").get(name);
 }
 
 /**
- * Has anyone defined this name as a type yet? No row, or a bare type row that records made by naming it as a type
- * (`create-record {types: ["book"]}`). A plain label (`tags: ["pinned"]`) is not a type nobody defined.
+ * Has anyone defined this name as a type yet? No row (and not a plain tag), or a bare user type row that records
+ * made by naming it as a type (`create-record {types: ["book"]}`).
  */
 export function typeIsUndefined(db: Database, name: string): boolean {
-  const t = getTagRecord(db, name);
-  if (!t) return true;
-  if (t.kind !== "type" || typeCreator(db, name)) return false;
+  if (isBuiltinType(name)) return false;
+  const t = getTypeRecord(db, name);
+  if (!t) {
+    // A plain label in `tags` is not an undefined type
+    const inTags = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(name);
+    return !inTags;
+  }
+  if (t.origin !== "user" || typeCreator(db, name)) return false;
   return empty(t.fields) && empty(t.description) && empty(t.parent_names) && empty(t.relationships);
 }
 
@@ -122,7 +127,7 @@ function notesForType(db: Database, tag: string) {
   for (const chunk of chunkForInClause(tagSet)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db
-      .prepare(`SELECT DISTINCT note_id FROM note_tags WHERE tag_name IN (${placeholders})`)
+      .prepare(`SELECT DISTINCT note_id FROM record_names WHERE name IN (${placeholders})`)
       .all(...chunk) as { note_id: string }[];
     for (const r of rows) idSet.add(r.note_id);
   }
@@ -153,12 +158,12 @@ function migrateCallHint(tag: string, field: string, targetType: SchemaField["ty
             ? "to_boolean"
             : null;
   if (kind) {
-    return `Migrate the values first with \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "${kind}"}, apply: true}\`, then retry \`update\`, or use admin.`;
+    return `Migrate the values first with \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "${kind}"}, apply: true}\`, then retry \`update\`; or an admin key can make the change as it is.`;
   }
   if (targetType === "reference") {
-    return `Fix or remap the unresolved values first (e.g. create the missing records, or run \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`), then retry \`update\`, or use admin.`;
+    return `Fix or remap the unresolved values first (e.g. create the missing records, or run \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`), then retry \`update\`; or an admin key can make the change as it is.`;
   }
-  return `Migrate the values first with \`manage-types {action: "migrate", tag: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, then retry \`update\`, or use admin.`;
+  return `Migrate the values first with \`manage-types {action: "migrate", name: "${tag}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, then retry \`update\`; or an admin key can make the change as it is.`;
 }
 
 /**
@@ -180,7 +185,7 @@ function findLossyRetypeValues(
   const getTargetTags = (noteId: string): string[] => {
     let cached = tagCache.get(noteId);
     if (!cached) {
-      cached = (db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ?").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
+      cached = (db.prepare("SELECT name AS tag_name FROM record_names WHERE note_id = ?").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
       tagCache.set(noteId, cached);
     }
     return cached;
@@ -273,21 +278,36 @@ function findValuesOutsideEnum(db: Database, tag: string, field: string, allowed
 
 /** Extract the constraint/non-evolvable part of a field spec so we can compare cleanly. */
 function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown> {
-  const { type: _t, description: _d, enum: _e, target_tags: _tt, strict, required, indexed, default: dflt, cardinality, ...other } = spec;
+  // Both names of a reference's targets are evolvable (checked below as a lossy retype); T-678: `target_types`, the
+  // documented one, used to land in `other` and made every such change admin-only.
+  // T-797 H1: only keys a field takes count. One it doesn't (`values`, stored before such keys were refused) bound
+  // nothing, so dropping it binds nothing either: it used to land in `other` and made fixing `values` → `enum` admin's.
+  // `many` is `cardinality: "many"` by another name (tag-schemas.ts).
+  const { strict, required, indexed, default: dflt, cardinality, many, fields, open, key, unique } = spec;
   return {
-    ...other,
     strict: strict === true,
     required: required === true,
     indexed: indexed === true,
     ...(dflt !== undefined ? { default: dflt } : {}),
-    cardinality: cardinality ?? "one",
+    cardinality: cardinality ?? (many === true ? "many" : "one"),
+    ...(fields !== undefined ? { fields } : {}),
+    ...(open !== undefined ? { open } : {}),
+    ...(key !== undefined ? { key } : {}),
+    ...(unique !== undefined ? { unique } : {}),
   };
+}
+
+/** The fixed props that differ between two specs, named as a caller writes them. */
+function changedFixedProps(prev: Record<string, unknown>, next: Record<string, unknown>): string[] {
+  const a = fixedFieldProps(prev);
+  const b = fixedFieldProps(next);
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => stable(a[k]) !== stable(b[k]));
 }
 
 /** A name the app or the vault keeps for itself (app-links.ts `reservedType`, plus `guide`): write changes none. */
 function reservedName(name: string): boolean {
   const n = stripTagHash(name).toLowerCase();
-  return reservedType(n) || n === "guide" || n.startsWith("guide/");
+  return isBuiltinType(stripTagHash(name)) || isReservedParachuteName(name) || reservedType(n) || n === "guide" || n.startsWith("guide/");
 }
 
 /**
@@ -362,10 +382,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   }
   const parent = namedAsParent(db, name);
   const undefinedType = typeIsUndefined(db, name) && !parent;
-  const record = getTagRecord(db, name);
+  const record = getTypeRecord(db, name);
+  const plainTag = !record ? getPlainTag(db, name) : null;
   // The app's own types (an applet's manifest field, a view's): write may add a field, as before T-581, and change
   // nothing it has (T-581 review round 4).
-  if (record && record.kind === "type" && reservedName(name)) {
+  if (record && reservedName(name)) {
     if (change.parent_names !== undefined) return needs(`Setting the parents of "${name}", a type the vault keeps for itself,`);
     if (change.description !== undefined && !empty(record.description) && stable(change.description) !== stable(record.description)) {
       return needs(`Changing the description of "${name}", a type the vault keeps for itself,`);
@@ -410,7 +431,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
   if (undefinedType) return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
   // A plain tag: owner write may promote it to a type (across any non-reserved tag), optionally adding non-binding
   // fields, description, or parent_names in the same call.
-  if (record && record.kind !== "type") {
+  if (plainTag) {
     if (change.kind !== "type") return needs(`Changing "${name}", a plain tag,`);
     if (reservedName(name)) return needs(`Making "${name}", a name the vault keeps for itself, a type`);
     return bindingProblem((change.fields ?? {}) as Record<string, unknown>);
@@ -434,18 +455,22 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     if (next.type !== undefined && (typeof next.type !== "string" || !(VALID_FIELD_TYPES as readonly string[]).includes(next.type))) {
       return malformed(`Field "${field}" has invalid type ${JSON.stringify(next.type)}. Valid types: ${VALID_FIELD_TYPES.join(", ")}.`);
     }
-    if (stable(fixedFieldProps(prev)) !== stable(fixedFieldProps(next))) {
+    const changed = changedFixedProps(prev, next);
+    if (changed.length > 0) {
       return needs(
         `Changing the field "${field}" of "${name}"`,
-        `${alone} Changing strict, required, indexed, default, or cardinality on an existing field requires admin.`,
+        `${alone} Changing ${changed.join(", ")} on an existing field requires admin (strict, required, indexed, default, cardinality, fields, open, key and unique bind its records).`,
       );
     }
     const effectiveType = (next.type ?? prev.type) as SchemaField["type"];
-    if (next.target_tags !== undefined && effectiveType !== "reference") {
-      return malformed(`target_tags on "${field}" applies only to reference fields.`);
+    // T-678: `target_types` is the name every reply and schema uses; `target_tags` stays as its old alias (tag-schemas.ts).
+    const nextTargets = next.target_types ?? next.target_tags;
+    const prevTargets = prev.target_types ?? prev.target_tags;
+    if (nextTargets !== undefined && effectiveType !== "reference") {
+      return malformed(`target_types on "${field}" applies only to reference fields.`);
     }
-    if (next.target_tags !== undefined && (!Array.isArray(next.target_tags) || !next.target_tags.every((x) => typeof x === "string"))) {
-      return malformed(`target_tags on "${field}" must be an array of type names.`);
+    if (nextTargets !== undefined && (!Array.isArray(nextTargets) || !nextTargets.every((x) => typeof x === "string"))) {
+      return malformed(`target_types on "${field}" must be an array of type names.`);
     }
     if (next.enum !== undefined && !Array.isArray(next.enum)) {
       return malformed(`enum on "${field}" must be an array of strings.`);
@@ -462,7 +487,7 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
             const list = inUse.map((x) => `${formatValueSample(x.value)} (${x.count})`).join(", ");
             return needs(
               `Removing in-use enum value(s) ${list} from "${field}" on "${name}"`,
-              `${alone} Remap those records first with \`manage-types {action: "migrate", tag: "${name}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`, or use admin.`,
+              `${alone} Remap those records first with \`manage-types {action: "migrate", name: "${name}", field: "${field}", transform: {kind: "remap", map: {...}}, apply: true}\`; or an admin key can remove them as they are.`,
             );
           }
         }
@@ -479,11 +504,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     // Type conversion or target_tags change: lossless iff every existing non-null value on records of this type (and
     // subtypes) matches the new type and (for reference) resolves cleanly to an existing record matching target_tags.
     const typeChanged = prev.type !== next.type;
-    const targetTagsChanged = stable(prev.target_tags) !== stable(next.target_tags);
-    if (typeChanged || (targetTagsChanged && Array.isArray(next.target_tags) && next.target_tags.length > 0)) {
+    const targetTagsChanged = stable(prevTargets) !== stable(nextTargets);
+    if (typeChanged || (targetTagsChanged && Array.isArray(nextTargets) && nextTargets.length > 0)) {
       const cardinality = (next.cardinality ?? prev.cardinality) as SchemaField["cardinality"];
-      const targetTags = Array.isArray(next.target_tags)
-        ? (next.target_tags as string[]).filter((x) => x.length > 0)
+      const targetTags = Array.isArray(nextTargets)
+        ? (nextTargets as string[]).filter((x) => x.length > 0)
         : undefined;
       const bad = findLossyRetypeValues(db, name, field, effectiveType, cardinality, targetTags);
       if (bad.count > 0) {
@@ -531,7 +556,7 @@ export function writeRenameProblem(
   for (const base of new Set([oldName, from])) {
     moves.push({ src: base, dst: to });
     const subRows = db
-      .prepare("SELECT name FROM tags WHERE instr(lower(name), lower(?)) = 1")
+      .prepare("SELECT name FROM types WHERE instr(lower(name), lower(?)) = 1")
       .all(`${base}/`) as { name: string }[];
     for (const r of subRows) moves.push({ src: r.name, dst: `${to}${r.name.slice(base.length)}` });
   }
@@ -621,7 +646,7 @@ export function writeDeleteProblem(
   const namesToCheck = rawTag === name ? [name] : [name, rawTag];
   const placeholders = namesToCheck.map(() => "?").join(", ");
   const recordCount = (
-    db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM note_tags WHERE tag_name IN (${placeholders})`).get(...namesToCheck) as { c: number }
+    db.prepare(`SELECT COUNT(DISTINCT note_id) as c FROM record_names WHERE name IN (${placeholders})`).get(...namesToCheck) as { c: number }
   ).c;
   if (recordCount > 0) {
     return needs(
@@ -722,7 +747,7 @@ export function writeMigrateProblem(
 function othersRecords(db: Database, name: string, writer: TypeWriter | null): boolean {
   if (!writer || writer.by === null || writer.via === null) return tagInUse(db, name);
   return !!db.prepare(
-    "SELECT 1 FROM notes n JOIN note_tags t ON t.note_id = n.id WHERE t.tag_name = ? AND NOT (n.created_by IS ? AND n.created_via IS ? AND n.last_updated_by IS ? AND n.last_updated_via IS ?) LIMIT 1",
+    "SELECT 1 FROM notes n JOIN record_names rn ON rn.note_id = n.id WHERE rn.name = ? AND NOT (n.created_by IS ? AND n.created_via IS ? AND n.last_updated_by IS ? AND n.last_updated_via IS ?) LIMIT 1",
   ).get(name, writer.by, writer.via, writer.by, writer.via);
 }
 
@@ -731,9 +756,9 @@ function indexedElsewhere(db: Database, name: string, field: string): boolean {
   return listTagSchemas(db).some((t) => t.tag !== name && (t.fields?.[field] as { indexed?: unknown } | undefined)?.indexed === true);
 }
 
-/** Does any record carry the tag? */
+/** Does any record carry the type or tag? */
 function tagInUse(db: Database, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM note_tags WHERE tag_name = ? LIMIT 1").get(name);
+  return !!db.prepare("SELECT 1 FROM record_names WHERE name = ? LIMIT 1").get(name);
 }
 
 /**
@@ -755,51 +780,9 @@ export function stampTypeCreator(db: Database, name: string, writer: TypeWriter 
   // Not the maker of a type others' records already carry (review round 2): its maker may replace the description.
   // Nor of another type's parent, whose fields reach records it didn't type.
   if (othersRecords(db, name, writer) || namedAsParent(db, name)) return;
-  db.prepare("UPDATE tags SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
+  db.prepare("UPDATE types SET created_by = ?, created_via = ? WHERE name = ? AND created_by IS NULL AND created_via IS NULL")
     .run(writer.by, writer.via, name);
 }
 
-/**
- * The vault's own description (T-476, 11-30): write access with no tag scope may set it when the vault has none, or
- * only the starter text a new or imported vault is given.
- * Changing or clearing one stays admin (it is the text every AI connection is handed). Both doors, MCP `vault-info
- * {description}` and REST `PATCH /api/vault`, on a box (src/mcp-tools.ts, src/routes.ts) and on Cloud.
- *
- * A member of a shared vault never sets it (`member`; T-476, the fresh-eyes review's finding 2): it is the owner's.
- * So the first writer to set a blank one is always the owner's own connection. A description a member set before
- * this rule is changed like any other, with admin: write is given no way around that, because record text a guest
- * planted could then talk the owner's own AI into replacing the description (the review's confused deputy).
- */
-export function writeMaySetVaultDescription(current: unknown, next: unknown, who: { member?: boolean } = {}): boolean {
-  const blank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && v.trim() === "");
-  if (who.member === true) return false;
-  return (blank(current) || isStarterDescription(current)) && typeof next === "string" && !blank(next);
-}
-
-/**
- * The text a vault starts with (seed-packs.ts DEFAULT_VAULT_DESCRIPTION, IMPORTED_VAULT_DESCRIPTION, in any of their
- * wordings so far, whole) counts as no description: it asks to be replaced with a picture of the vault.
- */
-export function isStarterDescription(v: unknown): boolean {
-  if (typeof v !== "string") return false;
-  const t = v.trim();
-  return t === DEFAULT_VAULT_DESCRIPTION || t === IMPORTED_VAULT_DESCRIPTION || PREVIOUS_STARTER_DESCRIPTIONS.includes(t);
-}
-
-/**
- * The starter texts earlier releases gave a vault (parachute-vault #545, #584), word for word: a vault keeps the one it
- * was given. Matched whole, never by their first words: a person who edited one has a description of their own.
- */
-const PREVIOUS_STARTER_DESCRIPTIONS: readonly string[] = [
-  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" }) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
-  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" }) with a current picture.",
-  "This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the \"Getting Started\" note — it's your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture of what lives here and how to work it — so every future session, yours or another AI's, starts oriented.",
-  "This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read \"Getting Started\" if present. Your first job is to learn the shape that's already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: \"...\" } — an admin-scope action) with a current picture.",
-  'This is a brand-new personal vault — just its starter guides so far; the person it belongs to is probably new to Parachute. Before helping them set it up, read the "Getting Started" note — it\'s your onboarding brief. Short version: start with a conversation, not a filing system; learn how they want to use this and where their notes live today; do one small real thing first. When the vault has real structure, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture of what lives here and how to work it — so every future session, yours or another AI\'s, starts oriented.',
-  'This vault was imported — it arrived with its own notes, tags, and history. Orient before you write: vault-info { include_stats: true }, list-tags, read a sample, and read "Getting Started" if present. Your first job is to learn the shape that\'s already here and reflect it back to the person — not to propose new structure cold. When you understand it, replace this description (vault-info { description: "..." }; write access may replace this starter text, admin any later one) with a current picture.',
-];
-
-/** What a write caller is told when it may not change the vault's description. */
-export const VAULT_DESCRIPTION_WRITE_MAY = "With write access you can set the vault's description while it has none, or only its starter text.";
-/** What a member is told. */
+/** What a member is told when attempting to change the vault's description. */
 export const VAULT_DESCRIPTION_MEMBER = "This vault is shared with you: its description is its owner's to set.";

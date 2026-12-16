@@ -699,7 +699,7 @@ describe("mcp-install flag parsing", () => {
     const res = runCli(["mcp-install"], tmp);
     expect(res.exitCode).toBe(1);
     expect(res.stderr).toMatch(/No operator token found/);
-    expect(res.stderr).toMatch(/parachute auth rotate-operator/);
+    expect(res.stderr).toMatch(/parachute user password/);
   });
 
   test("rejects --mint when no hub is configured (loopback-only)", () => {

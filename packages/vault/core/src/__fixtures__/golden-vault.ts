@@ -59,6 +59,7 @@ export async function buildGoldenVault(store: Store): Promise<void> {
       status: "active",
     },
     created_at: t0,
+    skillAuthority: "owner-below-door",
   });
   await store.createNote("beta body", {
     id: "01HX002",
@@ -66,14 +67,16 @@ export async function buildGoldenVault(store: Store): Promise<void> {
     tags: ["project"],
     metadata: { status: "done" },
     created_at: t0,
+    skillAuthority: "owner-below-door",
   });
-  await store.createNote("unpathed jot", { id: "01HX003", created_at: t0 });
+  await store.createNote("unpathed jot", { id: "01HX003", created_at: t0, skillAuthority: "owner-below-door" });
   // Empty-content skeleton note (vault#323).
   await store.createNote("", {
     id: "01HX004",
     path: "Inbox/skeleton",
     tags: ["project"],
     created_at: t0,
+    skillAuthority: "owner-below-door",
   });
   // Non-md note → forces a .parachute/notes-meta/<id>.yaml sidecar.
   await store.createNote("col1,col2\n1,2\n", {
@@ -83,15 +86,16 @@ export async function buildGoldenVault(store: Store): Promise<void> {
     tags: ["z-other"],
     metadata: { rows: 2 },
     created_at: t0,
+    skillAuthority: "owner-below-door",
   });
 
   await store.createLink("01HX001", "01HX002", "derived-from", { source: "git://example" });
 
   // Pin every timestamp so the export bytes are wall-clock-independent.
   // n1 gets a divergent updated_at to exercise restoreNoteTimestamps.
-  await store.restoreNoteTimestamps("01HX001", t0, t1);
+  await store.restoreNoteTimestamps("01HX001", t0, t1, { skillAuthority: "owner-below-door" });
   for (const id of ["01HX002", "01HX003", "01HX004", "01HX005"]) {
-    await store.restoreNoteTimestamps(id, t0, t0);
+    await store.restoreNoteTimestamps(id, t0, t0, { skillAuthority: "owner-below-door" });
   }
 }
 

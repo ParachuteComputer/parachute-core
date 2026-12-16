@@ -13,6 +13,7 @@
  * older engine ignores it, and a token naming a grant on a vault without the table finds no grant (refused).
  */
 import type { Database } from "bun:sqlite";
+import { scopeableBuiltinProblem } from "./builtin-types.js";
 
 export const GRANT_VERBS = ["read", "create", "update", "delete"] as const;
 export type GrantVerb = (typeof GRANT_VERBS)[number];
@@ -66,6 +67,8 @@ export function checkDoorGrant(id: string, input: unknown, now: Date = new Date(
   let shape: string | null = null;
   for (const name of names) {
     if (!TYPE_NAME_RE.test(name) || name === "*") return { problem: `types: "${name}" can't be granted by name (printable ASCII, no spaces, not *)` };
+    const builtinScopeErr = scopeableBuiltinProblem(name);
+    if (builtinScopeErr) return { problem: `types: ${builtinScopeErr}` };
     const verbs = (types as Record<string, unknown>)[name];
     if (!Array.isArray(verbs) || verbs.some((v) => typeof v !== "string")) return { problem: `types.${name}: a list of verbs` };
     const sorted = GRANT_VERBS.filter((v) => (verbs as string[]).includes(v));

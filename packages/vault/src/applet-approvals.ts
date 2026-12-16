@@ -2,8 +2,9 @@
  * Which of a vault's applets the person approved, by the hash of their code (T-476, Parachute applets inside Claude).
  *
  * The Parachute app runs an applet's code only when the person approved that exact code: on a device that holds their
- * key, Allow signs a Nostr event (kind 30479) and writes it to `Parachute/Approvals/<host>/<vault>/<record id>`, tagged
- * `parachute-approval`, under `fields.approval` (the app's docs/design/APP-RECORD.md "Running needs a signed approval",
+ * key, Allow signs a Nostr event (kind 30479) and writes it to `Parachute/Approvals/<host>/<vault>/<record id>`, typed
+ * `parachute/approval`, as `fields.event` (schema 34; before it, tagged `parachute-approval` under `fields.approval`;
+ * the app's docs/design/APP-RECORD.md "Running needs a signed approval",
  * src/applet/approvals.ts). The MCP App surface (mcp-app.ts) offers an applet to Claude by the same rule, read here on
  * the server: the approval's signature holds, its signer is one of the keys the hub linked to the person (never a key
  * named in the vault: anyone who can write the vault can write an event), it names this vault, this record and this
@@ -25,7 +26,9 @@ import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
 export const APPROVAL_KIND = 30479;
-export const APPROVAL_TAG = "parachute-approval";
+/** Schema 34 (T-643): the built-in types an approval and an applet carry (before: the tags `parachute-approval`, `applet`). */
+export const APPROVAL_TYPE = "parachute/approval";
+export const APPLET_TYPE = "parachute/applet";
 export const APPROVAL_FOLDER = "Parachute/Approvals/";
 /** How far ahead of the server's clock an approval's number or time may be (the app's SKEW_S). */
 const SKEW_S = 600;

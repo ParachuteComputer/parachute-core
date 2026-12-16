@@ -64,7 +64,7 @@ async function digest(store: SqliteStore): Promise<{ lines: string[]; sha: strin
 }
 
 describe("list items with a colon", () => {
-  it("export, re-import: digests equal", async () => {
+  it.each([1, 3] as const)("export, re-import: digests equal (format %d)", async (format) => {
     const source = new SqliteStore(new Database(":memory:"));
     await source.upsertTagRecord("event", { fields: { status: { type: "string", enum: ["a:b", "https://x", "plain"] } } });
     await source.createNote("body", {
@@ -77,7 +77,7 @@ describe("list items with a colon", () => {
         scalar: "https://example.org/s",
       },
     });
-    await exportVaultToDir(source, { outDir: dir, exportedAt: "2026-11-06T00:00:00.000Z" });
+    await exportVaultToDir(source, { outDir: dir, format, exportedAt: "2026-11-06T00:00:00.000Z" });
     const target = new SqliteStore(new Database(":memory:"));
     await importPortableVault(target, { inDir: dir });
     const [before, after] = [await digest(source), await digest(target)];
@@ -85,7 +85,7 @@ describe("list items with a colon", () => {
     expect(after.sha).toBe(before.sha);
     // And it stays put: the next export of the import writes the same bytes.
     const again = join(dir, "again");
-    await exportVaultToDir(target, { outDir: again, exportedAt: "2026-11-06T00:00:00.000Z" });
+    await exportVaultToDir(target, { outDir: again, format, exportedAt: "2026-11-06T00:00:00.000Z" });
     expect(readFileSync(join(again, "Fake/one.md"), "utf8")).toBe(readFileSync(join(dir, "Fake/one.md"), "utf8"));
   });
 
@@ -96,7 +96,8 @@ describe("list items with a colon", () => {
       metadata: { scalar: "https://example.org/s", people: [{ address: "mailto:sam@example.org" }], plain: ["no colon"] },
       created_at: "2026-11-06T00:00:00.000Z",
     });
-    await exportVaultToDir(source, { outDir: dir, exportedAt: "2026-11-06T00:00:00.000Z" });
+    // Existing mirrors hold format 1 files: their bytes must not move.
+    await exportVaultToDir(source, { outDir: dir, format: 1, exportedAt: "2026-11-06T00:00:00.000Z" });
     const text = readFileSync(join(dir, "Fake/two.md"), "utf8");
     expect(text).toContain("  scalar: https://example.org/s\n");
     expect(text).toContain("    - address: mailto:sam@example.org\n");

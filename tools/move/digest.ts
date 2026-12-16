@@ -11,7 +11,9 @@
 // Sections (each a sha256 over sorted lines, one line per item):
 //   notes            id, path, extension, sha256(body without trailing newlines), fields (keys sorted), tags
 //                    (sorted; on 0.9 the note door's `tags` holds types too), created_at, updated_at
-//   links            source id, target id, relationship
+//   links            source id, target id, relationship: links that reach a record. Schema 35 also keeps links that
+//                    don't (state missing, ambiguous, orphaned or external, target NULL) and can hold one link twice
+//                    (written in the text and added by `links.add`); neither counts, so a 0.8 box and a 0.9 door agree
 //   attachments      note id, path, mime type, sha256 of the file's bytes
 //   tags_in_use      names on at least one note
 //   tag_schemas      each name with a description, fields, relationships or parents: those four
@@ -186,7 +188,11 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
   const d = new Database(dbFile, { readonly: true });
   try {
     const tagsOf = new Map<string, string[]>();
-    for (const r of d.query("SELECT note_id, tag_name FROM note_tags").all() as Array<{ note_id: string; tag_name: string }>) {
+    // Schema 34 (T-643): a record's types are in record_types, beside its plain tags in note_tags; the note door
+    // lists both in `tags`, so the digest does too.
+    const hasTypes = (d.query("SELECT name FROM sqlite_master WHERE type='table' AND name='types'").all() as unknown[]).length > 0;
+    const memberships = `SELECT note_id, tag_name FROM note_tags${hasTypes ? " UNION ALL SELECT note_id, type_name AS tag_name FROM record_types" : ""}`;
+    for (const r of d.query(memberships).all() as Array<{ note_id: string; tag_name: string }>) {
       (tagsOf.get(r.note_id) ?? tagsOf.set(r.note_id, []).get(r.note_id)!).push(r.tag_name);
     }
     const notes = d.query("SELECT id, path, extension, content, metadata, created_at, updated_at, created_by, created_via FROM notes").all() as any[];
@@ -194,9 +200,9 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
     const noteLines = notes.map((n) =>
       noteLine({ id: n.id, path: n.path, ext: n.extension, content: n.content, meta: safeParse(n.metadata || "{}"), tags: tagsOf.get(n.id) ?? [], c: n.created_at, u: n.updated_at }),
     );
-    const linkRows = d.query("SELECT source_id, target_id, relationship, metadata FROM links").all() as any[];
-    const links = linkRows.map((l) => `${l.source_id}\t${l.target_id}\t${l.relationship}`);
-    const linkMeta = linkRows.filter((l) => linkMetaOf(l.relationship, l.metadata) !== null).map((l) => JSON.stringify([l.source_id, l.target_id, l.relationship, linkMetaOf(l.relationship, l.metadata)]));
+    const linkRows = d.query("SELECT source_id, target_id, relationship, metadata FROM links WHERE target_id IS NOT NULL").all() as any[];
+    const links = [...new Set(linkRows.map((l) => `${l.source_id}\t${l.target_id}\t${l.relationship}`))];
+    const linkMeta = [...new Set(linkRows.filter((l) => linkMetaOf(l.relationship, l.metadata) !== null).map((l) => JSON.stringify([l.source_id, l.target_id, l.relationship, linkMetaOf(l.relationship, l.metadata)])))];
     const attRows = d.query("SELECT note_id, path, mime_type, metadata FROM attachments").all() as any[];
     const files: FileFact[] = [];
     const atts = attRows.map((a) => {
@@ -207,7 +213,15 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
     });
     const attMeta = attRows.filter((a) => metaOf(a.metadata) !== null).map((a) => JSON.stringify([a.note_id, a.path, metaOf(a.metadata)]));
     const hasKind = (d.query("PRAGMA table_info(tags)").all() as Array<{ name: string }>).some((c) => c.name === "kind");
-    const tagTable = d.query(`SELECT name, description, fields, relationships, parent_names${hasKind ? ", kind" : ""} FROM tags`).all() as any[];
+    // Schema 34: types (a person's own; the built-in definitions come from the registry, not the vault's data) and
+    // plain tags are two tables.
+    const tagTable = (hasTypes
+      ? d.query(
+          "SELECT name, description, fields, relationships, parents AS parent_names, 'type' AS kind FROM types WHERE origin != 'builtin' " +
+            "UNION ALL SELECT name, description, NULL AS fields, NULL AS relationships, NULL AS parent_names, 'tag' AS kind FROM tags",
+        )
+      : d.query(`SELECT name, description, fields, relationships, parent_names${hasKind ? ", kind" : ""} FROM tags`)
+    ).all() as any[];
     const tagRows = tagTable.map((t) => tagLine(t.name, [t.description, t.fields, t.relationships, t.parent_names])).filter((l): l is string => l !== null);
     const bareTypes = tagTable.filter((t) => t.kind === "type" && empty(metaOf(t.fields)) && empty(metaOf(t.parent_names))).map((t) => String(t.name));
     const hasVersions = (d.query("SELECT name FROM sqlite_master WHERE type='table' AND name='note_versions'").all() as unknown[]).length > 0;
@@ -234,12 +248,15 @@ export async function digestFromBox(dbFile: string, assetsDir: string, vault: st
   }
 }
 
+/** How many links each way a schema 35 list page shows (`LIST_ITEMS` in core's link-reads.ts). */
+const LIST_LINKS = 5;
+
 /** Any door's vault, through its REST. `get` answers a path under the vault (`/api/...`) with a read credential. */
 export async function digestOverRest(get: (path: string) => Promise<Response>, vault: string): Promise<Digest> {
   const notes: any[] = [];
   const PAGE = 200;
   for (let off = 0; ; off += PAGE) {
-    const r = await get(`/api/notes?include_content=true&include_links=true&include_attachments=true&sort=asc&limit=${PAGE}&offset=${off}`);
+    const r = await get(`/api/notes?include_hidden=true&include_content=true&include_links=true&include_attachments=true&sort=asc&limit=${PAGE}&offset=${off}`);
     if (!r.ok) throw new Error(`digest: reading notes gave ${r.status}`);
     const page = (await r.json()) as any[];
     notes.push(...page);
@@ -253,11 +270,33 @@ export async function digestOverRest(get: (path: string) => Promise<Response>, v
   );
   const links = new Set<string>();
   const linkMeta = new Set<string>();
+  const addLink = (source: string, target: string, relationship: string, metadata: unknown) => {
+    links.add(`${source}\t${target}\t${relationship}`);
+    if (linkMetaOf(relationship, metadata) !== null) linkMeta.add(JSON.stringify([source, target, relationship, linkMetaOf(relationship, metadata)]));
+  };
   for (const n of notes) {
-    for (const l of n.links ?? []) {
-      links.add(`${l.sourceId}\t${l.targetId}\t${l.relationship}`);
-      if (linkMetaOf(l.relationship, l.metadata) !== null) linkMeta.add(JSON.stringify([l.sourceId, l.targetId, l.relationship, linkMetaOf(l.relationship, l.metadata)]));
+    if (Array.isArray(n.links)) {
+      // Before schema 35: every link of the note, both directions, as rows.
+      for (const l of n.links) addLink(l.sourceId, l.targetId, l.relationship, l.metadata);
+      continue;
     }
+    // Schema 35: a list page shows the first few links each way. Each link is someone's link out, so the links out
+    // are the whole set; read them in pages when the list page may have cut them short. Links out of the vault
+    // (`href`) are left out, as above.
+    const shown = (n.links?.out ?? []) as any[];
+    let out = shown;
+    if (shown.length >= LIST_LINKS) {
+      out = [];
+      for (let offset: number | undefined = 0; offset !== undefined; ) {
+        const spec = encodeURIComponent(JSON.stringify({ direction: "out", limit: 100, offset }));
+        const r = await get(`/api/notes/${encodeURIComponent(n.id)}?include_links=${spec}`);
+        if (!r.ok) throw new Error(`digest: reading the links of ${n.id} gave ${r.status}`);
+        const slice = ((await r.json()) as { links?: { items?: any[]; next_offset?: number } }).links ?? {};
+        out.push(...(slice.items ?? []));
+        offset = slice.next_offset;
+      }
+    }
+    for (const l of out) if (l.id) addLink(n.id, l.id, l.relationship, l.metadata);
   }
   const atts: string[] = [];
   const attMeta: string[] = [];
@@ -278,7 +317,16 @@ export async function digestOverRest(get: (path: string) => Promise<Response>, v
   const description = ((await info.json()) as { description?: string | null }).description ?? null;
   const tagsRes = await get("/api/tags?include_schema=true");
   if (!tagsRes.ok) throw new Error(`digest: reading types gave ${tagsRes.status}`);
-  const tagTable = (await tagsRes.json()) as any[];
+  let tagTable = (await tagsRes.json()) as any[];
+  // Schema 34 (T-643): /api/tags holds plain tags only (rows without `kind`); the types are at /api/types, hidden ones
+  // included, less the built-in definitions (the registry's, not the vault's data). Before, /api/tags held both.
+  if (tagTable.every((t) => t.kind === undefined)) {
+    const typesRes = await get("/api/types?include_schema=true&include_hidden=true");
+    if (typesRes.ok) {
+      const types = ((await typesRes.json()) as any[]).filter((t) => t.origin !== "builtin").map((t) => ({ ...t, kind: "type" }));
+      tagTable = [...types, ...tagTable.map((t) => ({ ...t, kind: "tag" }))];
+    }
+  }
   const tagRows = tagTable.map((t) => tagLine(t.name, [t.description, t.fields, t.relationships, t.parent_names])).filter((l): l is string => l !== null);
   const bareTypes = tagTable.filter((t) => t.kind === "type" && empty(metaOf(t.fields)) && empty(metaOf(t.parent_names))).map((t) => String(t.name));
   return pack({

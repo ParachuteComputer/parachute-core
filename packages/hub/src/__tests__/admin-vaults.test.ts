@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { getVaultOwner, recordVaultOwner } from "../vault-owners.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -333,6 +334,56 @@ describe("POST /vaults — body validation", () => {
 });
 
 describe("POST /vaults — orchestration", () => {
+  test("a signed-in admin who makes a vault owns it (vault_owners, T-751)", async () => {
+    const h = makeHarness();
+    try {
+      const db = openHubDb(hubDbPath(h.dir));
+      try {
+        rotateSigningKey(db);
+        const admin = await createUser(db, "operator", "operator-password-1234", {
+          passwordChanged: true,
+        });
+        const { token } = await signAccessToken(db, {
+          sub: admin.id,
+          scopes: [HOST_ADMIN_SCOPE],
+          audience: "operator",
+          clientId: "test-client",
+          issuer: ISSUER,
+        });
+        upsertService(
+          { name: "parachute-vault", port: 1940, paths: ["/vault/default"], health: "/health", version: "0.3.5" },
+          h.manifestPath,
+        );
+        const runCommand = async (_cmd: readonly string[]): Promise<RunResult> => {
+          upsertService(
+            {
+              name: "parachute-vault",
+              port: 1940,
+              paths: ["/vault/default", "/vault/work"],
+              health: "/health",
+              version: "0.3.5",
+            },
+            h.manifestPath,
+          );
+          return { exitCode: 0, stdout: vaultCreateJson("work"), stderr: "" };
+        };
+        const res = await call({
+          db,
+          manifestPath: h.manifestPath,
+          body: { name: "work" },
+          runCommand,
+          authHeader: `Bearer ${token}`,
+        });
+        expect(res.status).toBe(201);
+        expect(getVaultOwner(db, "work")).toBe(admin.id);
+      } finally {
+        db.close();
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("201 on happy path with vault already registered → calls `parachute-vault create`", async () => {
     const h = makeHarness();
     try {
@@ -350,6 +401,8 @@ describe("POST /vaults — orchestration", () => {
           },
           h.manifestPath,
         );
+        // A row left by a same-name vault removed outside the hub (T-751): an unowned create must not inherit it.
+        recordVaultOwner(db, "work", "someone-long-gone");
         const calls: Array<readonly string[]> = [];
         const runCommand = async (cmd: readonly string[]): Promise<RunResult> => {
           calls.push(cmd);
@@ -378,6 +431,8 @@ describe("POST /vaults — orchestration", () => {
         expect(body.url).toBe(`${ISSUER}/vault/work`);
         expect(body.version).toBe("0.3.5");
         expect(calls).toEqual([["parachute-vault", "create", "work", "--json"]]);
+        // The token names no person (an operator mint): the vault stays unowned (T-751).
+        expect(getVaultOwner(db, "work")).toBeNull();
       } finally {
         db.close();
       }
@@ -841,6 +896,7 @@ describe("POST /vaults — method gating", () => {
 
 import { handleDeleteVault } from "../admin-vaults.ts";
 import { registerClient } from "../clients.ts";
+import { setMute, listMutes } from "../push-store.ts";
 import { putConnection, readConnections } from "../connections-store.ts";
 import { findGrant, recordGrant } from "../grants.ts";
 import { findInviteByHash, issueInvite } from "../invites.ts";
@@ -1195,6 +1251,8 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
         //     the cascade; the default row stays (a re-created same-name vault
         //     must not inherit a stale cap).
         setVaultCap(db, "work", 1024 * 1024 * 1024);
+        recordVaultOwner(db, "work", alice.id);
+        recordVaultOwner(db, "default", alice.id);
         setVaultCap(db, "default", 2 * 1024 * 1024 * 1024);
         // Two channels bound to the doomed vault (one relay each) plus one
         // bound to `default`, so the cascade has to scope its delete by vault
@@ -1214,6 +1272,11 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
           channelId: "chan-default",
           vault: "default",
         });
+
+        // 4d. push_mutes (T-751): work mutes dropped; default mute stays.
+        setMute(db, alice.id, "work", "");
+        setMute(db, alice.id, "work", "app:reader");
+        setMute(db, alice.id, "default", "");
 
         // 5. Connections: one sourced on work (torn down), one on default (kept).
         putConnection(store, {
@@ -1282,6 +1345,7 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
             invites_invalidated: number;
             vault_cap_removed: boolean;
             channel_vaults_removed: number;
+            push_mutes_removed: number;
             connections_torn_down: number;
             orphaned_channels: string[];
             vault_removed: boolean;
@@ -1338,6 +1402,13 @@ describe("DELETE /vaults/<name> — the identity cascade", () => {
         expect(out.cascade.channel_vaults_removed).toBe(2);
         expect(getChannelVault(db, "buzz.techne.coop", "chan-work-1")).toBeNull();
         expect(getChannelVault(db, "relay.example", "chan-work-2")).toBeNull();
+
+        // 4d. push_mutes (T-751): both work mutes dropped; default mute stays.
+        expect(out.cascade.push_mutes_removed).toBe(2);
+        expect(listMutes(db, alice.id).map((m) => m.vault)).toEqual(["default"]);
+        // 4e. vault_owners (T-751): a vault made again as "work" starts unowned; default keeps its owner.
+        expect(getVaultOwner(db, "work")).toBeNull();
+        expect(getVaultOwner(db, "default")).toBe(alice.id);
         expect(getChannelVault(db, "buzz.techne.coop", "chan-default")?.vault).toBe("default");
 
         // 5. Connections: work connection torn down (trigger deregistered +

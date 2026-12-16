@@ -6,7 +6,9 @@ import { assertVaultNotPaused } from "./mirror-config.ts";
  * implementation to avoid duplicating wikilink hooks and other behavior.
  */
 
-import { readVaultConfig, vaultDbPath, vaultConfigPath } from "./config.ts";
+import { assetsDir, readVaultConfig, vaultDbPath, vaultConfigPath, vaultMadeHere, vaultDbMade } from "./config.ts";
+import { releaseAssetIfUnheld } from "./asset-paths.ts";
+import { invalidateUsageCache } from "./usage.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
 import type { Store } from "../core/src/types.ts";
@@ -14,7 +16,9 @@ import type { EmbeddingProvider } from "../core/src/embedding/provider.ts";
 import { buildEmbeddingProvider } from "./embedding/select.ts";
 import { readGlobalConfig } from "./config.ts";
 import { openVaultDb } from "./db.ts";
+import { installLinkScopeResolver } from "./link-scope.ts";
 import { existsSync, statSync } from "node:fs";
+import { enqueueNotification } from "../core/src/notification-outbox.ts";
 
 /**
  * The honest hint `semanticSearch` surfaces when semantic search is OFF
@@ -113,6 +117,17 @@ export function vaultIdentity(name: string): string | null {
   }
 }
 
+/** T-668 Phase 2.3: the running server's outbox drain, woken after a notification's write commits (push-outbox.ts). */
+let notificationWake: ((name: string) => void) | null = null;
+export function setNotificationWake(fn: ((name: string) => void) | null): void {
+  notificationWake = fn;
+}
+
+/** Every vault store open in this process, by name. */
+export function openVaultStores(): [string, SqliteStore][] {
+  return [...stores.entries()];
+}
+
 let replacedHandler: ((name: string) => void) | null = null;
 
 /**
@@ -143,16 +158,146 @@ export class VaultBeingMadeError extends Error {
   }
 }
 
-/** The answer for a `VaultBeingMadeError` (503, `Retry-After: 1`), or null for any other error. */
-export function beingMadeResponse(err: unknown, headers: Record<string, string> = {}): Response | null {
-  if (!(err instanceof VaultBeingMadeError)) return null;
-  return Response.json(
-    { error_type: err.error_type, message: err.message },
-    { status: err.status, headers: { ...headers, "Retry-After": String(err.retryAfterSeconds) } },
-  );
+/**
+ * A registered vault (its vault.yaml is there) whose vault.db is not on disk (T-700 P0-1). Opening it would make an
+ * empty database in its place, and everything that follows (the mirror, a backup, an app syncing) would take the
+ * empty one for the truth. So it is never opened: served as 503 until its database is put back.
+ */
+export class VaultDataMissingError extends Error {
+  readonly error_type = "vault_data_missing";
+  readonly status = 503;
+  /** The file, absolute: for the server's log, never an HTTP answer. */
+  readonly path: string;
+  /** The file relative to the home (`vault/data/<name>/vault.db`): what an answer names. */
+  readonly missing: string;
+  constructor(readonly vault: string) {
+    const missing = `vault/data/${vault}/vault.db`;
+    super(
+      `vault "${vault}" is registered but its database (${missing} in the Parachute home) is missing; nothing was created in its place. ` +
+        `Check the backups (\`parachute backup verify\`), then restore it: \`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` ` +
+        `(\`parachute restore\` lists the snapshots), or put vault.db back and restart Parachute. ` +
+        reclaimHint(vault),
+    );
+    this.name = "VaultDataMissingError";
+    this.path = vaultDbPath(vault);
+    this.missing = missing;
+  }
 }
 
-/** Get or create a store for a vault. */
+/**
+ * R4-P2-01: after `restore --vault <v> --as <v>-recovered`, how the copy takes back the vault's own name, and that keys
+ * made for the old vault don't carry over (`vault rm` revokes them; a restored copy holds none). The backup first, so
+ * removing the old folder loses nothing it still holds (files added since the snapshot, its settings); a damaged
+ * vault.db can't be backed up (the backup leaves it out), so then the folder is copied aside instead.
+ */
+export function reclaimHint(vault: string, damaged = false): string {
+  // A backup leaves a damaged vault.db out (it can't be read), so then its folder is copied aside by hand.
+  const keep = damaged
+    ? `copy its folder (vault/data/${vault} in the Parachute home) somewhere safe`
+    : `\`parachute backup now\` (it keeps what ${vault}'s folder still holds)`;
+  return `To give the restored copy back the name ${vault}: ${keep}, ` +
+    `\`parachute vault rm ${vault} --yes\`, then \`parachute vault rename ${vault}-recovered ${vault} --yes\`; ` +
+    `keys and app connections made for ${vault} must then be issued again.`;
+}
+
+/**
+ * A registered vault whose vault.db is there but can't be read as a database (R3-P1-15): overwritten, truncated,
+ * corrupted. It isn't opened again and nothing is made in its place; the other vaults, the hub and MCP serve as
+ * usual, and this one answers 503 naming it and the way back until its file changes (a restore, a file put back).
+ */
+export class VaultDataUnreadableError extends Error {
+  readonly error_type = "vault_data_unreadable";
+  readonly status = 503;
+  /** The file relative to the home: what an answer names (never the absolute path). */
+  readonly file: string;
+  constructor(readonly vault: string, readonly reason: string) {
+    const file = `vault/data/${vault}/vault.db`;
+    super(
+      `vault "${vault}" can't be read: its database (${file} in the Parachute home) is damaged (${reason}). ` +
+        `The other vaults are unaffected. Restore it from a snapshot (\`parachute restore\` lists them): ` +
+        `\`parachute restore <snapshot> --vault ${vault} --as ${vault}-recovered\` brings it back beside the others while Parachute runs, ` +
+        `or stop Parachute and \`parachute restore <snapshot>\` puts the whole home back. \`parachute doctor\` checks every vault. ` +
+        reclaimHint(vault, true),
+    );
+    this.name = "VaultDataUnreadableError";
+    this.file = file;
+  }
+}
+
+/** SQLite's own words for a file that isn't (or is no longer) a readable database. */
+export function isUnreadableDbError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  if (code === "SQLITE_NOTADB" || code === "SQLITE_CORRUPT" || (typeof code === "string" && code.startsWith("SQLITE_CORRUPT"))) return true;
+  const msg = String((err as { message?: unknown })?.message ?? "");
+  return /file is not a database|database disk image is malformed/i.test(msg);
+}
+
+/** Vaults found unreadable, each with the file's identity and time then: a changed file is tried again. */
+const unreadable = new Map<string, { at: string; reason: string }>();
+
+function fileStamp(name: string): string {
+  try {
+    const st = statSync(vaultDbPath(name));
+    return `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "gone";
+  }
+}
+
+/** Mark a vault unreadable (boot, or the first open that met the damage). */
+export function markVaultUnreadable(name: string, err: unknown): VaultDataUnreadableError {
+  const reason = String((err as { message?: unknown })?.message ?? err);
+  unreadable.set(name, { at: fileStamp(name), reason });
+  return new VaultDataUnreadableError(name, reason);
+}
+
+/** The error for a vault still unreadable, or null (never marked, or its file has changed since: try it again). */
+export function vaultUnreadable(name: string): VaultDataUnreadableError | null {
+  const mark = unreadable.get(name);
+  if (!mark) return null;
+  if (mark.at !== fileStamp(name)) {
+    unreadable.delete(name);
+    return null;
+  }
+  return new VaultDataUnreadableError(name, mark.reason);
+}
+
+/**
+ * Whether a registered vault (vault.yaml there) has lost its database (vault.db not there). A vault this process is
+ * making (it wrote the first vault.yaml: `vault new`, first boot) hasn't: its database is made next.
+ */
+export function vaultDataMissing(name: string): boolean {
+  return existsSync(vaultConfigPath(name)) && !existsSync(vaultDbPath(name)) && !vaultMadeHere(name);
+}
+
+/**
+ * The answer for a vault that can't be served right now, or null for any other error: a vault being made (503,
+ * `Retry-After: 1`) or one whose database is missing (503, naming the file and the way back).
+ */
+export function vaultUnavailableResponse(err: unknown, headers: Record<string, string> = {}): Response | null {
+  if (err instanceof VaultBeingMadeError) {
+    return Response.json(
+      { error_type: err.error_type, message: err.message },
+      { status: err.status, headers: { ...headers, "Retry-After": String(err.retryAfterSeconds) } },
+    );
+  }
+  if (err instanceof VaultDataMissingError) {
+    // The home's own layout only, never its absolute path: the check runs before a caller is authenticated.
+    return Response.json({ error_type: err.error_type, message: err.message, vault: err.vault, missing: err.missing }, { status: err.status, headers });
+  }
+  if (err instanceof VaultDataUnreadableError) {
+    return Response.json(
+      { error_type: err.error_type, message: err.message, vault: err.vault, file: err.file, hint: `parachute restore <snapshot> --vault ${err.vault} --as ${err.vault}-recovered` },
+      { status: err.status, headers },
+    );
+  }
+  return null;
+}
+
+/**
+ * Get the store for a vault, opening its database. Only the process making a vault creates its vault.db; a registered
+ * vault whose vault.db is gone throws {@link VaultDataMissingError}.
+ */
 export function getVaultStore(name: string): SqliteStore {
   assertVaultNotPaused(name);
   let store = stores.get(name);
@@ -171,7 +316,17 @@ export function getVaultStore(name: string): SqliteStore {
     }
   }
   if (!store) {
-    const db = openVaultDb(name);
+    if (vaultDataMissing(name)) throw new VaultDataMissingError(name);
+    const damaged = vaultUnreadable(name);
+    if (damaged) throw damaged;
+    let db: ReturnType<typeof openVaultDb>;
+    try {
+      db = openVaultDb(name);
+    } catch (err) {
+      if (!isUnreadableDbError(err)) throw err;
+      throw markVaultUnreadable(name, err);
+    }
+    vaultDbMade(name);
     // Share the process-wide hook registry so features can register
     // handlers once at startup and have them fire for every vault. Same
     // for the embedding provider (see `getSharedEmbeddingProvider`'s doc
@@ -183,16 +338,38 @@ export function getVaultStore(name: string): SqliteStore {
     // provider-absence directly, so the hint is present exactly when (and
     // because) semantic search is off — no second read of the resolution.
     const embeddingProvider = getSharedEmbeddingProvider();
-    store = new SqliteStore(db, {
-      history: readVaultConfig(name)?.history,
-      hooks: defaultHookRegistry,
-      embeddingProvider,
-      embeddingDisabledReason: embeddingProvider ? undefined : EMBEDDINGS_DISABLED_REASON,
-    });
+    try {
+      store = new SqliteStore(db, {
+        history: readVaultConfig(name)?.history,
+        hooks: defaultHookRegistry,
+        embeddingProvider,
+        embeddingDisabledReason: embeddingProvider ? undefined : EMBEDDINGS_DISABLED_REASON,
+        // T-684 0.2: an attachment file goes when the last row referencing it does (a record's delete included).
+        releaseAttachmentFile: (path) => {
+          if (releaseAssetIfUnheld(db, assetsDir(name), path)) invalidateUsageCache(name);
+        },
+        // T-668 Phase 2.3 (Gate G7): the outbox row is written on this connection inside the record's transaction,
+        // then the drain is woken; its timer runs after the transaction has committed (or rolled back, leaving no row).
+        onNotification: (event) => {
+          enqueueNotification(db, event);
+          notificationWake?.(name);
+        },
+      });
+    } catch (err) {
+      // A damaged file (R3-P1-15): close the handle, leave the file as it is, and serve this vault as 503 from now on.
+      if (!isUnreadableDbError(err)) throw err;
+      try { db.close(); } catch {}
+      throw markVaultUnreadable(name, err);
+    }
     stores.set(name, store);
+    // T-655 Phase 2 (D1): a narrow writer's waiting links heal only onto records its view can see.
+    installLinkScopeResolver(store);
     const ino = vaultIdentity(name);
     if (ino !== null) storeFile.set(name, ino);
     storeToVault.set(store, name);
+    // T-668: notifications past their expires_at go before the history sweep (their history goes 30 days on).
+    try { store.purgeExpiredNotifications(); }
+    catch (error) { console.warn(`[vault] expired notification purge failed for ${name}:`, error); }
     try { store.sweepDeletedHistory(); }
     catch (error) { console.warn(`[vault] deleted history sweep failed for ${name}:`, error); }
     try {

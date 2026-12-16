@@ -1,119 +1,146 @@
 /**
- * Transcription capability flag (scribe-fold Phase 1).
+ * Transcription capability flag.
  *
  * The vault landing (`GET /vault/<name>/api/vault`) surfaces a `transcription`
  * capability so a surface (Notes) can gate its microphone affordance on
  * whether transcription is actually possible — distinct from the
- * `auto_transcribe.enabled` POLICY toggle (which defaults on even when no
- * provider is reachable). `enabled` is true only when a provider is configured
+ * `auto_transcribe.enabled` policy toggle (which defaults on even when no
+ * engine is reachable). `enabled` is true only when an engine is configured
  * AND its `available()` probe passes.
  *
  * `minutes_remaining` is deliberately omitted: it's a cloud/plan concern, and
- * self-host is unmetered. The cloud voice build, whose Workers-AI provider
- * implements the same `TranscriptionProvider` interface, will add metering at
- * that layer.
+ * self-host is unmetered.
  */
 
 import type { TranscriptionProvider } from "../../core/src/transcription/provider.ts";
-import { ScribeHttpProvider } from "./providers/scribe-http.ts";
-import { TranscribeCppProvider } from "./providers/transcribe-cpp.ts";
-import { ParakeetMlxProvider } from "./providers/parakeet-mlx.ts";
-import { OnnxAsrProvider } from "./providers/onnx-asr.ts";
+import { TranscriptionError } from "../../core/src/transcription/provider.ts";
+import { HttpTranscriptionProvider } from "./providers/http.ts";
 import { WhisperCppProvider } from "./providers/whisper-cpp.ts";
-import { getCachedScribeUrl } from "../scribe-discovery.ts";
-import { resolveScribeAuthToken } from "../scribe-env.ts";
+import { getCachedTranscriptionUrl } from "../scribe-discovery.ts";
+import { resolveTranscriptionToken } from "../scribe-env.ts";
+import { getTranscriptionReadiness } from "../transcription-registry.ts";
 import { findModel } from "./models.ts";
 import { managedModelDir, resolveCliBinary, resolveFfmpeg } from "./resolve-binary.ts";
 import { join } from "path";
 import {
-  resolveTranscriptionProviderName,
+  engineSupportsDiarize,
+  engineSupportsLongAudio,
+  resolveExplicitTranscriptionModel,
+  resolveTranscriptionEngine,
+  resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
-  resolveTranscribeCppPaths,
-  resolveParakeetMlxBin,
-  resolveParakeetMlxModel,
-  resolveOnnxAsrBin,
-  resolveOnnxAsrModel,
 } from "./select.ts";
 
 export interface TranscriptionCapability {
-  /** True when a provider is configured AND available. Notes gates the mic on this. */
+  /** True when an engine is configured AND available. Surfaces gate the mic on this. */
   enabled: boolean;
-  /** The active provider's name (e.g. "scribe-http"). Omitted when disabled. */
+  /**
+   * Why, in one word: `ready` (enabled), `off` (the owner turned it off: `TRANSCRIPTION_ENGINE=off`), or
+   * `unavailable` (an engine is meant to run but is missing, broken or unreachable). Lets a surface say "Off" rather
+   * than "can't transcribe right now". Same words as `embeddings.state` where they overlap.
+   */
+  state: TranscriptionState;
+  /** The active engine's name (e.g. "local", "http"). Omitted when disabled. */
   provider?: string;
+  /**
+   * True when the active engine supports long recordings without client
+   * slicing (local server-side windowing or HTTP with scaled timeouts).
+   * Omitted when disabled (matching `provider`; the disabled shape is
+   * `{ enabled, state }`, pinned by `contracts/suites/door/golden/box-0.9.1.jsonl`).
+   */
+  long_audio?: boolean;
+  /**
+   * True when the active engine supports speaker diarization inline (`http`
+   * with `http_extensions: true`), false otherwise. Omitted when disabled
+   * (keeping the disabled `{ enabled, state }` shape pinned by `box-0.9.1.jsonl`).
+   */
+  diarize?: boolean;
 }
+
+export type TranscriptionState = "ready" | "off" | "unavailable";
+
+const OFF_PROVIDER: TranscriptionProvider = {
+  name: "off",
+  supportsDiarize: false,
+  async available() {
+    return { ok: false, code: "missing_provider", reason: "transcription is disabled (engine=off)" };
+  },
+  async transcribe() {
+    throw new TranscriptionError("transcription is disabled (engine=off)", {
+      code: "missing_provider",
+      retriable: false,
+    });
+  },
+};
 
 /**
  * Build the default provider from live per-process config, honoring
- * `TRANSCRIPTION_PROVIDER` (scribe-fold Phase 2a) so the capability flag
- * reflects whichever provider is actually configured:
+ * `TRANSCRIPTION_ENGINE` (and legacy `TRANSCRIPTION_PROVIDER`):
  *
- *   - `whisper-cpp` → the local whisper.cpp CLIs and the DEFAULT provider on a
- *     box with no reachable scribe. The model id decides which CLI
- *     (`parakeet-cli` / `whisper-cli`); `available()` is `false` until
- *     `transcription install` has put both a binary and the model in place.
- *   - `transcribe-cpp` → the local provider, resolving the installed binary +
- *     GGUF model paths; `available()` is `false` until `transcription install`
- *     has run.
- *   - `parakeet-mlx` / `onnx-asr` (scribe-fold Phase 2b) → the Python-based
- *     local providers, resolving the binary via env override → managed venv →
- *     PATH; `available()` is `false` until a runnable binary exists.
- *   - `scribe-http` (default) → the remote provider (URL from
- *     `SCRIBE_URL`/services.json, bearer from `SCRIBE_AUTH_TOKEN`). When scribe
- *     isn't discoverable the URL is undefined and it reports itself unavailable
- *     rather than throwing.
+ *   - `local` (legacy `whisper-cpp`) → local whisper.cpp CLIs (`parakeet-cli` /
+ *     `whisper-cli`). Default on a box with no configured HTTP endpoint.
+ *   - `http` (legacy `scribe-http`) → OpenAI-compatible HTTP endpoint
+ *     (`TRANSCRIPTION_URL` / legacy `SCRIBE_URL` / `services.json`, bearer from
+ *     `TRANSCRIPTION_TOKEN` / legacy `SCRIBE_AUTH_TOKEN`).
+ *   - `off` → transcription explicitly disabled.
  */
 export function defaultTranscriptionProvider(): TranscriptionProvider {
-  const name = resolveTranscriptionProviderName();
-  if (name === "whisper-cpp") {
-    // Mirrors the worker's construction in `server.ts` so the capability flag
-    // and the thing that actually transcribes agree. An unknown model id, a
-    // missing binary or a missing model file all resolve to `undefined` here,
-    // and `WhisperCppProvider.available()` reports not-ok for each — the flag
-    // goes false without throwing, which is the landing's contract.
+  const engine = resolveTranscriptionEngine();
+  if (engine === "off") {
+    return OFF_PROVIDER;
+  }
+  if (engine === "local") {
     const model = findModel(resolveTranscriptionModelId());
     return new WhisperCppProvider({
       binPath: model ? resolveCliBinary(model.engine) : undefined,
       engine: model?.engine ?? "whisper",
+      modelId: model?.id,
       modelPath: model ? join(managedModelDir(), model.filename) : undefined,
       ffmpegPath: resolveFfmpeg(),
     });
   }
-  if (name === "transcribe-cpp") {
-    const paths = resolveTranscribeCppPaths();
-    return new TranscribeCppProvider({ binPath: paths.binPath, modelPath: paths.modelPath });
-  }
-  if (name === "parakeet-mlx") {
-    return new ParakeetMlxProvider({
-      binPath: resolveParakeetMlxBin(),
-      model: resolveParakeetMlxModel(),
-    });
-  }
-  if (name === "onnx-asr") {
-    return new OnnxAsrProvider({
-      binPath: resolveOnnxAsrBin(),
-      model: resolveOnnxAsrModel(),
-    });
-  }
-  return new ScribeHttpProvider({
-    url: getCachedScribeUrl(),
-    token: resolveScribeAuthToken(),
+  return new HttpTranscriptionProvider({
+    url: getCachedTranscriptionUrl(),
+    token: resolveTranscriptionToken(),
+    model: resolveExplicitTranscriptionModel(),
+    httpExtensions: resolveTranscriptionHttpExtensions(),
   });
 }
 
 /**
  * Resolve the transcription capability for the vault landing. `enabled` is the
- * provider's `available()` result; `provider` is its name when enabled. A
- * "no provider configured" deployment resolves cleanly to `{ enabled: false }`
- * (no throw), so the landing never crashes when scribe is absent.
- *
- * The `provider` arg is an injection seam for tests + a future explicit
- * provider selection; production omits it and uses the default scribe-http
- * provider built from live config.
+ * engine's `available()` result; `provider` is its name when enabled. A
+ * "no engine configured" deployment resolves cleanly to
+ * `{ enabled: false, state: "unavailable" }` (no throw); an engine turned off
+ * on purpose (`off`) to `{ enabled: false, state: "off" }`.
  */
 export async function resolveTranscriptionCapability(
-  provider: TranscriptionProvider = defaultTranscriptionProvider(),
+  provider?: TranscriptionProvider,
 ): Promise<TranscriptionCapability> {
-  const avail = await provider.available();
-  if (!avail.ok) return { enabled: false };
-  return { enabled: true, provider: provider.name };
+  // When using the process's live default provider (no test injection), honor
+  // the header-check / boot-probe state: never advertise `{ enabled: true }`
+  // for an `engine_broken` engine. While `starting`, uploads queue and wait
+  // for the probe, so the capability says yes, matching the upload routes.
+  // Turned off on purpose: said first, from the setting alone (cheap; nothing is probed).
+  if (provider ? provider.name === OFF_PROVIDER.name : resolveTranscriptionEngine() === "off") return { enabled: false, state: "off" };
+  if (!provider) {
+    const runtime = getTranscriptionReadiness();
+    if (runtime?.status === "engine_broken") {
+      return { enabled: false, state: "unavailable" };
+    }
+  }
+  const active = provider ?? defaultTranscriptionProvider();
+  const avail = await active.available();
+  if (!avail.ok) return { enabled: false, state: "unavailable" };
+  const diarize =
+    typeof active.supportsDiarize === "boolean"
+      ? active.supportsDiarize
+      : engineSupportsDiarize(active.name);
+  return {
+    enabled: true,
+    state: "ready",
+    provider: active.name,
+    long_audio: engineSupportsLongAudio(active.name),
+    diarize,
+  };
 }

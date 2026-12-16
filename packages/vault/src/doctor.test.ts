@@ -74,7 +74,7 @@ describe("vault doctor", () => {
     expect(res.exitCode).toBe(1);
     expect(res.stdout).toMatch(/server-path pointer/);
     expect(res.stdout).toMatch(/missing/);
-    expect(res.stdout).toMatch(/parachute-vault init/);
+    expect(res.stdout).toMatch(/parachute vault init/);
   });
 
   test("fails when the pointer targets a non-existent file (moved repo)", () => {
@@ -158,7 +158,7 @@ describe("vault doctor — extended checks", () => {
     const res = runCli(["doctor"], dir, { HOME: dir });
     expect(res.stdout).toMatch(/! MCP entry in MCP client config/);
     expect(res.stdout).toMatch(/does not exist|no parachute-vault entry/);
-    expect(res.stdout).toMatch(/mcp-install/);
+    expect(res.stdout).toMatch(/parachute setup mcp/);
   });
 
   test("warns when ~/.claude.json exists but has no parachute-vault entry", () => {

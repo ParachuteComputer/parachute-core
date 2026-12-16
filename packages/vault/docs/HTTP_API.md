@@ -477,6 +477,15 @@ Warning codes today:
   `search=` (the mode only shapes how `search` text becomes an FTS5 query).
   Carries `param`. Structured-query only (by construction — this fires
   precisely because `search=` was absent).
+- `limit_clamped` (T-700 F11) — `limit` was over 1000, the most one list
+  call returns, so the page holds up to 1000. Carries `requested` and `limit`
+  (1000). A full page also carries `truncated`. Page with `cursor=` for more.
+  A structured list paged by `offset=` (no `cursor=`) refuses a `limit` over
+  1000 (`400 invalid_query`, field `limit`) rather than cutting it; search,
+  semantic and aggregate ignore offset and cut. A tag-scoped MCP session sees
+  this warning too.
+  Every list branch (structured, `search=`, `semantic=true`); MCP
+  `query-notes` returns the same warning.
 - `truncated` (contracts-brief V1.3) — the page came back full (`limit`
   rows) without `cursor=` or `offset=`, so there may be more. Carries
   `limit`. Structured-query only. For a tag-scoped token it is decided on
@@ -502,8 +511,8 @@ Warning codes today:
   caller's own string for a structured link). **Write path, not the query
   path above** — see "Structured `links` resolution" below for where this
   attaches on the response. Before vault#570, a content `[[wikilink]]` to a
-  missing target queued into `unresolved_wikilinks` (same as a structured
-  link) but fired NO write-time warning — the asymmetry is closed.
+  missing target was queued (same as a structured link; since schema 35 a
+  `links` row in state `missing`) but fired NO write-time warning — the asymmetry is closed.
 - `ambiguous_link` (vault#570) — a link target (structured `links` OR a
   content `[[wikilink]]`) matched **≥2 notes** (e.g. two notes share an H1
   title/basename) rather than zero. Distinct from `unresolved_link` because
@@ -635,6 +644,27 @@ On REST, every error below arrives as the JSON response body at the listed HTTP 
 (below) with the same `error_type` and fields. Where a row lists two statuses, REST and MCP intentionally differ only
 in HTTP-status framing.
 
+A REST error body with an `error_type` also carries `docs`, the address of the page with its fix: the same page an
+MCP refusal names, from the same docs setting (`PARACHUTE_DOCS_URL`, `docs.base_url`; `off` leaves it out). T-797.
+
+**Unknown parameters (T-797).** On `GET` records, notes, types, tags, vault and find-path, a query parameter the route
+doesn't know still answers, with an `unknown_parameter` warning (`param`, `did_you_mean`) in `X-Parachute-Warnings`.
+On record and note create/update, attachments, restore, retry-transcription, type/tag `PUT`, merge, rename,
+migrate, conformance and `PATCH /api/vault`, an unknown JSON body key is refused: `400`, `error_type:
+"unknown_parameter"`, `field`, `message` with "Did you mean ...?", `hint`, `docs`. Keys starting with `_` pass on both.
+The accepted sets are in `core/src/rest/params.ts`.
+
+**What a cold HTTP caller tripped on (T-797).** A field declaration in `PUT /api/types/{name}` takes `type`,
+`description`, `enum`, `indexed`, `strict`, `required`, `cardinality` (or `many`), `fields`, `open`, `key`, `unique`,
+`default`, `target_types` (or `target_tags`); another key is refused `400 unknown_parameter` with `field:
+"fields.<f>.<key>"` and `did_you_mean` (`values` → `enum`, `target` → `target_types`, `multiple` → `cardinality`),
+unless the field already holds that key with that value. A read key asking for a type change on `/api/types` is told
+`required_scope: "vault:write"`. An `insufficient_scope` 403 carries a `hint`. A path under `/api/records/` or
+`/api/types/` that matches no route because a name holds a `/` answers `404` with `did_you_mean`, the `%2F` form.
+`sort` takes `asc` or `desc` (any case); another value sorts by the default with an `invalid_value` warning. `if_exists`
+takes `error`, `ignore`, `update`, `replace`; another value is `400 invalid_request` (`valid`, `did_you_mean`).
+`fields[x]=` on a record list warns with `did_you_mean: "meta[x][eq]"`.
+
 ### MCP refusals: one shape (T-476)
 
 Every refusal of a `tools/call`, on the vault door (`/vault/<name>/mcp`) and the account door (`/account/mcp`, `/mcp`),
@@ -664,9 +694,12 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
-| `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` (or `current_body_rev`, `your_body_rev`) | `if_updated_at` didn't match the note's current `updated_at`, or `if_body_rev` didn't match its current `body_rev` — someone (or a machine write) changed it first. Re-read and retry. |
+| `conflict` | 409 | `note_id`, `path`, `current_updated_at`, `your_updated_at` (or `current_body_rev`, `your_body_rev`) | `if_updated_at` didn't match the note's current `updatedAt`, or `if_body_rev` didn't match its current `body_rev` — someone (or a machine write) changed it first. Re-read and retry. |
+| `skills_changed` | 409 | `expected_skills_rev`, `current_skills_rev` | A write's `if_skills_rev` didn't match the vault's skills revision: a skill changed since that read (T-641). Re-read `GET /api/skills` and retry. A pass whose `skills_pin` withholds skills gets no `current_skills_rev`. |
 | `transition_conflict` | 409 | `note_id`, `path`, `field`, `expected_from`, `to`, `current` | `state_transition`'s compare-and-set: the field's CURRENT value didn't equal `from`. Distinct vocabulary from `conflict` — a value mismatch, not a stale `updated_at` token. |
 | `path_conflict` | 409 | `path` | The requested `path` is already taken by another note (UNIQUE constraint). |
+| `id_conflict` | 409 | `id` | A create's caller-chosen `id` is already a record's (or a deleted one's history's), or repeats within the batch (T-679). Names nothing else of that record. |
+| `invalid_id` / `invalid_created_at` | 400 | `field`, `index` (batch) | A create's caller-chosen `id` isn't a ULID, or its `created_at` isn't an ISO-8601 time (T-679). |
 | `ambiguous_path` | 409 | `path`, `candidates` | The `{idOrPath}` (or a `source`/`target`/note reference) matched more than one note sharing a path but differing extension. Pass `extension` to disambiguate, or use the candidate's ID. |
 | `schema_validation` | 422 | `violations[]` (`{field, reason, message, strict}`) | One or more `strict: true` field constraints were violated — **or** an `indexed: true` field's TYPE was violated (vault#553 Decision A: an indexed field's type is a query contract, enforced unconditionally, independent of that field's own `strict` flag — a `type_mismatch` violation carries `strict: true` either way). Carries EVERY violation in one response — nothing was written. |
 | `precondition_required` | 428 | `note_id`, `path` | A mutating update needs `if_updated_at` or `force: true` and got neither. Append/prepend-only, transition-only, and body-only updates carrying `if_body_rev` are exempt. |
@@ -686,7 +719,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_lines` | 400 | `field: "lines"` | A read's `lines` isn't `from-to` (REST) / `{from, to}` (MCP) with line numbers from 1. |
 | `invalid_state_transition` | 400 | `field: "state_transition.field"` | `state_transition.field` must be a non-empty string. |
 
-### Tag schema (`update-tag` / `PUT /api/tags/{name}`)
+### Tag schema (`update-tag` / `PUT /api/types/{name}`; `PUT /api/tags/{name}` before schema 34)
 
 | `error_type` | HTTP | Key fields | Meaning |
 |---|---|---|---|
@@ -735,7 +768,7 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_audio_retention` | 400 | `field`, `got`, `hint` | `config.audio_retention` isn't one of `keep`, `until_transcribed`, `never`. |
 | `invalid_auto_transcribe` | 400 | `field`, `got`, `hint` | `config.auto_transcribe.enabled` isn't a boolean. |
 | `invalid_search_auto_hybrid` | 400 | `field`, `got`, `hint` | `config.search.auto_hybrid` isn't `true`, `false` or `null`. A `PATCH` body carrying `config.search` from a non-admin is `403 insufficient_scope`. |
-| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault, unless it sets a description the vault lacks (or replaces only its starter text) with write (T-476). |
+| `insufficient_scope` | 403 | `required_scope: "vault:admin"`, `granted_scopes` | The body carries `description` and the token lacks admin for this vault (since 0.9.1 with no exception for write, T-573). |
 | `tag_scope_violation` | 403 | `scoped_tags` | The token is tag-scoped. Description and config are vault-wide, so a tag-scoped token can't PATCH here at any verb. |
 
 ### Storage upload/serve
@@ -747,15 +780,20 @@ whose JSON was `{error, error_type}` (a missing note or tag, a tag-scope refusal
 | `invalid_path` | 403 | — | The requested storage path resolves outside the vault's assets directory (traversal guard). |
 | `invalid_request` | 400 | `hint` | The body isn't parseable as `multipart/form-data` at all (bad boundary, truncated body, wrong `Content-Type`) — vault#588. Distinct from `missing_required_field`, which is a well-formed multipart body missing the `file` field. |
 
-### Transcription retry (`POST /notes/{idOrPath}/retry-transcription`)
+### Transcription retry (`POST /notes/{idOrPath}/retry-transcription` / `POST /records/{idOrPath}/retry-transcription`)
 
 | `error_type` | HTTP | Meaning |
 |---|---|---|
+| `invalid_query` | 400 | `attachment_id` is not a non-empty string, `diarize` / `transcription.diarize` is invalid or conflicting, or the targeted attachment is not transcribable audio/video media. |
+| `not_found` | 404 | The target note/record does not exist, or the requested `attachment_id` does not exist on that note. |
+| `transcription_pending` | 409 | The targeted attachment is already queued or being transcribed (a row only waiting out a transient failure's backoff is re-armed instead). |
 | `not_failed` | 400 | The transcript note's status isn't `"failed"` — only failed transcripts can be retried. |
 | `missing_attachment_id` | 400 | The transcript note has no `transcript_attachment_id` to locate the original audio. |
 | `attachment_missing` | 404 | The original audio attachment row no longer exists. |
 | `audio_missing` | 404 | The original audio file no longer exists on disk (already unlinked, e.g. by retention policy). |
-| `no_failed_attachment` | 400 | (legacy in-body memo) The note has no audio attachment with a failed transcription to retry. |
+| `no_failed_attachment` | 400 | (note-level retry) The note has no audio/video attachment with a failed transcription to retry. |
+| `engine_broken` | 409 | The transcription engine is latched broken (wrong-arch binary or failed boot probe). |
+| `missing_provider` | 409 | No transcription engine is configured or available (e.g. `transcription.engine=off`). |
 
 ## Lines and find — a note read as a file
 
@@ -905,6 +943,15 @@ surface. Auth scope and HTTP method are noted on each.
 Liveness ping. Unauthenticated callers get `{status: "ok"}`; authenticated
 callers also get `{vaults: string[]}`.
 
+Both also get `transcription`, the running server's live engine state, which
+`parachute-vault transcription status` reads (a latched `engine_broken` shows
+there, not only in the files on disk): `status` (`ready` | `starting` |
+`engine_broken` | `unavailable`), `ready`, `active`, `provider`, `error_code`
+(`engine_broken` | `missing_provider` | `null`) and `fix_command`. An admin
+also gets `reason` and `restart_required`; the reason can name install paths
+and a crash's stderr, so an anonymous caller doesn't get it (as with
+`embeddings`). The block is left out if the engine's files can't be read.
+
 #### `GET /auth/status` — no auth
 Tells a first-contact client what auth shapes the server accepts: whether
 there's an owner password set, TOTP enrolled, vaults configured, and
@@ -956,26 +1003,30 @@ Service-info card the hub fans out to render module tiles.
 Module-tile icon.
 
 #### `GET /vault/{name}/.parachute/config/schema` — no auth
-JSON Schema (draft-07) describing this vault's configurable shape — what
-the hub admin SPA renders as a form. Includes `audio_retention`,
-`autoTranscribe.*`, `port`, and the deprecated `scribe_url` / `scribe_token`
-aliases.
+JSON Schema (draft-07) describing this vault's per-vault configurable shape —
+what the hub admin SPA renders as a form (`audio_retention`, `autoTranscribe.enabled`).
 
 #### `GET /vault/{name}/.parachute/config` — `vault:<name>:admin`
-Current effective config values, with `writeOnly` fields (`scribeBearer`,
-`scribe_token`) stripped. Shape mirrors the schema.
+Current effective per-vault config values. Shape mirrors the schema.
 
 ```json
 {
   "audio_retention": "keep",
   "autoTranscribe": {
-    "enabled": false,
-    "scribeUrl": "http://127.0.0.1:1941"
-  },
-  "scribe_url": "http://127.0.0.1:1941",
-  "port": 1940
+    "enabled": true
+  }
 }
 ```
+
+#### `GET /vault/{name}/api` — `vault:<name>:read` (T-797)
+The API describing itself to whoever holds a key: base URL, MCP URL, the auth header, the endpoints this key may
+call (a read key sees no write or admin routes, a write key no admin routes), the key rules, the write and query
+shapes (a field declaration's keys, create with `if_exists`, update with `{add, remove}`, `sort`, cursor paging, `%2F`
+for a name with a `/`, how to read `X-Parachute-Warnings`), each error type's fix page, and the vault (its types and
+their fields) in REST's words; no MCP tool is named. `text/markdown` by default; JSON (`vault`, `base_url`, `auth`,
+`endpoints`, `rules`, `shapes`, `errors`, `projection` with REST `query_hints`, `brief`) with
+`Accept: application/json` or `?format=json`. A read key gets no write shapes and no upload route. No key: `401`,
+nothing else.
 
 ### Records (`/api/records`, `/api/types`) — from 0.9.1
 
@@ -1002,14 +1053,16 @@ A person's own field names are never renamed (a field called `content` stays `co
 - **`GET /api/records?type=<name>`** — records of that type and its subtypes (`event` finds `event/meeting`); several
   types match any of them (`&tag_match=all`: all of them); with `?tag=`, records carrying all of them. A plain tag's name is refused with the fix
   (`422 tag_kind`, use `?tag=`). An empty `?type=` is no filter.
-- **`GET /api/types`** — every type and tag with its `kind` (`"type"` or `"tag"`), `count` and `expanded_count`, as
-  MCP `list-types`; `?include_schema=true` adds each one's fields and parents. **`GET /api/types/{name}`** (or
+- **`GET /api/types`** — every type (schema 34: types only, no `kind`; built-in `parachute/*` types only with
+  `?include_hidden=true`) with its `count` and `expanded_count`, as MCP `list-types`; `?include_schema=true` adds
+  each one's fields and parents. **`GET /api/types/{name}`** (or
   `?name=`) — one in full, as `list-types {name}`. **`PUT` / `DELETE /api/types/{name}`**, `POST /api/types/merge`
   and `POST /api/types/{name}/rename` are `/api/tags`' writes under the new name, and need `vault:admin`, with one
   exception: `PUT /api/types/{name}` with `vault:write` may define a type nobody has defined yet and widen any type
   (a field, values added to a field's list, a description it lacks, a plain tag in use made a type), as MCP
-  `manage-types` may (`contracts/write-defines-types.md`). `PUT /api/tags/{name}` stays admin.
-  `/api/tags` keeps its 0.8 shape (no `kind`) through 0.9.
+  `manage-types` may (`contracts/write-defines-types.md`). Built-in `parachute/*` types refuse every write
+  (`builtin_type_locked`), admin and `force` included. Since schema 34, `/api/tags` lists plain tags only: a `PUT`
+  with `fields`, or a read of a type's name, answers `422 use_types_endpoint` with the `/api/types/{name}` fix.
 
 **`/api/notes` is leaving.** It answers as before through 0.9, and every answer (success or error) carries
 `Deprecation: true` and `Link: </vault/{name}/api/records/...>; rel="successor-version"`. Each `/api/notes` route's
@@ -1038,9 +1091,11 @@ Query params:
     has no content to slice). See "Content range — bounded reads for large
     notes" above for units, alignment, and the response fields
     (`content_total_length`, `content_next_offset`).
-  - `include_links=true` — fold each note's links (BOTH directions — inbound
-    and outbound; vault#555 fix, this previously said "outbound" only) into
-    the result rows.
+  - `include_links=true` — fold each note's first links each way into the
+    result rows as `links: {out: [item], in: [item]}`: at most 5 each way,
+    each item with its `relationship` and `via` (schema 35, T-655 D12; see
+    [Links (schema 35)](#links-schema-35)). The object form reads one page
+    of each record's links instead.
   - `include_broken_links=true` — fold each note's DANGLING outbound links
     (a `[[wikilink]]` or structured `links` target that never resolved to a
     note) into a `broken_links: [{target, relationship}]` field, `[]` when
@@ -1091,12 +1146,10 @@ Query params:
   - `has_broken_links=true|false` — presence filter on dangling outbound
     links (vault#555): `true` returns only notes with at least one
     unresolved `[[wikilink]]` or structured `links` target; `false` returns
-    only notes with none. Backed by the same `unresolved_wikilinks` table
+    only notes with none. Backed by the same `missing` link rows
     `GET /vault/{name}/api/unresolved-wikilinks` enumerates; a target
     created later backfills the edge automatically and the note drops out
-    of `has_broken_links=true` on the next call. Safe on a vault where no
-    link has ever gone unresolved — `true` matches nothing, `false` is a
-    no-op — rather than erroring on a table that was never created.
+    of `has_broken_links=true` on the next call.
     **Tag-scoped tokens** get the answer computed on the notes they can see
     (vault#239): a target whose candidates are ALL outside the token's scope
     matches nothing in that token's sub-vault, so it counts as broken for it
@@ -1118,7 +1171,7 @@ Query params:
     only notes with none. **Disjoint from `has_broken_links`**: a dangling
     target matched NOTHING, an ambiguous one matched too much, and a note is
     never reported under both for the same target. Backed by the
-    `ambiguous_wikilinks` table — the same record the `ambiguous_link`
+    `ambiguous` link rows — the same record the `ambiguous_link`
     warning on `POST`/`PATCH /notes` draws from, so the collision stays
     findable after the write instead of living only in that response. It
     self-heals: delete or rename one of the colliding notes and the
@@ -1280,6 +1333,16 @@ Query params:
     left out). They sit in a third indexed column, `fields`, below the body:
     a note found only through a field value comes after every note found in
     its title or body. An edit that changes only metadata re-indexes at once.
+  - **Attachment transcripts are searched too (T-701 C8).** `search=` also
+    matches the words of an attachment's `metadata.transcript` (a finished,
+    or a partial saved, transcription), so a voice memo with an empty body is
+    found by what was said. Every transcript on a record sits in a fourth
+    indexed column, `transcripts`, ranked just below the body and above field
+    values. The index follows the attachment: a transcription that finishes,
+    a retry or an edited transcript re-indexes at once, removing an attachment
+    removes its words, and progress updates leave the index alone. Tag scope
+    applies as to any other hit. In advanced mode the column can be named
+    (`transcripts:word`).
   - **`score` field.** Every search result (`Note` or `NoteIndex` — carried
     onto the lean shape too, since search's default response IS
     `NoteIndex[]`) now carries a `score: number`. Higher is more relevant;
@@ -1450,15 +1513,20 @@ Query params:
     sorted by a scan, in the order an indexed column would give, with a `scan`
     warning (0.9.2; before, it 400'd `FIELD_NOT_INDEXED`). Two
     special values need no `indexed: true` declaration: `link_count` sorts by
-    global link DEGREE (see `include_link_count` above), even under tag scope;
-    that ordering may disagree with the scoped `linkCount` field.
+    visible link DEGREE (see `include_link_count` above; under tag scope only
+    edges whose endpoints are visible count, matching `linkCount`).
     `updated_at` (vault#585) sorts on the integer `updated_at_ms` mirror column — correct on
     non-canonical/imported timestamps, unlike a plain TEXT sort — with `id`
     as the tiebreaker instead of `created_at`.
-  - `limit=N` — default 50. Must be a non-negative integer; `limit=-1` or a
-    non-numeric value is a `400 invalid_query` (vault#550) — a negative
-    limit used to silently mean "unlimited" (SQLite semantics leaking
-    through).
+  - `limit=N` — default 50, at most 1000 (T-700 F11): a larger `limit`
+    returns 1000 with a `limit_clamped` warning (before, `limit=1000000`
+    sent the whole vault in one response). A structured list paged by
+    `offset` (no `cursor=`) answers a `limit` over 1000 with `400
+    invalid_query` instead (a cut page would make offset paging skip
+    notes); drop `offset` and page with `cursor=`. Must be a non-negative integer;
+    `limit=-1` or a non-numeric value is a `400 invalid_query` (vault#550) —
+    a negative limit used to silently mean "unlimited" (SQLite semantics
+    leaking through).
   - `offset=N` — default 0. Same non-negative-integer validation.
 
 - **Wikilink expansion**
@@ -1507,17 +1575,21 @@ Single:
 ```json
 {
   "content": "...",                // required (defaults to "" for an empty note)
-  "id": "optional-client-id",
+  "id": "01JF3Q8Z9X4K7M2N5P6R8T0V1W", // optional: a ULID the client chose (below)
   "path": "Projects/Foo",
   "tags": ["a", "b"],
   "metadata": { "status": "draft" },
-  "createdAt": "2026-04-07T...",
+  "created_at": "2026-04-07T...",    // optional (`createdAt` also read); default now
   "extension": "md",
   "links": [
-    { "target": "<id-or-path>", "relationship": "cites" }
+    { "target": "<id-or-path>", "relationship": "cites", "metadata": { "page": 12 } }
   ]
 }
 ```
+
+A link's `metadata` (optional) must be an object; it is saved with the link. `relationship` may not be `wikilink`
+(any case): that name is kept for `[[...]]` links in the body. Either refusal is `422` with `error_type:
+"invalid_link"` and the `field` (e.g. `links.0.relationship`), before anything is written.
 
 Batch (atomic — mid-batch failure rolls every prior insert back):
 
@@ -1539,6 +1611,53 @@ Error shapes:
 - `409 path_conflict` — UNIQUE(path) tripped; body carries `path`.
 - `400 invalid_extension` — extension validation failed (vault#328); body
   carries `extension`, `reason`.
+- `409 id_conflict` — a record already has the `id` you chose (below); body
+  carries `id`.
+- `400 invalid_id` / `400 invalid_created_at` — a malformed `id` or
+  `created_at` (below); body carries `field` (and `index` in a batch).
+
+**A client-chosen `id` and `created_at` (T-679, offline saves).** A client
+that saves a record while offline picks its `id` and `created_at` there, so
+later queued actions can name the record at once, and a create resent after
+a lost answer can never make a second record.
+
+- `id`: a ULID — 26 upper-case Crockford base32 characters (`0-9`, `A-Z`
+  without `I L O U`), the first `0`–`7`. Anything else (a path, a legacy or
+  lower-case id, an empty string, a number) is `400 invalid_id`; until
+  T-679 any string was taken. Omitted or `null`: the vault makes one, as
+  before.
+- `created_at` (or `createdAt`): an ISO-8601 date or date-time (`T` or a
+  space between; optional zone `Z` or `±HH:MM`, none reads as UTC) with a real
+  calendar date and time. Kept as the vault stamps its own times, UTC with
+  milliseconds (`2026-12-10T09:30:00+05:30` is kept as
+  `2026-12-10T04:00:00.000Z`), since records are ordered by `created_at` as
+  text. Anything else is `400 invalid_created_at`. Omitted or `null`: now, as
+  before.
+- An `id` a record already has — or a deleted record's history still holds,
+  or a sibling in the same batch — is `409 id_conflict`, before anything is
+  written (a batch is all or nothing), and the record is untouched. It is
+  checked before the path, so a resend that repeats both is `id_conflict`.
+  **A resent create:** on `409 id_conflict` for an id you chose, `GET` that id;
+  if it answers, your first send landed. A `404` there means the id is used up
+  (deleted since, or a record you can't see): create again with a new id.
+- With `if_exists` (`ignore`/`update`/`replace`) and a `path`, a resend whose
+  `id` and `path` are its own record's is answered by that record, as
+  `if_exists` says. A `path` another record holds is `409 path_conflict`: that
+  record is never handed back under the id you chose.
+- The 409 names only the `id` you sent. A tag-scoped key gets the same bytes
+  for a record it can't see as for one it can (scope gap 11 in
+  `docs/contracts/tag-scoped-tokens.md`).
+- The same rules hold on the record door (`POST /api/records`). On `PATCH
+  /api/notes/{id}` with `if_missing: "create"` the URL's id is taken as
+  before (any note-id shape), `created_at` is checked as here, and an id a
+  record the caller can't see already has, or a deleted record's history
+  holds, is the same `409 id_conflict` (a deleted record's history holds
+  a ULID id, or any id for a tag-scoped or skills-pinned key, which can't
+  read a deleted record's history either; MCP `update-note` with `if_missing:
+  "create"` does the same for a ULID or a skills-pinned session, and a
+  tag-scoped session never creates through it (it answers `not_found`); an unrestricted key's slug id recreates its note
+  after a delete, as before).
+  MCP `create-note` / `create-record` take no `id`.
 
 **Structured `links` resolution (vault#555, title-fallback + ambiguity
 additive — vault#570).** A `links` entry's `target` resolves with the SAME
@@ -1564,8 +1683,8 @@ equivalent `[[wikilink]]` in `content` behave the same:
 - **Same batch.** A link pointing at a note created LATER in the same
   `notes` array (POST) resolves once every note in the batch exists — order
   doesn't matter. This applies to a content `[[wikilink]]` too (vault#570).
-- **Later call.** A target that doesn't exist yet anywhere is queued (same
-  `unresolved_wikilinks` machinery for both kinds) and backfills
+- **Later call.** A target that doesn't exist yet anywhere is queued (the same
+  `missing` link row for both kinds) and backfills
   automatically the moment a matching note is created, in this vault, by
   any client. The response carries an `unresolved_link` warning (see the
   [warnings channel](#honest-queries--warnings-channel--structured-invalids-vault550)
@@ -1676,8 +1795,9 @@ attachment rule as the structured-query list below.
 
 Folding options:
 
-- `include_links=true` — append links (both directions — inbound and
-  outbound; vault#555 fix) as a `links` field.
+- `include_links=true` — append the record's links, grouped by direction and
+  relationship, as a `links` field; or an object for one page of them (see
+  [Links (schema 35)](#links-schema-35)).
 - `include_broken_links=true` — append dangling outbound links as
   `broken_links: [{target, relationship}]` (vault#555). See `has_broken_links`
   above — including the tag-scoped rule, where a target whose candidates are
@@ -1695,6 +1815,31 @@ Folding options:
   content in byte windows; the response gains `content_offset` /
   `content_total_length` / `content_next_offset`. See "Content range —
   bounded reads for large notes" above.
+
+### Live subscribe (`GET /api/subscribe`, WebSocket)
+
+`GET /vault/{name}/api/subscribe?<query>` with `Upgrade: websocket` streams the notes a structured query matches.
+The query takes the list filters (`tag`, `meta[...]`, `path_prefix` and the rest; not `search`, `near`, `cursor`,
+`has_links` or date filters, which answer `400 UNSUPPORTED_SUBSCRIPTION_QUERY`); `limit` and `offset` are ignored.
+The first message is `{"type":"auth","token":"..."}`. Then:
+
+- By default (or `snapshot=full`), the snapshot: one or more `{"type":"snapshot","notes":[...],"done":false|true}`
+  frames holding up to 5,000 matching notes (concatenate until `done: true`, then replace your set), on every connect
+  and reconnect. When more than 5,000 records match, the snapshot stops at 5,000 records and the final frame ends with
+  `{"type":"snapshot","notes":[...],"done":true,"truncated":true}` (pass `snapshot=none` and page via `GET /notes`
+  when holding a larger set).
+- `snapshot=none` (T-700 F11): no snapshot. One `{"type":"snapshot","mode":"none","notes":[],"done":true}` frame
+  says the subscription is live; every change after it arrives. `mode: "none"` means "no snapshot", not "the set is
+  empty": keep the set you already hold (from a REST list or a cache). Changes made between your list and that frame
+  are not sent; read the list again after it (or with a `cursor`) if you can't miss one. A tag-scoped or skills-pinned
+  token still gets `remove` when a note leaves its scope. Any other `snapshot` value answers `400 invalid_query`
+  with `field: "snapshot"`.
+- Then live frames: `{"type":"upsert","note":{...}}`, `{"type":"remove","id":"..."}`, and
+  `{"type":"attachment.transcribed","vault":"...","note_id":"...","note_path":null|"...","attachment_id":"...","path":"...","mime_type":"...","status":"done"|"failed","transcribe_diarize":null|"...","audio_seconds":null|number,"source":"worker"|"attach"|"writeback"}`
+  (delivered to subscribers whose scope and query filter cover the owning note whenever an attachment reaches terminal `done` or `failed`).
+
+`include_content=false` (or `include_body=false`) makes snapshot and upsert notes the lean `NoteIndex`. Close codes: `4400` protocol, `4401`
+unauthorized, expired or revoked, `4403` scope, `4408` no `auth` within 10 s.
 
 ### Imported git history references
 
@@ -1793,13 +1938,16 @@ across its captured rows and NULL on pre-v30 rows.
 
 Restore does not restore `path` on a live note: it restores content, metadata
 and extension without undoing a later move. Restore of a DELETED note
-re-creates it at the same id, at the tombstone's path, untagged, with
+re-creates it at the same id, at the tombstone's path, with the types and plain tags its delete kept (T-797; a
+record deleted before has none kept and gets a `restored_without_types` warning; a type deleted since, a type whose
+strict rules today (its own or a parent's) the old fields break, and a skill the key may not write are left off and
+named in a `types_left_off` warning, while its other types come back), with
 `created_at` restored from the captured original creation timestamp, and `updated_at` the
 restore's own time (T-476; it was the old `created_at`, so a reader asking what changed since never saw the note come
 back). Pre-v30 rows with a NULL timestamp fall back to the tombstone timestamp. A path collision is 409 `path_conflict`.
 Restore checks today's strict schemas using the current note's tags before
-writing; a rejected restore is 422 `schema_validation` and changes neither
-note nor history. The existing `vault:migrate` bypass applies and is logged.
+writing; on a live note a rejected restore is 422 `schema_validation` and changes neither
+note nor history (a deleted note is not refused for its types: those that fail are left off, above). The existing `vault:migrate` bypass applies and is logged.
 
 A `version_ix` is a stable bookmark **only within a lineage** (an erase
 restarts it at 0). Deleted-note history is readable only by an unscoped REST
@@ -1895,8 +2043,11 @@ supports three mutually-exclusive content modes:
   "tags": { "add": ["a"], "remove": ["b"] },         // set semantics
   "links": {
     "add":    [{ "target": "<id-or-path>", "relationship": "cites", "metadata": {} }],
-    "remove": [{ "target": "<id-or-path>", "relationship": "cites" }]
-  },
+    "remove": [{ "target": "<id-or-path>", "relationship": "cites" }],
+    "point":  [{ "words": "Ada", "target": "People/Ada Lovelace" }]
+  },                                                 // add: a link that exists gets its metadata merged (null removes a key);
+                                                     // `wikilink` is refused (422), as on POST; add takes `href` for a
+                                                     // link out; see "Links (schema 35)"
 
   "if_updated_at": "2026-05-20T...",                 // optimistic concurrency (updatedAt)
   "if_body_rev": "9f86d081884c7d65",                 // body revision (required for line-number edits)
@@ -2009,10 +2160,38 @@ line" in the README.
 - `400 invalid_extension` — extension validation failed.
 
 #### `DELETE /vault/{name}/api/notes/{idOrPath}` — `vault:write`
-Returns `{deleted: true, id}`.
+Returns `{deleted: true, id}`. The note's attachment rows go with it, and each attachment file no other attachment row
+still references is removed from the vault's assets folder (T-684). A file on disk that no row ever owned (one an old
+client linked from a body without attaching it) is never touched. A replace import (`--replace`) keeps the files, since
+it restores rows to the same paths.
 
 #### `POST /vault/{name}/api/notes/{idOrPath}/attachments` — `vault:write`
-Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean}`.
+Body: `{"path": "files/a.png", "mimeType": "image/png", "transcribe"?: boolean, "transcription"?: {"diarize"?: boolean | "auto"}, "original_name"?: string,
+"size"?: number, "width"?: number, "height"?: number, "duration_ms"?: number}`.
+
+`transcription.diarize` (T-701 C6; omitted, it follows) the vault's `transcription.diarize` setting (`boolean | "auto"`, default `false`, configurable via `vault.yaml` or `PATCH /api/vault` `config.transcription.diarize`; `null` clears it). When diarization is requested and the active engine supports it (`http` with `http_extensions: true`, advertised as `transcription.diarize: true` on `GET /api/vault`), the worker passes `diarize: true` and records `transcribe_diarize: "done"` once speakers come back (an engine that returns none leaves `"wanted"`; a retry of a `"done"` row asks again). When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the worker transcribes plainly and leaves `transcribe_diarize: "wanted"` so an after-the-fact enricher can locate it. Passing `diarize: false` records `transcribe_diarize: "off"`, never requests diarization and keeps the body plain even if the engine labels speakers. Passing `"auto"` records `"auto"`: diarize when the engine can, whatever the vault setting; omitting it follows the vault setting. The same `transcription.diarize` option is accepted on upload-ticket creation and inline `add-attachment`.
+
+What the file is goes on the attachment's `metadata`, with the same keys an upload ticket records (T-684):
+`original_name` (or send it as `name`), `size` (the file's own size when it is in the assets folder, else the one sent),
+`width` and `height` (whole numbers above 0) and `duration_ms` (from 0). A value of the wrong kind is left out; the
+attach still succeeds, except an `original_name` that isn't a string: `400 invalid_request`, `field: "original_name"`,
+and nothing is attached (T-700). `original_name` is a display name, never a path: only its last segment after any `/`
+or `\` is kept (`../foo/bar.pdf` is stored as `bar.pdf`), without control or text-direction characters, trimmed, at
+most 255 characters; a name with nothing left is left out. An upload ticket and MCP `add-attachment` keep the file's
+`filename` / `name` the same way. It reads back in the attachment's `metadata` (the attachment list,
+`include_attachments=true`) and survives an export and import.
+
+Which `path` may be attached (T-684):
+- A path that would leave the assets folder (`../x`) is `400 invalid_path`, for every key.
+- A key held to a tag scope (or a skills pin) may attach a path only when it could already read that file: a record it
+  sees has it attached, or it is a fresh upload, meaning the shape `POST /storage/upload` returns
+  (`<YYYY-MM-DD>/<ms>-<uuid><ext>`), written within the last hour and on disk. Anything else is `404 not_found`, the
+  answer a missing note gets, so the refusal tells nothing about a file the key can't see. Without this, a scoped key
+  that learned a hidden note's file path could attach it to a note it sees and then read the bytes.
+- An unscoped key reads every file already, so it may attach any path inside the assets folder, as a client that
+  attaches long after uploading does.
+- The path is stored in one spelling, relative to the assets folder (`/2026-01-01/./a.png` is stored as
+  `2026-01-01/a.png`), since a file goes only once no row names it.
 
 There are **two transcription paths**; both feed the same worker but
 differ in how the transcript surface is materialized.
@@ -2034,11 +2213,26 @@ unavailable._` the same way (surgical replace of the placeholder, or
 append if it's gone — never a full-body replace); a failed legacy memo can
 be retried via `/retry-transcription` (legacy in-body form) below.
 
-**Path B — auto-transcribe (vault#353, shipped 0.4.8-rc.1).** When
+Path A checks the engine first (the same check Path B uses). Ready, or
+still starting (the one-time startup probe on a second of silence is
+running): the job is queued as `pending`. No engine (`missing_provider`)
+or a broken one (`engine_broken`: a binary built for another machine,
+or one that failed the startup probe): the attachment is marked
+`transcribe_status: "failed"` at once, with `transcribe_error_code` and
+a `transcribe_error` that names the repair (`parachute setup
+transcription`), and the note's `_Transcript pending._` becomes
+`_Transcription unavailable._`. Retry once the engine is fixed and the
+vault restarted. The same applies to an upload ticket minted with
+`transcribe: true`. `GET /.parachute/transcription` reports the engine as
+`status`: `ready`, `starting`, `engine_broken` or `unavailable`, with
+`error_code`.
+
+**Path B — auto-transcribe.** When
 `mimeType` starts with `audio/` AND `autoTranscribe.enabled === true` AND
-scribe is discoverable, the attachment is queued automatically — no caller
-flag needed. Instead of patching the source note, the worker materializes
-a sibling `<attachment-path>.transcript.md` note with frontmatter:
+a transcription engine (`local` or `http`) is ready, the attachment is queued
+automatically — no caller flag needed. Instead of patching the source note,
+the worker materializes a sibling `<attachment-path>.transcript.md` note with
+frontmatter:
 
 ```yaml
 title: Transcript of <filename>
@@ -2050,42 +2244,107 @@ transcript_duration_ms: <ms>
 transcript_error: <cause — failed only>
 ```
 
-On success the transcript text is the note body. On failure (no provider
-configured, scribe down, timeout) the same note is written with
+On success the transcript text is the note body. On failure (no engine
+configured, upstream down, timeout) the same note is written with
 `transcript_status: failed`, empty body, and the cause in
-`transcript_error`. The original audio attachment is never deleted by this
+`transcript_error`. A long recording that fails part-way keeps the words
+transcribed so far in the body, with `transcribe_partial: true` on the
+attachment and `transcribe_partial_seconds` (the audio the words cover). A
+later retry that fails leaves them alone; one that ends partial replaces them
+only if it covers at least as much audio. The original audio attachment is never deleted by this
 path — operators can retry via `/retry-transcription` below.
 
 Across both paths, `attachment.metadata.transcribe_status` becomes `"done"`
 and `transcript`, `transcribe_done_at`, `transcribe_duration_ms` are
 recorded on the attachment row, so the transcript is always addressable
-from the attachment side too. The worker retries 5xx / network errors with
-exponential backoff (up to three attempts); 4xx errors with structured
-`error_code` (e.g. `missing_provider`) are treated as terminal.
+from the attachment side too. When an engine (or write-back) returns timed
+`segments`, they are saved as a derived attachment on the same note at
+`<audio path>.transcript.json` (`mime_type: "application/json"`, metadata
+`{ role: "transcript-segments", transcript_of: <audioAttachmentId> }`) holding
+`{ version: 1, engine, model, text, duration, language, segments, speakers }`,
+with a compact `transcript_segments: { path, count, speakers }` pointer on the
+audio attachment. When segments carry speakers, the note body is formatted with
+one paragraph per speaker turn while raw words stay in `metadata.transcript`.
+Every terminal `done` or `failed` outcome emits `attachment.transcribed` over
+live WebSocket subscriptions and box webhook triggers (supported alongside
+`created` and `updated` in trigger `events`; such a trigger always posts JSON,
+so `send` must be `json` or absent). The event's `source` says what reached the
+terminal state (`worker`, `attach` refusal, or `writeback`). A trigger skips
+`source: "writeback"` events, so an enricher's own write-back does not wake it
+again; name `event.source` in the trigger's `when.metadata` to receive them. In
+such a trigger's `when.metadata`, the event's fields are `event.status`,
+`event.source`, `event.transcribe_diarize`, `event.mime_type` and
+`event.audio_seconds`; other keys test the note's own metadata. The worker retries 5xx / network
+errors with exponential backoff (up to three attempts); 4xx errors with
+structured `error_code` (e.g. `missing_provider`) are treated as terminal.
 
 The queue lives in the DB (`attachments` table), so a server restart
 resumes pending work without replay.
 
 #### `GET /vault/{name}/api/notes/{idOrPath}/attachments` — `vault:read`
-Returns `Attachment[]`.
+Returns `Attachment[]`. Derived attachments (rows the vault made from another
+attachment; today `metadata.role: "transcript-segments"`) are omitted by default across attachment list
+and `include_attachments=true` responses (REST and MCP); pass `?include=derived`
+on REST to include them. Internal deletion, storage accounting, and portable
+export always include derived attachments automatically, and deleting an
+attachment deletes the derived rows made from it.
+
+#### `PUT /vault/{name}/api/notes/{idOrPath}/attachments/{attId}/transcript` — `vault:write`
+Also available at `PUT /vault/{name}/api/records/{idOrPath}/attachments/{attId}/transcript`.
+Writes or enriches a transcript externally using the `http` transcription
+response shape:
+`{ "text"?: string, "duration"?: number, "language"?: string, "segments"?: [{ "start": number, "end": number, "text": string, "speaker"?: string }], "speakers"?: string[], "engine"?: string, "model"?: string | null }`.
+Requires a non-empty `text` or a non-empty `segments` array, on an audio or
+video attachment or one already in the transcription flow (`400` on invalid
+shape or another kind of file, `404` on unknown or out-of-scope note/attachment, `403` without
+`vault:write` or on a skill note without admin standing). Creates or replaces
+the `<audio path>.transcript.json` derived attachment when `segments` are
+supplied (cleaning up any duplicate rows), updates `transcript_segments`,
+`metadata.transcript`, and the note (or sibling transcript note) body, records
+`transcribe_engine` (`"external"` when the write-back names no `engine`, never an earlier run's) / `transcribe_model` / `transcribe_status: "done"` (clearing
+`transcribe_diarize: "wanted"` to `"done"` when speakers are provided), emits
+`attachment.transcribed` (`source: "writeback"`), and returns the updated
+`Attachment`. In the note body it replaces what an earlier run wrote (speaker
+turns or the plain transcript, matched only as whole lines; a row uploaded with `diarize: false` keeps a plain body); if the body no longer holds either, it is left
+as is rather than given a second copy. A write-back without `segments` removes
+the earlier segments attachment and pointer, since its timings no longer match
+the words (a worker run that returns no segments does the same). While the
+attachment is still `pending`, the route answers `409 transcription_pending`:
+the box's own run would overwrite the write-back. A tag-scoped token whose scope
+does not cover the sibling transcript note (auto-transcribed audio) leaves that
+note alone; the words still land on the attachment. When another attachment row
+already holds `<audio path>.transcript.json` (two rows sharing one audio file),
+the segments go to `<audio path>.<attId>.transcript.json`.
 
 #### `DELETE /vault/{name}/api/notes/{idOrPath}/attachments/{attId}` — `vault:write`
 Returns `204 No Content`. The attachment record is removed and the
 underlying storage file is unlinked when no other attachment still
-references the same path (orphan-check). Returns `404` if the attachment
+references the same path (orphan-check; the same release a note's delete uses). Returns `404` if the attachment
 doesn't exist or belongs to a different note. Idempotent: a second delete
 of the same id returns `404`.
 
-#### `POST /vault/{name}/api/notes/{idOrPath}/retry-transcription` — `vault:write`
-Re-enqueues the original audio attachment for a failed transcription. Two
-target shapes are accepted, distinguished by whether the target note carries
-`transcript_status` frontmatter. Returns 202 on success:
+#### `POST /vault/{name}/api/notes/{idOrPath}/retry-transcription` (and `/api/records/{idOrPath}/retry-transcription`) — `vault:write`
+Queues audio/video attachment(s) on a note/record for transcription or retry.
+Accepts an optional JSON body:
+
+```json
+{
+  "attachment_id": "<optional attachment id>",
+  "diarize": true,
+  "transcription": { "diarize": "auto" }
+}
+```
+
+Both `/api/notes/{idOrPath}/retry-transcription` and `/api/records/{idOrPath}/retry-transcription`
+share the exact same handler and behavior. Returns `202` on success:
 
 ```json
 {
   "status": "queued",
-  "attachment_id": "<id>",
-  "attachment_path": "<path>",
+  "attachment_id": "<first queued id>",
+  "attachment_path": "<first queued path>",
+  "attachment_ids": ["<id1>", "<id2>"],
+  "queued": 2,
   "transcript_note_id": "<id>",
   "worker": "kicked" | "sweep-only"
 }
@@ -2093,9 +2352,26 @@ target shapes are accepted, distinguished by whether the target note carries
 
 `worker: "kicked"` means an in-process worker was woken; `"sweep-only"`
 means no worker is registered this boot and the 30s sweep will pick up
-the row. Either way the row is updated.
+the row(s). Stored per-attachment `transcribe_diarize` options are preserved
+unless overridden with optional `diarize` or `transcription.diarize`
+(`true | false | "auto"`).
 
-**Auto-flow form (Path B, vault#353).** The target is a
+**Per-attachment on-demand form (`{ attachment_id }`, T-701 C7 / B21).**
+Locates `attachment_id` on the target note (`404 not_found` if missing or owned
+by another note; `400 invalid_query` if `attachment_id` is not a non-empty
+string or if the attachment is not transcribable audio/video media; `409
+transcription_pending` if already queued; a row only waiting out a transient
+failure's backoff is re-armed at once and its backoff cleared). Queues that single
+attachment whether it previously failed, was never requested for transcription,
+or is being re-requested. When the note carries no in-body transcription marker
+(`_Transcript pending._` / `_Transcription unavailable._` / `_Transcription incomplete…_`),
+the transcript lands on the attachment itself (plus derived `<audio>.transcript.json`
+segments and `attachment.transcribed` event) without inventing a fake sidecar
+note or modifying the note body. If an auto-origin sidecar `<audio>.transcript.md`
+already exists, it is updated in place; if the note carries a pending/failure
+marker, `transcribe_stub` is re-armed so the marker is replaced in place.
+
+**Auto-flow sidecar form (Path B, vault#353, no `attachment_id`).** The target is a
 `<audio>.transcript.md` note with `transcript_status: failed` frontmatter.
 The audio is located via `transcript_attachment_id`; `transcribe_origin:
 "auto"` is preserved so a retried success overwrites the transcript note in
@@ -2110,29 +2386,84 @@ Auto-flow error branches:
   deleted.
 - `404 audio_missing` — original audio file no longer exists on disk
   (e.g. `audio_retention: never` already unlinked it).
+- `409 transcription_pending` — the linked attachment is already queued/processing.
 
-**Legacy in-body form (Path A).** The target is the voice-memo note itself
-— no `transcript_status` frontmatter. The note directly owns the audio
-attachment whose transcription failed; on failure the worker had replaced
-the `_Transcript pending._` placeholder with a `_Transcription unavailable._`
-marker (leaving the `![[<audio>]]` embed intact). This form finds the note's
-own attachment with `transcribe_status: failed`, resets it to `pending`
-**preserving `transcribe_origin: "legacy"`** (forcing `"auto"` would switch
-to the sibling-transcript-note shape and orphan the in-body embed), and
-**re-stamps `transcribe_stub: true`** on the note. The stub re-arm is
-required: the worker's legacy success path only writes the transcript back
-into the body when the note carries `transcribe_stub`, and that flag was
-cleared when the failure marker was written. On a successful retry the
-transcript replaces the `_Transcription unavailable._` marker in place,
-yielding the same body a first-try success would have produced.
+**Note-level in-body / multi-attachment form (Path A + B21 parity, no `attachment_id`).**
+The target is the owning note itself — no `transcript_status` frontmatter.
+Re-queues **every** failed transcribable audio/video attachment on the note
+whose file still exists on disk (returning `attachment_ids` and `queued` count,
+with backward-compatible `attachment_id` / `attachment_path` pointing to the
+first queued item). Failed rows whose audio file is gone are left out and
+listed in `skipped: [{ "attachment_id": "<id>", "reason": "audio_missing" }]`
+(the field appears only when there are any). When the note carries an in-body marker
+(`_Transcription unavailable._`, `_Transcription incomplete…_`, or per-part
+`(part N)` variants), `transcribe_stub: true` is re-armed so the worker
+replaces each marker in place on success; plain notes without markers keep
+their body untouched and receive transcripts on their attachments. (Before
+T-701 C7 the stub was re-armed even when the marker had been edited out, and
+the transcript was appended to the body.) The stub is re-armed before any row
+is queued, so a `409 conflict` (the note kept changing) leaves the rows failed
+and can simply be retried.
 
-Legacy-form error branch:
+A non-empty body must be a JSON object (`400 invalid_json` / `invalid_request`
+otherwise); an empty body is the plain note-level retry.
+
+Note-level error branches:
 
 - `400 no_failed_attachment` — the target note has no `transcript_status`
-  frontmatter and owns no audio attachment with a failed transcription, so
-  there's nothing to retry.
-- `404 audio_missing` — the failed attachment's audio file no longer exists
+  frontmatter and owns no audio/video attachment with a failed transcription.
+- `404 audio_missing` — none of the failed attachments still have audio files
   on disk.
+
+Engine-readiness error branches (all forms):
+
+- `409 engine_broken` — the running server has latched `engine_broken` (wrong-arch
+  binary or failed boot probe). If the engine binary/model files on disk changed
+  since latching, the endpoint automatically re-runs the 1-second silence probe
+  first; if the probe now passes, `engine_broken` clears and the retry proceeds
+  with `202`. Otherwise the retry is refused with `409` and an actionable
+  `fix_command` instead of falsely returning `202 queued`.
+- `409 missing_provider` — the running server has no configured or available
+  transcription engine (e.g. `transcription.engine=off`, or missing local binary/model
+  or HTTP URL).
+
+### Applets: check one as the app will run it (`POST /api/applets/check`, T-721)
+
+`POST /vault/{name}/api/applets/check` checks an applet (a `parachute/applet` record) the way the Parachute app will
+run it, and writes nothing. It is a POST for its body, gated on `vault:read` (the same read-only carve-out as the
+conformance preview). The MCP tool `check-applet` takes the same input and gives the same answer.
+
+Send one of:
+
+- `{ "id": "<id or path>" }`: the record as it is in the vault, with the records beside it in its folder (its own
+  files, which `import … from "./shelf"` loads). Only records the key may see are read; one it can't is `404`.
+- `{ "body": "<code>", "extension"?: "tsx"|"jsx"|"html", "fields"?: {…}, "path"?: "…", "types"?: […], "tags"?: […] }`:
+  a dry run before writing. `fields` is the manifest; left out, only the code is checked. With no `extension`, the one
+  a create would infer (a path ending `.tsx`, an HTML body), else `tsx`.
+
+The answer, always `200` when the call can be read:
+
+```json
+{ "ok": false, "errors": ["the code takes \"Modal\" from \"parachute\", which has no such part or call, so it would stop when it uses it: use `Drawer`"],
+  "warnings": [], "imports": ["react/jsx-runtime", "parachute"], "bytes": 412 }
+```
+
+`ok` is `errors.length === 0`. **Errors** keep the app from running it: the manifest's problems (`contract`, `slug`,
+`name`, `access`), a syntax error (with its line and column), no default export, an import no applet has (an applet
+may import `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`, `parachute`, `yaml`, its own files `./name`
+and components `component:<id>`), a name `"parachute"` hasn't got, a file it imports that isn't in its folder, and
+TSX/JSX past the checker's compile ceiling (400,000 characters in one file, or 1,000,000 across an applet and its own
+files): it isn't compiled, so it isn't known to fail, and a write gives it as advice. HTML has no ceiling.
+**Warnings** are what runs, but not right: advice on the manifest and on `queryRecords`, a top-level name that shadows
+an import, CSS an older phone's WebView drops (`:has(`, `color-mix(`, `light-dark(`), code past 200,000 characters. HTML applets
+aren't compiled; their CSS and size are checked. The code is compiled with the app's own compiler (sucrase 3.35.1,
+its transforms) and the rules are the app's (`core/src/applet-code-check.ts` names the app commit they were copied
+from). A body it can't read (`id` with `body`, an unknown key, a `body` that isn't a string) is `400 invalid_request`
+with `field` and `hint`.
+
+Every write of an applet carries the same findings: `POST /api/notes` and `PATCH /api/notes/{id}` (and MCP
+`create-record` / `update-record`) answer with an `applet_manifest` warning in `warnings` whose `problems` list them.
+A warning, never a refusal: the app owns the rules, and a newer app may take what an older vault doesn't know.
 
 ### Graph queries
 
@@ -2144,14 +2475,63 @@ are derived projections of the notes endpoint:
   Filter parameters (`tag=`, `path_prefix=`, `near[...]`, etc.) all apply
   before the graph is shaped.
 - **`?include_links=true` on `GET /api/notes` or `GET /api/notes/{id}`**
-  folds `Link[]` (hydrated, BOTH directions — inbound and outbound;
-  vault#555 fix) into each result row.
+  folds the links (both directions) into each result row, grouped (see
+  [Links (schema 35)](#links-schema-35)).
 - **Link mutations** go through `PATCH /api/notes/{id}` with `links.add` /
-  `links.remove`.
+  `links.remove` / `links.point`.
+
+### Links (schema 35)
+
+Since schema 35 (T-655) a vault keeps every link a record writes in one table, one row per link, whatever became of
+it: `bound` (reaches a record), `missing` (its words match nothing yet), `ambiguous` (they match two or more),
+`orphaned` (its record was deleted; it heals if the record is restored or another one matches its words) and
+`external` (a URI outside the vault). Each row says where it was written: `via` is `body` (the text), `field` (a
+reference field) or `direct` (`links.add`). Only bound and external links appear in `include_links`; the others are
+the broken and ambiguous links the existing filters and listings report.
+
+**Reading.** `include_links` takes three forms:
+
+- `true` on one record: `{out: [group], in: [group], also?, more?}`. A group is
+  `{relationship, via, count, more?, items}`: `count` counts up to 100 (`more: true` past that), `items` shows 5.
+  At most 12 groups each way; `also` says how many groups and links the rest hold. The read stops at 2,000 index rows
+  (`more: true`). An item is `{id, path, types?, metadata?}` for a record or `{href, label?, metadata?}` for a link
+  out of the vault. `metadata` is the link's own fields (`links.add`'s `metadata`); the record door
+  (`/api/records`) and the MCP record tools name it `fields`, as they name a record's.
+- `true` on a list page: `{out: [item], in: [item]}`, at most 5 each way, each item with `relationship` and `via`.
+- An object (or its JSON in a query string): `{direction: "out" | "in", relationship?, via?, limit?, offset?,
+  context?}` reads one page of a record's links (of each record's, on a list): `{direction, items, next_offset?}` (`limit` 20 by default, at most 100).
+  `context: true` adds the line of the source's text a body link sits in. A page that stopped at its read budget
+  before it filled (a key that can see few of a record's links) says `more: true`. `limit: 0` gives counts instead:
+  `{out: [{relationship, via, count}], in: [...]}`.
+
+`false`, `0` or nothing means no links. `PATCH /api/notes/{id}` takes the same forms for its reply, on the
+`if_missing: "create"` branch too; a write that changes links (`links.add`, `links.remove`, `links.point`) answers with
+them grouped. A reader sees links in its own view: a far end it can't see is left out, `types` holds only the types
+it may see, and a row's bookkeeping (state, scope, the deleted record's id) is never in a reply. Anything else is
+refused with `400 invalid_query`, `field: "include_links"`.
+
+**Records linking out to a URI.** `GET /api/notes?href=<uri>` returns the records with a link out to exactly that
+URI (as written), scoped like every filter.
+
+**Writing.** On create (`links: [...]`) and update (`links: {add, remove, point}`):
+
+- `links.add` items take `target` (an id, path or title) or `href` (a URI: a link out, with an optional `label`),
+  with `relationship` and optional `metadata`. A link a tag-scoped key adds remembers that key's view, and heals
+  only onto a record that view can see.
+- `links.remove` removes a link wherever it lives: a `[[link]]` in the body, a reference field's value, or the
+  direct link.
+- `links.point: [{words, target}]` says which record a `[[words]]` link in the body means; the body is rewritten as
+  `[[path|words]]`. Refused with `422 invalid_link`, `field: "links.point"`, unless each item has both.
+- A `links.add` whose relationship is a reference field of the record's type is refused with
+  `422 link_is_field`: the link belongs in the field, and the hint is the update that writes it there.
+
+**Merging relationship names.** `POST /api/tags/merge` with `kind: "relationship"` (below).
 
 #### `GET /vault/{name}/api/find-path?source=...&target=...` — `vault:read`
 BFS shortest path through the link graph between two notes (by id or
-path). Optional `max_depth=N` (default 5, capped at 10).
+path). Optional `max_depth=N` (default 5, capped at 10). A tag-limited key
+gets the shortest path through notes it can see: the search never steps onto
+a hidden note, so a hidden short-cut neither shows nor hides a visible path.
 
 Returns either `null` (no path) or:
 
@@ -2587,7 +2967,19 @@ Tag-scoped callers: both `old_name` and `new_name` must be in the caller's
 allowlist.
 
 #### `POST /vault/{name}/api/tags/merge` — `vault:admin`
-Body: `{ "sources": string[], "target": string }`. Retags every note
+**Relationships (schema 35, T-655 D8).** With `"kind": "relationship"`, the body
+`{ "kind": "relationship", "sources": string[], "target": string, "reverse"?: boolean }` renames link relationships
+across the vault instead of tags: every direct link under a source name moves to `target` (with `reverse: true`, it
+is also turned around). A link that meets its twin under `target` becomes one when their metadata agrees; a pair
+whose metadata disagrees stays as it was and is listed under `skipped` with its `conflicts`. Links written in a body
+or a field stay (their text names them) and are counted as `left_in_text`. A notification's links are fixed once
+made: one that would move stays and is listed in `skipped` with `reason: "notification_sealed"`. `wikilink` is
+reserved for body links, so naming it as a source or the target is refused (`400 invalid_request`). Returns
+`{ "kind": "relationship", "target", "merged": [{from, into, reverse, moved, merged, skipped, left_in_text}] }`.
+Needs an admin key that isn't tag-scoped or skills-pinned (`403 insufficient_scope`). MCP: `manage-types
+{action: "merge", kind: "relationship", ...}`.
+
+**Tags.** Body: `{ "sources": string[], "target": string }`. Retags every note
 carrying any of the `sources` tags with `target`, then drops the source
 tags (and their identity rows — description/fields/relationships/parent_names)
 in a single transaction. `target`'s own schema is preserved (sources'
@@ -2689,6 +3081,24 @@ tags/fields/notes — the report is re-run with the caller's expanded
 allowlist rather than filtered after the fact, so aggregate `summary`
 counts never reflect out-of-scope activity.
 
+### Shared working rules (`GET /api/skills`, `skills_pin`) — T-641
+
+- `GET /vault/{name}/api/skills` (`vault:read`; refused for a pass held to some tags) returns
+  `{rev, skills: [{id, path, name, hash, fields, body, links, updated_at, last_updated_by}]}` from one read, so the
+  revision shown is the revision pinned. `rev` is a SHA-256 over every record of type `skill` (and its subtypes):
+  body, fields, path, extension, types, outgoing links and files. It moves on any such change, never on a read or on other records.
+  `hash` is one skill's part of it, for marking New, Changed and Removed.
+- A hub pass may carry `permissions.skills_pin`: `"none"` or a `rev`, on a pass whose scopes name exactly one vault
+  (the hub refuses it on any other). While the vault's `rev` equals the pin, the
+  pass sees skills as usual; with `"none"` or a stale pin every skill record is hidden on every read surface (by id
+  and path, lists and counts, search, links, `near`, files and tickets, the MCP Skills extension, live
+  subscriptions, export), and `GET /api/skills` answers 403 `skills_withheld`. A pinned pass reads no version
+  history. A malformed pin is refused (401), never read as no pin. A pinned pass mints only passes with the same pin
+  or `"none"`.
+- A write that may change a skill (create, update, delete, restore, a file on a skill) accepts `if_skills_rev`
+  (body or query) and is refused with `skills_changed` (409) when it doesn't match. A write that touched a skill
+  answers with `skills_rev_after` (and the header `X-Parachute-Skills-Rev-After`), computed in the same transaction.
+
 ### Export
 
 #### `GET /vault/{name}/api/export` — `vault:read` or `vault:export`
@@ -2767,6 +3177,13 @@ among notes that HAVE a path, with how many notes live under it.
 covers only notes reachable through an in-scope tag — same confidentiality
 posture as `GET /tags` and `GET /vault/{name}/api/find-path`.
 
+`transcription` says whether this box can turn a recording into text now:
+`{"enabled": boolean, "state": "ready" | "off" | "unavailable", "provider"?, "long_audio"?, "diarize"?}`. `state` is
+`off` when the owner turned transcription off (`TRANSCRIPTION_ENGINE=off`), `unavailable` when an engine is meant to
+run but is missing, broken or unreachable, and `ready` (with `enabled: true`) when it runs; an app shows "Off" for the
+first and "can't transcribe right now" for the second (T-700). `provider`, `long_audio` and `diarize` come only with
+`ready`. Parachute Cloud answers `{"enabled", "minutes_remaining"}` here (its plan's voice minutes) and no `state` yet.
+
 `?include_stats=true` folds the same `VaultStats` shape into the response
 under `stats` — the deeper aggregate (monthly distribution, earliest/latest
 note, content bytes, top 20 tags). `map` is always present and cheaper;
@@ -2778,17 +3195,16 @@ stayed vault-wide and named hidden tags and note ids). The same holds for the
 bare vault root, `/.parachute/usage` counts, MCP `vault-info`
 `include_stats` and the counts line of the MCP connect-time instructions.
 
-#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config` and a first `description`, `vault:admin` to replace one and for `config.search`
+#### `PATCH /vault/{name}/api/vault` — `vault:write` for `config`, `vault:admin` for `description` and `config.search`
 Update the description and/or nested `config` fields. Only the fields you
 pass are changed; omitted fields are left alone.
 
 - A body carrying `description` needs `vault:admin`, the same rule as MCP
-  `vault-info`: the description is the text every MCP `initialize` hands every
-  AI connection, so editing it is curation. One exception (T-476, 11-30): a
-  write token may set a non-empty description while the vault has none, or has
-  only the starter text a new or imported vault is given. Otherwise a write
-  token gets `403 insufficient_scope` with `required_scope: "vault:admin"` and
-  nothing in the body is applied.
+  `update-vault`: the description is the text every MCP `initialize` hands every
+  AI connection, so editing it is curation. A write token gets
+  `403 insufficient_scope` with `required_scope: "vault:admin"` and nothing in
+  the body is applied. (0.9.1-pre.1 let write set one the vault lacked; T-573
+  dropped that.)
 - A member of a shared vault (a token carrying `member`, T-476) never sets the
   description: `403 insufficient_scope` whose `message` and `hint` name the
   vault's owner (`docs/contracts/write-defines-types.md`, "A member of a
@@ -2959,7 +3375,9 @@ Multipart form upload.
 - Allowed extensions: `.wav .mp3 .m4a .ogg .webm .png .jpg .jpeg .gif
   .webp .pdf .mp4`. `.svg` and `.html` are explicitly disallowed (XSS).
 
-Returns `{path, size, mimeType}` with status `201` on success. A file
+Returns `{path, size, mimeType, original_name?}` with status `201` on success. `original_name` is the file's own name,
+cleaned as the attach cleans it (T-700): pass it on as the attach's `original_name` so the record shows the name the
+file came with. The stored `path` is the vault's own and keeps nothing of it. A file
 larger than the 100MB limit is rejected with `413`. A body that isn't
 parseable as `multipart/form-data` at all is rejected with `400
 invalid_request` (vault#588) rather than a generic `500`.
@@ -2977,7 +3395,9 @@ with a raw `400 Bad Request` + `Connection: close`. (App-level caps — the
 
 #### `GET /vault/{name}/api/storage/{date}/{filename}` — `vault:read`
 Serves the uploaded file bytes with the matching `Content-Type`. Path is
-sandboxed under the vault's assets dir; traversal attempts return `403`.
+sandboxed under the vault's assets dir; traversal attempts return `403`,
+including into a sibling folder whose name starts with the assets folder's
+(`assets-evil` beside `assets`): the file must be inside `assets/` itself.
 The `{date}/{filename}` slash may be sent either literally or
 `%2F`-encoded — both forms resolve to the same file. (Note the contrast
 with the single-note routes, which **require** `%2F` for a slash inside an
@@ -3022,7 +3442,9 @@ Spends a ticket minted by `request-attachment-upload`. `PUT` is what the
 mint response's `curl_example` advertises; `POST` is accepted too for
 runtimes/proxies that rewrite methods. Body is the raw file bytes. The
 ticket's declared `size_bytes` (set at mint time) is the enforced cap here
-— tighter than the flat 100MB REST `/storage/upload` ceiling — checked
+— tighter than the flat 100MB REST `/storage/upload` ceiling; a ticket
+minted without `size_bytes` (optional since T-684) is held to that 100MB
+ceiling, and the attachment records the size that arrived — checked
 against both the `Content-Length` header (when present) and the actual
 received body length; exceeding it is `413 file_too_large`. On success,
 writes the file under the vault's assets dir (same path convention as
@@ -3144,9 +3566,9 @@ enforced inside the MCP layer; the same `vault:read` / `vault:write` /
 
 | Verb | Tools |
 |---|---|
-| `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `request-attachment-download`¹ |
+| `read` | `query-notes`, `list-tags`, `find-path`, `vault-info` (get/stats), `doctor`, `check-applet` (T-721), `request-attachment-download`¹ |
 | `write` (additive over read) | `create-note`, `update-note`, `delete-note`, `request-attachment-upload`¹, `add-attachment`² |
-| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `vault-info` (description update; write may set one the vault lacks, T-476) |
+| `admin` (additive over write) | `update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`, `update-vault` (set or clear the description, T-573) |
 
 ¹ Conditionally appended (vault#611) — present only when the door wires an
 attachment-ticket provider. Always true on bun's server and on cloud. See

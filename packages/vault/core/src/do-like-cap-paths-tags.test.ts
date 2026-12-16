@@ -118,7 +118,7 @@ describe("rename-tag cascade on Durable Object limits", () => {
     expect("error" in r).toBe(false);
     if ("error" in r) return;
     expect(r.parent_refs_updated).toBe(1);
-    const row = db.prepare("SELECT parent_names FROM tags WHERE name = 'child'").get() as { parent_names: string };
+    const row = db.prepare("SELECT parents AS parent_names FROM types WHERE name = 'child'").get() as { parent_names: string };
     expect(JSON.parse(row.parent_names)).toEqual(["area/short"]);
   });
 

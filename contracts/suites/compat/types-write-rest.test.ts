@@ -24,7 +24,8 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     const put = await w.put(`/types/${enc(book)}`, { kind: "type", description: "A book", fields: { [status]: { type: "string", enum: ["to-read", "read"], default: "to-read" } } });
     expect(put.status).toBe(200);
     const t = await w.get(`/types/${enc(book)}`);
-    expect(t.body.kind).toBe("type");
+    expect(t.status).toBe(200); // schema 34: /api/types answers types only, so being there is being a type (no `kind`)
+    expect(t.body).not.toHaveProperty("kind");
     expect(t.body.description).toBe("A book");
     expect(t.body.fields?.[status]?.type).toBe("string");
     const r = await w.post("/records", { path: runId("b"), body: "x", types: [book] });
@@ -150,7 +151,9 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     expect((await w.post("/records", { path: runId("n"), body: "x", tags: [label] })).status).toBe(201);
     expect((await w.put(`/types/${enc(label)}`, { kind: "type", fields: { [f]: { type: "string" } } })).status).toBe(200);
     const got = (await w.get(`/types/${enc(label)}`)).body;
-    expect(got.kind).toBe("type");
+    expect(got).not.toHaveProperty("kind"); // schema 34: promoted means listed at /api/types, gone from /api/tags
+    expect((await w.get("/types")).body.map((x: any) => x.name)).toContain(label);
+    expect((await w.get("/tags")).body.map((x: any) => x.name)).not.toContain(label);
     expect(got.fields[f].type).toBe("string");
     // Promoting an unused plain tag also succeeds
     const unused = runId("unused");
@@ -199,5 +202,21 @@ describe("compat/types-write-rest: write access may add a new type over REST", (
     expect((await reader.put(`/types/${enc(runId("mine"))}`, { fields: { [field()]: { type: "string" } } })).status).toBe(403);
     const scoped = rest(s.vaultViaHub, await pass({ level: "write", tags: [runId("scope")] }));
     expect((await scoped.put(`/types/${enc(runId("mine"))}`, { fields: { [field()]: { type: "string" } } })).status).toBe(403);
+  });
+
+  test("a name in the reserved parachute namespace that is no built-in is refused as the caller's to fix, never a 500 (T-668, App #376)", async () => {
+    // Red before T-668: the reserved-namespace refusal fell through PUT /api/types/:name's handler to a 500.
+    for (const level of ["write", "admin"] as const) {
+      const c = rest(services().vaultViaHub, await pass({ level }));
+      for (const name of ["parachute/nope", "parachute-nope", "Parachute/Nope"]) {
+        const r = await c.put(`/types/${enc(name)}`, { description: "x" });
+        expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeGreaterThanOrEqual(400);
+        expect(r.status, `${level} ${name}: ${JSON.stringify(r.body)}`).toBeLessThan(500);
+        if (level === "admin") {
+          expect(r.status).toBe(422);
+          expect(r.body?.error_type).toBe("reserved_namespace");
+        }
+      }
+    }
   });
 });

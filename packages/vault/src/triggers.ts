@@ -19,24 +19,34 @@
  *
  *   - `json` (default): POST `{ trigger, event, note }` as JSON.
  *     Response: `{ content?, metadata?, attachments? }`.
- *   - `attachment`: Read the first audio attachment, POST as multipart/form-data.
- *     Response: `{ text }` (Whisper API shape). Written to note.content.
+ *   - `attachment` (DEPRECATED — kept until 1.0): Read the first audio
+ *     attachment, POST as multipart/form-data. Response: `{ text }` (Whisper
+ *     API shape). Written to note.content. Use `transcription.engine: http`
+ *     plus the `attachment.transcribed` trigger event instead.
  *   - `content`: POST `{ input: note.content }` as JSON (OpenAI TTS shape).
  *     Response: binary audio bytes. Saved to assets + attachment.
  */
 
-import { join, normalize } from "path";
+import { join } from "path";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import crypto from "node:crypto";
 import type { Note, Store, Attachment } from "../core/src/types.ts";
-import type { HookRegistry, HookEvent, NoteHookPayload } from "../core/src/hooks.ts";
+import type {
+  AttachmentTranscribedEvent,
+  HookRegistry,
+  HookEvent,
+  NoteHookPayload,
+} from "../core/src/hooks.ts";
 import { matchesOperator } from "../core/src/query-operators.ts";
+import { filterAttachmentsForDisplay } from "../core/src/transcription/segments.ts";
 import type { TriggerConfig, TriggerWhen } from "./config.ts";
+import { canonicalAssetPath, confineAssetPath, mayAttachPath } from "./asset-paths.ts";
 import type { StoredTrigger } from "../core/src/triggers-store.ts";
 import { getVaultNameForStore } from "./vault-store.ts";
 import { assetsDir } from "./routes.ts";
 import { appendContextPart, fetchContextEntries, type ContextPayload } from "./context.ts";
 import { offlineFetchInit, outboundAllowed } from "./offline.ts";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
 
 const DEFAULT_TIMEOUT = 60_000;
 
@@ -128,6 +138,62 @@ export function buildPredicate(when: TriggerWhen, triggerName: string): (note: N
   };
 }
 
+/**
+ * Evaluate a trigger's `when` predicate for an `attachment.transcribed` event.
+ * Matches tag/content predicates against the owning note and metadata
+ * predicates against the note's metadata plus the event's fields under an
+ * `event.` prefix (`event.status`, `event.source`, `event.transcribe_diarize`,
+ * `event.mime_type`, `event.audio_seconds`), so they never shadow a note's own
+ * `status` or `source`. Unlike note-mutation
+ * triggers, does NOT gate on note-level `_pending_at`/`_rendered_at` markers
+ * so retries and multiple attachments on the same note still fire.
+ */
+function matchesTranscribedWhen(
+  note: Note,
+  event: AttachmentTranscribedEvent,
+  when: TriggerWhen,
+): boolean {
+  if (when.tags?.length) {
+    if (!when.tags.every((t) => note.tags?.includes(t))) return false;
+  }
+  if (when.has_content === true) {
+    if (!note.content || !note.content.trim()) return false;
+  }
+  if (when.has_content === false) {
+    if (note.content && note.content.trim().length > 0) return false;
+  }
+
+  const combinedMeta: Record<string, unknown> = {
+    ...((note.metadata as Record<string, unknown> | undefined) ?? {}),
+    "event.status": event.status,
+    "event.transcribe_diarize": event.transcribe_diarize,
+    "event.mime_type": event.mime_type,
+    "event.audio_seconds": event.audio_seconds,
+    "event.source": event.source,
+  };
+
+  if (when.missing_metadata?.length) {
+    for (const key of when.missing_metadata) {
+      if (combinedMeta[key] != null) return false;
+    }
+  }
+  if (when.has_metadata?.length) {
+    for (const key of when.has_metadata) {
+      if (combinedMeta[key] == null) return false;
+    }
+  }
+  if (when.metadata) {
+    for (const [field, opObj] of Object.entries(when.metadata)) {
+      try {
+        if (!matchesOperator(field, combinedMeta[field], opObj)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch helpers — one per send mode
 // ---------------------------------------------------------------------------
@@ -147,8 +213,8 @@ function findAudioAttachment(
 ): { attachment: Attachment; filePath: string } | null {
   for (const att of attachments) {
     if (!AUDIO_MIME_TYPES.has(att.mimeType)) continue;
-    const filePath = normalize(join(assetsRoot, att.path));
-    if (filePath.startsWith(normalize(assetsRoot)) && existsSync(filePath)) {
+    const filePath = confineAssetPath(assetsRoot, att.path);
+    if (filePath && existsSync(filePath)) {
       return { attachment: att, filePath };
     }
   }
@@ -318,8 +384,14 @@ async function dispatchContent(
 // Registration
 // ---------------------------------------------------------------------------
 
+export interface TriggerLogger {
+  error: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  info?: (...args: unknown[]) => void;
+}
+
 export interface RegisterTriggersOptions {
-  logger?: { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
+  logger?: TriggerLogger;
   /**
    * When set, the registered handler early-returns unless the firing event's
    * vault (resolved via `getVaultNameForStore(store)`) equals this value.
@@ -328,6 +400,49 @@ export interface RegisterTriggersOptions {
    * this and stay global (fire for every vault). See `registerVaultTrigger`.
    */
   vaultName?: string;
+  /**
+   * Internal: suppress per-call deprecation warning for `send: "attachment"`
+   * when a batch loader (such as `loadVaultTriggers`) emits one summary
+   * warning across all loaded triggers for a vault.
+   */
+  suppressAttachmentSendWarning?: boolean;
+}
+
+/**
+ * Format the deprecation warning for webhook triggers configured with
+ * `send: "attachment"` (T-701 C7 / B20, D11). Kept functional until 1.0;
+ * operators should migrate to `transcription.engine: http` plus a JSON
+ * trigger on the `attachment.transcribed` event.
+ */
+export function formatAttachmentSendDeprecationWarning(
+  triggerNames: readonly string[],
+  vaultName?: string,
+): string {
+  const scope = vaultName ? ` in vault "${vaultName}"` : "";
+  const names = triggerNames.map((n) => `"${n}"`).join(", ");
+  return (
+    `[triggers] DEPRECATION WARNING: trigger(s) ${names}${scope} use deprecated \`send: "attachment"\` mode ` +
+    `(kept for backward compatibility until 1.0). ` +
+    `Migrate to the \`http\` transcription engine (\`transcription.engine: http\`) ` +
+    `and the \`attachment.transcribed\` trigger event (\`send: "json"\`) instead.`
+  );
+}
+
+/**
+ * Emit a single deprecation warning when one or more configured triggers use
+ * `send: "attachment"`. Returns the number of deprecated triggers warned about
+ * (0 = silent).
+ */
+export function warnDeprecatedAttachmentSend(
+  triggerNames: readonly string[],
+  opts: { vaultName?: string; logger?: Pick<TriggerLogger, "warn"> } = {},
+): number {
+  if (triggerNames.length === 0) return 0;
+  const message = formatAttachmentSendDeprecationWarning(triggerNames, opts.vaultName);
+  // A logger without `warn` (the historical `{ error, info? }` shape) still gets the warning, on the console.
+  if (opts.logger?.warn) opts.logger.warn(message);
+  else console.warn(message);
+  return triggerNames.length;
 }
 
 /**
@@ -342,17 +457,18 @@ export interface RegisterTriggersOptions {
 export function registerTriggers(
   hooks: HookRegistry,
   triggers: TriggerConfig[],
-  optsOrLogger: RegisterTriggersOptions | { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } = {},
+  optsOrLogger: RegisterTriggersOptions | TriggerLogger = {},
 ): () => void {
   // Back-compat: callers historically passed a bare logger as the 3rd arg.
   // Distinguish it from the new options object by the presence of `error`.
   const opts: RegisterTriggersOptions =
     optsOrLogger && typeof (optsOrLogger as { error?: unknown }).error === "function"
-      ? { logger: optsOrLogger as RegisterTriggersOptions["logger"] }
+      ? { logger: optsOrLogger as TriggerLogger }
       : (optsOrLogger as RegisterTriggersOptions);
   const logger = opts.logger ?? console;
   const scopedVault = opts.vaultName;
   const unregisters: Array<() => void> = [];
+  const deprecatedAttachmentNames: string[] = [];
 
   for (const trigger of triggers) {
     // Validate webhook URL at registration time so typos fail fast
@@ -369,15 +485,18 @@ export function registerTriggers(
 
     const predicate = buildPredicate(trigger.when, trigger.name);
     const events = trigger.events ?? ["created", "updated"];
+    const noteEvents = events.filter((e): e is "created" | "updated" => e === "created" || e === "updated");
+    const wantsTranscribed = events.includes("attachment.transcribed");
     const pendingKey = `${trigger.name}_pending_at`;
     const renderedKey = `${trigger.name}_rendered_at`;
     const timeout = trigger.action.timeout ?? DEFAULT_TIMEOUT;
     const sendMode = trigger.action.send ?? "json";
     const authHeaders = buildAuthHeaders(trigger.action);
 
+    if (noteEvents.length > 0) {
     const unregister = hooks.onNote({
       name: trigger.name,
-      event: events,
+      event: noteEvents,
       when: (payload: NoteHookPayload) => {
         // Triggers don't subscribe to "deleted"; if the union ever
         // widens via config, the predicate sees a partial shape that
@@ -411,13 +530,21 @@ export function registerTriggers(
           return;
         }
 
+        // T-641 K0: a trigger has no skill standing (its webhook answers from outside the vault), so a skill record is never
+        // claimed, sent or written; the store would refuse each write anyway. Skipped quietly: not a failure.
+        if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
+          logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+          return;
+        }
+
         const pendingAt = new Date().toISOString();
 
-        // Phase 1: claim
+        // Phase 1: claim (T-641 K0: triggers never have skill-write standing; store refuses skills).
         try {
           await store.updateNote(note.id, {
             metadata: { ...existingMeta, [pendingKey]: pendingAt },
             skipUpdatedAt: true,
+            skillAuthority: "caller-may-not",
           });
         } catch (err) {
           logger.error(`[trigger:${trigger.name}] failed to claim note ${note.id}:`, err);
@@ -475,6 +602,7 @@ export function registerTriggers(
                 [`${trigger.name}_skipped_reason`]: webhookResult.skipped_reason,
               },
               skipUpdatedAt: true,
+              skillAuthority: "caller-may-not",
             });
           } catch (err) {
             logger.error(`[trigger:${trigger.name}] failed to mark note ${note.id} as skipped:`, err);
@@ -485,9 +613,28 @@ export function registerTriggers(
         // Phase 2: apply webhook response and mark as rendered
         try {
           // Add attachments first
+          let refusedAttachments = 0;
           if (webhookResult.attachments?.length) {
+            const assetsRoot = resolveAssetsDir(store);
             for (const att of webhookResult.attachments) {
-              await store.addAttachment(note.id, att.path, att.mimeType, att.meta);
+              // T-684 0.1: a webhook's answer names a path; it may attach only a file this note already has or one
+              // just written (the upload path shape, at most an hour old, on disk: a send=content synthesis is).
+              // Any other path, a hidden record's file included, is skipped, logged, and counted on the note.
+              const path = typeof att?.path === "string" ? canonicalAssetPath(assetsRoot, att.path) : null;
+              const ok = path !== null && typeof att.mimeType === "string" &&
+                await mayAttachPath(store, assetsRoot, path, (owner) => owner.id === note.id);
+              if (!ok) {
+                refusedAttachments++;
+                logger.error(`[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`);
+                continue;
+              }
+              // `file_released` is the store's own mark (audio retention let the file go); an answer can't set it.
+              let meta = att.meta;
+              if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+                const { file_released: _released, ...rest } = meta as Record<string, unknown>;
+                meta = rest;
+              }
+              await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, { skillAuthority: "caller-may-not" });
             }
           }
 
@@ -501,9 +648,13 @@ export function registerTriggers(
             metadata: {
               ...restMeta,
               ...(webhookResult.metadata ?? {}),
+              // The answer named files the note may not take (T-684): say so, as a skip does, since the note is
+              // marked rendered and won't fire again.
+              ...(refusedAttachments > 0 ? { [`${trigger.name}_attachments_refused`]: refusedAttachments } : {}),
               [renderedKey]: new Date().toISOString(),
             },
             skipUpdatedAt: true,
+            skillAuthority: "caller-may-not",
           });
         } catch (err) {
           logger.error(`[trigger:${trigger.name}] failed to apply webhook result for note ${note.id}:`, err);
@@ -513,8 +664,136 @@ export function registerTriggers(
     });
 
     unregisters.push(unregister);
+    }
+
+    if (wantsTranscribed && sendMode !== "json") {
+      logger.error(
+        `[trigger:${trigger.name}] attachment.transcribed posts the event as JSON; send=${sendMode} is not supported, so this trigger skips that event`,
+      );
+    }
+    if (wantsTranscribed && sendMode === "json") {
+      const unregisterTranscribed = hooks.onAttachmentTranscribed({
+        name: `${trigger.name}:attachment.transcribed`,
+        handler: async (event: AttachmentTranscribedEvent, store: Store) => {
+          if (scopedVault !== undefined && getVaultNameForStore(store) !== scopedVault) {
+            return;
+          }
+
+          // A write-back's own event would wake the enricher that wrote it, without end.
+          // Skipped unless the trigger names `event.source` in its `when.metadata`.
+          if (event.source === "writeback" && !(trigger.when.metadata && "event.source" in trigger.when.metadata)) return;
+          const note = await store.getNote(event.note_id);
+          if (!note) return;
+          if (!matchesTranscribedWhen(note, event, trigger.when)) return;
+
+          if (!outboundAllowed(trigger.action.webhook)) {
+            logger.error(
+              `[trigger:${trigger.name}] offline: not calling ${new URL(trigger.action.webhook).origin} for attachment ${event.attachment_id}`,
+            );
+            return;
+          }
+
+          if (note.tags?.length && isSkillTags(note.tags, store.db ? skillTypeNames(store.db) : undefined)) {
+            logger.info?.(`[trigger:${trigger.name}] skipped skill ${note.id}: a trigger never writes a skill`);
+            return;
+          }
+
+          const existingMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+          const attachments = filterAttachmentsForDisplay(await store.getAttachments(note.id));
+          const context = trigger.action.include_context?.length
+            ? await fetchContextEntries(store, trigger.action.include_context, logger)
+            : null;
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeout);
+          let webhookResult: WebhookResponse = {};
+          try {
+            const resp = await fetch(trigger.action.webhook, {
+              ...offlineFetchInit(),
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...authHeaders },
+              body: JSON.stringify({
+                trigger: trigger.name,
+                event: "attachment.transcribed",
+                ...event,
+                note: {
+                  id: note.id,
+                  content: note.content,
+                  path: note.path,
+                  tags: note.tags,
+                  metadata: existingMeta,
+                  attachments,
+                  createdAt: note.createdAt,
+                  updatedAt: note.updatedAt,
+                },
+                ...(context && context.entries.length ? { context } : {}),
+              }),
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              throw new Error(`webhook returned ${resp.status}: ${await resp.text().catch(() => "")}`);
+            }
+            const text = await resp.text();
+            webhookResult = text ? (JSON.parse(text) as WebhookResponse) : {};
+          } finally {
+            // A failure is thrown on to the hook runner (hooks.ts), which logs it once.
+            clearTimeout(timer);
+          }
+
+          if (webhookResult.skipped_reason) return;
+
+          if (webhookResult.attachments?.length) {
+            const assetsRoot = resolveAssetsDir(store);
+            for (const att of webhookResult.attachments) {
+              const path = typeof att?.path === "string" ? canonicalAssetPath(assetsRoot, att.path) : null;
+              const ok =
+                path !== null &&
+                typeof att.mimeType === "string" &&
+                (await mayAttachPath(store, assetsRoot, path, (owner) => owner.id === note.id));
+              if (!ok) {
+                logger.error(
+                  `[trigger:${trigger.name}] refused webhook attachment path for note ${note.id}: not a fresh upload or a file of this note`,
+                );
+                continue;
+              }
+              let meta = att.meta;
+              if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+                const { file_released: _released, ...rest } = meta as Record<string, unknown>;
+                meta = rest;
+              }
+              await store.addAttachment(note.id, path, att.mimeType, att.meta ? meta : undefined, {
+                skillAuthority: "caller-may-not",
+              });
+            }
+          }
+
+          if (webhookResult.content !== undefined || webhookResult.metadata !== undefined) {
+            const fresh = await store.getNote(note.id);
+            const freshMeta = (fresh?.metadata as Record<string, unknown> | undefined) ?? existingMeta;
+            await store.updateNote(note.id, {
+              ...(webhookResult.content !== undefined ? { content: webhookResult.content } : {}),
+              ...(webhookResult.metadata !== undefined
+                ? { metadata: { ...freshMeta, ...webhookResult.metadata } }
+                : {}),
+              skipUpdatedAt: true,
+              skillAuthority: "caller-may-not",
+            });
+          }
+        },
+      });
+      unregisters.push(unregisterTranscribed);
+    }
+
+    if (sendMode === "attachment") {
+      deprecatedAttachmentNames.push(trigger.name);
+    }
+
     const modeStr = sendMode !== "json" ? ` (send=${sendMode})` : "";
     logger.info?.(`[triggers] registered: ${trigger.name} → ${trigger.action.webhook}${modeStr}`);
+  }
+
+  if (!opts.suppressAttachmentSendWarning && deprecatedAttachmentNames.length > 0) {
+    warnDeprecatedAttachmentSend(deprecatedAttachmentNames, { vaultName: scopedVault, logger });
   }
 
   return () => unregisters.forEach((fn) => fn());
@@ -547,7 +826,12 @@ export function registerVaultTrigger(
   hooks: HookRegistry,
   trigger: StoredTrigger,
   vaultName: string,
-  logger: { error: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } = console,
+  logger: TriggerLogger = console,
+  opts: { suppressAttachmentSendWarning?: boolean } = {},
 ): () => void {
-  return registerTriggers(hooks, [storedTriggerToConfig(trigger)], { logger, vaultName });
+  return registerTriggers(hooks, [storedTriggerToConfig(trigger)], {
+    logger,
+    vaultName,
+    suppressAttachmentSendWarning: opts.suppressAttachmentSendWarning,
+  });
 }

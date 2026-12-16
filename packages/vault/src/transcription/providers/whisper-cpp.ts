@@ -1,15 +1,10 @@
 /**
- * `whisper-cpp` — the local, no-Python transcription provider.
+ * `local` (`whisper-cpp`) — the local, no-Python transcription engine.
  *
  * Drives whisper.cpp's prebuilt CLIs as a subprocess: `parakeet-cli` for
  * Parakeet models, `whisper-cli` for Whisper ones. Which binary runs is derived
  * from the chosen model's `engine` (see `../models.ts`), so an operator picks a
  * MODEL and never has to think about binaries.
- *
- * Replaces the `transcribe-cpp` provider, whose CLI never shipped — see the
- * `models.ts` header for that history. Structurally this is the same shape:
- * transcode → subprocess → parse → map errors. What changed is that the binary
- * on the other end actually exists.
  *
  * ## The audio path — ffmpeg is still required
  *
@@ -31,7 +26,7 @@
  * whisper.cpp 1.9.1: stdout is the transcript with leading whitespace and
  * nothing else, so parsing is a trim.
  *
- * ## Error mapping (same terminal-vs-retriable contract as scribe-http)
+ * ## Error mapping (same terminal-vs-retriable contract as `http`)
  *
  *   - binary / model missing → non-retriable `missing_provider`; never spawns.
  *   - ffmpeg not found → non-retriable `ffmpeg_missing`.
@@ -40,7 +35,7 @@
  *   - CLI non-zero → RETRIABLE `whisper_cli_error` (could be a transient
  *     resource blip; a deterministic failure still terminates after
  *     maxAttempts).
- *   - empty stdout → plain `Error` (retriable), matching scribe-http's
+ *   - empty stdout → plain `Error` (retriable), matching `http`'s
  *     "missing text field".
  */
 
@@ -57,22 +52,65 @@ import {
   type TranscriptionProvider,
 } from "../../../core/src/transcription/provider.ts";
 import type { TranscriptionEngine } from "../models.ts";
-import { defaultSpawnRunner, type SpawnRunner } from "./transcribe-cpp.ts";
+import { silentWav16kMono } from "../install-whisper-exec.ts";
+import {
+  checkBinaryArch,
+  ENGINE_CRASH_EXIT_CODES,
+  engineFingerprint,
+  isPermanentEngineFailure,
+  TRANSIENT_SPAWN_FAILURE_RE,
+  TRANSCRIPTION_REPAIR_COMMAND,
+  type BinaryArchCheckResult,
+} from "../resolve-binary.ts";
+import { defaultSpawnRunner, type SpawnRunner } from "../spawn.ts";
+import {
+  computeWindowTimeoutMs,
+  DEFAULT_MAX_WINDOW_ATTEMPTS,
+  DEFAULT_SILENCE_SEARCH_SEC,
+  DEFAULT_WINDOW_SEC,
+  mergeWindowResults,
+  planAudioWindows,
+  readWavInfo,
+  sliceWavWindow,
+  type WavInfo,
+} from "../windowing.ts";
 
 /** Local CPU inference on long audio can be slow; generous default. */
 const DEFAULT_TIMEOUT_MS = 600_000;
+/** Startup silent-WAV probe timeout (ms). */
+const DEFAULT_PROBE_TIMEOUT_MS = 60_000;
+
+export type BootProbeResult =
+  | { ok: true; /** Set when the probe settled without proof either way (timeout, kill, busy box). */ unproven?: string }
+  | { ok: false; code: "engine_broken"; reason: string; fixCommand: string };
+
+export type BootProbeState =
+  | { status: "idle" }
+  | { status: "starting"; promise: Promise<BootProbeResult> }
+  | { status: "ready" }
+  | {
+      status: "engine_broken";
+      reason: string;
+      fixCommand: string;
+      /** `engineFingerprint()` of the binary + model when this was latched. */
+      fingerprint: string;
+    };
 
 export interface WhisperCppProviderOpts {
   /** Path to `parakeet-cli` or `whisper-cli`. Undefined ⇒ unavailable. */
   binPath?: string;
   /** Which CLI `binPath` is — decides the argv shape. */
   engine: TranscriptionEngine;
+  /** Configured catalog model id (e.g. `parakeet-tdt-0.6b-v3-q8_0`), recorded on attachment metadata. */
+  modelId?: string;
   /** Path to the ggml model `.bin`. Undefined ⇒ unavailable. */
   modelPath?: string;
   /** ffmpeg binary (default "ffmpeg", resolved on PATH). */
   ffmpegPath?: string;
   /** Per-transcription timeout (ms). Default 600s. */
   timeoutMs?: number;
+  /** Boot-probe timeout (ms). Default 60s. */
+  probeTimeoutMs?: number;
   /** Subprocess runner (tests inject a mock). */
   spawn?: SpawnRunner;
   /** Existence probe (tests inject). */
@@ -81,6 +119,34 @@ export interface WhisperCppProviderOpts {
   whichImpl?: (cmd: string) => string | null;
   /** Scratch dir for temp audio. Default `os.tmpdir()`. */
   tmpDir?: string;
+  /** Host platform override for binary header architecture check (tests inject). */
+  platform?: string;
+  /** Host arch override for binary header architecture check (tests inject). */
+  arch?: string;
+  /** Header reader override for binary architecture check (tests inject). */
+  readHeaderImpl?: (p: string) => Uint8Array | null;
+  /** Optional dynamic binary resolver used on P1-9 retry re-probe so path changes are detected. */
+  resolveBinPath?: () => string | undefined;
+  /** Optional dynamic model path resolver used on P1-9 retry re-probe. */
+  resolveModelPath?: () => string | undefined;
+  /** Optional engine fingerprint override (tests inject). */
+  fingerprintImpl?: (binPath: string | undefined, modelPath: string | undefined) => string;
+  /** Maximum length of one transcription window in seconds (default 600 s = 10 min). */
+  windowSec?: number;
+  /** Tail of each window scanned with `ffmpeg silencedetect` for a quiet cut (default 30 s). */
+  silenceSearchSec?: number;
+  /** Maximum attempts for a single failing window before ending with partial words (default 3). */
+  maxWindowAttempts?: number;
+  /** WAV header reader override (tests inject). */
+  readWavInfoImpl?: (wavPath: string) => WavInfo | null;
+  /** WAV window slicer override (tests inject). */
+  sliceWavImpl?: (
+    srcWavPath: string,
+    wavInfo: WavInfo,
+    startSec: number,
+    endSec: number,
+    destWavPath: string,
+  ) => Promise<void>;
 }
 
 /**
@@ -124,30 +190,308 @@ export function parseCliOutput(stdout: string): string {
 }
 
 export class WhisperCppProvider implements TranscriptionProvider {
-  readonly name = "whisper-cpp";
+  readonly name = "local";
+  readonly model: string | undefined;
+  readonly supportsDiarize = false;
 
-  private readonly binPath: string | undefined;
+  private binPath: string | undefined;
   private readonly engine: TranscriptionEngine;
-  private readonly modelPath: string | undefined;
+  private modelPath: string | undefined;
   private readonly ffmpegPath: string;
+  private readonly explicitTimeoutMs: number | undefined;
   private readonly timeoutMs: number;
+  private readonly probeTimeoutMs: number;
   private readonly spawn: SpawnRunner;
   private readonly existsImpl: (p: string) => boolean;
   private readonly whichImpl: (cmd: string) => string | null;
   private readonly tmpDir: string;
+  private readonly platform: string | undefined;
+  private readonly arch: string | undefined;
+  private readonly readHeaderImpl: ((p: string) => Uint8Array | null) | undefined;
+  private readonly resolveBinPath: (() => string | undefined) | undefined;
+  private readonly resolveModelPath: (() => string | undefined) | undefined;
+  private readonly fingerprintImpl: (binPath: string | undefined, modelPath: string | undefined) => string;
+  private readonly windowSec: number;
+  private readonly silenceSearchSec: number;
+  private readonly maxWindowAttempts: number;
+  private readonly readWavInfoImpl: (wavPath: string) => WavInfo | null;
+  private readonly sliceWavImpl: (
+    srcWavPath: string,
+    wavInfo: WavInfo,
+    startSec: number,
+    endSec: number,
+    destWavPath: string,
+  ) => Promise<void>;
   /** Once available, stays available for this process — avoids re-statting. */
   private cachedAvailable = false;
+  /** Cached header-check / startup boot-probe state. */
+  private probeState: BootProbeState = { status: "idle" };
 
   constructor(opts: WhisperCppProviderOpts) {
     this.binPath = opts.binPath;
     this.engine = opts.engine;
+    this.model = opts.modelId?.trim() || undefined;
     this.modelPath = opts.modelPath;
     this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
+    this.explicitTimeoutMs = opts.timeoutMs;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.spawn = opts.spawn ?? defaultSpawnRunner;
     this.existsImpl = opts.existsImpl ?? existsSync;
     this.whichImpl = opts.whichImpl ?? ((cmd) => Bun.which(cmd));
     this.tmpDir = opts.tmpDir ?? tmpdir();
+    this.platform = opts.platform;
+    this.arch = opts.arch;
+    this.readHeaderImpl = opts.readHeaderImpl;
+    this.resolveBinPath = opts.resolveBinPath;
+    this.resolveModelPath = opts.resolveModelPath;
+    this.fingerprintImpl = opts.fingerprintImpl ?? engineFingerprint;
+    this.windowSec = opts.windowSec ?? DEFAULT_WINDOW_SEC;
+    this.silenceSearchSec = opts.silenceSearchSec ?? DEFAULT_SILENCE_SEARCH_SEC;
+    this.maxWindowAttempts = Math.max(1, opts.maxWindowAttempts ?? DEFAULT_MAX_WINDOW_ATTEMPTS);
+    this.readWavInfoImpl = opts.readWavInfoImpl ?? readWavInfo;
+    this.sliceWavImpl = opts.sliceWavImpl ?? sliceWavWindow;
+  }
+
+  /**
+   * The engine's timeout for `seconds` of audio: the configured budget (600 s
+   * by default) or twice the audio length, whichever is longer. An explicit
+   * `timeoutMs` option wins.
+   */
+  private timeoutFor(seconds: number | undefined): number {
+    if (this.explicitTimeoutMs !== undefined) return this.explicitTimeoutMs;
+    return seconds === undefined ? this.timeoutMs : Math.max(this.timeoutMs, computeWindowTimeoutMs(seconds));
+  }
+
+  /**
+   * Run the CLI over one WAV, retrying a transient failure up to `attempts`
+   * times. Throws `engine_broken` (latched) on a permanent failure, a stop
+   * error when the run was stopped, else a retriable `whisper_cli_error`.
+   */
+  private async runCli(
+    binPath: string,
+    modelPath: string,
+    wav: string,
+    timeoutMs: number,
+    attempts: number,
+  ): Promise<string> {
+    const cliName = this.engine === "whisper" ? "whisper-cli" : "parakeet-cli";
+    let last = { exitCode: 1, detail: "" };
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const run = await this.spawn(buildCliArgs(this.engine, binPath, modelPath, wav), { timeoutMs });
+      if (run.exitCode === 0) return parseCliOutput(run.stdout);
+      if (run.exitCode === STOPPED_EXIT && run.stderr.includes(STOPPED_MESSAGE)) throw new Error(STOPPED_MESSAGE);
+      const detail = tail(run.stderr);
+      if (isPermanentEngineFailure(run.exitCode, run.stderr)) {
+        const reason =
+          `${cliName} cannot execute (exit ${run.exitCode})` +
+          `${detail ? `: ${detail}` : ""} — run \`${TRANSCRIPTION_REPAIR_COMMAND}\` to repair.`;
+        this.latchBroken(reason);
+        throw new TranscriptionError(reason, { code: "engine_broken", retriable: false });
+      }
+      last = { exitCode: run.exitCode, detail };
+    }
+    const tries = attempts > 1 ? ` after ${attempts} attempts` : "";
+    throw new TranscriptionError(
+      `${cliName} exited ${last.exitCode}${tries}${last.detail ? `: ${last.detail}` : ""}`,
+      { code: "whisper_cli_error", retriable: true },
+    );
+  }
+
+  /** Latch `engine_broken` with `reason` and return the matching probe result. */
+  private latchBroken(reason: string): BootProbeResult {
+    this.probeState = {
+      status: "engine_broken",
+      reason,
+      fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+      fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
+    };
+    this.cachedAvailable = false;
+    return { ok: false, code: "engine_broken", reason, fixCommand: TRANSCRIPTION_REPAIR_COMMAND };
+  }
+
+  /** Current cached startup probe / header check state. */
+  getProbeState(): BootProbeState {
+    return this.probeState;
+  }
+
+  /**
+   * P1-9: when `engine_broken` is latched, check whether the binary or model
+   * files on disk changed (mtime, size, or resolved path) since the failure
+   * was latched. If changed, reset the latch and re-run the 1-second silence
+   * probe automatically; if unchanged, refuse immediately without spawning.
+   */
+  async reprobeIfChanged(): Promise<BootProbeResult> {
+    if (this.probeState.status === "starting") return this.probeState.promise;
+    if (this.probeState.status === "ready") return { ok: true };
+    if (this.probeState.status === "idle") return this.startBootProbe();
+
+    // Currently `engine_broken`: compare current disk fingerprint against latched.
+    const nextBinPath = this.resolveBinPath ? this.resolveBinPath() : this.binPath;
+    const nextModelPath = this.resolveModelPath ? this.resolveModelPath() : this.modelPath;
+    const currentFp = this.fingerprintImpl(nextBinPath, nextModelPath);
+    if (currentFp === this.probeState.fingerprint) {
+      return {
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      };
+    }
+
+    // Binary/model changed on disk — clear latch and re-probe automatically.
+    this.binPath = nextBinPath;
+    this.modelPath = nextModelPath;
+    this.probeState = { status: "idle" };
+    this.cachedAvailable = false;
+    return this.startBootProbe();
+  }
+
+  /** Instant, spawn-free binary header architecture check. Latches `engine_broken` on mismatch. */
+  private checkArch(): BinaryArchCheckResult {
+    if (!this.binPath) return { ok: true, header: { format: "unknown" } };
+    const res = checkBinaryArch(this.binPath, {
+      platform: this.platform,
+      arch: this.arch,
+      readHeaderImpl: this.readHeaderImpl,
+    });
+    if (!res.ok) {
+      this.probeState = {
+        status: "engine_broken",
+        reason: res.reason,
+        fixCommand: res.fixCommand,
+        fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
+      };
+      this.cachedAvailable = false;
+    }
+    return res;
+  }
+
+  /**
+   * Run the one-time startup probe against a tiny 1-second silent 16 kHz mono
+   * WAV to verify the binary + model actually launch and exit 0 (catching
+   * missing shared libraries, corrupt models, bad flags, etc.).
+   *
+   * Idempotent: returns the in-flight promise if already `starting`, or the
+   * cached result once settled. Never spawns if the binary is absent, the
+   * model is absent, or the ELF/Mach-O header arch check fails.
+   */
+  startBootProbe(): Promise<BootProbeResult> {
+    if (this.probeState.status === "starting") return this.probeState.promise;
+    if (this.probeState.status === "ready") return Promise.resolve({ ok: true });
+    if (this.probeState.status === "engine_broken") {
+      return Promise.resolve({
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      });
+    }
+
+    const cliName = this.engine === "whisper" ? "whisper-cli" : "parakeet-cli";
+    if (!this.binPath || !this.existsImpl(this.binPath)) {
+      return Promise.resolve(this.latchBroken(`${cliName} binary is missing — run \`${TRANSCRIPTION_REPAIR_COMMAND}\`.`));
+    }
+
+    // Header check BEFORE spawning: wrong-arch binary fails instantly without exec.
+    const archCheck = this.checkArch();
+    if (!archCheck.ok) {
+      return Promise.resolve({
+        ok: false,
+        code: "engine_broken",
+        reason: archCheck.reason,
+        fixCommand: archCheck.fixCommand,
+      });
+    }
+
+    if (!this.modelPath || !this.existsImpl(this.modelPath)) {
+      return Promise.resolve(this.latchBroken(`transcription model file is missing — run \`${TRANSCRIPTION_REPAIR_COMMAND}\`.`));
+    }
+
+    const binPath = this.binPath;
+    const modelPath = this.modelPath;
+    const wavPath = join(this.tmpDir, `parachute-boot-probe-${randomUUID()}.wav`);
+
+    const promise = (async (): Promise<BootProbeResult> => {
+      try {
+        await writeFile(wavPath, silentWav16kMono(1));
+        const res = await this.spawn(
+          buildCliArgs(this.engine, binPath, modelPath, wavPath),
+          { timeoutMs: this.probeTimeoutMs },
+        );
+        if (res.exitCode === 0) {
+          this.probeState = { status: "ready" };
+          return { ok: true };
+        }
+        // Exit 124 is the runner's timeout: the binary launched and was still
+        // working when the probe gave up (a large model on a slow or busy CPU).
+        // Slow is not broken, so don't refuse uploads for the whole process.
+        if (res.exitCode === 124) {
+          this.probeState = { status: "ready" };
+          return { ok: true, unproven: "probe timed out while the engine was still running" };
+        }
+        // A spawn the box was too busy to start says nothing about the engine.
+        // Go back to idle: transcribe() runs normally and its own errors decide.
+        if (res.exitCode === 127 && TRANSIENT_SPAWN_FAILURE_RE.test(res.stderr)) {
+          this.probeState = { status: "idle" };
+          return { ok: true, unproven: `the box couldn't start the probe: ${tail(res.stderr)}` };
+        }
+        // Killed from outside (exit > 128 that isn't a crash): `stop()` on
+        // shutdown (143) or the OOM killer (137). Neither says the engine is
+        // broken; go back to idle. A crash (SIGILL, SIGABRT, SIGSEGV, SIGBUS)
+        // falls through and latches below.
+        if (
+          res.exitCode > 128 &&
+          !ENGINE_CRASH_EXIT_CODES.has(res.exitCode) &&
+          !isPermanentEngineFailure(res.exitCode, res.stderr)
+        ) {
+          this.probeState = { status: "idle" };
+          return { ok: true, unproven: `probe killed by a signal (exit ${res.exitCode})` };
+        }
+        // Exit 125 is `defaultSpawnRunner`'s sentinel when the worker's scope
+        // was cancelled (shutdown) before the probe spawned. Reset to idle
+        // rather than poisoning readiness.
+        if (res.exitCode === 125 && res.stderr.includes("transcription stopped")) {
+          this.probeState = { status: "idle" };
+          return {
+            ok: false,
+            code: "engine_broken",
+            reason: "boot probe cancelled on shutdown",
+            fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+          };
+        }
+        const detail = tail(res.stderr);
+        const reason =
+          `${cliName} failed startup probe (exit ${res.exitCode})` +
+          `${detail ? `: ${detail}` : ""} — run \`${TRANSCRIPTION_REPAIR_COMMAND}\` to repair.`;
+        this.probeState = {
+          status: "engine_broken",
+          reason,
+          fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+          fingerprint: this.fingerprintImpl(this.binPath, this.modelPath),
+        };
+        this.cachedAvailable = false;
+        return {
+          ok: false,
+          code: "engine_broken",
+          reason,
+          fixCommand: TRANSCRIPTION_REPAIR_COMMAND,
+        };
+      } catch (err) {
+        // The probe itself couldn't run (for example the temp WAV couldn't be
+        // written: disk full). That proves nothing about the engine, so don't
+        // latch it broken; transcribe() runs normally and its own errors decide.
+        this.probeState = { status: "idle" };
+        return { ok: true, unproven: `the probe couldn't run: ${err instanceof Error ? err.message : String(err)}` };
+      } finally {
+        await unlink(wavPath).catch(() => {});
+      }
+    })();
+
+    // Transition synchronously BEFORE returning so concurrent callers observe
+    // `starting` immediately.
+    this.probeState = { status: "starting", promise };
+    return promise;
   }
 
   /**
@@ -180,13 +524,39 @@ export class WhisperCppProvider implements TranscriptionProvider {
    * honestly isn't offered.
    */
   async available(): Promise<ProviderAvailability> {
+    if (this.probeState.status === "engine_broken") {
+      return {
+        ok: false,
+        code: "engine_broken",
+        reason: this.probeState.reason,
+        fixCommand: this.probeState.fixCommand,
+      };
+    }
+    if (this.probeState.status === "starting") {
+      return {
+        ok: false,
+        code: "starting",
+        reason: "whisper-cpp is starting up (boot probe in progress)",
+      };
+    }
     if (this.cachedAvailable) return { ok: true };
     const missing: string[] = [];
-    if (!this.binPath || !this.existsImpl(this.binPath)) {
+    const binPresent = Boolean(this.binPath && this.existsImpl(this.binPath));
+    if (!binPresent) {
       missing.push(
         `the ${this.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} binary ` +
           "(install it with `parachute-vault transcription install`, or `brew install whisper-cpp` on macOS)",
       );
+    } else {
+      const archCheck = this.checkArch();
+      if (!archCheck.ok) {
+        return {
+          ok: false,
+          code: "engine_broken",
+          reason: archCheck.reason,
+          fixCommand: archCheck.fixCommand,
+        };
+      }
     }
     if (!this.modelPath || !this.existsImpl(this.modelPath)) {
       missing.push("the model file (`parachute-vault transcription install` downloads it)");
@@ -195,17 +565,32 @@ export class WhisperCppProvider implements TranscriptionProvider {
       missing.push("ffmpeg (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Linux)");
     }
     if (missing.length > 0) {
-      return { ok: false, reason: `whisper-cpp is not ready — missing ${missing.join(" and ")}` };
+      return {
+        ok: false,
+        code: "missing_provider",
+        reason: `whisper-cpp is not ready — missing ${missing.join(" and ")}`,
+      };
     }
     this.cachedAvailable = true;
     return { ok: true };
   }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeResult> {
+    // Uploads arriving while the boot probe is in flight wait cleanly for it
+    // to settle rather than falsely failing or racing the startup check.
+    if (this.probeState.status === "starting") {
+      const probeRes = await this.probeState.promise;
+      if (!probeRes.ok) {
+        throw new TranscriptionError(probeRes.reason, {
+          code: "engine_broken",
+          retriable: false,
+        });
+      }
+    }
     const avail = await this.available();
     if (!avail.ok) {
       throw new TranscriptionError(avail.reason ?? "whisper-cpp is not ready", {
-        code: "missing_provider",
+        code: avail.code ?? "missing_provider",
         retriable: false,
       });
     }
@@ -214,15 +599,34 @@ export class WhisperCppProvider implements TranscriptionProvider {
     const modelPath = this.modelPath as string;
 
     const stem = join(this.tmpDir, `parachute-stt-${randomUUID()}`);
-    const srcPath = `${stem}.src`;
     const wavPath = `${stem}.wav`;
+    let srcPath: string;
+    let ownsSrcPath = false;
+    const windowPaths: string[] = [];
+
+    if (input.audioPath) {
+      if (!this.existsImpl(input.audioPath)) {
+        throw new Error(`audio file not found: ${input.audioPath}`);
+      }
+      srcPath = input.audioPath;
+    } else if (input.audio) {
+      srcPath = `${stem}.src`;
+      ownsSrcPath = true;
+    } else {
+      throw new TranscriptionError("transcription input missing audio and audioPath", {
+        code: "invalid_input",
+        retriable: false,
+      });
+    }
 
     try {
-      await writeFile(srcPath, input.audio);
+      if (ownsSrcPath) {
+        await writeFile(srcPath, input.audio!);
+      }
 
-      // --- transcode -------------------------------------------------------
+      // --- transcode once to 16 kHz mono WAV on disk -----------------------
       const ff = await this.spawn(buildFfmpegArgs(this.ffmpegPath, srcPath, wavPath), {
-        timeoutMs: this.timeoutMs,
+        timeoutMs: this.timeoutFor(input.audioDurationSec),
       });
       if (ff.exitCode === 127) {
         throw new TranscriptionError(
@@ -238,34 +642,114 @@ export class WhisperCppProvider implements TranscriptionProvider {
         );
       }
 
-      // --- transcribe ------------------------------------------------------
-      const run = await this.spawn(buildCliArgs(this.engine, binPath, modelPath, wavPath), {
-        timeoutMs: this.timeoutMs,
-      });
-      if (run.exitCode !== 0) {
-        throw new TranscriptionError(
-          `${this.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} exited ${run.exitCode}: ${tail(run.stderr)}`,
-          { code: "whisper_cli_error", retriable: true },
-        );
+      // --- measure duration from the WAV header (no extra subprocess) -------
+      const wavInfo = this.readWavInfoImpl(wavPath);
+      const totalDurationSec = wavInfo?.durationSec;
+
+      // --- one window: the whole recording in one run -----------------------
+      if (!wavInfo || wavInfo.audioFormat !== 1 || wavInfo.durationSec <= this.windowSec) {
+        const text = await this.runCli(binPath, modelPath, wavPath, this.timeoutFor(totalDurationSec), 1);
+        if (text.length === 0) {
+          // Retriable, matching http's missing-text behaviour: an empty result
+          // on a genuinely silent clip terminates after maxAttempts anyway, and
+          // a transient blip gets its retry.
+          throw new Error("transcription produced no text");
+        }
+        return {
+          text,
+          ...(totalDurationSec !== undefined
+            ? { audioSeconds: totalDurationSec, duration: totalDurationSec }
+            : {}),
+          ...(this.model ? { model: this.model } : {}),
+        };
       }
-      const text = parseCliOutput(run.stdout);
-      if (text.length === 0) {
-        // Retriable, matching scribe-http's missing-text behaviour: an empty
-        // result on a genuinely silent clip terminates after maxAttempts
-        // anyway, and a transient blip gets its retry.
+
+      // --- long recording: silence-aligned windows, one at a time (T-701 C5) -
+      const windows = await planAudioWindows(wavPath, wavInfo.durationSec, {
+        ffmpegPath: this.ffmpegPath,
+        spawn: this.spawn,
+        windowSec: this.windowSec,
+        silenceSearchSec: this.silenceSearchSec,
+      });
+      const durationFields = {
+        audioSeconds: wavInfo.durationSec,
+        duration: wavInfo.durationSec,
+        ...(this.model ? { model: this.model } : {}),
+      };
+      const parts: Array<{ startSec: number; result: TranscribeResult }> = [];
+
+      for (let i = 0; i < windows.length; i++) {
+        const win = windows[i]!;
+        const winWavPath = `${stem}.win-${i}.wav`;
+        windowPaths.push(winWavPath);
+        try {
+          await this.sliceWavImpl(wavPath, wavInfo, win.startSec, win.endSec, winWavPath);
+          const text = await this.runCli(
+            binPath,
+            modelPath,
+            winWavPath,
+            this.timeoutFor(win.durationSec),
+            this.maxWindowAttempts,
+          );
+          parts.push({ startSec: win.startSec, result: { text } });
+        } catch (err) {
+          // Anything that ends the run after some windows succeeded (a window
+          // out of retries, a failed slice, the engine breaking) keeps the
+          // words so far. A stop request is not a failure: rethrow it.
+          if (isStopped(err)) throw err;
+          const merged = mergeWindowResults(parts);
+          const message = `window ${i + 1}/${windows.length}: ${err instanceof Error ? err.message : String(err)}`;
+          if (merged.text.length === 0) {
+            if (err instanceof TranscriptionError) {
+              throw new TranscriptionError(message, { code: err.code, retriable: err.retriable });
+            }
+            throw err;
+          }
+          return {
+            ...durationFields,
+            text: merged.text,
+            ...(merged.segments ? { segments: merged.segments } : {}),
+            ...(merged.speakers ? { speakers: merged.speakers } : {}),
+            ...(merged.language ? { language: merged.language } : {}),
+            partial: true,
+            partialError: message,
+            partialErrorCode: err instanceof TranscriptionError && err.code ? err.code : "whisper_cli_error",
+            partialSeconds: win.startSec,
+          };
+        } finally {
+          await unlink(winWavPath).catch(() => {});
+        }
+        await input.onProgress?.({ done: i + 1, of: windows.length });
+      }
+
+      const merged = mergeWindowResults(parts);
+      if (merged.text.length === 0) {
         throw new Error("transcription produced no text");
       }
-      return { text };
+      return {
+        ...durationFields,
+        text: merged.text,
+        ...(merged.segments ? { segments: merged.segments } : {}),
+        ...(merged.speakers ? { speakers: merged.speakers } : {}),
+        ...(merged.language ? { language: merged.language } : {}),
+      };
     } finally {
-      await Promise.all([
-        unlink(srcPath).catch(() => {}),
-        unlink(wavPath).catch(() => {}),
-      ]);
+      const cleanupPaths = [wavPath, ...windowPaths];
+      if (ownsSrcPath) cleanupPaths.push(srcPath);
+      await Promise.all(cleanupPaths.map((p) => unlink(p).catch(() => {})));
     }
   }
 }
 
 /** Last few lines of a stream, for error messages that stay readable. */
+/** What the spawn runner returns for a run cancelled by stop() (see spawn.ts). */
+const STOPPED_EXIT = 125;
+const STOPPED_MESSAGE = "transcription stopped";
+
+function isStopped(err: unknown): boolean {
+  return err instanceof Error && err.message === STOPPED_MESSAGE;
+}
+
 function tail(s: string, lines = 3): string {
   const parts = s.trim().split("\n");
   return parts.slice(-lines).join(" | ").slice(0, 500);

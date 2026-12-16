@@ -8,6 +8,83 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+## [0.9.1-pre.2] - 2026-12-16
+
+### Fixed (T-601: an operator token from an older loopback port)
+- `useOperatorTokenWithAutoRotate` re-issues an operator token whose `iss` is a loopback origin the hub no longer
+  answers on (a home set up on :1939, then moved by `server.port` or `PORT`), under the hub's own issuer
+  (`resolveHubIssuer` without an override; never a one-off `--hub-origin`), sub and scope-set kept, and returns
+  `status: { kind: "reissued", from }` (a new `RotationStatus` variant; `rotated` stays unset). Same guards as
+  `selfHealOperatorTokenIssuer`: signature, expiry, revocation, `aud: operator`, a user `sub`, a known scope-set.
+  Since #281 such a token failed every CLI flow. `auth mint-token`, `auth revoke-token` and `surface` say when they
+  re-issue it. A non-loopback stale `iss` still fails with the `rotate-operator` fix.
+
+### Fixed (T-592: box erase, admin hardening)
+- `validateAccessToken` refuses a bearer with no `tokens` row whose `sub` is a hub account id that names no account,
+  so every hub route does: an erased admin's host-admin, module or account bearer (10-minute life, never written
+  down) worked at the hub until it expired. Rowed tokens are revoked at erase as before; a non-account `sub` (a
+  service, an operator) is unchanged. Vault-audience bearers minted the same way still live out their TTL at the vault.
+- `POST /account/delete` from an admin's session cookie passes the admin screen-lock (`423 locked` until unlocked).
+
+### Fixed (T-797 L4)
+- `parachute auth mint-token` refuses a `vault:` scope with more than three parts (`vault:<name>:write:tags=a,b`):
+  it minted a token with `aud: "vault"` that every vault refused. The error points at `--permissions
+  '{"scoped_tags":[...]}'`.
+
+### Added (T-668 Phase 2.3: the hub as a push sender)
+- `person` claim on every access token whose `sub` is a hub user (`jwt-sign.ts`); `mintOperatorToken` passes
+  `person: false`; a caller's `extraClaims.person` is stripped.
+- `/account/push/key` (returns `account_id`, the `to` every push carries), `/account/push/devices` (POST needs `shell`), `/account/push/devices/<id>` (DELETE),
+  `/account/push/devices/<id>/test` (`shell`, 6/hour/person), `/account/push/mutes` (push-routes.ts). Bearer with a
+  `person` claim, or the session cookie (mutations: same origin + `x-csrf-token`). Unknown body fields are ignored.
+- `POST /internal/push/deliver`: loopback only, `Authorization: Bearer HMAC-SHA256(<home>/push-loopback.key, vault)`.
+- RFC 8291 sealer + VAPID ES256 on Web Crypto (push-crypto.ts); resolve-and-pin SSRF guard with
+  `PARACHUTE_TRUSTED_PUSH_HOSTS` (push-ssrf.ts); per-answer device upkeep (push-deliver.ts).
+- hub.db: `push_devices`, `push_mutes`, `push_signing_keys` via `ensurePush` (additive; schema stays 24).
+- Pushes are the app's v2 envelope (`{v, kind, subject, to, thread, id, ts (seconds), at?, from: {name, vault},
+  title?, body?}`), cut per device by `@openparachute/push` `shape()` (vendored at `src/vendor/push`, imported as
+  `#push`); a visible-only device (any `web` one) gets `shapeWebPush()` JSON. `at` carries only a note id. The Topic
+  is the envelope's person, subject and thread. `POST /account/push/devices` takes `visible_only` as
+  `true`/`false`/`1`/`0` (else 400), forces it for `web`, takes `detail: null` as `preview`, and refuses control
+  characters in `label` (T-668 parity with the app and Cloud). A `read` is never held back by a mute (it only
+  clears); a push the package refuses is not sent and logs the shape's reason (never its words).
+
+### Fixed (T-700 round 3)
+- `POST /account/vaults/<v>/token` with `scoped_tags` in the body: `400 scoped_tags_unsupported` (was a whole-vault
+  token) (R3-P2-04).
+- `RESERVED_VAULT_NAMES` adds Cloud's reserved names (`notes` among them) for creation. Paths that name an existing
+  vault check only Box's route names (`ROUTE_RESERVED_VAULT_NAMES`, `validateExistingVaultName`): channel binding and
+  agent connections; `POST /vaults/<old>/rename` checks the old name's characters only (R3-P2-09).
+- `parachute status` runs doctor's read-only database check and prints `DAMAGED` (exit 1) for a damaged `vault.db` or
+  `hub.db` (R3-P2-14).
+
+### Changed (T-700 K-8)
+- The account door's `OLD_NAMES` list is gone. Its tools/list is the vault's, less tools whose description starts
+  `Deprecated` (no old name is listed, at any level); a call to a name it doesn't list goes to the vault it names
+  (`vault`), or fans out for `query-records`/`query-notes`, and the vault decides at the key's level. A hub tool the
+  key isn't given is never sent on.
+- The account door refuses (403) a bearer whose `permissions` carry a non-null `scoped_tags`, or any `skills_pin` or
+  `grant`: its hop token carries none, so such a key would come out wider. As on the vault, a null `scoped_tags` is
+  unscoped, and a null `skills_pin` or `grant` is malformed (refused as such).
+- The account brief copy: "Each vault is a separate space with its own set of people".
+
+### Fixed (T-700 P1-2, P1-4)
+- `doctor` checks hub.db and each vault.db read-only (`PRAGMA quick_check`): new `database:hub` and
+  `database:vault:<name>` checks in the Data group, each naming its path and the restore that brings it back.
+- `status` and `doctor` probe the port the hub runs on (`hubPort`: hub.port, else the live `hub-instance.json`, else
+  `PORT`, else 1939). `readHubPort`, which issuers are built from, is unchanged. `status` prints a `DATA MISSING` line,
+  and exits 1, for a vault whose vault.db is gone (`vault-data-missing.ts`).
+
+### Added (T-573, after the 0.9.1-pre.1 tag)
+- Every tool on the account door has a title (T-573): `annotations.title` and the top-level `title` ("List vaults",
+  "Create vault", "Grant vault access", "Revoke vault access", "List vault access", "Invite to vault", "Cancel vault
+  invite"); a vault tool it lists keeps the vault's title.
+
+## [0.8.0 to 0.9.1-pre.1]
+
+Not rolled per release: the block below is what had accumulated in `Unreleased` by the 0.9.1-pre.1 tag. The root
+`CHANGELOG.md` says which release carried what.
+
 ### Security
 - No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws `MemberAdminError` when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or a bare `vault:admin` on a token that names or pins that vault); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`); a refresh of an older admin grant for someone since made a member answers `invalid_grant` (authorize again), not a 500.
 

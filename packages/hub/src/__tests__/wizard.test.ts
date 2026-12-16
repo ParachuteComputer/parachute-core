@@ -297,22 +297,28 @@ describe("parseWizardArgs", () => {
     expect(r.opts.vaultImportRemoteUrl).toBe("https://github.com/me/v.git");
   });
 
-  test("parses --transcribe-mode + --transcribe-key + --config-dir", () => {
+  test("parses --transcribe-mode + --config-dir and rejects removed --transcribe-key", () => {
     const r = parseWizardArgs([
       "--hub-url",
       "http://x",
       "--transcribe-mode",
       "groq",
-      "--transcribe-key",
-      "gsk_test",
       "--config-dir",
       "/tmp/ph",
     ]);
     expect("error" in r).toBe(false);
     if ("error" in r) throw new Error(r.error);
     expect(r.opts.transcribeMode).toBe("groq");
-    expect(r.opts.transcribeApiKey).toBe("gsk_test");
     expect(r.opts.configDir).toBe("/tmp/ph");
+
+    const removed = parseWizardArgs([
+      "--hub-url",
+      "http://x",
+      "--transcribe-key",
+      "gsk_test",
+    ]);
+    expect("error" in removed).toBe(true);
+    if ("error" in removed) expect(removed.error).toContain("--transcribe-key");
   });
 
   test("--semantic-search / --no-semantic-search set the opt-in (hub#966)", () => {
@@ -649,7 +655,6 @@ describe("runCliWizard", () => {
       exposeMode: "localhost",
       configDir: "/tmp/never-written-cloud-mode",
       transcribeMode: "groq",
-      transcribeApiKey: "gsk_wired",
       platform: "linux",
       transcribeRunCommand: async (cmd) => {
         transcribeCmds.push([...cmd]);

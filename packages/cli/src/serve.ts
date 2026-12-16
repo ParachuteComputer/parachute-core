@@ -453,6 +453,10 @@ export async function serveInProcess(args: string[]): Promise<never> {
     const hub = await coordinator.track(
       serve({
         supervisor: new InProcessSupervisor({ killTimeoutMs: 2_000 }),
+        onTokensRevoked: (jtis) => {
+          vault.running?.revokeTokens(jtis);
+        },
+        inProcessVaultPort: () => vault.running?.port,
         ...(flags.listen ? { port: flags.listen.port, ...(flags.listen.host !== undefined ? { hostname: flags.listen.host } : {}) } : {}),
       }),
     );
@@ -479,6 +483,15 @@ export async function serveInProcess(args: string[]): Promise<never> {
     return fail("hub", err);
   }
   if (coordinator.stopAsked) return coordinator.stop("stopped during start-up");
+
+  // 4. The home's backup (T-700 F6, backup.ts): one timer, each run a child process. The old macOS launchd agent goes;
+  //    an authenticated /health and `parachute status` report how the backup stands.
+  const { armBackupSchedule, backupHealth } = await import("./backup.ts");
+  const { retireLaunchdBackupAgent, setBackupHealthProbe } = await import("@openparachute/vault/src/backup-health.ts");
+  retireLaunchdBackupAgent((s) => console.log(`parachute serve: ${s}`));
+  setBackupHealthProbe(() => backupHealth(CONFIG_DIR));
+  const backups = armBackupSchedule(CONFIG_DIR);
+  coordinator.add({ name: "backup timer", stop: () => backups.stop() });
 
   // The listeners keep the process alive until the coordinator exits it.
   return new Promise<never>(() => {});

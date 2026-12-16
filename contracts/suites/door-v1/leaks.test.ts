@@ -15,7 +15,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { LANE, NO_GRANTS, declareType, enc, file, granted, ids, linkEvent, newKey, records, red, runId, tokenAs } from "./_grants.ts";
-import { lacks } from "../door/_door.ts";
+import { noLinks } from "../_links.ts";
 
 const owner = records("write");
 
@@ -126,7 +126,7 @@ describe("setup holds today", () => {
     const types = await owner.types();
     expect(types.status).toBe(200);
     expect(tagNames(types.body)).toContain(w.B);
-    expect((await owner.call("GET", `/tags?tag=${enc(w.B)}`)).status).toBe(200);
+    expect((await owner.call("GET", `/types?tag=${enc(w.B)}`)).status).toBe(200);
     const stats = await owner.call("GET", "/vault?include_stats=true");
     expect(typeof stats.body.stats.totalNotes).toBe("number");
     const att = await owner.call("GET", `/notes/${w.b1}/attachments`);
@@ -166,7 +166,7 @@ describe("a grant that reads A learns nothing of B", () => {
       expect(JSON.stringify(r.body)).not.toContain(w.b1);
       expect(JSON.stringify(r.body)).not.toContain(w.b1Path);
       // a1's and a2's only links run to or from b1.
-      expect(r.body.links ?? []).toEqual([]);
+      expect(noLinks(r.body.links)).toBe(true);
       expect(r.body.linkCount).toBe(0);
     }
     // The owner's answer when there is no path, and the grantee's answer across B, are the same answer.
@@ -192,8 +192,8 @@ describe("a grant that reads A learns nothing of B", () => {
     const a = (Array.isArray(types.body) ? types.body : types.body.tags).find((t: any) => t.name === w.A);
     expect(a.count).toBe(3);
     // Asked for by name, B is a type that doesn't exist.
-    const named = await bo.call("GET", `/tags?tag=${enc(w.B)}`);
-    const missing = await bo.call("GET", `/tags?tag=${enc(`${w.B}-missing`)}`);
+    const named = await bo.call("GET", `/types?tag=${enc(w.B)}`);
+    const missing = await bo.call("GET", `/types?tag=${enc(`${w.B}-missing`)}`);
     expect(named.status).toBe(404);
     expect({ ...named.body, tag: null }).toEqual({ ...missing.body, tag: null });
     const stats = await bo.call("GET", "/vault?include_stats=true");
@@ -262,8 +262,8 @@ describe("a grant that reads A learns nothing of B", () => {
     expect(missing.status).toBe(404);
     expect(await answer(w.b1Path)).toEqual(missing);
     expect(await answer(w.b1)).toEqual(await answer(`${w.b1}x`));
-    // The export would hand over B whole: export is never granted (§4.4). Only where the door exports over HTTP.
-    if (!lacks("export-over-http")) expect((await bo.call("GET", "/export")).status).toBe(403);
+    // The export would hand over B whole: export is never granted (§4.4).
+    expect((await bo.call("GET", "/export")).status).toBe(403);
   });
 
   red("a link the grantee writes to a hidden record's path is taken, and reads back as a link to a name that doesn't exist", { reason: NO_GRANTS, lane: LANE }, async () => {
@@ -284,7 +284,7 @@ describe("a grant that reads A learns nothing of B", () => {
     const back = async (id: string) => (await bo.call("GET", `/notes/${id}?include_links=true&include_link_count=true`)).body;
     const [hidden, missing] = [await back(toHidden.body.id), await back(toMissing.body.id)];
     expect(JSON.stringify(hidden)).not.toContain(w.b1);
-    expect(hidden.links ?? []).toEqual([]);
+    expect(noLinks(hidden.links)).toBe(true);
     expect(same(hidden.links, w.b1Path)).toBe(same(missing.links, missingPath));
     expect(hidden.linkCount).toBe(missing.linkCount);
   });

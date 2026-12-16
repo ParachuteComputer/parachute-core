@@ -12,7 +12,7 @@ import { writeTypeProblem } from "./type-write.js";
 function vaultWith(createdBy: string, createdVia: string) {
   const db = new Database(":memory:");
   new SqliteStore(db);
-  db.prepare("INSERT INTO tags (name, fields, kind, created_by, created_via) VALUES ('session', '{\"date\":{\"type\":\"string\"}}', 'type', ?, ?)").run(createdBy, createdVia);
+  db.prepare("INSERT INTO types (name, fields, origin, hidden, created_by, created_via) VALUES ('session', '{\"date\":{\"type\":\"string\"}}', 'user', 0, ?, ?)").run(createdBy, createdVia);
   return db;
 }
 const addField = { fields: { done: { type: "boolean", required: true } } };

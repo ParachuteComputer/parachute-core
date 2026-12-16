@@ -1,6 +1,7 @@
 // Surface C: links, search and history. The parts of a vault an app leans on once it holds more than one note.
 import { describe, expect, test } from "bun:test";
 import { enc, fp, refusal, rest, runId, shape } from "./_door.ts";
+import { linkEdges } from "../_links.ts";
 
 const api = rest("write");
 const admin = rest("admin");
@@ -13,10 +14,11 @@ describe("links", () => {
     expect(a.status).toBe(201);
     const from = await api.get(`/notes/${a.body.id}?include_links=true`);
     const to = await api.get(`/notes/${b.body.id}?include_links=true`);
-    const out = (from.body.links ?? []).filter((l: any) => l.targetId === b.body.id || l.target_id === b.body.id || l.target === b.body.id);
+    const out = linkEdges(a.body.id, from.body.links).filter((l) => l.targetId === b.body.id);
     expect(out.length).toBe(1);
     expect(JSON.stringify(to.body.links ?? [])).toContain(a.body.id);
-    fp("links/link.shape", shape(from.body.links[0]));
+    // Schema 35 (T-655): the links grouped by direction and relationship; before, a flat list of rows.
+    fp("links/link.shape", shape(Array.isArray(from.body.links) ? from.body.links[0] : from.body.links));
   });
 
   test("a link to a note that doesn't exist yet resolves when the note is made, and goes when the text does", async () => {
@@ -46,6 +48,31 @@ describe("links", () => {
     fp("links/find-path.shape", shape(path.body));
     const none = await api.get(`/find-path?source=${c!.body.id}&target=${a!.body.id}&direction=outbound`);
     fp("links/find-path.none", { status: none.status, shape: shape(none.body) });
+  });
+
+  test("link metadata supplied on note create round-trips back via GET", async () => {
+    const r = runId("linkmeta");
+    const target = await api.post("/notes", { content: "referenced source", path: `${r}/target` });
+    expect(target.status).toBe(201);
+
+    const linkMeta = { page: 12, role: "primary", verified: true };
+    const source = await api.post("/notes", {
+      content: "citing note",
+      path: `${r}/source`,
+      links: [{ target: target.body.id, relationship: "cites", metadata: linkMeta }],
+    });
+    expect(source.status, JSON.stringify(source.body)).toBe(201);
+
+    const from = await api.get(`/notes/${source.body.id}?include_links=true`);
+    expect(from.status).toBe(200);
+    const out = from.body.links.out.find((g: any) => g.relationship === "cites");
+    expect(out?.items.find((it: any) => it.id === target.body.id)?.metadata, JSON.stringify(from.body.links)).toEqual(linkMeta);
+    fp("links/create-with-metadata.shape", shape(from.body.links));
+
+    const to = await api.get(`/notes/${target.body.id}?include_links=true`);
+    expect(to.status).toBe(200);
+    const into = to.body.links.in.find((g: any) => g.relationship === "cites");
+    expect(into?.items.find((it: any) => it.id === source.body.id)?.metadata, JSON.stringify(to.body.links)).toEqual(linkMeta);
   });
 });
 

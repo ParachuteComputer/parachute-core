@@ -5,7 +5,8 @@
 //
 // The rule, for every door that has an app address:
 //   - vault-info names the app's address and the address of any record, beside the vault's other coordinates;
-//   - a write's reply carries `link`, ready: a record at <app>/v/<vault>/n/<id>, an applet at <app>/v/<vault>/a/<id>;
+//   - a write's reply carries `link`, ready: a record at <app>/v/<vault>/n/<id>, an applet (a `parachute/applet`) at
+//     <app>/v/<vault>/a/<id>;
 //   - when one of the vault's applets opens that kind of record (its `opens`), the reply also carries
 //     `open_in: [{applet, link}]`, the record in that applet: <app>/v/<vault>/a/<applet's id>?note=<id>;
 //   - the write tools and the skills say to give the person the link.
@@ -16,7 +17,7 @@
 //
 // Written red first: before the rule no reply had a `link` and nothing named the app.
 import { describe, expect, test } from "bun:test";
-import { door, fp, mcp, runId, shape } from "./_door.ts";
+import { door, fp, lacks, mcp, runId, shape } from "./_door.ts";
 
 const is09 = door().release.startsWith("0.9");
 const CODE = 'import { Page } from "parachute";\nexport default function Seeds() { return <Page title="Seeds">Nothing yet.</Page>; }\n';
@@ -27,7 +28,7 @@ async function saidApp(c: Awaited<ReturnType<typeof mcp>>): Promise<string | nul
   return (await c.call("vault-info", {})).coordinates?.app ?? null;
 }
 
-const noApp = door().app === null;
+const noApp = lacks("app-links-no-web-app");
 
 describe.skipIf(!is09 || !noApp)("app links: a door with no web app gives no link, and says so", () => {
   test("vault-info says app: null and names no address; a write's reply has no link", async () => {
@@ -110,9 +111,9 @@ describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link
       const applet = await c.call("create-record", {
         path: `Applets/${id}`,
         extension: "tsx",
-        tags: ["applet"],
+        types: ["parachute/applet"],
         fields: {
-          applet: { contract: 2, id, name: "Seeds", access: [{ vault: "here", allow: [{ path: folder, verbs: ["read", "create", "update"] }] }], screens: [{ id: "one", name: "One" }] },
+          contract: 2, slug: id, name: "Seeds", access: [{ vault: "here", allow: [{ path: folder, verbs: ["read", "create", "update"] }] }], screens: [{ id: "one", name: "One" }],
           opens: [{ type, path: folder, screen: "one" }],
         },
         body: CODE,
@@ -142,8 +143,14 @@ describe.skipIf(!is09 || noApp)("app links: a write's reply carries a ready link
       made.push(untyped.id);
       expect(untyped).not.toHaveProperty("open_in");
 
-      // an applet the app can't run opens nothing: its manifest cut down by a one-key change
-      const cut = await c.call("update-record", { id: applet.id, if_updated_at: changed.updatedAt, fields: { applet: { name: "Seed list" } } });
+      // a one-key change keeps the rest of the manifest (fields merge, schema 34): it still opens the record, by its new name
+      const renamed = await c.call("update-record", { id: applet.id, if_updated_at: changed.updatedAt, fields: { name: "Seed list" } });
+      expect((renamed.warnings ?? []).filter((w: any) => w.code === "applet_manifest")).toEqual([]);
+      const still = await c.call("update-record", { id: inside.id, append: "\nWater less." });
+      expect(still.open_in).toEqual([{ ...inside.open_in[0], applet: "Seed list" }]);
+
+      // an applet the app can't run opens nothing: a `contract` it doesn't know
+      const cut = await c.call("update-record", { id: applet.id, if_updated_at: renamed.updatedAt, fields: { contract: 1 } });
       expect((cut.warnings ?? []).some((w: any) => w.code === "applet_manifest")).toBe(true);
       const after = await c.call("update-record", { id: inside.id, append: "\nThin out." });
       expect(after.link).toBe(inside.link);

@@ -24,9 +24,21 @@ describe("vault-info {help}", () => {
       expect(typeof r.description, t.name).toBe("string");
     }
   });
-  test("help and description together are refused, so a description is never dropped", async () => {
+  test("vault-info refuses description cleanly (read-only, points at update-vault / Parachute app)", async () => {
     const tools = surface();
-    await expect(call(tools, "vault-info", { help: "query-records", description: "x" })).rejects.toMatchObject({ error_type: "invalid_query", field: "help" });
+    await expect(call(tools, "vault-info", { description: "x" })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+      hint: expect.stringMatching(/update-vault/i),
+    });
+    await expect(call(tools, "vault-info", { description: null })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+    });
+    await expect(call(tools, "vault-info", { help: "query-records", description: "x" })).rejects.toMatchObject({
+      error_type: "invalid_query",
+      field: "description",
+    });
   });
   test("an unknown name is refused with the tools as tools/list names them", () => {
     let err: { error_type?: string; message?: string } = {};
@@ -45,7 +57,7 @@ describe("manage-types ergonomics (T-581)", () => {
     const tools = surface();
     await call(tools, "manage-types", { name: "book", description: "Books", fields: { rating: { type: "string" } } });
     const got = (await call(tools, "list-types", { name: "book" })) as any;
-    expect(got.kind).toBe("type");
+    expect(got.origin).toBe("user");
     expect(got.description).toBe("Books");
     // Same value in both `tag` and `name` is fine
     await call(tools, "manage-types", { tag: "book", name: "book", description: "All books" });
@@ -90,7 +102,7 @@ describe("manage-types ergonomics (T-581)", () => {
     })) as any;
     expect(res.updated).toBe(2);
     expect(res.types).toHaveLength(2);
-    expect(((await call(tools, "list-types", { name: "client" })) as any).kind).toBe("type");
+    expect(((await call(tools, "list-types", { name: "client" })) as any).origin).toBe("user");
     expect(((await call(tools, "list-types", { name: "invoice" })) as any).fields.client.type).toBe("reference");
 
     // Mixing `types` and top-level `tag` is refused
@@ -127,7 +139,7 @@ describe("manage-types ergonomics (T-581)", () => {
         priority: { type: "string" },
       },
     });
-    tools.store.db.prepare("UPDATE tags SET created_by = 'owner', created_via = 'key:chatgpt' WHERE name = 'project'").run();
+    tools.store.db.prepare("UPDATE types SET created_by = 'owner', created_via = 'key:chatgpt' WHERE name = 'project'").run();
     await tools.store.createNote("P1", { path: "Projects/P1", tags: ["project"], metadata: { client: "Elena Ruiz", status: "active", priority: "1" } });
 
     // Cross-AI description edit, unused enum drop, lossless string->reference
@@ -172,8 +184,8 @@ describe("manage-types ergonomics (T-581)", () => {
     expect((update.inputSchema.properties as Record<string, unknown>)).toHaveProperty("extension");
     const manageProps = Object.keys(manage.inputSchema.properties as Record<string, unknown>);
     expect(manageProps.indexOf("name")).toBeGreaterThan(-1);
-    expect(manageProps.indexOf("tag")).toBeGreaterThan(manageProps.indexOf("name"));
-    expect((manage.inputSchema.properties as Record<string, { description?: string }>).tag?.description).toMatch(/alias for name/i);
+    // T-678: `tag` (name's old word) is still taken but no longer listed, for the 400-token budget.
+    expect(manageProps).not.toContain("tag");
     expect(manage.description).not.toMatch(/`tag`\/`name`/);
     expect(manage.description).toContain("`name`");
   });

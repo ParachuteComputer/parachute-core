@@ -149,7 +149,16 @@ export function formatBytes(bytes: number): string {
 const VAULT_NAME_RE = /^[a-z0-9_-]+$/;
 /** Mirrors the consolidated server-side set (vault `src/vault-name.ts` /
  *  hub `src/vault-name.ts` — 2026-06-09 B2). */
-const RESERVED_VAULT_NAMES = new Set(["list", "new", "assets", "admin"]);
+const RESERVED_VAULT_NAMES = new Set([
+  "list", "new", "assets", "admin",
+  // Cloud's reserved names (R3-P2-09), so a vault's name moves to Cloud
+  "www", "api", "cloud", "identity", "id", "hub", "vault", "vaults",
+  "mail", "smtp", "email", "dev", "demo", "u", "app", "apps", "help", "support",
+  "status", "docs", "doc", "blog", "notes", "static", "cdn", "test",
+  "staging", "prod", "production", "billing", "account", "accounts", "login",
+  "logout", "signup", "signin", "console", "oauth", "auth", "well-known",
+  "settings", "me", "root", "system",
+]);
 
 /** Returns a field error for a candidate vault name, or null when valid.
  *  Empty input returns null so an untouched field doesn't yell. */

@@ -17,20 +17,22 @@
  */
 
 import { getGrant, grantState } from "../core/src/grants.ts";
-import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync } from "fs";
-import { join, normalize } from "path";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, unlinkSync } from "fs";
+import { join } from "path";
 import type { Attachment, Store } from "../core/src/types.ts";
 import type { AttachmentTicket, AttachmentTicketProvider } from "../core/src/attachment/tickets.ts";
-import { sanitizeAttachmentExtension, contentTypeForAttachmentPath } from "../core/src/attachment/policy.ts";
+import { sanitizeAttachmentExtension, contentTypeForAttachmentPath, sanitizeOriginalName } from "../core/src/attachment/policy.ts";
 import { assetsDir, readVaultConfig } from "./config.ts";
+import { confineAssetPath } from "./asset-paths.ts";
 import {
-  NO_PROVIDER_ERROR,
-  noProviderErrorFor,
-  classifyAutoTranscribe,
+  decideAttachmentTranscription,
+  markNotePendingMarkerUnavailable,
   warnNoTranscriptionProvider,
 } from "./auto-transcribe.ts";
+import { emitAttachmentTranscribedEvent } from "./transcript-segments.ts";
 import { invalidateUsageCache } from "./usage.ts";
-import { expandTokenTagScope, noteWithinTagScope } from "./tag-scope.ts";
+import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope } from "./tag-scope.ts";
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
@@ -184,10 +186,11 @@ async function ticketNoteInScope(store: Store, ticket: AttachmentTicket, noteId:
     const g = db ? getGrant(db, ticket.grant) : null;
     if (!g || grantState(g) !== "in_force") return false;
   }
-  if (!ticket.scopedTags) return true;
+  if (!ticket.scopedTags && !ticket.skillsPin) return true;
   const note = await store.getNote(noteId);
   if (!note) return false;
-  return noteWithinTagScope(note, await expandTokenTagScope(store, ticket.scopedTags), ticket.scopedTags);
+  const allowed = ticket.scopedTags ? await expandTokenTagScope(store, ticket.scopedTags) : null;
+  return noteVisibleWithSkillsPin(store.db, note, allowed, ticket.scopedTags ?? null, ticket.skillsPin ?? null);
 }
 
 function ticketNotFound(): Response {
@@ -240,9 +243,14 @@ async function handleUploadSpend(
 
   // Declared size at mint IS the enforced cap here — tighter than the flat
   // REST ceiling, per the ticket's own promise (`max_bytes` in the mint
-  // response). A ticket somehow minted with no declared size fails closed
-  // (0 bytes allowed) rather than falling back to the flat 100 MiB cap.
+  // response). A mint that declared no size (T-684 0.4) carries the flat
+  // 100 MiB cap as its size (`sizeUndeclared`); the attachment then records
+  // the size that arrived. A ticket somehow minted with no size fails closed
+  // (0 bytes allowed) rather than falling back to the flat cap.
   const declaredMax = ticket.sizeBytes ?? 0;
+  const overCap = ticket.sizeUndeclared
+    ? { error: `Upload exceeds the ${declaredMax} byte upload limit`, how_to: "the file is over the 100 MiB upload cap: split it or store it elsewhere" }
+    : { error: `Upload exceeds the ticket's declared size (${declaredMax} bytes)`, how_to: "mint a new ticket with an accurate size_bytes" };
 
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader) {
@@ -250,11 +258,11 @@ async function handleUploadSpend(
     if (Number.isFinite(declared) && declared > declaredMax) {
       return json(
         {
-          error: `Upload exceeds the ticket's declared size (${declaredMax} bytes)`,
+          error: overCap.error,
           error_type: "file_too_large",
           limit: declaredMax,
           got: declared,
-          how_to: "mint a new ticket with an accurate size_bytes",
+          how_to: overCap.how_to,
         },
         413,
       );
@@ -265,17 +273,25 @@ async function handleUploadSpend(
   if (buffer.length > declaredMax) {
     return json(
       {
-        error: `Upload exceeds the ticket's declared size (${declaredMax} bytes)`,
+        error: overCap.error,
         error_type: "file_too_large",
         limit: declaredMax,
         got: buffer.length,
-        how_to: "mint a new ticket with an accurate size_bytes",
+        how_to: overCap.how_to,
       },
       413,
     );
   }
 
-  const attachment = await storeTicketUpload(ticket, buffer, vaultName, store);
+  let attachment: Attachment;
+  try {
+    attachment = await storeTicketUpload(ticket, buffer, vaultName, store);
+  } catch (e: any) {
+    if (e && e.code === "SKILL_NEEDS_ADMIN") {
+      return json({ error: "Forbidden", error_type: "skill_needs_admin", message: e.message, hint: e.hint }, 403);
+    }
+    throw e;
+  }
 
   // Ticket mint + register in one shot (vs REST's two-step upload-then-
   // attach) — the spend response is the attachment row itself, so the
@@ -298,9 +314,8 @@ async function handleDownloadSpend(
   if (!attachment) return ticketNotFound();
   if (!(await ticketNoteInScope(store, ticket, attachment.noteId))) return ticketNotFound();
 
-  const assets = assetsDir(vaultName);
-  const filePath = normalize(join(assets, attachment.path));
-  if (!filePath.startsWith(normalize(assets)) || !existsSync(filePath)) {
+  const filePath = confineAssetPath(assetsDir(vaultName), attachment.path);
+  if (!filePath || !existsSync(filePath)) {
     return json(
       {
         error: "Not found",
@@ -313,6 +328,10 @@ async function handleDownloadSpend(
 
   const stat = statSync(filePath);
   const fileBuffer = readFileSync(filePath);
+  // TOCTOU barrier (T-641 K2): re-verify visibility AFTER reading bytes from disk.
+  if (ticket.skillsPin && !(await ticketNoteInScope(store, ticket, attachment.noteId))) {
+    return ticketNotFound();
+  }
   return new Response(fileBuffer, {
     status: 200,
     headers: {
@@ -353,61 +372,74 @@ export async function storeTicketUpload(
   invalidateUsageCache(vaultName);
 
   // Mirrors the REST POST /notes/:id/attachments transcribe decision
-  // exactly (src/routes.ts): explicit opt-in (here, `transcribe: true` at
-  // mint) wins; otherwise infer from mime-type + the owning vault's
-  // auto-transcribe toggle.
+  // exactly (src/routes.ts): explicit opt-in (`transcribe: true` at mint)
+  // overrides the auto-transcribe policy toggle, and BOTH explicit and auto
+  // paths enforce three-answer engine readiness (`ready` / `starting` /
+  // `unavailable` | `engine_broken`) so uploads never sit in "Transcript
+  // pending" forever when transcription is absent or broken (T-701 B12).
   const explicitOptIn = ticket.transcribe === true;
   // NO explicit-opt-out branch here, deliberately — unlike the REST attach
   // route this path CANNOT express one today. `generateMcpTools` mints the
-  // ticket with `transcribe: params.transcribe === true` (core/src/mcp.ts),
-  // so a caller who says nothing and a caller who says `false` both arrive
-  // as `false`. Reading `false` as an opt-out here would therefore disable
-  // auto-transcribe for every ticket that didn't explicitly opt in — the
-  // collapse this work exists to undo, in the opposite direction.
-  //
-  // Making the ticket path symmetric means preserving the tri-state at mint
-  // first, which is a change to the MCP tool contract and belongs with that
-  // argument rather than smuggled in here.
+  // ticket with `transcribe: params.transcribe === true` (core/src/mcp.ts), so
+  // a caller who says nothing and a caller who says `false` both arrive as
+  // `false`. Reading `false` as an opt-out would disable auto-transcribe for
+  // every ticket that didn't opt in. Making this path symmetric means keeping
+  // the tri-state at mint first, a change to the MCP tool contract.
   const perVaultEnabled = readVaultConfig(vaultName)?.auto_transcribe?.enabled;
-  const autoDecision = explicitOptIn
-    ? ({ kind: "transcribe" } as const)
-    : classifyAutoTranscribe(mimeType, { perVaultEnabled });
-  const autoOptIn = !explicitOptIn && autoDecision.kind === "transcribe";
-  // vault#643 — same honesty as the REST path: enabled-but-unconfigured is a
-  // misconfiguration, not a silent no-op.
-  const transcribeUnavailable = !explicitOptIn && autoDecision.kind === "unavailable";
+  const decision = decideAttachmentTranscription({
+    mimeType,
+    transcribe: explicitOptIn ? true : undefined,
+    perVaultEnabled,
+  });
+  const skillAuthority = ticket.skillAuthority ?? "caller-may-not";
+  // The name it came with is for display only: its last segment, cleaned (T-700); never a path.
+  const shownName = sanitizeOriginalName(originalName);
   const attMeta: Record<string, unknown> = {
-    original_name: originalName,
+    ...(shownName ? { original_name: shownName } : {}),
     size: bytes.length,
   };
-  if (explicitOptIn || autoOptIn) {
+  const diarizeMeta =
+    ticket.diarize === true
+      ? { transcribe_diarize: "wanted" as const }
+      : ticket.diarize === false
+        ? { transcribe_diarize: "off" as const }
+        : ticket.diarize === "auto"
+          ? { transcribe_diarize: "auto" as const }
+        : {};
+  if (decision.action === "enqueue") {
     attMeta.transcribe_status = "pending";
     attMeta.transcribe_requested_at = new Date().toISOString();
-    attMeta.transcribe_origin = explicitOptIn ? "legacy" : "auto";
+    attMeta.transcribe_origin = decision.origin;
+    Object.assign(attMeta, diarizeMeta);
+    if (skillAuthority === "caller-may") attMeta.transcribe_skill_authority = "caller-may";
     // Per-segment slots (voice W2) — already validated at mint (the ticket
     // only carries `segmentIndex` when it passed the integer->=0 check), so
     // just thread it through onto the attachment row's metadata.
     if (ticket.segmentIndex !== undefined) {
       attMeta.segment_index = ticket.segmentIndex;
     }
-  } else if (transcribeUnavailable) {
+  } else if (decision.action === "fail") {
     attMeta.transcribe_status = "failed";
-    // Name the real situation. On a box with a local provider configured,
-    // the flat NO_PROVIDER_ERROR told the operator to do what they'd done.
-    attMeta.transcribe_error = noProviderErrorFor(
-      autoDecision.kind === "unavailable" ? autoDecision.localProvider : null,
-    );
+    attMeta.transcribe_error_code = decision.code;
+    attMeta.transcribe_error = decision.reason;
     attMeta.transcribe_requested_at = new Date().toISOString();
-    attMeta.transcribe_origin = "auto";
+    attMeta.transcribe_origin = decision.origin;
+    Object.assign(attMeta, diarizeMeta);
     if (ticket.segmentIndex !== undefined) {
       attMeta.segment_index = ticket.segmentIndex;
     }
-    warnNoTranscriptionProvider();
+    warnNoTranscriptionProvider(undefined, decision.reason);
   }
 
-  const attachment = await store.addAttachment(noteId, relativePath, mimeType, attMeta);
+  let attachment: Attachment;
+  try {
+    attachment = await store.addAttachment(noteId, relativePath, mimeType, attMeta, { skillAuthority });
+  } catch (err) {
+    try { unlinkSync(join(dir, filename)); } catch {}
+    throw err;
+  }
 
-  if (explicitOptIn) {
+  if (decision.action === "enqueue" && decision.origin === "legacy") {
     const note = await store.getNote(noteId);
     if (note) {
       const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
@@ -415,9 +447,25 @@ export async function storeTicketUpload(
         await store.updateNote(noteId, {
           metadata: { ...noteMeta, transcribe_stub: true },
           skipUpdatedAt: true,
+          skillAuthority,
         });
       }
     }
+  } else if (decision.action === "fail" && decision.origin === "legacy") {
+    const note = await store.getNote(noteId);
+    if (note && !isSkillTags(note.tags, skillTypeNames(store.db))) {
+      await markNotePendingMarkerUnavailable(store, note, ticket.segmentIndex);
+    }
+  }
+  if (decision.action === "fail") {
+    await emitAttachmentTranscribedEvent({
+      store,
+      vault: vaultName,
+      attachment,
+      meta: attMeta,
+      status: "failed",
+      source: "attach",
+    });
   }
 
   return attachment;

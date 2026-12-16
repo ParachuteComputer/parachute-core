@@ -10,7 +10,8 @@
  * What stays a JSON-RPC error: the protocol's own (bad JSON, an unknown method, a missing session), never a tool's.
  *
  * - `error_type`: the stable word to branch on (the same vocabulary as before: `conflict`, `not_found`, …; a tool the
- *   caller can't see or that doesn't exist is `unknown_tool`; a crash nobody tagged is `internal_error`).
+ *   caller's level doesn't have or that doesn't exist is `unknown_tool`; one outside its tag scope is
+ *   `tag_scope_violation`; a crash nobody tagged is `internal_error`).
  * - `message`: the words for a person, without the `[error_type]` prefix the JSON-RPC message carried.
  * - every other field the refusal had before (`current_updated_at`, `violations`, `hint`, `how_to`, …), unchanged.
  *
@@ -68,7 +69,7 @@ export function refusalOfReply(result: unknown): McpRefusal | null {
 /** The fields an error object may carry, by name (the domain error classes and `structuredError` leaves). */
 type Tagged = {
   name?: string; code?: unknown; error_type?: unknown; note_id?: string; origin?: unknown; import_ix?: unknown;
-  note_path?: string | null; current_updated_at?: string | null; expected_updated_at?: string; current_body_rev?: string; expected_body_rev?: string; field?: string;
+  note_path?: string | null; current_updated_at?: string | null; expected_updated_at?: string; current_body_rev?: string; expected_body_rev?: string; current_skills_rev?: string; expected_skills_rev?: string; field?: string;
   expected_from?: unknown; to?: unknown; current?: unknown; violations?: unknown; got?: unknown; unused?: unknown;
   fields?: unknown; hint?: string; path?: string; candidates?: unknown; extension?: string; reason?: string;
   limit?: number; tag?: string; cycle?: unknown; how_to?: string; size?: number; max_bytes?: number; mime_type?: string;
@@ -97,13 +98,20 @@ export function refusalOfError(err: unknown): McpRefusal | null {
   if (e.code === "CONFLICT") {
     return refusal("conflict", message, {
       current_updated_at: e.current_updated_at ?? null, your_updated_at: e.expected_updated_at, path: e.note_path ?? null, note_id: e.note_id,
-      hint: "re-read the note (query-notes) and re-apply your change against its current updated_at, or pass force: true to overwrite",
+      hint: "re-read the note (query-notes) and re-apply your change against its current updatedAt (send it as if_updated_at), or pass force: true to overwrite",
     });
   }
   if (e.code === "BODY_CONFLICT") {
     return refusal("conflict", message, {
       current_body_rev: e.current_body_rev, your_body_rev: e.expected_body_rev, path: e.note_path ?? null, note_id: e.note_id,
       hint: "re-read the note's lines (query-notes) and retry with its current body_rev",
+    });
+  }
+  if (e.code === "SKILLS_CHANGED") {
+    return refusal("skills_changed", message, {
+      ...(e.current_skills_rev !== undefined ? { current_skills_rev: e.current_skills_rev } : {}),
+      ...(e.expected_skills_rev !== undefined ? { expected_skills_rev: e.expected_skills_rev } : {}),
+      hint: e.hint,
     });
   }
   // a state transition's compare-and-set (vault#299 Part B): the value didn't match, not the updated_at token
@@ -118,7 +126,7 @@ export function refusalOfError(err: unknown): McpRefusal | null {
   if (e.code === "SKILL_NEEDS_ADMIN") return refusal("skill_needs_admin", message, { hint: e.hint });
   if (e.code === "SCHEMA_VALIDATION") return refusal("schema_validation", message, { violations: e.violations ?? [], hint: "fix every field listed in violations and retry — none of this write was applied" });
   if (e.code === "PRECONDITION_REQUIRED") {
-    return refusal("precondition_required", message, { note_id: e.note_id, path: e.note_path ?? null, hint: "re-read the note and pass its updatedAt as if_updated_at, or pass force: true to skip the check" });
+    return refusal("precondition_required", message, { note_id: e.note_id, path: e.note_path ?? null, hint: "re-read the note and pass its updatedAt as if_updated_at, or pass force: true to skip the check (only a lone append/prepend needs neither)" });
   }
   // any other QueryError (FIELD_NOT_INDEXED, UNKNOWN_OPERATOR, …): the umbrella REST uses for the class
   if (e.name === "QueryError") return refusal(typeof e.error_type === "string" ? e.error_type : "invalid_query", message, { code: e.code, field: e.field, got: e.got, hint: e.hint });
@@ -155,7 +163,7 @@ export function refusalOfError(err: unknown): McpRefusal | null {
 const LEVEL_WORDS: Record<"read" | "write" | "admin", string> = {
   read: "This connection can read; tools that write or need admin aren't listed for it.",
   write: "This connection can read and write; tools that need admin aren't listed for it.",
-  admin: "tools/list names every tool this connection has.",
+  admin: "tools/list names this connection's tools (old names it still answers are left off the list).",
 };
 
 /**

@@ -1,0 +1,341 @@
+/**
+ * What a write's `links.remove`, `links.point` and `links.add` do to the record itself (T-655 Phase 2), shared by
+ * the MCP tools and the REST door so the two can't drift.
+ *
+ * A link lives in one of three places: the body (`[[words]]`), a field (a reference value or a URI), or the record's
+ * own link list (a direct link). `links.remove` works wherever it lives: a body link loses its brackets, a field link
+ * loses its value, a direct link its row. `links.point` (D4) says which record a body link's words mean, by writing
+ * `[[path|words]]`, so the text a person reads stays as written. `links.add` naming a field is refused (D6): the
+ * field is where that link lives, and the refusal gives the call that writes it.
+ *
+ * Every lookup is in the writer's view (D1): a record a narrow key can't see is no record here, so a remove or point
+ * naming it finds nothing, as for a record that doesn't exist. A narrow key's own words still match its own rows.
+ */
+import type { Database } from "bun:sqlite";
+import type { Note } from "./types.js";
+import { readRows, resolveTargetForWriter, type LinkRow } from "./wikilinks.js";
+import { linkTextKey } from "./link-schema.js";
+import { transaction } from "./txn.js";
+import { NOTIFICATION_TYPE } from "./notifications.js";
+import { loadSchemaConfig, resolveNoteSchemas } from "./schema-defaults.js";
+import type { QueryWarning } from "./query-warnings.js";
+
+export interface LinkRemoveItem {
+  target?: string;
+  href?: string;
+  relationship?: string | null;
+}
+
+export interface LinkPointItem {
+  words: string;
+  target: string;
+}
+
+export interface LinkEditPlan {
+  /** The body with removed brackets taken out and pointed words rewritten; undefined when the body is unchanged. */
+  content?: string;
+  /** Applied to the record's final metadata: removed field values dropped. Returns undefined when nothing changed. */
+  editMetadata: (metadata: Record<string, unknown> | null | undefined) => Record<string, unknown> | undefined;
+  /** Rows to delete once the record's own update has landed (direct rows; body and field rows go with their text). */
+  rows: Pick<LinkRow, "source_id" | "via" | "relationship" | "text_key">[];
+  /** Words `links.point` couldn't place: not in the body as `[[words]]`, or the target isn't one record the writer sees. */
+  unpointed: { words: string; target: string; reason: "words_not_found" | "target_not_found" }[];
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** `[[words]]`, `[[words|shown]]`, `[[words#part]]` → the text a reader sees, for every case of `words`. */
+function unbracket(content: string, words: string): string {
+  const w = escapeRe(words);
+  content = content.replace(new RegExp(`!?\\[\\[${w}(?:#[^\\]|]*)?\\|([^\\]]+)\\]\\]`, "gi"), "$1");
+  return content.replace(new RegExp(`!?\\[\\[(${w}(?:#[^\\]|]*)?)\\]\\]`, "gi"), "$1");
+}
+
+/** A field value's words, as the field sync keyed them: the brackets and display of `[[x|y]]` are not the words. */
+function valueKey(v: string, external: boolean): string {
+  if (external) return linkTextKey(v, true);
+  const m = /^\s*\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]\s*$/.exec(v);
+  return linkTextKey(m ? m[1]! : v);
+}
+
+/**
+ * Plan a write's `links.remove` and `links.point` against `note` (no writes). `content` is the body the write will
+ * leave before these edits (after a content edit, append or prepend).
+ */
+export function planLinkEdits(
+  db: Database,
+  note: Pick<Note, "id">,
+  edits: { remove?: LinkRemoveItem[]; point?: LinkPointItem[] },
+  content: string,
+  visible?: (noteId: string) => boolean,
+  /** The narrow writer's scope name: its own rows match by their words even when bound to a record it can't see. */
+  writerScope?: string | null,
+): LinkEditPlan {
+  const rows = readRows(db, note.id);
+  const gone: LinkRow[] = [];
+  for (const item of edits.remove ?? []) {
+    const rel = typeof item.relationship === "string" && item.relationship !== "" ? item.relationship : undefined;
+    const mine = rel ? rows.filter((r) => r.relationship === rel) : rows;
+    if (typeof item.href === "string" && item.href.trim() !== "") {
+      const key = linkTextKey(item.href, true);
+      gone.push(...mine.filter((r) => r.state === "external" && r.text_key === key));
+      continue;
+    }
+    if (typeof item.target !== "string" || item.target.trim() === "") continue;
+    const targetId = resolveTargetForWriter(db, item.target.trim(), visible);
+    const key = linkTextKey(item.target);
+    // A row matches by the record it points at (visible to the writer), or by its words. Words bound to a record the
+    // writer can't see match only when the writer wrote them (its own scope): someone else's link to a hidden record
+    // is no link here (D1), and removing its own says nothing about the record.
+    // A body link's words are in text the writer reads, so they're its words too.
+    const wordsMay = (r: LinkRow) =>
+      r.via === "body" || r.state !== "bound" || !visible || visible(r.target_id!) || (!!writerScope && r.scope === writerScope);
+    gone.push(...mine.filter((r) => r.state !== "external" && ((targetId !== null && r.target_id === targetId) || (r.text_key === key && wordsMay(r)))));
+  }
+  let body = content;
+  for (const r of gone) if (r.via === "body") body = unbracket(body, r.written);
+
+  const unpointed: LinkEditPlan["unpointed"] = [];
+  for (const p of edits.point ?? []) {
+    const words = p.words.trim();
+    const targetId = resolveTargetForWriter(db, p.target.trim(), visible);
+    const path = targetId ? (db.prepare("SELECT path FROM notes WHERE id = ?").get(targetId) as { path: string | null } | null)?.path : null;
+    if (!targetId) {
+      unpointed.push({ words, target: p.target, reason: "target_not_found" });
+      continue;
+    }
+    // Only plain `[[words]]` (or `[[words#part]]`) is pointed; a link that already says where it goes keeps it.
+    const re = new RegExp(`(!?)\\[\\[(${escapeRe(words)})(#[^\\]|]*)?\\]\\]`, "gi");
+    const before = body;
+    body = body.replace(re, (_m, bang: string, w: string, part: string | undefined) => `${bang}[[${path ?? targetId}${part ?? ""}|${w}]]`);
+    if (body === before) unpointed.push({ words, target: p.target, reason: "words_not_found" });
+  }
+
+  const fieldGone = gone.filter((r) => r.via === "field");
+  const editMetadata = (metadata: Record<string, unknown> | null | undefined): Record<string, unknown> | undefined => {
+    if (fieldGone.length === 0 || !metadata) return undefined;
+    const out = { ...metadata };
+    let changed = false;
+    for (const r of fieldGone) {
+      const v = out[r.relationship];
+      const external = r.state === "external";
+      const hit = (x: unknown) => typeof x === "string" && (linkTextKey(x.trim(), external) === r.text_key || valueKey(x, external) === r.text_key);
+      if (Array.isArray(v)) {
+        const kept = v.filter((x) => !hit(x));
+        if (kept.length !== v.length) {
+          out[r.relationship] = kept;
+          changed = true;
+        }
+      } else if (hit(v)) {
+        delete out[r.relationship];
+        changed = true;
+      }
+    }
+    return changed ? out : undefined;
+  };
+
+  return {
+    content: body !== content ? body : undefined,
+    editMetadata,
+    rows: gone.map((r) => ({ source_id: r.source_id, via: r.via, relationship: r.relationship, text_key: r.text_key })),
+    unpointed,
+  };
+}
+
+/** Delete the planned rows (after the record's update: body and field rows already went with their text). */
+export function applyLinkRemovals(db: Database, rows: LinkEditPlan["rows"]): number {
+  const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = ? AND relationship = ? AND text_key = ?");
+  let n = 0;
+  for (const r of rows) n += del.run(r.source_id, r.via, r.relationship, r.text_key).changes;
+  return n;
+}
+
+/**
+ * D6: a `links.add` whose relationship is a field of the record, one holding link values or a reference field on a
+ * type the writer can see, is refused: that link lives in the field. Returns the field's name and whether it holds a
+ * list, or null when the relationship isn't a field.
+ */
+export function linkFieldFor(
+  db: Database,
+  noteId: string,
+  relationship: string,
+  references: Map<string, { many: boolean }>,
+): { field: string; many: boolean } | null {
+  const ref = references.get(relationship);
+  if (ref) return { field: relationship, many: ref.many };
+  const row = db.prepare("SELECT 1 FROM links WHERE source_id = ? AND via = 'field' AND relationship = ? LIMIT 1").get(noteId, relationship);
+  if (!row) return null;
+  const meta = db.prepare("SELECT metadata FROM notes WHERE id = ?").get(noteId) as { metadata: string | null } | null;
+  let many = false;
+  try {
+    many = Array.isArray((JSON.parse(meta?.metadata ?? "{}") as Record<string, unknown>)[relationship]);
+  } catch {}
+  return { field: relationship, many };
+}
+
+/** The exact call that writes a link into a field (D6's refusal gives it). */
+export function fieldLinkCall(noteId: string, field: string, many: boolean, link: { target?: string; href?: string }, updatedAt?: string | null): string {
+  const value = link.href ?? link.target ?? "";
+  const v = JSON.stringify(value);
+  const fields = many ? `{${JSON.stringify(field)}: {add: [${v}]}}` : `{${JSON.stringify(field)}: ${v}}`;
+  const rev = updatedAt ? `, if_updated_at: ${JSON.stringify(updatedAt)}` : "";
+  return `update-note {id: ${JSON.stringify(noteId)}, metadata: ${fields}${rev}}`;
+}
+
+/**
+ * D6, for a write's link list: the first link naming a field of the record, with the call that writes it there, or
+ * null. `noteId` is null on a create (only the item's types' reference fields count); `tags` are the record's types
+ * and tags as the write leaves them; `tagSeen` hides a type the writer can't see (its fields aren't named).
+ */
+export function fieldLinkProblem(
+  db: Database,
+  noteId: string | null,
+  tags: string[],
+  links: unknown[],
+  field: string,
+  tagSeen?: (tag: string) => boolean,
+): { message: string; hint: string; field: string } | null {
+  const seen = tagSeen ? tags.filter((t) => tagSeen(t)) : tags;
+  const refs = new Map<string, { many: boolean }>();
+  for (const [name, { spec }] of resolveNoteSchemas(loadSchemaConfig(db), { tags: seen }).mergedFields) {
+    if (spec.type === "reference") refs.set(name, { many: (spec as { many?: boolean }).many === true });
+  }
+  for (let i = 0; i < links.length; i++) {
+    const l = links[i] as Record<string, unknown> | null;
+    if (!l || typeof l !== "object" || typeof l.relationship !== "string") continue;
+    const rel = l.relationship;
+    const hit = noteId ? linkFieldFor(db, noteId, rel, refs) : refs.has(rel) ? { field: rel, many: refs.get(rel)!.many } : null;
+    if (!hit) continue;
+    const link = { target: typeof l.target === "string" ? l.target : undefined, href: typeof l.href === "string" ? l.href : undefined };
+    const value = JSON.stringify(link.href ?? link.target ?? "");
+    const updatedAt = noteId ? (db.prepare("SELECT updated_at FROM notes WHERE id = ?").get(noteId) as { updated_at: string | null } | null)?.updated_at : null;
+    const call = noteId
+      ? fieldLinkCall(noteId, hit.field, hit.many, link, updatedAt)
+      : `metadata: {${JSON.stringify(hit.field)}: ${hit.many ? `[${value}]` : value}} on this note`;
+    return {
+      message: `\`${field}[${i}]\`: "${hit.field}" is a field of this record, so this link lives in the field. Write it there: ${call}.`,
+      hint: call,
+      field: `${field}.${i}.relationship`,
+    };
+  }
+  return null;
+}
+
+/** The warning for words `links.point` couldn't place. */
+export function unpointedWarning(u: LinkEditPlan["unpointed"][number]): QueryWarning {
+  return {
+    code: "link_not_pointed",
+    message: u.reason === "words_not_found"
+      ? `links.point: no [[${u.words}]] in the body to point.`
+      : `links.point: "${u.target}" isn't one record here, so [[${u.words}]] was left as it was.`,
+    field: "links.point",
+  } as QueryWarning;
+}
+
+// ---------------------------------------------------------------------------
+// D8: merge one relationship into another
+// ---------------------------------------------------------------------------
+
+export interface MergeRelationshipsResult {
+  from: string;
+  into: string;
+  reverse: boolean;
+  /** Direct links now under `into`. */
+  moved: number;
+  /** Links that met their twin under `into` and became one (metadata combined). */
+  merged: number;
+  /** Pairs left as they were because their metadata disagrees: both stay, under their own names. */
+  skipped: { source_id: string; target_id: string | null; written: string; conflicts: string[]; reason?: "notification_sealed" }[];
+  /** `from` links that live in a body or a field: their record's text names them, so they stay (rename the field). */
+  left_in_text: number;
+}
+
+function conflicts(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const k of Object.keys(a)) if (k in b && JSON.stringify(a[k]) !== JSON.stringify(b[k])) out.push(k);
+  return out;
+}
+
+function meta(raw: string | null): Record<string, unknown> {
+  try {
+    const v = JSON.parse(raw ?? "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Merge the direct links under `from` into `into` (D8). Plain: each `A -from-> B` becomes `A -into-> B`.
+ * `reverse`: `from` is `into` read the other way (`mentored-by` into `mentors`), so `A -from-> B` becomes
+ * `B -into-> A`; that needs a bound target. Where the result already exists (the mirrored pair), the two become one
+ * only when their metadata doesn't disagree; a pair that disagrees is left as it is and listed. One transaction.
+ */
+export function mergeRelationships(db: Database, from: string, into: string, reverse = false): MergeRelationshipsResult {
+  return transaction(db, () => {
+    const result: MergeRelationshipsResult = { from, into, reverse, moved: 0, merged: 0, skipped: [], left_in_text: 0 };
+    if (from === into && !reverse) return result;
+    result.left_in_text = (db.prepare("SELECT COUNT(*) AS n FROM links WHERE relationship = ? AND via <> 'direct'").get(from) as { n: number }).n;
+    const rows = db.prepare(
+      "SELECT source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at FROM links WHERE relationship = ? AND via = 'direct'",
+    ).all(from) as LinkRow[];
+    const find = db.prepare(
+      "SELECT source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at FROM links WHERE source_id = ? AND via = 'direct' AND relationship = ? AND (text_key = ? OR (? IS NOT NULL AND target_id = ?)) LIMIT 1",
+    );
+    const del = db.prepare("DELETE FROM links WHERE source_id = ? AND via = 'direct' AND relationship = ? AND text_key = ?");
+    const setMeta = db.prepare("UPDATE links SET metadata = ? WHERE source_id = ? AND via = 'direct' AND relationship = ? AND text_key = ?");
+    const rename = db.prepare("UPDATE links SET relationship = ? WHERE source_id = ? AND via = 'direct' AND relationship = ? AND text_key = ?");
+    const insert = db.prepare(
+      `INSERT INTO links (source_id, via, relationship, written, text_key, state, target_id, was_id, scope, bound_at, metadata, created_at)
+       VALUES (?, 'direct', ?, ?, ?, 'bound', ?, NULL, ?, ?, ?, ?)`,
+    );
+    // A notification's links are fixed once made (T-668): a link out of one, or one a reverse merge would make out of
+    // one, stays and is listed.
+    const sealed = db.prepare("SELECT 1 FROM record_types WHERE note_id = ? AND type_name = ? LIMIT 1");
+    const isSealed = (id: string | null) => id !== null && sealed.get(id, NOTIFICATION_TYPE) !== null;
+    for (const r of rows) {
+      if (isSealed(r.source_id) || (reverse && isSealed(r.target_id))) {
+        result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: [], reason: "notification_sealed" });
+        continue;
+      }
+      if (reverse) {
+        if (r.state !== "bound" || !r.target_id || r.target_id === r.source_id) {
+          result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: [] });
+          continue;
+        }
+        const twinKey = r.source_id.toLowerCase();
+        const twin = find.get(r.target_id, into, twinKey, r.source_id, r.source_id) as LinkRow | null;
+        if (twin) {
+          const clash = conflicts(meta(r.metadata), meta(twin.metadata));
+          if (clash.length > 0) {
+            result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: clash });
+            continue;
+          }
+          setMeta.run(JSON.stringify({ ...meta(r.metadata), ...meta(twin.metadata) }), twin.source_id, into, twin.text_key);
+          del.run(r.source_id, from, r.text_key);
+          result.merged++;
+        } else {
+          insert.run(r.target_id, into, r.source_id, twinKey, r.source_id, r.scope, r.bound_at, r.metadata, r.created_at);
+          del.run(r.source_id, from, r.text_key);
+          result.moved++;
+        }
+        continue;
+      }
+      const twin = find.get(r.source_id, into, r.text_key, r.target_id, r.target_id) as LinkRow | null;
+      if (twin) {
+        const clash = conflicts(meta(r.metadata), meta(twin.metadata));
+        if (clash.length > 0) {
+          result.skipped.push({ source_id: r.source_id, target_id: r.target_id, written: r.written, conflicts: clash });
+          continue;
+        }
+        setMeta.run(JSON.stringify({ ...meta(r.metadata), ...meta(twin.metadata) }), twin.source_id, into, twin.text_key);
+        del.run(r.source_id, from, r.text_key);
+        result.merged++;
+      } else {
+        rename.run(into, r.source_id, from, r.text_key);
+        result.moved++;
+      }
+    }
+    return result;
+  });
+}

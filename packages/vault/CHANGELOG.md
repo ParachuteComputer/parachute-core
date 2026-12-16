@@ -6,6 +6,557 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+## [0.9.1-pre.2] - 2026-12-16
+
+### Fixed (T-592: aggregate filter parity and polish; no schema change, still schema 35)
+- MCP `query-records`/`query-notes` `aggregate` passes `types`, `excludeTypes` and `excludeHiddenTypes` into its
+  query (`core/src/mcp.ts`), as the list and REST `/api/notes?aggregate` do. It ignored `type`/`exclude_type`.
+  An unnamed aggregate now leaves out hidden types unless `include_hidden: true`.
+- `core/src/mcp-scope.ts` scopes `exclude_type` like `exclude_tags` (an out-of-scope type excluded visible records
+  carrying it, telling which did), and splits a comma list of `type`/`exclude_type` before scoping each name.
+- `enforceStrictWrite` drops `validateNoteAgainstSchemas`' violations on a built-in type's registry fields, which
+  `validateBuiltinRecord` reports, so each is reported once; `enum_mismatch` from the built-in check is kept.
+- The MCP `conflict` hint (`core/src/mcp-refusal.ts`) names `updatedAt` and `if_updated_at`.
+- `check-applet` and `POST /api/applets/check` answer `Record not found: "<ref>"` (was `Note not found`).
+
+### Fixed (T-592: pre-beta P0s; no schema change, still schema 35)
+- `POST /api/notes/:id/attachments` and `/api/records/:id/attachments` take `metadata` again (on records, `fields`
+  too): shipped Parachute Apps send `{ path, mimeType, …, metadata: { name, width, height, seconds } }`, which #303's
+  unknown-key refusal answered 400 (`field: "metadata"`). Core keeps none of it, as before.
+- `WIKILINK_RELATIONSHIP` lives in `core/src/link-schema.ts` (re-exported from `links.ts`): `wikilinks.ts` read it
+  from `links.ts` at module load across the notes → links → wikilinks cycle, a `ReferenceError` under bun and
+  `undefined` in a bundle (`NOT NULL constraint failed: links.relationship`) when `notes.ts` loaded first.
+  `core/src/module-load-order.test.ts` loads every core module first on its own.
+- `core/src/version.ts` reads `core/package.json`, which now carries the release's version (it read
+  `../../package.json`, outside core, so core installed alone didn't build). `core/src/standalone-core.test.ts`.
+
+### Fixed (T-797: what a cold HTTP-only agent tripped on; no schema change, still schema 35)
+- `PUT /api/types/:name` and MCP `update-tag` refuse a field-declaration key no field takes (`values`, `target`,
+  `multiple`, …) with `400 unknown_parameter` (`field: "fields.<f>.<key>"`, `did_you_mean`: `enum`, `target_types`,
+  `cardinality`); before, it was saved and ignored, so `strict` enforced nothing. A key already stored on the same
+  field with the same value still passes (`FIELD_SPEC_KEYS`, `findUnknownFieldSpecKey` in `core/src/tag-schemas.ts`).
+- type-write.ts: a key no field takes no longer counts as a constraint change, so a write key may swap a stray
+  `values` for `enum`; the admin refusal names the props that changed.
+- A key without write calling a type change on `/api/types/*` is told `required_scope: "vault:write"` (it was
+  `vault:admin`); `/api/tags/*` stays admin. The `/api` door's `insufficient_scope` 403s, the description 403 and the
+  type-write 403 carry a `hint`.
+- `GET /api` speaks REST: the vault section is built from the projection in REST's words (`restVaultBrief`), not MCP's
+  connect-time brief; `projection.query_hints` are REST recipes; new `shapes` (field spec, create, update, sort,
+  paging, `%2F`, `X-Parachute-Warnings`); `GET /api/storage/:dir/:file`, `GET /api/history/deleted` and `near[depth]`
+  are listed. `attachmentsInstructionBlock` never offers upload to a connection that can't write.
+- A path under `/api/records/` or `/api/types/` that matches no route because a name holds a `/` answers 404 with
+  `did_you_mean` (the `%2F` form, a sub-route such as `/versions` or `/effective` kept after it) and a `?path=` /
+  `?name=` hint.
+- `GET /api/records?sort=` other than `asc`/`desc` (any case) warns `invalid_value` with `did_you_mean` (`newest` →
+  `desc`, `newest_last` or `least_recent` → `asc`); it sorted oldest-first in silence.
+- `POST /api/records` refuses an `if_exists` other than error, ignore, update, replace with 400 (`did_you_mean`:
+  `skip` → `ignore`, `overwrite` → `replace`); the 409 `path_conflict` hint names `if_exists`. A matched
+  `ignore`/`update` still answers 201 with `existed: true` (the door contract `client-ids` pins it).
+- Restoring a deleted record brings back its types and plain tags: the delete version's `links` list keeps them as
+  one more entry (`via: "membership"`) that link readers, here and in older engines, pass over. A type deleted since
+  is left off, and so is a type whose rules today (its own or a parent's) the old fields break, or a skill the key may
+  not write: the record comes back with its other types and a `types_left_off` warning naming them. A record deleted
+  before this has none to give (`restored_without_types`).
+- `fields[status]=` (and `metadata[`, `filter[`, `where[`) on `GET /api/records` suggests `meta[status][eq]`; the
+  `truncated` warning says to pass an empty `?cursor=` for `{records, next_cursor}`. The 409 `conflict` hint says
+  `updatedAt`.
+
+### Added (T-797: HTTP self-discovery; no schema change, still schema 35)
+- `GET`/`HEAD /vault/<name>/api` (and `/api/`): the HTTP API brief, `text/markdown` by default, JSON on
+  `Accept: application/json` or `?format=json` (`Vary: Accept`). Needs read; scope-filtered like MCP's tool list.
+  Built in `core/src/rest/api-brief.ts` from the vault projection and `projectionToMarkdown`.
+- REST errors with an `error_type` gain `docs` (`withRestErrorDocs`, the same `REFUSAL_DOCS` map MCP uses), from the
+  docs context a door registers with `setRestDocs` (the box: `boxDocs()`). A restore's 428 `precondition_required` gains a
+  `hint`.
+- Unknown query parameters on `GET` records/notes/types/tags/vault/find-path answer with an `unknown_parameter`
+  warning in `X-Parachute-Warnings` (`did_you_mean`); unknown JSON body keys on record/note create and update,
+  attachments, restore, retry-transcription, type/tag PUT, merge, rename, migrate, conformance and `PATCH /api/vault`
+  are refused `400 unknown_parameter` (`core/src/rest/params.ts`). `X-Parachute-Warnings` is in
+  `Access-Control-Expose-Headers` on the vault and the hub door.
+
+### Fixed (T-292: tag-scope read leaks; no schema change, still schema 35)
+- `/vault/<name>/view/<idOrPath>` treats a valid credential without `vault:<name>:read` as anonymous (G1).
+- `order_by=link_count` under a tag scope or skills pin sorts by visible-only degree (`queryVisibleNotes`), matching
+  `include_link_count` (R4).
+- `GET /tags/<name>/effective` (and `/types/`) filters `indexed_fields` to in-scope declarers, as MCP `vault-info`
+  does (R6).
+- Single tag/type detail counts run the `private_tags` scrub before the skills scrub (REST `/tags/<name>`, `?tag=`,
+  MCP `list-tags { tag }`, `list-types { name }`) (R7).
+- The box's tag-change guard (`boxTagHolders`) also reads in-force door grants from the vault's `grants` table,
+  naming each by its grantee key (G6).
+
+### Changed (T-734: a bundle is a setup; `groups` on it; no schema change, still schema 35)
+- **`parachute/bundle` is now `parachute/setup`** ("A personal setup: bar layout, groups, start screen, and optional
+  theme."), the word the app uses for it. A vault a schema-34/35 engine wrote keeps working: on open,
+  `ensureBuiltinTypes` moves its `parachute/bundle` type row and every record typed with it to `parachute/setup`
+  (record contents, `updated_at` and write stamps untouched; no new schema stamp). A type row of that name of any
+  origin is folded in, so one left by a direct store write or an import is too. Fields a person indexed or added on
+  the old type move with it (merged into the new row's when both exist). A record held as `parachute/bundle`
+  (`was`) counts as a held setup, so whoever may write a setup may put it back.
+- **The old name still works at the doors:** a write or a query naming `parachute/bundle` (an app build from before
+  the rename) is translated to `parachute/setup`, with the `legacy_platform_name` warning, as `parachute-bundle` and
+  `parachute-app` are. A key or grant scoped to `parachute/bundle` reaches setups. An export made before the rename
+  imports as `parachute/setup`. Records come back typed `parachute/setup`, so an app that matches the type name on
+  records it reads needs the new name.
+- **Older blobs:** a pre-v34 record's blob may be `setup:`, `bundle:` or `app:` (a blob spec's `older` is now a list);
+  a held record's `why` names the blob key the record actually had.
+- **`groups` on a setup:** named sets of places (`{ name, glyph?, places?: [{ hub?, vault?, applet?, screen?, shipped? }] }`),
+  checked strictly at both doors like `bar`: an unknown key in a group or a place is refused.
+- **`parachute/settings` takes `setup`** (the setup in use) beside the older `bundle`, which stays accepted.
+- **The applet recipe** says setups (`Parachute/Setups/`) and shows how to put an applet on the person's bar and in a
+  group.
+
+### Added (T-668 Phase 2.3: the box's notification outbox; no schema change)
+- A hub JWT's `person` claim becomes `AuthResult.person` (core `write-stamp.ts` `parsePersonClaim`; a claim that isn't
+  the token's `sub` is a 401). REST and MCP standing carry it, so a person's token may write `parachute/notification`.
+- `push-outbox.ts`: `notification_outbox` made on first use inside the record's write (never by `initSchema`), drained
+  to the hub's `/internal/push/deliver` on each write and every 30 s, retried at 1 m / 5 m / 30 m / 2 h, dropped after
+  the fifth failure or 24 h past due; expired notifications purged hourly on a running server.
+- A read event carries its notice's `source` (with `group`), so the hub puts it on the notice's thread and the phone
+  clears that notification.
+
+### Added / Changed (T-709: writer names over MCP, `manage-types` says vault-wide, the host's own page first; no schema change)
+- **Who wrote, in words, over MCP:** `query-records` (and `query-notes`) names a record's writers beside their keys:
+  `createdViaName` / `lastUpdatedViaName` next to `createdVia` / `lastUpdatedVia`, and `via_name` next to a version's
+  `via`, when the key has a name in `key_names` (the name the person approved for that app, as `GET /api/writers`
+  shows it). Only the writers of the records and versions in the answer are named, after any tag scope narrowed it;
+  a tag-scoped key's versions carry no `via`, so no name. The stamps themselves are unchanged. Both doors get it from
+  the shared MCP surface (core `mcp-surface.ts`).
+- **`manage-types` says it is vault-wide:** its description now says a type and every change to it apply to all its
+  records, in every folder (a field study added a field to `task` for one folder and changed three records elsewhere).
+- **The host's own page first:** the account brief and the vault's connect brief now lead with building a screen in
+  the AI's own surface (an artifact, a canvas) when it has one, and a Parachute applet when the person asks for one,
+  wants it on their phone, or shares it beyond that AI. The choosing page (`build/page-or-applet`) already said so.
+
+### Added / Changed (T-701 C7: per-attachment & multi-failure `retry-transcription` parity + trigger `send: "attachment"` deprecation, no schema change)
+- **Per-attachment on-demand transcription (`POST /api/notes/:id/retry-transcription` & `POST /api/records/:id/retry-transcription`, B21):**
+  accepts an optional JSON body `{ attachment_id, diarize?, transcription?: { diarize? } }`. Queues a specific
+  audio/video attachment on the target note whether it previously failed, was never requested for transcription, or is
+  being re-requested; preserves stored `transcribe_diarize` unless overridden. Refuses missing/wrong-note
+  `attachment_id` (`404 not_found`), non-string/non-audio/derived `attachment_id` (`400 invalid_query`), an attachment
+  already queued (`409 transcription_pending`; a row only waiting out a transient failure's backoff is re-armed at
+  once instead), missing audio files (`404 audio_missing`), and
+  latched broken/unavailable engines (`409 engine_broken` / `missing_provider`). On plain notes without an in-body
+  transcription marker, the transcript lands on the attachment itself (plus derived `<audio>.transcript.json` segments
+  and `attachment.transcribed` event) without inventing a fake sidecar note or modifying the note body.
+- **Multi-attachment retry parity (B21):** without `attachment_id`, note-level retry re-queues **every** failed
+  transcribable attachment on the note (instead of stopping at the first), returning `attachment_ids` and `queued`
+  count alongside backward-compatible `attachment_id` / `attachment_path`. Failed rows whose audio is gone from disk
+  are left out and named in `skipped: [{attachment_id, reason: "audio_missing"}]` (404 `audio_missing` only when none
+  is left). `transcribe_stub` is now re-armed only when the note body still holds a pending, unavailable or incomplete
+  marker for a queued attachment, so a retry never writes a transcript into a body that no longer asks for one (before,
+  a memo whose marker was edited out got the transcript appended); it is re-armed before any row is queued, so a
+  double-conflict `409 conflict` can be retried. The sidecar auto-flow retry now also refuses `409
+  transcription_pending` for a row already queued. A non-empty body that isn't a JSON object is refused (`400`),
+  where the body used to be ignored. Both `/api/notes/:id/retry-transcription`
+  and `/api/records/:id/retry-transcription` share the exact same handler and behavior.
+- **Webhook trigger `send: "attachment"` deprecation warning (B20, D11):** `send: "attachment"` remains functional
+  until 1.0 for backward compatibility, and now logs a deprecation warning once per load (at boot for `config.yaml`
+  triggers, once per vault for stored triggers, and when such a trigger is created or updated) naming the trigger(s) and directing operators to `transcription.engine: http` plus the `attachment.transcribed`
+  trigger event (`send: "json"`).
+
+### Added (T-721 Phase 1, no schema change)
+- `core/src/applet-code-check.ts` `checkAppletCode({body, extension, files?})`: an applet's code checked as the app
+  runs it: compiled with sucrase 3.35.1 (the app's transforms), `require(...)`s read as the frame reads them, names taken
+  from `"parachute"` held to the kit's (`PARACHUTE_EXPORTS`, copied from the app at `APPLET_KIT_FROM`). Errors: syntax
+  (line and column), no default export, an import outside `PROVIDED_IMPORTS`/`./name`/`component:<id>`, an unknown
+  kit name, a missing or wrong-kind file of its own. Warnings: a top-level name shadowing an import, `:has(`,
+  `color-mix(`, `light-dark(` in CSS or strings, code past `MAX_CODE_CHARS` (200,000 characters). Pure; no `bun:`/`node:` import.
+- `core/src/applet-record.ts`: `appletWarning` adds the code's errors to `problems` and its warnings to the advice of
+  `applet_manifest`; `appletCodeFindings`, `checkAppletRecord` (the whole record: `{ok, errors, warnings, imports,
+  bytes}`). `appletProblems` (what app-links.ts offers) is unchanged.
+- `core/src/applet-check.ts`, MCP `check-applet` (read; tag-scope rule `seam`: an `{id}` and its files resolve
+  through the session's visibility), REST `core/src/rest/applets.ts` `handleAppletCheck`, wired in `src/routing.ts` as
+  `POST /api/applets/check` with the read-only POST carve-out.
+- REST `POST /api/notes` (single and batch) and `PATCH /api/notes/{id}` (update and `if_missing: "create"`) answer an
+  applet write with the `applet_manifest` warning, as MCP already did. Not for a record `if_exists: "ignore"` left as it
+  was.
+
+### Changed (T-721, no schema change)
+- `core/src/applet-code-check.ts`: a check refuses code past `MAX_COMPILE_CHARS` (400,000 characters) in one body or
+  file, or past `MAX_TOTAL_COMPILE_CHARS` (1,000,000) across an applet and its own files, before sucrase runs: an error
+  "too large to check", `ok: false` (HTML, never compiled, has no ceiling). `MCP check-applet` and
+  `POST /api/applets/check` share it; an applet write's `applet_manifest` warning gives it as advice, not as "won't run"; `appletSiblingFiles` stops loading files at the same limits. Code under the
+  ceiling is read in linear time: comments and strings are found by one scanner (`lexemes`) instead of regexes that
+  retried an unclosed quote from every later quote, import lines are read a statement at a time, `blankLiterals`
+  builds its output in parts, and templates nested past 64 deep end the scan instead of the stack. Before, a 1 MiB
+  body cost about 4.5 seconds of CPU, and 400,000 characters of some shapes 5 to 38 seconds, from any read key.
+
+### Changed (T-700 hardening, no schema change)
+- `src/transcription/capability.ts`, `GET /api/vault`: `transcription.state` is `ready`, `off` (`TRANSCRIPTION_ENGINE=off`)
+  or `unavailable` (an engine meant to run but missing, broken or unreachable). `enabled`, `provider`, `long_audio` and
+  `diarize` are as before.
+- `core/src/attachment/policy.ts` `sanitizeOriginalName`: an attachment's `original_name` keeps only its last path
+  segment, without control or text-direction characters, at most 255 characters. Used by `POST
+  /notes/:id/attachments` (an `original_name` that isn't a string is now `400 invalid_request`, `field:
+  "original_name"`; before it was left out), upload tickets and MCP `add-attachment`. `POST /storage/upload` answers the
+  file's cleaned `original_name` to pass on to the attach.
+
+### Fixed (T-700 round 4)
+- `core/src/portable-md.ts`: `parachute.links` values are read with any title up to the closing `]]` (an export
+  written before this restores a link whose record's first line holds `]`), and written with the title stripped of
+  `[`/`]` and collapsed to one line (R4-P0-03).
+- `core/src/notes.ts` `queryVisibleNotes`, `store.queryNotes(opts, visible?)`: a scoped list or query without a cursor
+  reads in batches until `limit` visible notes (after `offset` of them), in the query's order; REST `GET /notes` and
+  MCP query pass the caller's visibility. `order_by: "link_count"` breaks ties on `n.id` too.
+- `core/src/rest/tags.ts` `PUT /types/:name`, MCP `update-tag`: `fields` that isn't an object of objects is
+  `400 invalid_request`, `field: "fields"` (R4-P2-05/06).
+- `src/vault-store.ts`: the 503 bodies for a missing or damaged `vault.db` name the commands that give the restored
+  copy back the vault's name (`reclaimHint`, R4-P2-01). `docs/HTTP_API.md`: a link item's own fields are `metadata` on
+  `/api/notes`, `fields` on `/api/records` and the MCP record tools (R4-P2-02).
+
+### Fixed (T-700 round 3)
+- `core/src/rest/notes.ts` PATCH and MCP `update-note`: the note's `updated` event is held while the update and its
+  tag/type/link writes run (`store.holdUpdated(ids, fn)`, per note, no transaction held), then fired once with the note
+  read after commit (R3-P1-01/02). `src/subscriptions.ts` drops its macrotask wait and second read. The transcription
+  and embedding workers skip a vault whose `vault.db` is missing or damaged instead of stopping at it.
+- `core/src/rest/notes.ts`: `tags`/`types` (lists of strings, or `{add, remove}` of them on PATCH) and `metadata` (a
+  plain object) are checked on POST (each batch item) and PATCH: `400 invalid_request` with `field` (R3-P2-10..13).
+- `src/vault-store.ts`: `VaultDataUnreadableError` (`503 vault_data_unreadable`, `vault`, `file`, `hint`) for a
+  `vault.db` SQLite can't read (`SQLITE_NOTADB`/`SQLITE_CORRUPT`); boot skips it, the router answers it, and the mark
+  clears when the file changes (R3-P1-15).
+- `src/transcription-worker.ts`: a partial run on an in-body memo writes the words so far plus
+  `_Transcription incomplete: earlier words kept; retry to finish._`, remembered as `transcribe_partial_body`; success
+  and write-back replace the block whole. `src/transcript-segments.ts`: a write-back without `engine` records
+  `transcribe_engine: "external"`. Markers are defined once there (R3-P2-05/08).
+- `src/vault-name.ts`: `RESERVED_VAULT_NAMES` adds Cloud's reserved names (`notes` among them) (R3-P2-09).
+
+### Changed (T-700 K-8: one MCP tool list; tag scope deny by default)
+- `core/src/mcp-surface.ts` exports `OLD_TOOL_NAMES` (the nine short aliases and the five note-named tools),
+  `listedTools(surface, caller)` and `callableTool(surface, caller, name)`; the box's MCP door (`src/mcp-http.ts`) lists
+  and dispatches through them. Old names are unlisted, except `OLD_NAMES_PRISM_LISTS` (the seven Prism's allowlists
+  name, until Prism moves), and stay callable with their deprecation note and use count.
+- `core/src/mcp-scope.ts` holds the MCP tag-scope wrappers (moved from `src/mcp-tools.ts`, unchanged) and `TAG_SCOPE`,
+  every tool a tag-scoped key may reach and how it is narrowed. Deny by default: a tool with no entry is neither
+  listed nor callable for such a key, and its execute refuses with `tag_scope_violation`. Newly refused to a
+  tag-scoped key: `prune-schema`, `manage-types {action: "prune"}` and `{action: "promote"}`. Web-standard imports only
+  (`core/src/rest/boundary.test.ts` checks the file).
+- The account brief: "Each vault is a separate space with its own set of people" (was "A vault is a notebook…").
+
+### Added (T-701 C6: transcription enrichment seam — `transcription.diarize`, segments attachment + `?include=derived`, `attachment.transcribed` event & transcript write-back)
+- **Diarization hint on attach & upload-ticket routes + vault config:** `POST /api/notes/:id/attachments` (and
+  `/api/records/:id/attachments`), upload-ticket creation (`request-attachment-upload` / `attachment-url`), and inline
+  `add-attachment` accept optional `transcription?: { diarize?: boolean | "auto" }`, resolved against the per-vault
+  `transcription.diarize` setting (`vault.yaml` / `PATCH /api/vault`, default `false`). When diarization is requested
+  and the active engine supports it (`http` with `http_extensions: true`), the worker sends `diarize: true` and sets
+  `transcribe_diarize: "done"` once speakers come back. `PATCH /api/vault` with `config.transcription.diarize: null`
+  clears the vault setting. A per-upload `"auto"` diarizes when the engine can, whatever the vault says; `false` also
+  keeps the body free of speaker turns. When the engine cannot diarize (`local` or `http` with `http_extensions: false`), the
+  worker transcribes plainly and records `transcribe_diarize: "wanted"` so an after-the-fact enricher can pick it up.
+  `GET /api/vault` advertises `transcription.diarize` when enabled (omitted when disabled to preserve the disabled
+  golden shape), and `GET /.parachute/transcription` reports `diarize`.
+- **Derived segments attachment + `?include=derived` hiding:** when an engine or write-back produces timed `segments`,
+  they are stored as a real attachment on the same note at `<audio path>.transcript.json` (`mime_type:
+  "application/json"`, metadata `{ role: "transcript-segments", transcript_of: <audioAttachmentId> }`) containing
+  `{ version: 1, engine, model, text, duration, language, segments, speakers }`, with a compact
+  `transcript_segments: { path, count, speakers }` pointer on the audio attachment. Speaker-attributed segments format
+  the note body as one paragraph per speaker turn while raw words stay in `metadata.transcript`. Default attachment
+  listings (`GET /api/notes/:id/attachments`, `include_attachments=true` in REST/MCP) hide rows with a vault-made `role`
+  unless `?include=derived` is requested on REST; deletion, storage accounting, and portable export still include them,
+  and deleting an attachment deletes the derived rows made from it.
+- **`attachment.transcribed` event:** emitted whenever an attachment reaches terminal `done` or `failed` with
+  `{ vault, note_id, note_path, attachment_id, path, mime_type, status, transcribe_diarize, audio_seconds, source }`
+  (`source`: `worker`, `attach` or `writeback`; triggers skip `writeback` unless `when.metadata` names `event.source`; a trigger's `when.metadata` sees the
+  event's fields as `event.*` beside the note's own metadata), delivered
+  over BOTH live WebSocket subscriptions (scope- and filter-checked against the owning note) AND box webhook triggers
+  (`events: ["attachment.transcribed"]` alongside `created` and `updated`; JSON only, so `send` must be `json`).
+- **Transcript write-back route:** `PUT /api/notes/:id/attachments/:attachmentId/transcript` (and
+  `/api/records/:id/attachments/:attachmentId/transcript`, `vault:write`, respecting tag-scope and skill-standing
+  checks) accepts the `http` transcription response shape, creates/replaces `<audio path>.transcript.json` without
+  leaving duplicate rows, updates `transcript_segments`, `metadata.transcript`, and the note/transcript-note body,
+  clears `transcribe_diarize: "wanted"` to `"done"` when speakers are provided, and emits `attachment.transcribed`.
+  It replaces the earlier transcript (or speaker turns) in the body and never appends a second copy; without
+  `segments` it removes the earlier segments attachment; it answers `409 transcription_pending` while the box's own
+  run is pending. `transcribe_diarize` is `"done"` only when speakers actually came back. It takes only audio/video
+  (or a row already in the transcription flow), needs non-empty `text` or `segments`, and leaves a sibling transcript
+  note outside a tag-scoped token's scope alone.
+
+### Added (T-701 C5: server windowing for `local`, path-based provider input, `transcribe_progress` and `long_audio`)
+- **The worker hands the provider the stored file's path, not its bytes** (`TranscribeInput.audioPath`; `audio` is
+  now optional). `local` gives the path straight to `ffmpeg`; `http` streams it with `Bun.file`. A multi-hour
+  recording is no longer read into memory. A hosted provider built on core's `TranscribeInput` must now handle
+  `audio` being absent (type change only; the hosted door never gets `audioPath`).
+- **`local` transcribes a long recording in windows.** It transcodes once to 16 kHz mono WAV, reads the length from
+  the WAV header, and past 10 minutes cuts windows at the longest silence in each window's last 30 s (`ffmpeg
+  silencedetect`; the exact 10-minute mark when there is none). Windows run one at a time. Each gets the configured
+  timeout (600 s) or twice its length, whichever is longer. A failing window is retried alone, up to 3 times. After
+  each window the attachment carries `transcribe_progress: { done, of }`, removed when the job ends.
+- **A long recording that fails part-way keeps its words.** If a window still fails (or anything else breaks after
+  some windows finished), the job ends `failed` with `transcribe_partial: true`, the words so far in `transcript`
+  and, for an upload, in the transcript note's body. An in-body memo gets the usual failure marker, so a retry can't
+  duplicate the words. Until a retry succeeds, a failure leaves the transcript note's body as it is (cleaned or
+  edited), and a partial that covers less audio than the saved one (`transcribe_partial_seconds`) keeps the earlier run's
+  words. A first window that fails is a retriable
+  error, so the worker's backoff still applies.
+- **`long_audio` says the box takes a long recording whole:** `GET /api/vault` `transcription.long_audio` is `true`
+  with a ready `local` or `http` engine (absent when transcription is disabled, so the disabled shape is unchanged),
+  and the transcription snapshot's `long_audio` is `false` when `off`, unavailable or `engine_broken`. One function
+  (`engineSupportsLongAudio`) decides both. Pinned by `contracts/suites/embedded/transcription-status.test.ts`.
+
+### Changed (T-701 C4: one attachment metadata shape, optional cleanup, honest status and retry)
+- **Every finished transcription writes the same attachment metadata:** `transcript` (always the raw words),
+  `transcribe_cleaned`, `transcribe_audio_seconds` (`null` unless the engine reports a length),
+  `transcribe_duration_ms`, `transcribe_engine` (`local` / `http`), `transcribe_model` (`null` when unknown), and on
+  a failure `transcribe_error_code` (now always set: the engine's code, `http_<status>`, `audio_missing` or
+  `transcription_error`).
+- **Optional transcript cleanup, off by default:** `transcription.cleanup.url` (`TRANSCRIPTION_CLEANUP_URL`, any
+  OpenAI-compatible chat-completions server), `transcription.cleanup.model`, and the `TRANSCRIPTION_CLEANUP_TOKEN`
+  secret. Cleanup may fix punctuation and casing and drop hesitations (`uh`, `erm`, `hmm`; `um` only where
+  punctuation follows it, since German `um` is a word; none next to a number or inside `uh-huh`). A word-by-word
+  guard (`core/src/transcription/faithfulness.ts`, no Node or Bun, so Cloud can import it) refuses any added,
+  dropped, changed or reordered word, a changed number, sign, currency or `%`, an apostrophe that makes a different
+  word (`were` → `we're`), and markdown the raw text didn't have. Refused or failed cleanup keeps the raw words in the
+  note and sets `transcribe_cleaned: false`.
+- **`GET /health` carries the running server's transcription state** (`status`, `ready`, `active`, `provider`,
+  `error_code`, `fix_command`; an admin also gets `reason`). `parachute-vault transcription status` reads it, so a
+  box that latched `engine_broken` no longer prints "ready" from the files on disk. It finds the box through
+  `run/ready.json` (while its process lives) or `services.json`, and sends `VAULT_AUTH_TOKEN` only to loopback. With
+  no server running it checks the files as before.
+- **`POST /notes/:id/retry-transcription` no longer answers `202 queued` when nothing can run it.** A latched
+  `engine_broken` engine whose files changed since is probed again first; if that passes, the engine is back and the
+  retry queues. Otherwise the answer is `409 engine_broken` or `409 missing_provider` (engine off or not installed),
+  with a `fix_command`.
+
+### Fixed (T-700 P0-1, P1-5: data safety)
+- **A registered vault whose `vault.db` is gone is never made again empty.** `getVaultStore` throws
+  `VaultDataMissingError` unless this process is making the vault (it wrote the first `vault.yaml`); every door answers
+  503 `{ error_type: "vault_data_missing", message, vault, missing }`. The server starts without it (logged), and leaves
+  it out of the migrations, triggers and mirror. `beingMadeResponse` is now `vaultUnavailableResponse` (both 503s).
+- **`import` checks the export's format first** (`readExportFormat`, shared with core's restore) and prints an error in
+  words, never a stack.
+
+### Changed (T-701 C3: the `http` engine and one transcription vocabulary)
+- **Engines are `local`, `http` and `off`.** `scribe-http` is now `http`: any OpenAI-compatible
+  `/v1/audio/transcriptions` server. It asks for `verbose_json` and keeps `duration`, `language`, `segments` (with
+  `speaker`) and `speakers`; a plain `{ text }` answer still works. `diarize` and `context` are sent only while
+  `transcription.http_extensions` is true (the default); set it false for a strict third-party API. The request
+  timeout is `max(120 s, 2 × the recording's length)`, capped at 60 min. A `TRANSCRIPTION_MODEL` that is a local
+  whisper.cpp id is not sent to an http server (it warns once); for Groq set `whisper-large-v3`.
+- **New keys** in `parachute.yaml` or the env: `transcription.engine` (`TRANSCRIPTION_ENGINE`), `transcription.model`,
+  `transcription.url` (`TRANSCRIPTION_URL`), `transcription.http_extensions`, and the `TRANSCRIPTION_TOKEN` secret in
+  `.env`. The old `TRANSCRIPTION_PROVIDER` (`whisper-cpp`, `scribe-http`), `SCRIBE_URL` and `SCRIBE_AUTH_TOKEN` are
+  still read for one release.
+- **Wire values change:** `provider` on the capability flag and the transcription settings (and
+  `available_providers`) now reads `local` / `http` / `off`, not `whisper-cpp` / `scribe-http`. Writes still accept
+  the old names.
+- **A scribe box is migrated once** at `parachute serve`: its `services.json` row becomes `TRANSCRIPTION_ENGINE=http`,
+  `TRANSCRIPTION_URL` and `TRANSCRIPTION_TOKEN` in `vault/.env`, unless an engine is already chosen. `parachute
+  uninstall scribe` takes them back out.
+- **`transcription.engine: off`** no longer writes a failed transcript note for every audio upload.
+
+### Removed (T-701 C3)
+- `SCRIBE_TOKEN` is no longer read (its warning promised this). The vault no longer mints a scribe bearer at boot.
+- The hub's scribe leftovers: the boot-time scribe auth self-heal, the scribe tile, `--transcribe-key`, and scribe
+  help and scope text.
+
+### Fixed (T-700 K-2: the JSON body cap holds without a Content-Length)
+- **A JSON body over 10 MiB is refused while it streams in.** A body with no `Content-Length` (chunked) or a
+  `Content-Length` smaller than the body used to be read and parsed whole before its size was checked. The vault now
+  counts bytes as they arrive and stops reading at the cap: `413 payload_too_large`, as before. `got` is the bytes read
+  when it stopped, not the body's full size. The `Content-Length` check up front is unchanged.
+
+### Removed (T-701 C2: dead transcription providers)
+- **`transcribe-cpp`, `parakeet-mlx` and `onnx-asr` are gone**, with their installers (the RAM-tier table, the Python
+  venv install, the transcribe-cli source build) and the `TRANSCRIBE_CPP_*`, `PARAKEET_MLX_*` and `ONNX_ASR_*` env
+  vars. transcribe.cpp never shipped a CLI, and nothing routed to the Python ones by default. Providers are now
+  `whisper-cpp` (local, the default) and `scribe-http` (legacy remote). Naming a removed one fails plainly and lists those two: `transcription install --provider <name>` exits 1, `PUT` transcription
+  settings returns 400 `provider removed`, and `TRANSCRIPTION_PROVIDER=<name>` warns once and falls back to the
+  default. **A box that opted into `parakeet-mlx` or `onnx-asr` stops transcribing until it runs `parachute-vault
+  transcription install`** (whisper-cpp) and drops the old `TRANSCRIPTION_PROVIDER` line; the old venv under
+  `~/.parachute/transcription/venv/` can then be deleted.
+
+### Changed (T-700 F5, F10, F11: lossless import, fast unwritten links, bounded lists; no schema change)
+- **Import keeps shell and held records** (F5). A merge import (the default) skipped every shell record (settings,
+  applet settings, pointers, receipts) and every held record, even into an empty vault, with no word in the CLI. Into
+  an empty vault it now imports them all. Into a vault with records it imports held records and the shell records the
+  vault has none of; one the vault has its own of (the same id, a second singleton, a taken path or unique value) is
+  kept as the vault's and listed in `skipped_builtins` with `kind` (new field) and `reason`, in a dry run too. A
+  clash with another record of the same import is not the vault's own: a shell record at a path another record of
+  the export took (read earlier) is left out and listed (dry run too), in any mode, rather than aborting the import. A merge leaves out a
+  held copy of a shell record the vault holds live under the same id, and lists it; a shell record replaces the
+  vault's held copy of it. Otherwise a held record is never left out:
+  at a taken path it lands at `<path> (held <its id>)` (no path if that is taken too) and `held_records` says so. `includeShell` (CLI
+  `--include-shell`) imports them over the vault's own (by id), as before; one at a path a different record holds is
+  left out and listed, where the import used to stop. The CLI summary and the mirror import's warnings
+  now list every skipped built-in and every held record.
+- **Format 1/2 imports promote legacy skills** (F5). A record of the old `skill` type, or of a type under it, becomes
+  `parachute/skill` (the subtype keeps its name, without `skill` as a parent), and a path-only
+  `Parachute/Settings/<Name>` record becomes `parachute/applet-settings`, as migrateToV34 does in place.
+- **Wikilinks to pages not written yet no longer read every note** (F10). The basename step and the H1-title fallback
+  ask `notes_fts` for the target's words and check the candidates exactly; a target with no letter or digit still
+  reads every note. Same answers (checked against the all-notes lookup); ~20 ms → under 1 ms per save at 5,000 notes.
+- **List `limit` at most 1000** (F11). REST `GET /notes` (structured, `search`, `semantic`) and MCP `query-notes`
+  cut a larger `limit` to 1000 with a `limit_clamped` warning (`requested`, `limit`; kept for tag-scoped MCP
+  sessions). A structured list paged by `offset` (no cursor) refuses a `limit` over 1000, `400 invalid_query` /
+  MCP `invalid_query` on `limit` (wire change: a cut page would make offset paging skip notes); search, semantic and
+  aggregate ignore offset and cut. A scoped aggregate still counts every match.
+- **`snapshot=none` on `/api/subscribe`** (F11). No snapshot: one `{type:"snapshot", mode:"none", notes:[], done:true}`
+  frame, then live `upsert`/`remove`. Omitted or `snapshot=full` unchanged; any other value is `400 invalid_query`.
+  See HTTP_API.md "Live subscribe".
+
+### Changed (T-655 Phase 2: schema 35, one links table)
+- **Schema 35: every link is one row, whatever became of it.** `links`, `unresolved_wikilinks` and
+  `ambiguous_wikilinks` are one `links` table keyed by (source, via, relationship, words), with a `state`
+  (`bound`, `missing`, `ambiguous`, `orphaned`, `external`). A link no longer loses its metadata, its words or its
+  writer when its target appears, collides or goes. The v34 → v35 migration is lossless (checked on a real schema 34
+  vault) and runs on first open; a 0.9 program before this one refuses a vault at 35.
+- **A deleted record's links wait for it.** Links into a deleted record become `orphaned` and heal when it is
+  restored, or when another record matches their words. Its own links ride on its delete version and come back with
+  a restore.
+- **`include_links` is grouped.** `true` on one record answers `{out, in}` groups of
+  `{relationship, via, count, items}` (5 items, counts to 100, 12 groups each way); on a list page, 5 links each way.
+  An object `{direction, relationship?, via?, limit?, offset?, context?}` reads one page; `limit: 0` gives counts.
+  The flat list of hydrated links (a record with a million backlinks returned a million) is gone. Replies are in the
+  reader's view: hidden far ends and types are left out.
+- **Links out of the vault.** `[label](https://…)` and `<https://…>` in a body, a URI in an undeclared field, and
+  `links.add {href, label?}` are kept as external links: never broken, never healed, never flagged by doctor.
+  `GET /api/notes?href=<uri>` (and `query-notes {href}`) finds the records linking out to one.
+- **Link writes.** `links.remove` removes a link wherever it lives (body, field or direct); `links.point
+  [{words, target}]` says which record a `[[words]]` link means; a `links.add` that names a reference field is
+  refused (`link_is_field`) with the call that writes the field. A tag-scoped key's links heal only onto records its
+  view can see, across restarts.
+- **Merging relationship names.** `manage-types {action: "merge", kind: "relationship", reverse?}` and
+  `POST /api/tags/merge {kind: "relationship"}` (admin, unscoped).
+- **doctor.** `frozen_links`: a narrow key's waiting links whose view can no longer be placed. `near_names` covers
+  relationship names, with the merge as its remedy.
+- **Portable Markdown Format 4** is the export default: a record's direct links are a `parachute.links` map
+  (relationship → `"[[file|Title]]"` or `{link, metadata?, scope?}` or `{href, label?, metadata?}`), and the export
+  carries the vault's id; a link's `scope` is kept only on import into the same vault. Formats 1-3 are still written
+  with `--format` and read forever.
+
+### Fixed (T-700 B2: an open live socket stops when its token stops; no schema change)
+- **A live socket outlived its token.** `/api/subscribe` checked the token once, at the first `auth` message, and
+  then streamed every write for as long as the socket stayed open: past the token's `exp`, and after the hub revoked
+  it (a key revoked, a member removed, a password reset), while REST with the same token answered 401. The socket now
+  keeps the token and its `exp`. No frame goes out past `exp` (checked before each event and on each client frame);
+  every 10 s (`WS_REVALIDATE_MS`) each socket's token goes through the full auth seam again, so a revoked jti closes
+  it once the vault's revocation list (cached up to 60 s) has it, about 70 s at most. Both close `4401`; a token that
+  no longer reads the vault or has a different tag scope or skills pin closes `4403`. A re-auth with a fresh token
+  replaces the held one, so a client that refreshes before `exp` keeps its socket. A re-auth that no longer holds
+  read on the vault now closes `4403` (it was kept). `AuthResult.expires_at` carries a hub JWT's `exp` in ms.
+
+### Fixed (T-684 Phase 0: attachments; no schema change)
+- **A tag-scoped key could read a hidden note's file.** It attached the file's storage path to a note it could see,
+  and `GET /api/storage/<path>` then served the bytes, since one owning note was visible. A scoped (or skills-pinned)
+  key may now attach only a file it could already read (on a record it sees) or a fresh upload (the upload path shape,
+  at most an hour old, on disk); anything else answers `404 not_found`. A webhook's answer may attach only a file its
+  note has or one just written. Unscoped keys attach as before.
+- **Deleting a note left its files on disk forever.** A permanent delete (REST `DELETE`, `erase_history`, MCP
+  `delete-record`/`delete-note`, a notification's purge) removes each attachment file no other row references, after
+  the delete commits (the store's new `releaseAttachmentFile` seam; the bun door unlinks under the assets folder).
+  Audio retention removes a file only when no other row references it; the retained row is marked
+  `metadata.file_released`, so the file goes with the last other row. Files no row ever owned are left alone; a
+  replace import keeps the files it restores rows for and releases the rest once it is done. REST attach stores the
+  path in one spelling (`/a/./b.png` as `a/b.png`), so one file is never two paths. A webhook's refused paths are
+  counted on the note as `<trigger>_attachments_refused`.
+- **The assets path check took a sibling folder as inside** (`assets-evil` beside `assets`). Every path into the
+  assets folder now goes through one check that needs the separator.
+
+### Changed (T-684 Phase 0)
+- REST attach records `original_name` (or `name`), `size` (the file's own when on disk), `width`, `height` and
+  `duration_ms` on the attachment's metadata.
+- `request-attachment-upload` / `attachment-url {action: "upload"}`: `size_bytes` is optional. Left out, the upload is
+  held to the 100 MiB cap and the row records the size that arrived.
+- `read-attachment` on transcribed audio or video returns the transcript as `content`, windowed with
+  `content_offset`/`content_length` like a text file; pending or failed answers `content: null` with the status.
+- `attachments(path)` is indexed (`idx_attachments_path`, an un-numbered step like the path index: no version bump).
+
+### Changed (T-678: MCP seams from 48 cold-agent runs; no schema change)
+- **Link facts in the schema.** `create-record`'s link items list `fields` (a link's own facts) and say how to name a
+  relationship; `update-record`'s `links` says `{add: [{target, relationship, fields?}]}`. The record door takes
+  `fields` (what its replies call them) or `metadata`, not both; the note door keeps `metadata`.
+- **Words that say what to do.** `doctor` remedies that need an admin key say so (`declared_reference_gap` only when
+  some values name no record; its call uses `name` and `target_types`); `history_storage` is "Operator only".
+  `insufficient_scope` from `manage-types` reads "needs an admin key (scope 'vault:<v>:admin')". The precondition
+  refusal says a lone append/prepend goes without. `tag_field_conflict` names the other type, the vault-wide rule and
+  the call; write warnings say `(type 'x')` and `target_types`.
+- **`manage-types`:** `kind` beside merge, rename or delete is taken and ignored; `tag` (name's old word) is still taken
+  but no longer listed; the description states kebab-case names and the field-name rule.
+- **Queries:** `QUERY_HINTS` use `type`, say operators work on any field and that `exists: false` finds missing ones;
+  `include_links` points at `near` and `path_between`. The `search` parameter no longer repeats the description's line.
+- **Brief:** Shape says `[[Folder/Name]]` in the body is the link; the indexed-fields line reads "Indexed fields (fastest
+  filters)". A last fit stage cuts Pages and applets to its pointer on the largest vaults (worst case 3,042 of 3,200).
+
+### Fixed (T-678)
+- **A write key couldn't convert a field to a reference with `target_types`.** `fixedFieldProps` dropped only
+  `target_tags`, so `target_types` read as a changed constraint and every such change was admin-only; the lossy check
+  also read only `target_tags`. Both names count now.
+
+### Added (T-668 Phase 1.4: `parachute/notification`)
+- **Built-in type `parachute/notification`** (open class, builder audience, no schema bump: `ensureBuiltinTypes` adds
+  its row on open). Fields: `title` (required, ≤80), `target` (reference), `priority` (`low`/`normal`/`high`, default
+  `normal`), `group` (≤64), `deliver_at` (≤366 days ahead), `expires_at` (after delivery, ≤90 days after it; default
+  30), `read_at`, and `for` (engine-written). Undeclared fields are refused, and `PUT /api/types` adds none.
+- **Standing `person`.** `BuiltinWriteStanding.person` / `AuthResult.person`: a create without one is
+  `403 notification_person_required`; `for`, `id`, `created_at` from a caller are `422 notification_field_forbidden`.
+  The engine places it at `Notifications/<for>/<source>/<name>` (`<source>` is the write's `via`). `if_exists:
+  "ignore"` matches only the same person's notification there; `"update"`/`"replace"` are `422 notification_if_exists`.
+- **Sealed.** The type can't be added or removed after create; body, path, tags, types, links and fields other than
+  `read_at` are `422 notification_sealed`; only the person it is for, with an unscoped sign-in, sets `read_at`
+  (`403 notification_read_forbidden`). Deleting: that person, the vault's owner/admin, or the key that wrote it
+  (`403 notification_delete_forbidden`).
+- **Upkeep.** `store.purgeExpiredNotifications()` deletes expired ones (on vault open and before each new one) and
+  prunes notification history 30 days after deletion; never embedded (`embeddableClause`, the embedding hook).
+- **Outbox seam.** `store.onNotification` is called inside the write transaction: `notice` on create, `read` when
+  `read_at` is first set; a throw rolls the write back; imports, restores and seed packs never call it.
+- **Limits** (`429 notification_budget` / `notification_inbox_full`): 200/day per (person, source), 400/day per person,
+  500 live per person (oldest read evicted, never unread), 200 unread per (person, source).
+
+### Fixed
+- **`PUT /api/types/<parachute…>` answered 500** for a reserved name that is no built-in (`parachute/nope`,
+  `parachute-…`); it is `422 reserved_namespace` (or `old_platform_name`), as on a record write.
+
+### Fixed (T-655 Phase 0: links)
+- **A link's metadata is kept on create.** `links[].metadata` on `create-note`/`create-record` and `POST /api/notes`
+  was dropped; it is saved now, as on update. A `metadata` that isn't an object is refused before the write. A link
+  whose target doesn't exist yet still loses its metadata when it resolves later (the queue has no column for it;
+  schema 35).
+- **Adding a link that exists updates its metadata.** It was ignored. The new metadata merges in one level deep;
+  `null` removes a key; an omitted or empty `metadata` leaves the link as it was.
+- **`wikilink` is kept for body links.** A structured link (`links`, `links.add`) named `wikilink`, in any case, is
+  refused (MCP `invalid_query`, REST `422 invalid_link`); `[[...]]` in the body still makes them, and `links.remove`
+  still takes one out.
+- **A tag-limited find-path walks around hidden notes.** `find-path`, `query-notes {path_between}` and
+  `GET /api/find-path` searched the whole graph and then refused a path with a hidden hop, so a hidden short-cut
+  turned a visible longer path into `null` and showed that the short-cut existed. The search now never steps onto a
+  note the caller can't see (core `findPath`'s `isTraversable`, the wall `near[]` already used).
+- **A link's relationship hint** no longer says "any word"; it asks to reuse the vault's own names, in kebab-case.
+- **Transcripts link with `transcript-of`** (was `transcript_of`). The `transcript_of` field is unchanged. Existing
+  `transcript_of` links stay as they are.
+- **A restore resolves links with the restoring key's scope**, as other writes do: a restored reference value naming
+  a record the key can't see is not linked. Restore syncs reference fields as an update does (a value it changes
+  gets its link; a field it removes loses its link); links whose value didn't change are left as they are.
+
+### Changed (T-573, T-624, after the 0.9.1-pre.1 tag; no schema change)
+- **doctor finishes on a large vault (T-624).** It timed out on a 14,500-record, 750 MB vault: each indexed field
+  scanned every record, a tag-scoped run looked up each note's tags with its own query, and the compact-state check ran
+  200 queries. The per-note checks now share one pass over `notes`, scope loads in batched `note_tags` queries, and the
+  compact-state sample is one query. On a synthetic 15,000-record, 750 MB vault an unscoped run takes 0.6 s (was 4.0 s)
+  and a scoped run 0.2 s (was 3.6 s). Findings are unchanged, except that a scoped run's `dead_tag_metadata_reference`
+  may quote a different live tag as its example.
+- **`vault-info` only reads; an admin sets the description with `update-vault` (T-573).** ChatGPT's directory review
+  flagged `vault-info` (marked not destructive, yet it set the description every AI connection is handed). No tool now
+  both reads and writes. `vault-info` takes no `description` and is read-only at every level; a call that passes one
+  is refused (`invalid_query`) and pointed at `update-vault`. `update-vault {description: string | null}` (title
+  "Update vault"; destructive, idempotent) is listed and callable only for an admin connection with no tag scope.
+  Write may no longer set a missing description, on MCP or on REST `PATCH /api/vault` (`writeMaySetVaultDescription`
+  is gone). A starter description an earlier release stored, which says to use `vault-info { description }`, is served
+  in today's wording. `parachute-vault create --description <text>` sets one at creation, and the account door's
+  `create-vault` takes an optional `description` (it refuses, 409, if the installed vault module drops it).
+- **Every MCP tool has a title, and the record tools link their docs (T-573).** Claude's connector directory asked for
+  both. `tools/list` sends a plain name for each tool twice: `annotations.title` and the top-level `title` (MCP
+  2025-06-18), e.g. "Query records", "Vault info", "Query notes (deprecated)"; an applet's `open-<id>` tool uses the
+  applet's name. The titles live in the one table, `core/src/mcp-annotations.ts` (`TOOL_TITLES`), so every door sends
+  the same ones. `query-records`, `create-record`, `update-record` and their aliases `query-notes`, `create-note`,
+  `update-note` end with `Docs: https://parachute.computer/docs/build/reference/mcp/`. The 4,000-token budget counts
+  what the model reads, so it leaves the title out as it leaves the annotations out; to make room for the links, a few
+  parameter descriptions of `query-notes`/`query-records` and `create-note`/`create-record` are shorter.
+
+## [0.8.0 to 0.9.1-pre.1]
+
+Not rolled per release: the block below is what had accumulated in `Unreleased` by the 0.9.1-pre.1 tag. The root
+`CHANGELOG.md` says which release carried what.
+
 ### Security
 - **One tag-change guard for every door (T-576).** `core/src/tag-change-guard.ts` exports `tagChangeGuard(store,
   change, holders, caller)`: the rename/merge/delete/re-parent fence of scope gap 6, with the holders (tag-limited keys
@@ -191,11 +742,9 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   make, nothing that binds the person's records: `required`, `strict`, a `default` or a new index only where every
   record of the type is the caller's; never `published` or a `_` name), add values to a field's `enum` (every old value kept), give a type a
   description it lacks, and make a plain tag some record carries into a type (`kind: "type"`, no fields in that call).
-  It may set the vault's description (MCP `vault-info {description}`, REST `PATCH /api/vault`) while the vault has
-  none or only its starter text. Removing or changing a field, changing its kind, dropping an `enum` value, replacing
+  It could also set a missing vault description, until T-573 (above) made the description admin-only. Removing or changing a field, changing its kind, dropping an `enum` value, replacing
   a description, parents, relationships, rename, merge, delete, prune and migrate stay admin; a refused kind change says
-  how to correct one. `PUT /api/tags/:name` stays admin. `vault-info` is no longer read-only for a writer in its MCP
-  annotations (a tag-scoped key's still is). Contract: `docs/contracts/write-defines-types.md`; pinned by
+  how to correct one. `PUT /api/tags/:name` stays admin. Contract: `docs/contracts/write-defines-types.md`; pinned by
   `contracts/suites/door/grow.test.ts` on both doors.
 - **The brief's Shape block says a new type's first record sets each field's kind, and that `manage-types` adds a
   field or a status value (T-476).** Paid for in the 800-token budget by the coordinates block no longer repeating the

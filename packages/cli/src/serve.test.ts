@@ -18,7 +18,7 @@ afterEach(() => {
 function part(file: Record<string, string>, opts: { fail?: boolean } = {}) {
   const seen: Record<string, string | undefined>[] = [];
   const values: HubValues[] = [];
-  const running: RunningVault = { port: 1, hostname: "127.0.0.1", startedAt: "", stop: async () => {} };
+  const running: RunningVault = { port: 1, hostname: "127.0.0.1", startedAt: "", revokeTokens: () => 0, stop: async () => {} };
   const p = new VaultPart({
     startVault: async (_: StartVaultOptions) => {
       seen.push(Object.fromEntries(KEYS.map((k) => [k, process.env[k]])));

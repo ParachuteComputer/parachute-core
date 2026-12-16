@@ -31,7 +31,7 @@ export const SERVER_PATH_FILE = join(VAULT_HOME, "server-path");
  *
  * The generated script:
  *   1. Sources the user's login shell profiles to pick up PATH (needed
- *      when the daemon shells out to tools like ffmpeg, parakeet-mlx).
+ *      when the daemon shells out to tools like ffmpeg or whisper.cpp CLIs).
  *   2. Sources ~/.parachute/vault/.env.
  *   3. Resolves the server path: env override first, then pointer file.
  *   4. Fails loudly with an actionable message if the path is missing or
@@ -55,7 +55,7 @@ export function generateWrapper(opts: {
 
 set -u
 
-# Source user shell profile for PATH (needed for parakeet-mlx, ffmpeg, etc.)
+# Source user shell profile for PATH (needed for ffmpeg, whisper.cpp CLIs, etc.)
 # Temporarily disable -u around these: user rc files routinely reference
 # unbound variables (zsh plugin frameworks, conditional setups), and a bare
 # \`set -u\` source would crash the wrapper with exit 1 and leave vault.err

@@ -5,21 +5,23 @@
  * tools operate on that vault and vault-info picks up its config directly.
  */
 
+import { SCHEMA_VERSION } from "../core/src/schema.ts";
+import { isShellClaimRequired } from "./hub-jwt.ts";
 import { resolveAppOrigin } from "./app-address.ts";
 import { appCoordinates, type AppAddress } from "../core/src/app-links.ts";
-import { generateMcpTools, resolveNote } from "../core/src/mcp.ts";
+import { generateMcpTools } from "../core/src/mcp.ts";
 import { mayWriteSkills } from "../core/src/skills.ts";
-import { MEMBER_HINT, writeMaySetVaultDescription, VAULT_DESCRIPTION_MEMBER, VAULT_DESCRIPTION_WRITE_MAY } from "../core/src/type-write.ts";
+import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
+import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../core/src/type-write.ts";
 import { docsOrigin, latestRelease, newerRelease, type DocsContext } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
-import { projectHistoryProvenance } from "../core/src/history-visibility.js";
 import type { McpToolDef, GenerateMcpToolsOpts } from "../core/src/mcp.ts";
-import { mergeTypesIntoTags } from "../core/src/tag-kind.ts";
 import { recordWords } from "../core/src/mcp-records.ts";
-import { shapeRecordSurface } from "../core/src/mcp-surface.ts";
+import { shapeRecordSurface, vaultInfoDescriptionRefusal } from "../core/src/mcp-surface.ts";
+import { applyTagScopeWrappers, filterProjectionByScope, wrapReadTool } from "../core/src/mcp-scope.ts";
 import { countName } from "./name-usage.ts";
-import { getNote, getNoteTags, getVaultMap, getVaultStats } from "../core/src/notes.ts";
-import { narrowLinkWarningsForVisibility } from "../core/src/wikilinks.ts";
+import { getNoteTags } from "../core/src/notes.ts";
+import { linkScopeName } from "./link-scope.ts";
 import type { Note } from "../core/src/types.ts";
 import {
   buildVaultProjection,
@@ -36,27 +38,14 @@ import type { AuthResult } from "./auth.ts";
 import { refineMcpVia } from "./auth.ts";
 import { KEY_NAME_RE, ON_BEHALF_PARAM, resolveBy } from "../core/src/write-stamp.ts";
 import {
+  buildNoteVisibility,
   expandTokenTagScope,
-  scrubTagCountsForPrivateTags,
-  scopedCountFilter,
-  doctorNoteTagsPredicate,
-  filterHydratedLinksByTagScope,
-  noteWithinTagScope,
+  scopedCountFilterWithSkillsPin,
+  noteVisibleWithSkillsPin,
   tagScopeVisibility,
-  scopeQueryTagParam,
-  scrubIndexedFieldConflictError,
-  scrubNoteTagsByScope,
-  scrubParentCycleError,
-  scrubReferencingTagsByScope,
-  scrubTagFieldViolationsByScope,
-  scrubValidationStatusByScope,
-  tagsWithinScope,
-  projectTagUpdate,
   tagVisibleInScope,
+  boxPrivateTagsHost,
 } from "./tag-scope.ts";
-import { TagFieldConflictError, ParentCycleError } from "../core/src/tag-schemas.ts";
-import { IndexedFieldError } from "../core/src/indexed-fields.ts";
-import { runDoctorScan } from "../core/src/doctor.ts";
 import {
   findTokensReferencingTag,
   recordMcpMintLedger,
@@ -71,34 +60,6 @@ import { statSync } from "node:fs";
 import { getBaseUrl } from "./oauth-discovery.ts";
 import { getSharedAttachmentTicketProvider, storeTicketUpload } from "./attachment-tickets.ts";
 import { createFsAttachmentBytesProvider } from "./attachment-bytes.ts";
-
-/**
- * Filter a vault projection to entries an in-scope tag contributes to.
- *
- * Mirrors the JSON `vault-info` wrapper exactly so the connect-time
- * markdown brief and the JSON tool surface identical scope shapes:
- *
- *   - `tags` array → drop entries whose name isn't in `allowed`.
- *   - `indexed_fields` array → for each entry, intersect `tags` (the
- *     declarer list) with `allowed`. Drop the entry entirely when no
- *     declarer survives.
- *
- * Aggregate stats and the static `query_hints` catalog pass through
- * unchanged — counts are aggregate (already pre-#271 behavior) and hints
- * are pure documentation.
- */
-function filterProjectionByScope(
-  projection: VaultProjection,
-  allowed: Set<string>,
-): VaultProjection {
-  return {
-    ...projection,
-    tags: projection.tags.filter((t) => allowed.has(t.name)),
-    indexed_fields: projection.indexed_fields
-      .map((f) => ({ ...f, tags: f.tags.filter((t) => allowed.has(t)) }))
-      .filter((f) => f.tags.length > 0),
-  };
-}
 
 /**
  * Get the MCP server instruction for a vault.
@@ -200,11 +161,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
   let projection: VaultProjection;
 
   const docsOrigin = boxDocs().origin;
+  const skillsPin = auth?.skills_pin ?? null;
   if (auth?.scoped_tags && auth.scoped_tags.length > 0) {
     const allowed = await expandTokenTagScope(store, auth.scoped_tags);
-    // vault#766: the brief's counts (stats line, map) must not include notes
-    // a private tag hides from this token — build them scope-aware.
-    const countScope = scopedCountFilter(store, allowed);
+    // vault#766 + T-641 K2: the brief's counts (stats line, map) must not include notes
+    // a private tag or withheld skills_pin hides from this token — build them scope-aware.
+    const countScope = scopedCountFilterWithSkillsPin(store, allowed, skillsPin);
     projection = buildVaultProjection(store.db, {
       includeStats: true,
       countScope,
@@ -213,7 +175,12 @@ export async function scopedProjection(vaultName: string, auth?: AuthResult): Pr
     });
     if (allowed) projection = filterProjectionByScope(projection, allowed);
   } else {
-    projection = buildVaultProjection(store.db, { includeStats: true, docsOrigin });
+    const countScope = scopedCountFilterWithSkillsPin(store, null, skillsPin);
+    projection = buildVaultProjection(store.db, {
+      includeStats: true,
+      ...(countScope ? { countScope, statsScope: countScope } : {}),
+      docsOrigin,
+    });
   }
   return projection;
 }
@@ -276,10 +243,12 @@ export function generateScopedMcpTools(
   // the allowlist is ready. Core stays scope-unaware: it only receives the
   // plain closure. Unscoped sessions pass no predicate (unchanged path).
   const scoped = Boolean(auth?.scoped_tags && auth.scoped_tags.length > 0);
+  const skillsPin = auth?.skills_pin ?? null;
+  const hasVisibility = scoped || Boolean(skillsPin);
   const allowedHolder: { value: Set<string> | null } = { value: null };
   const rawTags = scoped ? auth!.scoped_tags : null;
-  const expandVisibility = scoped
-    ? (note: Note) => noteWithinTagScope(note, allowedHolder.value, rawTags)
+  const expandVisibility = hasVisibility
+    ? (note: Note) => noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)
     : undefined;
 
   // Tag-scope for `query-notes`'s `aggregate` mode (top new-feature ask
@@ -290,9 +259,24 @@ export function generateScopedMcpTools(
   // above — reads the resolved allowlist safely because the query-notes
   // wrapper always awaits `getAllowed()` before invoking core's (synchronous
   // use of this) execute. Unscoped sessions install no predicate → the
-  // aggregate runs core's fast direct-SQL path.
-  const aggregateVisibility = scoped
-    ? tagScopeVisibility(() => ({ allowed: allowedHolder.value, rawRoots: rawTags }))
+  // aggregate runs core's fast direct-SQL path. (T-641 K2: also hides skills
+  // a skills_pin withholds.)
+  const aggregateVisibility = hasVisibility
+    ? (() => {
+        const pred = ((note: Note) =>
+          noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)) as import("../core/src/notes.ts").NoteVisible;
+        if (scoped) {
+          pred.byTag = (tag: string) => {
+            const base = tagScopeVisibility(() => ({ allowed: allowedHolder.value, rawRoots: rawTags })).byTag!(tag);
+            if (skillsPin && skillsHiddenForPin(store.db, skillsPin)) {
+              const skillPred = buildNoteVisibility(store.db, allowedHolder.value, rawTags, skillsPin);
+              if (skillPred?.byTag) return skillPred.byTag(tag);
+            }
+            return base;
+          };
+        }
+        return pred;
+      })()
     : undefined;
 
   // Tag-scope hop-guard for `near[]` (vault#439): a per-note predicate the
@@ -302,12 +286,15 @@ export function generateScopedMcpTools(
   // (which fills the holder) before core's execute runs the BFS, so the
   // allowlist is ready by the time this fires. Looks up each candidate note's
   // tags by id (sync, core-native). Unscoped sessions install no predicate.
-  const nearTraversable = scoped
+  // (T-641 K2: also hides skills a skills_pin withholds.)
+  const nearTraversable = hasVisibility
     ? (noteId: string) =>
-        noteWithinTagScope(
+        noteVisibleWithSkillsPin(
+          store.db,
           { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
           allowedHolder.value,
           rawTags,
+          skillsPin,
         )
     : undefined;
 
@@ -320,12 +307,14 @@ export function generateScopedMcpTools(
   // id, tags looked up sync + core-native); core narrows each row's
   // candidates through it. Unscoped sessions install no predicate, so the
   // persisted counts and the SQL filter answer directly, unchanged.
-  const ambiguityVisible = scoped
+  const ambiguityVisible = hasVisibility
     ? (noteId: string) =>
-        noteWithinTagScope(
+        noteVisibleWithSkillsPin(
+          store.db,
           { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
           allowedHolder.value,
           rawTags,
+          skillsPin,
         )
     : undefined;
 
@@ -339,8 +328,8 @@ export function generateScopedMcpTools(
   // SAME shared `allowedHolder` the create-note wrapper's `getAllowed()`
   // populates before core's execute runs. Unscoped sessions install no
   // predicate (unchanged). Same closure as `expandVisibility`.
-  const ifExistsVisible = scoped
-    ? (note: Note) => noteWithinTagScope(note, allowedHolder.value, rawTags)
+  const ifExistsVisible = hasVisibility
+    ? (note: Note) => noteVisibleWithSkillsPin(store.db, note, allowedHolder.value, rawTags, skillsPin)
     : undefined;
 
   // Write-attribution (vault#298). Every write through an MCP session arrives
@@ -377,10 +366,10 @@ export function generateScopedMcpTools(
   // own async execute — see its doc comment in generateMcpTools for why
   // this doesn't need the shared allowedHolder machinery the OTHER
   // predicates above do).
-  const ticketNoteVisible = scoped
+  const ticketNoteVisible = hasVisibility
     ? async (note: Note) => {
-        const allowed = await expandTokenTagScope(store, rawTags);
-        return noteWithinTagScope(note, allowed, rawTags);
+        const allowed = scoped ? await expandTokenTagScope(store, rawTags) : null;
+        return noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin);
       }
     : undefined;
   const ticketUrlBase = req
@@ -403,11 +392,22 @@ export function generateScopedMcpTools(
     // A tag-scoped admin is not vault-wide (it can't set the description either), and a skill reaches every AI.
     // Never a member, whatever its token says it may do: a skill is the owner's instructions (the brief says so).
     maySkills: !auth || mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped, member: auth.member }),
+    standing: {
+      admin: !auth || hasScopeForVault(auth.scopes, vaultName, "admin"),
+      scoped,
+      member: auth?.member === true,
+      shell: !auth || auth.shell === true,
+      requireShellClaim: isShellClaimRequired(),
+      actor: writeContext?.actor ?? null,
+      via: writeContext?.via ?? null,
+      ...(auth?.person ? { person: auth.person } : {}),
+    },
+    ...(skillsPin ? { skillsPin } : {}),
     // T-476 call 4: a new type takes the fields its records carry (core type-declare.ts); not for a tag-scoped key.
     declareTypeFields: !scoped,
     // T-476: a member uses the types the vault has, and its records declare no fields (core type-write.ts).
     ...(auth?.member ? { member: true } : {}),
-    ...(ambiguityVisible ? { ambiguityVisible } : {}),
+    ...(ambiguityVisible ? { ambiguityVisible, linkScope: linkScopeName(rawTags, skillsPin) ?? "view:{}" } : {}),
     ...(writeContext ? { writeContext } : {}),
     ...(strictBypass ? { strictBypass } : {}),
     ...(onStrictBypass ? { onStrictBypass } : {}),
@@ -418,7 +418,9 @@ export function generateScopedMcpTools(
       provider: getSharedAttachmentTicketProvider(),
       vaultName,
       urlBase: ticketUrlBase,
-      ...(ticketNoteVisible ? { noteVisible: ticketNoteVisible, scopedTags: rawTags! } : {}),
+      ...(ticketNoteVisible ? { noteVisible: ticketNoteVisible } : {}),
+      ...(scoped ? { scopedTags: rawTags! } : {}),
+      ...(skillsPin ? { skillsPin } : {}),
       ...(auth?.grant ? { grant: auth.grant } : {}),
       // add-attachment (T-476): the bytes come in the call and are stored by the ticket spend's own writer.
       storeUpload: (ticket, bytes) => storeTicketUpload(ticket, bytes, vaultName, store),
@@ -435,9 +437,21 @@ export function generateScopedMcpTools(
   });
 
   const isAdmin = !auth || hasScopeForVault(auth.scopes, vaultName, "admin");
-  overrideVaultInfo(tools, vaultName, auth);
+  overrideVaultInfo(tools, vaultName);
+  overrideUpdateVault(tools, vaultName, auth);
   applyTagDependencyGuards(tools, vaultName, scoped, isAdmin);
-  applyTagScopeWrappers(tools, vaultName, auth, allowedHolder);
+  // Tag scope, deny by default (core mcp-scope.ts, one copy for every door): a tool it has no wrapper for is refused
+  // to a tag-scoped key.
+  if (auth) {
+    applyTagScopeWrappers(tools, {
+      store,
+      scopedTags: auth.scoped_tags,
+      skillsPin,
+      grant: Boolean(auth.grant),
+      privateTags: boxPrivateTagsHost(store),
+      allowedHolder,
+    });
+  }
   // manage-token is server-only (needs token-store + auth context), so it
   // lives here rather than in core. Always appended to the surface; the
   // `requiredVerb: "admin"` filter in mcp-http.ts hides it from non-admin
@@ -454,6 +468,7 @@ export function generateScopedMcpTools(
     ...(auth ? { hasVerb: (verb: "read" | "write" | "admin") => hasScopeForVault(auth.scopes, vaultName, verb) } : {}),
     onUse: (name, kind) => countName(`mcp ${name}`, kind),
     onUnknownParam: countUnknownParam,
+    ...(scoped || skillsPin ? { narrow: true } : {}),
     ...(scoped
       ? {
           tagVisible: async () => {
@@ -555,7 +570,7 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
     wrapReadTool(tools, name, async (orig, params) => {
       const p = (params ?? {}) as Record<string, any>;
       const c = change(p);
-      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
+      const refusal = c && tagChangeGuard(store, c, () => boxTagHolders(vaultName, store.db), { admin: isAdmin, scoped, force: forceFlag(p.force), vaultName });
       if (refusal) throw Object.assign(new Error(String(refusal.body.message)), refusal.body);
       return await orig(params);
     });
@@ -622,744 +637,21 @@ function applyTagDependencyGuards(tools: McpToolDef[], vaultName: string, scoped
   });
 }
 
-/**
- * Wrap read-tool execute() functions to filter results down to what the
- * token's `scoped_tags` allowlist permits. No-op when the token is
- * unscoped — the wrappers fast-path on `auth.scoped_tags === null` so
- * unscoped sessions retain identical pre-tag-scope behavior.
- *
- * Read tools handled here:
- *   - query-notes: filter single-note returns + result lists
- *   - list-tags:   filter to allowlisted tags + descendants
- *   - find-path:   require both endpoints (and every hop) in scope
- *   - vault-info:  filter projection.tags + projection.indexed_fields
- *                  to entries an in-scope tag contributes to
- *
- * Mutating-tool gating happens in handleScopedMcp at the verb-scope layer
- * (`vault:write` for create/update/delete-note, `vault:admin` for the
- * tag-schema/taxonomy tools since the write/admin re-tier) AND inside each
- * tool's wrapper here, so a tag-scoped token — whatever verb it holds —
- * can't mutate outside its allowlist. See applyTagScopeWriteGuards.
- */
-function applyTagScopeWrappers(
-  tools: McpToolDef[],
-  vaultName: string,
-  auth: AuthResult | undefined,
-  allowedHolder?: { value: Set<string> | null },
-): void {
-  if (!auth || !auth.scoped_tags || auth.scoped_tags.length === 0) return;
-  const store = getVaultStore(vaultName);
-  // Lazy: only build the expanded allowlist on first tool call.
-  let allowedPromise: Promise<Set<string> | null> | null = null;
-  const getAllowed = (): Promise<Set<string> | null> => {
-    if (!allowedPromise) {
-      allowedPromise = expandTokenTagScope(store, auth.scoped_tags).then((a) => {
-        // Publish the resolved allowlist into the shared holder so the
-        // expand-visibility predicate (wired in generateScopedMcpTools and
-        // baked into the query-notes expand context) sees the same set.
-        // The query-notes wrapper awaits getAllowed() before calling the
-        // core execute that runs expansion, so the holder is populated in
-        // time. Security review: closes the expand_links content leak.
-        if (allowedHolder) allowedHolder.value = a;
-        return a;
-      });
-    }
-    return allowedPromise;
-  };
-  const rawTags = auth.scoped_tags;
-
-  // Apply every scope scrub a returned note needs, in one place:
-  //
-  //  1. hydrated `links` (present when the caller set `include_links`) — drop
-  //     out-of-scope NEIGHBOR summaries (id/path/tags) and scrub the
-  //     surviving summaries' own `.tags`; symmetric with REST.
-  //  2. `validation_status` (vault#555 auth review) — a note the caller can
-  //     see may ALSO carry an out-of-scope co-tag whose schema would
-  //     otherwise leak (field name / type / enum values, the #560 class).
-  //  3. the note's OWN `.tags` array (vault#568) — being admitted via one
-  //     in-scope tag must not disclose the NAMES of its out-of-scope
-  //     co-tags. This is the same leak class as (2) through a plainer field.
-  //
-  // (1) and (2) mutate in place; (3) is non-mutating and may return a NEW
-  // object, so callers must use the RETURN VALUE, never rely on the mutation.
-  //
-  // Ordering invariant: reading `allowedHolder.value` here is safe ONLY
-  // because every wrapper that calls scrubNoteForScope first does
-  // `await getAllowed()` (which populates the holder) before `orig(params)`
-  // and before this scrub runs. So by the time we read `holder.value` it is
-  // the resolved allowlist, never the initial `null`. The `?? null` fallback
-  // is the unscoped/holder-absent path; `filterHydratedLinksByTagScope` then
-  // keys off `rawTags` (non-null here) for the actual scope check.
-  const scrubNoteForScope = (n: any): any => {
-    // 0.9.2: a near_name warning on a new type names an existing type; keep it only when that type is in scope.
-    if (n && Array.isArray(n.warnings)) {
-      const allowed = allowedHolder?.value ?? null;
-      n.warnings = n.warnings.filter((w: any) => w?.code !== "near_name" || w?.kind !== "type" || (allowed !== null && allowed.has(w.nearest)));
-    }
-    if (n && Array.isArray(n.links)) {
-      n.links = filterHydratedLinksByTagScope(n.links, allowedHolder?.value ?? null, rawTags);
-    }
-    if (n && n.validation_status) {
-      const scrubbed = scrubValidationStatusByScope(n.validation_status, allowedHolder?.value ?? null, rawTags);
-      if (scrubbed === undefined) delete n.validation_status;
-      else n.validation_status = scrubbed;
-    }
-    const out = scrubNoteTagsByScope(n, allowedHolder?.value ?? null, rawTags);
-    // T-476: `applet_manifest` says the record is tagged `applet`. A key that can't see that tag isn't told so
-    // (the co-tag rule above: a reply names only tags in scope).
-    if (out && Array.isArray(out.warnings) && !(Array.isArray(out.tags) && out.tags.includes("applet"))) {
-      out.warnings = out.warnings.filter((w: any) => w?.code !== "applet_manifest");
-      if (out.warnings.length === 0) delete out.warnings;
-    }
-    return out;
-  };
-
-  /**
-   * Re-decide a write response's `ambiguous_link` warnings against the
-   * caller's OWN sub-vault (vault#707's rule, write side). `candidate_count`
-   * is derived vault-wide, so a `work`-scoped writer saving `[[Dup]]` would
-   * otherwise learn from `candidate_count: 2` that a second `Dup` exists in a
-   * scope it cannot see — the same oracle vault#707 closed on `query-notes`,
-   * reachable through `create-note` / `update-note` instead. Same visibility
-   * model as `ambiguityVisible` / `nearTraversable` in generateScopedMcpTools
-   * (`noteWithinTagScope` by note id), and the same decision function in core
-   * (`visibleResolutionCount`), so the surfaces cannot drift.
-   *
-   * Ordering: identical to `scrubNoteForScope` above — every write wrapper
-   * `await getAllowed()`s before `orig(params)`, so `allowedHolder.value` is
-   * the resolved allowlist by the time this runs.
-   */
-  const scrubWriteNote = (n: any): any => {
-    const scrubbed = scrubNoteForScope(n);
-    if (!scrubbed || !Array.isArray(scrubbed.warnings)) return scrubbed;
-    const visible = (noteId: string) =>
-      noteWithinTagScope(
-        { id: noteId, tags: getNoteTags(store.db, noteId) } as Note,
-        allowedHolder?.value ?? null,
-        rawTags,
-      );
-    const warnings = narrowLinkWarningsForVisibility(store.db, scrubbed.warnings, visible);
-    if (warnings.length === 0) {
-      const { warnings: _dropped, ...rest } = scrubbed;
-      return rest;
-    }
-    return { ...scrubbed, warnings };
-  };
-
-  /**
-   * Shape dispatcher for the WRITE tools (vault#568). `create-note` and
-   * `update-note` echo the stored note, so they leak exactly what the read
-   * paths leak — and a no-op `update-note` would otherwise be a one-call
-   * bypass of the read-path scrub. Their result is a single note, a `notes`
-   * array (batch), or a `{created, ids, failed}` batch summary (no note
-   * bodies → nothing to scrub). Errors (`{error, error_type}`) pass through.
-   */
-  const scrubWriteResult = (result: any): any => {
-    if (!result || typeof result !== "object") return result;
-    if (Array.isArray(result)) return result.map(scrubWriteNote);
-    if ("error" in result) return result;
-    if (Array.isArray((result as any).notes)) {
-      return { ...result, notes: (result as any).notes.map(scrubWriteNote) };
-    }
-    if ("id" in result && "tags" in result) return scrubWriteNote(result);
-    return result;
-  };
-
-  /**
-   * Neutralise out-of-scope tags NAMED IN THE QUERY (vault#675) before core
-   * ever runs. Without this a scoped session could ask `query-notes { tag:
-   * "project-manhattan" }` and read the answer off hit/miss — a co-tagged
-   * note is in scope via its OTHER tag, so it survived the result filter
-   * below and confirmed the guessed name. Rewriting the input (rather than
-   * emptying the output) keeps the response byte-identical to the same call
-   * naming a tag that doesn't exist, in every shape this tool returns —
-   * including the `aggregate` rollup and the `next_cursor` envelope, which
-   * an output-side patch could not reproduce. `exclude_tags` is rewritten on
-   * the same terms (core skips an exclude clause that can't match, so it
-   * excludes nothing — again exactly a nonexistent tag). Aliases mirror
-   * core's `exclude_tags ?? excludeTags ?? exclude_tag` resolution order.
-   */
-  const QUERY_TAG_PARAMS = ["tag", "type", "exclude_tags", "excludeTags", "exclude_tag"] as const;
-  const scopeQueryTagParams = (params: any, allowed: Set<string> | null): any => {
-    if (!params || typeof params !== "object") return params;
-    let next = params;
-    for (const key of QUERY_TAG_PARAMS) {
-      if (params[key] === undefined) continue;
-      const scoped = scopeQueryTagParam(params[key], allowed, rawTags);
-      if (scoped === params[key]) continue;
-      if (next === params) next = { ...params };
-      next[key] = scoped;
-    }
-    return next;
-  };
-
-  const isAggregateRow = (r: unknown): boolean =>
-    r !== null && typeof r === "object" && !Array.isArray(r)
-    && "group" in r && "value" in r && !("id" in r) && !("tags" in r);
-
-  wrapReadTool(tools, "query-notes", async (orig, params) => {
-    const allowed = await getAllowed();
-    // Check history visibility before materialisation can throw a content error.
-    const historyId = (params as any)?.versions?.note_id;
-    if (allowed && typeof historyId === "string") {
-      // Resolve among visible notes only, like every other reference: a
-      // hidden note at the path never shadows a visible one (path.ext,
-      // title). Whatever doesn't resolve — missing, or matching only hidden
-      // notes — gets one answer (vault#738's shape, echoing the caller's own
-      // ref), so the response never tells the two apart.
-      const note = resolveNote(store.db, historyId, (n) => noteWithinTagScope(n, allowed, rawTags));
-      if (!note) return { error: "Note not found", error_type: "not_found", id: historyId };
-      // Under a grant no version is visible until versions record their types (routes.ts TagScopeCtx.noHistory).
-      if (auth?.grant) {
-        const v = (params as any).versions;
-        if (v.version_ix !== undefined || v.import_ix !== undefined || v.origin !== undefined) return { error: "Version not found", error_type: "not_found", id: historyId };
-        return { versions: [], total: 0 };
-      }
-    }
-    // vault#738 review: scope before any note-dependent resolution/error
-    // path. Otherwise content-range validation and ambiguous-path candidates
-    // distinguish a hidden note from a missing one (and may expose ULIDs).
-    // Incompatible aggregate/versions combinations still reach core's loud
-    // parameter validation before any single-note lookup.
-    const singleRef = (params as any)?.id;
-    if (allowed && typeof singleRef === "string" && singleRef
-        && (params as any).aggregate === undefined && !(params as any).versions) {
-      try {
-        const note = resolveNote(store.db, singleRef, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined);
-        if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
-          return { error: "Note not found", error_type: "not_found", id: singleRef };
-        }
-      } catch (e: any) {
-        // Never surface global ambiguous-path candidates to a scoped caller.
-        // An ambiguous reference is deliberately unresolved; use an explicit
-        // note ID to address an in-scope candidate.
-        if (e?.code === "AMBIGUOUS_PATH") {
-          return { error: "Note not found", error_type: "not_found", id: singleRef };
-        }
-        throw e;
-      }
-    }
-    // Anchor must itself be visible (mirrors REST): otherwise a near walk
-    // rooted at a hidden note would count/return visible notes beneath it.
-    const nearRef = (params as any)?.near?.note_id;
-    if (allowed && typeof nearRef === "string") {
-      let anchor: Note | null = null;
-      try { anchor = resolveNote(store.db, nearRef, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined); } catch { anchor = null; }
-      if (!anchor || !noteWithinTagScope(anchor, allowed, rawTags)) {
-        return { error: "Anchor note not found", error_type: "not_found", note_id: nearRef };
-      }
-    }
-    const result = await orig(scopeQueryTagParams(params, allowed));
-    if (!allowed) return result;
-    // `aggregate` mode returns `[{group, value}]` rollup rows — no `.tags`
-    // to post-filter (and `noteWithinTagScope` would wrongly drop every
-    // row, since an absent `.tags` reads as "out of scope"). WHICH NOTES
-    // count was already narrowed INSIDE core via the `aggregateVisibility`
-    // predicate (see `generateScopedMcpTools`): fetch the full filtered
-    // set, keep only allowlisted notes, THEN aggregate.
-    //
-    // That note-level narrowing is NOT sufficient on its own under
-    // `group_by: "tag"`, though: a note can be in scope via one tag while
-    // ALSO carrying an out-of-scope co-tag (the same class of leak
-    // `scrubValidationStatusByScope` closes for `validation_status`), and a
-    // tag rollup's `group` values ARE tag names — the co-tag would surface
-    // directly as a group. Scrub group NAMES here, the same way every other
-    // tag-shaped output on this wrapper is scrubbed.
-    // vault#738: key on the RESULT shape (rollup rows), not on the params —
-    // any early-return mode core answers before aggregating (e.g. `id`) must
-    // still fall through to the per-note scope filter below.
-    if ((params as any).aggregate && Array.isArray(result) && result.every(isAggregateRow)) {
-      const groupBy = (params as any).aggregate?.group_by;
-      if (groupBy === "tag" && Array.isArray(result)) {
-        return result.filter(
-          (r: any) => typeof r?.group === "string" && tagVisibleInScope(r.group, allowed, rawTags),
-        );
-      }
-      return result;
-    }
-    if (result && typeof result === "object" && (
-      ("versions" in result && Array.isArray((result as any).versions) && "total" in result)
-      || ("version_ix" in result && "content" in result) || ("origin" in result && result.origin === "git-import" && "import_ix" in result)
-      || ("version_ix" in result && "error" in result)
-    )) {
-      const id = (params as any).versions.note_id;
-      const note = resolveNote(store.db, id, allowed ? (n) => noteWithinTagScope(n, allowed, rawTags) : undefined);
-      if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
-        return { error: "Note not found", error_type: "not_found", id };
-      }
-      if ("versions" in result && Array.isArray(result.versions)) {
-        return { ...result, versions: result.versions.map(row => projectHistoryProvenance(row, true)) };
-      }
-      return projectHistoryProvenance(result, true);
-    }
-    // Possible response shapes (vault#550 added the `warnings` variants):
-    //   - Array (legacy list, no cursor, no warnings)
-    //   - `{notes, next_cursor}` (cursor mode, vault#313)
-    //   - `{notes, warnings}` (warnings present, not in cursor mode)
-    //   - `{notes, next_cursor, warnings}` (both)
-    //   - `{...note}` with `id`+`tags` (single-note by id)
-    if (Array.isArray(result)) {
-      return result
-        .filter((n: any) => noteWithinTagScope(n, allowed, rawTags))
-        .map(scrubNoteForScope);
-    }
-    if (
-      result &&
-      typeof result === "object" &&
-      "notes" in result &&
-      Array.isArray((result as any).notes)
-    ) {
-      const r = result as { notes: any[]; next_cursor?: string | null; warnings?: unknown };
-      return {
-        notes: r.notes
-          .filter((n: any) => noteWithinTagScope(n, allowed, rawTags))
-          .map(scrubNoteForScope),
-        ...("next_cursor" in r ? { next_cursor: r.next_cursor } : {}),
-        // `scan` is kept: it names only the caller's own fields (0.9.2).
-        ...scopeSafeWarnings(r.warnings),
-        // Every other warning is intentionally DROPPED for a tag-scoped session: core's
-        // `collectUnknownTagWarnings` (core/src/query-warnings.ts) resolves
-        // `did_you_mean` against the FULL vault-wide tag catalog, which
-        // would leak an out-of-scope tag's existence/name to a token that
-        // can't otherwise see it — the same "no leak across the scope
-        // boundary" stance this file takes everywhere else (see
-        // docs/contracts/tag-scoped-tokens.md). Unscoped sessions keep
-        // `warnings` untouched via the `!allowed` early return above.
-      };
-    }
-    if (result && typeof result === "object" && "id" in result && "tags" in result) {
-      return noteWithinTagScope(result as any, allowed, rawTags)
-        ? scrubNoteForScope(result)
-        // vault#738: echo the caller's own reference, never the resolved
-        // ULID — otherwise a path/title lookup is an existence oracle that
-        // also hands back the out-of-scope note's canonical id.
-        : { error: "Note not found", error_type: "not_found", id: (params as any).id ?? null };
-    }
-    return result;
-  });
-
-  wrapReadTool(tools, "list-tags", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    // Single-tag detail (`{tag}` param) — the non-array shape the old
-    // wrapper silently passed through, which leaked BOTH the full record of
-    // an existing out-of-scope tag (vault#560) AND, post-#550, a vault-wide
-    // `did_you_mean` suggestion for a nonexistent one. This wrapper is the
-    // enforcement layer for tag scope on this tool; core's list-tags stays
-    // scope-unaware by architecture (same division as every other wrapper
-    // in this file).
-    const singleTag = typeof (params as any).tag === "string" ? ((params as any).tag as string) : null;
-    if (singleTag !== null && !allowed.has(singleTag)) {
-      // Out-of-scope name — whether the tag exists or not. Same
-      // "tag_not_found, no leak" shape as the REST handlers' early-return,
-      // and deliberately NO did_you_mean (any suggestion would be computed
-      // vault-wide). Short-circuits BEFORE core runs, so the full record /
-      // suggestion is never even computed.
-      return { error: "Tag not found", error_type: "tag_not_found", tag: singleTag };
-    }
-    const result = await orig(params);
-    if (Array.isArray(result)) {
-      return await scrubTagCountsForPrivateTags(store, result.filter((t: any) => allowed.has(t.name)), allowed);
-    }
-    // In-scope single-tag miss (nonexistent but allowlisted name): core's
-    // tag_not_found may carry a vault-wide `did_you_mean` — keep it only
-    // when the suggestion itself is inside the allowlist.
-    if (
-      result &&
-      typeof result === "object" &&
-      (result as any).error_type === "tag_not_found" &&
-      typeof (result as any).did_you_mean === "string" &&
-      !allowed.has((result as any).did_you_mean)
-    ) {
-      const { did_you_mean: _dropped, ...scrubbed } = result as Record<string, unknown>;
-      return scrubbed;
-    }
-    return result;
-  });
-
-  wrapReadTool(tools, "find-path", async (orig, params) => {
-    const allowed = await getAllowed();
-    let result: unknown;
-    try {
-      result = await orig(params);
-    } catch (e: any) {
-      // An end the session can't see doesn't resolve (resolveVisibility); it
-      // reads as "no path", the same as a path through a hidden note.
-      if (allowed && e?.error_type === "not_found") return null;
-      throw e;
-    }
-    if (!allowed || !result || typeof result !== "object" || !("path" in result)) return result;
-    const ids = (result as any).path as string[];
-    for (const id of ids) {
-      const note = await store.getNote(id);
-      if (!note || !noteWithinTagScope(note, allowed, rawTags)) {
-        return null;
-      }
-    }
-    return result;
-  });
-
-  // vault-info projection (#271): filter the tags catalog to in-scope tags
-  // and the indexed_fields catalog to fields with at least one in-scope
-  // declarer. Within each surviving indexed_fields entry, also drop
-  // out-of-scope declarer names from the `tags` array — a token scoped to
-  // `task` shouldn't learn that `project` declares `status` too. Other
-  // top-level keys (name, description, query_hints, stats) pass through:
-  // counts are aggregate and existing pre-#271 behavior already returned
-  // them to scoped tokens. The same `filterProjectionByScope` helper backs
-  // `getServerInstruction` so the JSON tool and the connect-time markdown
-  // brief stay in lockstep.
-  wrapReadTool(tools, "vault-info", async (orig, params) => {
-    const allowed = await getAllowed();
-    const result = await orig(params);
-    if (!allowed || !result || typeof result !== "object") return result;
-    const r = result as Record<string, unknown> & Partial<VaultProjection>;
-    const partial: VaultProjection = {
-      tags: Array.isArray(r.tags) ? r.tags : [],
-      indexed_fields: Array.isArray(r.indexed_fields) ? r.indexed_fields : [],
-      query_hints: Array.isArray(r.query_hints) ? r.query_hints : [],
-      // Unused by filterProjectionByScope (map is handled separately below,
-      // via a live recompute) — a placeholder to satisfy VaultProjection's
-      // shape.
-      map: { total_notes: 0, tags: [], path_buckets: [], unfiled_notes: 0 },
-    };
-    const filtered = filterProjectionByScope(partial, allowed);
-    r.tags = filtered.tags;
-    r.indexed_fields = filtered.indexed_fields;
-    // `map` (front-door structural rollup): post-hoc filtering the unscoped
-    // aggregate isn't possible for path-bucket counts (they need per-note
-    // tag membership, not just a tag-name allowlist over a precomputed
-    // rollup) — so re-run the cheap grouped-count query restricted to the
-    // resolved allowlist instead of filtering `orig`'s unscoped result.
-    // vault#766: `scopedCountFilter` also drops notes hidden by a private
-    // tag (deny wins) and zeroes everything for a fail-closed scope.
-    // T-419: stats count the same visible notes as map (one filter for both).
-    const countScope = r.map || r.stats ? scopedCountFilter(store, allowed) : undefined;
-    if (r.map) r.map = getVaultMap(store.db, countScope);
-    if (r.stats) r.stats = getVaultStats(store.db, countScope);
-    return r;
-  });
-
-  // ---- Write-side guards ----
-  //
-  // The verb-scope check (`vault:write` for note ops, `vault:admin` for the
-  // tag-schema/taxonomy ops post-re-tier) is enforced at the dispatch layer
-  // in handleScopedMcp. These wrappers add the second axis: a scoped token
-  // can only mutate within its tag-allowlist, never outside it. Tag
-  // operations (`update-tag`, `delete-tag`, `rename-tag`, `merge-tags`) gate
-  // on the tag name(s) themselves; note operations gate on the prospective
-  // tag set.
-
-  const forbidden = (msg: string): unknown => ({
-    error: "Forbidden",
-    error_type: "tag_scope_violation",
-    message: `${msg} (token tag-allowlist: ${rawTags.join(", ")})`,
-    scoped_tags: rawTags,
-  });
-
-  // migrate (0.9.2) rewrites every record carrying the type, including ones
-  // outside the allowlist, and its plan lists them: vault-wide, refused.
-  wrapReadTool(tools, "migrate-field", async () => {
-    throw Object.assign(new Error("Forbidden: migrate changes every record of a type, beyond this pass's tags"), forbidden("migrate changes every record of the type, including ones outside the allowlist") as object);
-  });
-
-  wrapReadTool(tools, "create-note", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    // Single or batch shape: `{notes: [...]}` is the batch form (mirrors HTTP).
-    const items = Array.isArray((params as any).notes)
-      ? (params as any).notes
-      : [params];
-    for (const raw of items) {
-      // T-318 §8a: `types` are memberships too; check them with the tags.
-      const item = mergeTypesIntoTags(raw as Record<string, unknown>, "create");
-      const itemTags = Array.isArray((item as any).tags) ? ((item as any).tags as string[]) : [];
-      if (!tagsWithinScope(itemTags, allowed, rawTags)) {
-        return forbidden("create-note: every note must carry at least one tag in the token's allowlist");
-      }
-    }
-    // `if_exists` scope enforcement (vault#555 auth-review must-fix) is NOT
-    // done here as a wrapper pre-check — that would miss core's concurrent-
-    // INSERT race backstop. Instead the `ifExistsVisible` predicate wired into
-    // generateMcpTools above fires INSIDE core's `applyExistingNote`, covering
-    // both the proactive site and the race-backstop site with one guard. The
-    // `await getAllowed()` at the top of this wrapper populates the shared
-    // `allowedHolder` the predicate reads, before core's execute runs.
-    // vault#568 — scrub the echoed note(s): under `if_exists: ignore|update|
-    // replace` the response is a PRE-EXISTING note whose co-tags this caller
-    // never supplied and must not learn.
-    return scrubWriteResult(await orig(params));
-  });
-
-  wrapReadTool(tools, "update-note", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const items = Array.isArray((params as any).notes)
-      ? (params as any).notes
-      : [params];
-    for (const raw of items) {
-      const item = mergeTypesIntoTags(raw as Record<string, unknown>, "update");
-      const id = (item as any).id ?? (item as any).note_id;
-      if (!id) continue;
-      const existing = await store.getNote(id as string);
-      if (!existing || !noteWithinTagScope(existing, allowed, rawTags)) {
-        return { error: "Note not found", error_type: "not_found", id };
-      }
-      const { projected, added, removed } = projectTagUpdate(existing.tags, (item as any).tags?.add, (item as any).tags?.remove);
-      if (!tagsWithinScope(projected, allowed, rawTags, added, removed)) {
-        return forbidden("update-note: post-update tag set must satisfy the token's allowlist");
-      }
-    }
-    // vault#568 — scrub the echoed note(s). Without this a no-op update-note
-    // is a one-call bypass of the read-path `.tags` scrub. Also closes two
-    // pre-existing parity gaps on this tool: the echoed hydrated `links`
-    // (REST's PATCH already scrubbed them at the `filterHydratedLinksByTagScope`
-    // call; MCP did not) and `validation_status` (#555 wired the scrub to the
-    // read paths only).
-    return scrubWriteResult(await orig(params));
-  });
-
-  wrapReadTool(tools, "delete-note", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const id = (params as any).id ?? (params as any).note_id;
-    if (id) {
-      const existing = await store.getNote(id as string);
-      if (!existing || !noteWithinTagScope(existing, allowed, rawTags)) {
-        return { error: "Note not found", error_type: "not_found", id };
-      }
-    }
-    // `ids` (T-412) is left to core: delete-note resolves every entry among the notes this session can see
-    // (resolveVisibility) before deleting any, and with eraseHistory "visible" refuses an already-deleted id.
-    // contracts/suites/safety/forget.test.ts pins both for a tag-scoped pass.
-    return await orig(params);
-  });
-
-  wrapReadTool(tools, "update-tag", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const tag = (params as any).tag ?? (params as any).name;
-    if (typeof tag === "string" && !allowed.has(tag)) {
-      return forbidden(`update-tag: tag "${tag}" is outside the token's allowlist`);
-    }
-    // Scope gap 6: its parents too, or it could pour its notes into another key's reach.
-    const parents = (params as any).parent_names;
-    if (Array.isArray(parents) && parents.some((p) => typeof p !== "string" || !tagVisibleInScope(stripTagHash(p), allowed, rawTags))) {
-      return forbidden("update-tag: a parent in parent_names is outside the token's allowlist");
-    }
-    try {
-      const result: any = await orig(params);
-      // 0.9.2 near_name warnings come from core's vault-wide name lists: keep a
-      // type warning only when the existing type is in scope, a field warning
-      // only when a type the caller may see declares the field.
-      if (result && typeof result === "object" && Array.isArray(result.warnings)) {
-        const kept = result.warnings
-          .map((w: any) =>
-            w?.code === "near_name" && w.kind === "field" && Array.isArray(w.declared_by)
-              ? { ...w, declared_by: w.declared_by.filter((t: string) => allowed.has(t)) }
-              : w)
-          .filter((w: any) =>
-            w?.code !== "near_name" || (w.kind === "type" ? allowed.has(w.nearest) : Array.isArray(w.declared_by) && w.declared_by.length > 0));
-        const { warnings: _w, ...rest } = result;
-        return kept.length > 0 ? { ...rest, warnings: kept } : rest;
-      }
-      return result;
-    } catch (err: any) {
-      // Tag-scope scrub for cross-tag field conflicts (vault#554
-      // auth-and-scope fold). Core's validation scans EVERY tag's schema
-      // (scope-unaware by architecture), so its TagFieldConflictError can
-      // name an OUT-OF-SCOPE tag and reveal its declared type/flag in both
-      // the violation entries and the error message. The write stays
-      // rejected — schema integrity is scope-independent — but re-throw
-      // with scrubbed violations (out-of-scope declarers generalized, no
-      // tag name / declared type, `other_tag` dropped; in-scope declarers
-      // keep full detail). Rebuilding via the constructor also rebuilds
-      // the top-level message from the scrubbed entries. Same pattern as
-      // the list-tags `did_you_mean` scrub above.
-      if (err && err.code === "TAG_FIELD_CONFLICT" && Array.isArray(err.violations)) {
-        throw new TagFieldConflictError(
-          err.tag ?? (tag as string),
-          scrubTagFieldViolationsByScope(err.violations, allowed),
-        );
-      }
-      // Same leak through the OTHER door (wire-review interaction): a
-      // both-indexed cross-tag type conflict deliberately bypasses the
-      // pre-check (preserving its declareField → invalid_indexed_field
-      // contract), and declareField's IndexedFieldError message names the
-      // other declarer tag(s). Generalize for scoped callers; solo
-      // own-field IndexedFieldErrors (no declarer_tags) pass untouched.
-      if (err instanceof IndexedFieldError) {
-        throw scrubIndexedFieldConflictError(err, allowed);
-      }
-      // parent_names cycle guard (vault#552) — the hierarchy `upsertTagRecord`
-      // validates against is vault-wide (scope-unaware by architecture), so
-      // the cycle path can name an out-of-scope tag. Same "write stays
-      // rejected, path gets generalized" posture as the field-conflict scrub
-      // above.
-      if (err instanceof ParentCycleError) {
-        throw scrubParentCycleError(err, allowed);
-      }
-      throw err;
-    }
-  });
-
-  wrapReadTool(tools, "delete-tag", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const tag = (params as any).tag ?? (params as any).name;
-    if (typeof tag === "string" && !allowed.has(tag)) {
-      return forbidden(`delete-tag: tag "${tag}" is outside the token's allowlist`);
-    }
-    const result = await orig(params);
-    // Referential-integrity refusal (vault#552) — scrub out-of-scope
-    // referencing tag names before returning. The delete stays refused
-    // either way; only the response's tag-name visibility changes.
-    if (result && typeof result === "object" && (result as any).error_type === "tag_referenced_as_parent") {
-      return {
-        ...(result as Record<string, unknown>),
-        referencing_tags: scrubReferencingTagsByScope((result as any).referencing_tags ?? [], allowed),
-      };
-    }
-    return result;
-  });
-
-  // rename-tag / merge-tags (vault#552 — MCP parity with the pre-existing
-  // REST engine). Same tag-scope posture as update-tag/delete-tag: every
-  // tag NAMED in the request (source(s) + target, or old/new name) must be
-  // inside the caller's allowlist — a rename/merge that pulls a tag out of
-  // scope (or in) is a privilege-boundary move, refuse the whole op before
-  // it reaches core.
-  wrapReadTool(tools, "rename-tag", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const oldName = (params as any).old_name ?? (params as any).from ?? (params as any).tag;
-    const newName = (params as any).new_name ?? (params as any).to;
-    for (const t of [oldName, newName]) {
-      if (typeof t === "string" && !allowed.has(t)) {
-        return forbidden(`rename-tag: tag "${t}" is outside the token's allowlist`);
-      }
-    }
-    return await orig(params);
-  });
-
-  wrapReadTool(tools, "merge-tags", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    const sources = Array.isArray((params as any).sources) ? ((params as any).sources as unknown[]) : [];
-    const target = (params as any).target;
-    for (const t of [...sources, target]) {
-      if (typeof t === "string" && !allowed.has(t)) {
-        return forbidden(`merge-tags: tag "${t}" is outside the token's allowlist`);
-      }
-    }
-    return await orig(params);
-  });
-
-  // doctor (vault#552) — the scan itself is re-run with the caller's
-  // expanded allowlist rather than post-filtering the unscoped result, so
-  // aggregate counts (findings summary) never reflect out-of-scope data.
-  wrapReadTool(tools, "doctor", async (orig, params) => {
-    const allowed = await getAllowed();
-    if (!allowed) return await orig(params);
-    if (params.deep) return forbidden("deep history audit requires an unrestricted session");
-    return runDoctorScan(store.db, { allowedTags: allowed, noteTagsInScope: doctorNoteTagsPredicate(allowed, rawTags) });
-  });
-
-  // Every tool resolves an id/path/title through `resolveVisibility`
-  // (generateScopedMcpTools), which reads the allowlist from the shared
-  // holder synchronously. Resolve it before any tool runs, not only in the
-  // tools wrapped above, so no reference is resolved against an empty holder.
-  for (const tool of tools) {
-    wrapReadTool(tools, tool.name, async (orig, params) => {
-      await getAllowed();
-      return await orig(params);
-    });
-  }
-}
-
-function wrapReadTool(
-  tools: McpToolDef[],
-  name: string,
-  wrapper: (orig: (params: Record<string, unknown>) => Promise<unknown>, params: Record<string, unknown>) => Promise<unknown>,
-): void {
-  const tool = tools.find((t) => t.name === name);
-  if (!tool) return;
-  // McpToolDef.execute returns `unknown | Promise<unknown>` (sync OR async).
-  // Adapt to the wrapper's strictly-async signature so wrappers can `await
-  // orig(params)` uniformly without re-checking each tool.
-  const orig = tool.execute;
-  const origAsync = (params: Record<string, unknown>): Promise<unknown> =>
-    Promise.resolve(orig(params));
-  tool.execute = (params) => wrapper(origAsync, params);
-}
-
 function overrideVaultInfo(
   tools: McpToolDef[],
   vaultName: string,
-  auth: AuthResult | undefined,
 ): void {
   const vaultInfo = tools.find((t) => t.name === "vault-info");
   if (!vaultInfo) return;
 
   vaultInfo.execute = async (params) => {
-    // Each refusal carries its error_type: the door answers it as an isError refusal (core/src/mcp-refusal.ts), in
-    // band, as these always were (before one way to refuse, T-476, a tagged throw became a JSON-RPC error, so these
-    // were left untagged and logged as crashes).
+    // T-573: vault-info is strictly read-only at every level. Refuse `description` cleanly
+    // (defense-in-depth alongside core mcp-surface.ts) so no caller can mutate state here.
+    if (params.description !== undefined) throw vaultInfoDescriptionRefusal();
+
     // `help` is answered by the 0.9 surface (core mcp-surface.ts) before this runs.
     const config = readVaultConfig(vaultName);
     if (!config) throw Object.assign(new Error(`Vault "${vaultName}" not found`), { error_type: "not_found" });
-
-    if (params.description !== undefined) {
-      // Secondary scope check: vault-info is read-gated so read-only callers
-      // can fetch stats, but mutating the vault description requires admin
-      // for THIS vault (was `write` — tightened by the write/admin re-tier:
-      // writing the vault's own description/config is curation, same class
-      // as update-tag et al, not content authorship). Without this, a
-      // vault:read OR vault:write token could bypass the outer gate by
-      // passing `description` to a tool the outer gate considers read-only.
-      // T-476 (11-30): write with no tag scope may set a description the vault lacks (core type-write.ts).
-      const unscoped = !!auth && !(auth.scoped_tags && auth.scoped_tags.length > 0);
-      const writes = unscoped && hasScopeForVault(auth!.scopes, vaultName, "write");
-      const writeMay = writes && writeMaySetVaultDescription(config.description, params.description, { member: auth?.member === true });
-      if (!writeMay && auth?.member === true && !hasScopeForVault(auth.scopes, vaultName, "admin")) {
-        throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
-      }
-      if (!writeMay && (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin"))) {
-        const tail = writes ? ` ${VAULT_DESCRIPTION_WRITE_MAY}` : "";
-        throw Object.assign(new Error(
-          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.${tail}`,
-        ), { error_type: "insufficient_scope" });
-      }
-      // T-419 (audit L3-01): the description is vault-wide (every AI
-      // connection's `initialize` carries it), so a tag-scoped admin session
-      // can't set it either. Same refusal as REST PATCH /api/vault.
-      if (auth.scoped_tags !== null) {
-        throw Object.assign(new Error(
-          `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
-        ), { error_type: "tag_scope_violation" });
-      }
-      // vault#669: runtime type guard — the `as string` cast below was a
-      // compile-time claim guarding nothing, so a write/admin caller could
-      // persist a non-string `description` (or crash serializeVaultConfig
-      // with `description.split is not a function`) and poison the NEXT
-      // MCP `initialize` (projectionToMarkdown's `description.trim()`).
-      // Reject non-string/non-null here as a structured invalid-params
-      // error: a duck-typed `error_type` throw, which the door answers as an
-      // isError refusal with its fields (core/src/mcp-refusal.ts) — the
-      // same shape core's own validation leaves take, no new error family. `null` stays legal: it clears the
-      // description. Cross-door parity with cloud#263 (closes the bun
-      // half of cloud#87).
-      if (params.description !== null && typeof params.description !== "string") {
-        throw Object.assign(new Error("description must be a string or null"), {
-          error_type: "invalid_description",
-          field: "description",
-          got: params.description,
-          hint: "pass a string, or null to clear the description",
-        });
-      }
-      config.description = params.description as string | null;
-      writeVaultConfig(config);
-    }
 
     const store = getVaultStore(vaultName);
     const includeStats = Boolean(params.include_stats);
@@ -1376,7 +668,12 @@ function overrideVaultInfo(
 
     const result: Record<string, unknown> = {
       name: config.name,
+      schema_version: SCHEMA_VERSION,
       description: servedDescription(config.name, config.description) ?? null,
+      record: {
+        system: ["id", "path", "extension", "created_at", "updated_at", "created_by", "updated_by"],
+        built_in: ["types", "tags", "body", "links", "files"],
+      },
       coordinates: {
         name: config.name,
         base_url: coords.hubOriginKnown ? `${coordBase}/vault/${config.name}` : null,
@@ -1401,6 +698,65 @@ function overrideVaultInfo(
     }
 
     return result;
+  };
+}
+
+function overrideUpdateVault(
+  tools: McpToolDef[],
+  vaultName: string,
+  auth: AuthResult | undefined,
+): void {
+  const updateVault = tools.find((t) => t.name === "update-vault");
+  if (!updateVault) return;
+
+  updateVault.execute = async (params) => {
+    // T-573: defense-in-depth alongside mcp-http.ts visibility filtering. Only
+    // unscoped, non-member admin connections may set or clear the vault description.
+    if (auth?.member === true) {
+      throw Object.assign(new Error(VAULT_DESCRIPTION_MEMBER), { error_type: "insufficient_scope", hint: MEMBER_HINT });
+    }
+    if (!auth || !hasScopeForVault(auth.scopes, vaultName, "admin")) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: updating the vault description requires the 'vault:admin' scope (or 'vault:${vaultName}:admin'). Granted scopes: ${auth?.scopes.join(" ") || "(none)"}.`,
+        ),
+        { error_type: "insufficient_scope" },
+      );
+    }
+    // T-419 (audit L3-01): the description is vault-wide (every AI
+    // connection's `initialize` carries it), so a tag-scoped admin session
+    // can't set it either. Same refusal as REST PATCH /api/vault.
+    if (auth.scoped_tags !== null) {
+      throw Object.assign(
+        new Error(
+          `Forbidden: this token is restricted to tags: ${auth.scoped_tags.join(", ")}. The vault description is vault-wide and needs a token with no tag restriction.`,
+        ),
+        { error_type: "tag_scope_violation" },
+      );
+    }
+
+    const config = readVaultConfig(vaultName);
+    if (!config) throw Object.assign(new Error(`Vault "${vaultName}" not found`), { error_type: "not_found" });
+
+    // vault#669: runtime type guard — reject non-string/non-null so a caller
+    // cannot persist a non-string description and poison the next MCP initialize.
+    // `null` stays legal: it clears the description.
+    if (params.description !== null && typeof params.description !== "string") {
+      throw Object.assign(new Error("description must be a string or null"), {
+        error_type: "invalid_description",
+        field: "description",
+        got: params.description,
+        hint: "pass a string, or null to clear the description",
+      });
+    }
+
+    config.description = params.description;
+    writeVaultConfig(config);
+
+    return {
+      name: config.name,
+      description: servedDescription(config.name, config.description) ?? null,
+    };
   };
 }
 
@@ -1742,12 +1098,15 @@ async function mintAction(
   // `vault:<name>:<verb>` form hub's attenuation guard requires. Tag-scoping
   // (when the caller is tag-scoped) rides along as `permissions.scoped_tags`
   // so the minted hub JWT carries the same restriction — vault enforces it on
-  // read via C0 (vault#403). Unscoped callers omit `permissions`.
+  // read via C0 (vault#403). A skills pin rides along the same way (T-641 K2:
+  // the hub refuses a pinned minter's pass without it). Unscoped, unpinned
+  // callers omit `permissions`.
   const narrowedScopes = requested.map((s) => narrowScopeForVault(s, vaultName));
-  const permissions =
-    auth.scoped_tags && auth.scoped_tags.length > 0
-      ? { scoped_tags: auth.scoped_tags }
-      : undefined;
+  const carried = {
+    ...(auth.scoped_tags && auth.scoped_tags.length > 0 ? { scoped_tags: auth.scoped_tags } : {}),
+    ...(auth.skills_pin ? { skills_pin: auth.skills_pin } : {}),
+  };
+  const permissions = Object.keys(carried).length > 0 ? carried : undefined;
 
   const minted = await mintHubJwt({
     hubOrigin: hub.url,
@@ -1927,12 +1286,4 @@ function listAction(vaultName: string, auth: AuthResult): Record<string, unknown
   // Each key by its name (the `name` it was minted with, else its description), which revoke also takes.
   const tokens = listMcpMintedHubJwts(store.db, auth.caller_jti, vaultName).map((t) => ({ name: t.label, ...t }));
   return { action: "list", tokens };
-}
-
-/** The warnings a tag-scoped session may see: those that carry no tag or record information (`scan`, how a hybrid search ran, and that a search fell back to any word). */
-function scopeSafeWarnings(warnings: unknown): { warnings?: unknown[] } {
-  if (!Array.isArray(warnings)) return {};
-  // `search_auto` and `semantic_unavailable` (hybrid search) say how the search ran, not what is in the vault.
-  const kept = warnings.filter((w) => ["scan", "search_auto", "semantic_unavailable", "search_any_word"].includes((w as { code?: unknown } | null)?.code as string));
-  return kept.length > 0 ? { warnings: kept } : {};
 }

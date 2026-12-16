@@ -65,9 +65,13 @@ const EXPECTED: ReadonlyArray<{
   { name: "rename-tag", requiredVerb: "admin", condition: "core", hasResultContent: false },
   { name: "merge-tags", requiredVerb: "admin", condition: "core", hasResultContent: false },
   { name: "find-path", requiredVerb: "read", condition: "core", hasResultContent: false },
+  // T-721: an applet checked as the app would run it; writes nothing.
+  { name: "check-applet", requiredVerb: "read", condition: "core", hasResultContent: false },
   { name: "vault-info", requiredVerb: "read", condition: "core", hasResultContent: false },
+  { name: "update-vault", requiredVerb: "admin", condition: "core", hasResultContent: false },
   { name: "prune-schema", requiredVerb: "admin", condition: "core", hasResultContent: false },
-  // 0.9.2: reached only as manage-types {action: "migrate"} (mcp-short.ts FOLD_ONLY).
+  // 0.9.2: reached only as manage-types {action: "migrate"} / {action: "promote"} (mcp-short.ts FOLD_ONLY).
+  { name: "promote-tag", requiredVerb: "admin", condition: "core", hasResultContent: false },
   { name: "migrate-field", requiredVerb: "admin", condition: "core", hasResultContent: false },
   { name: "doctor", requiredVerb: "read", condition: "core", hasResultContent: false },
   { name: "request-attachment-upload", requiredVerb: "write", condition: "attachment-tickets", hasResultContent: false },
@@ -98,10 +102,10 @@ describe("MCP_TOOL_MANIFEST — shape", () => {
 });
 
 describe("generateMcpTools — conditional inclusion (byte-for-byte with main)", () => {
-  test("no seams → exactly the 14 core-condition tools, in manifest order", () => {
+  test("no seams → exactly the 17 core-condition tools, in manifest order", () => {
     const tools = generateMcpTools(fakeStore);
     expect(names(tools)).toEqual(EXPECTED.filter((e) => e.condition === "core").map((e) => e.name));
-    expect(tools.length).toBe(14);
+    expect(tools.length).toBe(17);
   });
 
   test("attachmentTickets seam appends the 2 ticket tools (upload=write, download=read)", () => {
@@ -109,7 +113,7 @@ describe("generateMcpTools — conditional inclusion (byte-for-byte with main)",
     expect(names(tools)).toEqual(
       EXPECTED.filter((e) => e.condition === "core" || e.condition === "attachment-tickets").map((e) => e.name),
     );
-    expect(tools.length).toBe(16);
+    expect(tools.length).toBe(19);
   });
 
   test("attachmentBytes seam appends read-attachment only", () => {
@@ -117,7 +121,7 @@ describe("generateMcpTools — conditional inclusion (byte-for-byte with main)",
     expect(names(tools)).toEqual(
       EXPECTED.filter((e) => e.condition === "core" || e.condition === "attachment-bytes").map((e) => e.name),
     );
-    expect(tools.length).toBe(15);
+    expect(tools.length).toBe(18);
   });
 
   test("the ticket seam's storeUpload adds add-attachment (T-476)", () => {
@@ -128,10 +132,10 @@ describe("generateMcpTools — conditional inclusion (byte-for-byte with main)",
     expect(tools.find((t) => t.name === "add-attachment")?.requiredVerb).toBe("write");
   });
 
-  test("every seam → all 18 tools in emission order", () => {
+  test("every seam → all 21 tools in emission order", () => {
     const tools = generateMcpTools(fakeStore, { ...storeOpts, ...bytesOpts });
     expect(names(tools)).toEqual(EXPECTED.map((e) => e.name));
-    expect(tools.length).toBe(18);
+    expect(tools.length).toBe(21);
   });
 });
 

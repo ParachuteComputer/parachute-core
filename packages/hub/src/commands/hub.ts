@@ -498,7 +498,7 @@ export async function hubSetRootMode(
 
   if (raw === "serve-app") {
     log("✓ Bare `/` now serves the Parachute app (root_mode=serve-app).");
-    log("  Requires the app to be installed (`parachute install app`); otherwise `/`");
+    log("  Requires the app to be installed (`parachute setup`, then pick app); otherwise `/`");
     log("  falls back to the redirect. Takes effect on the next request, no restart.");
     log("  Revert with: parachute hub set-root-mode redirect  (or --clear)");
   } else {
@@ -597,7 +597,7 @@ Subcommands:
                       the bare \`/\` 302s to the set-root-redirect target) or
                       \`serve-app\` (the hub SERVES the installed Parachute app AT
                       \`/\`, the hosted-door experience, no redirect hop). serve-app
-                      needs the app installed (\`parachute install app\`); until then
+                      needs the app installed (\`parachute setup\`); until then
                       \`/\` falls back to the redirect. Stored in hub_settings.root_mode;
                       takes effect on the next request, no restart. Pass --clear to
                       revert to the redirect default. (Env equivalent: PARACHUTE_HUB_ROOT_MODE.)

@@ -1,11 +1,14 @@
+import { backupHealth } from "../backup-health.ts";
+import { vaultsMissingData } from "../vault-data-missing.ts";
+import { checkDatabases } from "./doctor-data.ts";
+import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "../config.ts";
 import { servingCoreVaultDir } from "../core-host.ts";
-import { readHubPort } from "../hub-control.ts";
+import { hubPort, recordedHubPort } from "../hub-control.ts";
 import { hubDbPath, openHubDb } from "../hub-db.ts";
 import { type SelfProbeState, readHubInstanceFile } from "../hub-instance.ts";
 import {
-  HUB_UNIT_DEFAULT_PORT,
   type HubUnitDeps,
   type HubUnitState,
   type HubUnitStateResult,
@@ -369,11 +372,26 @@ export async function status(opts: StatusOpts = {}): Promise<number> {
     sup,
   });
   renderRows(rows, print);
+  // The home's backup (T-700 F6): one line, from core's probe (backup-health.ts); nothing when the hub runs alone.
+  const backup = backupHealth();
+  if (backup) print(`backup: ${backup.status}: ${backup.detail}`);
+  // A vault whose vault.db is gone (T-700 P0-1): served as 503, never made again empty. Named here, and a failure.
+  const lost = vaultsMissingData(configDir);
+  for (const v of lost) {
+    print(`vault ${v}: DATA MISSING: ${join(configDir, "vault", "data", v, "vault.db")} is gone; the vault answers 503 until it is back. \`parachute backup verify\`, then \`parachute restore <snapshot> --vault ${v} --as ${v}-recovered\` (\`parachute restore\` lists the snapshots); then \`parachute backup now\`, \`parachute vault rm ${v} --yes\` and \`parachute vault rename ${v}-recovered ${v} --yes\` give it back its name, and its keys must be issued again.`);
+  }
+  // A database that is there but damaged (R3-P2-14): doctor's own read-only check (PRAGMA quick_check). The server
+  // keeps serving the other vaults and answers 503 for this one (R3-P1-15); status names it, and fails.
+  const damaged = checkDatabases(configDir, false).filter((c) => c.status === "fail" && !lost.some((v) => c.name === `database:vault:${v}`));
+  for (const c of damaged) {
+    const v = c.name.startsWith("database:vault:") ? c.name.slice("database:vault:".length) : null;
+    print(`${v ? `vault ${v}` : "hub.db"}: DAMAGED: ${c.detail}${c.fix ? ` Fix: \`${c.fix}\`.` : ""}`);
+  }
   // A row is `healthy: false` + `!skipped` only when the supervisor (or the
   // hub-row manager/health composition) says so (crashed / failing). A
   // stopped/inactive row is expected (skipped, exit 0); a `failing` one exits 1.
   const anyUnhealthy = rows.some((r) => !r.skipped && !r.healthy);
-  return anyUnhealthy ? 1 : 0;
+  return anyUnhealthy || lost.length || damaged.length ? 1 : 0;
 }
 
 /**
@@ -499,12 +517,11 @@ function resolveStatusSupervisor(opts: StatusOpts["supervisor"]): ResolvedStatus
 
 /**
  * Resolve the issuer the operator token is validated against — the hub's
- * current loopback origin. Mirrors lifecycle.ts's `resolveOperatorTokenIssuer`
- * fallback (`readHubPort ?? HUB_UNIT_DEFAULT_PORT`); both resolve to 1939 under
- * canonical-ports, so they agree with what `auth rotate-operator` minted under.
+ * current loopback origin on {@link recordedHubPort}, the port `resolveHubIssuer`
+ * mints operator tokens under.
  */
 function statusOperatorTokenIssuer(configDir: string): string {
-  return `http://127.0.0.1:${readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT}`;
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 /**
@@ -579,7 +596,7 @@ interface BuildSupervisorRowsArgs {
  */
 async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<StatusRow[]> {
   const { manifest, configDir, installSourceDeps, servedResolutionDeps, hubSrcDir, sup } = args;
-  const port = readHubPort(configDir) ?? HUB_UNIT_DEFAULT_PORT;
+  const port = hubPort(configDir);
 
   // Probe the hub once: it's both the hub row's liveness signal AND the gate for
   // whether the supervisor (module states) is reachable. Bounded; never throws.
@@ -604,7 +621,8 @@ async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<Statu
         db,
         issuer: statusOperatorTokenIssuer(configDir),
         configDir,
-        ...(sup.baseUrl !== undefined ? { baseUrl: sup.baseUrl } : {}),
+        // The hub where it was found (T-700 P1-2), not 1939 by default.
+        baseUrl: sup.baseUrl ?? `http://127.0.0.1:${port}`,
       });
     } catch (err) {
       if (err instanceof NoOperatorTokenError) {
@@ -614,12 +632,11 @@ async function buildSupervisorRows(args: BuildSupervisorRowsArgs): Promise<Statu
         // the actual unblocking step. We still can't read run-state, but the hub
         // is up — degrade gracefully (§6.4), do NOT 401-crash status (#700).
         moduleReadNote =
-          "couldn't read live module state — run `parachute auth set-password` to create the first admin (then `parachute auth rotate-operator`)";
+          "couldn't read live module state — run `parachute user password` to create the first admin";
       } else if (err instanceof OperatorTokenExpiredError) {
-        // Token exists but is stale: an admin already exists, so re-minting works.
-        // Keep the rotate-operator guidance.
+        // Token exists but is stale: an admin already exists, so refreshing works.
         moduleReadNote =
-          "couldn't read live module state — run `parachute auth rotate-operator` to mint an operator token";
+          "couldn't read live module state — run `parachute user password` to refresh the operator credential";
       } else {
         // HTTP error / parse / anything else — degrade with the message.
         moduleReadNote = `couldn't read live module state (${

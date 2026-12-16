@@ -160,7 +160,7 @@ export function buildInitSummaryLines(input: InitSummaryInput): string[] {
       lines.push(`  Claude Code:    ${claudeAddCmd}`);
       lines.push(`  Other clients (Codex, Goose, OpenCode, Cursor, Zed, Cline): point them at the connector URL above.`);
     }
-    lines.push(`  Need a header-auth token for a script? parachute auth mint-token --scope vault:${vaultName}:read`);
+    lines.push(`  Need a header-auth key for a script? parachute keys new <name> --vault ${vaultName} --can read`);
   }
 
   lines.push("");

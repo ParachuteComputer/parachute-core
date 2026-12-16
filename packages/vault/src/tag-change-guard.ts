@@ -1,6 +1,7 @@
 /**
  * The box's holder source for the one tag-change guard (core/src/tag-change-guard.ts `tagChangeGuard`, scope gap 6,
- * T-576): the live hub keys limited to tags, this vault's `private_tags` and its published tag.
+ * T-576): the live hub keys limited to tags, the in-force door grants in this vault's own `grants` table (T-292 G6),
+ * this vault's `private_tags` and its published tag.
  *
  * The keys live in the hub's database (`hub.db`, `keys` joined to `tokens`), beside this vault in the same home; the
  * vault reads them read-only. No hub.db (a vault run on its own, or a test) means no keys. A hub.db that exists but
@@ -9,6 +10,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { grantReach, grantState, listGrants } from "../core/src/grants.ts";
 import type { TagHolderKey, TagHolders } from "../core/src/tag-change-guard.ts";
 import { CONFIG_DIR, readPrivateTagsConfig, readVaultConfig } from "./config.ts";
 
@@ -54,11 +56,48 @@ export function liveScopedKeys(vaultName: string, now: Date = new Date()): TagHo
   }
 }
 
-/** What decides who sees what in box vault `vaultName`: its hub's tag-limited keys, `private_tags`, published tag. */
-export function boxTagHolders(vaultName: string): TagHolders {
+/** Live in-force door grants stored in the vault's own `grants` table (G6). */
+export function liveGrantHolders(db: Database, now: Date = new Date()): TagHolderKey[] | { unreadable: string } {
+  try {
+    const out: TagHolderKey[] = [];
+    for (const g of listGrants(db)) {
+      if (grantState(g, now) !== "in_force") continue;
+      const tags = grantReach(g).types;
+      // Named by its grantee key (`key:<name>`), as hub keys are named, never by the grant id.
+      if (tags.length > 0) out.push({ name: g.grantee.replace(/^key:/, ""), tags });
+    }
+    return out;
+  } catch (err) {
+    return { unreadable: (err as Error)?.message ?? String(err) };
+  }
+}
+
+function mergeHolderKeys(
+  a: TagHolderKey[] | { unreadable: string },
+  b: TagHolderKey[] | { unreadable: string },
+): TagHolderKey[] | { unreadable: string } {
+  if (!Array.isArray(a)) return a;
+  if (!Array.isArray(b)) return b;
+  if (b.length === 0) return a;
+  const byName = new Map<string, Set<string>>();
+  for (const k of [...a, ...b]) {
+    let set = byName.get(k.name);
+    if (!set) {
+      set = new Set<string>();
+      byName.set(k.name, set);
+    }
+    for (const t of k.tags) set.add(t);
+  }
+  return [...byName.entries()].map(([name, tags]) => ({ name, tags: [...tags] }));
+}
+
+/** What decides who sees what in box vault `vaultName`: its hub's tag-limited keys, live vault grants, `private_tags`, published tag. */
+export function boxTagHolders(vaultName: string, db?: Database, now: Date = new Date()): TagHolders {
   const priv = readPrivateTagsConfig(vaultName);
+  const hubKeys = liveScopedKeys(vaultName, now);
+  const grantKeys = db ? liveGrantHolders(db, now) : [];
   return {
-    keys: liveScopedKeys(vaultName),
+    keys: mergeHolderKeys(hubKeys, grantKeys),
     privateTags: priv.kind === "ok" ? priv.tags : priv.kind === "invalid" ? { unreadable: priv.reason } : [],
     publishedTag: readVaultConfig(vaultName)?.published_tag ?? "publish",
   };

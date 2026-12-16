@@ -6,9 +6,11 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, beingMadeResponse } from "./vault-store.ts";
+import { getVaultStore, evictVaultStore, clearVaultStoreCache, VaultBeingMadeError, VaultDataMissingError, VaultDataUnreadableError, vaultUnavailableResponse } from "./vault-store.ts";
+import { copyFileSync, readFileSync, writeFileSync } from "fs";
+import { existsSync } from "fs";
 import { writeVaultConfig } from "./config.ts";
-import { vaultDir } from "./config.ts";
+import { vaultDir, vaultDbPath } from "./config.ts";
 import { openVaultDb } from "./db.ts";
 
 let home: string;
@@ -62,11 +64,79 @@ describe("a vault being made over an old one", () => {
     let caught: unknown;
     try { getVaultStore("making"); } catch (err) { caught = err; }
     expect(caught).toBeInstanceOf(VaultBeingMadeError);
-    const res = beingMadeResponse(caught, { "X-Test": "1" })!;
+    const res = vaultUnavailableResponse(caught, { "X-Test": "1" })!;
     expect(res.status).toBe(503);
     expect(res.headers.get("Retry-After")).toBe("1");
     expect(res.headers.get("X-Test")).toBe("1");
     expect(((await res.json()) as { error_type: string }).error_type).toBe("vault_being_made");
-    expect(beingMadeResponse(new Error("boom"))).toBeNull();
+    expect(vaultUnavailableResponse(new Error("boom"))).toBeNull();
+  });
+});
+
+describe("a registered vault whose vault.db is gone (T-700 P0-1)", () => {
+  test("is never made again empty: getVaultStore throws vault_data_missing, served as 503 naming the file", async () => {
+    writeVaultConfig({ name: "lost", api_keys: [], created_at: new Date().toISOString() } as never);
+    getVaultStore("lost"); // made the way `vault new` makes it: its vault.yaml, then its database
+    clearVaultStoreCache(); // a restart: nothing cached
+    rmSync(vaultDbPath("lost"));
+    let caught: unknown;
+    try { getVaultStore("lost"); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(VaultDataMissingError);
+    expect(existsSync(vaultDbPath("lost"))).toBe(false); // no empty database in its place
+    const res = vaultUnavailableResponse(caught)!;
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error_type: string; message: string; missing: string };
+    expect(body.error_type).toBe("vault_data_missing");
+    expect(body.missing).toBe("vault/data/lost/vault.db"); // never the home's absolute path
+    expect(JSON.stringify(body)).not.toContain(vaultDbPath("lost"));
+    expect(body.message).toContain("parachute backup verify");
+    expect(body.message).toContain("parachute restore <snapshot> --vault lost --as lost-recovered");
+    // R4-P2-01: and how the restored copy takes back the name, and that its keys must be issued again.
+    expect(body.message).toContain("`parachute vault rm lost --yes`, then `parachute vault rename lost-recovered lost --yes`");
+    expect(body.message).toContain("must then be issued again");
+  });
+
+  test("the process making a vault (it wrote the first vault.yaml) still creates its vault.db", () => {
+    writeVaultConfig({ name: "fresh", api_keys: [], created_at: new Date().toISOString() } as never);
+    getVaultStore("fresh");
+    expect(existsSync(vaultDbPath("fresh"))).toBe(true);
+  });
+});
+
+describe("a registered vault whose vault.db is damaged (R3-P1-15)", () => {
+  test("is never opened again or replaced: served as 503 naming the restore, until the file changes", async () => {
+    writeVaultConfig({ name: "hurt", api_keys: [], created_at: new Date().toISOString() } as never);
+    const store = getVaultStore("hurt");
+    await store.createNote("made-up: kept", { path: "kept" });
+    store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    clearVaultStoreCache(); // a restart
+    const good = join(tmpdir(), `hurt-good-${process.pid}.db`);
+    copyFileSync(vaultDbPath("hurt"), good);
+    const bytes = readFileSync(vaultDbPath("hurt"));
+    bytes.fill(0x41, 0, 8192);
+    writeFileSync(vaultDbPath("hurt"), bytes);
+
+    let caught: unknown;
+    try { getVaultStore("hurt"); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(VaultDataUnreadableError);
+    expect(readFileSync(vaultDbPath("hurt")).equals(bytes)).toBe(true); // left exactly as it was
+    // Marked: the next call doesn't touch the file again.
+    expect(() => getVaultStore("hurt")).toThrow(VaultDataUnreadableError);
+    const res = vaultUnavailableResponse(caught)!;
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error_type: string; message: string; file: string; hint: string };
+    expect(body.error_type).toBe("vault_data_unreadable");
+    expect(body.file).toBe("vault/data/hurt/vault.db");
+    expect(JSON.stringify(body)).not.toContain(vaultDbPath("hurt"));
+    expect(body.hint).toBe("parachute restore <snapshot> --vault hurt --as hurt-recovered");
+    expect(body.message).toContain("`parachute vault rename hurt-recovered hurt --yes`");
+    // A backup leaves a damaged vault.db out, so the folder is copied aside instead of `parachute backup now`.
+    expect(body.message).toContain("copy its folder (vault/data/hurt in the Parachute home) somewhere safe");
+    expect(body.message).not.toContain("backup now");
+
+    // Put back (the file changes): opened again, the note there.
+    copyFileSync(good, vaultDbPath("hurt"));
+    rmSync(good);
+    expect((await getVaultStore("hurt").queryNotes({})).map((n) => n.path)).toEqual(["kept"]);
   });
 });

@@ -122,7 +122,7 @@ export function buildTranscriptNote(input: TranscriptNoteInput): {
   if (input.status === "failed") {
     metadata.transcript_error = input.error ?? "unknown error";
   }
-  const body = input.status === "complete" ? (input.text ?? "") : "";
+  const body = input.text ?? "";
   return {
     path: transcriptPathFor(input.attachmentPath),
     content: body,
@@ -136,7 +136,7 @@ export function buildTranscriptNote(input: TranscriptNoteInput): {
  * Create or update the transcript note at `<attachmentPath>.transcript.md`.
  *
  * - If no note exists at that path, creates one with the standard shape,
- *   establishes a `transcript_of` link to the attachment-owning note, and
+ *   establishes a `transcript-of` link to the attachment-owning note, and
  *   returns the new note.
  * - If a transcript note already exists (retry path), overwrites its content
  *   + metadata in place, preserves the existing note id, and returns the
@@ -157,12 +157,13 @@ export async function upsertTranscriptNote(
       metadata: built.metadata,
       // Preserve the original created_at; the retry doesn't reset it.
       skipUpdatedAt: false,
+      skillAuthority: "caller-may-not",
     });
     // Re-apply tags via tagNote — updateNote() doesn't accept a tags field
     // (the engine treats tag mutation as a separate op). tagNote upserts
     // existing tags (no duplicates), so it's safe to call even when tags
     // are unchanged from the prior write.
-    await store.tagNote(existing.id, built.tags);
+    await store.tagNote(existing.id, built.tags, { skillAuthority: "caller-may-not" });
     const updated = await store.getNote(existing.id);
     return updated ?? existing;
   }
@@ -171,15 +172,18 @@ export async function upsertTranscriptNote(
     tags: built.tags,
     metadata: built.metadata,
     created_at: built.createdAt,
+    skillAuthority: "caller-may-not",
   });
   // Materialize the transcript-of relation as a typed link too, so graph
   // queries (find-path, neighborhood) surface the transcript without
-  // walking frontmatter. The relation is named "transcript_of" so it
-  // matches the frontmatter scalar; if the target note has been deleted
-  // by the time we get here (race during retry), skip silently — the
-  // frontmatter scalar still carries the relation for query-by-path.
+  // walking frontmatter. The link is "transcript-of", kebab-case like every
+  // other relationship name (T-655 B13); the `transcript_of` field beside it
+  // holds the audio's attachment path, not a reference, so it makes no link
+  // of its own. If the target note has been deleted by the time we get here
+  // (race during retry), skip silently — the frontmatter scalar still
+  // carries the relation for query-by-path.
   try {
-    await store.createLink(created.id, input.attachmentNoteId, "transcript_of");
+    await store.createLink(created.id, input.attachmentNoteId, "transcript-of");
   } catch {
     // Target may be missing or the link constraint may reject — failure
     // here doesn't invalidate the transcript itself, which is still

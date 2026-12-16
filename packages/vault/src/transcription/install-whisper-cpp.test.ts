@@ -99,6 +99,57 @@ describe("planBinaryStrategy", () => {
     expect(plan.binary.kind).toBe("already-present");
     expect(plan.supported).toBe(true);
   });
+
+  test("Spark regression: wrong-arch binary on disk is NOT 'already-present' — plans replacement tarball", () => {
+    const plan = planWhisperInstall(undefined, {
+      platform: "linux",
+      arch: "arm64",
+      totalRamBytes: 16 * GB,
+      env,
+      resolveExisting: () => "/ph/transcription/bin/parakeet-cli",
+      checkBinaryArch: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(plan.binary.kind).toBe("tarball");
+    if (plan.binary.kind === "tarball") {
+      expect(plan.binary.assetName).toBe("whisper-bin-ubuntu-arm64.tar.gz");
+    }
+    expect(plan.replacingBinary?.path).toBe("/ph/transcription/bin/parakeet-cli");
+    expect(plan.replacingBinary?.reason).toContain("linux/x86-64");
+    const desc = describeWhisperPlan(plan).join("\n");
+    expect(desc).toContain("Replace:");
+    expect(desc).toContain("whisper-bin-ubuntu-arm64.tar.gz");
+  });
+
+  test("wrong-arch Mach-O binary on macOS plans Homebrew replacement instead of already-present", () => {
+    const plan = planWhisperInstall(undefined, {
+      platform: "darwin",
+      arch: "arm64",
+      totalRamBytes: 16 * GB,
+      env,
+      resolveExisting: () => "/usr/local/bin/parakeet-cli",
+      checkBinaryArch: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "macho",
+        binaryArch: "darwin/x86-64",
+        hostPlatform: "darwin",
+        hostArch: "arm64",
+        reason: "parakeet-cli is built for darwin/x86-64 (Mach-O)",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(plan.binary.kind).toBe("homebrew");
+    expect(plan.replacingBinary?.path).toBe("/usr/local/bin/parakeet-cli");
+  });
 });
 
 describe("model selection", () => {

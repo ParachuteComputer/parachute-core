@@ -4,8 +4,7 @@ import { EmbeddingError } from "../../core/src/embedding/provider.ts";
 
 /**
  * The real `@huggingface/transformers` pipeline is mocked so no model
- * download / ONNX runtime call happens in the test suite (same convention
- * as `onnx-asr.test.ts` mocking its subprocess) — the bun+onnxruntime
+ * download / ONNX runtime call happens in the test suite — the bun+onnxruntime
  * end-to-end verdict is verified manually (see this module's doc comment)
  * and documented in the PR, not re-run on every `bun test`.
  */

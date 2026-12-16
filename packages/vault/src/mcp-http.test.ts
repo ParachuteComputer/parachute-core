@@ -25,7 +25,7 @@ import { handleMcp } from "./mcp-http.ts";
 import { docsPageUrl, refusalTopic } from "../core/src/docs-tool.ts";
 import pkg from "../package.json" with { type: "json" };
 import { plainMessage, refusalOfError, refusalOfReply } from "../core/src/mcp-refusal.ts";
-import { generateMcpTools, type McpToolDef } from "../core/src/mcp.ts";
+import { generateMcpTools, ConflictError, type McpToolDef } from "../core/src/mcp.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { AuthResult } from "./auth.ts";
 
@@ -143,6 +143,14 @@ describe("refusalOfError — the one mapping from a thrown error to a refusal (T
     expect(refusalOfReply({ error: "Forbidden", message: "no" })).toEqual({ error_type: "forbidden", message: "no" });
     expect(refusalOfReply({ id: "n1" })).toBeNull();
   });
+
+  test("ConflictError refusal hint names updatedAt (not updated_at) and if_updated_at (T-592 F7)", () => {
+    const out = refusalOfError(new ConflictError("n1", "Notes/A", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"));
+    expect(out?.error_type).toBe("conflict");
+    expect(out?.hint).toContain("updatedAt");
+    expect(out?.hint).toContain("if_updated_at");
+    expect(out?.hint).not.toMatch(/current\s+`?updated_at`?/);
+  });
 });
 
 /** T-476: every refusal carries `docs`, the page with its fix for this box's version (core/src/docs-tool.ts). */
@@ -223,7 +231,7 @@ describe("handleMcp refusals — end to end (vault#555 fix 6, T-476)", () => {
     expect(body.result.structuredContent).toEqual({
       error_type: "unknown_tool",
       // T-476: the caller's own level, the same words whether the tool exists above it or not at all
-      message: "Unknown tool: nope. tools/list names every tool this connection has.",
+      message: "Unknown tool: nope. tools/list names this connection's tools (old names it still answers are left off the list).",
       tool: "nope",
       docs: docsFor("unknown_tool"),
     });
@@ -239,7 +247,7 @@ describe("unknown_tool says the level that decides what is listed (T-476)", () =
     });
     const auth = { ...fullAuth(), scoped_tags: ["projects"] };
     const body: any = await (await handleMcp(req, toolsWith(() => ({})), "test-server", "v", auth, "")).json();
-    expect(body.result.structuredContent.message).toBe("Unknown tool: nope. tools/list names every tool this connection has.");
+    expect(body.result.structuredContent.message).toBe("Unknown tool: nope. tools/list names this connection's tools (old names it still answers are left off the list).");
   });
 });
 
@@ -261,28 +269,68 @@ describe("note mutation tools require an id (vault#705)", () => {
   }
 });
 
-// T-456: a tool's MCP annotations follow what the connection can do with it. vault-info sets the vault-wide
-// description only for an admin with no tag scope (mcp-tools.ts refuses a tag-scoped one), so for a tag-scoped admin
-// it must not say it changes things, and for a plain admin it must not say read-only.
+// T-456, T-573: a tool's MCP annotations follow what the connection can do with it.
+// `vault-info` is strictly read-only at every level; `update-vault` is listed only
+// for unscoped non-member admin connections.
 describe("tools/list annotations follow the caller's level", () => {
   const tools = () => [
     { name: "vault-info", description: "d", inputSchema: { type: "object", properties: {} }, requiredVerb: "read" as const, execute: () => ({}) },
+    { name: "update-vault", description: "d", inputSchema: { type: "object", properties: {} }, requiredVerb: "admin" as const, execute: () => ({}) },
   ];
-  async function vaultInfoHints(auth: AuthResult): Promise<Record<string, unknown> | undefined> {
+  async function listedTools(auth: AuthResult): Promise<Array<{ name: string; title?: unknown; annotations?: Record<string, unknown> }>> {
     const req = new Request("http://localhost:1940/vault/v/mcp", {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     });
     const res: any = await (await handleMcp(req, tools, "test-server", "v", auth, "")).json();
-    return res.result.tools.find((t: { name: string }) => t.name === "vault-info")?.annotations;
+    return res.result.tools;
   }
 
-  test("an admin's vault-info is a change, and a writer's (it may set a missing description, T-476); a tag-scoped key's is read-only", async () => {
-    expect((await vaultInfoHints(fullAuth()))?.readOnlyHint).toBe(false);
-    expect((await vaultInfoHints({ ...fullAuth(), scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
-    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] }))?.readOnlyHint).toBe(false);
-    expect((await vaultInfoHints({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"], scoped_tags: ["work"] }))?.readOnlyHint).toBe(true);
+  test("vault-info is strictly read-only at every level; update-vault is listed only for unscoped non-member admin", async () => {
+    const admin = await listedTools(fullAuth());
+    const scopedAdmin = await listedTools({ ...fullAuth(), scoped_tags: ["work"] });
+    const memberAdmin = await listedTools({ ...fullAuth(), member: true });
+    const writer = await listedTools({ ...fullAuth(), scopes: ["vault:v:read", "vault:v:write"] });
+    const reader = await listedTools({ ...fullAuth(), scopes: ["vault:v:read"] });
+
+    for (const list of [admin, scopedAdmin, memberAdmin, writer, reader]) {
+      expect(list.find((t) => t.name === "vault-info")?.annotations).toEqual({
+        title: "Vault info",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+
+    expect(admin.find((t) => t.name === "update-vault")?.annotations).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(scopedAdmin.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(memberAdmin.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(writer.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(reader.find((t) => t.name === "update-vault")).toBeUndefined();
+  });
+
+  test("tools/list emits both top-level title and annotations.title for every tool (T-573)", async () => {
+    const req = new Request("http://localhost:1940/vault/v/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const res: any = await (await handleMcp(req, tools, "test-server", "v", fullAuth(), "")).json();
+    const listed: { name: string; title?: unknown; annotations?: { title?: unknown } }[] = res.result.tools;
+    expect(listed.length).toBeGreaterThan(0);
+    for (const t of listed) {
+      expect({ tool: t.name, title: typeof t.title === "string" && t.title.trim() !== "" && t.title !== t.name }).toEqual({ tool: t.name, title: true });
+      expect({ tool: t.name, same: t.annotations?.title }).toEqual({ tool: t.name, same: t.title });
+    }
+    expect(listed.find((t) => t.name === "vault-info")?.title).toBe("Vault info");
   });
 });
 

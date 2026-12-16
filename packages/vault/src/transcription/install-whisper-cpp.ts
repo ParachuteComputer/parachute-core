@@ -42,7 +42,14 @@ import {
   pickDefaultModel,
   type TranscriptionModel,
 } from "./models.ts";
-import { binaryNameFor, managedBinDir, managedModelDir } from "./resolve-binary.ts";
+import {
+  binaryNameFor,
+  checkBinaryArch,
+  managedBinDir,
+  managedModelDir,
+  type BinaryArchCheckResult,
+  type CheckBinaryArchOpts,
+} from "./resolve-binary.ts";
 
 /** whisper.cpp release the Linux tarballs are pulled from. */
 export const WHISPER_CPP_VERSION = "1.9.1";
@@ -72,6 +79,8 @@ export interface WhisperInstallPlan {
   supported: boolean;
   /** Set when the box has less RAM than the chosen model wants. */
   ramWarning?: string;
+  /** Set when an existing binary on disk failed the arch check and will be replaced. */
+  replacingBinary?: { path: string; reason: string };
 }
 
 export interface PlanDeps {
@@ -81,14 +90,20 @@ export interface PlanDeps {
   env?: NodeJS.ProcessEnv;
   /** Existing binary probe — lets the plan report "already present". */
   resolveExisting?: (engine: "whisper" | "parakeet") => string | undefined;
+  /** Binary header architecture check (tests inject). */
+  checkBinaryArch?: (binPath: string, opts?: CheckBinaryArchOpts) => BinaryArchCheckResult;
+  /** When true, ignore any already-present binary and plan a fresh install. */
+  force?: boolean;
 }
 
 /**
  * Decide how to get the binaries for this host.
  *
- * `already-present` short-circuits everything: an operator who ran `brew
- * install whisper-cpp` themselves, or who is re-running install, shouldn't
- * trigger another package-manager round trip.
+ * `already-present` short-circuits everything ONLY when the existing binary
+ * passes the ELF/Mach-O architecture header check for this host (and `force`
+ * is not set). A wrong-architecture or corrupt binary on disk is never treated
+ * as already present — we fall through to the host's real install strategy so
+ * setup replaces it cleanly.
  */
 export function planBinaryStrategy(
   model: TranscriptionModel,
@@ -96,9 +111,17 @@ export function planBinaryStrategy(
 ): BinaryStrategy {
   const platform = deps.platform ?? process.platform;
   const arch = deps.arch ?? process.arch;
+  const checkArch = deps.checkBinaryArch ?? checkBinaryArch;
 
-  const existing = deps.resolveExisting?.(model.engine);
-  if (existing) return { kind: "already-present", path: existing };
+  if (!deps.force) {
+    const existing = deps.resolveExisting?.(model.engine);
+    if (existing) {
+      const archCheck = checkArch(existing, { platform, arch });
+      if (archCheck.ok) {
+        return { kind: "already-present", path: existing };
+      }
+    }
+  }
 
   if (platform === "darwin") {
     // No macOS CLI tarball exists upstream — the macOS artifact is an
@@ -168,6 +191,16 @@ export function planWhisperInstall(
     };
   }
 
+  const checkArch = deps.checkBinaryArch ?? checkBinaryArch;
+  let replacingBinary: { path: string; reason: string } | undefined;
+  const existing = deps.resolveExisting?.(model.engine);
+  if (existing) {
+    const archCheck = checkArch(existing, { platform, arch });
+    if (!archCheck.ok) {
+      replacingBinary = { path: existing, reason: archCheck.reason };
+    }
+  }
+
   const binary = planBinaryStrategy(model, deps);
   const ramWarning =
     totalRamMb < model.minRamMb
@@ -188,6 +221,7 @@ export function planWhisperInstall(
         : managedBinDir(env),
     supported: binary.kind !== "unsupported",
     ramWarning,
+    replacingBinary,
   };
 }
 
@@ -198,6 +232,10 @@ export function describeWhisperPlan(plan: WhisperInstallPlan): string[] {
   lines.push(`Model:  ${plan.model.label} (${plan.model.sizeMb} MB)`);
   lines.push(`        ${plan.model.note}`);
   lines.push(`        → ${plan.modelPath}`);
+
+  if (plan.replacingBinary) {
+    lines.push(`Replace: ${plan.replacingBinary.path} (incompatible binary — ${plan.replacingBinary.reason})`);
+  }
 
   switch (plan.binary.kind) {
     case "already-present":

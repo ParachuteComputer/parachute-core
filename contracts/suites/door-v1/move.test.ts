@@ -1,15 +1,13 @@
 // 1.0 grants: what carries on a move (docs/SPEC-1.0-grants.md §9, §2.3). The export a move is made of holds every
 // statement word for word and the vault's own id, and never a credential.
 //
-// The export is read over HTTP, as the door suite's exit contract reads it. A box exports only by its own command,
-// which a contract can't run, so on a box these skip through `lacks("export-over-http")` (deliberate.json), never
-// quietly: there they are not shown red until the box's export is read by the runner or served over HTTP.
+// The export is read over HTTP, as the door suite's exit contract reads it.
 //
 // Red today: no door takes a signed statement, so the contract stops where `granted()` files one. Its body starts
 // with a grant that must be taken, so an export with no statements can't pass because none was ever filed.
 import { describe, expect, test } from "bun:test";
 import { LANE, NO_GRANTS, claimEvent, declareType, file, granted, linkEvent, newKey, ownerKey, records, red, revokeEvent, rest, runId, safeFetch, tokenAs, vaultUrl, type Event } from "./_grants.ts";
-import { lacks, token } from "../door/_door.ts";
+import { token } from "../door/_door.ts";
 import { untar, type TarFile } from "../door/_tar.ts";
 
 /** The vault's export over HTTP, as files. */
@@ -22,7 +20,7 @@ const text = (f: TarFile) => new TextDecoder().decode(f.bytes);
 /** An event as the vault must keep it: exactly the signed fields. */
 const signed = (e: Event) => ({ id: e.id, pubkey: e.pubkey, created_at: e.created_at, kind: e.kind, tags: e.tags, content: e.content, sig: e.sig });
 
-describe.skipIf(lacks("export-over-http"))("the export a move is made of", () => {
+describe("the export a move is made of", () => {
   test("setup holds today: the export is readable here, with the vault's own file", async () => {
     await records("write").make({ body: "something to export" });
     const names = (await exported()).map((f) => f.name);

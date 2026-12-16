@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import type { Note, NoteIndex, QueryOpts, QueryNotesPage, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
+import type { Note, NoteIndex, QueryOpts, QueryNotesPage, Store, VaultStats, VaultMap, VaultMapEntry, AggregateSpec, AggregateRow, SemanticSearchResult } from "./types.js";
 import { decodeVector, dot } from "./embedding/vector-codec.js";
-import { nonBlankContentClause } from "./embedding/vectors.js";
+import { embeddableClause } from "./embedding/vectors.js";
 import { normalizePath } from "./paths.js";
 import { bodyRevision } from "./line-edit.js";
 import { computeDisplayTitle, skipLeadingFrontmatter } from "./display-title.js";
@@ -28,20 +28,23 @@ import {
   type QueryHashInputs,
 } from "./cursor.js";
 import { getIndexedField, releaseField } from "./indexed-fields.js";
-import { assertNoAggregateScan } from "./query-warnings.js";
+import { assertNoAggregateScan, MAX_LIST_LIMIT } from "./query-warnings.js";
 import { computeExpandedTagCounts, loadTagHierarchy, stripTagHash } from "./tag-hierarchy.js";
 import { chunkForInClause, IN_VIA_JSON_EACH, jsonEachParam } from "./sql-in.js";
+import { getLinkCounts } from "./links.js";
 import {
   buildLiteralSearchQuery,
   extractLiteralBoostTerms,
   SEARCH_BM25_WEIGHTS,
   type SearchMode,
 } from "./search-query.js";
-import { generateUlid } from "./ulid.js";
+import { generateUlid, ULID_REGEX } from "./ulid.js";
 import { captureVersion, readPriorNoteRow, DEFAULT_HISTORY_POLICY, type HistoryPolicy } from "./history.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import { tagKinds, typeNamesAmong } from "./tag-kind.js";
 import { noteKeyName } from "./key-names.js";
+import { BuiltinTypeLockedError, builtinOf, isBuiltinType, isReservedParachuteName, sameJsonValue } from "./builtin-types.js";
+import type { SchemaField } from "./schema-defaults.js";
 
 /**
  * Write-attribution context (vault#298) — the two axes of provenance threaded
@@ -101,7 +104,7 @@ export function generateId(): string {
 export function createNote(
   db: Database,
   content: string,
-  opts?: { id?: string; path?: string; tags?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
+  opts?: { id?: string; path?: string; tags?: string[]; types?: string[]; metadata?: Record<string, unknown>; created_at?: string; extension?: string; actor?: string | null; via?: string | null },
 ): Note {
   const id = opts?.id ?? generateId();
   const createdAt = opts?.created_at ?? new Date().toISOString();
@@ -140,6 +143,9 @@ export function createNote(
   // row never lands with a NULL keyset key. Import's `restoreNoteTimestamps`
   // overwrites both columns from the exported bytes immediately after.
   const updatedAtMs = timestampToMs(createdAt) ?? Date.now();
+  // A caller-chosen id a record already has (T-679): a clean conflict, checked before the insert so it wins over a
+  // path conflict on the same resend, never SQLite's raw UNIQUE error.
+  if (opts?.id !== undefined && db.prepare("SELECT 1 FROM notes WHERE id = ?").get(id)) throw new IdConflictError(id);
   try {
     db.prepare(
       `INSERT INTO notes (id, content, path, metadata, created_at, updated_at, updated_at_ms, extension, created_by, created_via, last_updated_by, last_updated_via) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -152,6 +158,9 @@ export function createNote(
     throw err;
   }
 
+  if (opts?.types && opts.types.length > 0) {
+    typeNote(db, id, opts.types);
+  }
   if (opts?.tags && opts.tags.length > 0) {
     tagNote(db, id, opts.tags);
   }
@@ -168,11 +177,10 @@ export function getNote(db: Database, id: string): Note | null {
   return note;
 }
 
-/** Attach a note's tags, and the subset that are types (T-318 §8a). */
+/** Attach a note's `types` (from `record_types`) and `tags` (union of `record_names` for 0.8/0.9 compat; record door strips `types` out of `tags`). */
 function withTagsAndTypes(db: Database, note: Note): void {
+  note.types = getNoteTypes(db, note.id);
   note.tags = getNoteTags(db, note.id);
-  const types = typeNamesAmong(db, note.tags);
-  note.types = note.tags.filter((t) => types.has(t));
 }
 
 /**
@@ -242,18 +250,19 @@ export function extractH1Title(content: string): string | null {
  * id/path/basename gets one more chance against notes whose displayed
  * title differs from their path.
  *
- * This is a full-content scan: no index exists on "first heading line," so
- * every note's content is read once and matched in JS. Acceptable because
- * every call site reaches this ONLY after the cheap indexed lookups (id,
- * path, basename) have already missed — a rare fallback path, not the hot
- * resolution route.
+ * No index holds "first heading line", but the search index (`notes_fts`) holds every word of every body: a note
+ * whose H1 is `title` contains `title`'s words in a row, so the phrase query on the `content` column finds a
+ * superset of the answer, and each candidate is checked in JS. Before T-700 F10 this read the body of every note in
+ * the vault, and it runs for each `[[link]]` to a page not written yet on every save (260-760 ms per link at
+ * 50,000 notes). A title with no letter or digit gives the index no word to look up; only then is every body read.
  */
 export function findNotesByTitle(db: Database, title: string): { id: string; path: string | null }[] {
   const needle = title.trim().toLowerCase();
   if (!needle) return [];
   const index = resolutionIndexes.get(db);
   if (index) return index.titles.get(needle) ?? [];
-  const rows = db.prepare("SELECT id, path, content FROM notes").all() as {
+  const rows = (ftsCandidates(db, "content", needle, "n.id AS id, n.path AS path, n.content AS content") ??
+    db.prepare("SELECT id, path, content FROM notes").all()) as {
     id: string;
     path: string | null;
     content: string;
@@ -266,6 +275,24 @@ export function findNotesByTitle(db: Database, title: string): { id: string; pat
     }
   }
   return matches;
+}
+
+/**
+ * Notes the search index (`notes_fts`) finds for `text` as a phrase in one column, or null when it can't answer: the
+ * text has no letter or digit (unicode61 makes no token of it, so a phrase can't narrow), or the index is missing.
+ * The tokenizer folds case and stems the same way on both sides, so any note whose `column` holds `text` (in any
+ * ASCII case) is among the rows; callers check each row exactly. Rows come in table order.
+ */
+function ftsCandidates(db: Database, column: "path" | "content", text: string, select: string): unknown[] | null {
+  if (!/[\p{L}\p{N}]/u.test(text)) return null;
+  const phrase = `${column} : "${text.replace(/"/g, '""')}"`;
+  try {
+    return db.prepare(
+      `SELECT ${select} FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH ? ORDER BY n.rowid`,
+    ).all(phrase);
+  } catch {
+    return null;
+  }
 }
 
 /** A basename candidate, with what the SQL orders it by. */
@@ -395,6 +422,18 @@ export async function withTitleIndexAsync<T>(db: Database, fn: (rows: IndexedNot
 export function findNotesByBasename(db: Database, target: string): { id: string; path: string }[] {
   const index = resolutionIndexes.get(db);
   if (!index) {
+    // The words of `target` sit in a row in any path that equals it or ends with `/target`, so the search index's
+    // `path` column narrows to a few notes; each is checked as the SQL below would (ASCII case, whole suffix). The
+    // SQL form reads every path, so it is kept only for a target with no letter or digit.
+    const hits = ftsCandidates(db, "path", target, "n.id AS id, n.path AS path, n.extension AS extension") as PathHit[] | null;
+    if (hits) {
+      const key = asciiLower(target);
+      const suffix = `/${key}`;
+      return hits
+        .filter((h) => h.path !== null && (asciiLower(h.path) === key || asciiLower(h.path).endsWith(suffix)))
+        .sort((a, b) => compareBinary(a.path, b.path) || compareBinary(a.extension, b.extension))
+        .map(({ id, path }) => ({ id, path }));
+    }
     return db.prepare(`
       SELECT id, path FROM notes
       WHERE path IS NOT NULL
@@ -561,6 +600,91 @@ export class TransitionConflictError extends Error {
     this.to = to;
     this.current = current;
   }
+}
+
+/**
+ * Thrown by `createNote` when the caller chose an `id` that a record already has (T-679: a device picks the id of
+ * a record it saved offline, so a resent create must never make a second one). 409 at the HTTP layer. It carries
+ * only the id the caller sent: never the existing record's path, title or tags, which a tag-scoped caller may not
+ * see. The REST doors also raise it for an id that only the history still holds (a deleted record).
+ */
+export class IdConflictError extends Error {
+  code = "ID_CONFLICT" as const;
+  error_type = "id_conflict" as const;
+  id: string;
+
+  constructor(id: string) {
+    super(`id_conflict: a record with id "${id}" already exists`);
+    this.name = "IdConflictError";
+    this.id = id;
+  }
+}
+
+/** Thrown by `validateClientId` / `validateCreatedAt` (T-679): a create's caller-chosen `id` or `created_at` is not
+ *  one the vault takes. 400 at the HTTP layer. */
+export class CreateFieldError extends Error {
+  code = "INVALID_CREATE_FIELD" as const;
+  error_type: "invalid_id" | "invalid_created_at";
+  field: "id" | "created_at";
+  hint: string;
+
+  constructor(field: "id" | "created_at", message: string, hint: string) {
+    super(message);
+    this.name = "CreateFieldError";
+    this.field = field;
+    this.error_type = field === "id" ? "invalid_id" : "invalid_created_at";
+    this.hint = hint;
+  }
+}
+
+/**
+ * A create's caller-chosen `id` (T-679): a ULID as `generateId` makes them, 26 upper-case Crockford base32
+ * characters whose first is 0–7 (a ULID's 48-bit time fits). Anything else is refused, so a device can't choose
+ * a path-like, legacy or look-alike id. `undefined` or `null` (no id) passes: the vault makes one, as before.
+ */
+export function validateClientId(id: unknown): string | undefined {
+  if (id === undefined || id === null) return undefined;
+  const hint = "omit `id` to let the vault make one, or send a ULID: 26 upper-case Crockford base32 characters (0-9, A-Z without I, L, O, U), e.g. 01JF3Q8Z9X4K7M2N5P6R8T0V1W";
+  if (typeof id !== "string") throw new CreateFieldError("id", "invalid_id: `id` must be a string", hint);
+  if (!ULID_REGEX.test(id) || id.charCodeAt(0) > 0x37) {
+    throw new CreateFieldError("id", `invalid_id: ${JSON.stringify(id.slice(0, 64))} is not a ULID`, hint);
+  }
+  return id;
+}
+
+const CREATED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|z|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
+ * A create's caller-chosen `created_at` (T-679): an ISO-8601 date or date-time (`T` or a space between, an optional
+ * zone `Z` or `±HH:MM`; no zone reads as UTC, as `timestampToMs` reads it), with a real calendar date and time.
+ * Returned as the vault stamps its own times (`toISOString`, UTC with milliseconds), because records are ordered by
+ * `created_at` as text and a `+05:30` or a space would sort wrong among them. `undefined` or `null` passes: the vault
+ * stamps now, as before.
+ */
+export function validateCreatedAt(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const hint = "omit `created_at` to stamp now, or send an ISO-8601 time, e.g. 2026-12-10T09:30:00.000Z";
+  const bad = () => new CreateFieldError("created_at", `invalid_created_at: ${typeof value === "string" ? JSON.stringify(value.slice(0, 64)) : "a non-string"} is not an ISO-8601 time`, hint);
+  if (typeof value !== "string") throw bad();
+  const m = CREATED_AT_RE.exec(value);
+  if (!m) throw bad();
+  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4] ?? "0", m[5] ?? "0", m[6] ?? "0"].map(Number) as number[];
+  const ms = m[7] !== undefined ? Number((m[7] + "00").slice(0, 3)) : 0;
+  const date = new Date(0);
+  date.setUTCFullYear(y!, mo! - 1, d!); // not Date.UTC, which reads years 0–99 as 1900–1999
+  const zone = m[8];
+  const zoneOk = !zone || zone.length === 1 || (Number(zone.slice(1, 3)) <= 23 && Number(zone.replace(":", "").slice(3, 5)) <= 59);
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo! - 1 || date.getUTCDate() !== d || h! > 23 || mi! > 59 || s! > 59 || !zoneOk) throw bad();
+  date.setUTCHours(h!, mi!, s!, ms);
+  if (zone && zone.length > 1) {
+    const sign = zone[0] === "-" ? -1 : 1;
+    const digits = zone.slice(1).replace(":", "");
+    date.setTime(date.getTime() - sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))) * 60_000);
+  }
+  const iso = date.toISOString();
+  // A time before year 0 or after 9999 has no four-digit year to sort by.
+  if (!/^\d{4}-/.test(iso)) throw bad();
+  return iso;
 }
 
 /**
@@ -1256,116 +1380,108 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   // Positions in `conditions` of the tag-membership clauses, so they can be re-shaped once we know whether an
   // indexed metadata equality will drive the query (see the end of the metadata block).
   const tagClauses: number[] = [];
+  const typeClauses: number[] = [];
+
+  // Schema 34 (T-643): `types` filter matches ANY of the listed types (expanding subtypes & `a/...` prefixes) against `record_types`.
+  if (opts.types && opts.types.length > 0) {
+    const typeSets: string[][] = (opts as QueryOpts & { _typesExpanded?: string[][] })._typesExpanded
+      ?? expandTypeQuerySets(db, opts.types);
+    const flat = Array.from(new Set(typeSets.flat()));
+    if (flat.length > 0) {
+      typeClauses.push(conditions.length);
+      conditions.push(`n.id IN (SELECT note_id FROM record_types WHERE type_name IN ${IN_VIA_JSON_EACH})`);
+      params.push(jsonEachParam(flat));
+    }
+  }
+
+  // Schema 34 (T-643): `excludeTypes` excludes records carrying any listed type or `a/...` prefix (e.g. `parachute` excludes all built-ins).
+  if (opts.excludeTypes && opts.excludeTypes.length > 0) {
+    const excluded = expandTypePrefixNames(db, opts.excludeTypes);
+    if (excluded.length > 0) {
+      conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ex WHERE ex.note_id = n.id AND ex.type_name IN ${IN_VIA_JSON_EACH})`);
+      params.push(jsonEachParam(excluded));
+    }
+  }
+
+  // Schema 34 (§5.2): unnamed queries leave out records carrying hidden types (`types.hidden = 1`).
+  if (opts.excludeHiddenTypes === true) {
+    conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ht JOIN types ty ON ty.name = ht.type_name WHERE ht.note_id = n.id AND ty.hidden = 1)`);
+  }
+
+  const tagSourceTable = opts.plainTagsOnly ? "note_tags" : "record_names";
+  const tagSourceCol = opts.plainTagsOnly ? "tag_name" : "name";
+
   if (opts.tags && opts.tags.length > 0) {
-    // Canonical-bare-tag guard (vault#XXX) backstop for direct-core callers
-    // that bypass BunSqliteStore.normalizeQueryTags (the store normalizes +
-    // hierarchy-expands before reaching here; this protects the raw noteOps
-    // entry point and tests). `_tagsExpanded`, when present, was already built
-    // from bare names by the store, so prefer it; otherwise strip the literal
-    // tags. No-op on already-bare input.
     const tagSets: string[][] = (opts as QueryOpts & { _tagsExpanded?: string[][] })._tagsExpanded
       ?? opts.tags.map((t) => [stripTagHash(t)]);
     const match = opts.tagMatch ?? "all";
     if (match === "any") {
-      // Flatten all expanded sets and dedupe — a note tagged with any one
-      // matches the input.
       const flat = Array.from(new Set(tagSets.flat()));
       if (flat.length > 0) {
-        // One json_each param per set, not one `?` per tag: a tag with 100+
-        // declared descendants passed Durable Object SQLite's 100-param cap.
         tagClauses.push(conditions.length);
-        conditions.push(`n.id IN (SELECT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`);
+        conditions.push(`n.id IN (SELECT note_id FROM ${tagSourceTable} WHERE ${tagSourceCol} IN ${IN_VIA_JSON_EACH})`);
         params.push(jsonEachParam(flat));
       }
     } else {
-      // "all": one membership clause per input tag, each accepting the
-      // input or any descendant.
       for (const set of tagSets) {
         if (!set || set.length === 0) continue;
         tagClauses.push(conditions.length);
-        conditions.push(`n.id IN (SELECT note_id FROM note_tags WHERE tag_name IN ${IN_VIA_JSON_EACH})`);
+        conditions.push(`n.id IN (SELECT note_id FROM ${tagSourceTable} WHERE ${tagSourceCol} IN ${IN_VIA_JSON_EACH})`);
         params.push(jsonEachParam(set));
       }
     }
   }
 
-  // Exclude tags — bare-tag guard backstop (see tags block above).
+  // Exclude tags — checks `record_names` (so excluding a tag or type works on both doors; `parachute` covers `parachute/*`).
   if (opts.excludeTags && opts.excludeTags.length > 0) {
     for (const rawTag of opts.excludeTags) {
       const tag = stripTagHash(rawTag);
       if (tag === "") continue;
-      conditions.push(`NOT EXISTS (SELECT 1 FROM note_tags ex WHERE ex.note_id = n.id AND ex.tag_name = ?)`);
-      params.push(tag);
+      if (tag === "parachute") {
+        const allBuiltins = expandTypePrefixNames(db, ["parachute"]);
+        conditions.push(`NOT EXISTS (SELECT 1 FROM record_types ex WHERE ex.note_id = n.id AND ex.type_name IN ${IN_VIA_JSON_EACH})`);
+        params.push(jsonEachParam(allBuiltins));
+      } else {
+        conditions.push(`NOT EXISTS (SELECT 1 FROM record_names ex WHERE ex.note_id = n.id AND ex.name = ?)`);
+        params.push(tag);
+      }
     }
   }
 
-  // Presence: has_tags. When specific tags were already supplied, skip —
-  // the existing join/condition already enforces that any result has tags.
+  // Presence: has_tags. When specific tags were already supplied, skip.
   const filterByTags = Boolean(opts.tags && opts.tags.length > 0);
   if (opts.hasTags !== undefined && !filterByTags) {
     conditions.push(
       opts.hasTags
-        ? `EXISTS (SELECT 1 FROM note_tags ht WHERE ht.note_id = n.id)`
-        : `NOT EXISTS (SELECT 1 FROM note_tags ht WHERE ht.note_id = n.id)`,
+        ? `EXISTS (SELECT 1 FROM ${tagSourceTable} ht WHERE ht.note_id = n.id)`
+        : `NOT EXISTS (SELECT 1 FROM ${tagSourceTable} ht WHERE ht.note_id = n.id)`,
     );
   }
 
-  // Presence: has_links (either direction counts).
+  // Presence: has_links (either direction counts). A link between records is a bound row (schema 35).
   if (opts.hasLinks !== undefined) {
-    conditions.push(
-      opts.hasLinks
-        ? `EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id OR hl.target_id = n.id)`
-        : `NOT EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id OR hl.target_id = n.id)`,
-    );
+    const has = `(EXISTS (SELECT 1 FROM links hl WHERE hl.source_id = n.id AND hl.target_id IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM links hl WHERE hl.target_id = n.id))`;
+    conditions.push(opts.hasLinks ? has : `NOT ${has}`);
   }
 
-  // Presence: has_broken_links (vault#555) — a dangling outbound wikilink or
-  // structured `links` target that never resolved. The `unresolved_wikilinks`
-  // table is created lazily (see wikilinks.ts:ensureUnresolvedTable) only when
-  // a link actually goes unresolved — migrateToV28 heals a pre-#555 2-column
-  // table at boot but does NOT create the table on a vault that never queued
-  // one. Check existence first rather than reference it
-  // unconditionally: a read-only query filter shouldn't have the side effect
-  // of creating a table, and a bare `EXISTS`/`NOT EXISTS` against a missing
-  // table would throw "no such table" instead of the correct empty answer.
+  // Presence: has_broken_links (vault#555) — an outbound link whose words match no record (missing) or whose record
+  // was deleted (orphaned). Schema 35 keeps both as rows of `links`.
   if (opts.hasBrokenLinks !== undefined) {
-    const unresolvedTableExists = db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unresolved_wikilinks'",
-    ).get() !== null;
-    if (!unresolvedTableExists) {
-      // No table yet means no note has ever had a broken link:
-      // hasBrokenLinks:true matches nothing; hasBrokenLinks:false is a
-      // no-op (every note already qualifies) — add no condition at all.
-      if (opts.hasBrokenLinks) conditions.push("0 = 1");
-    } else {
-      conditions.push(
-        opts.hasBrokenLinks
-          ? `EXISTS (SELECT 1 FROM unresolved_wikilinks ubl WHERE ubl.source_id = n.id)`
-          : `NOT EXISTS (SELECT 1 FROM unresolved_wikilinks ubl WHERE ubl.source_id = n.id)`,
-      );
-    }
+    const has = `EXISTS (SELECT 1 FROM links ubl WHERE ubl.source_id = n.id AND ubl.state IN ('missing', 'orphaned'))`;
+    conditions.push(opts.hasBrokenLinks ? has : `NOT ${has}`);
   }
 
-  // Presence: has_ambiguous_links (vault#581) — an outbound `[[wikilink]]` or
-  // structured `links`/`reference` target that matched ≥2 notes, so no link
-  // was created. Same lazily-created-table dance as `has_broken_links` above
-  // (`ambiguous_wikilinks` is only created once a link actually goes
-  // ambiguous), and for the same reasons: a read-only filter must not create
-  // the table, and a bare EXISTS against a missing one throws instead of
-  // answering "none".
+  // T-655 Phase 2: reverse lookup of a link out, by its URI as written (the `links_ext` index).
+  if (opts.linksOutTo !== undefined) {
+    conditions.push(`n.id IN (SELECT lx.source_id FROM links lx WHERE lx.state = 'external' AND lx.text_key = ?)`);
+    params.push(opts.linksOutTo.trim());
+  }
+
+  // Presence: has_ambiguous_links (vault#581) — an outbound link whose words match two or more records.
   if (opts.hasAmbiguousLinks !== undefined) {
-    const ambiguousTableExists = db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ambiguous_wikilinks'",
-    ).get() !== null;
-    if (!ambiguousTableExists) {
-      if (opts.hasAmbiguousLinks) conditions.push("0 = 1");
-    } else {
-      conditions.push(
-        opts.hasAmbiguousLinks
-          ? `EXISTS (SELECT 1 FROM ambiguous_wikilinks ual WHERE ual.source_id = n.id)`
-          : `NOT EXISTS (SELECT 1 FROM ambiguous_wikilinks ual WHERE ual.source_id = n.id)`,
-      );
-    }
+    const has = `EXISTS (SELECT 1 FROM links ual WHERE ual.source_id = n.id AND ual.state = 'ambiguous')`;
+    conditions.push(opts.hasAmbiguousLinks ? has : `NOT ${has}`);
   }
 
   // ID set filter — used by `near` to push neighborhood scoping into SQL so
@@ -1524,7 +1640,10 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   // idx_note_tags_note per candidate instead. Same notes either way: both say "has a tag in this set".
   if (indexedEqualityDriver) {
     for (const i of tagClauses) {
-      conditions[i] = `EXISTS (SELECT 1 FROM note_tags tg WHERE tg.note_id = n.id AND tg.tag_name IN ${IN_VIA_JSON_EACH})`;
+      conditions[i] = `EXISTS (SELECT 1 FROM ${tagSourceTable} tg WHERE tg.note_id = n.id AND tg.${tagSourceCol} IN ${IN_VIA_JSON_EACH})`;
+    }
+    for (const i of typeClauses) {
+      conditions[i] = `EXISTS (SELECT 1 FROM record_types rt WHERE rt.note_id = n.id AND rt.type_name IN ${IN_VIA_JSON_EACH})`;
     }
   }
 
@@ -1607,6 +1726,144 @@ export function buildFilterConditions(db: Database, opts: QueryOpts): { conditio
   }
 
   return { conditions, params };
+}
+
+function resolveQueryOrderBy(db: Database, opts: QueryOpts, cursorMode: boolean): string {
+  const direction = opts.sort === "desc" ? "DESC" : "ASC";
+  if (cursorMode) {
+    // Cursor mode forces a deterministic keyset order on the integer
+    // `updated_at_ms` column (vault#586), matching the boundary predicate
+    // above and the `idx_notes_updated_ms` index. `id` is the tiebreaker —
+    // without it, two notes sharing an `updated_at_ms` would be at the mercy
+    // of SQLite's row order and the next page could miss or duplicate one.
+    return "n.updated_at_ms ASC, n.id ASC";
+  }
+  if (opts.orderBy === "updated_at") {
+    // `updated_at` is a pseudo-field like `link_count` below — it's a native
+    // notes column, not a declared-indexed metadata field, so it bypasses
+    // `requireIndexedField` (vault#585). Prior to this, `order_by:
+    // "updated_at"` always 400'd FIELD_NOT_INDEXED (a documented, intentional
+    // reject — see the 2026-06 MCP-tool-description-audit CHANGELOG entry);
+    // it never silently sorted on the TEXT column. Ordering on the integer
+    // `updated_at_ms` mirror (vault#586) from the start means this new
+    // capability is UTC-correct on day one — no TEXT-lexicographic pass ever
+    // shipped for it. `id` is the explicit tiebreak for stable ordering when
+    // two notes share a millisecond, matching the cursor keyset's tiebreak.
+    return `n.updated_at_ms ${direction}, n.id ${direction}`;
+  }
+  if (opts.orderBy === "created_at") {
+    // 0.9.2: `created_at` names the notes column (it used to be refused as a
+    // field that isn't indexed; a metadata key of that name would shadow
+    // nothing useful), so it is the default order made explicit.
+    return `n.created_at ${direction}, n.id ${direction}`;
+  }
+  if (opts.orderBy === "link_count") {
+    // `link_count` is a pseudo-field — like `created_at`/`updated_at` in the
+    // dateFilter block above, it bypasses `requireIndexedField` (it's not a
+    // metadata column). Sort by link DEGREE using the SAME directional-sum
+    // definition as the `linkCount` response field (see `getLinkCounts` in
+    // links.ts): two correlated COUNT subqueries summed. This MUST stay a
+    // sum of two directional counts — a single
+    // `COUNT(*) ... WHERE source_id=n.id OR target_id=n.id` would count a
+    // self-loop ONCE (degree 1) and DIVERGE from the field's degree-2. Both
+    // subqueries ride the existing `idx_links_source` / `idx_links_target`
+    // B-trees. `created_at` stays the stable tiebreaker.
+    //
+    // Always the both-directions degree — inbound-only ordering is a future
+    // extension and is not built here.
+    //
+    // Perf caveat: these are correlated subqueries, evaluated once per
+    // candidate row. At small-to-moderate vault sizes (tens of thousands of
+    // notes) that's fine — each subquery is an O(log n) index probe. At very
+    // large vault sizes the per-row scan cost grows; the upgrade path is a
+    // maintained `link_count` counter column on `notes`, incremented in
+    // `createLink` and decremented in `deleteLink`, then ordered directly.
+    // NOT built now — flagged so a future contributor sees the lever.
+    return (
+      `((SELECT COUNT(DISTINCT target_id || char(0) || relationship) FROM links WHERE source_id = n.id AND target_id IS NOT NULL) ` +
+      `+ (SELECT COUNT(DISTINCT source_id || char(0) || relationship) FROM links WHERE target_id = n.id)) ${direction}, ` +
+      `n.created_at ${direction}, n.id ${direction}`
+    );
+  }
+  if (opts.orderBy) {
+    // An indexed `orderBy` came from indexed_fields (validated on
+    // declaration), so the column name is safe to interpolate. Any other
+    // field sorts on a scan key with the indexed column's conversions
+    // (`scanOrderSql`; the caller gets a `scan` warning). Append created_at
+    // as a stable tiebreaker so two rows with the same value have a
+    // deterministic order.
+    const key = getIndexedField(db, opts.orderBy)
+      ? `"meta_${opts.orderBy}"`
+      : scanOrderSql(opts.orderBy, scanAffinityFor(db, opts.orderBy));
+    return `${key} ${direction}, n.created_at ${direction}, n.id ${direction}`;
+  }
+  // id tiebreaker: same-millisecond inserts get deterministic relative
+  // order — load-bearing now that the two-phase page fetch makes
+  // pagination ordering the contract (#485 review nit).
+  return `n.created_at ${direction}, n.id ${direction}`;
+}
+
+/**
+ * Optional SQL visibility filter for {@link listMatchingNoteIds}:
+ * - `tagFilter`: when defined, only notes carrying at least one name in this
+ *   list (in `record_names`) match; an empty array matches nothing.
+ * - `excludeTags`: notes carrying any name in this list (in `record_names`)
+ *   are excluded (private tags, withheld skills).
+ */
+export interface NoteIdVisibility {
+  tagFilter?: string[];
+  excludeTags?: string[];
+}
+
+/**
+ * Lightweight ids-only query (T-700 Pass 2 PR K-4): returns matching note IDs
+ * using the exact same filter + ordering semantics as {@link queryNotes}, but
+ * NEVER selects `n.content` or hydrates `Note` rows.
+ *
+ * Used by `core/src/live/` to:
+ *   1. seed `heldIds` for narrowed (tag-scoped / skills-pinned) `snapshot=none`
+ *      subscriptions without reading note bodies;
+ *   2. re-seed held IDs on Parachute Cloud Durable Object hibernation wake;
+ *   3. cap narrowed `snapshot=full` reads at `MAX_FULL_SNAPSHOT_RECORDS + 1`
+ *      before fetching full rows.
+ *
+ * Unlike `queryNotes`, when `opts.limit` is omitted every matching ID is
+ * returned (no implicit 100-row cap).
+ */
+export function listMatchingNoteIds(
+  db: Database,
+  opts: QueryOpts,
+  visibility?: NoteIdVisibility,
+): string[] {
+  validateLimitOffset(opts);
+  if (visibility?.tagFilter !== undefined && visibility.tagFilter.length === 0) {
+    return [];
+  }
+  const { conditions, params } = buildFilterConditions(db, opts);
+
+  if (visibility?.tagFilter !== undefined) {
+    conditions.push(`EXISTS (SELECT 1 FROM record_names vt WHERE vt.note_id = n.id AND vt.name IN ${IN_VIA_JSON_EACH})`);
+    params.push(jsonEachParam(visibility.tagFilter));
+  }
+  if (visibility?.excludeTags && visibility.excludeTags.length > 0) {
+    conditions.push(`NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN ${IN_VIA_JSON_EACH})`);
+    params.push(jsonEachParam(visibility.excludeTags));
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const orderBy = resolveQueryOrderBy(db, opts, false);
+
+  let sql = `SELECT n.id FROM notes n ${whereClause} ORDER BY ${orderBy}`;
+  if (typeof opts.limit === "number") {
+    sql += ` LIMIT ? OFFSET ?`;
+    params.push(opts.limit, typeof opts.offset === "number" ? opts.offset : 0);
+  } else if (typeof opts.offset === "number" && opts.offset > 0) {
+    sql += ` LIMIT -1 OFFSET ?`;
+    params.push(opts.offset);
+  }
+
+  const rows = db.prepare(sql).all(...params) as { id: string }[];
+  return rows.map((r) => r.id);
 }
 
 /**
@@ -1706,75 +1963,7 @@ export function queryNotes(db: Database, opts: QueryOpts, _outUpdatedAtMs?: Map<
     // it.
   }
 
-  const direction = opts.sort === "desc" ? "DESC" : "ASC";
-  let orderBy: string;
-  if (cursorMode) {
-    // Cursor mode forces a deterministic keyset order on the integer
-    // `updated_at_ms` column (vault#586), matching the boundary predicate
-    // above and the `idx_notes_updated_ms` index. `id` is the tiebreaker —
-    // without it, two notes sharing an `updated_at_ms` would be at the mercy
-    // of SQLite's row order and the next page could miss or duplicate one.
-    orderBy = "n.updated_at_ms ASC, n.id ASC";
-  } else if (opts.orderBy === "updated_at") {
-    // `updated_at` is a pseudo-field like `link_count` below — it's a native
-    // notes column, not a declared-indexed metadata field, so it bypasses
-    // `requireIndexedField` (vault#585). Prior to this, `order_by:
-    // "updated_at"` always 400'd FIELD_NOT_INDEXED (a documented, intentional
-    // reject — see the 2026-06 MCP-tool-description-audit CHANGELOG entry);
-    // it never silently sorted on the TEXT column. Ordering on the integer
-    // `updated_at_ms` mirror (vault#586) from the start means this new
-    // capability is UTC-correct on day one — no TEXT-lexicographic pass ever
-    // shipped for it. `id` is the explicit tiebreak for stable ordering when
-    // two notes share a millisecond, matching the cursor keyset's tiebreak.
-    orderBy = `n.updated_at_ms ${direction}, n.id ${direction}`;
-  } else if (opts.orderBy === "created_at") {
-    // 0.9.2: `created_at` names the notes column (it used to be refused as a
-    // field that isn't indexed; a metadata key of that name would shadow
-    // nothing useful), so it is the default order made explicit.
-    orderBy = `n.created_at ${direction}, n.id ${direction}`;
-  } else if (opts.orderBy === "link_count") {
-    // `link_count` is a pseudo-field — like `created_at`/`updated_at` in the
-    // dateFilter block above, it bypasses `requireIndexedField` (it's not a
-    // metadata column). Sort by link DEGREE using the SAME directional-sum
-    // definition as the `linkCount` response field (see `getLinkCounts` in
-    // links.ts): two correlated COUNT subqueries summed. This MUST stay a
-    // sum of two directional counts — a single
-    // `COUNT(*) ... WHERE source_id=n.id OR target_id=n.id` would count a
-    // self-loop ONCE (degree 1) and DIVERGE from the field's degree-2. Both
-    // subqueries ride the existing `idx_links_source` / `idx_links_target`
-    // B-trees. `created_at` stays the stable tiebreaker.
-    //
-    // Always the both-directions degree — inbound-only ordering is a future
-    // extension and is not built here.
-    //
-    // Perf caveat: these are correlated subqueries, evaluated once per
-    // candidate row. At small-to-moderate vault sizes (tens of thousands of
-    // notes) that's fine — each subquery is an O(log n) index probe. At very
-    // large vault sizes the per-row scan cost grows; the upgrade path is a
-    // maintained `link_count` counter column on `notes`, incremented in
-    // `createLink` and decremented in `deleteLink`, then ordered directly.
-    // NOT built now — flagged so a future contributor sees the lever.
-    orderBy =
-      `((SELECT COUNT(*) FROM links WHERE source_id = n.id) ` +
-      `+ (SELECT COUNT(*) FROM links WHERE target_id = n.id)) ${direction}, ` +
-      `n.created_at ${direction}`;
-  } else if (opts.orderBy) {
-    // An indexed `orderBy` came from indexed_fields (validated on
-    // declaration), so the column name is safe to interpolate. Any other
-    // field sorts on a scan key with the indexed column's conversions
-    // (`scanOrderSql`; the caller gets a `scan` warning). Append created_at
-    // as a stable tiebreaker so two rows with the same value have a
-    // deterministic order.
-    const key = getIndexedField(db, opts.orderBy)
-      ? `"meta_${opts.orderBy}"`
-      : scanOrderSql(opts.orderBy, scanAffinityFor(db, opts.orderBy));
-    orderBy = `${key} ${direction}, n.created_at ${direction}, n.id ${direction}`;
-  } else {
-    // id tiebreaker: same-millisecond inserts get deterministic relative
-    // order — load-bearing now that the two-phase page fetch makes
-    // pagination ordering the contract (#485 review nit).
-    orderBy = `n.created_at ${direction}, n.id ${direction}`;
-  }
+  const orderBy = resolveQueryOrderBy(db, opts, cursorMode);
   const limit = typeof opts.limit === "number" ? opts.limit : 100;
   const offset = typeof opts.offset === "number" ? opts.offset : 0;
 
@@ -1916,13 +2105,22 @@ export function aggregateNotes(db: Database, opts: QueryOpts): AggregateRow[] {
   }
 
   const groupByTag = spec.group_by === "tag";
+  const groupByType = groupsByTypeName(db, spec.group_by);
   const groupByFolder = spec.group_by === "folder";
   let groupExpr: string;
   let keyExpr: string | null = null;
   let fromClause: string;
   if (groupByTag) {
-    groupExpr = "nt.tag_name";
-    fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+    if (opts.plainTagsOnly) {
+      groupExpr = "nt.tag_name";
+      fromClause = "FROM notes n JOIN note_tags nt ON nt.note_id = n.id";
+    } else {
+      groupExpr = "rn.name";
+      fromClause = "FROM notes n JOIN record_names rn ON rn.note_id = n.id";
+    }
+  } else if (groupByType) {
+    groupExpr = "rt.type_name";
+    fromClause = "FROM notes n JOIN record_types rt ON rt.note_id = n.id";
   } else if (groupByFolder) {
     // The first part of a note's path ("House/Paint/Kitchen" → "House"). A note with no folder (no "/" past its first
     // character, or no path) collects into the null group. Folders match without regard to case, as `path_prefix`
@@ -2000,29 +2198,43 @@ function fetchNotesByIdsOrdered(db: Database, ids: string[]): Note[] {
     if (row) notes.push(rowToNote(row));
   }
   const tagsById = getNoteTagsForNotes(db, notes.map((n) => n.id));
-  const types = typeNamesAmong(db, [...new Set([...tagsById.values()].flat())]);
+  const typesById = getNoteTypesForNotes(db, notes.map((n) => n.id));
   for (const note of notes) {
     note.tags = tagsById.get(note.id) ?? [];
-    note.types = note.tags.filter((t) => types.has(t));
+    note.types = typesById.get(note.id) ?? [];
   }
   return notes;
 }
 
+/** Batched type lookup from `record_types`, sorted per note. */
+export function getNoteTypesForNotes(db: Database, noteIds: string[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  if (noteIds.length === 0) return map;
+  const ids = [...new Set(noteIds)];
+  for (const id of ids) map.set(id, []);
+  for (const chunk of chunkForInClause(ids)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = db.prepare(
+      `SELECT note_id, type_name FROM record_types WHERE note_id IN (${placeholders}) ORDER BY type_name`,
+    ).all(...chunk) as { note_id: string; type_name: string }[];
+    for (const row of rows) map.get(row.note_id)!.push(row.type_name);
+  }
+  return map;
+}
+
 /**
- * Batched tag lookup: tags for many notes in one IN-list query per chunk.
- * Per-note arrays are sorted by tag_name — identical to `getNoteTags`.
- * Every requested id is present in the map (empty array when untagged).
+ * Batched name lookup across `record_names` (union of `record_types` and `note_tags`) for 0.8/0.9 compat.
+ * Every requested id is present in the map (empty array when untagged/untyped).
  */
 export function getNoteTagsForNotes(db: Database, noteIds: string[]): Map<string, string[]> {
   const map = new Map<string, string[]>();
   if (noteIds.length === 0) return map;
   const ids = [...new Set(noteIds)];
   for (const id of ids) map.set(id, []);
-  // Chunk under the DO 100-bound-param cap (see sql-in.ts).
   for (const chunk of chunkForInClause(ids)) {
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = db.prepare(
-      `SELECT note_id, tag_name FROM note_tags WHERE note_id IN (${placeholders}) ORDER BY tag_name`,
+      `SELECT note_id, name AS tag_name FROM record_names WHERE note_id IN (${placeholders}) ORDER BY name`,
     ).all(...chunk) as { note_id: string; tag_name: string }[];
     for (const row of rows) map.get(row.note_id)!.push(row.tag_name);
   }
@@ -2045,6 +2257,7 @@ function toQueryHashInputs(opts: QueryOpts): QueryHashInputs {
     hasLinks: opts.hasLinks,
     hasBrokenLinks: opts.hasBrokenLinks,
     hasAmbiguousLinks: opts.hasAmbiguousLinks,
+    ...(opts.linksOutTo !== undefined ? { linksOutTo: opts.linksOutTo } : {}),
     path: opts.path,
     pathPrefix: opts.pathPrefix,
     excludePathPrefix: opts.excludePathPrefix,
@@ -2120,6 +2333,59 @@ function queryVisibleNotesPaged(db: Database, opts: QueryOpts, visible: (note: N
     scanCursor = encode(scanMs, scanId);
   }
   return { notes, next_cursor: encode(lastUpdatedAt, lastId) };
+}
+
+/**
+ * `queryNotes` for a caller who sees only some records, with no cursor: the page holds the first `limit` records it
+ * may see (after skipping `offset` of them), in the query's own order. Reading `limit` rows of the whole vault and
+ * then dropping the hidden ones gave a narrow key an empty or short page whenever records it can't see came first
+ * (found by the R4 door run); this reads on in batches, as `queryVisibleNotesPaged` does for a cursor.
+ */
+export function queryVisibleNotes(db: Database, opts: QueryOpts, visible: (note: Note) => boolean): Note[] {
+  // A bad limit or offset gets queryNotes' own error, before anything is read.
+  validateLimitOffset(opts);
+  const limit = typeof opts.limit === "number" ? opts.limit : 100; // queryNotes' default
+  let skip = typeof opts.offset === "number" ? opts.offset : 0;
+  const notes: Note[] = [];
+  if (limit === 0) return notes;
+
+  if (opts.orderBy === "link_count") {
+    // R4 (T-292): rank by the degree the caller can see, never the vault-wide one. Read ids in the
+    // `(created_at, id)` tiebreak order, keep the visible ones, sort stably by visible degree (the same count
+    // `include_link_count` reports, via `getLinkCounts`), and load full rows only for the page.
+    const ids = listMatchingNoteIds(db, { ...opts, orderBy: "created_at", limit: undefined, offset: undefined });
+    const tagsOf = getNoteTagsForNotes(db, ids);
+    const seen = new Map<string, boolean>();
+    const isVisible = (id: string): boolean => {
+      let v = seen.get(id);
+      if (v === undefined) {
+        v = visible({ id, tags: tagsOf.get(id) ?? getNoteTags(db, id) } as Note);
+        seen.set(id, v);
+      }
+      return v;
+    };
+    const shown = ids.filter(isVisible);
+    if (shown.length === 0) return notes;
+    const counts = getLinkCounts(db, shown, "both", isVisible);
+    const dir = opts.sort === "desc" ? -1 : 1;
+    shown.sort((a, b) => ((counts.get(a) ?? 0) - (counts.get(b) ?? 0)) * dir);
+    return fetchNotesByIdsOrdered(db, shown.slice(skip, skip + limit));
+  }
+
+  const batch = Math.max(limit, 200);
+  for (let at = 0; ; at += batch) {
+    const rows = queryNotes(db, { ...opts, limit: batch, offset: at });
+    for (const note of rows) {
+      if (!visible(note)) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      notes.push(note);
+      if (notes.length === limit) return notes;
+    }
+    if (rows.length < batch) return notes;
+  }
 }
 
 /**
@@ -2204,6 +2470,44 @@ export function queryNotesPaged(db: Database, opts: QueryOpts, visible?: (note: 
 }
 
 /**
+ * Walk every note matching `opts` in bounded keyset-cursor pages of `pageSize`
+ * (default `MAX_LIST_LIMIT`) via `store.queryNotesPaged` (T-700 K-5).
+ *
+ * Replaces internal `limit: 1_000_000` reads so no aggregate, tag migration,
+ * export scan, or mirror prune materializes a whole vault into memory in one
+ * query (or silently truncates past 1,000,000 rows). Strips `orderBy`, `sort`,
+ * and `offset` because cursor pagination walks `(updated_at_ms ASC, id ASC)`.
+ * Each note is yielded at most once, even if it is rewritten during the walk.
+ */
+export async function* walkNotesPaged(
+  store: Pick<Store, "queryNotesPaged">,
+  opts: QueryOpts,
+  visible?: (note: Note) => boolean,
+  pageSize: number = MAX_LIST_LIMIT,
+): AsyncGenerator<Note[]> {
+  const step = Math.max(1, Math.min(pageSize, MAX_LIST_LIMIT));
+  const baseOpts: QueryOpts = {
+    ...opts,
+    orderBy: undefined,
+    sort: undefined,
+    offset: undefined,
+    limit: step,
+  };
+  // A note written mid-walk moves past the watermark and comes round again;
+  // yield each id once so callers can count and act on the pages directly.
+  const seen = new Set<string>();
+  let cursor = "";
+  for (;;) {
+    const page = await store.queryNotesPaged({ ...baseOpts, cursor }, visible);
+    const fresh = page.notes.filter((n) => !seen.has(n.id));
+    for (const n of fresh) seen.add(n.id);
+    if (fresh.length > 0) yield fresh;
+    if (page.notes.length < step || page.next_cursor === cursor) break;
+    cursor = page.next_cursor;
+  }
+}
+
+/**
  * Turn a thrown FTS5 MATCH error into the structured `invalid_search_syntax`
  * shape (vault#551, WS2A item 2). ALWAYS structured, never a raw rethrow —
  * a raw `SQLiteError` escaping to the transport is an unstructured 500
@@ -2233,7 +2537,7 @@ export function queryNotesPaged(db: Database, opts: QueryOpts, visible?: (note: 
  * generically off the FTS5 error text (`/no such column:/i`) rather than
  * re-parsing the query ourselves, since the SAME message also covers the
  * other real cause (an explicit `column:term` filter naming a column that
- * isn't one of `notes_fts`'s declared columns, `path`/`content`/`fields`) — the hint
+ * isn't one of `notes_fts`'s declared columns, `path`/`content`/`fields`/`transcripts`) — the hint
  * below covers both without claiming to know which one happened.
  */
 function advancedModeColumnHint(causeMessage: string): string | null {
@@ -2241,7 +2545,7 @@ function advancedModeColumnHint(causeMessage: string): string | null {
   return (
     `FTS5 read part of this query as column-filter syntax ("column:term") or as a ` +
     `leading "-" with no term to its left — NOT/"-" is a BINARY operator in FTS5 ` +
-    `("good -bad", not "-bad" alone). Indexed columns are "path", "content" and "fields". ` +
+    `("good -bad", not "-bad" alone). Indexed columns are "path", "content", "fields" and "transcripts". ` +
     `Add a preceding positive term before a NOT, quote the phrase to search it ` +
     `literally, or use search_mode:"literal" (the default) to skip advanced syntax entirely.`
   );
@@ -2351,7 +2655,7 @@ export function searchNotes(
 
   // Weighted bm25 relevance expression (vault#551 WS2C, schema v25):
   // `notes_fts` now indexes `path` (title, column 0) then `content` (body,
-  // column 1, then `fields` (0.9.3), column 2) — SEARCH_BM25_WEIGHTS bias ranking so a
+  // column 1, then `fields` (0.9.3), column 2, then `transcripts` (T-701 C8), column 3) — SEARCH_BM25_WEIGHTS bias ranking so a
   // title match outranks a passing body mention. Raw SQLite bm25 is
   // negative-is-better; `-1.0 * bm25(...)` flips it so bigger is more
   // relevant (see `Note.score`'s doc comment for the external contract).
@@ -2379,7 +2683,7 @@ export function searchNotes(
   // with unweighted `rank`, since many notes share "zero path matches")
   // would otherwise return in arbitrary/unstable order.
   // Field values rank below the title and body (0.9.3): a record found only through its fields comes after every
-  // record found in its path or content. bm25 alone can't promise that: it normalises by the length of the whole row,
+  // record found in its path, content or attachment transcripts (a voice memo's transcript is its text, T-701 C8). bm25 alone can't promise that: it normalises by the length of the whole row,
   // so a hit in a short record's fields can outscore a hit in a long body. Relevance order only, literal mode only
   // (advanced text is raw FTS5; its author can say `fields:` or `content:` themselves).
   const tier = mode === "literal" && opts?.sort === undefined ? fieldTierOf(ftsQuery) : null;
@@ -2430,8 +2734,8 @@ export function searchNotes(
 }
 
 /**
- * The "found in the title or body" tier of a literal search: 1 when the same words all match within path/content
- * alone, 0 when a field value is needed to match. `select(rowid, table)` is the SQL expression for one candidate row
+ * The "found in the title or body" tier of a literal search: 1 when the same words all match within path, content
+ * and attachment transcripts alone, 0 when a field value is needed to match. `select(rowid, table)` is the SQL expression for one candidate row
  * in `table`; `param` is its one bound value.
  */
 interface FieldTier {
@@ -2440,7 +2744,7 @@ interface FieldTier {
 }
 function fieldTierOf(ftsQuery: string): FieldTier {
   return {
-    param: `{path content} : (${ftsQuery})`,
+    param: `{path content transcripts} : (${ftsQuery})`,
     select: (rowidExpr, table) => `CASE WHEN ${rowidExpr} IN (SELECT rowid FROM ${table} AS tier_fts WHERE tier_fts.${table} MATCH ?) THEN 1 ELSE 0 END`,
   };
 }
@@ -2452,7 +2756,7 @@ let visibleSearchSeq = 0;
  * seen) and `denies` (a note carrying it is hidden, whatever else it carries). Then the predicate is exactly
  * "has a tag that admits and none that denies" (no tags: not visible), which SQL can state over note_tags.
  * `byTag` MUST agree with the function it is attached to; the tag-scope builders attach it
- * (src/tag-scope.ts) and a property test compares the two.
+ * (core/src/rest/scope.ts) and a property test compares the two.
  */
 export type NoteVisible = ((note: Note) => boolean) & { byTag?: (tag: string) => { admits: boolean; denies: boolean } };
 
@@ -2466,15 +2770,15 @@ function tagRuleSql(db: Database, visible: (note: Note) => boolean): { sql: stri
   if (!byTag) return null;
   const admits: string[] = [];
   const denies: string[] = [];
-  for (const { tag_name } of db.prepare("SELECT DISTINCT tag_name FROM note_tags").all() as { tag_name: string }[]) {
+  for (const { tag_name } of db.prepare("SELECT DISTINCT name AS tag_name FROM record_names").all() as { tag_name: string }[]) {
     const r = byTag(tag_name);
     if (r.admits) admits.push(tag_name);
     if (r.denies) denies.push(tag_name);
   }
   return {
     sql:
-      "EXISTS (SELECT 1 FROM note_tags vt WHERE vt.note_id = n.id AND vt.tag_name IN (SELECT value FROM json_each(?))) " +
-      "AND NOT EXISTS (SELECT 1 FROM note_tags vd WHERE vd.note_id = n.id AND vd.tag_name IN (SELECT value FROM json_each(?)))",
+      "EXISTS (SELECT 1 FROM record_names vt WHERE vt.note_id = n.id AND vt.name IN (SELECT value FROM json_each(?))) " +
+      "AND NOT EXISTS (SELECT 1 FROM record_names vd WHERE vd.note_id = n.id AND vd.name IN (SELECT value FROM json_each(?)))",
     params: [JSON.stringify(admits), JSON.stringify(denies)],
   };
 }
@@ -2522,11 +2826,11 @@ function searchVisibleOnly(
   const ftsSql = (db.prepare("SELECT sql FROM sqlite_master WHERE name = 'notes_fts'").get() as { sql: string } | null)?.sql ?? "";
   const tokenize = /tokenize\s*=\s*'([^']*)'/i.exec(ftsSql)?.[1] ?? "porter unicode61";
   const table = `visible_search_${++visibleSearchSeq}`;
-  db.run(`CREATE VIRTUAL TABLE temp.${table} USING fts5(path, content, fields, tokenize='${tokenize.replace(/'/g, "''")}')`);
+  db.run(`CREATE VIRTUAL TABLE temp.${table} USING fts5(path, content, fields, transcripts, tokenize='${tokenize.replace(/'/g, "''")}')`);
   try {
     db.prepare(`
-      INSERT INTO temp.${table}(rowid, path, content, fields)
-      SELECT rid, path, content, fields FROM notes_fts_source WHERE rid IN (SELECT value FROM json_each(?))
+      INSERT INTO temp.${table}(rowid, path, content, fields, transcripts)
+      SELECT rid, path, content, fields, transcripts FROM notes_fts_source WHERE rid IN (SELECT value FROM json_each(?))
     `).run(JSON.stringify(keep.map((r) => r.rowid)));
     return db.prepare(`
       SELECT n.*, (-1.0 * bm25(${table}, ${SEARCH_BM25_WEIGHTS})) AS score${tier ? `, ${tier.select(`${table}.rowid`, table)} AS tier` : ""}
@@ -2630,7 +2934,8 @@ export function semanticSearchNotes(
   // chunk filter), so counting one as a "pending" candidate would produce a
   // phantom embeddings_pending warning that never drains. See
   // `nonBlankContentClause`'s doc comment.
-  const allConditions = [...conditions, nonBlankContentClause("n.content")];
+  // Nor a record whose type is never embedded (T-668: a notification), or it would stay pending forever.
+  const allConditions = [...conditions, embeddableClause("n.id", "n.content")];
   const whereClause = `WHERE ${allConditions.join(" AND ")}`;
 
   const idRows = db.prepare(`SELECT n.id FROM notes n ${whereClause}`).all(...params) as {
@@ -2714,10 +3019,10 @@ export function semanticSearchNotes(
 function notesWithTags(db: Database, rows: NoteRow[], scores?: Map<string, number>): Note[] {
   const notes = rows.map(rowToNote);
   const tagsById = getNoteTagsForNotes(db, notes.map((n) => n.id));
-  const types = typeNamesAmong(db, [...new Set([...tagsById.values()].flat())]);
+  const typesById = getNoteTypesForNotes(db, notes.map((n) => n.id));
   for (const note of notes) {
     note.tags = tagsById.get(note.id) ?? [];
-    note.types = note.tags.filter((t) => types.has(t));
+    note.types = typesById.get(note.id) ?? [];
     if (scores) {
       const s = scores.get(note.id);
       if (s !== undefined) note.score = s;
@@ -2731,66 +3036,312 @@ function scoresById(rows: (NoteRow & { score: number })[]): Map<string, number> 
   return new Map(rows.map((r) => [r.id, r.score]));
 }
 
-// ---- Tag Operations ----
+// ---- Type & Tag Operations (Schema 34 split) ----
 
+/** Expand a list of type names to include their declared subtypes AND `name/...` prefix descendants (§2.2). */
+export function expandTypeQuerySets(db: Database, rawTypes: string[]): string[][] {
+  const h = loadTagHierarchy(db);
+  const allTypeNames = (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name);
+  return rawTypes.map((raw) => {
+    const clean = stripTagHash(raw);
+    if (!clean) return [];
+    const set = new Set<string>([clean]);
+    // Subtypes via declared parents
+    const stack = [clean];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const child of h.childrenOf.get(cur) ?? []) {
+        if (!set.has(child)) {
+          set.add(child);
+          stack.push(child);
+        }
+      }
+    }
+    // Prefix expansion `a` -> `a/...` (so `parachute` covers all `parachute/*`)
+    const prefix = `${clean}/`;
+    for (const n of allTypeNames) {
+      if (n.startsWith(prefix)) set.add(n);
+    }
+    return [...set];
+  });
+}
+
+/** Expand type names for exclusion (`a` excludes `a` and every `a/...` type in `types`). */
+export function expandTypePrefixNames(db: Database, rawTypes: string[]): string[] {
+  const allTypeNames = (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name);
+  const h = loadTagHierarchy(db);
+  const out = new Set<string>();
+  for (const raw of rawTypes) {
+    const clean = stripTagHash(raw);
+    if (!clean) continue;
+    out.add(clean);
+    const prefix = `${clean}/`;
+    for (const n of allTypeNames) {
+      if (n.startsWith(prefix)) out.add(n);
+    }
+    const stack = [clean];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const child of h.childrenOf.get(cur) ?? []) {
+        if (!out.has(child)) {
+          out.add(child);
+          stack.push(child);
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+/** Count how many records matching `opts` (without hidden-type exclusion) carry a hidden type (`types.hidden = 1`). */
+export function countHiddenExcluded(db: Database, opts: QueryOpts): number {
+  const { excludeHiddenTypes: _drop, ...base } = opts;
+  const { conditions, params } = buildFilterConditions(db, base);
+  conditions.push(`EXISTS (SELECT 1 FROM record_types ht JOIN types ty ON ty.name = ht.type_name WHERE ht.note_id = n.id AND ty.hidden = 1)`);
+  const where = `WHERE ${conditions.join(" AND ")}`;
+  const row = db.prepare(`SELECT COUNT(*) AS c FROM notes n ${where}`).get(...params) as { c: number };
+  return row.c;
+}
+
+/** Attach types to a record in `types` + `record_types`. Refuses plain tags (one name, one space). */
+export function typeNote(db: Database, noteId: string, types: string[]): void {
+  const now = new Date().toISOString();
+  const isTagStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
+  const insertType = db.prepare(
+    "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+  );
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
+  for (const raw of types) {
+    const name = stripTagHash(raw);
+    if (name === "") continue;
+    if (isTagStmt.get(name)) {
+      throw new Error(`"${name}" is a plain tag, not a type. Promote it first.`);
+    }
+    if (!isBuiltinType(name)) {
+      insertType.run(name, now, now);
+    }
+    insertRecordType.run(noteId, name);
+  }
+}
+
+/** Remove type memberships from `record_types`. */
+export function untypeNote(db: Database, noteId: string, types: string[]): void {
+  const stmt = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
+  for (const raw of types) {
+    const name = stripTagHash(raw);
+    if (name === "") continue;
+    stmt.run(noteId, name);
+  }
+}
+
+/**
+ * Attach names to a note. If a name already exists in `types`, its membership lands in `record_types`
+ * (preserving one-name-one-space and 0.8 note-door compat); otherwise it lands in `tags` + `note_tags`.
+ */
 export function tagNote(db: Database, noteId: string, tags: string[]): void {
+  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
 
-  // Canonical-bare-tag guard (vault#XXX): strip any leading `#` so the
-  // `#`-decorated form a client may pass (the agent module stored
-  // `#agent/message/inbound` verbatim) lands on the same bare row everyone
-  // else queries. This is the single write chokepoint — createNote /
-  // updateNote / batch / MCP add-tags / REST / import / transcript all funnel
-  // through store.tagNote → here.
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    insertTag.run(tag);
-    insertNoteTag.run(noteId, tag);
+    if (isTypeStmt.get(tag)) {
+      insertRecordType.run(noteId, tag);
+    } else {
+      insertTag.run(tag);
+      insertNoteTag.run(noteId, tag);
+    }
   }
 }
 
+/** Remove memberships from `note_tags` and (for note-door compat) `record_types`. */
 export function untagNote(db: Database, noteId: string, tags: string[]): void {
-  const stmt = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
-  // Mirror tagNote's normalization so removing `#tag` deletes the bare row.
+  const delTag = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
+  const delType = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
   for (const raw of tags) {
     const tag = stripTagHash(raw);
     if (tag === "") continue;
-    stmt.run(noteId, tag);
+    delTag.run(noteId, tag);
+    delType.run(noteId, tag);
   }
 }
 
-export function getNoteTags(db: Database, noteId: string): string[] {
+/** Read a record's types from `record_types`, sorted. */
+export function getNoteTypes(db: Database, noteId: string): string[] {
+  const rows = db.prepare(
+    "SELECT type_name FROM record_types WHERE note_id = ? ORDER BY type_name",
+  ).all(noteId) as { type_name: string }[];
+  return rows.map((r) => r.type_name);
+}
+
+/** Read a record's plain tags from `note_tags`, sorted. */
+export function getNotePlainTags(db: Database, noteId: string): string[] {
   const rows = db.prepare(
     "SELECT tag_name FROM note_tags WHERE note_id = ? ORDER BY tag_name",
   ).all(noteId) as { tag_name: string }[];
   return rows.map((r) => r.tag_name);
 }
 
-/**
- * List every declared tag with its literal `count` (notes carrying that
- * EXACT tag name) and its `expanded_count` (vault#550) — distinct notes
- * matching the tag OR any transitive descendant under the DEFAULT
- * (subtypes) expansion axis. `expanded_count` is what surfaces a parent
- * tag as non-empty even when every one of its notes is actually tagged
- * with a more specific child tag — `count` alone reports 0 for that
- * parent, which reads as "this tag is dead" when it's really just a
- * rollup label. See `computeExpandedTagCounts` for the single-pass
- * (no N+1) computation.
- */
-export function listTags(db: Database): { name: string; count: number; expanded_count: number }[] {
+/** Read all names on a record across `record_names` (`types ∪ plain tags`), sorted, for 0.8/0.9 compat. */
+export function getNoteTags(db: Database, noteId: string): string[] {
+  const rows = db.prepare(
+    "SELECT name AS tag_name FROM record_names WHERE note_id = ? ORDER BY name",
+  ).all(noteId) as { tag_name: string }[];
+  return rows.map((r) => r.tag_name);
+}
+
+/** Promote a plain tag to a type in one transaction (§2.2). */
+export function promoteTagToType(db: Database, rawName: string): { promoted: boolean; records_moved: number } {
+  const name = stripTagHash(rawName);
+  if (!name) return { promoted: false, records_moved: 0 };
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  if (isReservedParachuteName(name)) {
+    throw new Error(`"${name}" is in the reserved "parachute" namespace and cannot be promoted.`);
+  }
+  const alreadyType = db.prepare("SELECT 1 FROM types WHERE name = ?").get(name);
+  if (alreadyType) return { promoted: false, records_moved: 0 };
+  const tagRow = db
+    .prepare("SELECT name, description, created_at, updated_at, created_by, created_via FROM tags WHERE name = ?")
+    .get(name) as {
+    name: string;
+    description: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    created_by: string | null;
+    created_via: string | null;
+  } | null;
+  if (!tagRow) return { promoted: false, records_moved: 0 };
+
+  return transaction(db, () => {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO types (name, description, fields, parents, relationships, origin, hidden, created_at, updated_at, created_by, created_via)
+       VALUES (?, ?, '{}', '[]', NULL, 'user', 0, ?, ?, ?, ?)`,
+    ).run(tagRow.name, tagRow.description, tagRow.created_at ?? now, now, tagRow.created_by, tagRow.created_via);
+    const moved = (db.prepare("SELECT COUNT(*) AS c FROM note_tags WHERE tag_name = ?").get(name) as { c: number }).c;
+    db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, tag_name FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    return { promoted: true, records_moved: moved };
+  });
+}
+
+/** List types from `types` + `record_types` with exact and expanded counts, origin, and hidden flag. */
+export function listTypes(
+  db: Database,
+  opts?: { includeHidden?: boolean; builtin?: boolean; hiddenOnly?: boolean },
+): {
+  name: string;
+  count: number;
+  expanded_count: number;
+  origin: "user" | "builtin";
+  hidden: boolean;
+  audience?: "builder" | "plumbing";
+  description?: string;
+  parents?: string[];
+  fields?: Record<string, any>;
+}[] {
   const rows = db.prepare(`
-    SELECT t.name, COUNT(nt.note_id) as count
+    SELECT t.name, t.origin, t.hidden, t.description, t.parents, t.fields, COUNT(rt.note_id) AS count
+    FROM types t
+    LEFT JOIN record_types rt ON rt.type_name = t.name
+    GROUP BY t.name
+    ORDER BY t.name
+  `).all() as {
+    name: string;
+    origin: string;
+    hidden: number;
+    description: string | null;
+    parents: string | null;
+    fields: string | null;
+    count: number;
+  }[];
+
+  const h = loadTagHierarchy(db);
+  const expandedCounts = computeExpandedTagCounts(db, h);
+
+  const out = [];
+  for (const r of rows) {
+    const b = builtinOf(r.name);
+    const origin: "user" | "builtin" = b ? "builtin" : "user";
+    const hidden = b ? true : r.hidden === 1;
+    if (opts?.builtin) {
+      // `list-types {builtin: true}` returns builder built-ins only (§2.8, §5.2); plumbing is by exact name
+      if (!b || b.audience !== "builder") continue;
+    } else if (opts?.hiddenOnly) {
+      // `list-types {hidden: true}` returns the person's own hidden types (§2.8)
+      if (origin !== "user" || !hidden) continue;
+    } else if (!opts?.includeHidden) {
+      if (hidden) continue;
+    }
+    let parents: string[] | undefined;
+    try {
+      const p = r.parents ? JSON.parse(r.parents) : [];
+      if (Array.isArray(p) && p.length > 0) parents = p;
+    } catch {}
+    let userFields: Record<string, any> | undefined;
+    try {
+      const f = r.fields ? JSON.parse(r.fields) : {};
+      if (f && typeof f === "object" && !Array.isArray(f) && Object.keys(f).length > 0) userFields = f;
+    } catch {}
+    const fields = b
+      ? { ...(userFields ?? {}), ...(b.fields as Record<string, any>) }
+      : userFields;
+    out.push({
+      name: r.name,
+      count: r.count,
+      expanded_count: expandedCounts.get(r.name) ?? r.count,
+      origin,
+      hidden,
+      ...(b ? { audience: b.audience } : {}),
+      ...(b ? { description: b.description } : r.description ? { description: r.description } : {}),
+      ...(parents ? { parents } : {}),
+      ...(fields && Object.keys(fields).length > 0 ? { fields } : {}),
+    });
+  }
+  return out;
+}
+
+/** List plain tags ONLY from `tags` + `note_tags` (no types, no `kind`). */
+export function listPlainTags(db: Database): { name: string; count: number; description?: string }[] {
+  const rows = db.prepare(`
+    SELECT t.name, t.description, COUNT(nt.note_id) AS count
     FROM tags t
     LEFT JOIN note_tags nt ON nt.tag_name = t.name
     GROUP BY t.name
     ORDER BY t.name
-  `).all() as { name: string; count: number }[];
+  `).all() as { name: string; description: string | null; count: number }[];
+  return rows.map((r) => ({
+    name: r.name,
+    count: r.count,
+    ...(r.description != null ? { description: r.description } : {}),
+  }));
+}
 
+/**
+ * Legacy listTags: returns all plain tags plus user types (for 0.8 `list-tags` compat).
+ * Note: `/api/tags` uses `listPlainTags`, and `/api/types` + MCP `list-types` use `listTypes`.
+ */
+export function listTags(db: Database): { name: string; count: number; expanded_count: number }[] {
+  const tagRows = db.prepare(`
+    SELECT t.name, COUNT(nt.note_id) as count
+    FROM tags t
+    LEFT JOIN note_tags nt ON nt.tag_name = t.name
+    GROUP BY t.name
+  `).all() as { name: string; count: number }[];
+  const typeRows = db.prepare(`
+    SELECT t.name, COUNT(rt.note_id) as count
+    FROM types t
+    LEFT JOIN record_types rt ON rt.type_name = t.name
+    WHERE t.origin = 'user'
+    GROUP BY t.name
+  `).all() as { name: string; count: number }[];
+  const merged = [...tagRows, ...typeRows].sort((a, b) => a.name.localeCompare(b.name));
   const h = loadTagHierarchy(db);
   const expandedCounts = computeExpandedTagCounts(db, h);
-  return rows.map((r) => ({ ...r, expanded_count: expandedCounts.get(r.name) ?? 0 }));
+  return merged.map((r) => ({ ...r, expanded_count: expandedCounts.get(r.name) ?? r.count }));
 }
 
 /** Options accepted by {@link deleteTag} (vault#552). */
@@ -2828,16 +3379,28 @@ export type DeleteTagResult =
  * proceed, stripping `name` from every referencing tag's `parent_names` in
  * the same transaction as the delete.
  */
-export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
-  const row = db.prepare("SELECT fields FROM tags WHERE name = ?").get(name) as
-    | { fields: string | null }
+/** Delete a plain tag ONLY (structurally unable to touch `types` or `record_types`, §2.2). */
+export function deletePlainTag(db: Database, name: string): { deleted: boolean; notes_untagged: number } {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  const row = db.prepare("SELECT name FROM tags WHERE name = ?").get(name);
+  if (!row) return { deleted: false, notes_untagged: 0 };
+  return transaction(db, () => {
+    const countRow = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(name) as { c: number };
+    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
+    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    return { deleted: true, notes_untagged: countRow.c };
+  });
+}
+
+/** Delete a user type from `types` + `record_types`. Refuses built-in types unconditionally (`BuiltinTypeLockedError`). */
+export function deleteType(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  const row = db.prepare("SELECT fields, origin FROM types WHERE name = ?").get(name) as
+    | { fields: string | null; origin: string }
     | null;
   if (!row) return { deleted: false, notes_untagged: 0 };
+  if (row.origin === "builtin") throw new BuiltinTypeLockedError(name);
 
-  // Referential-integrity guard: who names `name` as a parent? Reuses the
-  // SAME parent_names parsing loadTagHierarchy uses everywhere else in the
-  // hierarchy (rather than a bespoke LIKE scan) so "who references this
-  // tag" answers identically here as it does for query expansion.
   const hierarchy = loadTagHierarchy(db);
   const referencing = Array.from(hierarchy.childrenOf.get(name) ?? []);
   if (referencing.length > 0 && !opts?.cascade && !opts?.detach) {
@@ -2845,40 +3408,27 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
   }
 
   return transaction(db, (): DeleteTagResult => {
-    // Strip the stale reference from every referencing tag's parent_names
-    // BEFORE dropping this tag's own row — order doesn't matter for
-    // correctness (different rows), but doing the repair first means a
-    // mid-transaction failure never leaves the identity row gone with
-    // dangling references still pointing at it.
     let parentRefsDetached = 0;
     if (referencing.length > 0) {
-      const readStmt = db.prepare("SELECT parent_names FROM tags WHERE name = ?");
-      const updateStmt = db.prepare("UPDATE tags SET parent_names = ?, updated_at = ? WHERE name = ?");
+      const readStmt = db.prepare("SELECT parents FROM types WHERE name = ?");
+      const updateStmt = db.prepare("UPDATE types SET parents = ?, updated_at = ? WHERE name = ?");
       const now = new Date().toISOString();
       for (const refTag of referencing) {
-        const r = readStmt.get(refTag) as { parent_names: string | null } | null;
-        if (!r?.parent_names) continue;
+        const r = readStmt.get(refTag) as { parents: string | null } | null;
+        if (!r?.parents) continue;
         let parsed: unknown;
-        try { parsed = JSON.parse(r.parent_names); } catch { continue; }
+        try { parsed = JSON.parse(r.parents); } catch { continue; }
         if (!Array.isArray(parsed)) continue;
         const next = (parsed as unknown[]).filter((p) => p !== name);
         if (next.length === parsed.length) continue;
-        updateStmt.run(next.length > 0 ? JSON.stringify(next) : null, now, refTag);
+        updateStmt.run(JSON.stringify(next), now, refTag);
         parentRefsDetached++;
       }
     }
 
-    const countRow = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(name) as { c: number };
+    const countRow = db.prepare("SELECT COUNT(*) as c FROM record_types WHERE type_name = ?").get(name) as { c: number };
     const notesUntagged = countRow.c;
 
-    // Release any indexed fields this tag declared BEFORE the row drops.
-    // `releaseField` only drops the generated column + index when this tag is
-    // the last live declarer (co-declaration guard) — a field co-declared by
-    // another live tag keeps its column and just loses this tag from the set.
-    // This lives in the store-level delete (not the MCP layer) so every caller
-    // — MCP delete-tag, the REST DELETE /tags/:name route, the import
-    // blow-away sweep — releases consistently. See the gitcoin orphaned-fields
-    // bug report.
     if (row.fields) {
       try {
         const fields = JSON.parse(row.fields) as Record<string, { indexed?: boolean }>;
@@ -2887,13 +3437,11 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
             releaseField(db, fieldName, name);
           }
         }
-      } catch {
-        // Malformed fields JSON — nothing to release; proceed with the delete.
-      }
+      } catch {}
     }
 
-    db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(name);
-    db.prepare("DELETE FROM tags WHERE name = ?").run(name);
+    db.prepare("DELETE FROM record_types WHERE type_name = ?").run(name);
+    db.prepare("DELETE FROM types WHERE name = ?").run(name);
 
     return {
       deleted: true,
@@ -2901,6 +3449,15 @@ export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): Del
       ...(parentRefsDetached > 0 ? { parent_refs_detached: parentRefsDetached } : {}),
     };
   });
+}
+
+/** Delete either a user type or a plain tag (refuses built-ins unconditionally). */
+export function deleteTag(db: Database, name: string, opts?: DeleteTagOpts): DeleteTagResult {
+  if (isBuiltinType(name)) throw new BuiltinTypeLockedError(name);
+  if (db.prepare("SELECT 1 FROM types WHERE name = ?").get(name)) {
+    return deleteType(db, name, opts);
+  }
+  return deletePlainTag(db, name);
 }
 
 // The UNIQUE PRIMARY KEY on tags.name means rename-to-existing is ambiguous:
@@ -2958,116 +3515,141 @@ export type RenameTagResult =
  * (the store wrapper) bust both `_tagHierarchy` and `_schemaConfig`
  * after the cascade returns.
  */
-export function renameTag(db: Database, oldName: string, newName: string, attr?: { actor?: string | null; via?: string | null }, policy: HistoryPolicy = DEFAULT_HISTORY_POLICY): RenameTagResult {
-  // Normalize the TARGET so a rename can never create a `#`-prefixed tag. The
-  // SOURCE (`oldName`) is left LITERAL on purpose — it's the transitional escape
-  // hatch that lets the `#legacy/*` → `legacy/*` data migration find the
-  // `#`-prefixed rows. (Renaming TO a `#`-name is the thing we're preventing.)
+export function renameTag(
+  db: Database,
+  oldName: string,
+  newName: string,
+  attr?: { actor?: string | null; via?: string | null },
+  policy: HistoryPolicy = DEFAULT_HISTORY_POLICY,
+  opts?: { space?: "type" | "tag" },
+): RenameTagResult {
   newName = stripTagHash(newName);
-  if (oldName === newName) {
-    const exists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
-    return exists
-      ? emptyCascadeResult()
-      : { error: "not_found" };
+  if (isBuiltinType(oldName) || isBuiltinType(newName)) {
+    throw new BuiltinTypeLockedError(isBuiltinType(oldName) ? oldName : newName);
+  }
+  if (isReservedParachuteName(newName)) {
+    throw new Error(`"${newName}" is in the reserved "parachute" namespace.`);
   }
 
-  const oldExists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
-  if (!oldExists) return { error: "not_found" };
+  const inTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(oldName);
+  const inTags = !inTypes && !!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(oldName);
+  if (opts?.space === "tag" && inTypes) {
+    throw new Error(`"${oldName}" is a type, not a tag. Rename it via /api/types or manage-types.`);
+  }
+  if (opts?.space === "type" && inTags) {
+    throw new Error(`"${oldName}" is a plain tag, not a type. Promote it first or rename it via /api/tags.`);
+  }
+  if (!inTypes && !inTags) return { error: "not_found" };
 
-  // Discover the full set of names being renamed: the root plus every
-  // sub-tag whose name starts with `<oldName>/`. Each maps to a parallel
-  // entry under `<newName>/`. Sorted by length DESC so we update the
-  // deepest path first if any later step needs deterministic ordering
-  // (the SQL we run is order-independent, but it costs nothing here).
-  //
-  // A literal prefix match, so a tag literally named `task_` doesn't pull
-  // `taskX/sub` into the rename transaction. ASCII-case-insensitive, as the
-  // `LIKE` it replaces was. Not LIKE: Durable Object SQLite refuses a LIKE
-  // pattern over 50 bytes.
+  if (oldName === newName) return emptyCascadeResult();
+
+  const table = inTypes ? "types" : "tags";
   const subRows = db
-    .prepare("SELECT name FROM tags WHERE instr(lower(name), lower(?)) = 1 ORDER BY length(name) DESC")
+    .prepare(`SELECT name FROM ${table} WHERE instr(lower(name), lower(?)) = 1 ORDER BY length(name) DESC`)
     .all(`${oldName}/`) as { name: string }[];
   const renames: { from: string; to: string }[] = [
     { from: oldName, to: newName },
     ...subRows.map((r) => ({ from: r.name, to: `${newName}${r.name.slice(oldName.length)}` })),
   ];
+  for (const { from, to } of renames) {
+    if (isBuiltinType(from) || isBuiltinType(to)) {
+      throw new BuiltinTypeLockedError(isBuiltinType(from) ? from : to);
+    }
+  }
 
-  // Pre-flight: if any new name already exists as a tag (and isn't itself
-  // about to be renamed away), abort with structured error. No rows
-  // mutated. The renamed-away set covers both `oldName` itself (which
-  // becomes `newName` — fine) and any sub-tag whose new path happens to
-  // collide with an existing sub-tag (uncommon but possible if the
-  // operator picks an awkward target).
+  // Pre-flight collision check across BOTH tables (one name, one space)
   const renamedAway = new Set(renames.map((r) => r.from));
   const conflicting: string[] = [];
-  const existsStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
+  const existsTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const existsTagStmt = db.prepare("SELECT 1 FROM tags WHERE name = ?");
   for (const { to } of renames) {
     if (renamedAway.has(to)) continue;
-    if (existsStmt.get(to)) conflicting.push(to);
+    if (existsTypeStmt.get(to) || existsTagStmt.get(to)) conflicting.push(to);
   }
   if (conflicting.length > 0) {
     return { error: "target_exists", conflicting };
   }
 
   const result = transaction(db, (): RenameTagSuccess => {
-    let renamedNoteTags = 0;
+    let renamedMemberships = 0;
     let pathsRenamed = 0;
-
-    // ---- Tag-row rename pass.
-    //
-    // Order: insert new row (carrying identity), repoint note_tags, drop
-    // old row. Per-rename, mirroring the pre-cascade behavior. The
-    // note_tags FK on `tag_name` has no ON DELETE, so the delete must
-    // come AFTER the repoint.
     const now = new Date().toISOString();
-    // Integer keyset mirror of `now` for the note `updated_at_ms` bumps in the
-    // content/path rewrite passes below (vault#586). `now` is canonical, so
-    // `timestampToMs` never returns null here.
     const nowMs = timestampToMs(now) ?? Date.now();
-    const readStmt = db.prepare(
-      "SELECT description, fields, relationships, parent_names, created_at, kind FROM tags WHERE name = ?",
-    );
-    const insertStmt = db.prepare(
-      `INSERT INTO tags (name, description, fields, relationships, parent_names, created_at, updated_at, kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const repointStmt = db.prepare(
-      "UPDATE note_tags SET tag_name = ? WHERE tag_name = ? RETURNING note_id",
-    );
-    const dropStmt = db.prepare("DELETE FROM tags WHERE name = ?");
-    for (const { from, to } of renames) {
-      const old = readStmt.get(from) as
-        | { description: string | null; fields: string | null; relationships: string | null; parent_names: string | null; created_at: string | null; kind: string | null }
-        | null;
-      insertStmt.run(
-        to,
-        old?.description ?? null,
-        old?.fields ?? null,
-        old?.relationships ?? null,
-        old?.parent_names ?? null,
-        old?.created_at ?? now,
-        now,
-        old?.kind ?? null,
+
+    if (inTypes) {
+      const readStmt = db.prepare(
+        "SELECT description, fields, relationships, parents, origin, hidden, created_at, created_by, created_via FROM types WHERE name = ?",
       );
-      const repointed = repointStmt.all(to, from) as { note_id: string }[];
-      renamedNoteTags += repointed.length;
-      dropStmt.run(from);
+      const insertStmt = db.prepare(
+        `INSERT INTO types (name, description, fields, relationships, parents, origin, hidden, created_at, updated_at, created_by, created_via)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const repointStmt = db.prepare(
+        "UPDATE record_types SET type_name = ? WHERE type_name = ? RETURNING note_id",
+      );
+      const dropStmt = db.prepare("DELETE FROM types WHERE name = ?");
+      for (const { from, to } of renames) {
+        const old = readStmt.get(from) as {
+          description: string | null;
+          fields: string;
+          relationships: string | null;
+          parents: string;
+          origin: string;
+          hidden: number;
+          created_at: string | null;
+          created_by: string | null;
+          created_via: string | null;
+        } | null;
+        insertStmt.run(
+          to,
+          old?.description ?? null,
+          old?.fields ?? "{}",
+          old?.relationships ?? null,
+          old?.parents ?? "[]",
+          old?.origin ?? "user",
+          old?.hidden ?? 0,
+          old?.created_at ?? now,
+          now,
+          old?.created_by ?? null,
+          old?.created_via ?? null,
+        );
+        const repointed = repointStmt.all(to, from) as { note_id: string }[];
+        renamedMemberships += repointed.length;
+        dropStmt.run(from);
+      }
+    } else {
+      const readStmt = db.prepare(
+        "SELECT description, created_at, created_by, created_via FROM tags WHERE name = ?",
+      );
+      const insertStmt = db.prepare(
+        `INSERT INTO tags (name, description, created_at, updated_at, created_by, created_via)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const repointStmt = db.prepare(
+        "UPDATE note_tags SET tag_name = ? WHERE tag_name = ? RETURNING note_id",
+      );
+      const dropStmt = db.prepare("DELETE FROM tags WHERE name = ?");
+      for (const { from, to } of renames) {
+        const old = readStmt.get(from) as {
+          description: string | null;
+          created_at: string | null;
+          created_by: string | null;
+          created_via: string | null;
+        } | null;
+        insertStmt.run(
+          to,
+          old?.description ?? null,
+          old?.created_at ?? now,
+          now,
+          old?.created_by ?? null,
+          old?.created_via ?? null,
+        );
+        const repointed = repointStmt.all(to, from) as { note_id: string }[];
+        renamedMemberships += repointed.length;
+        dropStmt.run(from);
+      }
     }
 
-    // ---- JSON-array cascade across parent_names / scoped_tags /
-    // declarer_tags. Same shape three times: cheap substring pre-filter, then
-    // per-row JSON.parse → array.map → JSON.stringify. Replacing on the
-    // parsed array (not the encoded string) is robust against escaping
-    // edge cases. The pre-filter narrows the per-row work to just the
-    // candidates that mention any of the renamed names.
-    //
-    // The pre-filter looks for each old name's JSON string encoding as a
-    // literal substring, with every name in ONE json_each param. It used to
-    // be one inline `LIKE '%"name"%'` per renamed tag; Durable Object SQLite
-    // refuses a LIKE pattern over 50 bytes, so a long tag name failed the
-    // rename. The remap below is exact and case-sensitive, so a
-    // case-sensitive substring test is still a superset of the rows it
-    // changes.
     const renameMap = new Map(renames.map((r) => [r.from, r.to]));
     const remap = (s: string): string => renameMap.get(s) ?? s;
     const jsonNeedles = JSON.stringify(renames.map((r) => JSON.stringify(r.from)));
@@ -3078,17 +3660,11 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     let parentRefsUpdated = 0;
     {
       const rows = db
-        .prepare(`SELECT name, parent_names FROM tags WHERE parent_names IS NOT NULL AND (${likeClauseFor("tags.parent_names")})`)
-        .all(jsonNeedles) as { name: string; parent_names: string }[];
-      // We just renamed every old name; the rows we're updating are now
-      // keyed by the new name where applicable. The candidate clause
-      // matched `parent_names` containing any old name — those references
-      // are stale and need rewriting.
-      const updateStmt = db.prepare(
-        "UPDATE tags SET parent_names = ?, updated_at = ? WHERE name = ?",
-      );
+        .prepare(`SELECT name, parents FROM types WHERE parents IS NOT NULL AND (${likeClauseFor("types.parents")})`)
+        .all(jsonNeedles) as { name: string; parents: string }[];
+      const updateStmt = db.prepare("UPDATE types SET parents = ?, updated_at = ? WHERE name = ?");
       for (const row of rows) {
-        const next = remapJsonArray(row.parent_names, remap);
+        const next = remapJsonArray(row.parents, remap);
         if (next === null) continue;
         updateStmt.run(next, now, row.name);
         parentRefsUpdated++;
@@ -3110,7 +3686,7 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     }
 
     let declarersUpdated = 0;
-    if (hasTable(db, "indexed_fields")) {
+    if (inTypes && hasTable(db, "indexed_fields")) {
       const rows = db
         .prepare(`SELECT field, declarer_tags FROM indexed_fields WHERE declarer_tags IS NOT NULL AND (${likeClauseFor("indexed_fields.declarer_tags")})`)
         .all(jsonNeedles) as { field: string; declarer_tags: string }[];
@@ -3123,22 +3699,8 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
       }
     }
 
-    // ---- Note body content: rewrite `#<oldname>` and `#<oldname>/...`
-    // references. Sub-tag rewrites cascade naturally — `task/work`
-    // appears in `renames` so a body that says `#task/work` rewrites
-    // directly to `#todo/work` without splitting into prefix-replace.
-    //
-    // ALSO `[[_tags/<oldname>...]]` wikilinks (post-v14 these are
-    // historical, but if any vault still carries them, keep them
-    // pointing at the right path).
     let notesRewritten = 0;
     {
-      // Literal substring pre-filter for `#name` / `[[_tags/name`, all
-      // names in ONE json_each param. It used to bind two LIKE patterns per
-      // renamed tag: Durable Object SQLite refuses a LIKE pattern over 50
-      // bytes and a statement over 100 bound params, so a long tag, or a tag
-      // with 50+ sub-tags, failed the rename. `rewriteNoteBody` is
-      // case-sensitive, so a case-sensitive pre-filter is still a superset.
       const candidates = db
         .prepare(
           `SELECT id, content FROM notes WHERE content IS NOT NULL AND content != '' AND EXISTS (
@@ -3146,13 +3708,6 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
              WHERE instr(notes.content, '#' || j.value) > 0 OR instr(notes.content, '[[_tags/' || j.value) > 0)`,
         )
         .all(fromNames) as { id: string; content: string }[];
-      // vault#555 fix 2 — this content rewrite is a real persisted-state
-      // change (the note's `#oldtag` references literally became
-      // `#newtag`) and must bump `updated_at` like any other content
-      // write, or a cursor/sync-poll loop never sees it. Shares the one
-      // `now` timestamp for the whole cascade (same convention as the
-      // tag-row rename pass above). `updated_at_ms` moves with it (vault#586)
-      // so the cursor keyset actually surfaces the rewrite.
       const updateStmt = db.prepare("UPDATE notes SET content = ?, updated_at = ?, updated_at_ms = ? WHERE id = ?");
       for (const row of candidates) {
         const next = rewriteNoteBody(row.content, renames);
@@ -3165,23 +3720,13 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
       }
     }
 
-    // ---- `_tags/<oldname>...` config-note paths. Post-v14 these are
-    // inert (the resolver reads `tags.parent_names`, not the notes).
-    // Renaming the path keeps the vault internally consistent for any
-    // operator who still inspects them by hand.
     {
-      // Same single json_each param as above, for the same two DO caps.
-      // Columns are table-qualified: json_each has its own `path` column.
-      // `rewriteTagConfigPath` is case-sensitive, so this prefix test is too.
       const candidates = db
         .prepare(
           `SELECT id, path FROM notes WHERE path IS NOT NULL AND EXISTS (
              SELECT 1 FROM json_each(?) j WHERE instr(notes.path, '_tags/' || j.value) = 1)`,
         )
         .all(fromNames) as { id: string; path: string }[];
-      // vault#555 fix 2 — same reasoning as the content rewrite above: a
-      // path rewrite is a real persisted-state change. `updated_at_ms` moves
-      // with `updated_at` (vault#586).
       const updateStmt = db.prepare("UPDATE notes SET path = ?, updated_at = ?, updated_at_ms = ? WHERE id = ?");
       for (const row of candidates) {
         const next = rewriteTagConfigPath(row.path, renames);
@@ -3195,7 +3740,7 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     }
 
     return {
-      renamed: renamedNoteTags,
+      renamed: renamedMemberships,
       sub_tags_renamed: renames.length - 1,
       parent_refs_updated: parentRefsUpdated,
       tokens_updated: tokensUpdated,
@@ -3205,13 +3750,10 @@ export function renameTag(db: Database, oldName: string, newName: string, attr?:
     };
   });
 
-  // Audit log: single line so operators searching `[vault] tag rename`
-  // can correlate cascades after the fact. Includes the stats and the
-  // mapping for non-trivial sub-tag cases.
   console.error(
-    `[vault] tag rename cascade: ${oldName} → ${newName}` +
-      (renames.length > 1 ? ` (+${renames.length - 1} sub-tags)` : "") +
-      ` — note_tags:${result.renamed} parent_refs:${result.parent_refs_updated} tokens:${result.tokens_updated} indexed:${result.indexed_field_declarers_updated} notes:${result.notes_rewritten} paths:${result.paths_renamed}`,
+    `[vault] ${inTypes ? "type" : "tag"} rename cascade: ${oldName} → ${newName}` +
+      (renames.length > 1 ? ` (+${renames.length - 1} sub-names)` : "") +
+      ` — memberships:${result.renamed} parent_refs:${result.parent_refs_updated} tokens:${result.tokens_updated} indexed:${result.indexed_field_declarers_updated} notes:${result.notes_rewritten} paths:${result.paths_renamed}`,
   );
 
   return result;
@@ -3317,59 +3859,92 @@ export function mergeTags(
   db: Database,
   sources: string[],
   target: string,
+  opts?: { space?: "type" | "tag" },
 ): { merged: Record<string, number>; target: string } {
-  // Normalize the TARGET so a merge can never create a `#`-prefixed tag. SOURCES
-  // stay LITERAL so `#legacy/*` rows can be merged away (same carve-out as rename).
   target = stripTagHash(target);
-  // Dedup + drop target-in-sources (self-merge is a no-op).
+  if (isBuiltinType(target)) throw new BuiltinTypeLockedError(target);
+  if (isReservedParachuteName(target)) {
+    throw new Error(`"${target}" is in the reserved "parachute" namespace.`);
+  }
   const uniqueSources = Array.from(new Set(sources)).filter((s) => s !== target);
+  for (const s of uniqueSources) {
+    if (isBuiltinType(s)) throw new BuiltinTypeLockedError(s);
+  }
+
+  const targetInTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(target);
+  const anySourceInTypes = uniqueSources.some((s) => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(s));
+  if (opts?.space === "tag" && (targetInTypes || anySourceInTypes)) {
+    const off = targetInTypes ? target : uniqueSources.find((s) => !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(s))!;
+    throw new Error(`"${off}" is a type, not a tag. Merge types via /api/types or manage-types.`);
+  }
+  const targetIsType = opts?.space === "type" || targetInTypes || anySourceInTypes;
 
   const merged: Record<string, number> = {};
 
   transaction(db, () => {
-    // Target might not exist yet. Seed it so INSERT OR IGNORE into note_tags
-    // can reference it; leave any existing schema on target untouched.
-    db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)").run(target);
+    const now = new Date().toISOString();
+    if (targetIsType) {
+      // Ensure target exists in `types` (promoting if it was a plain tag)
+      if (!targetInTypes && db.prepare("SELECT 1 FROM tags WHERE name = ?").get(target)) {
+        promoteTagToType(db, target);
+      } else {
+        db.prepare(
+          "INSERT OR IGNORE INTO types (name, fields, parents, origin, hidden, created_at, updated_at) VALUES (?, '{}', '[]', 'user', 0, ?, ?)",
+        ).run(target, now, now);
+      }
+    } else {
+      db.prepare("INSERT OR IGNORE INTO tags (name, created_at, updated_at) VALUES (?, ?, ?)").run(target, now, now);
+    }
 
-    const retagStmt = db.prepare(
-      "INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?",
-    );
-    const deleteNoteTagsStmt = db.prepare("DELETE FROM note_tags WHERE tag_name = ?");
-    const deleteTagStmt = db.prepare("DELETE FROM tags WHERE name = ?");
-    const countStmt = db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?");
-    const sourceNoteIdsStmt = db.prepare("SELECT note_id FROM note_tags WHERE tag_name = ?");
     const affectedIds = new Set<string>();
 
     for (const source of uniqueSources) {
-      const exists = db.prepare("SELECT 1 FROM tags WHERE name = ?").get(source);
-      if (!exists) {
+      const srcInTypes = !!db.prepare("SELECT 1 FROM types WHERE name = ?").get(source);
+      const srcInTags = !srcInTypes && !!db.prepare("SELECT 1 FROM tags WHERE name = ?").get(source);
+      if (!srcInTypes && !srcInTags) {
         merged[source] = 0;
         continue;
       }
-      const before = (countStmt.get(source) as { c: number }).c;
-      // Collect BEFORE the delete so we can bump updated_at on every note
-      // whose tags actually change (vault#567).
-      for (const row of sourceNoteIdsStmt.all(source) as { note_id: string }[]) {
-        affectedIds.add(row.note_id);
+      if (srcInTypes) {
+        const before = (db.prepare("SELECT COUNT(*) as c FROM record_types WHERE type_name = ?").get(source) as { c: number }).c;
+        for (const row of db.prepare("SELECT note_id FROM record_types WHERE type_name = ?").all(source) as { note_id: string }[]) {
+          affectedIds.add(row.note_id);
+        }
+        if (targetIsType) {
+          db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(target, source);
+        } else {
+          db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM record_types WHERE type_name = ?").run(target, source);
+        }
+        // Release any indexed fields declared exclusively by the merged-away source type
+        const srcRow = db.prepare("SELECT fields FROM types WHERE name = ?").get(source) as { fields: string | null } | null;
+        if (srcRow?.fields) {
+          try {
+            const fields = JSON.parse(srcRow.fields) as Record<string, { indexed?: boolean }>;
+            for (const [fn, spec] of Object.entries(fields)) {
+              if (spec?.indexed === true) releaseField(db, fn, source);
+            }
+          } catch {}
+        }
+        db.prepare("DELETE FROM record_types WHERE type_name = ?").run(source);
+        db.prepare("DELETE FROM types WHERE name = ?").run(source);
+        merged[source] = before;
+      } else {
+        const before = (db.prepare("SELECT COUNT(*) as c FROM note_tags WHERE tag_name = ?").get(source) as { c: number }).c;
+        for (const row of db.prepare("SELECT note_id FROM note_tags WHERE tag_name = ?").all(source) as { note_id: string }[]) {
+          affectedIds.add(row.note_id);
+        }
+        if (targetIsType) {
+          db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?").run(target, source);
+        } else {
+          db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) SELECT note_id, ? FROM note_tags WHERE tag_name = ?").run(target, source);
+        }
+        db.prepare("DELETE FROM note_tags WHERE tag_name = ?").run(source);
+        db.prepare("DELETE FROM tags WHERE name = ?").run(source);
+        merged[source] = before;
       }
-      retagStmt.run(target, source);
-      deleteNoteTagsStmt.run(source);
-      // Dropping the tag row drops its identity (description, fields,
-      // relationships, parent_names) along with it — which is what we want
-      // for a merge: the source's identity is consumed by the target.
-      deleteTagStmt.run(source);
-      merged[source] = before;
     }
 
-    // vault#567: a tags-only `update-note` already bumps `updated_at` so
-    // cursor/sync consumers see the retag. `merge-tags` used to skip the
-    // bump (flood-avoidance), which made the equivalent bulk retag
-    // invisible to since-last-check loops. Bump every note that actually
-    // lost a source tag; notes that never carried a merged-away source
-    // are left untouched. `updated_at_ms` moves with `updated_at`
-    // (vault#586) so the cursor keyset surfaces the change.
     if (affectedIds.size > 0) {
-      const now = new Date().toISOString();
       const nowMs = timestampToMs(now) ?? Date.now();
       const bumpStmt = db.prepare(
         "UPDATE notes SET updated_at = ?, updated_at_ms = ? WHERE id = ?",
@@ -3606,14 +4181,99 @@ export function filterMetadata(obj: any, includeMetadata: boolean | string[] | u
  * that genuinely needs an absent-vs-null distinction should model it with a
  * sentinel string, not a JSON null.
  */
+const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+
+/** RFC 7386 JSON Merge Patch recursion: `null` removes at any depth; nested objects merge; arrays/scalars replace whole. */
+function applyRfc7386MergePatch(target: unknown, patch: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = isPlainObj(target) ? { ...target } : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) {
+      delete out[k];
+    } else if (isPlainObj(v)) {
+      out[k] = applyRfc7386MergePatch(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function isListAddRemovePatch(v: unknown): v is { add?: unknown[]; remove?: unknown[] } {
+  if (!isPlainObj(v)) return false;
+  const keys = Object.keys(v);
+  if (keys.length === 0) return false;
+  if (!keys.every((k) => k === "add" || k === "remove")) return false;
+  if (v.add !== undefined && !Array.isArray(v.add)) return false;
+  if (v.remove !== undefined && !Array.isArray(v.remove)) return false;
+  return true;
+}
+
+function itemsMatchByKey(a: unknown, b: unknown, keyFields: readonly string[] | undefined): boolean {
+  if (keyFields && keyFields.length > 0 && isPlainObj(a) && isPlainObj(b)) {
+    return keyFields.every((k) => sameJsonValue(a[k], b[k]));
+  }
+  return sameJsonValue(a, b);
+}
+
+/**
+ * RFC 7386 JSON Merge Patch for record `fields` updates (§2.6):
+ * - `null` deletes a key at any depth.
+ * - Plain objects deep-merge recursively.
+ * - Top-level keys named in `opts.replaceFields` replace whole (or delete if `null`) without deep-merging.
+ * - Fields declared `type: "json"` always replace whole, never merged into.
+ * - Fields declared `many: true` / `cardinality: "many"` (and not `json`) accept `{ add?: [...], remove?: [...] }`,
+ *   matching entries on `spec.key` (if declared) or canonical value equality. Anywhere else `{add, remove}` is plain data.
+ */
 export function mergeMetadata(
   existing: Record<string, unknown> | null | undefined,
   incoming: Record<string, unknown>,
+  opts?: {
+    replaceFields?: readonly string[];
+    schemaFields?: ReadonlyMap<string, SchemaField> | Readonly<Record<string, SchemaField>>;
+  },
 ): Record<string, unknown> {
   const result: Record<string, unknown> = { ...(existing ?? {}) };
+  const replaceSet = new Set(opts?.replaceFields ?? []);
+  const specOf = (key: string): SchemaField | undefined => {
+    if (!opts?.schemaFields) return undefined;
+    if (opts.schemaFields instanceof Map) return opts.schemaFields.get(key);
+    return (opts.schemaFields as Record<string, SchemaField>)[key];
+  };
+
   for (const [key, value] of Object.entries(incoming)) {
     if (value === null) {
       delete result[key];
+      continue;
+    }
+    const spec = specOf(key);
+    if (replaceSet.has(key) || spec?.type === "json") {
+      result[key] = value;
+      continue;
+    }
+    const isDeclaredList = !!spec && (spec.many === true || spec.cardinality === "many");
+    if (isDeclaredList && isListAddRemovePatch(value)) {
+      const current = Array.isArray(result[key]) ? [...(result[key] as unknown[])] : [];
+      const keyFields = spec.key;
+      let next = current;
+      if (Array.isArray(value.remove) && value.remove.length > 0) {
+        next = next.filter((item) => !value.remove!.some((rem) => itemsMatchByKey(item, rem, keyFields)));
+      }
+      if (Array.isArray(value.add) && value.add.length > 0) {
+        for (const item of value.add) {
+          const idx = next.findIndex((cur) => itemsMatchByKey(cur, item, keyFields));
+          if (idx >= 0) {
+            if (keyFields && keyFields.length > 0) next[idx] = item; // replace keyed entry in place
+          } else {
+            next.push(item);
+          }
+        }
+      }
+      result[key] = next;
+      continue;
+    }
+    if (isPlainObj(value)) {
+      result[key] = applyRfc7386MergePatch(result[key], value);
     } else {
       result[key] = value;
     }
@@ -3666,20 +4326,20 @@ export function getVaultStats(
   `).all() as { month: string; count: number }[];
 
   const topTagRows = db.prepare(`
-    SELECT tag_name AS tag, COUNT(*) AS count
-    FROM note_tags
-    GROUP BY tag_name
-    ORDER BY count DESC, tag_name ASC
+    SELECT name AS tag, COUNT(*) AS count
+    FROM record_names
+    GROUP BY name
+    ORDER BY count DESC, name ASC
     LIMIT ?
   `).all(topTagsLimit) as { tag: string; count: number }[];
 
-  const tagCountRow = db.prepare("SELECT COUNT(DISTINCT tag_name) as c FROM note_tags").get() as { c: number };
+  const tagCountRow = db.prepare("SELECT COUNT(DISTINCT name) as c FROM record_names").get() as { c: number };
   const tagCount = tagCountRow.c;
 
   const attachmentCountRow = db.prepare("SELECT COUNT(*) as c FROM attachments").get() as { c: number };
   const attachmentCount = attachmentCountRow.c;
 
-  const linkCountRow = db.prepare("SELECT COUNT(*) as c FROM links").get() as { c: number };
+  const linkCountRow = db.prepare("SELECT COUNT(*) as c FROM (SELECT DISTINCT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL)").get() as { c: number };
   const linkCount = linkCountRow.c;
 
   // Total content bytes. CAST(content AS BLOB) forces SQLite's LENGTH() to
@@ -3725,15 +4385,15 @@ function getScopedVaultStats(
   const inPh = tf.map(() => "?").join(",");
   const exPh = excludeTags.map(() => "?").join(",");
   const base = tagFilter !== undefined
-    ? `SELECT DISTINCT note_id AS id FROM note_tags WHERE tag_name IN (${inPh})`
+    ? `SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})`
     : `SELECT id FROM notes WHERE 1`;
   const idCol = tagFilter !== undefined ? "note_id" : "id";
   const cte =
     `WITH visible AS (${base}` +
-    (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh}))` : "") +
+    (excludeTags.length > 0 ? ` AND ${idCol} NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))` : "") +
     `), vn AS (SELECT n.* FROM notes n JOIN visible v ON v.id = n.id)`;
   const a = [...tf, ...excludeTags];
-  const tagClause = tagFilter !== undefined ? `WHERE nt.tag_name IN (${inPh})` : "";
+  const tagClause = tagFilter !== undefined ? `WHERE nt.name IN (${inPh})` : "";
   const one = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).get(...(a as any[]), ...(extra as any[])) as T;
   const all = <T>(sql: string, ...extra: unknown[]) => db.prepare(`${cte} ${sql}`).all(...(a as any[]), ...(extra as any[])) as T[];
 
@@ -3744,17 +4404,17 @@ function getScopedVaultStats(
     `SELECT strftime('%Y-%m', created_at) AS month, COUNT(*) AS count FROM vn WHERE created_at IS NOT NULL GROUP BY month ORDER BY month ASC`,
   );
   const topTags = all<{ tag: string; count: number }>(
-    `SELECT nt.tag_name AS tag, COUNT(*) AS count FROM note_tags nt JOIN visible v ON v.id = nt.note_id
-     ${tagClause} GROUP BY nt.tag_name ORDER BY count DESC, nt.tag_name ASC LIMIT ?`,
+    `SELECT nt.name AS tag, COUNT(*) AS count FROM record_names nt JOIN visible v ON v.id = nt.note_id
+     ${tagClause} GROUP BY nt.name ORDER BY count DESC, nt.name ASC LIMIT ?`,
     ...tf, topTagsLimit,
   );
   const tagCount = one<{ c: number }>(
-    `SELECT COUNT(DISTINCT nt.tag_name) as c FROM note_tags nt JOIN visible v ON v.id = nt.note_id ${tagClause}`,
+    `SELECT COUNT(DISTINCT nt.name) as c FROM record_names nt JOIN visible v ON v.id = nt.note_id ${tagClause}`,
     ...tf,
   ).c;
   const attachmentCount = one<{ c: number }>("SELECT COUNT(*) as c FROM attachments at JOIN visible v ON v.id = at.note_id").c;
   const linkCount = one<{ c: number }>(
-    "SELECT COUNT(*) as c FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible)",
+    "SELECT COUNT(*) as c FROM (SELECT DISTINCT l.source_id, l.target_id, l.relationship FROM links l WHERE l.source_id IN (SELECT id FROM visible) AND l.target_id IN (SELECT id FROM visible))",
   ).c;
   const contentBytes = one<{ b: number }>("SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) as b FROM vn").b;
   return {
@@ -3821,9 +4481,9 @@ export function getVaultMap(
     const exPh = excludeTags.map(() => "?").join(",");
     const visibleCte =
       `WITH visible AS (
-         SELECT DISTINCT note_id AS id FROM note_tags WHERE tag_name IN (${inPh})` +
+         SELECT DISTINCT note_id AS id FROM record_names WHERE name IN (${inPh})` +
       (excludeTags.length > 0
-        ? ` AND note_id NOT IN (SELECT note_id FROM note_tags WHERE tag_name IN (${exPh}))`
+        ? ` AND note_id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh}))`
         : "") +
       `)`;
     const args = [...tagFilter, ...excludeTags];
@@ -3835,10 +4495,10 @@ export function getVaultMap(
     const tagRows = db
       .prepare(
         `${visibleCte}
-         SELECT nt.tag_name AS name, COUNT(*) AS count
-         FROM note_tags nt JOIN visible v ON v.id = nt.note_id
-         WHERE nt.tag_name IN (${inPh})
-         GROUP BY nt.tag_name
+         SELECT nt.name AS name, COUNT(*) AS count
+         FROM record_names nt JOIN visible v ON v.id = nt.note_id
+         WHERE nt.name IN (${inPh})
+         GROUP BY nt.name
          ORDER BY count DESC, name ASC`,
       )
       .all(...args, ...tagFilter) as { name: string; count: number }[];
@@ -3869,13 +4529,52 @@ export function getVaultMap(
     };
   }
 
+  if (excludeTags.length > 0) {
+    const exPh = excludeTags.map(() => "?").join(",");
+    const visibleCte = `WITH visible AS (SELECT id FROM notes WHERE id NOT IN (SELECT note_id FROM record_names WHERE name IN (${exPh})))`;
+    const totalRow = db
+      .prepare(`${visibleCte} SELECT COUNT(*) as c FROM visible`)
+      .get(...excludeTags) as { c: number };
+    const tagRows = db
+      .prepare(
+        `${visibleCte}
+         SELECT nt.name AS name, COUNT(*) AS count
+         FROM record_names nt JOIN visible v ON v.id = nt.note_id
+         GROUP BY nt.name
+         ORDER BY count DESC, name ASC`,
+      )
+      .all(...excludeTags) as { name: string; count: number }[];
+    const bucketRows = db
+      .prepare(
+        `${visibleCte}
+         SELECT ${pathBucketExpr("n.path")} AS name, COUNT(*) AS count
+         FROM notes n JOIN visible v ON v.id = n.id
+         WHERE n.path IS NOT NULL
+         GROUP BY name
+         ORDER BY count DESC, name ASC`,
+      )
+      .all(...excludeTags) as { name: string; count: number }[];
+    const unfiledRow = db
+      .prepare(
+        `${visibleCte}
+         SELECT COUNT(*) as c FROM notes n JOIN visible v ON v.id = n.id WHERE n.path IS NULL`,
+      )
+      .get(...excludeTags) as { c: number };
+    return {
+      total_notes: totalRow.c,
+      tags: withKinds(db, tagRows),
+      path_buckets: bucketRows,
+      unfiled_notes: unfiledRow.c,
+    };
+  }
+
   const totalRow = db.prepare("SELECT COUNT(*) as c FROM notes").get() as { c: number };
 
   const tagRows = db
     .prepare(
-      `SELECT tag_name AS name, COUNT(*) AS count
-       FROM note_tags
-       GROUP BY tag_name
+      `SELECT name, COUNT(*) AS count
+       FROM record_names
+       GROUP BY name
        ORDER BY count DESC, name ASC`,
     )
     .all() as { name: string; count: number }[];
@@ -3949,20 +4648,23 @@ export function createNotes(db: Database, inputs: BulkNoteInput[]): Note[] {
 }
 
 export function batchTag(db: Database, noteIds: string[], tags: string[]): number {
+  const isTypeStmt = db.prepare("SELECT 1 FROM types WHERE name = ?");
+  const insertRecordType = db.prepare("INSERT OR IGNORE INTO record_types (note_id, type_name) VALUES (?, ?)");
   const insertTag = db.prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)");
   const insertNoteTag = db.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag_name) VALUES (?, ?)");
-  // Canonical-bare-tag guard (vault#XXX) — batchTag has its own SQL (does NOT
-  // funnel through tagNote), so it strips leading `#` independently.
   const bareTags = tags.map(stripTagHash).filter((t) => t !== "");
   let count = 0;
 
   transaction(db, () => {
-    for (const tag of bareTags) {
-      insertTag.run(tag);
-    }
+    const typeFlags = bareTags.map((tag) => {
+      const isT = !!isTypeStmt.get(tag);
+      if (!isT) insertTag.run(tag);
+      return isT;
+    });
     for (const noteId of noteIds) {
-      for (const tag of bareTags) {
-        insertNoteTag.run(noteId, tag);
+      for (let i = 0; i < bareTags.length; i++) {
+        if (typeFlags[i]) insertRecordType.run(noteId, bareTags[i]!);
+        else insertNoteTag.run(noteId, bareTags[i]!);
         count++;
       }
     }
@@ -3972,16 +4674,16 @@ export function batchTag(db: Database, noteIds: string[], tags: string[]): numbe
 }
 
 export function batchUntag(db: Database, noteIds: string[], tags: string[]): number {
-  const stmt = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
-  // Mirror batchTag's bare-tag normalization so removing `#tag` deletes the
-  // bare row.
+  const delTag = db.prepare("DELETE FROM note_tags WHERE note_id = ? AND tag_name = ?");
+  const delType = db.prepare("DELETE FROM record_types WHERE note_id = ? AND type_name = ?");
   const bareTags = tags.map(stripTagHash).filter((t) => t !== "");
   let count = 0;
 
   transaction(db, () => {
     for (const noteId of noteIds) {
       for (const tag of bareTags) {
-        stmt.run(noteId, tag);
+        delTag.run(noteId, tag);
+        delType.run(noteId, tag);
         count++;
       }
     }
@@ -4042,4 +4744,13 @@ function rowToNote(row: NoteRow): Note {
     lastUpdatedBy: row.last_updated_by ?? null,
     lastUpdatedVia: row.last_updated_via ?? null,
   };
+}
+
+/**
+ * Whether an aggregate's `group_by` groups by type name (schema 34): `"type"`, unless the vault has an indexed field
+ * called `type`, which kept its meaning from before (the field's values). The doors use it too, to scrub type-name
+ * groups a tag-scoped key can't see.
+ */
+export function groupsByTypeName(db: Database, groupBy: unknown): boolean {
+  return groupBy === "type" && getIndexedField(db, "type") === null;
 }

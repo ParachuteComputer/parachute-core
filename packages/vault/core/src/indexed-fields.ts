@@ -67,7 +67,7 @@ export class IndexedFieldError extends Error {
    * by `declareField` (vault#554 auth-and-scope fold): the message names
    * the other declarer tag(s), which a tag-scoped caller must not learn
    * when they're outside its allowlist. `declarer_tags` lets the server
-   * layer (`scrubIndexedFieldConflictError` in src/tag-scope.ts) detect
+   * layer (`scrubIndexedFieldConflictError` in core/src/rest/scope.ts) detect
    * that case and generalize the message. Absent on the solo own-field
    * throws (invalid name, unsupported type), whose messages name no other
    * tag.
@@ -216,7 +216,7 @@ export function countIndexedFields(db: Database): number {
  */
 export function findUnusedIndexedFields(db: Database): UnusedIndexedField[] {
   const liveTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+    (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
   );
   const out: UnusedIndexedField[] = [];
   for (const f of listIndexedFields(db)) {
@@ -422,7 +422,7 @@ export function pruneOrphanedIndexedFields(
 ): PrunedField[] {
   const dryRun = opts.dryRun ?? true;
   const liveTags = new Set(
-    (db.prepare("SELECT name FROM tags").all() as { name: string }[]).map((r) => r.name),
+    (db.prepare("SELECT name FROM types").all() as { name: string }[]).map((r) => r.name),
   );
   const plan: PrunedField[] = [];
   for (const f of listIndexedFields(db)) {

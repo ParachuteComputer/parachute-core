@@ -94,16 +94,12 @@ services:
       - key: VAULT_AUTH_TOKEN
         sync: false
 
-      # Optional: scribe-service URL for the transcription worker. If
-      # set, vault polls scribe for attachments tagged
-      # `transcribe_status=pending`. Leave unset on a vault-only deploy.
-      #
-      # On Render, sibling services reach each other at the
-      # `<service-name>.onrender.com` public hostname OR via Render's
-      # internal mesh hostname (`<service-name>:<port>`) if both
-      # services live in the same region. Pin whichever shape your
-      # deploy uses; `sync: false` so the value doesn't land in source.
-      - key: SCRIBE_URL
+      # Optional: HTTP transcription endpoint (`http` engine). Set
+      # TRANSCRIPTION_ENGINE=http + TRANSCRIPTION_URL (plus TRANSCRIPTION_TOKEN
+      # if the endpoint requires a Bearer token) to use an OpenAI-compatible
+      # `/v1/audio/transcriptions` server. Legacy SCRIBE_URL / SCRIBE_AUTH_TOKEN
+      # are still accepted as one-release fallbacks. Leave unset if unused.
+      - key: TRANSCRIPTION_URL
         sync: false
 
       # Run with a sensible Node-style production hint. Bun honors this

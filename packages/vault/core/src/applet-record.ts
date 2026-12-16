@@ -1,10 +1,12 @@
 /**
  * An applet record the Parachute app can't run, said at the write (T-476; Aaron, 11-28: "big yes to Claude editing
- * Applets"). An applet is one record tagged `applet`: its manifest in `fields.applet` (metadata, in note words), its
- * code in the body, `tsx` its extension. The app decides whether it runs; the vault only keeps the record. So a write
+ * Applets"). An applet is one record of type `parachute/applet` (schema 34, T-643): its manifest in top-level fields
+ * (`contract`, `slug`, `name`, `access`…; before schema 34 a nested `fields.applet` with `id`), its code in the body,
+ * `tsx` its extension. The registry's schema (builtin-types.ts) refuses a missing or mistyped field at the write; this
+ * file adds the app's own finer rules as a warning. The app decides whether it runs; the vault only keeps the record. So a write
  * that left one the app can't read used to fail silently: it landed, the applet never showed, and nothing said why.
- * The commonest way there is the vault's own rule, that fields merge one level deep, so a change to one key of the
- * manifest replaces all of it.
+ * The commonest way there was the old rule that fields merged one level deep, so a change to one key of the nested
+ * manifest replaced all of it; since schema 34 fields merge at any depth (RFC 7386) and the manifest is flat.
  *
  * {@link appletWarning} is the warning a write's reply carries then (`applet_manifest`). A warning, never a refusal:
  * the app owns the manifest's rules (ParachuteComputer/parachute src/applet/manifest.ts), and a newer app may take
@@ -18,12 +20,13 @@
 import type { QueryWarning } from "./query-warnings.ts";
 import { normalizePath } from "./paths.js";
 import { opensOf } from "./applet-opens.js";
+import { checkAppletCode, isTooLargeToCheck, MAX_COMPILE_CHARS, type AppletCodeFile } from "./applet-code-check.js";
 
-export const APPLET_TAG = "applet";
+export const APPLET_TAG = "parachute/applet";
+const isAppletTagName = (t: string): boolean => t === APPLET_TAG;
 /** What an applet's code may be (the record's extension). */
 const CODE_EXTENSIONS = ["tsx", "jsx", "html"];
 /** The manifest's keys at contract 2. The app refuses the whole applet for one it doesn't know. */
-const MANIFEST_KEYS = ["contract", "id", "name", "glyph", "note", "access", "reach", "search", "screens"];
 const VERBS = ["read", "create", "update"];
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const code = (s: unknown) => `\`${String(s).replace(/[`\r\n\t]+/g, " ").slice(0, 40)}\``;
@@ -89,7 +92,7 @@ export const doubleEscaped = (code: string) => !code.trim().includes("\n") && /^
 
 /** What keeps the app from running this record as an applet, in words; empty when nothing does, or it isn't one. */
 export function appletProblems(r: AppletRecordLike): string[] {
-  if (!(r.tags ?? []).includes(APPLET_TAG)) return [];
+  if (!(r.tags ?? []).some(isAppletTagName)) return [];
   const problems: string[] = [];
   const ext = r.extension ?? "md";
   if (!CODE_EXTENSIONS.includes(ext)) problems.push(`\`extension\` is "${ext.slice(0, 16)}": an applet's is "tsx" (or "jsx", "html"), else it is a note and never runs`);
@@ -98,19 +101,13 @@ export function appletProblems(r: AppletRecordLike): string[] {
   // arrive as the two characters \n, so the whole module is one line the app can't compile. Only for a module (a real
   // TSX file of any length has a line break; a string in code may well hold \n, so both must be true).
   else if (ext !== "html" && doubleEscaped(r.content ?? "")) problems.push("the body's line breaks arrived as the two characters `\\n` (the code was escaped twice), so it is one line the app can't compile: send the code as it is written, with real line breaks");
-  const manifest = r.metadata?.applet;
-  if (!plain(manifest)) {
-    problems.push("`fields.applet` is missing: the manifest, an object with `contract`, `id` and `name`, and `access` for the folders it uses");
-    return problems;
-  }
+  const manifest = plain(r.metadata) ? r.metadata : {};
   // `access` may be left out (an applet that reads no folder); the other three may not.
-  const missing = ["contract", "id", "name"].filter((k) => manifest[k] === undefined || manifest[k] === null);
-  if (missing.length) problems.push(`the manifest has no ${missing.map(code).join(", ")}`);
-  const unknown = Object.keys(manifest).filter((k) => !MANIFEST_KEYS.includes(k));
-  if (unknown.length) problems.push(`the manifest has ${unknown.length === 1 ? "a key" : "keys"} the app doesn't know (${unknown.slice(0, 6).map(code).join(", ")}), and one refuses the whole applet`);
+  const missing = ["contract", "slug", "name"].filter((k) => manifest[k] === undefined || manifest[k] === null);
+  if (missing.length) problems.push(`the fields have no ${missing.map(code).join(", ")}`);
   if (manifest.contract != null && manifest.contract !== 2) problems.push("`contract` is the number 2");
-  if (manifest.id != null && !(typeof manifest.id === "string" && manifest.id.length <= 40 && ID.test(manifest.id))) {
-    problems.push("`id` is short kebab-case: a-z, 0-9 and single dashes");
+  if (manifest.slug != null && !(typeof manifest.slug === "string" && manifest.slug.length <= 40 && ID.test(manifest.slug))) {
+    problems.push("`slug` is short kebab-case: a-z, 0-9 and single dashes");
   }
   if (manifest.name != null && !line(manifest.name, 40)) problems.push("`name` is one line, 40 characters at most, with nothing hidden in it (an emoji's U+FE0F counts)");
   // T-476 gptsim: GPT wrote "glyph": "🍽️" (the emoji and its variation selector U+FE0F); the app refused the applet
@@ -129,15 +126,14 @@ export function appletProblems(r: AppletRecordLike): string[] {
  * keep an applet from being offered. Empty when nothing is wrong, or it isn't an applet.
  */
 export function appletAdvice(r: AppletRecordLike): string[] {
-  if (!(r.tags ?? []).includes(APPLET_TAG)) return [];
+  if (!(r.tags ?? []).some(isAppletTagName)) return [];
   const advice: string[] = [];
-  const manifest = r.metadata?.applet;
-  if (plain(manifest)) {
-    const opens = opensReadProblem(manifest, r.metadata?.opens);
+  if (plain(r.metadata)) {
+    const opens = opensReadProblem(r.metadata, r.metadata.opens);
     if (opens) advice.push(opens);
   }
   const ext = r.extension ?? "md";
-  if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string") {
+  if ((ext === "tsx" || ext === "jsx") && typeof r.content === "string" && r.content.length <= MAX_COMPILE_CHARS) {
     const query = queryRecordsKeyProblem(r.content);
     if (query) advice.push(query);
     const opensLoop = opensLinkOpenProblem(r.metadata, r.content);
@@ -147,7 +143,7 @@ export function appletAdvice(r: AppletRecordLike): string[] {
 }
 
 /**
- * The app ignores `fields.opens` unless every folder named in it is under a `"read"` grant in `fields.applet.access`
+ * The app ignores `fields.opens` unless every folder named in it is under a `"read"` grant in `fields.access`
  * (the rule app-links.ts `opensOf` reads; T-591: ChatGPT gave `Sessions/` only `"create"`).
  */
 function opensReadProblem(manifest: Record<string, unknown>, opens: unknown): string | null {
@@ -165,7 +161,7 @@ function opensReadProblem(manifest: Record<string, unknown>, opens: unknown): st
     if (!reads.some((r) => (entry.path as string).startsWith(r)) && !missing.includes(entry.path)) missing.push(entry.path);
   }
   if (!missing.length) return null;
-  return `\`fields.opens\` names ${missing.slice(0, 4).map(code).join(", ")}, which ${missing.length === 1 ? "has" : "have"} no \`"read"\` in \`fields.applet.access\`: the Parachute app ignores \`opens\` unless every folder in it is granted \`"read"\``;
+  return `\`fields.opens\` names ${missing.slice(0, 4).map(code).join(", ")}, which ${missing.length === 1 ? "has" : "have"} no \`"read"\` in \`fields.access\`: the Parachute app ignores \`opens\` unless every folder in it is granted \`"read"\``;
 }
 
 const isIdentStart = (ch: string) => (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
@@ -208,9 +204,11 @@ function skipString(src: string, i: number): number {
   return n;
 }
 
-/** Skip a template literal starting at its opening backtick, handling nested `${...}` expressions. */
-function skipTemplate(src: string, i: number): number {
+/** Skip a template literal starting at its opening backtick, handling nested `${...}` expressions. One nested deeper
+ *  than any code does (`${`${`${…`) skips to the end rather than overflow the stack. */
+function skipTemplate(src: string, i: number, nesting = 0): number {
   const n = src.length;
+  if (nesting > 64) return n;
   i++;
   while (i < n) {
     const ch = src[i]!;
@@ -224,7 +222,7 @@ function skipTemplate(src: string, i: number): number {
         if (i >= n) break;
         const c = src[i]!;
         if (c === "'" || c === '"') { i = skipString(src, i); continue; }
-        if (c === "`") { i = skipTemplate(src, i); continue; }
+        if (c === "`") { i = skipTemplate(src, i, nesting + 1); continue; }
         if (c === "{") depth++;
         else if (c === "}") depth--;
         i++;
@@ -447,7 +445,7 @@ function opensLinkOpenProblem(metadata: Record<string, unknown> | null | undefin
   );
 }
 
-/** The actionable shape hint for `fields.applet.access` refusals (T-476, 12-04). */
+/** The actionable shape hint for `fields.access` refusals (T-476, 12-04). */
 export const APPLET_ACCESS_HINT = '[{ "vault": "here", "allow": [{ "path": "<Folder>/", "verbs": ["read"] }] }] (or omit `access`)';
 
 /** `access` as the app reads it: a list (empty is fine) of at most one `{ vault: "here", allow: [{ path, verbs }] }`. */
@@ -477,16 +475,16 @@ function accessProblems(access: unknown): string[] {
 }
 
 /**
- * Why `fields.applet.access` can't be read at all, or null (T-476, 12-04). Gemini wrote an `access` whose entries
+ * Why `fields.access` can't be read at all, or null (T-476, 12-04). Gemini wrote an `access` whose entries
  * weren't `{vault, allow}`; every write landed, and only the app said "a vault access is {vault, allow}" when the person
  * opened it. So the shape is refused at the write, as the app reads it (src/applet/manifest.ts): a list (or left out)
  * of entries with only `vault` (a name) and `allow` (a list of `{path, verbs}`). A value that shape holds but the
  * vault's rules don't (a verb, the vault name, a count, an empty `allow`) stays the `applet_manifest` warning: a newer
- * app may take it. For a record tagged `applet` only.
+ * app may take it. For a `parachute/applet` only.
  */
 export function appletAccessShapeProblem(tags: unknown, metadata: unknown): string | null {
-  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
-  const access = metadata.applet.access;
+  if (!taggedApplet(tags) || !plain(metadata)) return null;
+  const access = metadata.access;
   if (access === undefined) return null;
   const rule = (x: unknown) => plain(x) && typeof x.path === "string" && Array.isArray(x.verbs) && x.verbs.every((v) => typeof v === "string");
   const entry = (a: unknown) => plain(a) && Object.keys(a).every((k) => k === "vault" || k === "allow")
@@ -494,11 +492,66 @@ export function appletAccessShapeProblem(tags: unknown, metadata: unknown): stri
   return Array.isArray(access) && access.every(entry) ? null : "`access` is a list of `{vault, allow}`, each of `allow` a `{path, verbs}`";
 }
 
+/**
+ * What the app's compiler and frame would say of an applet's code (T-721, applet-code-check.ts): `errors` keep it
+ * from running (a syntax error, no default export, an import or a `"parachute"` part no applet has), `warnings` are
+ * what runs but not right (a name shadowing an import, CSS an older WebView drops, oversized code). Empty when it isn't
+ * an applet, or {@link appletProblems} already names its extension or body (not code, empty, escaped twice).
+ * `files`: the records beside it in its folder, when known.
+ */
+export function appletCodeFindings(r: AppletRecordLike, files?: readonly AppletCodeFile[]): { errors: string[]; warnings: string[]; imports: string[] } {
+  const none = { errors: [], warnings: [], imports: [] };
+  if (!(r.tags ?? []).some(isAppletTagName)) return none;
+  const ext = r.extension ?? "md";
+  const body = r.content ?? "";
+  if (!CODE_EXTENSIONS.includes(ext) || !body.trim() || (ext !== "html" && doubleEscaped(body))) return none;
+  const { errors, warnings, imports } = checkAppletCode({ body, extension: ext, ...(files ? { files } : {}) });
+  return { errors, warnings, imports };
+}
+
+/** An applet record checked whole, as `check-applet` and `POST /api/applets/check` answer (T-721). */
+export interface AppletCheckResult {
+  /** No errors: the app would run it. */
+  ok: boolean;
+  /** What keeps the app from running it: the manifest's problems ({@link appletProblems}) and the code's errors. */
+  errors: string[];
+  /** What runs, but not right: {@link appletAdvice} and the code's warnings. */
+  warnings: string[];
+  /** Every module the compiled code requires (TSX/JSX). */
+  imports: string[];
+  /** The body's size in UTF-8 bytes. */
+  bytes: number;
+}
+
+/**
+ * Check an applet record as the app would run it: its manifest (when `manifest` is true; a dry run of code alone
+ * leaves it out) and its code. A record that isn't tagged `parachute/applet` is checked as one: the caller asked.
+ */
+export function checkAppletRecord(r: AppletRecordLike, opts: { manifest?: boolean; files?: readonly AppletCodeFile[] } = {}): AppletCheckResult {
+  const tags = (r.tags ?? []).some(isAppletTagName) ? [...(r.tags ?? [])] : [...(r.tags ?? []), APPLET_TAG];
+  const rec: AppletRecordLike = { ...r, tags };
+  const all = appletProblems(rec);
+  // without the manifest: only what is said of the record's code (its extension, its body)
+  const problems = opts.manifest === false ? all.filter((p) => p.startsWith("`extension`") || p.startsWith("the body")) : all;
+  const code = appletCodeFindings(rec, opts.files);
+  const errors = [...problems, ...code.errors];
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings: [...appletAdvice(rec), ...code.warnings],
+    imports: code.imports,
+    bytes: new TextEncoder().encode(r.content ?? "").byteLength,
+  };
+}
+
 /** The warning for a written record, or null: it isn't an applet, or nothing here keeps the app from running it or
- *  running it whole ({@link appletAdvice}). */
+ *  running it whole ({@link appletAdvice}). Its code is checked too ({@link appletCodeFindings}): what keeps it from
+ *  running joins the problems, what runs wrong the advice. A warning, never a refusal. */
 export function appletWarning(r: AppletRecordLike): QueryWarning | null {
-  const problems = appletProblems(r);
-  const advice = appletAdvice(r);
+  const code = appletCodeFindings(r);
+  // Code too large to check is a limit of the checker, not of the app: said as advice, not as "won't run".
+  const problems = [...appletProblems(r), ...code.errors.filter((e) => !isTooLargeToCheck(e))];
+  const advice = [...appletAdvice(r), ...code.errors.filter(isTooLargeToCheck), ...code.warnings];
   if (!problems.length && !advice.length) return null;
   const all = [...problems, ...advice];
   const lead = problems.length
@@ -509,7 +562,7 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
     message:
       `${lead}. Fix it with update-record` +
       // the advice about the manifest only when something of the manifest is wrong (not the code, not the extension)
-      (all.some((p) => !p.startsWith("the body") && !p.startsWith("the code") && !p.startsWith("`extension`")) ? ", sending the whole `applet` object in `fields` (fields merge one level deep, so a key left out is gone)." : "."),
+      (all.some((p) => !p.startsWith("the body") && !p.startsWith("the code") && !p.startsWith("`extension`")) ? ", sending only the fields that change (fields merge at any depth; `null` removes one)." : "."),
     problems: all,
   };
 }
@@ -519,7 +572,7 @@ export function appletWarning(r: AppletRecordLike): QueryWarning | null {
  * `Applets/bakery-order-board.tsx`, tagged `applet`, with no `extension`, in 4 of 5 web runs. The record landed as a
  * markdown note named `bakery-order-board.tsx`, which never runs, and a retry left a second, broken copy. Read as what
  * was meant: path `Applets/bakery-order-board`, extension `tsx` (the same reading a lookup gives a path's last `.ext`,
- * mcp.ts resolveNote). Only for a record tagged `applet` and only for an
+ * mcp.ts resolveNote). Only for a `parachute/applet` and only for an
  * applet's three code extensions: a note named `report.html` stays a note of that name, as before. An explicit
  * `extension` always wins. Null when nothing changes.
  */
@@ -534,8 +587,8 @@ export function appletCodePath(path: unknown, tags: unknown, extension: unknown)
 /**
  * An applet's code extension on an MCP create with none given (T-476, 12-04). In Relay B ChatGPT wrote an applet with
  * `fields.applet` and a TSX body, no `extension` and no `.tsx` on the path: it landed as markdown, which never runs.
- * A path ending in a code extension reads as {@link appletCodePath} does. Otherwise a record tagged `applet` with a
- * `fields.applet` and a body is `html` when the body opens with a doctype or an HTML tag (after any `<!-- -->`
+ * A path ending in a code extension reads as {@link appletCodePath} does. Otherwise a `parachute/applet` with a body
+ * is `html` when the body opens with a doctype or an HTML tag (after any `<!-- -->`
  * comments) and `tsx` otherwise. An empty body stays `md`. Only a tagged record: the tag is what makes an applet, for
  * the app and for the rest of this file. An explicit `extension` always wins. Null when nothing changes.
  */
@@ -549,24 +602,35 @@ export function inferAppletCreateCode(
   if (extension !== undefined) return null;
   const fromPath = appletCodePath(path, tags, extension);
   if (fromPath) return fromPath;
-  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
+  if (!taggedApplet(tags)) return null;
   if (typeof content !== "string" || !content.trim()) return null;
   return { extension: looksLikeHtml(content) ? "html" : "tsx" };
 }
 
 /** HTML: a doctype or a lowercase tag first, after any comments. A TSX module opens with `import`; `<Page>` is JSX. */
 const looksLikeHtml = (content: string): boolean => {
-  const rest = content.replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
-  return /^<!doctype\b/i.test(rest) || /^<(?:html|head|body)\b/i.test(rest) || /^<[a-z]/.test(rest);
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    if (/\s/.test(content[i]!)) { i++; continue; }
+    if (content.startsWith("<!--", i)) {
+      const end = content.indexOf("-->", i + 4);
+      if (end < 0) return false;
+      i = end + 3;
+      continue;
+    }
+    break;
+  }
+  const head = content.slice(i, i + 16);
+  return /^<!doctype\b/i.test(head) || /^<(?:html|head|body)\b/i.test(head) || /^<[a-z]/.test(head);
 };
 
-/** Tagged `applet` as the store will save it: a leading `#` and spaces dropped (tag-hierarchy.ts stripTagHash). */
+/** Typed `parachute/applet` as the store will save it: a leading `#` and spaces dropped (tag-hierarchy.ts stripTagHash). */
 const taggedApplet = (tags: unknown): boolean =>
-  Array.isArray(tags) && tags.some((t) => typeof t === "string" && t.replace(/^[#\s]+/, "").trim() === APPLET_TAG);
+  Array.isArray(tags) && tags.some((t) => typeof t === "string" && isAppletTagName(t.replace(/^[#\s]+/, "").trim()));
 
-/** The manifest id a record would carry as an applet, or null: it isn't tagged `applet`, or has no string `id`. */
+/** The slug a record would carry as an applet (schema 34: `fields.slug`, which was the manifest's `id`), or null. */
 export function appletIdOf(tags: unknown, metadata: unknown): string | null {
-  if (!taggedApplet(tags) || !plain(metadata) || !plain(metadata.applet)) return null;
-  const id = metadata.applet.id;
-  return typeof id === "string" && id.trim() ? id : null;
+  if (!taggedApplet(tags) || !plain(metadata)) return null;
+  return typeof metadata.slug === "string" && metadata.slug.trim() ? metadata.slug : null;
 }

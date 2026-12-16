@@ -86,3 +86,15 @@ describe("the scan warning on a tag-scoped MCP session (0.9.2)", () => {
     }
   });
 });
+
+describe("limit_clamped on a tag-scoped MCP session (T-700 F11)", () => {
+  // RED without the fix: drop "limit_clamped" from scopeSafeWarnings in src/mcp-tools.ts.
+  test("is kept: it carries only the limit asked for and the one applied", async () => {
+    seedVault("v");
+    const store = getVaultStore("v");
+    await store.createNote("in", { tags: ["health"], path: "in" });
+    const scoped: any = await (await queryNotesTool("v", ["health"])).execute({ limit: 5000 });
+    expect((scoped.notes ?? scoped).map((n: any) => n.path)).toEqual(["in"]);
+    expect(scoped.warnings).toEqual([expect.objectContaining({ code: "limit_clamped", requested: 5000, limit: 1000 })]);
+  });
+});

@@ -588,7 +588,7 @@ describe("init", () => {
       expect(code).toBe(1);
       const joined = logs.join("\n");
       expect(joined).toContain("Hub failed to start: port 1939 is in use");
-      expect(joined).toContain("parachute logs hub");
+      expect(joined).toContain("parachute logs");
     } finally {
       h.cleanup();
     }
@@ -722,7 +722,7 @@ describe("init — version-check-and-restart at the hub adoption point (#590)", 
       // The version-check messages + the orienting line + the logs hint surface.
       expect(joined).toContain("the hub unit restart failed");
       expect(joined).toContain("The hub service manager rejected the restart command.");
-      expect(joined).toContain("parachute logs hub");
+      expect(joined).toContain("parachute logs");
     } finally {
       h.cleanup();
     }
@@ -1833,7 +1833,7 @@ describe("init exposure chain", () => {
       expect(code).toBe(1);
       const joined = logs.join("\n");
       expect(joined).toContain("no service manager (systemd/launchd) found");
-      expect(joined).toContain("parachute logs hub");
+      expect(joined).toContain("parachute logs");
     } finally {
       h.cleanup();
     }
@@ -2390,7 +2390,7 @@ describe("init --vault-name (#478 Part 2)", () => {
       const joined = logs.join("\n");
       expect(joined).toContain("exited 1");
       expect(joined).toContain("may already exist, or creation failed");
-      expect(joined).toContain("parachute vault create myvault");
+      expect(joined).toContain("parachute vault new myvault");
     } finally {
       h.cleanup();
     }

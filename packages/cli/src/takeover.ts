@@ -2054,11 +2054,18 @@ function notesWithTagsAndLinks(path: string): any[] {
     const notes = db.query("SELECT id, path, content, metadata, created_at, updated_at FROM notes").all() as any[];
     const tags = new Map<string, string[]>();
     for (const t of db.query("SELECT note_id, tag_name FROM note_tags ORDER BY note_id, tag_name").all() as any[]) tags.set(t.note_id, [...(tags.get(t.note_id) ?? []), t.tag_name]);
+    // Schema 34 keeps a record's types in `record_types`, not `note_tags`: export them too, or a restore loses them.
+    const types = new Map<string, string[]>();
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'record_types'").get()) {
+      for (const t of db.query("SELECT note_id, type_name FROM record_types ORDER BY note_id, type_name").all() as any[]) types.set(t.note_id, [...(types.get(t.note_id) ?? []), t.type_name]);
+    }
+    // Links that reach a record. Since schema 35 `links` also keeps the ones that don't (target_id NULL), and a link
+    // written both in the text and by `links.add` is two rows: one entry each, as before.
     const links = new Map<string, { target_id: string; relationship: string }[]>();
-    for (const l of db.query("SELECT source_id, target_id, relationship FROM links ORDER BY source_id, target_id, relationship").all() as any[]) {
+    for (const l of db.query("SELECT DISTINCT source_id, target_id, relationship FROM links WHERE target_id IS NOT NULL ORDER BY source_id, target_id, relationship").all() as any[]) {
       links.set(l.source_id, [...(links.get(l.source_id) ?? []), { target_id: l.target_id, relationship: l.relationship }]);
     }
-    return notes.map((r) => ({ ...r, tags: tags.get(r.id) ?? [], links: links.get(r.id) ?? [] }));
+    return notes.map((r) => ({ ...r, tags: tags.get(r.id) ?? [], ...(types.has(r.id) ? { types: types.get(r.id) } : {}), links: links.get(r.id) ?? [] }));
   });
 }
 
@@ -2067,7 +2074,14 @@ function notesWithTagsAndLinks(path: string): any[] {
  * `dir` as JSON before a restore puts the backup's notes back: content, metadata, tags and links. Compared with the
  * backup itself, not by timestamps, which an import can set to anything.
  */
-export function exportChanged(home: string, backupHome: string, dir: string, skip: string[] = []): number {
+export function exportChanged(
+  home: string,
+  backupHome: string,
+  dir: string,
+  skip: string[] = [],
+  /** Filled with each live vault whose database can't be read (R3-P1-16): it is recorded, not rescued, and the caller goes on. */
+  unreadable: { vault: string; reason: string }[] = [],
+): number {
   let n = 0;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // `skip`: databases (relative paths) a restore leaves in place, so there is nothing of theirs to export.
@@ -2075,14 +2089,29 @@ export function exportChanged(home: string, backupHome: string, dir: string, ski
     new Map(databases(root, { hub: 0, vault: 0 }).filter((d) => d.rel !== "hub.db" && !skip.includes(d.rel)).map((d) => [basename(dirname(d.rel)), join(root, d.rel)]));
   const before = byName(backupHome);
   const now = byName(home);
-  const key = (r: any) => JSON.stringify([r.updated_at, r.content, r.metadata, r.path, r.tags, r.links]);
+  // Names compared as one sorted set: a schema 32 backup holds types in `tags`, a schema 34 home in `types`. A platform
+  // record the schema 34 migration reshaped (a skill, applet or approval) still reads as changed: it is exported
+  // although nobody edited it, which over-reports and loses nothing.
+  const key = (r: any) => JSON.stringify([r.updated_at, r.content, r.metadata, r.path, [...new Set([...r.tags, ...(r.types ?? [])])].sort(), r.links]);
   for (const name of new Set([...before.keys(), ...now.keys()])) {
     const path = now.get(name);
     const old = new Map<string, string>();
     const was = before.get(name);
     if (was) for (const r of notesWithTagsAndLinks(was)) old.set(r.id, key(r));
     // A vault deleted since the takeover has no rows now: every note of it is reported deleted.
-    const rows = path ? notesWithTagsAndLinks(path) : [];
+    let rows: ReturnType<typeof notesWithTagsAndLinks> = [];
+    if (path) {
+      try {
+        rows = notesWithTagsAndLinks(path);
+      } catch (err) {
+        // A live database that can't be read (R3-P1-16: overwritten, corrupted) is what a restore is often for. Its
+        // notes can't be rescued; say so in the rescue folder and go on. The file itself goes aside with the live home.
+        const reason = err instanceof Error ? err.message : String(err);
+        unreadable.push({ vault: name, reason });
+        writeFileSync(join(dir, `${name}.json`), `${JSON.stringify({ status: "unreadable, not rescued", reason }, null, 2)}\n`, { mode: 0o600 });
+        continue;
+      }
+    }
     const changed = rows.filter((r) => old.get(r.id) !== key(r));
     const ids = new Set(rows.map((r) => r.id));
     const deleted = [...old.keys()].filter((id) => !ids.has(id));

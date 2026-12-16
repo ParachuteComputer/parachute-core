@@ -69,9 +69,11 @@ Ordinary additive import captures each upsert independently.
 Live restore keeps today's path and tags, restores content/metadata/extension,
 and uses ordinary update validation and optimistic concurrency. REST checks
 today's strict schemas first; migration bypass is logged. Deleted restore
-uses the same id and tombstone path, without restoring tags. Original creation
+uses the same id and tombstone path. Original creation
 time is restored from v30 captures (#735); legacy NULL timestamps retain the
-tombstone-time fallback. Tag membership remains a limitation. Path collisions roll back the whole restore.
+tombstone-time fallback. Since T-797 the delete version's `links` list also keeps the record's types and plain tags
+(one `via: "membership"` entry link readers skip), and the restore gives them back; a record deleted before that comes
+back untagged. Path collisions roll back the whole restore.
 
 Deleted history is available only over unscoped REST. MCP requires a live
 note; its wrapper explicitly scopes the new object result. Doctor's deleted

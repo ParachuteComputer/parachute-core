@@ -243,13 +243,16 @@ describe("contract: taxonomy — #552 (flipped from test.todo)", () => {
   it("doctor reports each finding type on a seeded-broken fixture, and stays clean on a healthy one", async () => {
     // 1. dangling_parent_name — "ghost-parent" is never created as a tag row.
     await store.upsertTagRecord("orphan-child", { parent_names: ["ghost-parent"] });
+    // Schema 34 makes a named parent a type, so a dangling parent now only comes from data written around the store
+    // (an older engine, a hand edit): simulate that.
+    db.prepare("DELETE FROM types WHERE name = 'ghost-parent'").run();
 
     // 2. parent_names_cycle — the write-time guard blocks NEW cycles, so
     // simulate pre-existing/pre-guard cyclic data with a direct DB write
     // (same technique core.test.ts's cycle-tolerance tests use).
-    await store.upsertTagRecord("cyc-a", {});
+    await store.upsertTagRecord("cyc-a", { kind: "type" });
     await store.upsertTagRecord("cyc-b", { parent_names: ["cyc-a"] });
-    db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?").run(JSON.stringify(["cyc-b"]), "cyc-a");
+    db.prepare("UPDATE types SET parents = ? WHERE name = ?").run(JSON.stringify(["cyc-b"]), "cyc-a");
 
     // 3. mixed_type_indexed_field — "n" is indexed INTEGER, but this note's
     // metadata.n is a JSON string. Not `strict`, so the write succeeds with
@@ -308,8 +311,8 @@ describe("contract: taxonomy — #552 (flipped from test.todo)", () => {
   // guard — this test exercises the READ-side doctor scan on data that
   // skipped that guard).
   it("doctor flags a bare self-parent cycle (X declares parent_names: [X]), which the size>1 gate alone misses", async () => {
-    await store.upsertTagRecord("self-cyc", {});
-    db.prepare("UPDATE tags SET parent_names = ? WHERE name = ?").run(JSON.stringify(["self-cyc"]), "self-cyc");
+    await store.upsertTagRecord("self-cyc", { kind: "type" });
+    db.prepare("UPDATE types SET parents = ? WHERE name = ?").run(JSON.stringify(["self-cyc"]), "self-cyc");
 
     const report = await store.doctor();
     const finding = report.findings.find((f) => f.type === "parent_names_cycle" && f.subject === "self-cyc");

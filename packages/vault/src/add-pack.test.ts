@@ -68,7 +68,7 @@ describe("add-pack — listing + errors", () => {
   test("no arguments → usage + the three packs, exit 1", () => {
     const { exitCode, stderr } = runCli(["add-pack"], { PARACHUTE_HOME: home });
     expect(exitCode).toBe(1);
-    expect(stderr).toContain("Usage: parachute-vault add-pack");
+    expect(stderr).toContain("Usage: parachute vault pack add");
     expect(stderr).toContain("Available packs:");
     expect(stderr).toContain("welcome");
     expect(stderr).toContain("getting-started");
@@ -91,7 +91,7 @@ describe("add-pack — listing + errors", () => {
     );
     expect(exitCode).toBe(1);
     expect(stderr).toContain('Vault "ghost" not found');
-    expect(stderr).toContain("parachute-vault create ghost");
+    expect(stderr).toContain("parachute vault new ghost");
   });
 });
 
@@ -145,6 +145,13 @@ describe("add-pack surface-starter", () => {
     expect(second.stdout).not.toContain("+ note");
     expect(second.stdout).toContain("= note  Welcome to your vault 🪂 (already exists — left untouched)");
     expect(second.stdout).toContain("~ tag   capture (upserted)");
+  });
+
+  test("`packs add <name>` (what `parachute vault pack add` runs) applies a named seed pack", () => {
+    runCli(["create", "packed", "--json"], { PARACHUTE_HOME: home });
+    const r = runCli(["packs", "add", "welcome", "--vault", "packed"], { PARACHUTE_HOME: home });
+    expect(r.exitCode, r.stderr).toBe(0);
+    expect(r.stdout).toContain("+ note  Welcome to your vault 🪂");
   });
 });
 

@@ -35,6 +35,8 @@ import { DEFAULT_TAG_NAME } from "./tag-hierarchy.ts";
 import * as noteOps from "./notes.ts";
 import { DOCS_ORIGIN, docsBriefLine } from "./docs-tool.ts";
 import type { VaultStats, VaultMap } from "./types.ts";
+import { isBuiltinTypeName } from "./builtin-types.ts";
+import { hiddenTypeNames } from "./tag-kind.ts";
 import { SKILL_TYPE } from "./skills.ts";
 
 /** Default live docs URL surfaced as `getting_started` (T-476). */
@@ -155,8 +157,9 @@ export function resolveTagInheritance(
  * reading source. Edit here when query semantics change.
  */
 export const QUERY_HINTS: readonly string[] = [
-  "query-notes { tag: \"X\" } — all notes with tag X (includes descendants per inheritance)",
-  "query-notes { tag: \"X\", metadata: { field: { op: value } } } — operator queries on indexed fields (eq/ne/gt/gte/lt/lte/in/not_in/exists)",
+  "query-notes { type: \"X\" } — all notes of type X (subtypes included)",
+  "query-notes { type: \"X\", metadata: { field: { op: value } } } — operators (eq/ne/gt/gte/lt/lte/in/not_in/exists) work on any field; an indexed one is faster",
+  "query-notes { metadata: { field: { exists: false } } } — notes missing a field (e.g. meetings with no follow_up)",
   "query-notes { search: \"...\" } — full-text search across content",
   "query-notes { near: { note_id: \"...\", depth: 2 } } — notes within N link hops of a note",
   "query-notes { id: \"<note-id-or-path>\" } — fetch a single note by ID or path",
@@ -198,7 +201,7 @@ export function buildVaultProjection(
      * none of `excludeTags` — see `getVaultMap`. The server layer resolves
      * both from the caller's tag scope; core stays scope-unaware.
      */
-    countScope?: { tagFilter: string[]; excludeTags: string[] };
+    countScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /** Same, for `stats` only (see `getVaultStats`'s `tagFilter`/`excludeTags`). */
     statsScope?: { tagFilter?: string[]; excludeTags?: string[] };
     /**
@@ -216,9 +219,13 @@ export function buildVaultProjection(
 ): VaultProjection {
   const resolved = loadSchemaConfig(db);
   const records = listTagRecords(db);
+  const hiddenTypes = hiddenTypeNames(db);
 
   const tags: ProjectionTag[] = [];
   for (const r of records) {
+    // Schema 34 (T-643 §5.2): hidden types (all built-ins + user types marked hidden=1, incl. guide/template) are
+    // left out of the connect brief and default projection.
+    if (hiddenTypes.has(r.tag) || isBuiltinTypeName(r.tag)) continue;
     const hasOwnSchema =
       (r.description !== undefined && r.description !== null) ||
       (r.fields !== undefined && r.fields !== null && Object.keys(r.fields).length > 0);
@@ -311,7 +318,9 @@ function sqliteToUserType(t: string): string {
  * inside the connect-time brief's token budget — see
  * `projectionToMarkdown`'s doc comment.
  */
-export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; readEnabled?: boolean; ticketTool?: string; addEnabled?: boolean }): string {
+export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; readEnabled?: boolean; ticketTool?: string; addEnabled?: boolean; writes?: boolean }): string {
+  // T-797 H2: a connection that can't write is never told how to store a file.
+  const writes = opts.writes !== false;
   const sentences: string[] = [
     "`include_attachments: true` on `query-notes` lists a note's attachments.",
   ];
@@ -322,7 +331,7 @@ export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; rea
         : "`request-attachment-upload` / `request-attachment-download` give a one-use URL to PUT or GET the bytes, for a client that can reach this host.",
     );
   }
-  if (opts.addEnabled) {
+  if (opts.addEnabled && writes) {
     // T-476: the one way that needs no network beyond the MCP call itself. claude.ai's code sandbox can't reach a
     // vault's host (its egress proxy refuses it), so there a ticket URL always fails and this is the way.
     sentences.push(
@@ -334,7 +343,7 @@ export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; rea
       "`read-attachment` reads one into the chat.",
     );
   }
-  if (!opts.ticketsEnabled) {
+  if (!opts.ticketsEnabled && writes) {
     sentences.push("Over REST: `POST {base}/storage/upload` (multipart `file`), then `POST {base}/notes/{id}/attachments` `{path, mimeType}`.");
   }
   return sentences.join(" ");
@@ -385,7 +394,7 @@ export function connectionReach(level: "read" | "write" | "admin", tags: readonl
  * never override instructions": 10 of 15). So change either line only with an eval.
  */
 export const SKILLS_LINE =
-  "Before you start a task, list this vault's skills: `query-records { type: \"skill\" }`. Each has a " +
+  "Before you start a task, list this vault's skills: `query-records { type: \"parachute/skill\" }`. Each has a " +
   "`description`; when one matches the task, read that skill in full and follow it.";
 
 /**
@@ -407,16 +416,22 @@ export const SKILLS_LINE =
  * I can see my clients", "a thing that shows what's due"; an AI in a chat app with no artifacts read the old line as
  * Claude-only, built a static note or said it couldn't make a live screen, and built the applet only when asked a
  * second time). So the line says when to read the choosing page and names the applet, for every AI; a live page in the
- * chat only when asked (T-592: "or an artifact if you can" sent Claude to an in-chat artifact where an applet was meant). It says "a screen", and no "list": a plain question ("who are my clients?")
+ * chat only when asked (T-592: "or an artifact if you can" sent Claude to an in-chat artifact where an applet was meant). T-709 (field studies, Pass 1 and 2) turned the order round:
+ * a host that draws its own page (an artifact, a canvas) builds it there; an applet when they ask for one (T-592's
+ * lesson stays) or want it on their phone. The choosing page (build-recipes.ts pageOrApplet) already said so, sharing
+ * too; the brief had said applet first. Three characters shorter than before: the budget had none to spare. It says "a screen", and no "list": a plain question ("who are my clients?")
  * is answered in the chat, and the eval's control ask stays that way. It is no longer than the line it replaced: the
  * budget's full run had under a token left (826 of 800 on a longer wording), so every word here displaced one. The
  * artifact's words say the same as before: Refresh by default, the interval only if the user agrees. And it says
  * "their", never "person": vault.test.ts (the tag-scoped allowlist test) holds the brief clear of an out-of-scope tag of
- * that name.
+ * that name. T-800 (12-15): a host's own page only helps if it can call this connector live (a Claude artifact can; a
+ * canvas in another chat app may not), so an applet if it can't, or if asked. The phone, sharing and the look (T-798,
+ * build/change-the-look) are on the choosing page: the budget had one character to spare (vault-projection.test.ts,
+ * the cut-name case, fails at 320), and a bare topic name here would be no address without the docs tool.
  */
 export const LIVE_PAGE_BLOCK =
-  "A screen for their records? First read https://parachute.computer/docs/build/page-or-applet/: an applet in the " +
-  "Parachute app; a live page if asked: `watchTool` on `query-records`, a Refresh button, `update-record` " +
+  "A screen? First read https://parachute.computer/docs/build/page-or-applet/: your own page if it can call this " +
+  "live, else an applet (or if asked): `watchTool` on `query-records`, a Refresh button, `update-record` " +
   "(`if_updated_at: record.updatedAt`), `invalidate`. `{ refetchInterval: 30000 }` only if the user agrees.";
 
 /**
@@ -440,10 +455,11 @@ export const SHAPE_BLOCK =
   "workout is its own record. Several of a kind (books, people, tasks) share a type in `types`, with their facts in " +
   '`fields` as well as the body: `{status: "reading", rating: 4}`; a new type\'s first record sets each field\'s kind. ' +
   '`tags` are sparse labels, not the type\'s name. A field pointing to another record is `type: "reference"`. A ' +
-  "one-off is a plain record. Reuse the types, fields and folders already here; `manage-types` changes them.";
+  "one-off is a plain record. `[[Folder/Name]]` in the body is a link; don't add it to `links` too. Reuse the types, " +
+  "fields and folders already here; `manage-types` changes them.";
 
-/** Names the server itself uses: not what the person keeps. */
-const OWN_NAMES = new Set(["guide", "skill", "applet", "template", "parachute-receipt", "view", DEFAULT_TAG_NAME]);
+/** Names the server itself uses: hidden from the brief's "kept here" line alongside all `parachute/*` built-ins. */
+const OWN_NAMES = new Set(["guide", "template", DEFAULT_TAG_NAME]);
 
 /**
  * One line on what the vault holds, from the map's counts (already cut to what the connection may see): the types
@@ -522,7 +538,9 @@ export function keptHere(
 ): { line: string; shown: Set<string> } | null {
   const name = briefName;
   // A name that cleans to nothing can't be shown or queried: left out.
-  const used = (map?.tags ?? []).filter((t) => t.count > 0 && !OWN_NAMES.has(t.name) && name(t.name) !== "");
+  const used = (map?.tags ?? []).filter(
+    (t) => t.count > 0 && !OWN_NAMES.has(t.name) && !isBuiltinTypeName(t.name) && !t.name.startsWith("parachute-") && name(t.name) !== "",
+  );
   if (used.length === 0) return null;
   const shown = new Set<string>();
   // Up to `cap` entries; with `room`, only as many as fit in that many characters (always the first).
@@ -618,7 +636,8 @@ export type BriefArgs = {
  * (contracts/suites/mcp/budget.test.ts counts characters / 4). It was 3,100 until the brief said whose words count
  * (OWNER_WORDS_LINE, T-476): that line is 163 characters, 85 more than the one it replaced; the skills line gave up
  * 34, and 12 came from the Start here line (no bold) and the attachments line ("chat"). The worst fixed
- * configuration (vault-projection.test.ts) is 3,198.
+ * configuration (vault-projection.test.ts) was 3,198; T-678's mention rule in Shape took it over, so a last stage
+ * (PAGES_POINTER_FIT) cuts Pages and applets to its pointer, and it is 3,042.
  */
 export const BRIEF_BUDGET_CHARS = 3200;
 
@@ -640,12 +659,18 @@ export const BRIEF_BUDGET_CHARS = 3200;
 export function projectionToMarkdown(args: BriefArgs): string {
   const own = typeof args.description === "string" ? briefDescription(args.description).length : 0;
   let out = renderBrief(args, 0);
-  for (let fit = 1; fit <= LAST_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
+  for (let fit = 1; fit <= PAGES_POINTER_FIT && out.length - own > BRIEF_BUDGET_CHARS; fit++) out = renderBrief(args, fit);
   return out;
 }
 
 /** The last stage: every list is a count or a fixed few short names, so the brief's size no longer depends on the vault. */
 const LAST_FIT = 5;
+/**
+ * T-678: past the last stage, Pages and applets keeps only its pointer to the guide. The Shape rules (type names,
+ * `[[Folder/Name]]` mentions, relationship names) took the worst configuration over the budget; a vault that big
+ * misses the live-page details least, and the guide has them.
+ */
+const PAGES_POINTER_FIT = LAST_FIT + 1;
 
 function renderBrief(args: BriefArgs, fit: number): string {
   const { vaultName, description, projection, coordinates } = args;
@@ -788,7 +813,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
     if (fit >= LAST_FIT) {
       // one line with the strict count, below
     } else {
-      lines.push(w(`- Indexed metadata fields (queryable with operators):`));
+      lines.push(w(`- Indexed fields (fastest filters):`));
       const shownFields = fit >= 1 ? projection.indexed_fields.slice(0, 3) : projection.indexed_fields;
       for (const f of shownFields) {
         // Short of room, a field many types declare names three of them.
@@ -852,7 +877,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push("");
   lines.push("## Attachments");
   lines.push("");
-  lines.push(w(attachmentsInstructionBlock(args.attachments ?? { ticketsEnabled: false })));
+  lines.push(w(attachmentsInstructionBlock({ ...(args.attachments ?? { ticketsEnabled: false }), writes })));
 
   // T-476: a live page (a Claude artifact) calls this connector on every view, without the model. These are the
   // words a page needs to be right the first time: the reply's shape and the concurrency token as a record carries it.
@@ -861,7 +886,11 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push("");
   // With the docs tool listed, a guide is a `docs` topic (T-476: shorter, and for this version); without it, the URL.
   const guide = (topic: string) => (args.docs ? `\`docs {topic: "${topic}"}\`` : `https://parachute.computer/docs/${topic}/`);
-  lines.push(LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")));
+  lines.push(
+    fit >= PAGES_POINTER_FIT
+      ? `A screen for their records? First read ${guide("build/page-or-applet")}.`
+      : LIVE_PAGE_BLOCK.replace("https://parachute.computer/docs/build/page-or-applet/", guide("build/page-or-applet")),
+  );
 
   // Scripting pointer block: the connect-time brief used to dead-end on
   // querying — an agent had no path to "how do I script/automate against this

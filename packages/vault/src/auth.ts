@@ -22,7 +22,7 @@
  */
 
 import { decodeJwt } from "jose";
-import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
+import { keyVia, parseActsForClaim, parseKeyClaim, parseKeyLabel, parseMemberClaim, parsePersonClaim, parseShellClaim, rememberKeyKind, StampClaimError } from "../core/src/write-stamp.ts";
 import { UnreadablePrivateTagsError, readGlobalConfig, writeVaultConfig, writeGlobalConfig, verifyKey } from "./config.ts";
 import type { VaultConfig, StoredKey } from "./config.ts";
 import type { TokenPermission } from "./token-store.ts";
@@ -43,6 +43,7 @@ import {
 import { enforceVaultScope } from "@openparachute/scope-guard";
 import { HubJwtError, looksLikeJwt, validateHubJwt } from "./hub-jwt.ts";
 import { GRANT_ID_RE, getGrant, grantReach, grantState, type DoorGrant } from "../core/src/grants.ts";
+import { MalformedSkillsPinError, parseSkillsPin } from "../core/src/skills-rev.ts";
 import { getVaultStore } from "./vault-store.ts";
 
 /**
@@ -113,6 +114,7 @@ function tryServerWideAuth(
     // label for cross-container hub→vault and CLI operator writes.
     actor: "operator",
     via: "operator",
+    shell: true,
   };
 }
 
@@ -150,6 +152,12 @@ export interface AuthResult {
    * mints. See vault#376.
    */
   caller_jti: string | null;
+  /**
+   * When this credential stops being valid, in ms since the epoch: a hub JWT's `exp`. Null or absent for a credential
+   * that doesn't expire on its own (the operator bearer, a legacy YAML key). The live socket (ws-server.ts) holds it so
+   * no frame goes out after it, without waiting for the next full re-check.
+   */
+  expires_at?: number | null;
   /**
    * Write-attribution axis 1 — WHO (vault#298). The principal a write is
    * attributed to:
@@ -205,6 +213,23 @@ export interface AuthResult {
    * it, or refuses the request when the grant has ended. Null for a credential with no grant.
    */
   grant?: string | null;
+  /**
+   * Shared-vault working-rules pin (`permissions.skills_pin`, T-641 K2): `"none"` (hide all skills) or a 64-char
+   * lowercase SHA-256 hex digest (hide all skills unless live `skillsRev` matches). Null/undefined = unpinned.
+   */
+  skills_pin?: string | null;
+  /**
+   * Schema 34 (T-643 §6.2): true when the hub stamped `shell: true` on this token (Parachute's own pre-registered
+   * shell client) or for the operator channel. False/undefined for AI connectors, app keys, and legacy keys.
+   */
+  shell?: boolean;
+  /**
+   * T-668: the account this credential signed in as, from a door's signed claim. Only a caller with a person may
+   * create a `parachute/notification` (core notifications.ts) or mark one read. On this box: a hub JWT's `person`
+   * claim (write-stamp.ts parsePersonClaim), which the hub signs for a user's tokens and never for an operator's or a
+   * service's. Legacy keys, VAULT_AUTH_TOKEN and the operator channel carry none.
+   */
+  person?: string | null;
 }
 
 /**
@@ -430,7 +455,7 @@ function underGrant(auth: AuthResult, vaultName: string): AuthResult | { error: 
   const reach = grantReach(g);
   const levels = reach.write ? ["read", "write"] : ["read"];
   const scopes = auth.scopes.filter((s) => levels.some((l) => s === `vault:${vaultName}:${l}`));
-  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types };
+  return { ...auth, scopes, permission: reach.write ? auth.permission : "read", scoped_tags: reach.types, shell: false };
 }
 
 async function authenticateVaultCredential(
@@ -538,7 +563,7 @@ class MalformedScopedTagsError extends Error {}
  * doors refuse such keys too; this catches tokens minted before that, until
  * they expire.
  */
-const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant"]);
+const ENFORCED_PERMISSION_KEYS = new Set(["scoped_tags", "principal_pubkey", "acts_for", "grant", "skills_pin"]);
 
 class UnknownPermissionKeysError extends Error {
   constructor(readonly keys: string[]) {
@@ -816,6 +841,7 @@ async function authenticateHubJwt(
     rejectUnknownPermissionKeys(claims.permissions);
     const scoped_tags = parseScopedTagsFromPermissions(claims.permissions);
     const grant = parseGrantFromPermissions(claims.permissions);
+    const skills_pin = parseSkillsPin(claims.permissions);
     // A grant brings its own types: a token that also names tags would have two rules to choose between.
     if (grant !== null && scoped_tags !== null) throw new MalformedScopedTagsError("hub JWT carries both permissions.grant and permissions.scoped_tags");
     // Write-attribution axis 2 (vault#698): the NIP-98 signing pubkey, when
@@ -826,6 +852,8 @@ async function authenticateHubJwt(
     // a present-but-malformed claim: a stamp the vault can't read must not become a generic one.
     const payload = decodeJwt(token) as Record<string, unknown>;
     const key = parseKeyClaim(payload);
+    const shell = parseShellClaim(payload);
+    const person = parsePersonClaim(payload);
     const actsFor = parseActsForClaim(claims.permissions, key);
     // T-576 (P2-1): a member may not shape the vault, and the member checks run for callers without admin, so a
     // token that is both would skip them. The hub never signs one (users.ts vaultVerbsForRole, jwt-sign.ts); a token
@@ -846,6 +874,7 @@ async function authenticateHubJwt(
       // through verbatim — manage-token's session-pin will be null in that
       // case, and list/revoke from that session sees no mints.
       caller_jti: claims.jti ?? null,
+      expires_at: typeof payload.exp === "number" ? payload.exp * 1000 : null,
       // Write-attribution (vault#298). WHO = the validated JWT subject (the
       // human, or the identity an agent runs as — note agent-grant tokens are
       // minted with `sub = <user-on-whose-behalf>`, so today an agent's writes
@@ -872,8 +901,21 @@ async function authenticateHubJwt(
       member,
       acts_for: actsFor,
       grant,
+      skills_pin,
+      shell: shell && scoped_tags === null && grant === null,
+      // T-668: the hub's signed `person` claim (write-stamp.ts parsePersonClaim): who a notification is written for.
+      ...(person !== null ? { person } : {}),
     };
   } catch (err) {
+    if (err instanceof MalformedSkillsPinError) {
+      console.warn(`[auth] hub JWT rejected: ${err.message}`);
+      return {
+        error: Response.json(
+          { error: "Unauthorized", message: "token has a malformed skills_pin claim" },
+          { status: 401 },
+        ),
+      };
+    }
     if (err instanceof UnknownPermissionKeysError) {
       console.warn(`[auth] hub JWT rejected: ${err.message}`);
       return {
@@ -909,6 +951,19 @@ async function authenticateHubJwt(
       // revocation-related diagnostics server-side. Other HubJwtError codes
       // (signature, audience, expired, etc.) carry generic messages and are
       // forwarded as-is; the existing test suite pins those exact strings.
+      // Expired: plain English, whichever scope-guard build is installed (the vault takes the published one, whose
+      // message is jose's "exp" claim text; T-700 R2-P2-05).
+      if (err.code === "expired") {
+        return {
+          error: Response.json(
+            {
+              error: "Unauthorized",
+              message: "this token expired; sign in again, or make a new key with `parachute keys new`",
+            },
+            { status: 401 },
+          ),
+        };
+      }
       if (err.code === "revoked") {
         console.warn(`[auth] hub JWT rejected: ${err.message}`);
         return {

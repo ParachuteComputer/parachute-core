@@ -4,17 +4,19 @@
 // setting still asked before every read (2026-11-12 session, evidence in the p09-lock repo). So each listed tool
 // carries all four hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint), and they are honest: a client
 // may skip asking for a read-only tool, so a tool is read-only only if nothing this connection may call on it changes
-// the vault. A tool that needs more than read to see is never read-only. Two tools reach further with the level, and
-// their hints follow it: vault-info sets the vault's description for an admin (text every AI connection's
-// instructions carry), and attachment-url uploads for a writer. The checks lean on what the door shows and does
+// the vault. A tool that needs more than read to see is never read-only. `vault-info` is strictly read-only at every
+// level (T-573); `update-vault` is the admin-only tool for changing the vault description; `attachment-url` uploads
+// for a writer and only downloads for a reader. The checks lean on what the door shows and does
 // (which tools each level sees, which calls it refuses), not on a copy of the table.
 // Red before T-456: no tool carried annotations (`tools/list` had none).
 import { describe, expect, test } from "bun:test";
-import { accountToken, door, fp, lacks, mcp, rest } from "./_door.ts";
+import { accountSession, door, fp, lacks, mcp, rest } from "./_door.ts";
 
 const is091 = door().release === "0.9.1";
 const HINTS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const;
-type Tool = { name: string; annotations?: Record<string, unknown> };
+const MCP_DOCS_URL = "https://parachute.computer/docs/build/reference/mcp/";
+const DOCS_URL_TOOLS = ["query-records", "create-record", "update-record", "query-notes", "create-note", "update-note"] as const;
+type Tool = { name: string; title?: unknown; description?: string; annotations?: Record<string, unknown> };
 
 async function listed(level: "read" | "write" | "admin", opts: { url?: string; bearer?: string } = {}): Promise<Tool[]> {
   const c = await mcp(level, opts);
@@ -25,12 +27,18 @@ async function listed(level: "read" | "write" | "admin", opts: { url?: string; b
   }
 }
 
-/** Every tool carries the four hints as booleans, and none reaches past this door but `docs`, which reads the docs site
- *  (T-476) and says so. */
+/** Every tool carries the four hints as booleans, a human-readable `annotations.title` mirrored at top-level `title`
+ *  (T-573), and none reaches past this door but `docs`, which reads the docs site (T-476) and says so. */
 function expectHints(where: string, tools: Tool[]) {
   for (const t of tools) {
     const a = t.annotations ?? {};
     expect({ where, tool: t.name, hints: HINTS.map((h) => typeof a[h]) }).toEqual({ where, tool: t.name, hints: HINTS.map(() => "boolean") });
+    expect({
+      where,
+      tool: t.name,
+      hasTitle: typeof a.title === "string" && a.title.trim().length > 0 && a.title !== t.name,
+      topLevelMatches: t.title === a.title,
+    }).toEqual({ where, tool: t.name, hasTitle: true, topLevelMatches: true });
     expect({ where, tool: t.name, openWorld: a.openWorldHint }).toEqual({ where, tool: t.name, openWorld: t.name === "docs" });
     // A read-only tool destroys nothing; a removal is destructive.
     if (a.readOnlyHint) expect({ tool: t.name, destructive: a.destructiveHint }).toEqual({ tool: t.name, destructive: false });
@@ -57,37 +65,61 @@ describe.skipIf(!is091)("tools say what they do", () => {
     fp("annotations/destructive.tools", admin.filter((t) => t.annotations?.destructiveHint).map((t) => t.name).sort());
   });
 
-  test("a tool's hints follow what the connection can do with it: vault-info changes the vault for a writer (a missing description) and an admin, attachment-url for a writer", async () => {
+  test("vault-info is strictly read-only at every level; update-vault is admin-only; attachment-url follows write access", async () => {
     const hint = (tools: Tool[], name: string) => tools.find((t) => t.name === name)?.annotations?.readOnlyHint;
     const [read, write, admin] = [await listed("read"), await listed("write"), await listed("admin")];
     const before = (await rest("read").get("/vault")).body.description;
-    // An admin may set it, and the next connection's instructions carry it: so for an admin it is not read-only.
+
+    // T-573: vault-info is strictly read-only at read, write, AND admin.
+    for (const [level, tools] of [["read", read], ["write", write], ["admin", admin]] as const) {
+      const vi = tools.find((t) => t.name === "vault-info");
+      expect(vi?.annotations, `vault-info@${level}`).toEqual({
+        title: "Vault info",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+
+    // T-573: update-vault is listed ONLY for admin, marked destructive + idempotent.
+    expect(read.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(write.find((t) => t.name === "update-vault")).toBeUndefined();
+    expect(admin.find((t) => t.name === "update-vault")?.annotations).toEqual({
+      title: "Update vault",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+
+    // An admin changes the description via update-vault, and vault-info refuses description even for admin.
     const a = await mcp("admin");
     try {
-      await a.call("vault-info", { description: "set by an admin" });
+      const viRefused = await a.call("vault-info", { description: "should not work" }).then(() => null, (e: Error) => e.message);
+      expect(viRefused).toMatch(/update-vault/i);
+      expect((await rest("read").get("/vault")).body.description).toBe(before);
+
+      await a.call("update-vault", { description: "set by an admin" });
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
-      // Now a writer can't change it, so for a writer listing tools now vault-info only reads (T-456: no ask per call).
-      expect(hint(await listed("write"), "vault-info")).toBe(true);
-      // A writer may set it only while there is none (T-476, 11-30): replacing it is refused.
+
+      // A writer can call neither vault-info {description} nor update-vault.
       const w = await mcp("write");
       try {
-        const refused = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
-        expect(refused).toMatch(/admin/);
+        const refusedInfo = await w.call("vault-info", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
+        expect(refusedInfo).toMatch(/update-vault/i);
+        const refusedUpdate = await w.call("update-vault", { description: "set by a writer" }).then(() => null, (e: Error) => e.message);
+        expect(refusedUpdate).toMatch(/Unknown tool|admin/i);
       } finally {
         await w.close();
       }
       expect((await rest("read").get("/vault")).body.description).toBe("set by an admin");
     } finally {
-      await a.call("vault-info", { description: before ?? null }).catch(() => {}); // later files read the door's description
+      await a.call("update-vault", { description: before ?? null }).catch(() => {}); // later files read the door's description
       await a.close();
     }
     expect((await rest("read").get("/vault")).body.description).toBe(before);
-    // Listed before: a writer may set the description while the vault has none, so then it is a change for a writer.
-    // (A new vault's starter text counts as none: Cloud gives one; it starts with one of these two phrases.)
-    const own = typeof before === "string" && before.trim() !== "" && !/^(This is a brand-new personal vault|This vault was imported —)/.test(before);
-    expect({ write: hint(write, "vault-info"), read: hint(read, "vault-info") }).toEqual({ write: own, read: true });
-    if (!own) expect(write.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-    expect(admin.find((t) => t.name === "vault-info")?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+
     // A reader is refused an upload ticket, so attachment-url only downloads for it; a writer's adds a file.
     const r = await mcp("read");
     try {
@@ -99,23 +131,66 @@ describe.skipIf(!is091)("tools say what they do", () => {
     expect({ read: hint(read, "attachment-url"), write: hint(write, "attachment-url") }).toEqual({ read: true, write: false });
   });
 
-  // The box's account door (`/account/mcp` with an account credential, the five tools below): a door without it is
-  // named in deliberate.json (multi-vault-door). Cloud's own account door carries hints too, held by its own tests.
-  test.skipIf(lacks("multi-vault-door"))("the account door's tools carry them too, and a vault tool keeps the vault's own", async () => {
+  // The account door through a session every door accepts (accountSession).
+  test.skipIf(lacks("account-door-key") && lacks("oauth-approval"))("the account door's tools carry them too, and a vault tool keeps the vault's own", async () => {
     const d = door();
-    const tools = await listed("admin", { url: `${d.issuer}/account/mcp`, bearer: await accountToken() });
-    expect(tools.length).toBeGreaterThan(0);
-    expectHints("account", tools);
-    const byName = new Map(tools.map((t) => [t.name, t]));
-    // The owner sees all five of the account door's own tools.
-    for (const n of ["list-vaults", "list-access", "create-vault", "grant-access", "revoke-access"]) expect({ tool: n, listed: byName.has(n) }).toEqual({ tool: n, listed: true });
-    for (const n of ["list-vaults", "list-access"]) expect({ tool: n, readOnly: byName.get(n)!.annotations?.readOnlyHint }).toEqual({ tool: n, readOnly: true });
-    for (const n of ["create-vault", "grant-access", "revoke-access"]) expect({ tool: n, readOnly: byName.get(n)!.annotations?.readOnlyHint }).toEqual({ tool: n, readOnly: false });
-    const vault = new Map((await listed("admin")).map((t) => [t.name, t]));
-    for (const t of tools) {
-      const own = vault.get(t.name);
-      if (own) expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: own.annotations });
+    const s = await accountSession({ levels: { [d.vault]: "write" } });
+    try {
+      const tools = (await s.tools()) as Tool[];
+      expect(tools.length).toBeGreaterThan(0);
+      expectHints("account", tools);
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      expect({ tool: "list-vaults", listed: byName.has("list-vaults") }).toEqual({ tool: "list-vaults", listed: true });
+      expect({ tool: "list-vaults", readOnly: byName.get("list-vaults")!.annotations?.readOnlyHint }).toEqual({ tool: "list-vaults", readOnly: true });
+      const vault = new Map((await listed("write")).map((t) => [t.name, t]));
+      for (const t of tools) {
+        const own = vault.get(t.name);
+        if (own) {
+          expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: own.annotations });
+          expect({ tool: t.name, title: t.title }).toEqual({ tool: t.name, title: own.title });
+        }
+      }
+      fp("annotations/account.read-only.tools", tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).sort());
+    } finally {
+      await s.close();
     }
-    fp("annotations/account.read-only.tools", tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).sort());
+
+    // An admin session on the account door: a box's owner holds one; a cloud-style door gives no app the whole account
+    // (deliberate.json `account-door-admin`).
+    if (!lacks("account-door-admin")) {
+      const admin = await accountSession({ levels: { [d.vault]: "admin" } });
+      try {
+        const tools = (await admin.tools()) as Tool[];
+        expectHints("account-admin", tools);
+        const byName = new Map(tools.map((t) => [t.name, t]));
+        expect({ tool: "list-vaults", readOnly: byName.get("list-vaults")?.annotations?.readOnlyHint }).toEqual({ tool: "list-vaults", readOnly: true });
+        expect({ tool: "create-vault", readOnly: byName.get("create-vault")?.annotations?.readOnlyHint }).toEqual({ tool: "create-vault", readOnly: false });
+        if (!lacks("share-a-vault")) {
+          for (const n of ["list-access", "grant-access", "revoke-access"]) expect({ tool: n, listed: byName.has(n) }).toEqual({ tool: n, listed: true });
+          expect({ tool: "list-access", readOnly: byName.get("list-access")!.annotations?.readOnlyHint }).toEqual({ tool: "list-access", readOnly: true });
+          for (const n of ["grant-access", "revoke-access"]) expect({ tool: n, readOnly: byName.get(n)!.annotations?.readOnlyHint }).toEqual({ tool: n, readOnly: false });
+        }
+        const vault = new Map((await listed("admin")).map((t) => [t.name, t]));
+        for (const t of tools) {
+          const own = vault.get(t.name);
+          if (own) {
+            expect({ tool: t.name, hints: t.annotations }).toEqual({ tool: t.name, hints: own.annotations });
+            expect({ tool: t.name, title: t.title }).toEqual({ tool: t.name, title: own.title });
+          }
+        }
+      } finally {
+        await admin.close();
+      }
+    }
+  });
+
+  test("record and note read/write tools reference the MCP API docs URL (T-573)", async () => {
+    const write = await listed("write");
+    const byName = new Map(write.map((t) => [t.name, t]));
+    for (const name of DOCS_URL_TOOLS) {
+      const tool = byName.get(name);
+      expect(tool, `${name} listed for write`).toBeDefined();
+      expect(tool!.description ?? "", name).toContain(MCP_DOCS_URL);
+    }
   });
 });

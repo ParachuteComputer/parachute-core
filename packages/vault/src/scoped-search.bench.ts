@@ -32,7 +32,7 @@ if (!existsSync(DB)) {
       const body = Array.from({ length: 40 }, () => (r() < 0.3 ? common[Math.floor(r() * common.length)] : words[Math.floor(r() ** 2 * words.length)])).join(" ");
       batch.push({ content: `Note ${i} ${body}`, path: `n/${i}`, tags: r() < 0.9 ? ["mine"] : ["other"] });
     }
-    await store.createNotes(batch as any);
+    await store.createNotes(batch as any, { skillAuthority: "owner-below-door" });
   }
   console.log(`seeded ${N} in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   db.close();

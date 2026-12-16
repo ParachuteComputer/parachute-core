@@ -297,7 +297,7 @@ export function Tokens() {
                 type="text"
                 value={form.scope}
                 onChange={(e) => setForm({ ...form, scope: e.target.value })}
-                placeholder="e.g. scribe:transcribe vault:default:read"
+                placeholder="e.g. vault:default:read vault:default:write"
                 required
               />
               <div className="field-hint">

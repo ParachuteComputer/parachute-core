@@ -28,9 +28,10 @@ import { enterSandbox, inSandbox } from "../sandbox.ts";
 import { BOX_APP_ORIGIN, loadCandidate, prepareInfo } from "../candidate.ts";
 import { safeFetch } from "../guard.ts";
 import type { Door } from "../../suites/door/_door.ts";
+import { probeDoor } from "../../suites/door/_probes.ts";
 import { linkOwnerKeyOnBox, startBoxDoor } from "./box.ts";
 import { linkOwnerKeyOnCloud, makeOwnerKey, nostrAuthorization, signUp, startWorkersDoor } from "./workers.ts";
-import { compare, matrix, readFingerprint, readJunit, serializeFingerprint, type Deliberate } from "./compare.ts";
+import { compare, expiredDrift, matrix, readFingerprint, readJunit, serializeFingerprint, validateDeliberate, type Deliberate } from "./compare.ts";
 
 const contracts = resolve(import.meta.dir, "..", "..");
 if (!inSandbox() && !process.env.PCORE_SANDBOX) {
@@ -62,6 +63,7 @@ const has = (name: string) => {
 };
 const withGolden = flag("--with-golden");
 const checkGolden = has("--check-golden");
+const failExpired = has("--fail-expired") || process.env.DOOR_FAIL_EXPIRED === "1";
 // The box with meaning search on (the bundled model): for the suites that need embeddings (suites/v093/hybrid). The
 // suites see it as DOOR_EMBEDDINGS=on.
 if (has("--embeddings")) process.env.DOOR_EMBEDDINGS = "on";
@@ -119,7 +121,7 @@ async function startBox(): Promise<Started> {
     ownerKey = owner.secretKey;
   }
   return {
-    door: { kind: "box", label: `box-${release}`, release, issuer: box.issuer, vaultOrigin: box.vaultOrigin, vault: box.vault, otherVault: other, app: BOX_APP_ORIGIN, signIn: { how: "cookie", ...box.session }, ...(ownerKey ? { ownerKey } : {}) },
+    door: { kind: "box", label: `box-${release}`, release, issuer: box.issuer, vaultOrigin: box.vaultOrigin, accountMcp: box.accountMcp, vault: box.vault, otherVault: other, app: BOX_APP_ORIGIN, signIn: { how: "cookie", ...box.session }, ...(ownerKey ? { ownerKey } : {}) },
     provenance: `box: candidate ${sha256.slice(0, 16)} (${manifest.name}, profile ${manifest.profile}, core ${manifest.core_commit})`,
     stop: async () => {
       await box.running.stop();
@@ -166,7 +168,7 @@ async function startCloud(): Promise<Started> {
       ownerKey = owner.secretKey;
     }
     return {
-      door: { kind: "cloud", label: `cloud-${release}`, release, issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: w.issuer, signIn: { how: "cookie", cookie: me.cookie, csrf: me.csrf }, ...(ownerKey ? { ownerKey } : {}) },
+      door: { kind: "cloud", label: `cloud-${release}`, release, issuer: w.issuer, vaultOrigin: w.vaultOrigin, accountMcp: w.accountMcp, vault, otherVault: other, app: w.issuer, signIn: { how: "cookie", cookie: me.cookie, csrf: me.csrf }, ...(ownerKey ? { ownerKey } : {}) },
       provenance: `cloud: parachute-cloud ${gitHead(repo)}, core pin ${corePin(repo)}, local workerd`,
       stop: w.stop,
       logs: w.logs,
@@ -199,7 +201,7 @@ async function startPersonal(): Promise<Started> {
     await ensureVault(w.issuer, bearer, vault);
     await ensureVault(w.issuer, bearer, other);
     return {
-      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, vault, otherVault: other, app: null, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
+      door: { kind: "personal", label: "personal-0.9.1", release: "0.9.1", issuer: w.issuer, vaultOrigin: w.vaultOrigin, accountMcp: w.accountMcp, vault, otherVault: other, app: null, signIn: { how: "nostr", secretKey: owner.secretKey }, ownerKey: owner.secretKey },
       provenance: `personal: parachute-cloud ${gitHead(repo)} (deploy/personal profile), core pin ${corePin(repo)}, local workerd`,
       stop: w.stop,
       logs: w.logs,
@@ -213,7 +215,8 @@ async function startPersonal(): Promise<Started> {
 
 /**
  * A deployed door, from a door file written by hand (or by remote-cloud.ts): kind, label, release, issuer,
- * vaultOrigin, and a sign-in kept in a file, a key (`signIn: {how: "nostr", secretKeyFile}`) or a browser session
+ * vaultOrigin, accountMcp (left out: `<issuer>/account/mcp` on a box, `<issuer>/mcp` otherwise), and a sign-in
+ * kept in a file, a key (`signIn: {how: "nostr", secretKeyFile}`) or a browser session
  * (`signIn: {how: "cookie", cookieFile}`, with the owner key in `ownerKeyFile`). Use absolute paths: the suite reads
  * them again from its own folder (suites/door/_door.ts). The run makes its own two vaults there through the account
  * door and removes them at the end. DOOR_REMOTE_HOSTS must name the door's hosts.
@@ -224,13 +227,14 @@ async function startRemote(): Promise<Started> {
   if (!byCookie && (d.signIn?.how !== "nostr" || !d.signIn.secretKeyFile)) {
     throw new Error('door: a remote door file signs in with a key file (signIn {how: "nostr", secretKeyFile}) or a session file (signIn {how: "cookie", cookieFile})');
   }
+  const accountMcp = d.accountMcp ?? (d.kind === "box" ? `${d.issuer}/account/mcp` : `${d.issuer}/mcp`);
   const { allowOrigins } = await import("../guard.ts");
-  for (const url of [d.issuer, d.vaultOrigin]) {
+  for (const url of [d.issuer, d.vaultOrigin, accountMcp]) {
     const host = new URL(url).hostname;
     if (/(^|\.)parachute\.computer$/.test(host)) throw new Error(`refused: ${host} is Parachute Cloud`);
     if (!(process.env.DOOR_REMOTE_HOSTS ?? "").split(",").map((h) => h.trim()).includes(host)) throw new Error(`refused: name ${host} in DOOR_REMOTE_HOSTS to run against it`);
   }
-  allowOrigins(d.issuer, d.vaultOrigin);
+  allowOrigins(d.issuer, d.vaultOrigin, new URL(accountMcp).origin);
   // A session file (a cloud door's browser sign-in, for the approval contracts) holds {cookie, csrf}; its owner key, if
   // any, is in ownerKeyFile. Neither is ever written into a door file or a result.
   const session = byCookie ? (JSON.parse(readFileSync(d.signIn.cookieFile!, "utf8")) as { cookie: string; csrf: string }) : null;
@@ -243,7 +247,7 @@ async function startRemote(): Promise<Started> {
   await ensureVault(d.issuer, bearer, other);
   return {
     // The door file the suite reads keeps the file paths, never what they hold (suites/door/_door.ts reads them).
-    door: { ...d, vault, otherVault: other } as Door,
+    door: { ...d, accountMcp, vault, otherVault: other } as Door,
     provenance: `remote: ${d.label} at ${new URL(d.issuer).host} and ${new URL(d.vaultOrigin).host}`,
     stop: async () => {
       const b = await bearerNow();
@@ -273,13 +277,27 @@ for (const name of want) {
     continue;
   }
   const label = s.door.label;
-  labels.push(label);
   const out = join(results, label);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const doorFile = join(scratch, `${label}.door.json`);
   const fingerprint = join(out, "fingerprint.jsonl");
-  writeFileSync(doorFile, JSON.stringify({ ...s.door, fingerprint }), { mode: 0o600 });
+  let probed: Awaited<ReturnType<typeof probeDoor>>;
+  try {
+    probed = await probeDoor(s.door);
+  } catch (err) {
+    console.error(`[doors] ${label}: the probes got no answer: ${(err as Error).message}`);
+    lines.push(`FAIL ${label} (probes: ${(err as Error).message.slice(0, 200)})`);
+    failed++;
+    await s.stop();
+    continue;
+  }
+  labels.push(label);
+  const hasLines = Object.keys(probed)
+    .sort()
+    .map((id) => JSON.stringify({ key: `has/${id}`, value: probed[id as keyof typeof probed] }));
+  writeFileSync(fingerprint, `${hasLines.join("\n")}\n`);
+  writeFileSync(doorFile, JSON.stringify({ ...s.door, has: probed, fingerprint }), { mode: 0o600 });
   console.log(`[doors] ${label}: ${s.provenance} (${Date.now() - t0} ms)`);
   writeFileSync(join(out, "provenance.txt"), `${s.provenance}\n`);
   const child = Bun.spawn(
@@ -341,11 +359,25 @@ if (!files.length && labels.length) {
     if (!prints[withGolden]) prints[withGolden] = readFingerprint(kept);
   }
   if (Object.keys(prints).length > 1) {
-    const c = compare(prints, deliberate);
+    const c = compare(prints, deliberate, { failExpired });
     writeFileSync(join(results, "COMPARE.md"), c.report);
     console.log(c.summary);
     lines.push(c.summary);
     if (!c.ok) failed++;
+  } else {
+    // One door, nothing to compare: deliberate.json is still checked (compare() does this when it runs).
+    const schemaErrors = validateDeliberate(deliberate);
+    if (schemaErrors.length) {
+      for (const err of schemaErrors) console.error(`[doors] deliberate.json: ${err}`);
+      lines.push(`FAIL deliberate.json (${schemaErrors.length} schema errors)`);
+      failed++;
+    }
+    const expired = expiredDrift(deliberate);
+    if (failExpired && expired.length) {
+      for (const d of expired) console.error(`[doors] expired drift: ${d.id} (review_by ${d.review_by}; owner: ${d.owner})`);
+      lines.push(`FAIL expired drift (${expired.length} past review_by)`);
+      failed++;
+    }
   }
 }
 writeFileSync(join(results, "SUMMARY.txt"), `${lines.join("\n")}\n`);

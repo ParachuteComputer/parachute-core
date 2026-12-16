@@ -30,9 +30,19 @@ const vaultConfig = { name: VAULT, created_at: new Date().toISOString(), api_key
 
 /** A stub auth seam keyed on the Bearer token, exercising every close-code path
  *  without a live hub JWKS. Mirrors the AuthResult the real seam returns. */
+/** Tokens the fake hub has revoked (a key revoked, a member removed, a password reset): refused from now on. */
+const revoked = new Set<string>();
+
 async function fakeAuth(req: Request, _cfg: VaultConfig): Promise<{ error: Response } | AuthResult> {
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (revoked.has(token)) return { error: Response.json({ error: "Unauthorized", message: "token has been revoked" }, { status: 401 }) };
+  // `exp:<ms since epoch>:<anything>`: a read token that expires then, refused after it as the real seam does.
+  if (token.startsWith("exp:")) {
+    const exp = Number(token.split(":")[1]);
+    if (Date.now() >= exp) return { error: Response.json({ error: "Unauthorized", message: "token expired" }, { status: 401 }) };
+    return { permission: "read", scopes: ["vault:read"], legacyDerived: false, scoped_tags: null, vault_name: null, caller_jti: token, expires_at: exp, actor: "test", via: "api" };
+  }
   const mk = (scopes: string[], scoped_tags: string[] | null = null): AuthResult => ({
     permission: "full",
     scopes,
@@ -56,6 +66,8 @@ async function fakeAuth(req: Request, _cfg: VaultConfig): Promise<{ error: Respo
       return mk(["vault:read"], ["work/eng"]);
     case "scoped-sales":
       return mk(["vault:read"], ["work/sales"]); // a DIFFERENT tag-scope
+    case "pinned-none": // same verb, no tag scope, but follows none of the vault's skills (T-641 K2)
+      return { ...mk(["vault:read"]), skills_pin: "none" };
     case "forbidden":
       return { error: Response.json({ error: "Forbidden" }, { status: 403 }) };
     default:
@@ -175,6 +187,7 @@ beforeEach(() => {
   store = getVaultStore(VAULT);
   manager = new SubscriptionManager(store.hooks, { resolveVault: () => VAULT });
   servers = [];
+  revoked.clear();
 });
 
 afterEach(async () => {
@@ -382,6 +395,18 @@ describe("WS live-query — tag-scope isolation (per-agent boundary)", () => {
     h.send({ type: "auth", token: "scoped-eng" });
     await h.readSnapshot();
     h.send({ type: "auth", token: "readonly" }); // scoped_tags null, still vault:read
+    expect((await h.waitClose()).code).toBe(4403);
+  });
+
+  it("re-auth that CHANGES the skills pin (unpinned → \"none\", same verb) → 4403", async () => {
+    // The subscription's skill visibility is frozen at register; only this check stops an
+    // unpinned socket from streaming skill text to a token that may no longer see it.
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe`);
+    await h.ready();
+    h.send({ type: "auth", token: "readonly" });
+    await h.readSnapshot();
+    h.send({ type: "auth", token: "pinned-none" });
     expect((await h.waitClose()).code).toBe(4403);
   });
 
@@ -643,6 +668,286 @@ describe("WS live-query — lean list subscriptions (include_content=false)", ()
     const m = await h.nextMessage();
     expect(m.type).toBe("remove");
     expect(m.id).toBe(note.id);
+    h.close();
+  });
+});
+
+describe("WS live-query — the token keeps counting after the socket opens (T-700 B2)", () => {
+  /** A ready subscription to `?tag=chat` under `token`. */
+  async function live(token: string, overrides: Parameters<typeof createSubscribeWsBinding>[0] = {}) {
+    const { server } = makeServer(overrides);
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token });
+    await h.readSnapshot();
+    return h;
+  }
+
+  /** No frame arrives within `ms` (a frame, or the socket's close, fails it). */
+  async function silent(h: ReturnType<typeof connect>, ms = 150): Promise<void> {
+    const got = await h.nextMessage(ms).then((m) => m, () => null);
+    expect(got).toBeNull();
+  }
+
+  it("A: past exp, a write sends no frame and the socket closes 4401", async () => {
+    const exp = Date.now() + 300;
+    const h = await live(`exp:${exp}:a`, { revalidateMs: 60_000 }); // the periodic check can't be what closes it
+    await store.createNote("before exp", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("before exp");
+
+    await Bun.sleep(exp - Date.now() + 20);
+    await store.createNote("after exp", { tags: ["chat"] });
+    const closed = await h.waitClose();
+    expect(closed).toEqual({ code: 4401, reason: "token expired" });
+    await silent(h);
+  });
+
+  it("A: past exp with nothing written, the periodic check closes it 4401", async () => {
+    const h = await live(`exp:${Date.now() + 200}:a2`, { revalidateMs: 50 });
+    expect((await h.waitClose(2000)).code).toBe(4401);
+  });
+
+  it("A: past exp, a ping gets no pong, the socket closes 4401", async () => {
+    const exp = Date.now() + 200;
+    const h = await live(`exp:${exp}:a3`, { revalidateMs: 60_000 });
+    await Bun.sleep(exp - Date.now() + 20);
+    h.send("ping");
+    expect(await h.waitClose()).toEqual({ code: 4401, reason: "token expired" });
+  });
+
+  it("B: a token the hub revokes closes 4401 on the next check, and no later write reaches it", async () => {
+    const h = await live("good", { revalidateMs: 50 });
+    await store.createNote("before revoke", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("before revoke");
+
+    revoked.add("good");
+    expect(await h.waitClose(2000)).toEqual({ code: 4401, reason: "token no longer valid" });
+    await store.createNote("after revoke", { tags: ["chat"] });
+    await silent(h);
+  });
+
+  it("C: a client that re-auths with a fresh token before exp stays live past the old exp", async () => {
+    const exp1 = Date.now() + 300;
+    const h = await live(`exp:${exp1}:c1`, { revalidateMs: 50 });
+    h.send({ type: "auth", token: `exp:${Date.now() + 60_000}:c2` });
+    await Bun.sleep(exp1 - Date.now() + 150); // past the first token's exp, several checks later
+
+    await store.createNote("after the old exp", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBe("after the old exp");
+    h.close();
+  });
+
+  it("C: the refreshed token is the one checked: revoking the old one leaves the socket live", async () => {
+    const h = await live("good", { revalidateMs: 50 });
+    h.send({ type: "auth", token: "readonly" });
+    await settle();
+    revoked.add("good");
+    await Bun.sleep(200);
+    await store.createNote("still live", { tags: ["chat"] });
+    expect((await h.nextMessage()).type).toBe("upsert");
+    revoked.add("readonly");
+    expect((await h.waitClose(2000)).code).toBe(4401);
+  });
+
+  it("D: a re-auth with a revoked token closes 4401", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    revoked.add("readonly");
+    h.send({ type: "auth", token: "readonly" });
+    expect(await h.waitClose()).toEqual({ code: 4401, reason: "re-auth failed" });
+  });
+
+  it("D: a re-auth with an expired token closes 4401", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    h.send({ type: "auth", token: `exp:${Date.now() - 1000}:d` });
+    expect((await h.waitClose()).code).toBe(4401);
+  });
+
+  it("a re-auth with a token that no longer reads the vault closes 4403", async () => {
+    const h = await live("good", { revalidateMs: 60_000 });
+    h.send({ type: "auth", token: "noscope" });
+    expect(await h.waitClose()).toEqual({ code: 4403, reason: "insufficient scope" });
+  });
+
+  it("a token with no exp, still valid, stays live across checks", async () => {
+    const h = await live("good", { revalidateMs: 30 });
+    await Bun.sleep(200);
+    await store.createNote("long-lived", { tags: ["chat"] });
+    expect((await h.nextMessage()).note.content).toBe("long-lived");
+    h.close();
+  });
+});
+
+describe("WS live-query — snapshot=none skips the snapshot (T-700 F11)", () => {
+  // RED without the fix: drop the `snapshotNone ? [SNAPSHOT_NONE_FRAME] :` in ws-server.ts and the first frame carries
+  // the notes; hold no ids for a scoped snapshot=none sub and the remove test gets no `remove`.
+  const NONE_FRAME = { type: "snapshot", mode: "none", notes: [], done: true };
+  it("sends one empty snapshot frame with mode none, then the live changes", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&snapshot=none`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
+
+    await store.createNote("live one", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBe("live one");
+    h.close();
+  });
+
+  it("without the param (or with snapshot=full) the snapshot still comes first", async () => {
+    await store.createNote("already here", { tags: ["chat"] });
+    const { server } = makeServer();
+    for (const qs of ["tag=chat", "tag=chat&snapshot=full"]) {
+      const h = connect(server.port, `/vault/${VAULT}/api/subscribe?${qs}`);
+      await h.ready();
+      h.send({ type: "auth", token: "good" });
+      const snap = await h.readSnapshot();
+      expect(snap.notes.map((n: any) => n.content)).toEqual(["already here"]);
+      h.close();
+    }
+  });
+
+  it("a tag-scoped snapshot=none sub still gets the remove when a note it could see leaves its scope", async () => {
+    const eng = await store.createNote("eng note", { tags: ["shared", "work/eng"] });
+    const { server } = makeServer();
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?snapshot=none`);
+    await h.ready();
+    h.send({ type: "auth", token: "scoped-eng" });
+    expect(await h.nextMessage()).toEqual(NONE_FRAME);
+
+    // Tag writes alone dispatch no live event here; the body edit after it does, and the sub sends the remove only
+    // because it holds the id (the note is out of its scope by then).
+    await store.untagNote(eng.id, ["work/eng"], { skillAuthority: "owner" } as any);
+    await store.updateNote(eng.id, { content: "eng note, moved" });
+    const m = await h.nextMessage();
+    expect(m).toMatchObject({ type: "remove", id: eng.id });
+    h.close();
+  });
+
+  it("refuses any other snapshot value at upgrade with 400 invalid_query naming snapshot", async () => {
+    const { server } = makeServer();
+    for (const v of ["true", "None", "", "full&x"]) {
+      const res = await fetch(`http://localhost:${server.port}/vault/${VAULT}/api/subscribe?snapshot=${encodeURIComponent(v)}`, {
+        headers: { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "13" },
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.error_type).toBe("invalid_query");
+      expect(body.field).toBe("snapshot");
+      expect(body.code).toBe("INVALID_QUERY");
+      expect(body.got).toBe(v);
+    }
+  });
+});
+
+describe("WS live-query — immediate same-box revocation push (P1-7)", () => {
+  it("revokeTokens closes matching live sockets immediately (4401), leaks zero subsequent writes, drops revocation cache, and leaves other sockets open", async () => {
+    let cacheResets = 0;
+    const jtiAuth: SubscribeWsDeps["authenticate"] = async (req) => {
+      const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+      if (token === "tok-a" || token === "tok-b") {
+        return {
+          permission: "full",
+          scopes: ["vault:read"],
+          legacyDerived: false,
+          scoped_tags: null,
+          vault_name: null,
+          caller_jti: token === "tok-a" ? "jti-a" : "jti-b",
+          actor: "test",
+          via: "api",
+        };
+      }
+      return { error: Response.json({ error: "Unauthorized" }, { status: 401 }) };
+    };
+    // Huge revalidateMs so the periodic B2 sweep cannot fire during this test.
+    const { server, binding } = makeServer({
+      authenticate: jtiAuth,
+      revalidateMs: 600_000,
+      resetRevocationCache: () => {
+        cacheResets++;
+      },
+    });
+    const a = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    const b = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await Promise.all([a.ready(), b.ready()]);
+    a.send({ type: "auth", token: "tok-a" });
+    b.send({ type: "auth", token: "tok-b" });
+    await Promise.all([a.readSnapshot(), b.readSnapshot()]);
+
+    await store.createNote("before revoke", { tags: ["chat"] });
+    expect((await a.nextMessage()).note.content).toBe("before revoke");
+    expect((await b.nextMessage()).note.content).toBe("before revoke");
+
+    // Push revocation for jti-a and IMMEDIATELY write a note (0 ms gap).
+    const closedCount = binding.revokeTokens(["jti-a"]);
+    await store.createNote("after revoke", { tags: ["chat"] });
+
+    expect(closedCount).toBe(1);
+    expect(cacheResets).toBe(1);
+    const closed = await a.waitClose(1_000);
+    expect(closed).toEqual({ code: 4401, reason: "token revoked" });
+    // Socket B stays open and receives the post-revocation write; Socket A never saw it.
+    expect((await b.nextMessage()).note.content).toBe("after revoke");
+    await expect(a.nextMessage(150)).rejects.toThrow("ws message timeout");
+    b.close();
+  });
+});
+
+describe("WS live-query — full-snapshot ceiling & include_body=false (T-700 Pass 2 K-4)", () => {
+  it("caps snapshot=full at maxFullSnapshotRecords and marks the final frame done:true, truncated:true", async () => {
+    for (let i = 0; i < 7; i++) await store.createNote(`capped ${i}`, { tags: ["chat"] });
+    const { server } = makeServer({ maxFullSnapshotRecords: 5 });
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const frame = await h.nextMessage();
+    expect(frame.type).toBe("snapshot");
+    expect(frame.done).toBe(true);
+    expect(frame.truncated).toBe(true);
+    expect(frame.notes).toHaveLength(5);
+    h.close();
+  });
+
+  it("omits truncated when matching count is at or under maxFullSnapshotRecords", async () => {
+    for (let i = 0; i < 5; i++) await store.createNote(`fits ${i}`, { tags: ["chat"] });
+    const { server } = makeServer({ maxFullSnapshotRecords: 5 });
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const frame = await h.nextMessage();
+    expect(frame.type).toBe("snapshot");
+    expect(frame.done).toBe(true);
+    expect(frame.truncated).toBeUndefined();
+    expect(frame.notes).toHaveLength(5);
+    h.close();
+  });
+
+  it("include_body=false strips bodies on both snapshot and subsequent live updates", async () => {
+    await store.createNote("# First\n\nfull body", { tags: ["chat"] });
+    const { server } = makeServer();
+
+    const h = connect(server.port, `/vault/${VAULT}/api/subscribe?tag=chat&include_body=false`);
+    await h.ready();
+    h.send({ type: "auth", token: "good" });
+
+    const snap = await h.readSnapshot();
+    expect(snap.notes).toHaveLength(1);
+    expect(snap.notes[0].content).toBeUndefined();
+    expect(snap.notes[0].displayTitle).toBe("First");
+
+    await store.createNote("# Second\n\nlive body", { tags: ["chat"] });
+    const m = await h.nextMessage();
+    expect(m.type).toBe("upsert");
+    expect(m.note.content).toBeUndefined();
+    expect(m.note.displayTitle).toBe("Second");
     h.close();
   });
 });

@@ -15,6 +15,9 @@
  * the wire shape or the error taxonomy.
  */
 
+import type { SkillAuthority } from "../skills.js";
+import type { DiarizeHint } from "../transcription/provider.js";
+
 export type AttachmentTicketKind = "upload" | "download";
 
 /**
@@ -33,10 +36,18 @@ export interface AttachmentTicket {
   expiresAt: number;
   mimeType?: string;
   sizeBytes?: number;
+  /**
+   * Upload only, T-684 0.4: the mint declared no size, so `sizeBytes` holds the flat cap
+   * (`MAX_TICKET_UPLOAD_BYTES`) rather than the file's size. The spend enforces `sizeBytes` either way (a spend that
+   * predates this flag keeps working); the flag only changes what a refusal says.
+   */
+  sizeUndeclared?: boolean;
   /** Upload only. */
   noteId?: string;
   filename?: string;
   transcribe?: boolean;
+  /** Upload only (T-701 C6): optional diarization hint (`true | false | "auto"`). */
+  diarize?: DiarizeHint;
   /**
    * Upload only, voice W2 parity with the REST path's `segment_index`
    * (`src/routes.ts` POST `/notes/:id/attachments`) — an integer >= 0 lets
@@ -56,6 +67,10 @@ export interface AttachmentTicket {
   scopedTags?: string[];
   /** The minting session's grant (docs/SPEC-1.0-grants.md §4.1): a ticket is spent only while that grant is in force. */
   grant?: string;
+  /** Upload only (T-641 K0): caller's skill-write standing at mint time; absent fails closed as `"caller-may-not"`. */
+  skillAuthority?: SkillAuthority;
+  /** T-641 K2: minting session's `permissions.skills_pin` — re-checked at spend time so edited skills stay withheld. */
+  skillsPin?: string;
 }
 
 /**

@@ -8,11 +8,11 @@ import { describe, expect, test } from "bun:test";
 import { mcp, pass, services } from "../lib.ts";
 
 const tokens = (x: unknown) => Math.ceil((typeof x === "string" ? x : JSON.stringify(x)).length / 4);
-// What the model reads of a tool. Its MCP annotations (readOnlyHint …, T-456) are for the client's own decisions
-// (whether to ask before a call): a model's tool definition (Anthropic: name, description, input_schema; OpenAI:
+// What the model reads of a tool. Its MCP annotations (readOnlyHint …, T-456) and display title (T-573) are for the
+// client's UI and approval decisions: a model's tool definition (Anthropic: name, description, input_schema; OpenAI:
 // name, description, parameters) has no place for them, so they are not counted.
-const read = <T extends { annotations?: unknown }>(t: T): Omit<T, "annotations"> => {
-  const { annotations: _client, ...forModel } = t;
+const read = <T extends { annotations?: unknown; title?: unknown }>(t: T): Omit<T, "annotations" | "title"> => {
+  const { annotations: _client, title: _ui, ...forModel } = t;
   return forModel;
 };
 

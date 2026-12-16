@@ -65,13 +65,10 @@ wall is.
   interactive, but it's the steepest grower and the practical ceiling for
   search-as-you-type. If a workload makes full-text search central at
   100k+, an FTS5 index is the next lever (out of scope here).
-- **`exportVaultToDir` holds at 100k but materializes the whole corpus.**
-  The `limit: 1_000_000` bulk-load query in `core/src/portable-md.ts`
-  (lines ~776, ~1600) does **not** break at 100k — export completes in ~10s,
-  scaling linearly. But the whole result set is loaded into memory at once;
-  for vaults pushing *well* past 100k this is the place to switch to a
-  cursor / streaming query (already flagged in-code as vault#317 F5). At
-  100k on a typical machine the in-memory load is fine.
+- **`exportVaultToDir` holds at 100k.** Export completes in ~10s at 100k,
+  scaling linearly. It used to bulk-load every note with `limit: 1_000_000`;
+  it now walks the vault in bounded pages (vault#317 F5, T-700 K-5), as do the
+  scoped aggregate, tag-field migration and mirror prune.
 - **Seed / import is the bounded one-time cost.** A 100k-note import is
   ~6s of writes plus ~10s if it round-trips through export — single-digit
   seconds, well within "one large Obsidian import" tolerance.

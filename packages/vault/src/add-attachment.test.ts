@@ -16,6 +16,7 @@ const { handleScopedMcp } = await import("./mcp-http.ts");
 const { getServerInstruction } = await import("./mcp-tools.ts");
 const { writeVaultConfig, assetsDir } = await import("./config.ts");
 const { getVaultStore } = await import("./vault-store.ts");
+const { getTranscriptionWorker, getTranscriptionWorkerProvider, setTranscriptionWorker } = await import("./transcription-registry.ts");
 const { MAX_INLINE_ATTACHMENT_BYTES, readInlineFile } = await import("../core/src/attachment/inline.ts");
 
 function freshVault(prefix: string): string {
@@ -79,6 +80,18 @@ describe("add-attachment", () => {
     expect(rows[0]!.metadata?.original_name).toBe("map.png");
     const stored = readFileSync(join(assetsDir(vault), rows[0]!.path));
     expect(b64url(new Uint8Array(stored))).toBe(b64url(bytes));
+  });
+
+  test("the file's name is kept as original_name, cut to its last segment (T-700)", async () => {
+    const vault = freshVault("addatt-name");
+    const store = getVaultStore(vault);
+    const note = await store.createNote("# Has a file\n", { path: "named" });
+    const bytes = new Uint8Array(randomBytes(64));
+    const r = await add(vault, { record: "named", file: fileInput(bytes, { name: "../../private/plans/Budget 2026.pdf", mimeType: "application/pdf" }) });
+    expect(r.refused).toBeUndefined();
+    const rows = await store.getAttachments(note.id);
+    expect(rows[0]!.metadata?.original_name).toBe("Budget 2026.pdf");
+    expect(rows[0]!.path).not.toContain("..");
   });
 
   test("a hex digest is taken too, line-wrapped base64 decodes, and a text file reads back through read-attachment", async () => {
@@ -208,14 +221,25 @@ describe("add-attachment", () => {
   });
 
   test("an audio file with transcribe: true is queued as an upload ticket's is", async () => {
-    const vault = freshVault("addatt-audio");
-    const store = getVaultStore(vault);
-    const note = await store.createNote("# memo\n", { path: "memo" });
-    const r = await add(vault, { record: note.id, file: fileInput(new Uint8Array([1, 2, 3, 4]), { name: "memo.wav", mimeType: "audio/wav" }), transcribe: true });
-    const [row] = await store.getAttachments(note.id);
-    expect(row!.id).toBe(r.attachment.id);
-    expect(row!.metadata?.transcribe_status).toBe("pending");
-    expect((await store.getNote(note.id))!.metadata?.transcribe_stub).toBe(true);
+    const prevProvider = process.env.TRANSCRIPTION_PROVIDER;
+    const oldWorker = getTranscriptionWorker();
+    const oldProvider = getTranscriptionWorkerProvider();
+    process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
+    setTranscriptionWorker({ stop: async () => {}, tick: async () => 0, kick: async () => {} }, "scribe-http");
+    try {
+      const vault = freshVault("addatt-audio");
+      const store = getVaultStore(vault);
+      const note = await store.createNote("# memo\n", { path: "memo" });
+      const r = await add(vault, { record: note.id, file: fileInput(new Uint8Array([1, 2, 3, 4]), { name: "memo.wav", mimeType: "audio/wav" }), transcribe: true });
+      const [row] = await store.getAttachments(note.id);
+      expect(row!.id).toBe(r.attachment.id);
+      expect(row!.metadata?.transcribe_status).toBe("pending");
+      expect((await store.getNote(note.id))!.metadata?.transcribe_stub).toBe(true);
+    } finally {
+      setTranscriptionWorker(oldWorker, oldProvider);
+      if (prevProvider === undefined) delete process.env.TRANSCRIPTION_PROVIDER;
+      else process.env.TRANSCRIPTION_PROVIDER = prevProvider;
+    }
   });
 
   test("tools/list marks the file argument x-mcp-file only for a client that declared the extension", async () => {

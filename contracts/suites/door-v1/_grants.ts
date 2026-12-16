@@ -380,7 +380,8 @@ export function records(who: Level | { bearer: string }, name = door().vault) {
     },
     /** Records written by a person: by their key, or for a name with a confirmed link to it (§7.1). */
     byPerson: (pubkey: string) => call("GET", `/notes?limit=100&by_person=${enc(pubkey)}`),
-    types: () => call("GET", "/tags"),
+    // schema 34 (T-643): the type list is /api/types; /api/tags lists plain labels only
+    types: () => call("GET", "/types"),
     info: () => call("GET", "/vault"),
   };
 }
@@ -389,7 +390,7 @@ export { rec };
 /** Declare a made-up type as the owner, so a grant has something real to name. */
 export async function declareType(label: string, fields: Record<string, unknown> = { note: { type: "string" } }): Promise<string> {
   const name = runId(label);
-  const r = await rest("admin").put(`/tags/${enc(name)}`, { fields });
+  const r = await rest("admin").put(`/types/${enc(name)}`, { fields });
   if (r.status !== 200) throw new Error(`setup: declaring type ${name} gave ${r.status} ${r.text.slice(0, 200)}`);
   return name;
 }
@@ -397,7 +398,7 @@ export async function declareType(label: string, fields: Record<string, unknown>
 /** Declare a subtype of a made-up type: named `parent/child` and declared under it, which is both of today's meanings. */
 export async function declareSubtype(parent: string, label: string): Promise<string> {
   const name = `${parent}/${runId(label)}`;
-  const r = await rest("admin").put(`/tags/${enc(name)}`, { parent_names: [parent], fields: {} });
+  const r = await rest("admin").put(`/types/${enc(name)}`, { parent_names: [parent], fields: {} });
   if (r.status !== 200) throw new Error(`setup: declaring subtype ${name} gave ${r.status} ${r.text.slice(0, 200)}`);
   return name;
 }

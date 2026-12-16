@@ -19,7 +19,7 @@
 
 import { describe, it, expect, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync, statSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync, statSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -145,7 +145,7 @@ describe("emitYamlDoc — idempotent serializer", () => {
 // ---------------------------------------------------------------------------
 
 describe("toPortableMarkdown — note frontmatter shape", () => {
-  it("emits top-level keys in fixed order (id, path, tags, metadata, links, attachments, created_at, updated_at)", () => {
+  it("format 1 emits top-level keys in fixed order (id, path, tags, metadata, links, attachments, created_at, updated_at)", () => {
     const note: PortableNote = {
       id: "abc",
       path: "Inbox/x",
@@ -157,7 +157,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
       created_at: "2026-05-12T10:00:00.000Z",
       updated_at: "2026-05-12T11:00:00.000Z",
     };
-    const md = toPortableMarkdown(note);
+    const md = toPortableMarkdown(note, 1);
     // Extract just the frontmatter portion.
     const fmEnd = md.indexOf("\n---\n", 4);
     const fm = md.slice(4, fmEnd);
@@ -168,6 +168,28 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
     expect(topKeys).toEqual([
       "id", "path", "tags", "metadata", "links", "attachments", "created_at", "updated_at",
     ]);
+  });
+
+  it("format 3 emits types, tags, the fields sorted, then the parachute: block with the record's own keys", () => {
+    const note: PortableNote = {
+      id: "abc",
+      path: "Inbox/x",
+      content: "hello\n",
+      types: ["meeting"],
+      tags: ["b", "a", "meeting"], // a read's tags hold the types too; the file keeps them apart
+      metadata: { priority: "high", types: "mine", alpha: 1 },
+      links: [{ target: "def", relationship: "derived-from" }],
+      attachments: [{ id: "att_1", path: "p.m4a", mime_type: "audio/mp4" }],
+      created_at: "2026-05-12T10:00:00.000Z",
+      updated_at: "2026-05-12T11:00:00.000Z",
+    };
+    const md = toPortableMarkdown(note, 3);
+    const fm = md.slice(4, md.indexOf("\n---\n", 4));
+    const topKeys = fm.split("\n").filter((l) => /^\w/.test(l)).map((l) => l.split(":")[0]);
+    expect(topKeys).toEqual(["types", "tags", "_types", "alpha", "priority", "parachute"]);
+    expect(fm).toContain("types:\n  - meeting\ntags:\n  - a\n  - b\n");
+    const ownKeys = fm.slice(fm.indexOf("parachute:\n")).split("\n").filter((l) => /^  \w/.test(l)).map((l) => l.trim().split(":")[0]);
+    expect(ownKeys).toEqual(["attachments", "created_at", "id", "links", "path", "updated_at"]);
   });
 
   it("omits keys whose value is empty (no metadata: {}, no tags: [])", () => {
@@ -229,9 +251,9 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
       created_at: "2026-05-12T10:00:00.000Z",
       updated_at: "2026-05-12T11:00:00.000Z",
     };
-    const first = toPortableMarkdown(note);
+    const first = toPortableMarkdown(note, 1);
     const reconstructed = reconstructFromMarkdown(first);
-    const second = toPortableMarkdown(reconstructed);
+    const second = toPortableMarkdown(reconstructed, 1);
     expect(second).toBe(first);
   });
 
@@ -247,7 +269,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
       metadata: { transcript: "line1\nline2\nline3" },
       created_at: "2026-05-12T10:00:00.000Z",
     };
-    const first = toPortableMarkdown(note);
+    const first = toPortableMarkdown(note, 1);
 
     // The emit must keep the value on a single physical YAML line —
     // critical for the parser's line-oriented scan.
@@ -262,7 +284,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
     expect(reconstructed.metadata!.transcript).toBe("line1\nline2\nline3");
 
     // And re-emit is byte-identical.
-    const second = toPortableMarkdown(reconstructed);
+    const second = toPortableMarkdown(reconstructed, 1);
     expect(second).toBe(first);
   });
 
@@ -273,7 +295,7 @@ describe("toPortableMarkdown — note frontmatter shape", () => {
       metadata: { control: "before\tafterend" },
       created_at: "2026-05-12T10:00:00.000Z",
     };
-    const first = toPortableMarkdown(note);
+    const first = toPortableMarkdown(note, 1);
     const reconstructed = reconstructFromMarkdown(first);
     expect(reconstructed.metadata!.control).toBe("before\tafterend");
   });
@@ -426,7 +448,8 @@ describe("exportVaultToDir", async () => {
     expect(existsSync(join(outDir, "Inbox/world.md"))).toBe(true);
 
     const vault = readFileSync(join(outDir, SIDECAR_DIR, "vault.yaml"), "utf-8");
-    expect(vault).toContain("export_format_version: 1");
+    expect(vault).toContain("export_format_version: 4"); // the default since schema 35
+    expect(vault).toMatch(/\nvault_id: [0-9a-f-]{36}\n/);
     expect(vault).toContain("exported_at: 2026-05-12T00:00:00.000Z");
     expect(vault).toContain("name: test");
   });
@@ -492,26 +515,33 @@ describe("exportVaultToDir", async () => {
       .rejects.toThrow(/manifest/i);
   });
 
-  it("aborts loudly when a schema sidecar write fails (structural, not skip-with-warn)", async () => {
-    await store.upsertTagSchema("task", { description: "A unit of work" });
-    await store.createNote("x", { id: "x1", tags: ["task"] });
-    // Fail ONLY the schema write; the manifest (and everything else) succeeds.
+  // Format 1 writes every definition to schemas/; format 3 a type to types/ and a described tag to tags/.
+  it.each([
+    [1, "schemas", /schema sidecar/i],
+    [3, "types", /type sidecar/i],
+    [3, "tags", /tag sidecar/i],
+  ] as const)("aborts loudly when a definition sidecar write fails (format %d, %s/; structural, not skip-with-warn)", async (format, dir, message) => {
+    await store.upsertTagSchema("task", { description: "A unit of work" }); // a type
+    await store.upsertTagRecord("someday", { description: "Not now" }); // a plain tag with a description
+    await store.createNote("x", { id: "x1", tags: ["task", "someday"] });
+    // Fail ONLY the definition write; the manifest (and everything else) succeeds.
     const sink: ExportSink = {
       caseSensitive: true,
       attachmentsEnabled: false,
       writeText(relPath: string): SinkWriteResult {
-        if (relPath.startsWith(join(SIDECAR_DIR, "schemas"))) {
+        if (relPath.startsWith(join(SIDECAR_DIR, dir))) {
           return { ok: false, reason: "simulated disk full" };
         }
         return { ok: true };
       },
       copyAttachment(): SinkWriteResult { return { ok: true }; },
     };
-    await expect(exportVault(store, sink, { exportedAt: "2026-05-13T00:00:00.000Z" }))
-      .rejects.toThrow(/schema sidecar/i);
+    await expect(exportVault(store, sink, { format, exportedAt: "2026-05-13T00:00:00.000Z" }))
+      .rejects.toThrow(message);
   });
 
-  it("writes per-tag schemas to .parachute/schemas/", async () => {
+  // Format 1 (on request) keeps .parachute/schemas/; format 3 (the default) writes a type to .parachute/types/.
+  it.each([[1, "schemas"], [3, "types"]] as const)("writes per-type schemas (format %d, .parachute/%s/)", async (format, dir) => {
     await store.upsertTagSchema("task", {
       description: "A unit of work",
       fields: { priority: { type: "string", enum: ["high", "low"] } },
@@ -521,12 +551,14 @@ describe("exportVaultToDir", async () => {
     const outDir = join(tmpBase, "out");
     const stats = await exportVaultToDir(store, {
       outDir,
+      format,
       exportedAt: "2026-05-12T00:00:00.000Z",
     });
 
     expect(stats.schemas).toBe(1);
-    const schemaPath = join(outDir, SIDECAR_DIR, "schemas", "task.yaml");
+    const schemaPath = join(outDir, SIDECAR_DIR, dir, "task.yaml");
     expect(existsSync(schemaPath)).toBe(true);
+    expect(existsSync(join(outDir, SIDECAR_DIR, dir === "schemas" ? "types" : "schemas"))).toBe(false);
     const yaml = readFileSync(schemaPath, "utf-8");
     expect(yaml).toContain("name: task");
     expect(yaml).toContain("description: A unit of work");
@@ -566,12 +598,17 @@ describe("exportVaultToDir", async () => {
     await store.createLink("src", "tgt", "derived-from");
 
     const outDir = join(tmpBase, "out");
-    await exportVaultToDir(store, { outDir, exportedAt: "2026-05-12T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, format: 3, exportedAt: "2026-05-12T00:00:00.000Z" });
 
     const md = readFileSync(join(outDir, "src.md"), "utf-8");
     expect(md).toContain("links:");
     expect(md).toContain("relationship: derived-from");
     expect(md).toContain("target: tgt");
+
+    // Format 4 (the default): a map from relationship to the record, as `[[file|Title]]`.
+    const out4 = join(tmpBase, "out4");
+    await exportVaultToDir(store, { outDir: out4, exportedAt: "2026-05-12T00:00:00.000Z" });
+    expect(readFileSync(join(out4, "src.md"), "utf-8")).toContain("\n  links:\n    derived-from: '[[tgt|target]]'\n");
   });
 
   it("respects --since: filters notes whose updated_at < since", async () => {
@@ -647,7 +684,8 @@ describe("exportVaultToDir", async () => {
     expect(existsSync(join(outDir, "exc.md"))).toBe(false);
   });
 
-  it("re-export with same exportedAt produces byte-identical output (idempotency)", async () => {
+  // upsertTagSchema makes a type: format 1 keeps it in schemas/, format 3 in types/.
+  it.each([[1, "schemas"], [3, "types"]] as const)("re-export with same exportedAt produces byte-identical output (idempotency, format %d)", async (format, dir) => {
     await store.createNote("body", { id: "n1", path: "Inbox/x", tags: ["b", "a"] });
     await store.upsertTagSchema("a", { description: "tag-a" });
     await store.upsertTagSchema("b", { description: "tag-b" });
@@ -657,11 +695,13 @@ describe("exportVaultToDir", async () => {
     await exportVaultToDir(store, {
       outDir: out1,
       vaultName: "test",
+      format,
       exportedAt: "2026-05-12T00:00:00.000Z",
     });
     await exportVaultToDir(store, {
       outDir: out2,
       vaultName: "test",
+      format,
       exportedAt: "2026-05-12T00:00:00.000Z",
     });
 
@@ -674,8 +714,8 @@ describe("exportVaultToDir", async () => {
     const vaultB = readFileSync(join(out2, SIDECAR_DIR, "vault.yaml"), "utf-8");
     expect(vaultB).toBe(vaultA);
 
-    const schemaA = readFileSync(join(out1, SIDECAR_DIR, "schemas", "a.yaml"), "utf-8");
-    const schemaB = readFileSync(join(out2, SIDECAR_DIR, "schemas", "a.yaml"), "utf-8");
+    const schemaA = readFileSync(join(out1, SIDECAR_DIR, dir, "a.yaml"), "utf-8");
+    const schemaB = readFileSync(join(out2, SIDECAR_DIR, dir, "a.yaml"), "utf-8");
     expect(schemaB).toBe(schemaA);
   });
 
@@ -847,6 +887,22 @@ describe("importPortableVault", async () => {
     expect(await targetStore.getNote("k1")).toBeTruthy();
   });
 
+  it("--blow-away keeps the files of attachments it restores, and releases the ones it doesn't (T-684)", async () => {
+    const outDir = join(tmpBase, "out-files");
+    const kept = await store.createNote("kept", { id: "kf1" });
+    await store.addAttachment(kept.id, "2026-12-01/kept.png", "image/png", undefined, { skillAuthority: "caller-may" });
+    await exportVaultToDir(store, { outDir, exportedAt: "2026-12-01T00:00:00.000Z" });
+
+    const released: string[] = [];
+    const target = new SqliteStore(new Database(":memory:"), { releaseAttachmentFile: (p) => released.push(p) });
+    const old = await target.createNote("will be wiped", { id: "of1" });
+    await target.addAttachment(old.id, "2026-12-01/kept.png", "image/png", undefined, { skillAuthority: "caller-may" });
+    await target.addAttachment(old.id, "2026-12-01/gone.png", "image/png", undefined, { skillAuthority: "caller-may" });
+
+    await importPortableVault(target, { inDir: outDir, blowAway: true });
+    expect(released).toEqual(["2026-12-01/gone.png"]);
+  });
+
   // FIX 1 (vault#589) — blow-away must be all-or-nothing. Before the fix, the
   // wipe + replay ran with NO enclosing transaction: a mid-replay throw (here a
   // PathConflictError from two source files declaring the same `path`) left the
@@ -1009,7 +1065,7 @@ describe("importPortableVault", async () => {
     expect(typed!.metadata).toEqual({ source: "git://x" });
   });
 
-  it("preserves an opaque relationship-vocabulary map across export → import → re-export (vault#428)", async () => {
+  it.each([[1, "schemas"], [3, "types"]] as const)("preserves an opaque relationship-vocabulary map across export → import → re-export (vault#428, format %d)", async (format, dir) => {
     const vocab = {
       "works-on": { from: "person", to: "project" },
       "member-of": { from: "person", to: "organization" },
@@ -1021,7 +1077,7 @@ describe("importPortableVault", async () => {
       relationships: vocab,
     });
     const outDir = join(tmpBase, "out");
-    await exportVaultToDir(store, { outDir, exportedAt: "2026-05-13T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, format, exportedAt: "2026-05-13T00:00:00.000Z" });
 
     const target = new SqliteStore(new Database(":memory:"));
     const stats = await importPortableVault(target, { inDir: outDir });
@@ -1034,9 +1090,9 @@ describe("importPortableVault", async () => {
     // Re-export from the restored store and confirm the schema file is
     // byte-identical to the first export (deep round-trip stability).
     const outDir2 = join(tmpBase, "out2");
-    await exportVaultToDir(target, { outDir: outDir2, exportedAt: "2026-05-13T00:00:00.000Z" });
-    const schemaA = readFileSync(join(outDir, SIDECAR_DIR, "schemas", "person.yaml"), "utf-8");
-    const schemaB = readFileSync(join(outDir2, SIDECAR_DIR, "schemas", "person.yaml"), "utf-8");
+    await exportVaultToDir(target, { outDir: outDir2, format, exportedAt: "2026-05-13T00:00:00.000Z" });
+    const schemaA = readFileSync(join(outDir, SIDECAR_DIR, dir, "person.yaml"), "utf-8");
+    const schemaB = readFileSync(join(outDir2, SIDECAR_DIR, dir, "person.yaml"), "utf-8");
     expect(schemaB).toBe(schemaA);
   });
 
@@ -1247,7 +1303,8 @@ describe("portable-md attachments round-trip (vault#319 F3)", async () => {
     writeFileSync(join(srcAssets, relPath), originalBytes);
 
     const note = await store.createNote("note with attachment", { id: "n-att", path: "n" });
-    await store.addAttachment(note.id, relPath, "image/png");
+    // The name it was uploaded under (T-700), kept in the row's metadata: it must come back on import.
+    await store.addAttachment(note.id, relPath, "image/png", { original_name: "Budget 2026 (final).png", size: 10 });
 
     // Export with assetsDir wired so the binary lands in the sidecar.
     const outDir = join(tmpBase, "out");
@@ -1292,6 +1349,7 @@ describe("portable-md attachments round-trip (vault#319 F3)", async () => {
     expect(restoredAtts).toHaveLength(1);
     expect(restoredAtts[0]!.path).toBe(relPath);
     expect(restoredAtts[0]!.mimeType).toBe("image/png");
+    expect(restoredAtts[0]!.metadata).toEqual({ original_name: "Budget 2026 (final).png", size: 10 });
   });
 
   it("import skips attachments whose frontmatter path escapes destination assetsDir", async () => {
@@ -2237,14 +2295,14 @@ describe("pruneOrphans", async () => {
     expect(stats.unparseable_files).toHaveLength(0);
   });
 
-  it("removes orphaned note .md file", async () => {
+  it.each([1, 3] as const)("removes orphaned note .md file (format %d)", async (format) => {
     const outDir = join(tmpBase, "orphan-note");
     // First do a real export so the structure is realistic.
     const db = new Database(":memory:");
     const store = new SqliteStore(db);
     await store.createNote("alive", { id: "01HFAA", path: "alive" });
     await store.createNote("doomed", { id: "01HFBB", path: "doomed" });
-    await exportVaultToDir(store, { outDir, vaultName: "t", exportedAt: "2026-01-01T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, vaultName: "t", format, exportedAt: "2026-01-01T00:00:00.000Z" });
     expect(existsSync(join(outDir, "alive.md"))).toBe(true);
     expect(existsSync(join(outDir, "doomed.md"))).toBe(true);
 
@@ -2260,13 +2318,13 @@ describe("pruneOrphans", async () => {
     expect(existsSync(join(outDir, "doomed.md"))).toBe(false);
   });
 
-  it("removes orphaned schema sidecar", async () => {
+  it("removes orphaned schema sidecar (format 1)", async () => {
     const outDir = join(tmpBase, "orphan-schema");
     const db = new Database(":memory:");
     const store = new SqliteStore(db);
     await store.upsertTagRecord("alive-tag", { description: "stays" });
     await store.upsertTagRecord("doomed-tag", { description: "goes" });
-    await exportVaultToDir(store, { outDir, vaultName: "t", exportedAt: "2026-01-01T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, vaultName: "t", format: 1, exportedAt: "2026-01-01T00:00:00.000Z" });
     const schemasDir = join(outDir, SIDECAR_DIR, "schemas");
     expect(existsSync(join(schemasDir, "alive-tag.yaml"))).toBe(true);
     expect(existsSync(join(schemasDir, "doomed-tag.yaml"))).toBe(true);
@@ -2280,6 +2338,33 @@ describe("pruneOrphans", async () => {
     expect(stats.schemas_removed).toBe(1);
     expect(existsSync(join(schemasDir, "alive-tag.yaml"))).toBe(true);
     expect(existsSync(join(schemasDir, "doomed-tag.yaml"))).toBe(false);
+  });
+
+  it("removes orphaned type and tag sidecars (format 3); leaves tags/ alone when no plain-tag keep-list is given", async () => {
+    const outDir = join(tmpBase, "orphan-types");
+    const store = new SqliteStore(new Database(":memory:"));
+    await store.upsertTagRecord("alive-type", { kind: "type" });
+    await store.upsertTagRecord("doomed-type", { kind: "type" });
+    await store.upsertTagRecord("alive-tag", { description: "stays" });
+    await store.upsertTagRecord("doomed-tag", { description: "goes" });
+    await exportVaultToDir(store, { outDir, vaultName: "t", exportedAt: "2026-01-01T00:00:00.000Z" });
+    const typesDir = join(outDir, SIDECAR_DIR, "types");
+    const tagsDir = join(outDir, SIDECAR_DIR, "tags");
+    for (const f of [join(typesDir, "alive-type.yaml"), join(typesDir, "doomed-type.yaml"), join(tagsDir, "alive-tag.yaml"), join(tagsDir, "doomed-tag.yaml")]) {
+      expect(existsSync(f)).toBe(true);
+    }
+
+    const keep = { outDir, validNoteIds: new Set<string>(), validTagNames: new Set(["alive-type"]), validAttachmentIds: new Set<string>() };
+    const first = pruneOrphans(keep);
+    expect(first.schemas_removed).toBe(1);
+    expect(existsSync(join(typesDir, "alive-type.yaml"))).toBe(true);
+    expect(existsSync(join(typesDir, "doomed-type.yaml"))).toBe(false);
+    expect(existsSync(join(tagsDir, "doomed-tag.yaml"))).toBe(true); // no keep-list for tags: no guesses
+
+    const second = pruneOrphans({ ...keep, validPlainTagNames: new Set(["alive-tag"]) });
+    expect(second.schemas_removed).toBe(1);
+    expect(existsSync(join(tagsDir, "alive-tag.yaml"))).toBe(true);
+    expect(existsSync(join(tagsDir, "doomed-tag.yaml"))).toBe(false);
   });
 
   it("removes orphaned attachment directories", async () => {
@@ -2345,7 +2430,7 @@ describe("pruneOrphans", async () => {
     expect(existsSync(join(outDir, "b.md"))).toBe(true);
   });
 
-  it("removes orphan note + corresponding notes-meta sidecar for csv/yaml notes", async () => {
+  it.each([1, 3] as const)("removes orphan note + corresponding notes-meta sidecar for csv/yaml notes (format %d)", async (format) => {
     // For non-frontmatter extensions, the sidecar lives at
     // .parachute/notes-meta/<id>.yaml. Pruning the note should remove
     // both files.
@@ -2357,7 +2442,7 @@ describe("pruneOrphans", async () => {
       path: "data/table",
       extension: "csv",
     });
-    await exportVaultToDir(store, { outDir, vaultName: "t", exportedAt: "2026-01-01T00:00:00.000Z" });
+    await exportVaultToDir(store, { outDir, vaultName: "t", format, exportedAt: "2026-01-01T00:00:00.000Z" });
     const contentFile = join(outDir, "data", "table.csv");
     const sidecarFile = join(outDir, SIDECAR_DIR, "notes-meta", "01CSV-DEL.yaml");
     expect(existsSync(contentFile)).toBe(true);
@@ -2434,6 +2519,7 @@ describe("pruneOrphans", async () => {
     await exportVaultToDir(store, {
       outDir,
       vaultName: "t",
+      format: 1, // schemas/ is the format 1 folder
       exportedAt: "2026-01-01T00:00:00.000Z",
     });
     const schemasDir = join(outDir, SIDECAR_DIR, "schemas");
@@ -2481,8 +2567,11 @@ describe("pathless markdown notes export under their title (T-318 #16)", async (
   });
 
   const unpathedFiles = (outDir: string) => readdirSync(join(outDir, "_unpathed")).sort();
-  const idIn = (outDir: string, name: string) =>
-    parseFrontmatter(readFileSync(join(outDir, "_unpathed", name), "utf-8")).frontmatter.id;
+  /** The note id a file holds: under `parachute:` in format 3 (the default), at the top in format 1. */
+  const idIn = (outDir: string, name: string) => {
+    const fm = parseFrontmatter(readFileSync(join(outDir, "_unpathed", name), "utf-8")).frontmatter;
+    return (fm.parachute as Record<string, unknown> | undefined)?.id ?? fm.id;
+  };
   /** What a round trip must keep: everything the vault stores for a note.
    *  (Contents end in a newline: the export adds one when missing, for every
    *  note, which is outside this change.) */
@@ -2640,5 +2729,70 @@ describe("pathless markdown notes export under their title (T-318 #16)", async (
 
     await exportVaultToDir(store, { outDir, exportedAt });
     expect(unpathedFiles(outDir)).toEqual(["Old jot.md"]);
+  });
+});
+
+describe("trailing-newline byte-for-byte preservation on export → import round-trip", () => {
+  const cases: Array<{ label: string; path: string; content: string }> = [
+    { label: "empty body", path: "NL/empty", content: "" },
+    { label: "no trailing newline", path: "NL/no-nl", content: "exact body without newline" },
+    { label: "one trailing newline", path: "NL/one-nl", content: "exact body with one newline\n" },
+    { label: "two trailing newlines", path: "NL/two-nl", content: "exact body with two newlines\n\n" },
+    { label: "single newline only", path: "NL/only-nl", content: "\n" },
+    {
+      label: "multi-line code without trailing newline",
+      path: "NL/applet-code",
+      content: 'import { Page } from "parachute";\nexport default function App() { return <Page title="Hi" />; }',
+    },
+  ];
+
+  it("toPortableMarkdown → parseFrontmatter preserves exact trailing newlines in formats 2, 3, and 4", () => {
+    for (const format of [2, 3, 4] as const) {
+      for (const c of cases) {
+        const md = toPortableMarkdown(
+          { id: `id-${c.path}`, path: c.path, content: c.content, created_at: "2026-05-12T00:00:00.000Z" },
+          format,
+        );
+        const parsed = parseFrontmatter(md, "export", undefined, { verbatimBody: true });
+        expect(parsed.content, `format=${format} case=${c.label}`).toBe(c.content);
+      }
+    }
+  });
+
+  it("exportVaultToDir → importPortableVault preserves exact note bodies byte-for-byte with zero trailing-newline drift", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "portable-md-nl-"));
+    try {
+      const store = new SqliteStore(new Database(":memory:"));
+      const ids = new Map<string, string>();
+      for (const c of cases) {
+        const n = await store.createNote(c.content, { path: c.path });
+        ids.set(c.label, n.id);
+      }
+
+      const outDir = join(tmpBase, "export");
+      await exportVaultToDir(store, { outDir, exportedAt: "2026-05-13T00:00:00.000Z" });
+
+      const freshStore = new SqliteStore(new Database(":memory:"));
+      const stats = await importPortableVault(freshStore, { inDir: outDir });
+      expect(stats.notes_created).toBe(cases.length);
+
+      for (const c of cases) {
+        const restored = await freshStore.getNote(ids.get(c.label)!);
+        expect(restored, c.label).toBeTruthy();
+        expect(restored!.content, `case=${c.label}`).toBe(c.content);
+      }
+
+      // Second round-trip (Box → Cloud → Box equivalent): still byte-for-byte identical.
+      const outDir2 = join(tmpBase, "export2");
+      await exportVaultToDir(freshStore, { outDir: outDir2, exportedAt: "2026-05-13T00:00:00.000Z" });
+      const thirdStore = new SqliteStore(new Database(":memory:"));
+      await importPortableVault(thirdStore, { inDir: outDir2 });
+      for (const c of cases) {
+        const restored = await thirdStore.getNote(ids.get(c.label)!);
+        expect(restored!.content, `second-hop case=${c.label}`).toBe(c.content);
+      }
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

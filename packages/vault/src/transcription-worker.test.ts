@@ -5,9 +5,12 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { BunStore } from "./vault-store.ts";
 import { startTranscriptionWorker, registerTranscriptionHook } from "./transcription-worker.ts";
+import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
 import { HookRegistry } from "../core/src/hooks.ts";
 import { SqliteStore } from "../core/src/store.ts";
 import type { Store } from "../core/src/types.ts";
+import { removeAssetFile } from "./asset-paths.ts";
+import { TranscriptionError } from "../core/src/transcription/provider.ts";
 
 let db: Database;
 let store: BunStore;
@@ -150,12 +153,12 @@ describe("transcription worker", () => {
       transcribe_status: "pending",
     });
 
-    // A fake local provider (stands in for transcribe-cpp). If the worker used
+    // A fake local provider (stands in for whisper-cpp). If the worker used
     // it, the note gets this text; a `fetchImpl` that throws proves scribe-http
     // was NOT called.
     let called = 0;
     const provider = {
-      name: "transcribe-cpp",
+      name: "whisper-cpp",
       available: async () => ({ ok: true }),
       transcribe: async () => {
         called++;
@@ -182,6 +185,37 @@ describe("transcription worker", () => {
     expect(called).toBe(1);
     const updated = await store.getNote("n1cpp");
     expect(updated!.content).toBe("# 🎙️ Voice memo\n\nlocal transcript\n");
+  });
+
+  test("hands the provider the upload's duration_ms as audioDurationSec (scales the http timeout)", async () => {
+    const note = await store.createNote("memo", { id: "n1dur" });
+    seedAudio("memos/long.webm");
+    await store.addAttachment(note.id, "memos/long.webm", "audio/webm", {
+      transcribe_status: "pending",
+      duration_ms: 1_200_000,
+    });
+    const seen: Array<number | undefined> = [];
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "http",
+        available: async () => ({ ok: true }),
+        transcribe: async (input) => {
+          seen.push(input.audioDurationSec);
+          return { text: "t" };
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      await worker.tick();
+    } finally {
+      await worker.stop();
+    }
+    expect(seen).toEqual([1200]);
   });
 
   test("no-clobber: stub flag absent → does not touch note content", async () => {
@@ -477,6 +511,32 @@ describe("transcription worker", () => {
     const [att] = await store.getAttachments("r1");
     expect(att.metadata?.transcribe_status).toBe("done");
     expect(att.metadata?.transcript).toBe("t");
+  });
+
+  test("retention keeps the audio while another record still attaches the same file (T-684 0.2)", async () => {
+    await store.createNote("s", { id: "rs1", metadata: { transcribe_stub: true } });
+    await store.createNote("other", { id: "rs2" });
+    const full = seedAudio("memos/rs.webm");
+    await store.addAttachment("rs1", "memos/rs.webm", "audio/webm", { transcribe_status: "pending" });
+    await store.addAttachment("rs2", "memos/rs.webm", "audio/webm");
+
+    const worker = makeWorker({ fetchImpl: mkFetchMock([{ text: "t" }]), retention: "until_transcribed" });
+    try {
+      await worker.tick();
+    } finally {
+      await worker.stop();
+    }
+
+    const [retained] = await store.getAttachments("rs1");
+    expect(retained!.metadata?.transcribe_status).toBe("done");
+    expect(retained!.metadata?.file_released).toBe(true);
+    expect(existsSync(full)).toBe(true);
+
+    // The other record was all that kept the file: when it goes, so does the file, as retention asked.
+    store.releaseAttachmentFile = (p) => { removeAssetFile(assetsRoot, p); };
+    await store.deleteNote("rs2", { skillAuthority: "caller-may" });
+    expect(existsSync(full)).toBe(false);
+    expect((await store.getAttachments("rs1"))[0]!.metadata?.transcript).toBe("t");
   });
 
   test("retention=never unlinks the audio file after success", async () => {
@@ -1791,7 +1851,7 @@ describe("transcription worker: stop with a transcription in flight", () => {
     let started!: () => void;
     const inProvider = new Promise<void>((r) => (started = r));
     const provider = {
-      name: "transcribe-cpp",
+      name: "whisper-cpp",
       available: async () => ({ ok: true }),
       transcribe: async () => {
         started();
@@ -1818,5 +1878,795 @@ describe("transcription worker: stop with a transcription in flight", () => {
     const [att] = await store.getAttachments("nstop");
     expect(att.metadata?.transcribe_status).toBe("pending");
     expect((await store.getNote("nstop"))!.content).toBe("# 🎙️ Voice memo\n\n_Transcript pending._\n");
+  });
+
+  test("T-701 C1 Spark regression: wrong-arch whisper-cpp binary fails fast on attempt 1 with engine_broken (no 3 retries)", async () => {
+    const elfX64 = new Uint8Array(64);
+    elfX64[0] = 0x7f; elfX64[1] = 0x45; elfX64[2] = 0x4c; elfX64[3] = 0x46;
+    elfX64[4] = 2; elfX64[5] = 1; elfX64[6] = 1;
+    new DataView(elfX64.buffer).setUint16(18, 62, true); // EM_X86_64
+
+    let spawns = 0;
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfX64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async () => {
+        spawns++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "spark-1",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/spark.webm");
+    const att = await store.addAttachment("spark-1", "memos/spark.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      pollIntervalMs: 10_000_000,
+      maxAttempts: 3,
+      logger: silentLogger,
+    });
+    try {
+      await worker.kick("default", att);
+      const [after] = await store.getAttachments("spark-1");
+      expect(after!.metadata?.transcribe_status).toBe("failed");
+      expect(after!.metadata?.transcribe_error_code).toBe("engine_broken");
+      expect(after!.metadata?.transcribe_attempts).toBe(1);
+      expect(String(after!.metadata?.transcribe_error)).toContain("parachute setup transcription");
+      expect((await store.getNote("spark-1"))!.content).toBe("# Voice memo\n\n_Transcription unavailable._\n");
+      expect(spawns).toBe(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-701 C1 boot probe: upload arriving during starting waits cleanly and succeeds once ready", async () => {
+    const elfArm64 = new Uint8Array(64);
+    elfArm64[0] = 0x7f; elfArm64[1] = 0x45; elfArm64[2] = 0x4c; elfArm64[3] = 0x46;
+    elfArm64[4] = 2; elfArm64[5] = 1; elfArm64[6] = 1;
+    new DataView(elfArm64.buffer).setUint16(18, 183, true); // EM_AARCH64
+
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => (releaseProbe = r));
+    let settledResult: { ok: boolean } | null = null;
+
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfArm64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async (cmd) => {
+        if (cmd[4]?.includes("parachute-boot-probe-")) {
+          await probeGate;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd[0] === "ffmpeg") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "Hello after startup probe.", stderr: "" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "probe-ok",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/probe-ok.webm");
+    const att = await store.addAttachment("probe-ok", "memos/probe-ok.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      runBootProbe: true,
+      onBootProbeSettled: (r) => { settledResult = r; },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(provider.getProbeState().status).toBe("starting");
+      const kicking = worker.kick("default", att);
+      releaseProbe();
+      await kicking;
+
+      expect(settledResult?.ok).toBe(true);
+      const [after] = await store.getAttachments("probe-ok");
+      expect(after!.metadata?.transcribe_status).toBe("done");
+      expect(after!.metadata?.transcript).toBe("Hello after startup probe.");
+      expect((await store.getNote("probe-ok"))!.content).toBe("# Voice memo\n\nHello after startup probe.\n");
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("T-701 C1 boot probe: failed probe marks waiting upload engine_broken on attempt 1 without 3 retries", async () => {
+    const elfArm64 = new Uint8Array(64);
+    elfArm64[0] = 0x7f; elfArm64[1] = 0x45; elfArm64[2] = 0x4c; elfArm64[3] = 0x46;
+    elfArm64[4] = 2; elfArm64[5] = 1; elfArm64[6] = 1;
+    new DataView(elfArm64.buffer).setUint16(18, 183, true); // EM_AARCH64
+
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((r) => (releaseProbe = r));
+    let spawnCount = 0;
+
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelPath: "/models/parakeet.bin",
+      platform: "linux",
+      arch: "arm64",
+      readHeaderImpl: () => elfArm64,
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      spawn: async () => {
+        spawnCount++;
+        await probeGate;
+        return { exitCode: 1, stdout: "", stderr: "failed to load model: corrupt ggml header" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "probe-bad",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/probe-bad.webm");
+    const att = await store.addAttachment("probe-bad", "memos/probe-bad.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      runBootProbe: true,
+      pollIntervalMs: 10_000_000,
+      maxAttempts: 3,
+      logger: silentLogger,
+    });
+    try {
+      expect(provider.getProbeState().status).toBe("starting");
+      const kicking = worker.kick("default", att);
+      releaseProbe();
+      await kicking;
+
+      const [after] = await store.getAttachments("probe-bad");
+      expect(after!.metadata?.transcribe_status).toBe("failed");
+      expect(after!.metadata?.transcribe_error_code).toBe("engine_broken");
+      expect(after!.metadata?.transcribe_attempts).toBe(1);
+      expect(String(after!.metadata?.transcribe_error)).toContain("corrupt ggml header");
+      expect((await store.getNote("probe-bad"))!.content).toBe("# Voice memo\n\n_Transcription unavailable._\n");
+      expect(spawnCount).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T-701 Slice C4: Unified Attachment Metadata Contract + Optional Cleanup Pass
+// ---------------------------------------------------------------------------
+describe("T-701 C4 — unified attachment metadata contract & optional cleanup pass", () => {
+  test("http completion writes all canonical metadata fields with cleanup OFF by default", async () => {
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "c4-http-meta",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c4-http.webm");
+    await store.addAttachment("c4-http-meta", "memos/c4-http.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const httpProvider = new (await import("./transcription/providers/http.ts")).HttpTranscriptionProvider({
+      url: "http://asr.test",
+      model: "whisper-large-v3",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            text: "um raw spoken words",
+            duration: 14.25,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch,
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: httpProvider,
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+
+    const [att] = await store.getAttachments("c4-http-meta");
+    const m = att!.metadata as Record<string, unknown>;
+    expect(m.transcribe_status).toBe("done");
+    expect(m.transcript).toBe("um raw spoken words");
+    expect(m.transcribe_cleaned).toBe(false);
+    expect(m.transcribe_audio_seconds).toBe(14.25);
+    expect(typeof m.transcribe_duration_ms).toBe("number");
+    expect(m.transcribe_duration_ms).toBeGreaterThanOrEqual(0);
+    expect(m.transcribe_engine).toBe("http");
+    expect(m.transcribe_model).toBe("whisper-large-v3");
+    expect(m.transcribe_error_code).toBeUndefined();
+
+    const note = await store.getNote("c4-http-meta");
+    expect(note!.content).toBe("# Voice memo\n\num raw spoken words\n");
+  });
+
+  test("local completion writes canonical metadata fields (engine=local, model id, audio_seconds=null)", async () => {
+    const provider = new WhisperCppProvider({
+      binPath: "/bin/parakeet-cli",
+      engine: "parakeet",
+      modelId: "parakeet-tdt-0.6b-v3-q8_0",
+      modelPath: "/models/parakeet.bin",
+      existsImpl: () => true,
+      whichImpl: () => "/usr/bin/ffmpeg",
+      readHeaderImpl: () => null,
+      spawn: async (cmd) => {
+        if (cmd[0] === "ffmpeg") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "hello from local parakeet\n", stderr: "" };
+      },
+      tmpDir,
+    });
+
+    await store.createNote("# Memo\n\n_Transcript pending._\n", {
+      id: "c4-local-meta",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c4-local.webm");
+    await store.addAttachment("c4-local-meta", "memos/c4-local.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider,
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+
+    const [att] = await store.getAttachments("c4-local-meta");
+    const m = att!.metadata as Record<string, unknown>;
+    expect(m.transcribe_status).toBe("done");
+    expect(m.transcript).toBe("hello from local parakeet");
+    expect(m.transcribe_cleaned).toBe(false);
+    expect(m.transcribe_audio_seconds).toBeNull();
+    expect(typeof m.transcribe_duration_ms).toBe("number");
+    expect(m.transcribe_engine).toBe("local");
+    expect(m.transcribe_model).toBe("parakeet-tdt-0.6b-v3-q8_0");
+  });
+
+  test("cleanup enabled + faithfulness guard passes: writes cleaned text to note body, keeps raw in attachment metadata.transcript, sets transcribe_cleaned=true", async () => {
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "c4-clean-legacy",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c4-clean-legacy.webm");
+    await store.addAttachment("c4-clean-legacy", "memos/c4-clean-legacy.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    await store.createNote("# Auto memo\n", { id: "c4-clean-auto" });
+    seedAudio("memos/c4-clean-auto.webm");
+    await store.addAttachment("c4-clean-auto", "memos/c4-clean-auto.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "auto",
+    });
+
+    const cleanupFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "I think we should ship it today." } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch;
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      scribeUrl: "http://asr.test",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ text: "um, i think uh we should ship it today", duration: 6.5 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch,
+      cleanup: {
+        url: "http://cleanup.test/v1",
+        token: "cleanup-secret",
+        model: "gpt-4o-mini",
+        fetchImpl: cleanupFetch,
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(2);
+    } finally {
+      await worker.stop();
+    }
+
+    // Legacy note body gets cleaned text; attachment keeps raw words.
+    const legacyNote = await store.getNote("c4-clean-legacy");
+    expect(legacyNote!.content).toBe("# Voice memo\n\nI think we should ship it today.\n");
+    const [legacyAtt] = await store.getAttachments("c4-clean-legacy");
+    expect(legacyAtt!.metadata?.transcript).toBe("um, i think uh we should ship it today");
+    expect(legacyAtt!.metadata?.transcribe_cleaned).toBe(true);
+    expect(legacyAtt!.metadata?.transcribe_audio_seconds).toBe(6.5);
+    expect(legacyAtt!.metadata?.transcribe_engine).toBe("http");
+    expect(legacyAtt!.metadata?.transcribe_model).toBeNull();
+
+    // Auto-origin sidecar `.transcript` note body gets cleaned text; attachment keeps raw words.
+    const autoTranscript = await store.getNoteByPath("memos/c4-clean-auto.webm.transcript");
+    expect(autoTranscript!.content).toBe("I think we should ship it today.");
+    const [autoAtt] = await store.getAttachments("c4-clean-auto");
+    expect(autoAtt!.metadata?.transcript).toBe("um, i think uh we should ship it today");
+    expect(autoAtt!.metadata?.transcribe_cleaned).toBe(true);
+  });
+
+  test("cleanup enabled + faithfulness guard rejects hallucinated words: falls back to raw in note body and sets transcribe_cleaned=false", async () => {
+    await store.createNote("# Voice memo\n\n_Transcript pending._\n", {
+      id: "c4-clean-reject",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c4-clean-reject.webm");
+    await store.addAttachment("c4-clean-reject", "memos/c4-clean-reject.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      scribeUrl: "http://asr.test",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ text: "deploy the fix tomorrow" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch,
+      cleanup: {
+        url: "http://cleanup.test/v1",
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "Ship the urgent hotfix immediately!" } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )) as typeof fetch,
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+
+    const note = await store.getNote("c4-clean-reject");
+    expect(note!.content).toBe("# Voice memo\n\ndeploy the fix tomorrow\n");
+    const [att] = await store.getAttachments("c4-clean-reject");
+    expect(att!.metadata?.transcript).toBe("deploy the fix tomorrow");
+    expect(att!.metadata?.transcribe_cleaned).toBe(false);
+  });
+
+  test("terminal failures always record transcribe_error_code (audio_missing and http_500)", async () => {
+    await store.createNote("# Missing\n", { id: "c4-err-missing" });
+    await store.addAttachment("c4-err-missing", "memos/does-not-exist.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    await store.createNote("# 500\n", { id: "c4-err-500" });
+    seedAudio("memos/c4-err-500.webm");
+    await store.addAttachment("c4-err-500", "memos/c4-err-500.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      scribeUrl: "http://asr.test",
+      fetchImpl: (async () => new Response("server exploded", { status: 500 })) as typeof fetch,
+      maxAttempts: 1,
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(2);
+    } finally {
+      await worker.stop();
+    }
+
+    const [missingAtt] = await store.getAttachments("c4-err-missing");
+    expect(missingAtt!.metadata?.transcribe_status).toBe("failed");
+    expect(missingAtt!.metadata?.transcribe_error_code).toBe("audio_missing");
+
+    const [err500Att] = await store.getAttachments("c4-err-500");
+    expect(err500Att!.metadata?.transcribe_status).toBe("failed");
+    expect(err500Att!.metadata?.transcribe_error_code).toBe("http_500");
+  });
+});
+
+describe("T-701 C5: path-based input, transcribe_progress & partial preservation", () => {
+  test("worker passes stored audioPath directly without reading the whole audio buffer into memory", async () => {
+    await store.createNote("# Long memo\n\n_Transcript pending._\n", {
+      id: "c5-path-note",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c5-path.webm");
+    await store.addAttachment("c5-path-note", "memos/c5-path.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const received: Array<{ audioPath?: string; audio?: Uint8Array }> = [];
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async (input) => {
+          received.push({ audioPath: input.audioPath, audio: input.audio });
+          return { text: "Transcribed from path." };
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.audioPath).toBe(join(assetsRoot, "memos/c5-path.webm"));
+    expect(received[0]!.audio).toBeUndefined();
+    // Guard against regressions re-introducing full-file RAM reads in the worker.
+    const workerSrc = await Bun.file(join(import.meta.dir, "transcription-worker.ts")).text();
+    expect(workerSrc).not.toContain("readFileSync");
+  });
+
+  test("persists transcribe_progress { done, of } after each window and clears it on completion", async () => {
+    await store.createNote("# Hour memo\n\n_Transcript pending._\n", {
+      id: "c5-prog-note",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c5-prog.webm");
+    await store.addAttachment("c5-prog-note", "memos/c5-prog.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    const observedInDb: Array<{ status?: unknown; progress?: unknown }> = [];
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async (input) => {
+          for (let i = 1; i <= 3; i++) {
+            await input.onProgress?.({ done: i, of: 3 });
+            const [att] = await store.getAttachments("c5-prog-note");
+            observedInDb.push({
+              status: att!.metadata?.transcribe_status,
+              progress: att!.metadata?.transcribe_progress,
+            });
+          }
+          return { text: "Window one. Window two. Window three.", audioSeconds: 1500 };
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+
+    expect(observedInDb).toEqual([
+      { status: "pending", progress: { done: 1, of: 3 } },
+      { status: "pending", progress: { done: 2, of: 3 } },
+      { status: "pending", progress: { done: 3, of: 3 } },
+    ]);
+
+    const [finalAtt] = await store.getAttachments("c5-prog-note");
+    expect(finalAtt!.metadata?.transcribe_status).toBe("done");
+    expect(finalAtt!.metadata?.transcript).toBe("Window one. Window two. Window three.");
+    expect(finalAtt!.metadata?.transcribe_audio_seconds).toBe(1500);
+    expect(finalAtt!.metadata?.transcribe_progress).toBeUndefined();
+  });
+
+  test("partial window failure preserves transcribed words in metadata + note body, clears progress, and keeps audio under until_transcribed", async () => {
+    // Legacy stub-patching memo
+    await store.createNote("# Long talk\n\n_Transcript pending._\n", {
+      id: "c5-partial-legacy",
+      metadata: { transcribe_stub: true },
+    });
+    seedAudio("memos/c5-partial-legacy.webm");
+    await store.addAttachment("c5-partial-legacy", "memos/c5-partial-legacy.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "legacy",
+    });
+
+    // Auto-origin sidecar `.transcript` note
+    await store.createNote("# Auto talk\n", { id: "c5-partial-auto" });
+    seedAudio("memos/c5-partial-auto.webm");
+    await store.addAttachment("c5-partial-auto", "memos/c5-partial-auto.webm", "audio/webm", {
+      transcribe_status: "pending",
+      transcribe_origin: "auto",
+    });
+
+    let calls = 0;
+    const worker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async (input) => {
+          calls++;
+          await input.onProgress?.({ done: 1, of: 3 });
+          await input.onProgress?.({ done: 2, of: 3 });
+          return {
+            text: "First hour words. Second window words.",
+            audioSeconds: 1800,
+            partial: true,
+            partialError: "parakeet-cli window 3/3 failed after 3 attempts (exit 124)",
+            partialErrorCode: "whisper_cli_error",
+            partialSeconds: 1200,
+          };
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await worker.tick()).toBe(2);
+      // Second tick must NOT re-run either attachment — partial failure ended the job cleanly.
+      expect(await worker.tick()).toBe(0);
+    } finally {
+      await worker.stop();
+    }
+
+    expect(calls).toBe(2);
+
+    // Legacy memo (R3-P2-05): the body keeps the words so far, with a note that they stop short; the attachment
+    // remembers the block so a retry replaces it whole (below, at the end of this test).
+    const legacyNote = await store.getNote("c5-partial-legacy");
+    expect(legacyNote!.content).toBe(
+      "# Long talk\n\nFirst hour words. Second window words.\n\n_Transcription incomplete: earlier words kept; retry to finish._\n",
+    );
+    const [legacyAtt] = await store.getAttachments("c5-partial-legacy");
+    expect(legacyAtt!.metadata?.transcribe_status).toBe("failed");
+    expect(legacyAtt!.metadata?.transcribe_partial).toBe(true);
+    expect(legacyAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
+    expect(legacyAtt!.metadata?.transcribe_error_code).toBe("whisper_cli_error");
+    expect(legacyAtt!.metadata?.transcribe_progress).toBeUndefined();
+    expect(existsSync(join(assetsRoot, "memos/c5-partial-legacy.webm"))).toBe(true);
+
+    // The retry route re-stamps the stub and resets status; a full success replaces the kept block whole: no words
+    // twice, no stale "incomplete" note.
+    {
+      const legacyRow = (await store.getNote("c5-partial-legacy"))!;
+      await store.updateNote(legacyRow.id, { metadata: { ...(legacyRow.metadata as object), transcribe_stub: true } });
+      const { transcribe_error: _le, transcribe_error_code: _lc, transcribe_attempts: _la, ...legacyRetry } =
+        legacyAtt!.metadata as Record<string, unknown>;
+      await store.setAttachmentMetadata(legacyAtt!.id, { ...legacyRetry, transcribe_status: "pending" });
+      const fullWorker = startTranscriptionWorker({
+        vaultList: () => ["default"],
+        getStore: () => store as unknown as Store,
+        resolveAssetsDir: () => assetsRoot,
+        getAudioRetention: () => "keep",
+        provider: { name: "local", available: async () => ({ ok: true }), transcribe: async () => ({ text: "First hour words. Second window words. Third window words." }) },
+        pollIntervalMs: 10_000_000,
+        logger: silentLogger,
+      });
+      // Only the legacy memo is pending again; the auto one stays failed until its own retry below.
+      try {
+        expect(await fullWorker.tick()).toBe(1);
+      } finally {
+        await fullWorker.stop();
+      }
+      expect((await store.getNote("c5-partial-legacy"))!.content).toBe("# Long talk\n\nFirst hour words. Second window words. Third window words.\n");
+      const [doneAtt] = await store.getAttachments("c5-partial-legacy");
+      expect(doneAtt!.metadata?.transcribe_status).toBe("done");
+      expect(doneAtt!.metadata?.transcribe_partial_body).toBeUndefined();
+    }
+
+    // Auto sidecar note preserves the transcribed words even while status is failed for retry.
+    const autoTranscript = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(autoTranscript!.content).toBe("First hour words. Second window words.");
+    expect((autoTranscript!.metadata as any)?.transcript_status).toBe("failed");
+    expect((autoTranscript!.metadata as any)?.transcript_error).toContain("window 3/3 failed");
+    const [autoAtt] = await store.getAttachments("c5-partial-auto");
+    expect(autoAtt!.metadata?.transcribe_status).toBe("failed");
+    expect(autoAtt!.metadata?.transcribe_partial).toBe(true);
+    expect(autoAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
+    expect(autoAtt!.metadata?.transcribe_progress).toBeUndefined();
+    expect(existsSync(join(assetsRoot, "memos/c5-partial-auto.webm"))).toBe(true);
+
+    // A retry that fails outright keeps the words the partial run saved in the transcript note.
+    // (The retry route resets status to pending and leaves `transcribe_partial` + `transcript` in place.)
+    const { transcribe_error: _e, transcribe_error_code: _c, transcribe_attempts: _a, ...retryMeta } =
+      autoAtt!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(autoAtt!.id, { ...retryMeta, transcribe_status: "pending" });
+    const retryWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => {
+          throw new TranscriptionError("ffmpeg could not decode this audio", {
+            code: "transcode_failed",
+            retriable: false,
+          });
+        },
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await retryWorker.tick()).toBe(1);
+    } finally {
+      await retryWorker.stop();
+    }
+    const afterRetry = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(afterRetry!.content).toBe("First hour words. Second window words.");
+    expect((afterRetry!.metadata as any)?.transcript_error).toContain("transcode_failed");
+
+    // A retry that covers less audio than the first run (600 s against 1200 s) keeps the saved words, even when it
+    // reports a different window plan.
+    const [failedAgain] = await store.getAttachments("c5-partial-auto");
+    const { transcribe_error: _e2, transcribe_error_code: _c2, transcribe_attempts: _a2, ...retryMeta2 } =
+      failedAgain!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(failedAgain!.id, { ...retryMeta2, transcribe_status: "pending" });
+    const shorterWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({
+          text: "First hour words.",
+          partial: true,
+          partialError: "window 2/3: parakeet-cli exited 124 after 3 attempts",
+          partialErrorCode: "whisper_cli_error",
+          partialSeconds: 600,
+        }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await shorterWorker.tick()).toBe(1);
+    } finally {
+      await shorterWorker.stop();
+    }
+    const afterShorter = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(afterShorter!.content).toBe("First hour words. Second window words.");
+    const [shorterAtt] = await store.getAttachments("c5-partial-auto");
+    expect(shorterAtt!.metadata?.transcript).toBe("First hour words. Second window words.");
+    expect(shorterAtt!.metadata?.transcribe_error).toContain("window 2/3");
+    expect(shorterAtt!.metadata?.transcribe_partial_seconds).toBe(1200);
+
+    // A retry that gets further wins even with fewer characters (a terser engine), and records its windows.
+    const { transcribe_error: _e3, transcribe_error_code: _c3, transcribe_attempts: _a3, ...retryMeta3 } =
+      shorterAtt!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(shorterAtt!.id, { ...retryMeta3, transcribe_status: "pending" });
+    const furtherWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      getAudioRetention: () => "until_transcribed",
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({
+          text: "Terse A. Terse B.",
+          partial: true,
+          partialError: "window 3/3: parakeet-cli exited 124 after 3 attempts",
+          partialErrorCode: "whisper_cli_error",
+          partialSeconds: 1200,
+        }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await furtherWorker.tick()).toBe(1);
+    } finally {
+      await furtherWorker.stop();
+    }
+    // Equal coverage (1200 s vs 1200 s) is not "less": the newer run's words replace the saved ones.
+    const [furtherAtt] = await store.getAttachments("c5-partial-auto");
+    expect(furtherAtt!.metadata?.transcript).toBe("Terse A. Terse B.");
+    expect((await store.getNoteByPath("memos/c5-partial-auto.webm.transcript"))!.content).toBe("Terse A. Terse B.");
+
+    // The user corrects the transcript note; then the audio goes missing and a retry fails. The body is kept as is.
+    const tnote = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    await store.updateNote(tnote!.id, { content: "Terse A, corrected. Terse B." });
+    const { transcribe_error: _e4, transcribe_error_code: _c4, transcribe_attempts: _a4, ...retryMeta4 } =
+      furtherAtt!.metadata as Record<string, unknown>;
+    await store.setAttachmentMetadata(furtherAtt!.id, { ...retryMeta4, transcribe_status: "pending" });
+    rmSync(join(assetsRoot, "memos/c5-partial-auto.webm"));
+    const missingWorker = startTranscriptionWorker({
+      vaultList: () => ["default"],
+      getStore: () => store as unknown as Store,
+      resolveAssetsDir: () => assetsRoot,
+      provider: {
+        name: "local",
+        available: async () => ({ ok: true }),
+        transcribe: async () => ({ text: "never called" }),
+      },
+      pollIntervalMs: 10_000_000,
+      logger: silentLogger,
+    });
+    try {
+      expect(await missingWorker.tick()).toBe(1);
+    } finally {
+      await missingWorker.stop();
+    }
+    const afterMissing = await store.getNoteByPath("memos/c5-partial-auto.webm.transcript");
+    expect(afterMissing!.content).toBe("Terse A, corrected. Terse B.");
+    expect((afterMissing!.metadata as any)?.transcript_error).toContain("audio file not found");
   });
 });

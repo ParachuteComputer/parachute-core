@@ -16,6 +16,8 @@
  * Build it after every scope guard and wrapper is on the engine's tools, so a
  * new name can never do more than the old one did.
  */
+import { mergeRelationships } from "./link-writes.js";
+import { isReservedRelationship } from "./links.js";
 import type { Database } from "bun:sqlite";
 import type { McpToolDef } from "./mcp.js";
 import { MCP_TOOL_REFERENCE, acceptedParams } from "./mcp-manifest.js";
@@ -49,7 +51,9 @@ import {
   type TypeWriter,
 } from "./type-write.js";
 import { capVaultInfoTags } from "./vault-projection.js";
+import { nameWriters } from "./key-names.js";
 import { MIGRATE_AS_WRITE } from "./migrate-tag-field.js";
+import { tagScopeCovers } from "./mcp-scope.js";
 import { buildDocsTool, DOCS_DESCRIPTION, DOCS_INPUT_SCHEMA, type DocsToolOpts } from "./docs-tool.js";
 
 export type Verb = "read" | "write" | "admin";
@@ -77,6 +81,8 @@ export interface RecordSurfaceOpts {
   /** A tag-scoped caller's view: does it see this tag name? Omitted: every name, so a door with tag-scoped keys MUST
    *  pass it, or the type-in-tags refusal tells a scoped caller the kind of a tag it can't see. */
   tagVisible?: () => Promise<(name: string) => boolean>;
+  /** The caller sees part of the vault (a tag-scoped or skills-pinned key): vault-wide link changes are refused. */
+  narrow?: boolean;
   /** References for tools the door adds itself (`manage-token`, `manage-keys`). */
   doorTool?: (name: string) => DoorToolReference | undefined;
   /** The caller's write stamp (`by`, `via`), as its record writes carry it. A type it defines records it, and write
@@ -90,11 +96,65 @@ export interface RecordSurfaceOpts {
 const VERB_RANK: Record<Verb, number> = { read: 0, write: 1, admin: 2 };
 
 /**
+ * Every name 1.0 removes, with what to use instead: the nine short aliases (mcp-short.ts TOOL_ALIASES) and the five
+ * note-named tools (mcp-records.ts RECORD_TOOL_NAMES). One list for every door (T-700 K-8, design §8): none is listed
+ * on tools/list, and each stays callable until 1.0, with its deprecation note and its use counted.
+ */
+export const OLD_TOOL_NAMES: Readonly<Record<string, string>> = Object.freeze({ ...TOOL_ALIASES, ...RECORD_TOOL_NAMES });
+
+/**
+ * The old names Prism's agent allowlists still name (Benjamin's prism apps/server/src/agent-profiles.ts; his compat
+ * suite checks them on tools/list, contracts/harness/prism-compat.ts). Prism hands its agents the tools/list entries
+ * its allowlists name, so unlisting these would take them away from its agents: they stay listed until Prism names the
+ * record tools, then this set goes (T-700 K-8, design §8.4). Every other old name is unlisted.
+ */
+export const OLD_NAMES_PRISM_LISTS: ReadonlySet<string> = new Set([
+  "query-notes", "create-note", "update-note", "delete-note", "list-tags", "find-path", "request-attachment-download",
+]);
+
+/** Who is calling, as the door settled it: what {@link listedTools} and {@link callableTool} decide by. */
+export interface McpCaller {
+  /** Does the caller hold `verb` on this vault? */
+  hasVerb: (verb: Verb) => boolean;
+  /** The key carries a tag scope (`scoped_tags`, or a grant narrowed to its types): deny by default (mcp-scope.ts). A
+   *  skills pin alone is not a tag scope. */
+  tagScoped: boolean;
+  /** A member of a shared vault (T-476): never the vault's description. */
+  member?: boolean;
+}
+
+/**
+ * The tool this caller may call by `name`, or undefined (the door answers that as an unknown tool, so a tool the
+ * caller can't reach and one that doesn't exist read the same). Old names count: they stay callable until 1.0. A
+ * tag-scoped caller reaches only the tools mcp-scope.ts covers.
+ */
+export function callableTool<T extends { name: string; requiredVerb?: string }>(surface: readonly T[], caller: McpCaller, name: string): T | undefined {
+  const tool = surface.find((t) => t.name === name);
+  if (!tool) return undefined;
+  if (!caller.hasVerb((tool.requiredVerb ?? "write") as Verb)) return undefined;
+  // T-573: the vault's description is set by an unscoped admin that isn't a member.
+  if (tool.name === "update-vault" && (caller.tagScoped || caller.member === true)) return undefined;
+  if (caller.tagScoped && !tagScopeCovers(tool.name)) return undefined;
+  return tool;
+}
+
+/**
+ * What tools/list shows this caller: what it may call, less {@link OLD_TOOL_NAMES} (but for
+ * {@link OLD_NAMES_PRISM_LISTS}), in the surface's order.
+ */
+export function listedTools<T extends { name: string; requiredVerb?: string }>(surface: readonly T[], caller: McpCaller): T[] {
+  return surface.filter(
+    (t) => (!Object.hasOwn(OLD_TOOL_NAMES, t.name) || OLD_NAMES_PRISM_LISTS.has(t.name)) && callableTool(surface, caller, t.name) === t,
+  );
+}
+
+/**
  * The engine's tools (vault-info already given its door's projection) → the 0.9 surface, in tools/list order. Each
  * door then filters the list by the caller's verb, as before.
  */
 export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts): McpToolDef[] {
   capVaultInfo(tools);
+  nameQueryWriters(tools, opts.db);
   // The record door's `tags` hold plain labels (SPEC §2.4): a type's name there is refused with the fix. A name a
   // tag-scoped session can't see is left to the scope check, so its kind isn't told.
   const recordCheck = async (tool: string, call: Record<string, unknown>) => {
@@ -109,6 +169,17 @@ export function shapeRecordSurface(tools: McpToolDef[], opts: RecordSurfaceOpts)
   applyVaultInfoHelp(shaped, opts);
   applyParamTeaching(shaped, opts);
   return shaped;
+}
+
+/**
+ * T-709: query-notes (and query-records, which runs it) names the writers on its answer (key-names.ts nameWriters),
+ * on the answer the door's own wrappers already narrowed, so a tag-scoped key learns only its own records' writers.
+ */
+function nameQueryWriters(tools: McpToolDef[], db: Database): void {
+  const query = tools.find((t) => t.name === "query-notes");
+  if (!query) return;
+  const execute = query.execute;
+  query.execute = async (params) => nameWriters(db, await execute(params));
 }
 
 /** vault-info's tag map capped (0.9.2), on the answer the door's own wrappers already narrowed to what the caller sees. */
@@ -153,9 +224,9 @@ export function toolHelp(name: string, toolNames: readonly string[], doorTool?: 
 }
 
 const MAX_TYPE_BATCH = 500;
-const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind"] as const;
-const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "force"] as const;
-const NAME_ALIAS_ACTIONS = new Set(["update", "delete", "migrate", "rename"]);
+const SINGLE_TYPE_KEYS = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden"] as const;
+const BATCH_TYPE_ITEM_ACCEPTED = ["tag", "name", "description", "fields", "parent_names", "relationships", "kind", "hidden", "force"] as const;
+const NAME_ALIAS_ACTIONS = new Set(["update", "promote", "delete", "migrate", "rename"]);
 
 /** Normalize `name` as an alias for `tag` on manage-types; refuse cleanly when both are provided and differ. */
 function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<string, unknown> {
@@ -179,6 +250,15 @@ function normalizeTagAlias(obj: Record<string, unknown>, label: string): Record<
   }
   const { name: alias, ...rest } = obj;
   return { ...rest, tag: alias };
+}
+
+/**
+ * T-678: the key level a refused call needs, in plain words first, then the scope (cold agents with a write key read
+ * "needs the 'vault:x:admin' scope" as something to retry, or deleted and rebuilt records to get around it).
+ */
+function needsKey(vaultName: string, verb: Verb): string {
+  const key = verb === "admin" ? "an admin key" : `a key with ${verb}`;
+  return `needs ${key} (scope 'vault:${vaultName}:${verb}'), which this connection doesn't have${verb === "admin" ? ": the owner can reconnect it with admin, or make the change in their Parachute app" : ""}`;
 }
 
 function throwTypeRefusal(
@@ -205,7 +285,7 @@ function throwTypeRefusal(
     });
   }
   throw Object.assign(
-    new Error(`Forbidden: ${opts.label ?? `${toolName} {action: "${action}"}`} needs the 'vault:${vaultName}:${verb}' scope. ${problem.message}`),
+    new Error(`Forbidden: ${opts.label ?? `${toolName} {action: "${action}"}`} ${needsKey(vaultName, verb)}. ${problem.message}`),
     { error_type: "insufficient_scope", ...indexOpt },
   );
 }
@@ -249,6 +329,34 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           ? normalizeTagAlias(rawRest, name)
           : rawRest;
 
+        // T-655 D8: manage-types {action: "merge", kind: "relationship"} merges link relationships, vault-wide: admin
+        // and unscoped only (a narrow key would move links it can't see).
+        if (name === "manage-types" && action === "merge" && rest.kind === "relationship") {
+          if ((opts.hasVerb && !opts.hasVerb("admin")) || opts.tagVisible !== undefined || opts.narrow) {
+            throw Object.assign(
+              new Error(`Forbidden: ${name} {action: "merge", kind: "relationship"} changes links across the vault: ${needsKey(opts.vaultName, "admin")}, not tag-scoped or skills-pinned.`),
+              { error_type: "insufficient_scope" },
+            );
+          }
+          const sources = Array.isArray(rest.sources) ? (rest.sources as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "") : [];
+          const into = typeof rest.target === "string" ? rest.target.trim() : "";
+          if (sources.length === 0 || !into) {
+            throw Object.assign(new Error(`${name}: merging relationships needs \`sources\` (the names that go) and \`target\` (the one that stays).`), {
+              error_type: "invalid_query",
+              field: sources.length === 0 ? "sources" : "target",
+            });
+          }
+          const reserved = [...sources, into].find((r) => isReservedRelationship(r));
+          if (reserved !== undefined) {
+            throw Object.assign(new Error(`${name}: \`wikilink\` is reserved for [[...]] links written in a record's body; it can't be merged from or into.`), {
+              error_type: "invalid_query",
+              field: isReservedRelationship(into) ? "target" : "sources",
+            });
+          }
+          const merged = sources.map((from) => mergeRelationships(opts.db, from, into, rest.reverse === true));
+          return { kind: "relationship", target: into, merged };
+        }
+
         // T-581: batch form `types: [...]` on manage-types {action: "update"} (or omitted action).
         if (name === "manage-types" && action === "update" && rest.types !== undefined) {
           for (const k of SINGLE_TYPE_KEYS) {
@@ -282,7 +390,7 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           }
           if (needsWriteCheck && !opts.hasVerb!("write")) {
             throw Object.assign(
-              new Error(`Forbidden: ${name} {action: "update"} needs the 'vault:${opts.vaultName}:${verb}' scope.`),
+              new Error(`Forbidden: ${name} {action: "update"} ${needsKey(opts.vaultName, verb)}.`),
               { error_type: "insufficient_scope" },
             );
           }
@@ -343,7 +451,8 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
               }
             }
             const wasUndefined = typeIsUndefined(opts.db, tagName);
-            const r = await target.execute(itemRest);
+            const execRest = itemRest.kind === undefined ? { ...itemRest, kind: "type" } : itemRest;
+            const r = await target.execute(execRest);
             stampTypeCreator(opts.db, tagName, opts.writer ?? null, wasUndefined);
             results.push(r);
           }
@@ -377,6 +486,14 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           } else if (canWrite && action === "delete") {
             const problem = writeDeleteProblem(opts.db, rest.tag, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
+          } else if (canWrite && action === "promote") {
+            // Schema 34 (T-643 §2.2): owner write may promote a plain tag to a type (not a member, not scoped).
+            if (isScoped) {
+              throw Object.assign(
+                new Error(`Forbidden: ${name} {action: "promote"} is vault-wide and cannot be called by a tag-scoped key.`),
+                { error_type: "insufficient_scope" },
+              );
+            }
           } else if (canWrite && action === "migrate") {
             const problem = writeMigrateProblem(opts.db, rest.tag, rest, opts.writer ?? null, isScoped);
             if (problem) throwTypeRefusal(name, action, opts.vaultName, verb, problem, { field: "tag" });
@@ -384,14 +501,15 @@ function applyElevenTools(tools: McpToolDef[], opts: RecordSurfaceOpts): McpTool
           } else {
             const why = name === "manage-types" && opts.hasVerb("write") ? ` ${WRITE_MAY}` : "";
             // A refusal the person can fix (T-476: the needs-admin page and their step ride on it), never a crash.
-            throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} needs the 'vault:${opts.vaultName}:${verb}' scope.${why}`), {
+            throw Object.assign(new Error(`Forbidden: ${name} {action: "${action}"} ${needsKey(opts.vaultName, verb)}.${why}`), {
               error_type: "insufficient_scope",
             });
           }
         }
         if (typeName !== null) {
           const wasUndefined = typeIsUndefined(opts.db, typeName);
-          const result = await target.execute(rest);
+          const execRest = rest.kind === undefined ? { ...rest, kind: "type" } : rest;
+          const result = await target.execute(execRest);
           stampTypeCreator(opts.db, typeName, opts.writer ?? null, wasUndefined);
           return result;
         }
@@ -471,6 +589,17 @@ export function byToolOrder<T extends { name: string }>(tools: T[]): T[] {
  * record tool answers with its note tool's full reference in record words, and the query hints name the record
  * tools. Everything else vault-info returns keeps its shape.
  */
+/**
+ * `vault-info` only reads (T-573): a call that still passes `description` (0.9.0 set it that way) is refused, pointing
+ * at `update-vault`, rather than having the param ignored as unknown.
+ */
+export function vaultInfoDescriptionRefusal(): Error {
+  return Object.assign(
+    new Error("vault-info only reads and takes no `description`. An admin connection sets it with `update-vault`; the person can set it in the Parachute app."),
+    { error_type: "invalid_query", field: "description", hint: "update-vault (admin), or the Parachute app" },
+  );
+}
+
 function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void {
   const info = tools.find((t) => t.name === "vault-info");
   if (!info) return;
@@ -478,11 +607,9 @@ function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
   const names = tools.map((t) => t.name);
   const reference = (name: string) => toolHelp(name, names, opts.doorTool);
   info.execute = async (params) => {
+    if (params?.description !== undefined) throw vaultInfoDescriptionRefusal();
     const help = params?.help;
     if (help !== undefined) {
-      if (params.description !== undefined && params.description !== null) {
-        throw Object.assign(new Error("vault-info: pass help or description, not both."), { error_type: "invalid_query", field: "help", hint: "two calls" });
-      }
       const name = String(help);
       const noteTool = NOTE_TOOL_NAMES[name];
       if (noteTool) {
@@ -501,6 +628,9 @@ function applyVaultInfoHelp(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
     return r;
   };
 }
+
+/** manage-types actions that act on a type or a tag alike: `kind` beside them is taken and ignored. */
+const KIND_IGNORED: ReadonlySet<string> = new Set(["merge", "rename", "delete"]);
 
 /** Every parameter a core tool takes: its full reference schema and the short schema it advertises. */
 function takes(name: string): string[] {
@@ -576,6 +706,19 @@ function applyParamTeaching(tools: McpToolDef[], opts: RecordSurfaceOpts): void 
       if (tool.name === "manage-types" && params?.apply === true && !acceptedFor(params).includes("apply")) {
         const { apply: _said, ...rest } = params;
         params = rest;
+      }
+      // T-678: merge, rename and delete work on types and tags alike, so `kind` there says nothing they need; the
+      // schema lists it (for update) and 7 of 12 cold-agent runs sent it with merge, to a refusal. Taken and ignored.
+      if (tool.name === "manage-types" && (params?.kind === "type" || params?.kind === "tag") && KIND_IGNORED.has(String(params.action)) && !acceptedFor(params).includes("kind")) {
+        const { kind: _said, ...rest } = params;
+        params = rest;
+      }
+      // T-655 D8: merge's `kind` is tag, type (both ignored above) or relationship; any other value is refused.
+      if (tool.name === "manage-types" && actionOf(params ?? {}) === "merge" && params?.kind !== undefined && !["tag", "type", "relationship"].includes(String(params.kind))) {
+        throw Object.assign(
+          new Error(`${tool.name} {action: "merge"}: \`kind\` is "tag", "type" or "relationship", not ${JSON.stringify(params.kind)}. Accepted parameters for action "merge": ${acceptedFor(params).join(", ")}.`),
+          { error_type: "unknown_parameter", field: "kind", hint: 'kind: "relationship" merges link relationships; leave it out for types and tags' },
+        );
       }
       const nested = nestedParamProblem(tool.name, params ?? {});
       if (nested) throw Object.assign(new Error(nested.message), nested);

@@ -32,10 +32,16 @@ import { tmpdir } from "os";
 import { writeVaultConfig } from "./config.ts";
 import { getVaultStore, clearVaultStoreCache } from "./vault-store.ts";
 import { generateScopedMcpTools } from "./mcp-tools.ts";
-import { handleTags } from "./routes.ts";
+import { handleTags, TYPES_SPACE_REQUESTS } from "./routes.ts";
 import type { AuthResult } from "./auth.ts";
 import { TagFieldConflictError } from "../core/src/tag-schemas.ts";
 import { IndexedFieldError } from "../core/src/indexed-fields.ts";
+
+// Schema 34 (T-643): mark a request as one built for `/api/types…`, as records-rest.ts does.
+function typesSpace(req: Request): Request {
+  TYPES_SPACE_REQUESTS.add(req);
+  return req;
+}
 
 let tmpHome: string;
 let prevHome: string | undefined;
@@ -115,7 +121,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(err.violations[0]!.other_tag).toBeUndefined();
     const serialized = serializeError(err);
     expect(serialized).not.toContain("project-manhattan");
-    expect(serialized).not.toContain('declares "string"');
+    expect(serialized).not.toContain('declares it "string"');
 
     // Nothing persisted.
     const mine = await store.getTagRecord("mine");
@@ -143,7 +149,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(err.violations).toHaveLength(1);
     expect(err.violations[0]!.other_tag).toBe("mine-too");
     expect(err.violations[0]!.message).toContain("mine-too");
-    expect(err.violations[0]!.message).toContain('declares "string"');
+    expect(err.violations[0]!.message).toContain('declares it "string"');
   });
 
   test("REST: scoped caller + out-of-scope NON-indexed type conflict → 422 with generalized violation, out-of-scope tag name nowhere in the body", async () => {
@@ -154,11 +160,11 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     });
     await store.upsertTagRecord("mine", { description: "in scope" });
 
-    const req = new Request("http://localhost/api/tags/mine", {
+    const req = new Request("http://localhost/api/types/mine", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer" } } }),
     });
-    const res = await handleTags(req, store, "/mine", {
+    const res = await handleTags(typesSpace(req), store, "/mine", {
       allowed: new Set(["mine"]),
       raw: ["mine"],
     });
@@ -174,7 +180,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
 
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain("project-manhattan");
-    expect(serialized).not.toContain('declares "string"');
+    expect(serialized).not.toContain('declares it "string"');
 
     const mine = await store.getTagRecord("mine");
     expect(mine?.fields ?? null).toBeFalsy();
@@ -188,11 +194,11 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     });
     await store.upsertTagRecord("mine", { description: "in scope" });
 
-    const req = new Request("http://localhost/api/tags/mine", {
+    const req = new Request("http://localhost/api/types/mine", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer" } } }),
     });
-    const res = await handleTags(req, store, "/mine", {
+    const res = await handleTags(typesSpace(req), store, "/mine", {
       allowed: new Set(["mine", "mine-too"]),
       raw: ["mine", "mine-too"],
     });
@@ -202,7 +208,7 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(body.violations).toHaveLength(1);
     expect(body.violations[0].other_tag).toBe("mine-too");
     expect(body.violations[0].message).toContain("mine-too");
-    expect(body.violations[0].message).toContain('declares "string"');
+    expect(body.violations[0].message).toContain('declares it "string"');
   });
 
   test("unscoped callers keep full detail everywhere (MCP + REST controls)", async () => {
@@ -226,11 +232,11 @@ describe("tag_field_conflict × tag scope — out-of-scope declarers scrubbed (v
     expect(err.violations[0]!.message).toContain("project-manhattan");
 
     // REST — unscoped ctx (allowed === null): scrub is a no-op.
-    const req = new Request("http://localhost/api/tags/mine", {
+    const req = new Request("http://localhost/api/types/mine", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer" } } }),
     });
-    const res = await handleTags(req, store, "/mine");
+    const res = await handleTags(typesSpace(req), store, "/mine");
     expect(res.status).toBe(422);
     const body: any = await res.json();
     expect(body.violations[0].other_tag).toBe("project-manhattan");
@@ -247,11 +253,11 @@ describe("invalid_indexed_field × tag scope — the 400 door is scrubbed too (w
     });
     await store.upsertTagRecord("mine", { description: "in scope" });
 
-    const req = new Request("http://localhost/api/tags/mine", {
+    const req = new Request("http://localhost/api/types/mine", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer", indexed: true } } }),
     });
-    const res = await handleTags(req, store, "/mine", {
+    const res = await handleTags(typesSpace(req), store, "/mine", {
       allowed: new Set(["mine"]),
       raw: ["mine"],
     });
@@ -306,11 +312,11 @@ describe("invalid_indexed_field × tag scope — the 400 door is scrubbed too (w
     await store.upsertTagRecord("mine", { description: "in scope" });
 
     // REST
-    const req = new Request("http://localhost/api/tags/mine", {
+    const req = new Request("http://localhost/api/types/mine", {
       method: "PUT",
       body: JSON.stringify({ fields: { x: { type: "integer", indexed: true } } }),
     });
-    const res = await handleTags(req, store, "/mine", {
+    const res = await handleTags(typesSpace(req), store, "/mine", {
       allowed: new Set(["mine", "mine-too"]),
       raw: ["mine", "mine-too"],
     });
@@ -342,7 +348,7 @@ describe("invalid_indexed_field × tag scope — the 400 door is scrubbed too (w
 
     // REST
     const res = await handleTags(
-      new Request("http://localhost/api/tags/mine", {
+      typesSpace(new Request("http://localhost/api/types/mine", {
         method: "PUT",
         body: JSON.stringify({
           fields: {
@@ -350,7 +356,7 @@ describe("invalid_indexed_field × tag scope — the 400 door is scrubbed too (w
             bad_default: { type: "string", enum: ["a", "b"], default: "zzz" },
           },
         }),
-      }),
+      })),
       getVaultStore("journal"),
       "/mine",
       { allowed: new Set(["mine"]), raw: ["mine"] },

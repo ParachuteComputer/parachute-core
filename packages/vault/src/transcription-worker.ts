@@ -21,8 +21,9 @@
  * ## What the worker does per pending attachment
  *
  * 1. Read the audio file from the vault's assets dir.
- * 2. POST it as multipart/form-data to `SCRIBE_URL/v1/audio/transcriptions`
- *    (Whisper API shape). Response is `{ text: string }`.
+ * 2. Hand the audio + optional vault context to the configured
+ *    `TranscriptionProvider` (`local` whisper.cpp or `http` OpenAI-compatible
+ *    endpoint).
  * 3. On success:
  *    - If `note.metadata.transcribe_stub === true`, replace the
  *      `_Transcript pending._` placeholder (or a prior `_Transcription
@@ -51,20 +52,41 @@
  * again, which scribe and the metadata writes handle idempotently.
  */
 
-import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/providers/transcribe-cpp.ts";
-import { join, normalize } from "path";
-import { existsSync, readFileSync, unlinkSync } from "fs";
+import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
+import { existsSync } from "fs";
 import type { Store, Attachment, Note } from "../core/src/types.ts";
+import type { SkillAuthority } from "../core/src/skills.ts";
 import type { HookRegistry } from "../core/src/hooks.ts";
 import { fetchContextEntries, type ContextPayload } from "./context.ts";
 import type { TriggerIncludeContext } from "./config.ts";
-import { upsertTranscriptNote } from "./transcript-note.ts";
+import { transcriptPathFor, upsertTranscriptNote } from "./transcript-note.ts";
+import { confineAssetPath, releaseAssetIfUnheld, removeAssetFile } from "./asset-paths.ts";
+import type { Database } from "bun:sqlite";
 import {
   TranscriptionError,
+  type DiarizeHint,
   type TranscriptionProvider,
+  type TranscriptSegment,
 } from "../core/src/transcription/provider.ts";
-import { ScribeHttpProvider } from "./transcription/providers/scribe-http.ts";
+import {
+  cleanupTranscript,
+  type TranscriptCleanupConfig,
+} from "../core/src/transcription/cleanup.ts";
+import {
+  collectSpeakers,
+  formatSpeakerTurns,
+  type TranscriptSegmentsPointer,
+} from "../core/src/transcription/segments.ts";
+import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
+import { engineSupportsDiarize, normalizeTranscriptionEngine } from "./transcription/select.ts";
 import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import {
+  emitAttachmentTranscribedEvent,
+  markersFor,
+  partialBlock,
+  removeSegmentsAttachment,
+  upsertSegmentsAttachment,
+} from "./transcript-segments.ts";
 
 /**
  * The in-body transcription markers.
@@ -80,31 +102,14 @@ import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
  *
  * Owning the failure marker here (it used to be written by Lens's now-removed
  * scribe client) means a failed upload stops reading "Transcript pending"
- * forever regardless of which client uploaded the audio.
+ * forever regardless of which client uploaded the audio. The markers are
+ * defined once, in transcript-segments.ts (`markersFor`), for this worker and
+ * the external write-back alike.
  */
-const BARE_PENDING = "_Transcript pending._";
-const BARE_UNAVAILABLE = "_Transcription unavailable._";
 
 /** Escape a literal string for safe embedding in a `RegExp`. */
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * The pending + terminal-failure markers for an attachment, honoring
- * `segment_index` (voice W2 — segmented recordings). `undefined` yields the
- * bare markers (fully backward compatible — un-segmented flows are byte-
- * unchanged). An integer ≥ 0 yields this part's markers, with the human-
- * facing part number N = segment_index + 1 (1-based, decimal):
- *   `_Transcript pending (part N)._` / `_Transcription unavailable (part N)._`
- */
-function markersFor(segmentIndex: number | undefined): { pending: string; unavailable: string } {
-  if (segmentIndex === undefined) return { pending: BARE_PENDING, unavailable: BARE_UNAVAILABLE };
-  const n = segmentIndex + 1;
-  return {
-    pending: `_Transcript pending (part ${n})._`,
-    unavailable: `_Transcription unavailable (part ${n})._`,
-  };
 }
 
 /**
@@ -132,7 +137,6 @@ function segmentIndexOf(meta: { segment_index?: unknown }): number | undefined {
  */
 const DEFAULT_POLL_MS = 30_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
-const DEFAULT_TIMEOUT_MS = 120_000;
 
 export type AudioRetention = "keep" | "until_transcribed" | "never";
 
@@ -142,17 +146,18 @@ export interface TranscriptionWorkerOpts {
   /** Get a store for a vault name. */
   getStore: (name: string) => Store;
   /**
-   * Scribe base URL (no trailing slash). Only used to build the default
-   * `scribe-http` provider when no `provider` is injected — a `transcribe-cpp`
-   * (or any injected) provider needs no scribe URL, so this is optional.
+   * HTTP transcription base URL (no trailing slash). Only used to build the
+   * default `http` provider when no `provider` is injected.
    */
   scribeUrl?: string;
-  /** Optional bearer token for scribe. */
+  /** Optional bearer token for the HTTP transcription server. */
   scribeToken?: string;
   /** Resolve the assets root for a vault name. */
   resolveAssetsDir: (vault: string) => string;
   /** Per-vault audio retention. Default "keep". */
   getAudioRetention?: (vault: string) => AudioRetention;
+  /** Per-vault default diarization setting (`true | false | "auto"`). Default `false`. */
+  getTranscriptionDiarize?: (vault: string) => DiarizeHint | undefined;
   /**
    * Per-vault context predicates for enriching the scribe POST. When present,
    * the worker runs each predicate against the vault store and attaches the
@@ -166,14 +171,26 @@ export interface TranscriptionWorkerOpts {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   /**
-   * Transcription provider (scribe-fold Phase 1). When omitted, a behavior-
-   * preserving `scribe-http` provider is built from `scribeUrl` / `scribeToken`
-   * / `timeoutMs` / `fetchImpl` — reproducing exactly the former `callScribe`.
-   * Phase 2+ (local-ASR backends, the cloud Workers-AI provider) inject one
-   * here; the worker's queue/backoff/retry/transcript-note/retention logic is
-   * unchanged regardless.
+   * Transcription provider. When omitted, an `http` provider is built from
+   * scribeUrl/scribeToken/timeoutMs/fetchImpl.
    */
   provider?: TranscriptionProvider;
+  /**
+   * Optional OpenAI-compatible post-transcription cleanup pass (default OFF).
+   * When `cleanup.url` is configured, cleaned text is verified by the
+   * faithfulness guard and written to the note body while raw words always
+   * remain in attachment `metadata.transcript`.
+   */
+  cleanup?: TranscriptCleanupConfig;
+  /**
+   * When true and the provider implements `startBootProbe()`, run the one-time
+   * startup silent-WAV probe immediately inside this worker's cancellation
+   * scope (so `stop()` cleanly kills an in-flight probe). Default false so
+   * unit tests with mock providers never spawn unexpectedly.
+   */
+  runBootProbe?: boolean;
+  /** Invoked once the startup boot probe settles (when `runBootProbe` is true). */
+  onBootProbeSettled?: (result: { ok: boolean; code?: string; reason?: string; fixCommand?: string; unproven?: string }) => void;
   logger?: { info?: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
 
@@ -201,8 +218,23 @@ interface PendingMeta {
   transcribe_backoff_until?: string;
   transcribe_requested_at?: string;
   transcribe_error?: string;
+  transcribe_error_code?: string;
+  transcribe_progress?: { done: number; of: number };
+  transcribe_partial?: boolean;
+  /** Seconds of audio a partial run's words cover (T-701 C5); a retry's partial replaces them unless it covers less. */
+  transcribe_partial_seconds?: number;
+  /** The words a partial run wrote into an in-body memo's body, before its "incomplete" note (R3-P2-05). */
+  transcribe_partial_body?: string;
   transcript?: string;
+  transcribe_cleaned?: boolean;
+  transcribe_audio_seconds?: number | null;
+  transcribe_duration_ms?: number;
+  transcribe_engine?: string;
+  transcribe_model?: string | null;
   transcribe_done_at?: string;
+  transcribe_diarize?: string;
+  transcribe_language?: string;
+  transcript_segments?: TranscriptSegmentsPointer;
   /**
    * Marker stamped by the attachment-write code path (vault#353) when the
    * audio attachment was queued via the auto-transcribe pipeline (mime-type
@@ -234,30 +266,30 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   const fetchImpl = opts.fetchImpl ?? fetch;
   // Precedence: opts.pollIntervalMs > TRANSCRIPTION_SWEEP_MS env > DEFAULT_POLL_MS.
   // Reading env here (not at module scope) means `~/.parachute/vault/.env`
-  // values loaded by server.ts still apply, matching how SCRIBE_URL works.
+  // values loaded by start-vault.ts still apply.
   const envPoll = Number(process.env.TRANSCRIPTION_SWEEP_MS);
   const defaultPollMs = Number.isFinite(envPoll) && envPoll > 0 ? envPoll : DEFAULT_POLL_MS;
   const pollMs = opts.pollIntervalMs ?? defaultPollMs;
   const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const retentionFor = opts.getAudioRetention ?? (() => "keep" as const);
 
-  // Resolve the transcription provider (scribe-fold Phase 1). Default: the
-  // behavior-preserving `scribe-http` provider built from the same
-  // scribeUrl/token/timeout/fetch the worker was already constructed with —
-  // so existing installs transcribe byte-identically. Callers may inject a
-  // different provider without touching any of the queue/retry logic below.
-  const provider: TranscriptionProvider = opts.provider ?? new ScribeHttpProvider({
+  // Resolve the transcription provider. When omitted, build the `http`
+  // provider from the supplied URL/token/fetch (scaled timeout unless
+  // opts.timeoutMs is explicitly set).
+  const provider: TranscriptionProvider = opts.provider ?? new HttpTranscriptionProvider({
     url: opts.scribeUrl,
     token: opts.scribeToken,
-    timeoutMs,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     fetchImpl,
   });
 
   let stopped = false;
-  /** This worker's provider calls: cancelled by stop() (see transcribe-cpp.ts). */
+  /** This worker's cleanup requests: aborted by stop(), so a slow cleanup endpoint never holds shutdown. */
+  const cleanupAbort = new AbortController();
+  /** This worker's provider calls: cancelled by stop() (see transcription/spawn.ts). */
   const scope: TranscriptionScope = { cancelled: false };
   let inflight: Promise<void> = Promise.resolve();
+  let bootProbeInflight: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   /**
@@ -318,6 +350,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           ...update,
           skipUpdatedAt: true,
           if_updated_at: note.updatedAt,
+          skillAuthority: "caller-may-not",
         });
         return;
       } catch (err: any) {
@@ -338,6 +371,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           ...reUpdate,
           skipUpdatedAt: true,
           if_updated_at: fresh.updatedAt,
+          skillAuthority: "caller-may-not",
         });
         return;
       } catch (err: any) {
@@ -361,6 +395,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       await store.updateNote(latest.id, {
         ...finalUpdate,
         skipUpdatedAt: true,
+        skillAuthority: "caller-may-not",
       });
     } catch (err) {
       logger.error(`[transcribe] ${op}: failed to apply to note ${noteId}:`, err);
@@ -411,7 +446,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     // attachment carries a `segment_index` (voice W2). String-search replace
     // targets the FIRST occurrence (a canonical body holds exactly one), and
     // the includes-guard below keeps a repeated terminal failure from stacking.
-    const { pending, unavailable } = markersFor(segmentIndex);
+    const { pending, unavailable, incomplete } = markersFor(segmentIndex);
     // OC-guarded (vault#435): the read-transform-write below is re-run against
     // fresh content on a conflict so a concurrent user edit isn't clobbered.
     // The transform is pure w.r.t. the note it's handed; the stub-set and
@@ -429,9 +464,10 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           // Function replacer so the search string is treated literally and the
           // (fixed) failure marker is inserted verbatim.
           body = note.content.replace(pending, () => unavailable);
-        } else if (note.content.includes(unavailable)) {
-          // Marker already present — nothing to do. Clear the stub and
-          // return without rewriting the body so we don't stack markers.
+        } else if (note.content.includes(unavailable) || note.content.includes(incomplete)) {
+          // Marker already present (or a partial run's kept words, which say
+          // they're incomplete) — nothing to do. Clear the stub and return
+          // without rewriting the body so we don't stack markers.
           body = note.content;
         } else {
           body = note.content.length > 0
@@ -455,6 +491,50 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
   }
 
   /**
+   * A partial run on an in-body memo (R3-P2-05): put the words so far in the body, followed by the note that they
+   * stop short, in place of the marker (or of the block an earlier partial run wrote, `prior`). A retry's success
+   * replaces the whole block with the full text, so nothing is duplicated. Same stub rules as the failure marker.
+   */
+  async function applyPartialBody(
+    store: Store,
+    noteId: string,
+    segmentIndex: number | undefined,
+    words: string,
+    prior: string | undefined,
+  ): Promise<void> {
+    const { pending, unavailable, incomplete } = markersFor(segmentIndex);
+    const block = partialBlock(words, incomplete);
+    const priorBlock = prior !== undefined ? partialBlock(prior, incomplete) : undefined;
+    await applyNoteTransformWithOC(
+      store,
+      noteId,
+      "apply-partial-transcript",
+      (note) => {
+        const noteMeta = (note.metadata as Record<string, unknown> | undefined) ?? {};
+        if (noteMeta.transcribe_stub !== true) return null;
+        let body: string;
+        if (note.content.includes(block)) body = note.content;
+        else if (priorBlock !== undefined && note.content.includes(priorBlock)) body = note.content.replace(priorBlock, () => block);
+        else if (note.content.includes(pending)) body = note.content.replace(pending, () => block);
+        else if (note.content.includes(unavailable)) body = note.content.replace(unavailable, () => block);
+        // Kept words the user has since edited: leave them be.
+        else if (note.content.includes(incomplete)) body = note.content;
+        else body = note.content.length > 0 ? `${note.content}\n\n${block}` : block;
+        if (segmentIndex !== undefined) return { content: body };
+        const { transcribe_stub: _drop, ...restMeta } = noteMeta;
+        return { content: body, metadata: restMeta };
+      },
+      (note) => ((note.metadata as Record<string, unknown> | undefined)?.transcribe_stub === true),
+    );
+  }
+
+  /** The body of the attachment's transcript note, when there is one. */
+  async function savedTranscriptBody(store: Store, attachment: Attachment): Promise<string | undefined> {
+    const note = await store.getNoteByPath(transcriptPathFor(attachment.path));
+    return note?.content;
+  }
+
+  /**
    * On a terminal failure for an attachment with `transcribe_origin: "auto"`,
    * write (or update) a `<attachment-path>.transcript.md` note with
    * `transcript_status: failed` so the user has a queryable record of the
@@ -468,13 +548,17 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     errMsg: string,
     errorCode: string | undefined,
     durationMs: number | undefined,
+    keepBody = false,
   ): Promise<void> {
     try {
+      // After a partial run the note already holds the words so far (cleaned, perhaps edited): keep its body.
+      const kept = keepBody ? await savedTranscriptBody(store, attachment) : undefined;
       await upsertTranscriptNote(store, {
         attachmentPath: attachment.path,
         attachmentId: attachment.id,
         attachmentNoteId: attachment.noteId,
         status: "failed",
+        ...(kept !== undefined ? { text: kept } : {}),
         error: errorCode ? `${errorCode}: ${errMsg}` : errMsg,
         durationMs,
       });
@@ -496,10 +580,45 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     if (meta.transcribe_status !== "pending") return;
 
     const attempts = (meta.transcribe_attempts as number | undefined) ?? 0;
+    // T-701 C5: an earlier run saved partial words. Until a run succeeds, no failure (and no partial that got less
+    // far) replaces them.
+    const hasSavedPartial = meta.transcribe_partial === true && typeof meta.transcript === "string";
     // Whether to materialize a transcript note (vault#353 auto-transcribe path)
     // vs. the legacy stub-patching path (Lens flow). Auto-write notes also
     // surface failures so the user can retry from the transcript note.
     const isAutoOrigin = meta.transcribe_origin === "auto";
+    // T-641: the uploader's skill standing, stamped on the attachment by the door at upload (never from the caller's
+    // body). It governs this attachment's own status writes; note body writes above always pass "caller-may-not", so a
+    // recording never writes into a skill's instructions.
+    const attSkillAuthority = meta.transcribe_skill_authority === "caller-may" ? "caller-may" as const : "caller-may-not" as const;
+    // A recording on a skill from someone without skill standing (attached before T-641, or before the record became
+    // a skill) is not transcribed: mark it failed so it leaves the pending queue (the sweep reads the oldest 50) and
+    // the provider is never called for it. This one status write is the server recording its own refusal, so it goes
+    // below the door; an admin's retry re-arms it with the admin's standing.
+    if (attSkillAuthority === "caller-may-not") {
+      const owner = await store.getNote(fresh.noteId);
+      if (owner && isSkillTags(owner.tags, skillTypeNames(store.db))) {
+        const why = "this recording is on a skill; only an admin key may transcribe it (retry with an admin key)";
+        const skillFailMeta: PendingMeta = {
+          ...meta,
+          transcribe_status: "failed",
+          transcribe_error: why,
+          transcribe_error_code: "skill_needs_admin",
+        };
+        await store.setAttachmentMetadata(attachment.id, skillFailMeta, { skillAuthority: "owner-below-door" });
+        // As every auto failure: a failed transcript note, which is where a retry starts from (and keeps it auto).
+        if (isAutoOrigin) await writeFailureTranscriptNote(store, attachment, why, "skill_needs_admin", undefined, hasSavedPartial);
+        await emitAttachmentTranscribedEvent({
+          store,
+          vault,
+          attachment: fresh,
+          meta: skillFailMeta,
+          status: "failed",
+          note: owner,
+        });
+        return;
+      }
+    }
     // Voice W2: when this attachment is one segment of a longer recording
     // (client-set `segment_index`), the legacy in-body path targets this
     // part's markers instead of the bare ones. Undefined for un-segmented
@@ -515,21 +634,65 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
     }
 
     const assetsRoot = opts.resolveAssetsDir(vault);
-    const filePath = normalize(join(assetsRoot, attachment.path));
-    if (!filePath.startsWith(normalize(assetsRoot)) || !existsSync(filePath)) {
+    const filePath = confineAssetPath(assetsRoot, attachment.path);
+    if (!filePath || !existsSync(filePath)) {
       // Audio gone — nothing to transcribe. Mark failed so we don't loop.
-      await store.setAttachmentMetadata(attachment.id, {
+      const missingMeta: PendingMeta = {
         ...meta,
         transcribe_status: "failed",
         transcribe_error: "audio file not found",
-      });
+        transcribe_error_code: "audio_missing",
+      };
+      await store.setAttachmentMetadata(attachment.id, missingMeta, { skillAuthority: attSkillAuthority });
       if (isAutoOrigin) {
-        await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined);
+        await writeFailureTranscriptNote(store, attachment, "audio file not found", undefined, undefined, hasSavedPartial);
       } else {
         await applyFailureMarker(store, attachment.noteId, segmentIndex);
       }
+      await emitAttachmentTranscribedEvent({
+        store,
+        vault,
+        attachment: fresh,
+        meta: missingMeta,
+        status: "failed",
+      });
       return;
     }
+
+    // Resolve effective diarization intent (T-701 C6 §4.1):
+    //   - Attachment explicit `"off"` → never diarize.
+    //   - Attachment explicit `"wanted"` → want diarization (pass `diarize: true`
+    //     when engine supports it; keep `"wanted"` when it cannot).
+    //   - Otherwise consult vault setting `transcription.diarize` (default `false`):
+    //     - `true` → want diarization (`diarize: true` or `"wanted"`).
+    //     - `"auto"` → diarize iff engine supports it (never `"wanted"`).
+    //     - `false` / unset → do not diarize.
+    const providerCanDiarize =
+      typeof provider.supportsDiarize === "boolean"
+        ? provider.supportsDiarize
+        : engineSupportsDiarize(provider.name);
+    const vaultDiarize = opts.getTranscriptionDiarize?.(vault);
+    let wantDiarize = false;
+    let diarizeExplicitlyWanted = false;
+    if (meta.transcribe_diarize === "off") {
+      wantDiarize = false;
+    } else if (meta.transcribe_diarize === "wanted") {
+      wantDiarize = true;
+      diarizeExplicitlyWanted = true;
+    } else if (meta.transcribe_diarize === "auto") {
+      // The upload asked for "auto" itself: diarize iff the engine can, whatever the vault says.
+      wantDiarize = providerCanDiarize;
+    } else if (vaultDiarize === true) {
+      wantDiarize = true;
+      diarizeExplicitlyWanted = true;
+    } else if (meta.transcribe_diarize === "done" && vaultDiarize !== false) {
+      // A retry of a row that got speakers asks a capable engine again, but is not an
+      // explicit request: an incapable engine does not mark it "wanted".
+      wantDiarize = providerCanDiarize;
+    } else if (vaultDiarize === "auto") {
+      wantDiarize = providerCanDiarize;
+    }
+    const passDiarizeToProvider = wantDiarize && providerCanDiarize;
 
     // Fetch context predicates for this vault. Errors are logged inside
     // fetchContextEntries — we always have a payload (possibly empty) to
@@ -540,31 +703,93 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       context = await fetchContextEntries(store, predicates, logger);
     }
 
-    let scribeResult: { text: string; durationMs: number };
+    let scribeResult: {
+      text: string;
+      durationMs: number;
+      audioSeconds: number | null;
+      model: string | null;
+      language?: string;
+      segments?: TranscriptSegment[];
+      speakers?: string[];
+      partial?: boolean;
+      partialError?: string;
+      partialErrorCode?: string;
+      partialSeconds?: number;
+    };
     try {
-      // Read the audio + call the provider inside this try so a read failure
-      // (a race deleting the file between existsSync and read) is handled the
-      // same way as a transcription failure — as a retriable error — exactly
-      // as the former `callScribe` (which read the file internally) did. The
-      // worker owns the wall-clock timing (`durationMs`); the provider owns
-      // only the audio→text step.
-      const audio = readFileSync(filePath);
+      // Pass the stored audio file path directly to the provider (T-701 C5) so
+      // multi-hour recordings are never buffered twice in RAM (ffmpeg reads
+      // from disk; HTTP streams via `Bun.file`). Any race deleting the file
+      // between existsSync and provider open is handled as a retriable error.
+      // The worker owns wall-clock timing (`durationMs`) and metadata updates.
       const startedAt = Date.now();
+      // Uploads record the length as `duration_ms` (routes.ts attachment metadata); it scales the http timeout.
+      const durationMs = meta.duration_ms;
+      const audioDurationSec =
+        typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+          ? durationMs / 1000
+          : undefined;
       const result = await runInTranscriptionScope(scope, () =>
         provider.transcribe({
-          audio,
+          audioPath: filePath,
           filename: attachment.path.split("/").pop() ?? "audio",
           mimeType: attachment.mimeType,
           context,
+          ...(passDiarizeToProvider ? { diarize: true } : {}),
+          ...(audioDurationSec !== undefined ? { audioDurationSec } : {}),
+          onProgress: async (progress) => {
+            if (stopped) return;
+            try {
+              const latest = await store.getAttachment(attachment.id);
+              const latestMeta: PendingMeta = {
+                ...((latest?.metadata as PendingMeta | undefined) ?? meta),
+              };
+              if (latestMeta.transcribe_status !== "pending") return;
+              latestMeta.transcribe_progress = { done: progress.done, of: progress.of };
+              await store.setAttachmentMetadata(attachment.id, latestMeta, {
+                skillAuthority: attSkillAuthority,
+              });
+            } catch (err) {
+              logger.error(
+                `[transcribe] failed to persist progress for attachment ${attachment.id}:`,
+                err,
+              );
+            }
+          },
         }),
       );
-      scribeResult = { text: result.text, durationMs: Date.now() - startedAt };
+      const rawAudioSeconds = result.audioSeconds ?? result.duration;
+      const audioSeconds =
+        typeof rawAudioSeconds === "number" && Number.isFinite(rawAudioSeconds) && rawAudioSeconds >= 0
+          ? rawAudioSeconds
+          : null;
+      const reportedModel = result.model?.trim() || provider.model?.trim() || null;
+      scribeResult = {
+        text: result.text,
+        durationMs: Date.now() - startedAt,
+        audioSeconds,
+        model: reportedModel,
+        ...(result.language ? { language: result.language } : {}),
+        ...(result.segments && result.segments.length > 0 ? { segments: result.segments } : {}),
+        ...(result.speakers && result.speakers.length > 0 ? { speakers: result.speakers } : {}),
+        ...(result.partial
+          ? {
+              partial: true,
+              partialError: result.partialError,
+              partialErrorCode: result.partialErrorCode,
+              partialSeconds: result.partialSeconds,
+            }
+          : {}),
+      };
     } catch (err) {
       // Stopped while the provider worked (its subprocess killed by stop()): write nothing, the attachment stays
       // pending for the next start; the store may be closed now.
       if (stopped) return;
       const errMsg = err instanceof Error ? err.message : String(err);
       const apiErr = err instanceof TranscriptionError ? err : null;
+      const errorCode =
+        apiErr?.code ??
+        (apiErr?.httpStatus !== undefined ? `http_${apiErr.httpStatus}` : "transcription_error");
       // A non-retriable provider error (a 4xx the operator must fix — no
       // provider configured, bad auth) is terminal immediately. Re-POSTing the
       // same audio would keep failing; retries don't help. This is the
@@ -579,15 +804,25 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         } else {
           logger.error(`[transcribe] giving up on attachment ${attachment.id} after ${nextAttempts} attempts:`, errMsg);
         }
-        await store.setAttachmentMetadata(attachment.id, {
+        const failedMeta: PendingMeta = {
           ...meta,
           transcribe_status: "failed",
           transcribe_attempts: nextAttempts,
           transcribe_error: errMsg,
-          ...(apiErr?.code ? { transcribe_error_code: apiErr.code } : {}),
-        });
+          transcribe_error_code: errorCode,
+          ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
+        };
+        delete failedMeta.transcribe_progress;
+        await store.setAttachmentMetadata(attachment.id, failedMeta, { skillAuthority: attSkillAuthority });
         if (isAutoOrigin) {
-          await writeFailureTranscriptNote(store, attachment, errMsg, apiErr?.code, undefined);
+          await writeFailureTranscriptNote(
+            store,
+            attachment,
+            errMsg,
+            apiErr?.code,
+            undefined,
+            hasSavedPartial,
+          );
         } else {
           await applyFailureMarker(store, attachment.noteId, segmentIndex);
         }
@@ -595,26 +830,168 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
         // failure. The user opted in to "I don't want the audio kept around
         // regardless of outcome" — honor it.
         if (retentionFor(vault) === "never") {
-          unlinkIfSafe(filePath, assetsRoot, logger);
+          await releaseRetainedAudio(store, attachment, failedMeta, attSkillAuthority, assetsRoot, logger);
         }
+        await emitAttachmentTranscribedEvent({
+          store,
+          vault,
+          attachment: fresh,
+          meta: failedMeta,
+          status: "failed",
+        });
         return;
       }
       // Exponential backoff: 30s, 2m, 8m, ...
       const backoffMs = 30_000 * Math.pow(4, nextAttempts - 1);
       const backoffUntil = new Date(Date.now() + backoffMs).toISOString();
       logger.error(`[transcribe] attachment ${attachment.id} attempt ${nextAttempts} failed; retrying at ${backoffUntil}:`, errMsg);
-      await store.setAttachmentMetadata(attachment.id, {
+      const retryMeta: PendingMeta = {
         ...meta,
         transcribe_status: "pending",
         transcribe_attempts: nextAttempts,
         transcribe_backoff_until: backoffUntil,
         transcribe_error: errMsg,
-      });
+        transcribe_error_code: errorCode,
+      };
+      delete retryMeta.transcribe_progress;
+      await store.setAttachmentMetadata(attachment.id, retryMeta, { skillAuthority: attSkillAuthority });
       return;
     }
 
     if (stopped) return; // as above: no write after stop()
-    const { text: transcript, durationMs } = scribeResult;
+    const {
+      text: rawTranscript,
+      durationMs,
+      audioSeconds,
+      model: modelId,
+      language,
+      segments,
+      speakers: resultSpeakers,
+      partial,
+      partialError,
+      partialErrorCode,
+      partialSeconds,
+    } = scribeResult;
+
+    // An explicit diarize:false keeps the body plain even if the engine labelled speakers.
+    const speakerTurns = meta.transcribe_diarize === "off" ? null : formatSpeakerTurns(segments);
+
+    // Optional post-transcription cleanup pass (T-701 C4, default OFF on a box).
+    // Cleaned text is verified by the deterministic faithfulness guard and
+    // written to the note body; raw words ALWAYS remain in attachment
+    // `metadata.transcript`. Any error or guard rejection falls back to raw.
+    // When speaker turns were formatted from diarized segments, preserve the
+    // turn layout verbatim in the note body (raw words remain on `metadata.transcript`).
+    const cleanupOutcome =
+      !speakerTurns && opts.cleanup?.url
+        ? await cleanupTranscript(rawTranscript, {
+            ...opts.cleanup,
+            fetchImpl: opts.cleanup.fetchImpl ?? fetchImpl,
+            signal: cleanupAbort.signal,
+            logger: { warn: (...args) => logger.error(...args) },
+          })
+        : { text: speakerTurns ?? rawTranscript, raw: rawTranscript, cleaned: false };
+    if (stopped) return;
+    const noteBodyText = cleanupOutcome.text;
+    const transcribeCleaned = cleanupOutcome.cleaned;
+    const transcribeEngine = normalizeTranscriptionEngine(provider.name) ?? provider.name;
+
+    // Partial transcription (T-701 C5): a later window failed all retry attempts
+    // after earlier windows succeeded. End the job cleanly while preserving the
+    // words transcribed so far — never discard an hour of words because the
+    // last window failed. Keeps status "failed" so audio_retention=until_transcribed
+    // retains the audio and the user can retry later.
+    if (partial) {
+      let partialBodyWords: string | undefined;
+      const errMsg = partialError ?? "transcription ended partially after window failure";
+      const errCode = partialErrorCode ?? "partial_transcription";
+      logger.error(`[transcribe] attachment ${attachment.id} ended partially (${errCode}):`, errMsg);
+      // A retry that covers less audio than the run before it keeps the earlier run's words and fields (by seconds
+      // covered, or by length when either run didn't say); only the status and the error are this attempt's. One that
+      // covers as much or more replaces them, as a success would, including the transcript note's body.
+      const savedSeconds = meta.transcribe_partial_seconds;
+      const keepSaved =
+        hasSavedPartial &&
+        (typeof savedSeconds === "number" && typeof partialSeconds === "number"
+          ? savedSeconds > partialSeconds
+          : (meta.transcript as string).length > rawTranscript.length);
+
+      if (isAutoOrigin) {
+        try {
+          await upsertTranscriptNote(store, {
+            attachmentPath: attachment.path,
+            attachmentId: attachment.id,
+            attachmentNoteId: attachment.noteId,
+            status: "failed",
+            text: keepSaved
+              ? ((await savedTranscriptBody(store, attachment)) ?? (meta.transcript as string))
+              : noteBodyText,
+            error: `${errCode}: ${errMsg}`,
+            durationMs: keepSaved ? meta.transcribe_duration_ms : durationMs,
+          });
+        } catch (err) {
+          logger.error(
+            `[transcribe] failed to write partial transcript note for attachment ${attachment.id}:`,
+            err,
+          );
+        }
+      } else {
+        // An in-body memo keeps the words so far in its body, with a note that
+        // they stop short (R3-P2-05). The block written is remembered
+        // (`transcribe_partial_body`) so a retry replaces it whole, never
+        // duplicating it. A shorter retry leaves the earlier block as it is.
+        const priorWords = typeof meta.transcribe_partial_body === "string" ? meta.transcribe_partial_body : undefined;
+        const words = keepSaved ? (priorWords ?? (meta.transcript as string)) : noteBodyText;
+        await applyPartialBody(store, attachment.noteId, segmentIndex, words, priorWords);
+        partialBodyWords = words;
+      }
+
+      const partialMeta: PendingMeta = {
+        ...meta,
+        ...(keepSaved
+          ? {}
+          : {
+              transcribe_duration_ms: durationMs,
+              transcribe_audio_seconds: audioSeconds,
+              transcribe_engine: transcribeEngine,
+              transcribe_model: modelId,
+              transcribe_cleaned: transcribeCleaned,
+              transcript: rawTranscript,
+              ...(partialSeconds !== undefined ? { transcribe_partial_seconds: partialSeconds } : {}),
+            }),
+        transcribe_status: "failed",
+        transcribe_partial: true,
+        transcribe_attempts: attempts + 1,
+        transcribe_error: errMsg,
+        transcribe_error_code: errCode,
+        ...(diarizeExplicitlyWanted ? { transcribe_diarize: "wanted" } : {}),
+      };
+      if (!keepSaved && partialSeconds === undefined) delete partialMeta.transcribe_partial_seconds;
+      if (partialBodyWords !== undefined) partialMeta.transcribe_partial_body = partialBodyWords;
+      if (!keepSaved) {
+        // These words replace the saved ones; an earlier run's timings no longer match them.
+        delete partialMeta.transcript_segments;
+        try {
+          await removeSegmentsAttachment({ store, audioAttachment: fresh, skillAuthority: attSkillAuthority });
+        } catch (err) {
+          logger.error(`[transcribe] failed to remove stale segments attachment for ${attachment.id}:`, err);
+        }
+      }
+      delete partialMeta.transcribe_backoff_until;
+      delete partialMeta.transcribe_progress;
+      await store.setAttachmentMetadata(attachment.id, partialMeta, { skillAuthority: attSkillAuthority });
+      if (retentionFor(vault) === "never") {
+        await releaseRetainedAudio(store, attachment, partialMeta, attSkillAuthority, assetsRoot, logger);
+      }
+      await emitAttachmentTranscribedEvent({
+        store,
+        vault,
+        attachment: fresh,
+        meta: partialMeta,
+        status: "failed",
+      });
+      return;
+    }
 
     // Auto-origin success: materialize the transcript note (vault#353). The
     // note's path is `<attachment-path>.transcript.md`, its frontmatter links
@@ -626,7 +1003,7 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
           attachmentId: attachment.id,
           attachmentNoteId: attachment.noteId,
           status: "complete",
-          text: transcript,
+          text: noteBodyText,
           durationMs,
         });
       } catch (err) {
@@ -649,8 +1026,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       // (a retried success replaces the failure marker where a first-try
       // success replaced the pending one) so byte-for-byte matching today's
       // un-segmented behavior.
-      const { pending, unavailable } = markersFor(segmentIndex);
-      const successTarget = new RegExp(`${escapeRegExp(pending)}|${escapeRegExp(unavailable)}`);
+      const { pending, unavailable, incomplete } = markersFor(segmentIndex);
+      // A partial run's kept words (R3-P2-05) are replaced whole: the block first, then the bare note if the words
+      // were edited since (the note no longer holds once the full text is in).
+      const priorPartial = typeof meta.transcribe_partial_body === "string" ? partialBlock(meta.transcribe_partial_body, incomplete) : null;
+      const successTarget = new RegExp(
+        [...(priorPartial ? [priorPartial] : []), pending, unavailable, incomplete].map(escapeRegExp).join("|"),
+      );
       await applyNoteTransformWithOC(
         store,
         attachment.noteId,
@@ -671,13 +1053,13 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
             // user content, and String.replace treats `$&`, `$\``, `$'`,
             // `$1`-`$9` as special patterns in a string replacement. A
             // transcript containing `$&` would otherwise inject the matched
-            // marker text into the body. `() => transcript` returns the text
+            // marker text into the body. `() => noteBodyText` returns the text
             // verbatim.
-            body = note.content.replace(successTarget, () => transcript);
+            body = note.content.replace(successTarget, () => noteBodyText);
           } else {
             body = note.content.length > 0
-              ? `${note.content}\n\n${transcript}`
-              : transcript;
+              ? `${note.content}\n\n${noteBodyText}`
+              : noteBodyText;
           }
           // Segmented: the stub is SHARED across this note's parts — keep it
           // set so sibling parts still resolve their own slots. Return content
@@ -693,40 +1075,126 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       );
     }
 
-    // Always record the transcript on the attachment, even if the note
-    // already moved on — the transcript is otherwise discarded.
+    // Store timed segments as a derived `<audio path>.transcript.json` attachment
+    // on the same note when the engine produced them (T-701 C6 §4.2).
+    let segmentsPointer: TranscriptSegmentsPointer | undefined;
+    if (segments && segments.length > 0) {
+      const speakers = collectSpeakers(segments, resultSpeakers);
+      try {
+        const res = await upsertSegmentsAttachment({
+          store,
+          vault,
+          assetsRoot,
+          audioAttachment: fresh,
+          filePayload: {
+            version: 1,
+            engine: transcribeEngine,
+            model: modelId,
+            text: rawTranscript,
+            duration: audioSeconds,
+            language: language ?? null,
+            segments,
+            speakers,
+          },
+          skillAuthority: attSkillAuthority,
+        });
+        segmentsPointer = res.pointer;
+      } catch (err) {
+        logger.error(`[transcribe] failed to persist segments attachment for ${attachment.id}:`, err);
+      }
+    }
+
+    // Always record the raw transcript + canonical metadata contract (T-701 C4)
+    // on the attachment, even if the note already moved on.
     const doneMeta: PendingMeta = {
       ...meta,
       transcribe_status: "done",
       transcribe_attempts: attempts + 1,
       transcribe_done_at: new Date().toISOString(),
       transcribe_duration_ms: durationMs,
-      transcript,
+      transcribe_audio_seconds: audioSeconds,
+      transcribe_engine: transcribeEngine,
+      transcribe_model: modelId,
+      transcribe_cleaned: transcribeCleaned,
+      transcript: rawTranscript,
+      ...(language ? { transcribe_language: language } : {}),
+      ...(segmentsPointer ? { transcript_segments: segmentsPointer } : {}),
     };
+    if (!segmentsPointer) {
+      // A run without segments (a retry on another engine, or a failed segments write)
+      // must not keep pointing at an earlier run's timings and speakers.
+      delete doneMeta.transcript_segments;
+      try {
+        await removeSegmentsAttachment({ store, audioAttachment: fresh, skillAuthority: attSkillAuthority });
+      } catch (err) {
+        logger.error(`[transcribe] failed to remove stale segments attachment for ${attachment.id}:`, err);
+      }
+    }
+    if (!language) delete doneMeta.transcribe_language;
+    // "done" only when speakers actually came back; an engine that ignored the
+    // request leaves "wanted" for an enricher (T-701 C6 §4.1).
+    // Speakers nobody asked for (an engine that diarizes by default) keep an explicit "off".
+    const diarizeState = meta.transcribe_diarize === "off"
+      ? "off"
+      : collectSpeakers(segments, resultSpeakers).length > 0
+      ? "done"
+      : diarizeExplicitlyWanted
+        ? "wanted"
+        : meta.transcribe_diarize === "auto"
+          ? "auto"
+          : undefined;
+    if (diarizeState === undefined) delete doneMeta.transcribe_diarize;
+    else doneMeta.transcribe_diarize = diarizeState;
     delete doneMeta.transcribe_backoff_until;
     delete doneMeta.transcribe_error;
     delete doneMeta.transcribe_error_code;
-    await store.setAttachmentMetadata(attachment.id, doneMeta);
+    delete doneMeta.transcribe_progress;
+    delete doneMeta.transcribe_partial;
+    delete doneMeta.transcribe_partial_seconds;
+    delete doneMeta.transcribe_partial_body;
+    await store.setAttachmentMetadata(attachment.id, doneMeta, { skillAuthority: attSkillAuthority });
 
     // Retention: drop the file but keep the row so the transcript stays
     // addressable. "until_transcribed" and "never" both unlink on success.
     const retention = retentionFor(vault);
     if (retention === "until_transcribed" || retention === "never") {
-      unlinkIfSafe(filePath, assetsRoot, logger);
+      await releaseRetainedAudio(store, attachment, doneMeta, attSkillAuthority, assetsRoot, logger);
     }
+
+    await emitAttachmentTranscribedEvent({
+      store,
+      vault,
+      attachment: fresh,
+      meta: doneMeta,
+      status: "done",
+    });
   }
 
-  function unlinkIfSafe(
-    filePath: string,
+  /**
+   * Retention drops the audio but keeps this row, so its transcript stays addressable. The row is marked
+   * `file_released`, so it no longer holds the file; the file goes now unless another row still holds it (T-684 0.2),
+   * and then it goes with that row's delete.
+   */
+  async function releaseRetainedAudio(
+    store: Store,
+    attachment: Attachment,
+    written: Record<string, unknown>,
+    skillAuthority: SkillAuthority,
     assetsRoot: string,
     logger: { error: (...args: unknown[]) => void },
-  ): void {
+  ): Promise<void> {
     try {
-      if (filePath.startsWith(normalize(assetsRoot)) && existsSync(filePath)) {
-        unlinkSync(filePath);
+      await store.setAttachmentMetadata(attachment.id, { ...written, file_released: true }, { skillAuthority });
+      const db = (store as { db?: Database }).db;
+      if (db) {
+        releaseAssetIfUnheld(db, assetsRoot, attachment.path, attachment.id);
+        return;
       }
+      const others = (await store.getAttachmentsByPath(attachment.path))
+        .filter((a) => a.id !== attachment.id && a.metadata?.file_released !== true);
+      if (others.length === 0) removeAssetFile(assetsRoot, attachment.path);
     } catch (err) {
-      logger.error(`[transcribe] retention unlink failed for ${filePath}:`, err);
+      logger.error(`[transcribe] retention unlink failed for ${attachment.path}:`, err);
     }
   }
 
@@ -775,6 +1243,35 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
 
   schedule();
 
+  // Optional one-time startup boot probe (T-701 Slice C1): runs inside `scope`
+  // so `stop()` kills any in-flight probe subprocess cleanly. Uploads arriving
+  // while `starting` queue as `pending` and wait inside `provider.transcribe()`
+  // until the probe settles; once ready, run a tick to catch anything queued
+  // before boot.
+  type BootProbable = {
+    startBootProbe: () => Promise<{ ok: boolean; code?: string; reason?: string; fixCommand?: string; unproven?: string }>;
+  };
+  if (opts.runBootProbe && typeof (provider as unknown as Partial<BootProbable>).startBootProbe === "function") {
+    bootProbeInflight = runInTranscriptionScope(scope, () =>
+      (provider as unknown as BootProbable).startBootProbe(),
+    )
+      .then((res) => {
+        if (stopped) return;
+        opts.onBootProbeSettled?.(res);
+        if (res.ok) {
+          inflight = inflight
+            .then(() => (stopped ? undefined : tick().then(() => {})))
+            .catch((err) => {
+              logger.error("[transcribe] post-probe tick error:", err);
+            });
+        }
+      })
+      .catch((err) => {
+        if (stopped) return;
+        logger.error("[transcribe] boot probe error:", err);
+      });
+  }
+
   async function kick(vault: string, attachment: Attachment): Promise<void> {
     if (stopped) return;
     try {
@@ -790,7 +1287,8 @@ export function startTranscriptionWorker(opts: TranscriptionWorkerOpts): Transcr
       if (timer) { clearTimeout(timer); timer = null; }
       // A local provider's subprocess would otherwise run on until its timeout (600 s), or start after this.
       cancelTranscriptionScope(scope);
-      await inflight;
+      cleanupAbort.abort();
+      await Promise.allSettled([inflight, bootProbeInflight]);
     },
     tick,
     kick,
@@ -840,8 +1338,7 @@ export function registerTranscriptionHook(
 
 /**
  * Re-export the structured provider error so tests + callers can
- * `instanceof`-check for terminal-failure semantics. The scribe HTTP call
- * itself now lives in `src/transcription/providers/scribe-http.ts` behind the
- * `TranscriptionProvider` seam (scribe-fold Phase 1).
+ * `instanceof`-check for terminal-failure semantics. The HTTP engine lives in
+ * `src/transcription/providers/http.ts` behind the `TranscriptionProvider` seam.
  */
 export { TranscriptionError };

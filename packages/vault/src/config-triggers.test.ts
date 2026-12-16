@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, afterEach, afterAll } from "bun:test";
 import { writeFileSync, mkdirSync, rmSync, existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -9,7 +9,9 @@ import { tmpdir } from "os";
 
 const testDir = join(tmpdir(), `vault-trigger-test-${Date.now()}`);
 
-// Must set env before importing config module
+// Must set env before importing config module. Keep the previous value: a later
+// file in the same `bun test` process must not inherit this deleted dir.
+const prevHome = process.env.PARACHUTE_HOME;
 process.env.PARACHUTE_HOME = testDir;
 
 // Dynamic import after env is set
@@ -19,6 +21,11 @@ afterEach(() => {
   if (existsSync(testDir)) {
     rmSync(testDir, { recursive: true, force: true });
   }
+});
+
+afterAll(() => {
+  if (prevHome === undefined) delete process.env.PARACHUTE_HOME;
+  else process.env.PARACHUTE_HOME = prevHome;
 });
 
 describe("trigger config round-trip", () => {

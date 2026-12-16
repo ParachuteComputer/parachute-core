@@ -27,7 +27,8 @@ const sha = (x: string) => createHash("sha256").update(x, "utf8").digest("hex");
 
 /** An applet record as the app installs one (REST: the code's kind is its extension). */
 async function putApplet(id: string, code: string) {
-  const r = await operator().post("/notes", { path: `Applets/${id}`, content: code, extension: "tsx", tags: ["applet"], metadata: { applet: { contract: 2, id, name: `App ${id}`, glyph: "◇", access: [{ vault: "here", allow: [{ path: "Notes/", verbs: ["read"] }] }], screens: [{ id: "home", name: id }] } } });
+  // schema 34 (T-643): a parachute/applet with its manifest flat in its fields, `id` named `slug`
+  const r = await operator().post("/notes", { path: `Applets/${id}`, content: code, extension: "tsx", tags: ["parachute/applet"], metadata: { contract: 2, slug: id, name: `App ${id}`, glyph: "◇", access: [{ vault: "here", allow: [{ path: "Notes/", verbs: ["read"] }] }], screens: [{ id: "home", name: id }] } });
   must(r.status === 201, `setup: applet ${id}: ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
   made.push((r.body as { id: string }).id);
   return r.body as { id: string };
@@ -53,8 +54,10 @@ async function approve(key: { secret: string; pubkey: string }, record: string, 
   const subject = { hub: s.hub, vault: s.vaultName, record, applet };
   const content = { v: 1, subject, n, approved: o.approved ?? true, code: (o.approved ?? true) ? (o.hash ?? `tsx:${sha(code)}`) : "", scope: "contract", at: new Date(n * 1000).toISOString(), expires: new Date(n * 1000 + 365 * 86_400_000).toISOString() };
   const ev = signEvent(key, { kind: 30479, created_at: n, tags: [["d", `${subject.hub}|${subject.vault}|${record}`]], content: JSON.stringify(content) });
-  const r = await operator().post("/notes", { path: `Parachute/Approvals/${new URL(s.hub).host}/${s.vaultName}/${record}-${ev.id.slice(0, 8)}`, content: "", tags: ["parachute-approval"], metadata: { approval: ev } });
-  must(r.status === 201, `setup: approval: ${r.status}`);
+  // schema 34: one parachute/approval per record (its subject `<hub>|<vault>|<record>` is unique), the signed event as
+  // `event`; a newer approval replaces the record's event, as the app's signer does
+  const r = await operator().post("/notes", { path: `Parachute/Approvals/${new URL(s.hub).host}/${s.vaultName}/${record}`, content: "", tags: ["parachute/approval"], metadata: { subject: `${subject.hub}|${subject.vault}|${record}`, event: ev }, if_exists: "update" });
+  must(r.status === 201 || r.status === 200, `setup: approval: ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
   made.push((r.body as { id: string }).id);
 }
 

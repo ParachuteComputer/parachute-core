@@ -18,6 +18,7 @@
  * PR just sets up the storage shape. 30-day expiry is the *initial* TTL.
  */
 import type { Database } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   type JWTPayload,
@@ -27,10 +28,11 @@ import {
   importSPKI,
   jwtVerify,
 } from "jose";
+import { isShellClient } from "./clients.ts";
 import { assertMintedUnderCurrentGrant } from "./grant-generation.ts";
 import { adoptRefreshToken, adoptToken } from "./keys.ts";
 import { attributionPubkey } from "./pubkey-links.ts";
-import { scopedAdminProblem } from "./permissions-claim.ts";
+import { scopedAdminProblem, scopedBuiltinProblem } from "./permissions-claim.ts";
 import { renameVaultScopes, vaultScopeName } from "./scope-explanations.ts";
 import { getActiveSigningKey, getAllPublicKeys } from "./signing-keys.ts";
 import { vaultRenameReservedUntil } from "./vault-rename-guard.ts";
@@ -99,12 +101,26 @@ export interface SignAccessTokenOpts {
   ttlSeconds?: number;
   now?: () => Date;
   /**
+   * Schema 34 (T-643 §6.2): Explicitly set or suppress the top-level `shell: true` claim. When omitted, stamped
+   * automatically iff `clientId` is a pre-registered / same-hub first-party Parachute shell client (`isShellClient`)
+   * and the token carries no `scoped_tags` or `grant` restriction. Caller-supplied `extraClaims.shell` is stripped.
+   */
+  shell?: boolean;
+  /**
+   * T-668: the top-level `person` claim, the account this token signs in as (a vault writes a
+   * `parachute/notification` for it; the hub's push routes take it as the device owner). Stamped as `person: sub`
+   * whenever `sub` is a hub user, unless this is `false`: operator tokens pass `false`, since no person stands behind
+   * them. A `sub` that isn't a user (a service principal, `hub-internal`) never gets one. Caller-supplied
+   * `extraClaims.person` is stripped.
+   */
+  person?: false;
+  /**
    * Extra JWT claims merged into the payload. Used by operator-token to embed
    * `pa_scope_set` (which scope-set the token was minted under) so an
    * auto-rotation can preserve the operator's chosen narrowing across mints.
    * Reserved claims (`scope`, `client_id`, `sub`, `iss`, `iat`, `exp`, `aud`,
-   * `jti`, `vault_scope`) are owned by this function and overwritten if
-   * passed here.
+   * `jti`, `vault_scope`, `member`, `shell`, `person`) are owned by this function and
+   * overwritten if passed here.
    */
   extraClaims?: Record<string, unknown>;
 }
@@ -139,6 +155,16 @@ function memberVaults(db: Database, sub: string, scopes: readonly string[], pinn
   }
 }
 
+/** Whether `sub` is a hub user (the `person` claim's test). A hub.db without `users` has none. */
+function isUser(db: Database, sub: string): boolean {
+  try {
+    return !!db.query("SELECT 1 FROM users WHERE id = ?").get(sub);
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return false;
+    throw err;
+  }
+}
+
 export async function signAccessToken(
   db: Database,
   opts: SignAccessTokenOpts,
@@ -146,24 +172,35 @@ export async function signAccessToken(
   // Scope gap 4: no path signs a tag-scoped admin pass (permissions-claim.ts).
   const scopedAdmin = scopedAdminProblem(opts.scopes, opts.extraClaims?.permissions);
   if (scopedAdmin !== null) throw new Error(scopedAdmin);
+  // Schema 34 (T-643 §2.4): no path signs a scoped pass naming root `parachute` or shell/trust built-in types.
+  const scopedBuiltin = scopedBuiltinProblem(opts.extraClaims?.permissions);
+  if (scopedBuiltin !== null) throw new Error(scopedBuiltin);
   const key = getActiveSigningKey(db);
   const priv = await importPKCS8(key.privateKeyPem, SIGNING_ALGORITHM);
   const jti = opts.jti ?? randomBytes(16).toString("base64url");
   const nowMs = (opts.now?.() ?? new Date()).getTime();
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + (opts.ttlSeconds ?? ACCESS_TOKEN_TTL_SECONDS);
-  const { member: _callers, ...extra } = opts.extraClaims ?? {};
+  const { member: _callers, shell: _callerShell, person: _callerPerson, ...extra } = opts.extraClaims ?? {};
   const memberOf = memberVaults(db, opts.sub, opts.scopes, opts.vaultScope);
   // T-576 (P2-1): a member reads and writes and may not shape the vault; the vault runs its member checks only for
   // callers without admin. So no token is a member and an admin of one vault (the vault refuses one at auth too).
   const adminMember = memberOf.find((n) => opts.scopes.some((s) => s === `vault:${n}:admin` || s === "vault:admin"));
   if (adminMember !== undefined) throw new MemberAdminError(adminMember);
+  const permsObj =
+    extra.permissions && typeof extra.permissions === "object" && !Array.isArray(extra.permissions)
+      ? (extra.permissions as Record<string, unknown>)
+      : undefined;
+  const hasScopeOrGrant = Boolean(permsObj && ("scoped_tags" in permsObj || "grant" in permsObj));
+  const isShell = !hasScopeOrGrant && (opts.shell === true || (opts.shell !== false && isShellClient(db, opts.clientId)));
   const token = await new SignJWT({
     ...extra,
     scope: opts.scopes.join(" "),
     client_id: opts.clientId,
     vault_scope: opts.vaultScope ?? [],
     ...(memberOf.length > 0 ? { member: memberOf } : {}),
+    ...(isShell ? { shell: true } : {}),
+    ...(opts.person !== false && isUser(db, opts.sub) ? { person: opts.sub } : {}),
   })
     .setProtectedHeader({ alg: SIGNING_ALGORITHM, kid: key.kid })
     .setSubject(opts.sub)
@@ -537,6 +574,109 @@ export interface RevokeActor {
   via: RevokedVia;
 }
 
+type TokensRevokedListener = (jtis: readonly string[]) => void | Promise<void>;
+
+const revocationListeners = new WeakMap<Database, Set<TokensRevokedListener>>();
+
+/**
+ * The async pushes a revocation started, scoped to the request that started it (P1-7). `hubFetch` runs each
+ * request inside {@link withRevocationScope}, so only a request that itself revoked something waits for its own
+ * pushes. A process-wide set would make every request (JWKS and the revocation list included) wait on pushes that a
+ * separate-process vault can only answer by calling back into the hub for exactly those routes.
+ */
+const revocationScope = new AsyncLocalStorage<Promise<void>[]>();
+
+/**
+ * Subscribe to token revocations written through `db` (P1-7). Returns an
+ * unsubscribe function. Scoped per `Database` handle via WeakMap so isolated
+ * test databases never cross-talk and closed DBs are GC'd cleanly.
+ */
+export function onTokensRevoked(db: Database, listener: TokensRevokedListener): () => void {
+  let set = revocationListeners.get(db);
+  if (!set) {
+    set = new Set();
+    revocationListeners.set(db, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+  };
+}
+
+/**
+ * Notify all registered listeners on `db` that `jtis` were just revoked.
+ * An async listener's promise joins the current {@link withRevocationScope}
+ * (when there is one), so the revoking request's response waits until
+ * same-box live WebSockets are closed.
+ *
+ * Called inside a transaction (a vault rename, a role change), it waits until the transaction is over (bun:sqlite
+ * transactions are synchronous, so a microtask runs after the commit or rollback) and then notifies only the jtis
+ * the database really holds as revoked: a rolled-back revoke closes no socket.
+ */
+export function emitTokensRevoked(db: Database, jtis: readonly string[]): void {
+  const clean = jtis.filter((j) => typeof j === "string" && j.length > 0);
+  if (clean.length === 0) return;
+  const listeners = revocationListeners.get(db);
+  if (!listeners || listeners.size === 0) return;
+  const scope = revocationScope.getStore();
+  if (!db.inTransaction) {
+    notifyListeners(listeners, clean, scope);
+    return;
+  }
+  queueMicrotask(() => {
+    let committed: string[];
+    try {
+      const isRevoked = db.query<{ one: number }, [string]>(
+        "SELECT 1 AS one FROM tokens WHERE jti = ? AND revoked_at IS NOT NULL",
+      );
+      committed = clean.filter((jti) => isRevoked.get(jti) !== null);
+    } catch {
+      return; // the handle closed meanwhile: the periodic sweep covers it
+    }
+    if (committed.length > 0) notifyListeners(listeners, committed, scope);
+  });
+}
+
+function notifyListeners(
+  listeners: Set<TokensRevokedListener>,
+  jtis: string[],
+  scope: Promise<void>[] | undefined,
+): void {
+  for (const fn of [...listeners]) {
+    try {
+      const result = fn(jtis);
+      if (result && typeof (result as Promise<void>).then === "function") {
+        // Always handle a rejection, even with no request scope to wait on it.
+        const settled = (result as Promise<void>).catch(() => {});
+        scope?.push(settled);
+      }
+    } catch {
+      // Best-effort hook: never fail a revocation because a listener threw.
+    }
+  }
+}
+
+/**
+ * Run `fn` (one request), then wait for the revocation pushes it started, if any. A request that revoked nothing
+ * never waits.
+ */
+export async function withRevocationScope<T>(fn: () => Promise<T>): Promise<T> {
+  const pending: Promise<void>[] = [];
+  const result = await revocationScope.run(pending, fn);
+  if (pending.length > 0) await Promise.all(pending);
+  return result;
+}
+
+/** Mark one row revoked without notifying listeners; the caller emits (bulk sweeps emit once). */
+function markTokenRevoked(db: Database, jti: string, now: Date, actor?: RevokeActor): boolean {
+  const res = db
+    .prepare(
+      "UPDATE tokens SET revoked_at = ?, revoked_by = ?, revoked_via = ? WHERE jti = ? AND revoked_at IS NULL",
+    )
+    .run(now.toISOString(), actor?.by ?? null, actor?.via ?? null, jti);
+  return Number(res.changes) > 0;
+}
+
 /**
  * Mark a `tokens` row revoked by jti. Idempotent: a row already revoked
  * keeps its existing `revoked_at`. Returns true when a row was updated
@@ -553,12 +693,9 @@ export function revokeTokenByJti(
   now: Date,
   actor?: RevokeActor,
 ): boolean {
-  const res = db
-    .prepare(
-      "UPDATE tokens SET revoked_at = ?, revoked_by = ?, revoked_via = ? WHERE jti = ? AND revoked_at IS NULL",
-    )
-    .run(now.toISOString(), actor?.by ?? null, actor?.via ?? null, jti);
-  return Number(res.changes) > 0;
+  const changed = markTokenRevoked(db, jti, now, actor);
+  if (changed) emitTokensRevoked(db, [jti]);
+  return changed;
 }
 
 /** JWTs are immutable. Preserve refresh hashes/families; only future refreshes
@@ -583,8 +720,9 @@ export function renameTokensForVault(
     if (row.refresh_token_hash !== null) {
       db.prepare("UPDATE tokens SET scopes = ? WHERE jti = ?").run(scopes, row.jti);
       result.rescoped++;
-    } else if (revokeTokenByJti(db, row.jti, now)) result.revoked.push(row.jti);
+    } else if (markTokenRevoked(db, row.jti, now)) result.revoked.push(row.jti);
   }
+  emitTokensRevoked(db, result.revoked);
   return result;
 }
 
@@ -612,9 +750,12 @@ export function revokeTokensNamingVault(db: Database, vaultName: string, now: Da
   for (const row of rows) {
     const scopes = row.scopes.split(" ").filter((s) => s.length > 0);
     if (scopes.some((s) => vaultScopeName(s) === vaultName)) {
-      if (revokeTokenByJti(db, row.jti, now)) revoked++;
+      if (markTokenRevoked(db, row.jti, now)) revoked++;
     }
   }
+  // No same-box push here (P1-7): the vault being deleted closes its own live sockets 1001, as a restart did
+  // (contracts lifecycle/hot-vault), and a 4401 push would beat it. Sockets these passes hold on other vaults close
+  // at the periodic revocation sweep, as before.
   return revoked;
 }
 
@@ -808,12 +949,29 @@ export async function validateAccessToken(
   // dead even though its signature + expiry are still valid. Tokens that
   // never had a row (operator tokens, ad-hoc internal mints) bypass this
   // check — they're not part of the OAuth grant lifecycle.
-  if (typeof payload.jti === "string") {
-    const row = findTokenRowByJti(db, payload.jti);
-    if (row?.revokedAt) throw new Error("validateAccessToken: token has been revoked");
+  const row = typeof payload.jti === "string" ? findTokenRowByJti(db, payload.jti) : null;
+  if (row?.revokedAt) throw new Error("validateAccessToken: token has been revoked");
+  // A token with no row (the session-minted host-admin, module and account bearers: short-lived, never written
+  // down; an OAuth access token shares its refresh token's row) can't be revoked by its jti, so erasing its person
+  // left it working until it expired, up to 10 minutes (T-592 S3-C1). When such a token's `sub` is a hub account id
+  // (createUser makes every one with randomUUID) and that account is gone, it is dead. A token with a row is revoked
+  // there when its person goes (erase step 1); a `sub` of another shape names a service or an operator, never a
+  // person, and is left alone. The users table is read here directly: users.ts imports this module.
+  if (
+    !row &&
+    typeof payload.sub === "string" &&
+    HUB_USER_ID_RE.test(payload.sub) &&
+    !db
+      .query<{ one: number }, [string]>("SELECT 1 AS one FROM users WHERE id = ? LIMIT 1")
+      .get(payload.sub)
+  ) {
+    throw new Error("validateAccessToken: the token's account no longer exists");
   }
   return { payload, kid };
 }
+
+/** The shape of a hub account id (`users.id`, `crypto.randomUUID()` in users.ts createUser). */
+const HUB_USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Convenience for the `tokens` row matching a presented refresh token. Hash
@@ -959,10 +1117,13 @@ export function refreshRowGeneration(db: Database, jti: string): number {
 }
 
 export function revokeFamily(db: Database, familyId: string, now: Date): number {
-  const res = db
-    .prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
-    .run(now.toISOString(), familyId);
-  return Number(res.changes);
+  const rows = db
+    .query<{ jti: string }, [string, string]>(
+      "UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL RETURNING jti",
+    )
+    .all(now.toISOString(), familyId);
+  if (rows.length > 0) emitTokensRevoked(db, rows.map((r) => r.jti));
+  return rows.length;
 }
 
 /**

@@ -187,6 +187,10 @@ How an AI client learns the vault's schema shape lives in [`vault-mcp-discovery.
 
 ## Authoring surface
 
+Since schema 34 (T-643) types live in their own `types` table and are authored through `manage-types` and
+`PUT /vault/<name>/api/types/<type>`; `PUT /api/tags/<tag>` with `fields` or `parent_names` answers 422
+`use_types_endpoint`. The description below is the pre-34 shape.
+
 ```
 MCP tool: update-tag
 HTTP:     PUT /vault/<name>/api/tags/<tag>

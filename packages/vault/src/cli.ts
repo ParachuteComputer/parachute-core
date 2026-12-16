@@ -20,7 +20,7 @@
 import { readLastExport } from "./export-stamp.ts";
 import { resolve, join, dirname } from "path";
 import { homedir } from "os";
-import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, chmodSync, readdirSync, statSync, renameSync } from "fs";
 // JSON import — resolved at module load, works for both dev runs
 // (`bun src/cli.ts …`) and the published package (`bunx @openparachute/vault`)
 // because package.json ships at the root next to src/.
@@ -74,23 +74,7 @@ import {
   type InteractiveIO,
 } from "./mcp-install-interactive.ts";
 import { buildInitSummaryLines } from "./init-summary.ts";
-import {
-  runBackup,
-  readLastBackup,
-  nextRunEstimate,
-  updateBackupConfig,
-  expandTilde,
-  checkDestinationWritable,
-  tierTally,
-} from "./backup.ts";
-import {
-  installBackupAgent,
-  uninstallBackupAgent,
-  isBackupAgentLoaded,
-  BACKUP_PLIST_PATH,
-} from "./backup-launchd.ts";
-import { defaultBackupConfig } from "./config.ts";
-import type { BackupSchedule } from "./config.ts";
+import { retireLaunchdBackupAgent } from "./backup-health.ts";
 import { installSystemdService, uninstallSystemdService, restartSystemdService, isSystemdAvailable, isServiceActive } from "./systemd.ts";
 import { checkHealth, waitForHealthy, tailFile } from "./health.ts";
 import type { HealthResult } from "./health.ts";
@@ -143,42 +127,18 @@ import {
   getTotpSecret,
 } from "./two-factor.ts";
 import {
-  planInstall,
-  detectTotalRamBytes,
-  isSharedLibFile,
-  MODELS,
-  type InstallPlan,
-  type ModelChoice,
-} from "./transcription/install.ts";
-import {
-  resolveTranscribeCppPaths,
-  resolveTranscriptionProviderName,
-  transcribeCppInstalled,
-  probeTranscribeCliRunnable,
-  readManifest,
-  transcriptionHomeDir,
-  pythonVenvDir,
-  pythonManifestPath,
-  readPythonManifest,
-  resolveParakeetMlxBin,
-  resolveParakeetMlxModel,
-  resolveOnnxAsrBin,
-  resolveOnnxAsrModel,
-  parakeetMlxInstalled,
-  onnxAsrInstalled,
-  type TranscribeCppManifest,
-  type PythonInstallManifest,
+  isRemovedTranscriptionProvider,
+  normalizeTranscriptionEngine,
+  TRANSCRIPTION_ENGINES,
 } from "./transcription/select.ts";
+import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
+import { resolveTranscriptionToken } from "./scribe-env.ts";
+import { probeHttpHealth } from "./transcription/providers/http.ts";
 import { buildTranscriptionSnapshot } from "./transcription-routes.ts";
-import { TRANSCRIPTION_MODELS } from "./transcription/models.ts";
 import {
-  buildTranscribeCli,
-  cliSourceUrl,
-  compilerInstallHint,
-  TRANSCRIBE_CPP_SOURCE_REF,
-  type CliBuildResult,
-} from "./transcription/build.ts";
-import { downloadTo, ensureDownloaded } from "./transcription/download.ts";
+  fetchLiveTranscriptionStatus,
+  formatTranscriptionStatusLines,
+} from "./transcription-status.ts";
 import {
   describeWhisperPlan,
   planWhisperInstall,
@@ -186,21 +146,15 @@ import {
 import {
   ensureBinaries,
   ensureModel,
-  verifyTranscription,
+  verifyOrReplaceBinary,
 } from "./transcription/install-whisper-exec.ts";
 import {
   binaryNameFor,
   candidateBinDirs,
+  checkBinaryArch,
   resolveCliBinary,
   resolveFfmpeg,
 } from "./transcription/resolve-binary.ts";
-import { selectDefaultProvider, NOMINAL_SLACK_GB, type TierPlan } from "./transcription/tiers.ts";
-import {
-  PYTHON_PROVIDERS,
-  buildDefaultPythonDeps,
-  installPythonBackend,
-  type PythonProviderName,
-} from "./transcription/install-python.ts";
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -317,8 +271,9 @@ switch (command) {
     cmdUrl();
     break;
   case "backup":
-    await cmdBackup(cmdArgs);
-    break;
+    // The home's backup is core's (`parachute backup`, packages/cli/src/backup.ts), which also answers this name.
+    console.error("parachute-vault backup: the whole home is backed up by `parachute backup` (now, status, list, schedule)");
+    process.exit(2);
   case "history-import": {
     const { runHistoryImport } = await import("./history-import.ts");
     console.log(JSON.stringify(await runHistoryImport(cmdArgs), null, 2));
@@ -471,7 +426,7 @@ async function cmdInit(args: string[] = []) {
   } else {
     if (vaultNameFlagSupplied) {
       console.log(
-        `  --vault-name ignored: ${vaults.length} vault(s) already exist. Use \`parachute-vault create\` to add another.`,
+        `  --vault-name ignored: ${vaults.length} vault(s) already exist. Use \`parachute vault new\` to add another.`,
       );
     }
     console.log(`Found ${vaults.length} existing vault(s)`);
@@ -611,7 +566,7 @@ async function cmdInit(args: string[] = []) {
       console.log(
         "Hub supervisor detected — not registering a separate daemon. The hub manages vault's lifecycle.",
       );
-      console.log("  To force a standalone daemon anyway: parachute-vault init --autostart");
+      console.log("  To force a standalone daemon anyway: parachute vault init --autostart");
     } else {
       console.log("Autostart disabled — skipping daemon registration.");
     }
@@ -620,9 +575,9 @@ async function cmdInit(args: string[] = []) {
     } else if (isLinux && isSystemdAvailable()) {
       await uninstallSystemdService();
     }
-    console.log("  To run vault: parachute-vault serve   (or use your own supervisor)");
+    console.log("  To run vault: parachute serve   (or use your own supervisor)");
     if (autostartDecision.reason !== "hub-default-off") {
-      console.log("  To re-enable: parachute-vault init --autostart");
+      console.log("  To re-enable: parachute vault init --autostart");
     }
   } else {
     if (autostartDecision.overrodeHub) {
@@ -823,7 +778,7 @@ async function cmdSetPassword(args: string[]) {
   console.warn(
     "[deprecated] vault's standalone OAuth consent was retired in 0.4.x; OAuth runs on the hub.\n" +
       "             This command writes a legacy YAML field but no longer gates auth inside vault.\n" +
-      "             Set hub credentials with `parachute auth set-password`.\n",
+      "             Set hub credentials with `parachute user password`.\n",
   );
   const wantsClear = args.includes("--clear") || args.includes("--unset");
   if (wantsClear) {
@@ -1032,6 +987,26 @@ async function cmd2fa(args: string[]) {
 }
 
 async function cmdCreate(args: string[]) {
+  // `--description <text>` or `--description=<text>` (T-573; the hub's account-door `create-vault` passes the second):
+  // the vault's description from the start. Taken out of argv before any other flag is read, so a description that
+  // looks like a flag (`--mint`, `--token`) is never read as one.
+  let description: string | undefined;
+  {
+    const rest: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.startsWith("--description=")) description = a.slice("--description=".length);
+      else if (a === "--description") {
+        if (i + 1 >= args.length) {
+          console.error("--description requires a value.");
+          process.exit(1);
+        }
+        description = args[++i]!;
+      } else rest.push(a);
+    }
+    args = rest;
+    description = description?.trim() || undefined;
+  }
   // --json: emit a single machine-readable object on stdout instead of the
   // human-friendly multi-line print. Designed for orchestrators (the hub's
   // POST /vaults shells out to this CLI and parses stdout). Errors still go
@@ -1093,7 +1068,7 @@ async function cmdCreate(args: string[]) {
   }
   const name = positional[0];
   if (!name) {
-    console.error("Usage: parachute-vault create <name> [--json] [--no-mirror] [--bare]");
+    console.error("Usage: parachute vault new <name> [--json] [--no-mirror] [--bare] [--description <text>]");
     process.exit(1);
   }
 
@@ -1121,6 +1096,7 @@ async function cmdCreate(args: string[]) {
   const credential = await createVault(name, {
     ...(noMirror ? { enableMirror: false } : {}),
     ...(mintVerb ? { mintVerb } : {}),
+    ...(description !== undefined ? { description } : {}),
   });
 
   // `--token <bearer>` paste path: the operator supplied their own bearer
@@ -1185,6 +1161,7 @@ async function cmdCreate(args: string[]) {
       // T-414: says the vault was made bare, so the hub can tell this CLI honoured `--bare` (an older one drops
       // unknown flags and seeds anyway).
       ...(bare ? { bare: true } : {}),
+      ...(description !== undefined ? { description } : {}),
     };
     console.log(JSON.stringify(payload));
     return;
@@ -1205,13 +1182,13 @@ async function cmdCreate(args: string[]) {
   console.log();
   console.log(`Connect your AI: claude mcp add --transport http parachute-${name} ${endpoint}`);
   console.log(`  (no token needed — you'll sign in on first use)`);
-  console.log(`Need a header-auth token for a script? parachute auth mint-token --scope vault:${name}:read`);
+  console.log(`Need a header-auth key for a script? parachute keys new <name> --vault ${name} --can read`);
 }
 
 function cmdList() {
   const vaults = listVaults();
   if (vaults.length === 0) {
-    console.log("No vaults. Run: parachute-vault init");
+    console.log("No vaults. Run: parachute vault new <name>");
     return;
   }
 
@@ -1459,10 +1436,10 @@ async function cmdMcpInstallInteractive(): Promise<void> {
 async function cmdMcpConfig(args: string[]): Promise<void> {
   const vaultName = args[0];
   if (!vaultName || vaultName.startsWith("--")) {
-    console.error("Usage: parachute-vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]");
+    console.error("Usage: parachute vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]");
     console.error("");
     console.error("Emits the JSON config consumed by `claude -p --mcp-config '<json>'`.");
-    console.error("Pattern: claude -p --mcp-config \"$(parachute-vault mcp-config <name>)\" --strict-mcp-config ...");
+    console.error("Pattern: claude -p --mcp-config \"$(parachute vault mcp-config <name>)\" --strict-mcp-config ...");
     process.exit(1);
   }
 
@@ -1497,14 +1474,14 @@ async function cmdMcpConfig(args: string[]): Promise<void> {
   // require a bearer (either --token or PARACHUTE_VAULT_TOKEN env).
   if (!readVaultConfig(vaultName)) {
     const available = listVaults();
-    console.error(`Vault "${vaultName}" not found. Available: ${available.join(", ") || "(none — run `parachute-vault create <name>`)"}.`);
+    console.error(`Vault "${vaultName}" not found. Available: ${available.join(", ") || "(none — run `parachute vault new <name>`)"}.`);
     process.exit(1);
   }
 
   const bearer = tokenArg.value ?? process.env.PARACHUTE_VAULT_TOKEN;
   if (!bearer) {
     console.error("No bearer token provided. Pass --token <bearer> or set PARACHUTE_VAULT_TOKEN.");
-    console.error("  Mint a hub JWT with: parachute-vault mcp-install --vault " + vaultName + "   (or `parachute auth mint-token`)");
+    console.error("  Mint a key with: parachute setup mcp --vault " + vaultName + "   (or `parachute keys new <name> --vault " + vaultName + " --can read`)");
     console.error("  Or use --env-vars to emit the template form (safe to commit; expands at runtime).");
     process.exit(1);
   }
@@ -1602,7 +1579,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
     console.log(`  Entry key:      ${entryKey}`);
     console.log(`  MCP URL:        ${url} (${source})`);
     console.log(`  Auth mode:      ${mode}${mode === "mint" ? ` (scope vault:${vaultName}:${verb})` : ""}`);
-    console.log(`  Vault:          ${vaultName}${vaultExists ? "" : " (does not exist yet — create with `parachute-vault create " + vaultName + "`)"}`);
+    console.log(`  Vault:          ${vaultName}${vaultExists ? "" : " (does not exist yet — create with `parachute vault new " + vaultName + "`)"}`);
     console.log(`  Re-run without --dry-run to apply.`);
     return;
   }
@@ -1631,7 +1608,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
       console.error(
         "No operator token found at ~/.parachute/operator.token. The default install path " +
           "(--mint) requires a hub-issued operator token to mint scope-narrow JWTs.\n" +
-          "  Fix: run `parachute auth rotate-operator` to create one, then re-run.\n" +
+          "  Fix: run `parachute user password` to create one, then re-run.\n" +
           "  Or:  use `--token <bearer>` to paste an existing token, or set VAULT_AUTH_TOKEN.",
       );
       process.exit(1);
@@ -1713,7 +1690,7 @@ async function executeMcpInstall(opts: ExecuteMcpInstallOpts): Promise<void> {
 function cmdRemove(args: string[]) {
   const name = args[0];
   if (!name) {
-    console.error("Usage: parachute-vault remove <name>");
+    console.error("Usage: parachute vault rm <name>");
     process.exit(1);
   }
 
@@ -1727,7 +1704,7 @@ function cmdRemove(args: string[]) {
   if (!force) {
     console.log(`This will permanently delete vault "${name}" and all its data.`);
     console.log(`  Path: ${vaultDir(name)}`);
-    console.log(`\nTo confirm: parachute-vault remove ${name} --yes`);
+    console.log(`\nTo confirm: parachute vault rm ${name} --yes`);
     return;
   }
 
@@ -1764,7 +1741,7 @@ function cmdRemove(args: string[]) {
     console.log(
       `  Last vault removed — wrote auto_create: false to ${GLOBAL_CONFIG_PATH} so the` +
         ` server won't auto-create a first vault on next boot. Create one with:` +
-        ` parachute-vault create <name>`,
+        ` parachute vault new <name>`,
     );
   }
   if (configDirty) writeGlobalConfig(globalConfig);
@@ -1825,7 +1802,7 @@ async function cmdConfig(args: string[]) {
     }
     setEnvVar(key, value);
     console.log(`Set ${key}=${key.includes("KEY") ? value.slice(0, 8) + "..." : value}`);
-    console.log("Restart the daemon to apply: parachute-vault restart");
+    console.log("Restart the daemon to apply: parachute restart");
     return;
   }
 
@@ -1838,7 +1815,7 @@ async function cmdConfig(args: string[]) {
     }
     unsetEnvVar(key);
     console.log(`Removed ${key}`);
-    console.log("Restart the daemon to apply: parachute-vault restart");
+    console.log("Restart the daemon to apply: parachute restart");
     return;
   }
 
@@ -1902,7 +1879,7 @@ function cmdTokens(args: string[]) {
     if (!anyTokens) {
       console.log(
         "No vault-DB tokens found. Vault tokens are now hub-issued JWTs — " +
-          "run `parachute-vault mcp-install` to mint one.",
+          "run `parachute keys new <name> --vault <vault>` or `parachute setup mcp`.",
       );
     }
     return;
@@ -1918,8 +1895,8 @@ function cmdTokens(args: string[]) {
     console.error(
       "`parachute-vault tokens create` was removed at 0.5.0 — vault no longer mints its own tokens.\n" +
         "  Mint a hub-issued JWT instead:\n" +
-        "    parachute-vault mcp-install --scope vault:<verb>   # wire an MCP client\n" +
-        "    parachute auth mint-token --scope vault:<name>:<verb>   # for scripts\n" +
+        "    parachute setup mcp                                          # wire an MCP client\n" +
+        "    parachute keys new <name> --vault <vault> --can read|write   # for scripts\n" +
         "  See UPGRADING.md (pvt_* token removal, vault#282).",
     );
     process.exit(1);
@@ -2037,7 +2014,7 @@ async function cmdStop() {
       return;
     }
   }
-  console.error("Vault did not stop within 5s. Check vault logs or `parachute-vault status`.");
+  console.error("Vault did not stop within 5s. Check vault logs or `parachute status`.");
   process.exit(1);
 }
 
@@ -2189,10 +2166,8 @@ async function cmdUninstall(argsList: string[]) {
   } else if (process.platform === "darwin") {
     console.log("Removing launchd agent...");
     await uninstallAgent();
-    // Scheduled backup agent lives in a separate plist — uninstall it too,
-    // otherwise `uninstall` leaves the backup job firing forever on an
-    // install whose daemon has been removed.
-    await uninstallBackupAgent();
+    // The old scheduled-backup agent (retired) lives in its own plist: remove it too if an older version left it.
+    retireLaunchdBackupAgent();
   } else if (isSystemdAvailable()) {
     console.log("Removing systemd service...");
     await uninstallSystemdService();
@@ -2254,7 +2229,7 @@ async function cmdUninstall(argsList: string[]) {
     }
   }
 
-  console.log("\nDone. To reinstall: `parachute-vault init`.");
+  console.log("\nDone. To reinstall: `parachute vault init`.");
 }
 
 interface DoctorCheck {
@@ -2273,7 +2248,7 @@ async function cmdDoctor() {
       name: "server-path pointer",
       status: "fail",
       detail: `missing: ${SERVER_PATH_FILE}`,
-      fix: "Run `parachute-vault init` to create it.",
+      fix: "Run `parachute vault init` to create it.",
     });
   } else {
     const pointed = readServerPathPointer();
@@ -2282,14 +2257,14 @@ async function cmdDoctor() {
         name: "server-path pointer",
         status: "fail",
         detail: `empty: ${SERVER_PATH_FILE}`,
-        fix: "Run `parachute-vault init` to rewrite it.",
+        fix: "Run `parachute vault init` to rewrite it.",
       });
     } else if (!existsSync(pointed)) {
       checks.push({
         name: "server.ts at pointer target",
         status: "fail",
         detail: `points to ${pointed}, which does not exist`,
-        fix: "Run `parachute-vault init` from the current repo location.",
+        fix: "Run `parachute vault init` from the current repo location.",
       });
     } else {
       checks.push({
@@ -2307,7 +2282,7 @@ async function cmdDoctor() {
       name: "wrapper script",
       status: "fail",
       detail: `missing: ${WRAPPER_PATH}`,
-      fix: "Run `parachute-vault init`.",
+      fix: "Run `parachute vault init`.",
     });
   } else {
     checks.push({ name: "wrapper script", status: "pass", detail: WRAPPER_PATH });
@@ -2320,7 +2295,7 @@ async function cmdDoctor() {
       name: "launchd agent",
       status: loaded ? "pass" : "warn",
       detail: loaded ? "loaded" : "not loaded",
-      fix: loaded ? undefined : "Run `parachute-vault init` or `parachute-vault restart`.",
+      fix: loaded ? undefined : "Run `parachute vault init` or `parachute restart`.",
     });
   } else if (isSystemdAvailable()) {
     const active = await isServiceActive();
@@ -2328,7 +2303,7 @@ async function cmdDoctor() {
       name: "systemd service",
       status: active ? "pass" : "warn",
       detail: active ? "active" : "not active",
-      fix: active ? undefined : "Run `parachute-vault init` or `parachute-vault restart`.",
+      fix: active ? undefined : "Run `parachute vault init` or `parachute restart`.",
     });
   }
 
@@ -2359,7 +2334,7 @@ async function cmdDoctor() {
       name: "MCP entry in MCP client config",
       status: "warn",
       detail: mcpEntry.reason,
-      fix: "Run `parachute-vault mcp-install` to register the vault with Claude.",
+      fix: "Run `parachute setup mcp` to register the vault with Claude.",
     });
   } else {
     checks.push({
@@ -2382,7 +2357,7 @@ async function cmdDoctor() {
         name: "MCP URL port matches vault",
         status: "warn",
         detail: `MCP URL port ${mcpEntry.port ?? "(unparseable)"} ≠ vault port ${port}`,
-        fix: "Re-run `parachute-vault mcp-install` to refresh the MCP URL.",
+        fix: "Re-run `parachute setup mcp` to refresh the MCP URL.",
       });
     }
 
@@ -2402,7 +2377,7 @@ async function cmdDoctor() {
         name: "MCP URL reachable",
         status: "warn",
         detail: reach.detail,
-        fix: "Start the daemon: `parachute-vault restart` (or `init` if not yet installed).",
+        fix: "Start the daemon: `parachute restart` (or `init` if not yet installed).",
       });
     }
   }
@@ -2431,7 +2406,7 @@ async function cmdDoctor() {
         name: `port ${port} availability`,
         status: "warn",
         detail: `port in use by non-vault process: ${collision.detail}`,
-        fix: "Stop the conflicting process, or set a different PORT in ~/.parachute/vault/.env and re-run `parachute-vault init`.",
+        fix: "Stop the conflicting process, or set a different PORT in ~/.parachute/vault/.env and re-run `parachute vault init`.",
       });
       break;
     case "unknown":
@@ -2440,47 +2415,7 @@ async function cmdDoctor() {
       break;
   }
 
-  // Backup — only verify when the user has asked for automatic backups.
-  // Manual mode is the default; showing a "not loaded" check when the user
-  // explicitly didn't configure scheduled backups is noise, not a finding.
-  const backupCfg = readGlobalConfig().backup;
-  if (backupCfg && backupCfg.schedule !== "manual") {
-    // 1. Agent loaded? (macOS only — systemd path for backup lands in a
-    // follow-up PR; on Linux we silently skip this half of the check.)
-    if (process.platform === "darwin") {
-      const loaded = await isBackupAgentLoaded();
-      checks.push({
-        name: "backup agent",
-        status: loaded ? "pass" : "warn",
-        detail: loaded ? `loaded (schedule: ${backupCfg.schedule})` : `not loaded (schedule: ${backupCfg.schedule})`,
-        fix: loaded ? undefined : `Re-run \`parachute-vault backup --schedule ${backupCfg.schedule}\` to reinstall the agent.`,
-      });
-    }
-
-    // 2. Destination writability. A backup agent that fires into a path that
-    // doesn't exist (or is read-only) is the worst failure mode — silent
-    // until the user needs the backup, then "I have no backups." We try to
-    // mkdir the configured path and tap it for write access.
-    if (backupCfg.destinations.length === 0) {
-      checks.push({
-        name: "backup destinations",
-        status: "warn",
-        detail: "schedule is active but no destinations configured",
-        fix: "Edit ~/.parachute/vault/config.yaml and add at least one destination under `backup.destinations`.",
-      });
-    } else {
-      for (const dest of backupCfg.destinations) {
-        const res = checkDestinationWritable(dest);
-        checks.push({
-          name: `backup destination (${dest.kind})`,
-          status: res.ok ? "pass" : "warn",
-          detail: res.ok ? res.path : `${res.path}: ${res.error}`,
-          fix: res.ok ? undefined : "Ensure the path exists and is writable, or update it in ~/.parachute/vault/config.yaml.",
-        });
-      }
-    }
-  }
-
+  // Backups are the home's now: `parachute doctor` reports them (core's backup.ts).
 
   // Render.
   const icons = { pass: " ✓", warn: " !", fail: " ✗" } as const;
@@ -2495,12 +2430,12 @@ async function cmdDoctor() {
   const hasWarn = checks.some((c) => c.status === "warn");
   console.log();
   if (hasFailure) {
-    console.log("doctor: problems found (exit 1). See `parachute-vault status` for runtime details.");
+    console.log("doctor: problems found (exit 1). See `parachute status` for runtime details.");
     process.exit(1);
   } else if (hasWarn) {
-    console.log("doctor: warnings only. `parachute-vault status` has live runtime detail.");
+    console.log("doctor: warnings only. `parachute status` has live runtime detail.");
   } else {
-    console.log("doctor: all checks passed. For live runtime state: `parachute-vault status`.");
+    console.log("doctor: all checks passed. For live runtime state: `parachute status`.");
   }
 }
 
@@ -2742,174 +2677,42 @@ async function describeProcess(pid: number): Promise<string | null> {
 }
 
 // ---------------------------------------------------------------------------
-// Backup — parachute-vault backup [--schedule <freq> | status]
-// ---------------------------------------------------------------------------
-
-async function cmdBackup(args: string[]) {
-  // Subcommand: `status`
-  if (args[0] === "status") {
-    await cmdBackupStatus();
-    return;
-  }
-
-  // Flag: `--schedule <freq>`
-  const schedFlag = args.indexOf("--schedule");
-  if (schedFlag !== -1) {
-    const raw = args[schedFlag + 1];
-    if (!raw) {
-      console.error("Usage: parachute-vault backup --schedule <hourly|daily|weekly|manual>");
-      process.exit(1);
-    }
-    if (raw !== "hourly" && raw !== "daily" && raw !== "weekly" && raw !== "manual") {
-      console.error(`Invalid schedule: ${raw}. Must be one of: hourly, daily, weekly, manual.`);
-      process.exit(1);
-    }
-    await cmdBackupSchedule(raw);
-    return;
-  }
-
-  // Default: one-shot backup.
-  await cmdBackupRun();
-}
-
-async function cmdBackupRun() {
-  const cfg = readGlobalConfig().backup ?? defaultBackupConfig();
-  if (cfg.destinations.length === 0) {
-    console.error("No backup destinations configured. Edit ~/.parachute/vault/config.yaml:");
-    console.error("  backup:");
-    console.error("    destinations:");
-    console.error("      - kind: local");
-    console.error(`        path: ~/Library/Mobile Documents/com~apple~CloudDocs/parachute-backups`);
-    process.exit(1);
-  }
-
-  console.log("Running backup...");
-  const result = await runBackup({ backup: cfg });
-  const bytes = result.bytes;
-  const kb = Math.round(bytes / 1024);
-  console.log(`  Snapshot: ${result.contents.dbSnapshots.length} DB(s), ${result.contents.configFiles.length} config file(s), ${kb} KB`);
-
-  let ok = 0;
-  for (const r of result.destinations) {
-    if (r.error) {
-      console.error(`  ${r.destination.kind} — FAILED: ${r.error}`);
-      continue;
-    }
-    ok++;
-    const prunedStr = r.pruned > 0 ? ` (pruned ${r.pruned} older)` : "";
-    console.log(`  ${r.destination.kind} → ${r.writtenPath}${prunedStr}`);
-  }
-  if (ok === 0) {
-    process.exit(1);
-  }
-}
-
-async function cmdBackupSchedule(schedule: BackupSchedule) {
-  const cfg = updateBackupConfig({ schedule });
-
-  if (process.platform !== "darwin") {
-    console.log(`Schedule set to: ${schedule}`);
-    console.log("Note: scheduled backups are only registered on macOS in this MVP.");
-    console.log("Linux systemd-timer support is a follow-up PR.");
-    return;
-  }
-
-  if (schedule === "manual") {
-    await uninstallBackupAgent();
-    console.log("Schedule: manual — backup agent removed.");
-    console.log("Run `parachute-vault backup` to trigger a backup on demand.");
-    return;
-  }
-
-  if (cfg.destinations.length === 0) {
-    console.log(`Schedule set to: ${schedule}`);
-    console.log();
-    console.log("WARNING: no destinations configured — scheduled runs will fail.");
-    console.log("Edit ~/.parachute/vault/config.yaml and add at least one destination under `backup.destinations`.");
-  }
-
-  await installBackupAgent(schedule);
-  console.log(`Schedule: ${schedule} — backup agent installed.`);
-  console.log(`  Plist:    ${BACKUP_PLIST_PATH}`);
-  console.log(`  Next run: ${describeNextRun(schedule)}`);
-}
-
-async function cmdBackupStatus() {
-  const cfg = readGlobalConfig().backup ?? defaultBackupConfig();
-  const last = readLastBackup();
-
-  console.log("Parachute Vault — backup\n");
-  console.log(`  Schedule:   ${cfg.schedule}`);
-  // Tiered retention is always rendered as a one-line summary; per-tier
-  // counts from real destinations go under each destination below.
-  const r = cfg.retention;
-  const yearlyStr = r.yearly === null ? "∞" : String(r.yearly);
-  console.log(`  Retention:  ${r.daily} daily / ${r.weekly} weekly / ${r.monthly} monthly / ${yearlyStr} yearly`);
-
-  if (cfg.destinations.length === 0) {
-    console.log(`  Destinations: (none)`);
-  } else {
-    console.log(`  Destinations:`);
-    for (const d of cfg.destinations) {
-      if (d.kind === "local") {
-        const path = expandTilde(d.path);
-        console.log(`    - local: ${path}`);
-        // Per-destination tier breakdown — counts the snapshots on disk and
-        // each tier's individual contribution to the keep set. A snapshot
-        // can satisfy multiple tiers, so per-tier counts may sum to > total.
-        const t = tierTally(path, cfg.retention);
-        if (t.total > 0) {
-          console.log(`        on-disk: ${t.total} snapshot(s) — ${t.daily}d / ${t.weekly}w / ${t.monthly}mo / ${t.yearly}y`);
-        }
-      }
-    }
-  }
-
-  if (process.platform === "darwin") {
-    const loaded = await isBackupAgentLoaded();
-    console.log(`  Agent:      ${loaded ? "loaded (launchctl)" : "not loaded"}`);
-  }
-
-  if (last) {
-    console.log();
-    console.log(`  Last run:   ${last.timestamp}`);
-    console.log(`    Size:     ${Math.round(last.bytes / 1024)} KB`);
-    for (const d of last.destinations) {
-      if (d.error) {
-        console.log(`    FAILED:   ${d.error}`);
-      } else if (d.path) {
-        console.log(`    Wrote:    ${d.path}`);
-      }
-    }
-  } else {
-    console.log();
-    console.log("  Last run:   (never)");
-  }
-
-  if (cfg.schedule !== "manual") {
-    console.log();
-    console.log(`  Next run:   ${describeNextRun(cfg.schedule)}`);
-  }
-}
-
-function describeNextRun(schedule: BackupSchedule): string {
-  const est = nextRunEstimate(schedule, new Date());
-  if (!est) return "(manual — on demand only)";
-  // Render in local time so the user's sense of "around 3am" matches what
-  // launchd will actually do.
-  return est.toLocaleString();
-}
-
-// ---------------------------------------------------------------------------
 // Import / Export
 // ---------------------------------------------------------------------------
 
+function importUsage(): string {
+  return [
+    "Usage: parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]",
+    "",
+    "Imports a portable-md export directory OR a legacy Obsidian vault. Format is",
+    "autodetected by the presence of `.parachute/vault.yaml` in the input dir.",
+    "For a .tar export archive, use `parachute restore <file> --as <name>`.",
+    "",
+    "Options:",
+    "  --vault <name>   Target vault (default: 'default')",
+    "  --blow-away      DESTRUCTIVE: wipe the target vault first, then replay",
+    "                   the import. Disaster-recovery path. Confirms unless",
+    "                   `--yes` is set.",
+    "  --include-shell  Into a vault that has records, import the export's settings, applet",
+    "                   settings, pointers and receipts over the vault's own (by default the",
+    "                   vault keeps its own and the summary lists each one it kept).",
+    "  --yes, -y        Skip the destructive-action confirm prompt.",
+    "  --dry-run        Show what would be imported without writing.",
+  ].join("\n");
+}
+
 async function cmdImport(args: string[]) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(importUsage());
+    return;
+  }
+
   // Parse flags
   let vaultName = "default";
   let sourcePath = "";
   let dryRun = false;
   let blowAway = false;
+  let includeShell = false;
   let assumeYes = false;
   // `--format <name>` / `--obsidian` retained as no-op hints — autodetect
   // now drives the format choice (presence of `.parachute/vault.yaml`).
@@ -2934,6 +2737,8 @@ async function cmdImport(args: string[]) {
       // no-op; autodetect.
     } else if (arg === "--blow-away") {
       blowAway = true;
+    } else if (arg === "--include-shell") {
+      includeShell = true;
     } else if (arg === "--yes" || arg === "-y") {
       assumeYes = true;
     } else {
@@ -2943,16 +2748,7 @@ async function cmdImport(args: string[]) {
   sourcePath = positional[0] ?? "";
 
   if (!sourcePath) {
-    console.error("Usage: parachute-vault import <path> [--vault <name>] [--blow-away] [--yes] [--dry-run]");
-    console.error("\nImports a portable-md export OR a legacy Obsidian vault. Format is");
-    console.error("autodetected by the presence of `.parachute/vault.yaml` in the input dir.");
-    console.error("\nOptions:");
-    console.error("  --vault <name>   Target vault (default: 'default')");
-    console.error("  --blow-away      DESTRUCTIVE: wipe the target vault first, then replay");
-    console.error("                   the import. Disaster-recovery path. Confirms unless");
-    console.error("                   `--yes` is set.");
-    console.error("  --yes, -y        Skip the destructive-action confirm prompt.");
-    console.error("  --dry-run        Show what would be imported without writing.");
+    console.error(importUsage());
     process.exit(1);
   }
 
@@ -2965,10 +2761,27 @@ async function cmdImport(args: string[]) {
     process.exit(1);
   }
 
+  try {
+    accessSync(fullPath, fsConstants.R_OK);
+  } catch {
+    console.error(`Path is not readable: ${fullPath}`);
+    process.exit(1);
+  }
+
+  const st = statSync(fullPath);
+  if (!st.isDirectory()) {
+    console.error(
+      `Path is not a directory: ${fullPath}\n` +
+        "`parachute vault import` imports a directory (a portable-md export or Obsidian vault).\n" +
+        `To import an export archive (.tar), run: parachute restore ${sourcePath} --as <name>`,
+    );
+    process.exit(1);
+  }
+
   // Verify vault exists
   const config = readVaultConfig(vaultName);
   if (!config) {
-    console.error(`Vault "${vaultName}" not found. Run: parachute-vault create ${vaultName}`);
+    console.error(`Vault "${vaultName}" not found. Run: parachute vault new ${vaultName}`);
     process.exit(1);
   }
 
@@ -2983,7 +2796,7 @@ async function cmdImport(args: string[]) {
   if (health.status === "healthy" || health.status === "unhealthy") {
     console.error(
       `error: vault daemon is running on port ${port}; stop it first with:\n` +
-        `  parachute stop vault\n` +
+        `  parachute stop\n` +
         `the import requires exclusive write access to the SQLite database.`,
     );
     process.exit(1);
@@ -2998,6 +2811,14 @@ async function cmdImport(args: string[]) {
     const { INDEXED_FIELD_LIMIT } = await import("../core/src/indexed-fields.ts");
     const { getVaultStore } = await import("./vault-store.ts");
     const { assetsDir } = await import("./routes.ts");
+
+    // The export's format first, before any prompt, before the vault is opened or anything is read (T-700 P1-5).
+    const { readExportFormat } = await import("../core/src/portable-md.ts");
+    const fmt = readExportFormat(readFileSync(join(fullPath, ".parachute", "vault.yaml"), "utf8"));
+    if ("problem" in fmt) {
+      console.error(`error: ${fmt.problem} Nothing was imported.`);
+      process.exit(1);
+    }
 
     if (blowAway && !assumeYes && !dryRun) {
       // Confirm-prompt the destructive action. Default NO — every other
@@ -3014,17 +2835,31 @@ async function cmdImport(args: string[]) {
       }
     }
 
-    const store = getVaultStore(vaultName);
+    let store: ReturnType<typeof getVaultStore>;
+    try {
+      store = getVaultStore(vaultName);
+    } catch (err) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`); // a vault whose data is missing, in words
+      process.exit(1);
+    }
     console.log(
       `Importing portable-md export from ${fullPath} into vault "${vaultName}"` +
       `${blowAway ? " (BLOW-AWAY)" : ""}${dryRun ? " (dry-run)" : ""}`,
     );
-    const stats = await importPortableVault(store, {
-      inDir: fullPath,
-      blowAway,
-      assetsDir: assetsDir(vaultName),
-      dryRun,
-    });
+    let stats: Awaited<ReturnType<typeof importPortableVault>>;
+    try {
+      stats = await importPortableVault(store, {
+        inDir: fullPath,
+        blowAway,
+        includeShell,
+        assetsDir: assetsDir(vaultName),
+        dryRun,
+      });
+    } catch (err) {
+      // What went wrong, in words: never the program's source and stack (T-700 P1-5).
+      console.error(`error: the import stopped: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
 
     console.log(
       `\n${dryRun ? "Would " : ""}created ${stats.notes_created} note(s), ` +
@@ -3053,6 +2888,17 @@ async function cmdImport(args: string[]) {
         `Skipped ${stats.skipped_duplicate_ids.length} file(s) with duplicate/blank note id(s) — ` +
         `kept the first of each collision; see warnings above.`,
       );
+    }
+    // T-700 F5: every record the import didn't write as it came, by path, kind and reason.
+    const heldRecords = stats.held_records ?? [];
+    if (heldRecords.length > 0) {
+      console.log(`Held ${heldRecords.length} record(s) as parachute/held (imported whole, set aside until repaired):`);
+      for (const h of heldRecords) console.log(`  ${h.path ?? h.id} (was ${h.was.join(", ") || "untyped"}): ${h.why}`);
+    }
+    const skippedBuiltins = stats.skipped_builtins ?? [];
+    if (skippedBuiltins.length > 0) {
+      console.log(`Skipped ${skippedBuiltins.length} built-in record(s):`);
+      for (const b of skippedBuiltins) console.log(`  ${b.path ?? b.id} (${b.kind}): ${b.reason}`);
     }
     return;
   }
@@ -3120,7 +2966,49 @@ async function cmdImport(args: string[]) {
   }
 }
 
+function exportUsage(): string {
+  return [
+    "Usage: parachute vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2|3|4]",
+    "                                    [--watch [--interval <seconds>]]",
+    "                                    [--git-commit [--git-message-template <tpl>] [--git-push]]",
+    "",
+    "Exports a Parachute Vault as portable markdown — round-trippable across",
+    "Obsidian / Logseq / Foam / Quartz / Dendron and most markdown SSGs.",
+    "",
+    "Options:",
+    "  --vault <name>              Source vault (default: 'default')",
+    "  --since <iso>               Only export notes whose updated_at >= ISO timestamp",
+    "                              (incremental — useful for git-projection cadences)",
+    "  --format <1|2|3|4>          Export format (default 4). 4 writes `types:` beside `tags:`,",
+    "                              record fields flat in frontmatter, and a record's own links as a",
+    "                              `parachute.links` map. 1, 2 and 3 remain writable for older",
+    "                              readers. Import reads 1, 2, 3 and 4.",
+    "  --watch                     Stay alive; re-export incrementally on every",
+    "                              vault write. Polls every --interval seconds.",
+    "  --interval <seconds>        Watch poll interval (default: 5)",
+    "  --git-commit                After each export, `git add -A` + commit in <dir>.",
+    "                              Requires <dir> to be an initialized git repo.",
+    "                              Combine with --watch for auto-history.",
+    "  --git-message-template <t>  Commit message template. Variables:",
+    "                                {{date}}, {{notes_changed}}, {{plural}},",
+    "                                {{first_note_title}}, {{vault_name}}",
+    '                              (default: "export: {{date}} ({{notes_changed}} note{{plural}})")',
+    "  --git-push                  After commit, run `git push` (non-fatal on failure).",
+    "  --strict-case-collision     On case-insensitive filesystems (macOS APFS-default,",
+    "                              Windows NTFS, FAT/exFAT), abort the export if two notes",
+    "                              have paths differing only by case (vault#327).",
+    "                              Without this flag, colliding notes are auto-disambiguated",
+    "                              with an `__<id-short>` filename suffix (lossless; both",
+    "                              files land, canonical path preserved in frontmatter).",
+  ].join("\n");
+}
+
 async function cmdExport(args: string[]) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(exportUsage());
+    return;
+  }
+
   let vaultName = "default";
   let outputPath = "";
   let since: string | undefined;
@@ -3131,7 +3019,7 @@ async function cmdExport(args: string[]) {
   let gitMessageTemplate = DEFAULT_COMMIT_TEMPLATE;
   let gitPush = false;
   let strictCaseCollision = false;
-  let format: 1 | 2 = 1;
+  let format: 1 | 2 | 3 | 4 = 4;
 
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -3187,11 +3075,11 @@ async function cmdExport(args: string[]) {
       strictCaseCollision = true;
     } else if (arg === "--format") {
       const v = args[++i];
-      if (v !== "1" && v !== "2") {
-        console.error("--format must be 1 (the default) or 2.");
+      if (v !== "1" && v !== "2" && v !== "3" && v !== "4") {
+        console.error("--format must be 1, 2, 3 or 4 (the default).");
         process.exit(1);
       }
-      format = v === "2" ? 2 : 1;
+      format = v === "1" ? 1 : v === "2" ? 2 : v === "3" ? 3 : 4;
     } else {
       positional.push(arg);
     }
@@ -3199,39 +3087,7 @@ async function cmdExport(args: string[]) {
   outputPath = positional[0] ?? "";
 
   if (!outputPath) {
-    console.error(
-      "Usage: parachute-vault export <dir> [--since <iso>] [--vault <name>] [--format 1|2]\n" +
-        "                                  [--watch [--interval <seconds>]]\n" +
-        "                                  [--git-commit [--git-message-template <tpl>] [--git-push]]",
-    );
-    console.error("\nExports a Parachute Vault as portable markdown — round-trippable across");
-    console.error("Obsidian / Logseq / Foam / Quartz / Dendron and most markdown SSGs.");
-    console.error("\nOptions:");
-    console.error("  --vault <name>              Source vault (default: 'default')");
-    console.error("  --since <iso>               Only export notes whose updated_at >= ISO timestamp");
-    console.error("                              (incremental — useful for git-projection cadences)");
-    console.error("  --format <1|2>              Export format (default 1). 2 writes record fields flat in the");
-    console.error("                              frontmatter (Obsidian properties), Parachute's own keys under");
-    console.error("                              `parachute:`, and files body-less records by type and month.");
-    console.error("                              A whole-vault export: not with --since, --watch or --git-commit.");
-    console.error("                              Import reads both formats.");
-    console.error("  --watch                     Stay alive; re-export incrementally on every");
-    console.error("                              vault write. Polls every --interval seconds.");
-    console.error("  --interval <seconds>        Watch poll interval (default: 5)");
-    console.error("  --git-commit                After each export, `git add -A` + commit in <dir>.");
-    console.error("                              Requires <dir> to be an initialized git repo.");
-    console.error("                              Combine with --watch for auto-history.");
-    console.error("  --git-message-template <t>  Commit message template. Variables:");
-    console.error("                                {{date}}, {{notes_changed}}, {{plural}},");
-    console.error("                                {{first_note_title}}, {{vault_name}}");
-    console.error("                              (default: \"export: {{date}} ({{notes_changed}} note{{plural}})\")");
-    console.error("  --git-push                  After commit, run `git push` (non-fatal on failure).");
-    console.error("  --strict-case-collision     On case-insensitive filesystems (macOS APFS-default,");
-    console.error("                              Windows NTFS, FAT/exFAT), abort the export if two notes");
-    console.error("                              have paths differing only by case (vault#327).");
-    console.error("                              Without this flag, colliding notes are auto-disambiguated");
-    console.error("                              with an `__<id-short>` filename suffix (lossless; both");
-    console.error("                              files land, canonical path preserved in frontmatter).");
+    console.error(exportUsage());
     process.exit(1);
   }
 
@@ -3322,7 +3178,7 @@ async function cmdExport(args: string[]) {
       ...(vaultDescription ? { vaultDescription } : {}),
       ...(opts.sinceCursor ? { since: opts.sinceCursor } : {}),
       ...(strictCaseCollision ? { failOnCaseCollision: true } : {}),
-      ...(format === 2 ? { format } : {}),
+      format, // 1 to 4: every one is passed (a missing one is the default, 4)
     });
 
     if (opts.isInitial) {
@@ -3687,13 +3543,13 @@ async function cmdHistory(args: string[]) {
 }
 
 function printHistoryUsage(): void {
-  console.error("Usage: parachute-vault history rebuild-state [--vault <name>] [--check] [--json]");
+  console.error("Usage: parachute vault history rebuild-state [--vault <name>] [--check] [--json]");
   console.error("Rebuild compaction hints and reset refusals; does not compact or change history.");
   console.error("--check only counts the notes whose hints differ from history and writes nothing (`parachute doctor` runs this, and `parachute doctor --fix` the rebuild).");
   console.error("The current server may stay running: writes serialize with the rebuild transaction.");
   console.error("Stop the server optionally to avoid write contention; do not run older writers concurrently.\n");
   console.error(
-    "Usage: parachute-vault history [--note <path>] [--limit N] [--vault <name>] [--json]\n" +
+    "Usage: parachute vault history [--note <path>] [--limit N] [--vault <name>] [--json]\n" +
       "                              [--note <path> --show <sha>]",
   );
   console.error("\nSurface the vault's git write history. The vault is already git-backed via the");
@@ -3707,53 +3563,24 @@ function printHistoryUsage(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Transcription — `parachute-vault transcription <subcommand>` (scribe-fold 2a)
+// Transcription — `parachute-vault transcription <subcommand>`
 // ---------------------------------------------------------------------------
 
 /**
- * `parachute-vault transcription install` — set up a LOCAL transcription
- * provider. With no `--provider`, the ratified RAM/arch/OS tier table
- * (scribe-fold Phase 2b, `tiers.ts`) picks the host's default:
+ * `parachute-vault transcription install` — set up local transcription
+ * (`local` with `parakeet-cli`/`whisper-cli`, or select `http` / `off`).
+ * Activation is honest: `TRANSCRIPTION_ENGINE` flips to `local` only after a
+ * real CLI transcribes a real WAV clip. `--dry-run`/`--plan` prints the plan
+ * without downloading.
  *
- *   - macOS Apple Silicon 8GB+ → parakeet-mlx (Python venv, MLX)
- *   - Linux 4GB+               → onnx-asr (Python venv, int8 ONNX)
- *   - Linux ~2GB               → transcribe-cpp + small whisper GGUF
- *   - ~1GB / below floor       → remote steer (scribe-http), never forced
- *
- * The pick + footprint is printed and the operator confirms (or overrides
- * with `--provider`/`--model`). Every path is idempotent + non-fatal, and
- * activation is HONEST: `TRANSCRIPTION_PROVIDER` flips only when a runnable
- * binary actually exists (PRs #532/#533 precedent). `--dry-run`/`--plan`
- * prints the selection without downloading.
- *
- * `parachute-vault transcription status` — show the configured provider +
- * per-provider install state.
+ * `parachute-vault transcription status` — show the configured engine and
+ * local binary/model/ffmpeg or HTTP `/health` readiness.
  */
 async function cmdTranscription(args: string[]) {
   // Read the config this command REPORTS ON. Every transcription setting lives
-  // in `~/.parachute/vault/.env` (CLAUDE.md, "Conventions"), and the resolvers
-  // underneath — `resolveTranscriptionProviderName`, `resolveScribeUrl`,
-  // `resolveTranscribeCppPaths`, the model lookup — all read `process.env`.
-  // The daemon gets that env because `server.ts` calls `loadEnvFile()` at boot;
-  // a one-shot CLI process does not, so before this line `transcription status`
-  // answered from an EMPTY env and printed the fallback default as though it
-  // were the operator's configuration.
-  //
-  // Three ways that lied on a box whose `.env` set the values (all reproduced
-  // at 7652af4):
-  //   - `TRANSCRIPTION_PROVIDER=scribe-http` in the file → reported whisper-cpp
-  //   - `TRANSCRIPTION_MODEL=whisper-tiny.en` in the file → reported Parakeet
-  //   - `WHISPER_CPP_BIN_DIR=<dir>` in the file → "parakeet-cli not found"
-  //     while the binary sat in that very directory
-  //
-  // The failure mode is the nasty one: with nothing configured the fallback
-  // HAPPENS to equal the file, so the command looks correct right up until an
-  // operator changes something — i.e. it lies precisely during the task it
-  // exists for. Loading here (not just in `status`) covers `install` too, whose
-  // binary probing reads the same overrides.
-  //
-  // `loadEnvFile` only fills keys that are `undefined`, so a var passed
-  // explicitly on the command line still wins — same precedence the daemon has.
+  // in `~/.parachute/vault/.env`, and the resolvers underneath read
+  // `process.env`. `loadEnvFile` only fills keys that are `undefined`, so a var
+  // passed explicitly on the command line (or from parachute.yaml) still wins.
   loadEnvFile();
 
   const sub = args[0];
@@ -3767,24 +3594,10 @@ async function cmdTranscription(args: string[]) {
   }
   console.error(`Unknown transcription subcommand: ${sub}`);
   console.error(
-    "Usage: parachute-vault transcription install [--dry-run] [--model <id>] [--provider <transcribe-cpp|parakeet-mlx|onnx-asr|scribe-http>]",
+    `Usage: parachute setup transcription [--dry-run] [--model <id>] [--provider <${TRANSCRIPTION_ENGINES.join("|")}>] [--force] [--yes]`,
   );
-  console.error("       parachute-vault transcription status");
+  console.error("       parachute vault transcription status");
   process.exit(1);
-}
-
-/** Render an install plan for the human (shared by --dry-run + the real run). */
-function printTranscriptionPlan(plan: InstallPlan): void {
-  console.log(`Host:  ${plan.platform}/${plan.arch}, ${plan.totalRamGb}GB RAM`);
-  if (!plan.supported) {
-    console.log(`\n  ${plan.refused ? "Refused" : "Unsupported"}: ${plan.reason}`);
-    return;
-  }
-  const m = plan.model!;
-  console.log(`Binary: ${plan.asset!.asset}`);
-  console.log(`Model:  ${m.name}  (${m.file})`);
-  console.log(`        ${m.note}`);
-  console.log(`        ~${m.approxSizeMb}MB download, ~${m.approxRuntimeGb}GB peak RAM while transcribing`);
 }
 
 
@@ -3802,9 +3615,11 @@ async function runWhisperCppInstall(opts: {
   modelId?: string;
   dryRun: boolean;
   yes: boolean;
+  force?: boolean;
 }): Promise<void> {
   const plan = planWhisperInstall(opts.modelId, {
     resolveExisting: (engine) => resolveCliBinary(engine),
+    force: opts.force,
   });
   for (const line of describeWhisperPlan(plan)) console.log(line);
 
@@ -3834,11 +3649,11 @@ async function runWhisperCppInstall(opts: {
 
   const log = (l: string) => console.log(`  ${l}`);
 
-  const bin = await ensureBinaries(plan, { log });
+  const bin = await ensureBinaries(plan, { log, forceReplace: opts.force });
   console.log(`${bin.ok ? "✓" : "✗"} ${bin.message}`);
   if (!bin.ok) process.exit(1);
 
-  const model = await ensureModel(plan, { log });
+  const model = await ensureModel(plan, { log, forceReplace: opts.force });
   console.log(`${model.ok ? "✓" : "✗"} ${model.message}`);
   if (!model.ok) process.exit(1);
 
@@ -3851,17 +3666,32 @@ async function runWhisperCppInstall(opts: {
     );
     process.exit(1);
   }
+  // The new binary went to the managed dir (or brew), but the vault runs the
+  // FIRST one on its search path. If that is still an incompatible binary (a
+  // WHISPER_CPP_BIN_DIR override, a stale managed copy on a Mac), say which
+  // file to remove rather than verify the bad one and fail obscurely.
+  const shadow = checkBinaryArch(binPath);
+  if (!shadow.ok) {
+    console.error(
+      `✗ ${binPath} is found before the new install and is still incompatible: ${shadow.reason}\n` +
+        `  Remove it${process.env.WHISPER_CPP_BIN_DIR ? " or unset WHISPER_CPP_BIN_DIR" : ""}, then run this again.`,
+    );
+    process.exit(1);
+  }
 
-  const verified = await verifyTranscription(plan, binPath, { log });
+  const verified = await verifyOrReplaceBinary(plan, binPath, {
+    log,
+    resolveBinary: (engine) => resolveCliBinary(engine),
+  });
   console.log(`${verified.ok ? "✓" : "✗"} ${verified.message}`);
   if (!verified.ok) {
     console.error("\nNot activating — an install that can't transcribe isn't installed.");
     process.exit(1);
   }
 
-  setEnvVar("TRANSCRIPTION_PROVIDER", "whisper-cpp");
+  setEnvVar("TRANSCRIPTION_ENGINE", "local");
   setEnvVar("TRANSCRIPTION_MODEL", plan.model.id);
-  console.log(`\n✓ Activated: whisper-cpp with ${plan.model.label}.`);
+  console.log(`\n✓ Activated: local with ${plan.model.label}.`);
 
   if (!resolveFfmpeg()) {
     console.log(
@@ -3881,590 +3711,64 @@ async function cmdTranscriptionInstall(args: string[]) {
   const overrideModel = takeArgValue(args, "--model").value;
   const providerArg = takeArgValue(args, "--provider").value;
 
-  // whisper-cpp is the local path now, and the DEFAULT when no --provider is
-  // given. The legacy tier table below still serves an explicit
-  // `--provider transcribe-cpp|parakeet-mlx|onnx-asr`, but nothing routes
-  // there by default any more: transcribe-cpp's CLI has never shipped, and
-  // the Python providers need a venv plus a multi-GB model.
-  if (!providerArg || providerArg === "whisper-cpp") {
-    await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes });
+  const normalized = providerArg ? normalizeTranscriptionEngine(providerArg) : "local";
+
+  if (normalized === "local") {
+    await runWhisperCppInstall({ modelId: overrideModel, dryRun, yes, force });
     return;
   }
 
-  if (providerArg === "scribe-http") {
-    // Just flip config back to the remote provider — no download.
+  if (normalized === "http") {
     if (dryRun) {
-      console.log("Would set TRANSCRIPTION_PROVIDER=scribe-http in the vault .env (remote provider; no download).");
+      console.log("Would set TRANSCRIPTION_ENGINE=http in the vault .env (HTTP engine; no download).");
       return;
     }
-    setEnvVar("TRANSCRIPTION_PROVIDER", "scribe-http");
-    console.log("Set TRANSCRIPTION_PROVIDER=scribe-http. Restart vault to apply. (Remote provider — no local binary/model needed.)");
+    setEnvVar("TRANSCRIPTION_ENGINE", "http");
+    console.log("Set TRANSCRIPTION_ENGINE=http. Set TRANSCRIPTION_URL (or transcription.url) and restart vault to apply.");
     return;
   }
 
-  let provider: string;
-  let tierModel: string | undefined;
-  if (providerArg) {
-    if (!["transcribe-cpp", "parakeet-mlx", "onnx-asr"].includes(providerArg)) {
-      console.error(
-        `Unknown --provider "${providerArg}". Valid: whisper-cpp (default), transcribe-cpp, parakeet-mlx, onnx-asr, scribe-http.`,
-      );
-      process.exit(1);
-    }
-    provider = providerArg;
-  } else {
-    // Auto-default: the ratified RAM/arch/OS tier table (tiers.ts). Probe the
-    // host, print the pick + footprint; the operator confirms below (or
-    // re-runs with --provider/--model to override).
-    const tier = selectDefaultProvider({
-      platform: process.platform,
-      arch: process.arch,
-      totalRamBytes: detectTotalRamBytes(),
-    });
-    printTierPick(tier);
-    if (tier.provider === "scribe-http") {
-      // Remote steer — never force a local install on a below-tier box.
-      console.log("\nNo local install performed. To point at a remote provider now:");
-      console.log("  parachute-vault transcription install --provider scribe-http");
-      if (tier.localOptIn) {
-        console.log(`\nLocal opt-in (explicit only — not auto-installed): ${tier.localOptIn.note}`);
-      }
-      process.exit(dryRun ? 0 : 1);
-    }
-    provider = tier.provider;
-    tierModel = tier.model;
-    console.log("");
-  }
-
-  if (provider === "transcribe-cpp") {
-    // The tier's model pick (e.g. the Linux ~2GB whisper-small tier) seeds the
-    // transcribe-cpp flow; an explicit --model always wins.
-    await runTranscribeCppInstall({ dryRun, force, yes, overrideModel: overrideModel ?? tierModel });
-    return;
-  }
-  await runPythonProviderInstall(provider as PythonProviderName, {
-    dryRun,
-    force,
-    yes,
-    overrideModel,
-  });
-}
-
-/** Print the tier-table pick for this host (the install auto-default). */
-function printTierPick(tier: TierPlan): void {
-  console.log(`Host: ${tier.platform}/${tier.arch}, ${tier.totalRamGb}GB RAM`);
-  console.log(`Tier default: ${tier.provider}${tier.model ? ` (${tier.model})` : ""}`);
-  console.log(`  ${tier.reason}`);
-  if (tier.approxDiskMb) {
-    console.log(`  ~${tier.approxDiskMb}MB download${tier.peakRamNote ? `, ${tier.peakRamNote}` : ""}`);
-  }
-  console.log("  (override with --provider <transcribe-cpp|parakeet-mlx|onnx-asr|scribe-http>)");
-}
-
-/**
- * Install a Python-based local provider (parakeet-mlx / onnx-asr) into the
- * managed venv under `~/.parachute/transcription/venv/` and — honestly —
- * activate it only when a runnable binary verified (`install-python.ts` owns
- * the apt/venv/warm-pull steps; activation + manifest stay here, mirroring
- * the transcribe-cpp flow).
- */
-async function runPythonProviderInstall(
-  provider: PythonProviderName,
-  opts: { dryRun: boolean; force: boolean; yes: boolean; overrideModel?: string },
-): Promise<void> {
-  const spec = PYTHON_PROVIDERS[provider];
-  const venv = pythonVenvDir();
-  // `--model` wins; else env/manifest/ratified default. The pick lands in the
-  // install manifest, which the runtime model resolution reads back.
-  const model =
-    opts.overrideModel ??
-    (provider === "parakeet-mlx" ? resolveParakeetMlxModel() : resolveOnnxAsrModel());
-  const totalRamGb = Math.round((detectTotalRamBytes() / 2 ** 30) * 10) / 10;
-
-  console.log(`Transcription install plan (${provider} — local, Python venv):\n`);
-  console.log(`Host:    ${process.platform}/${process.arch}, ${totalRamGb}GB RAM`);
-  console.log(`Package: ${spec.pipTarget} → ${venv}`);
-  console.log(`Model:   ${model}`);
-  console.log(`         ~${spec.approxDiskMb}MB model download, ${spec.peakRamNote}`);
-
-  if (opts.dryRun) {
-    // Preview the guards the real run would hit — pure, no side effects.
-    if (spec.platform && spec.platform !== process.platform) {
-      console.log(`\n  Refused: ${provider} only runs on ${spec.platform}; this host is ${process.platform}.`);
-    } else if (spec.arch && spec.arch !== process.arch) {
-      console.log(`\n  Refused: ${provider} needs ${spec.arch} (Apple Silicon); this host is ${process.arch}.`);
-    } else if (totalRamGb < spec.minRamGb - NOMINAL_SLACK_GB && !opts.force) {
-      console.log(`\n  Refused: ${totalRamGb}GB RAM < the ~${spec.minRamGb}GB ${provider} floor. ${spec.ramFloorRationale}`);
-    }
-    console.log("\n(--dry-run) Nothing installed.");
-    return;
-  }
-
-  if (!opts.yes) {
-    const ok = await confirm(
-      `Install ${spec.pipTarget} into ${venv} (model ~${spec.approxDiskMb}MB ${provider === "parakeet-mlx" ? "downloads on first use" : "warm-pulled now"})?`,
-      true,
-    );
-    if (!ok) {
-      console.log("Aborted.");
+  if (normalized === "off") {
+    if (dryRun) {
+      console.log("Would set TRANSCRIPTION_ENGINE=off in the vault .env (transcription disabled).");
       return;
     }
+    setEnvVar("TRANSCRIPTION_ENGINE", "off");
+    console.log("Set TRANSCRIPTION_ENGINE=off. Restart vault to apply.");
+    return;
   }
 
-  const outcome = await installPythonBackend(buildDefaultPythonDeps(), {
-    provider,
-    force: opts.force,
-    model,
-  });
-
-  if (!outcome.ok || !outcome.binPath) {
-    console.error(`\n✗ ${outcome.summary}`);
+  if (providerArg && isRemovedTranscriptionProvider(providerArg)) {
     console.error(
-      "Your current provider is unchanged — the verb is idempotent; fix the issue and re-run. Or use the remote provider: parachute-vault transcription install --provider scribe-http",
+      `Provider "${providerArg}" has been removed. Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
     );
     process.exit(1);
   }
 
-  // Manifest + honest activation (a runnable binary exists — verified above).
-  const manifest: PythonInstallManifest = {
-    provider,
-    pipTarget: spec.pipTarget,
-    bin: outcome.binPath,
-    venv: outcome.venv ?? "",
-    model,
-    os: process.platform,
-    arch: process.arch,
-    ram_gb: totalRamGb,
-    installedAt: new Date().toISOString(),
-  };
-  mkdirSync(transcriptionHomeDir(), { recursive: true });
-  writeFileSync(pythonManifestPath(), JSON.stringify(manifest, null, 2));
-
-  setEnvVar("TRANSCRIPTION_PROVIDER", provider);
-  console.log(`\n✓ Installed and activated → TRANSCRIPTION_PROVIDER=${provider} set in the vault .env.`);
-  console.log(`  Binary: ${outcome.binPath}`);
-  console.log(`  Model:  ${model}`);
-  if (provider === "parakeet-mlx") {
-    console.log(`  NOTE: the model (~${spec.approxDiskMb}MB) downloads into the HuggingFace cache on the first transcription.`);
-  }
-  console.log(`  Restart vault to activate:  parachute restart vault`);
-}
-
-async function runTranscribeCppInstall(opts: {
-  dryRun: boolean;
-  force: boolean;
-  yes: boolean;
-  overrideModel?: string;
-}) {
-  const { dryRun, force, yes, overrideModel } = opts;
-  const plan = planInstall({
-    platform: process.platform,
-    arch: process.arch,
-    totalRamBytes: detectTotalRamBytes(),
-    overrideModel,
-  });
-
-  console.log("Transcription install plan (transcribe-cpp — local, no Python):\n");
-  printTranscriptionPlan(plan);
-
-  if (!plan.supported) {
-    // Refused / unsupported is not a hard error — it's a steer to remote.
-    console.log("\nNo local install performed. See the note above.");
-    process.exit(dryRun ? 0 : 1);
-  }
-
-  const paths = resolveTranscribeCppPaths();
-  console.log(`\nInstall dir: ${paths.dir}`);
-
-  if (dryRun) {
-    console.log("\n(--dry-run) No files downloaded.");
-    return;
-  }
-
-  if (!yes) {
-    const ok = await confirm(`Download ~${plan.footprintMb}MB and install to ${paths.dir}?`, true);
-    if (!ok) {
-      console.log("Aborted.");
-      return;
-    }
-  }
-
-  // ffmpeg hint (non-fatal — the transcode path checks at runtime).
-  if (!Bun.which("ffmpeg")) {
-    console.warn(
-      "\n⚠  ffmpeg not found on PATH. transcribe-cli needs 16kHz mono WAV; non-WAV capture audio is transcoded via ffmpeg.\n" +
-        "   Install it: apt install ffmpeg  (Debian/Ubuntu)  |  brew install ffmpeg  (macOS)",
-    );
-  }
-
-  try {
-    mkdirSync(paths.binDir, { recursive: true });
-    mkdirSync(paths.libsDir, { recursive: true });
-    mkdirSync(paths.modelsDir, { recursive: true });
-
-    // 1) Release library bundle → extract the runtime dylibs/sos into libs/.
-    //    transcribe.cpp v0.1.1 ships a LIBRARY, not a prebuilt transcribe-cli,
-    //    so a CLI is usually NOT placed here — `installTranscribeLibs` still
-    //    opportunistically places one if a (future) asset includes it.
-    const existingLibs = (readdirSync(paths.libsDir) as string[]).filter(isSharedLibFile);
-    let libFiles = existingLibs;
-    if (existingLibs.length && !force) {
-      console.log(`\n✓ runtime libraries already present (${paths.libsDir}) — skipping (use --force to re-download).`);
-    } else {
-      console.log(`\nDownloading ${plan.asset!.asset} …`);
-      libFiles = await installTranscribeLibs(plan, paths);
-      console.log(
-        libFiles.length
-          ? `✓ Extracted ${libFiles.length} runtime library file(s) → ${paths.libsDir}`
-          : `⚠  no shared libraries found in ${plan.asset!.asset} (the asset layout may have changed).`,
-      );
-    }
-
-    // 2) Model GGUF.
-    const modelDest = join(paths.modelsDir, plan.model!.file);
-    // `ensureDownloaded` (vault#531) replaces a bare existsSync skip: when the
-    // host publishes a digest (HuggingFace does for every GGUF here) an
-    // already-present file is VERIFIED before it's trusted, so a model left
-    // corrupt by an interrupted run gets repaired instead of being skipped
-    // forever by every future non---force re-run.
-    const modelResult = await ensureDownloaded(plan.model!.url, modelDest, {
-      force,
-      onBeforeDownload: (reason) => {
-        if (reason === "corrupt") {
-          console.log(
-            `⚠  model at ${modelDest} failed its checksum — re-downloading ${plan.model!.file} …`,
-          );
-        } else {
-          console.log(`Downloading model ${plan.model!.file} (~${plan.model!.approxSizeMb}MB) …`);
-        }
-      },
-    });
-    if (modelResult.outcome === "reused") {
-      console.log(
-        modelResult.verified
-          ? `✓ model already present and checksum-verified (${modelDest}) — skipping.`
-          : `✓ model already present (${modelDest}) — skipping (use --force to re-download).`,
-      );
-    } else if (modelResult.verified) {
-      console.log(`✓ model checksum verified.`);
-    }
-
-    // 3) Build transcribe-cli from source against the extracted dylibs.
-    //    transcribe.cpp v0.1.1 ships a LIBRARY, not a prebuilt CLI, so we
-    //    compile examples/cli/main.cpp + examples/common/wav.cpp against
-    //    libtranscribe (a tiny ~127KB compile — no ggml rebuild). Non-fatal:
-    //    any failure keeps the current provider + prints guidance.
-    const buildResult = await maybeBuildTranscribeCli(paths, libFiles, force);
-
-    // 4) Manifest.
-    const manifest: TranscribeCppManifest = {
-      version: plan.asset!.asset,
-      asset: plan.asset!.asset,
-      binFile: "transcribe-cli",
-      model: plan.model!.name,
-      modelFile: plan.model!.file,
-      libFiles,
-      binBuiltFrom: buildResult?.ok ? TRANSCRIBE_CPP_SOURCE_REF : undefined,
-      os: plan.platform,
-      arch: plan.arch,
-      ram_gb: plan.totalRamGb,
-      installedAt: new Date().toISOString(),
-    };
-    writeFileSync(paths.manifestPath, JSON.stringify(manifest, null, 2));
-
-    // 5) CLI resolution + provider switch — honest, no silent success. `binPath`
-    //    resolves to TRANSCRIBE_CPP_BIN or the built binary; we activate
-    //    transcribe-cpp only when one actually EXECUTES (`--help` exits 0 —
-    //    vault#534: an existsSync-only check activated Linux installs whose CLI
-    //    exited 1 on every run). Otherwise we keep the current provider and
-    //    report the gap rather than taking transcription offline behind a
-    //    provider that can't run.
-    if (existsSync(paths.binPath)) {
-      const probe = await probeTranscribeCliRunnable(paths.binPath);
-      if (probe.ok) {
-        setEnvVar("TRANSCRIPTION_PROVIDER", "transcribe-cpp");
-        console.log(`\n✓ Installed and activated → TRANSCRIPTION_PROVIDER=transcribe-cpp set in the vault .env.`);
-        console.log(`  CLI:   ${paths.binPath} (verified runnable)`);
-        console.log(`  Restart vault to activate:  parachute restart vault`);
-      } else {
-        console.log(
-          `\n⚠  transcribe-cli exists at ${paths.binPath} but is NOT runnable (${probe.reason}).`,
-        );
-        console.log("   NOT activating transcribe-cpp — your current provider is unchanged.");
-        console.log(noRunnableCliGuidance(paths, buildResult));
-      }
-    } else {
-      console.log(`\n✓ Libraries + model installed to ${paths.dir} — transcription is NOT yet activated.`);
-      console.log(noRunnableCliGuidance(paths, buildResult));
-    }
-  } catch (err) {
-    console.error(`\nInstall failed: ${err instanceof Error ? err.message : String(err)}`);
-    console.error("The verb is idempotent — fix the issue and re-run. Or use the remote provider: parachute-vault transcription install --provider scribe-http");
-    process.exit(1);
-  }
-}
-
-/**
- * Download the release tarball, extract it, and place its runtime shared
- * libraries (libtranscribe + libggml `.dylib`/`.so`) into `paths.libsDir`,
- * returning the extracted lib filenames. transcribe.cpp v0.1.1 ships a LIBRARY,
- * not a prebuilt `transcribe-cli` — so we also look for a CLI binary (a future
- * asset may include one) and, if present, place it at `paths.binPath` + chmod +x
- * (the caller decides activation from whether a CLI exists). Uses system `tar`
- * (present on Linux + macOS). Kept out of the plan/dry-run path so tests never
- * hit the network.
- */
-async function installTranscribeLibs(
-  plan: InstallPlan,
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-): Promise<string[]> {
-  const tmpRoot = join(paths.dir, ".dl");
-  mkdirSync(tmpRoot, { recursive: true });
-  const tarball = join(tmpRoot, plan.asset!.asset);
-  await downloadTo(plan.asset!.url, tarball);
-
-  const extractDir = join(tmpRoot, "x");
-  rmSync(extractDir, { recursive: true, force: true });
-  mkdirSync(extractDir, { recursive: true });
-  const tarProc = Bun.spawnSync(["tar", "-xzf", tarball, "-C", extractDir]);
-  if (tarProc.exitCode !== 0) {
-    throw new Error(`tar extract failed: ${new TextDecoder().decode(tarProc.stderr)}`);
-  }
-
-  // Walk the extracted tree: keep the shared libs, opportunistically place a CLI.
-  mkdirSync(paths.libsDir, { recursive: true });
-  const libFiles: string[] = [];
-  for (const rel of readdirSync(extractDir, { recursive: true }) as string[]) {
-    const abs = join(extractDir, rel);
-    if (!statSync(abs).isFile()) continue;
-    const base = rel.split("/").pop()!;
-    if (isSharedLibFile(base)) {
-      copyFileSync(abs, join(paths.libsDir, base));
-      libFiles.push(base);
-    } else if (base === "transcribe-cli") {
-      copyFileSync(abs, paths.binPath);
-      chmodSync(paths.binPath, 0o755);
-    }
-  }
-  rmSync(tmpRoot, { recursive: true, force: true });
-  return libFiles;
-}
-
-/**
- * Build `transcribe-cli` from source against the extracted dylibs, honoring
- * idempotency + the `TRANSCRIBE_CPP_BIN` operator override. Returns the build
- * result, or `null` when the build was intentionally skipped (already built /
- * operator-provided binary / no libs to link). Non-fatal — logs progress and
- * warnings; failures come back as a typed `{ ok:false }` the caller reports.
- */
-async function maybeBuildTranscribeCli(
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-  libFiles: string[],
-  force: boolean,
-): Promise<CliBuildResult | null> {
-  if (process.env.TRANSCRIBE_CPP_BIN?.trim()) {
-    console.log(
-      existsSync(paths.binPath)
-        ? `\n✓ Using operator-provided TRANSCRIBE_CPP_BIN=${paths.binPath} — skipping source build.`
-        : `\n⚠  TRANSCRIBE_CPP_BIN=${paths.binPath} is set but no file exists there — skipping source build; nothing will be activated until it points at a real binary.`,
-    );
-    return null;
-  }
-  if (existsSync(paths.binPath) && !force) {
-    console.log(`\n✓ transcribe-cli already built (${paths.binPath}) — skipping build (use --force to rebuild).`);
-    return null;
-  }
-  if (libFiles.length === 0) {
-    console.warn(`\n⚠  no runtime libraries were extracted — cannot build transcribe-cli. Skipping build.`);
-    return null;
-  }
-
-  console.log(`\nBuilding transcribe-cli from source (transcribe.cpp @ ${TRANSCRIBE_CPP_SOURCE_REF.slice(0, 12)}) …`);
-  mkdirSync(paths.binDir, { recursive: true });
-  const srcDir = join(paths.dir, ".src");
-  const result = await buildTranscribeCli(
-    { srcDir, libsDir: paths.libsDir, binPath: paths.binPath },
-    {
-      platform: process.platform,
-      which: (c) => Bun.which(c),
-      fetchSource: async (files, dir) => {
-        rmSync(dir, { recursive: true, force: true });
-        for (const rel of files) {
-          const dest = join(dir, rel);
-          mkdirSync(dirname(dest), { recursive: true });
-          await downloadTo(cliSourceUrl(rel), dest);
-        }
-      },
-      readFile: (p) => readFileSync(p, "utf8"),
-      writeFile: (p, content) => writeFileSync(p, content),
-      compile: (cmd) => {
-        const p = Bun.spawnSync(cmd);
-        return { exitCode: p.exitCode ?? 1, stderr: new TextDecoder().decode(p.stderr) };
-      },
-      exists: existsSync,
-      removeBin: (p) => rmSync(p, { force: true }),
-      rename: (from, to) => renameSync(from, to),
-    },
+  console.error(
+    `Unknown --provider "${providerArg}". Supported engines: ${TRANSCRIPTION_ENGINES.join(", ")}.`,
   );
-
-  if (result.ok) {
-    chmodSync(paths.binPath, 0o755); // belt-and-suspenders; the compiler emits 0755
-    rmSync(srcDir, { recursive: true, force: true }); // tidy — source is re-fetchable
-    console.log(`✓ Built transcribe-cli → ${result.binPath}`);
-  } else {
-    // Keep srcDir on failure so the printed compile command can be re-run by hand.
-    console.warn(`⚠  transcribe-cli build failed (${result.stage}): ${result.message}`);
-    if (result.command) console.warn(`   compile command tried:\n     ${result.command}`);
-  }
-  return result;
-}
-
-/**
- * The "no runnable CLI" guidance printed when activation can't proceed —
- * tailored to WHY (build failed at toolchain vs compile, or was skipped).
- */
-function noRunnableCliGuidance(
-  paths: ReturnType<typeof resolveTranscribeCppPaths>,
-  build: CliBuildResult | null,
-): string {
-  const lines: string[] = [];
-  if (build && !build.ok && build.stage === "toolchain") {
-    lines.push(
-      `\n⚠  Could not build transcribe-cli — ${build.message}`,
-      "   To finish, either:",
-      `     • install a C++ compiler and re-run this verb (${compilerInstallHint(process.platform)}); OR`,
-      "     • build transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok && build.stage === "fetch") {
-    lines.push(
-      `\n⚠  Could not fetch the transcribe-cli source — ${build.message}`,
-      "   The libraries + model are installed; only the source download failed (check network/proxy).",
-      "   To finish, either:",
-      "     • re-run this verb once connectivity is restored; OR",
-      "     • build transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok && build.stage === "patch") {
-    lines.push(
-      `\n⚠  Could not apply the vault#534 backend-init source patch — ${build.message}`,
-      "   The pinned upstream source no longer matches the patch anchor. This needs a code fix",
-      "   (re-anchor or drop the patch), not a toolchain fix. Until then, either:",
-      "     • build a transcribe-cli yourself, point TRANSCRIBE_CPP_BIN at it, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else if (build && !build.ok) {
-    lines.push(
-      `\n⚠  transcribe-cli build failed (${build.stage}). The libraries + model are installed;`,
-      "   the CLI is not. To finish, either:",
-      "     • fix the toolchain and re-run this verb; OR",
-      "     • build transcribe-cli yourself (the compile command tried is printed above),",
-      "       point TRANSCRIBE_CPP_BIN at the result, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  } else {
-    // Build skipped (no libs, or an operator-provided binary that isn't present).
-    lines.push(
-      "\n⚠  No runnable transcribe-cli is available yet. To finish, either:",
-      `     • re-run this verb so it builds a transcribe-cli against ${paths.libsDir} (needs a C++ compiler); OR`,
-      "     • point TRANSCRIBE_CPP_BIN at a transcribe-cli you built, and re-run; OR",
-      "     • use the remote provider:  parachute-vault transcription install --provider scribe-http",
-    );
-  }
-  lines.push("   Your current provider is unchanged — check with `parachute-vault transcription status`.");
-  return lines.join("\n");
+  process.exit(1);
 }
 
 /**
  * `parachute-vault transcription status` — is transcription working, and if
- * not, what do I run.
- *
- * Rewritten to answer that in the first line. It used to open with a "tier
- * default for this host" recommending `parakeet-mlx`, then list three
- * superseded providers, and only then (after vault#641 taught it the word)
- * mention whisper-cpp — which is the actual default and the only one
- * `transcription install` sets up. An operator read a recommendation for
- * something we no longer ship, above a wall of "not installed" for things they
- * should never install.
- *
- * The legacy providers still WORK if an operator configured one, so they are
- * not removed — they are demoted. They print only when actually active or
- * actually installed, which on a normal box means they never print at all.
+ * not, what do I run. Queries the running server's live state when reachable
+ * (P1-8) so a latched `engine_broken` is never masked by a disk-only check.
  */
 async function cmdTranscriptionStatus(): Promise<void> {
-  const active = resolveTranscriptionProviderName();
   const snap = buildTranscriptionSnapshot();
+  const live = await fetchLiveTranscriptionStatus();
+  const effectiveEngine = live?.provider ?? snap.provider;
+  const httpUrl = effectiveEngine === "http" ? getCachedTranscriptionUrl() : undefined;
+  const httpHealth =
+    effectiveEngine === "http" && httpUrl
+      ? await probeHttpHealth(httpUrl, { token: resolveTranscriptionToken() })
+      : null;
 
-  // The headline: one line, answering the question that brought them here.
-  //
-  // Deliberately reports READINESS only, never `snap.active`. `active` reads
-  // the in-process transcription worker registry, which a one-shot CLI process
-  // never has — so keying on it would print "ready, but the worker isn't
-  // running yet" on every healthy box. Liveness is a question only the running
-  // daemon can answer, which is why the admin UI (served from that process)
-  // shows it and this command doesn't pretend to.
-  if (snap.ready) {
-    console.log(`Transcription: ready (${active})`);
-  } else {
-    console.log(`Transcription: NOT running (${active})`);
-    if (snap.reason) console.log(`  ${snap.reason}`);
-    if (snap.fix_command) console.log(`  fix:  ${snap.fix_command}`);
+  for (const line of formatTranscriptionStatusLines({ snap, live, httpUrl, httpHealth })) {
+    console.log(line);
   }
-
-  // What's actually on this machine, for the active local provider.
-  if (snap.provider === "whisper-cpp") {
-    console.log("");
-    console.log(`  ${snap.binary.name.padEnd(14)} ${snap.binary.path ?? "not found"}`);
-    console.log(`  ${"ffmpeg".padEnd(14)} ${snap.ffmpeg.path ?? "not found"}`);
-    if (snap.model) {
-      console.log(
-        `  ${"model".padEnd(14)} ${snap.model.label} (${snap.model.size_mb} MB, ${snap.model.installed ? "downloaded" : "not downloaded"})`,
-      );
-    } else {
-      console.log(`  ${"model".padEnd(14)} ${snap.model_id} — not in the catalog`);
-    }
-    if (!snap.binary.path) {
-      // The macOS launchd trap: installed but invisible to a supervised vault.
-      console.log(`  searched:      ${snap.binary.searched.join(", ")}`);
-      console.log("  (installed elsewhere? set WHISPER_CPP_BIN_DIR to that directory)");
-    }
-  }
-
-  // Legacy providers — demoted, and silent unless one is genuinely in play.
-  // Printing "not installed" for three superseded providers on every run
-  // trained operators to skim past the part that mattered.
-  const legacy: string[] = [];
-  const cppPaths = resolveTranscribeCppPaths();
-  if (active === "transcribe-cpp" || transcribeCppInstalled(cppPaths)) {
-    const probe = transcribeCppInstalled(cppPaths)
-      ? await probeTranscribeCliRunnable(cppPaths.binPath)
-      : { ok: false, reason: "not installed" };
-    legacy.push(`  transcribe-cpp   ${probe.ok ? "runnable" : `not runnable (${probe.reason})`}`);
-  }
-  if (active === "parakeet-mlx" || parakeetMlxInstalled()) {
-    const bin = resolveParakeetMlxBin();
-    const probe = bin ? await probeTranscribeCliRunnable(bin) : { ok: false, reason: "not installed" };
-    legacy.push(
-      `  parakeet-mlx     ${probe.ok ? `runnable (${bin})` : `not runnable (${probe.reason})`}`,
-    );
-  }
-  if (active === "onnx-asr" || onnxAsrInstalled()) {
-    const bin = resolveOnnxAsrBin();
-    const probe = bin ? await probeTranscribeCliRunnable(bin) : { ok: false, reason: "not installed" };
-    legacy.push(
-      `  onnx-asr         ${probe.ok ? `runnable (${bin})` : `not runnable (${probe.reason})`}`,
-    );
-  }
-  if (legacy.length > 0) {
-    console.log("\nLegacy providers (superseded by whisper-cpp):");
-    for (const line of legacy) console.log(line);
-  }
-
-  // The model catalog is what `--model` accepts, so it belongs with the
-  // provider that actually uses it.
-  console.log(
-    `\nModels for whisper-cpp (--model): ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -4487,7 +3791,7 @@ async function cmdSchema(args: string[] = []) {
     return;
   }
   if (sub !== "prune") {
-    console.error("Usage: parachute-vault schema <prune|migrate-field> ...");
+    console.error("Usage: parachute vault schema <prune|migrate-field> ...");
     console.error("\nSubcommands:");
     console.error("  prune          Drop orphaned indexed-field columns whose declaring tags are gone.");
     console.error("                 Dry-run by default (--dry-run is an explicit alias); pass --apply (or --yes) to execute.");
@@ -4583,7 +3887,7 @@ async function cmdSchema(args: string[] = []) {
  */
 async function cmdSchemaMigrateField(args: string[]) {
   const usageLine =
-    "Usage: parachute-vault schema migrate-field <tag> <field> --transform <spec> [--vault <name>] [--apply|--yes] [--continue-on-error]";
+    "Usage: parachute vault schema migrate-field <tag> <field> --transform <spec> [--vault <name>] [--apply|--yes] [--continue-on-error]";
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usageLine);
     console.log("\nTransform specs:");
@@ -4838,7 +4142,7 @@ async function mintBootstrapCredential(
       guidance:
         "No token issued — no hub origin configured (PARACHUTE_HUB_ORIGIN unset, no active " +
         "expose-state). Start the hub and set PARACHUTE_HUB_ORIGIN (or bring up an exposure), " +
-        "then run `parachute-vault mcp-install`, or set VAULT_AUTH_TOKEN.",
+        "then run `parachute setup mcp`, or set VAULT_AUTH_TOKEN.",
     };
   }
   const result = await mintHubJwt({
@@ -4856,7 +4160,7 @@ async function mintBootstrapCredential(
       token: null,
       guidance:
         `No token issued — ${detail}. Verify the hub is running, ` +
-        "then run `parachute-vault mcp-install`, or set VAULT_AUTH_TOKEN.",
+        "then run `parachute setup mcp`, or set VAULT_AUTH_TOKEN.",
     };
   }
   return {
@@ -4904,6 +4208,8 @@ interface CreateVaultOptions {
    * test host.
    */
   which?: (cmd: string) => string | null;
+  /** Optional vault description written into vault.yaml at creation time (T-573). */
+  description?: string;
 }
 
 /**
@@ -4945,6 +4251,7 @@ async function createVault(
     name,
     api_keys: [],
     created_at: new Date().toISOString(),
+    ...(opts.description !== undefined ? { description: opts.description } : {}),
   };
   writeVaultConfig(config);
 
@@ -5008,7 +4315,7 @@ async function createVault(
     guidance:
       "No token minted — this vault uses per-user OAuth (sign in on first connect). " +
       "Need a header-auth token for a script? Run " +
-      `\`parachute auth mint-token --scope vault:${name}:read\` (or \`:write\`).`,
+      `\`parachute keys new <name> --vault ${name} --can read\` (or \`--can write\`).`,
   };
 }
 
@@ -5120,7 +4427,7 @@ async function cmdAddPack(args: string[]) {
   };
 
   if (!packName) {
-    console.error("Usage: parachute-vault add-pack <pack> [--vault <name>]");
+    console.error("Usage: parachute vault pack add <pack> [--vault <name>]");
     printPacks();
     process.exit(1);
   }
@@ -5138,7 +4445,7 @@ async function cmdAddPack(args: string[]) {
 
   const config = readVaultConfig(vaultName);
   if (!config) {
-    console.error(`Vault "${vaultName}" not found. Run: parachute-vault create ${vaultName}`);
+    console.error(`Vault "${vaultName}" not found. Run: parachute vault new ${vaultName}`);
     process.exit(1);
   }
 
@@ -5186,10 +4493,16 @@ async function cmdPacks(args: string[]) {
       else if (args[i]!.startsWith("--")) throw new Error(`Unknown option: ${args[i]}`);
       else positional.push(args[i]!);
     }
-    const [verb, source] = positional;
+    const [rawVerb, source] = positional;
+    const verb = rawVerb === "rm" ? "remove" : rawVerb;
     if (!["add", "list", "remove"].includes(verb ?? "") || positional.length !== (verb === "list" ? 1 : 2))
-      throw new Error("Usage: parachute-vault packs add <file|dir|URL> | list | remove <id> [--vault <name>]");
+      throw new Error("Usage: parachute vault pack add <name|file|dir|URL> | list | rm <id> [--vault <name>]");
     if (!readVaultConfig(vault)) throw new Error(`Vault "${vault}" not found`);
+    // `vault pack add <name>` also takes a named seed pack (it replaced `add-pack`): a bare name that is one goes there.
+    if (verb === "add" && !source!.includes("/") && !existsSync(source!)) {
+      const { getSeedPack } = await import("../core/src/seed-packs.ts");
+      if (getSeedPack(source!)) return cmdAddPack([source!, "--vault", vault]);
+    }
     const { loadManifest, installPack, listPacks, removePack, migratePackState } = await import("./external-packs.ts");
     const dir = migratePackState(vaultDir(vault));
     mkdirSync(dir, { recursive: true });
@@ -5211,265 +4524,85 @@ function usage() {
   console.log(`
 Parachute Vault — self-hosted knowledge graph
 
-If you installed via the Parachute Hub, prefer the wrapper commands for
-lifecycle — \`parachute start vault\`, \`parachute stop vault\`,
-\`parachute status\` — and use the vault-direct commands below for setup,
-data, and debugging.
+For lifecycle and server operations, use \`parachute start\`, \`parachute stop\`,
+\`parachute serve\`, and \`parachute status\`.
 
-── Standard use ───────────────────────────────────────────────────────
-
-Setup:
-  parachute-vault init [--configure-claude-code|--no-mcp] [--token|--no-token]
-                       [--vault-name <name>] [--autostart|--no-autostart]
-                                           Set up everything (one command, idempotent). init's
-                                           job is to get you to the web setup wizard and surface
-                                           your connector URL + a ready-to-paste \`claude mcp add\`
-                                           command — it does NOT write the Claude Code MCP config
-                                           (~/.claude.json) by default. Pass --configure-claude-code
-                                           (alias --mcp-install / --mcp) to opt in and have init
-                                           write that entry for you (per-user OAuth — no baked token;
-                                           sign in on first connect); --no-mcp is the explicit "don't".
-                                           The standalone \`parachute-vault mcp-install\` command remains
-                                           the canonical way to wire Claude Code anytime.
-                                           --token opts into ALSO minting a scope-narrow
-                                           header-auth token (vault:<name>:read) for non-OAuth clients /
-                                           scripts; --no-token (the default) skips minting entirely.
-                                           --vault-name skips the prompt and names the vault
-                                           (lowercase alphanumeric, hyphens, underscores;
-                                           omit to be prompted interactively, default "default").
-                                           --autostart registers vault with launchd / systemd so
-                                           it starts on boot AND auto-restarts on crash; it forces
-                                           registration even when a hub supervisor is detected
-                                           (logged with a warning). --no-autostart skips daemon
-                                           registration AND uninstalls any prior registration — for
-                                           CI, dev sandboxes, Docker, or environments where another
-                                           supervisor manages the process. Default: register when
-                                           standalone, but skip when a hub is detected (the hub
-                                           supervisor owns vault's lifecycle). An explicit flag
-                                           persists in config.yaml as 'autostart: true|false'.
-                                           Upgrade note: a box with a persisted 'autostart: true'
-                                           (from an earlier explicit --autostart) keeps registering
-                                           even under a hub — run init --no-autostart once to clear
-                                           it and let the hub manage vault.
-  parachute-vault doctor                   Diagnose install/config issues
-  parachute-vault uninstall [--wipe] [--yes]
-                                           Remove daemon + MCP entry; --wipe also removes vaults, .env,
-                                           config.yaml, and daemon logs (vault.log, vault.err).
-                                           --yes skips prompts (DANGEROUS with --wipe: no confirmation).
-  parachute-vault url                      Print the local server URL (for scripts)
-  parachute --version                      Print the installed version (alias: -v, version)
+── Vault commands ─────────────────────────────────────────────────────
 
 Vaults:
-  parachute-vault create <name> [--json] [--no-mirror] [--bare] [--mint [--scope read|write]] [--token <bearer>]
+  parachute vault list                     List all vaults
+  parachute vault new <name> [--json] [--no-mirror] [--bare] [--description <text>]
                                            Create a new vault (--json: emit { name, token, paths, set_as_default }).
+                                           --description: the vault's description from the start (every AI connection reads it).
                                            --bare: kept for compatibility (all new vaults start empty).
-                                           Default auth is per-user OAuth — NO token is minted; connect with
-                                           "claude mcp add --transport http parachute-<name> <endpoint>" and sign in
-                                           on first use. --mint opts into a scope-narrow hub JWT for the header-auth /
-                                           script case (--scope read [default] | write — admin is NOT mintable from
-                                           create); --token <bearer> pastes an existing bearer instead of minting.
-                                           New vaults default to an internal live mirror — a local git backup of
-                                           the markdown projection (backup on by default; GitHub off-site is an
-                                           opt-in upgrade). --no-mirror creates a bare vault with no mirror config.
-                                           Operators can flip the server-wide default with 'default_mirror: off' in
-                                           config.yaml (recommended for cloud / disk-constrained boxes).
-  parachute-vault packs add <file|dir|URL> | list | remove <id> [--vault <name>]
-  parachute-vault add-pack <pack|manifest> [--vault <name>]
-                                           Add a named seed pack (starter notes + tags) to a vault
-                                           (default vault: "default"). Run with no arguments to list
-                                           the available packs. New vaults start empty; every pack
-                                           is opt-in via this command. Idempotent: notes are only
-                                           created when absent — a re-run never clobbers an edited
-                                           note.
-  parachute-vault list                     List all vaults
-  parachute-vault remove <name> [--yes]    Remove a vault
-  parachute-vault rename <old> <new> [--yes] [--json]  Back up and rename a vault (see rename --help)
-  parachute-vault mcp-install [--mint|--token <t>]
-                              [--scope vault:read|vault:write|vault:admin]
-                              [--install-scope local|user|project]
-                              [--vault <name>] [--client claude-code]
-                              [--dry-run]
-                                            Install vault MCP into a client config.
-                                            From a terminal with no flags: walks you
-                                            through a contextual conversation (vault,
-                                            location, auth) with smart defaults +
-                                            preview before write. Pass any flag and
-                                            the command runs non-interactively.
-                                            Default (non-interactive): --mint
-                                            (hub-issued JWT via ~/.parachute/operator.token)
-                                            into ~/.claude.json under
-                                            projects[<cwd>].mcpServers (local scope,
-                                            matches Claude Code's claude-mcp-add
-                                            default) with vault:read scope.
-                                            --token <t>: paste an existing bearer
-                                            (hub JWT or VAULT_AUTH_TOKEN) instead of
-                                            minting. (vault#282 Stage 2 removed the
-                                            --legacy-pat pvt_* mint — vault is a pure
-                                            hub resource-server now; without a hub,
-                                            paste a bearer or set VAULT_AUTH_TOKEN.)
-                                            --scope vault:admin IS mintable via
-                                            --mint (hub#449): hub mints
-                                            vault:<name>:admin when the operator
-                                            bearer carries parachute:host:admin
-                                            (the default operator.token does).
-                                            Requires a hub running hub#449.
-                                            --install-scope local (default) writes
-                                            ~/.claude.json under
-                                            projects[<cwd>].mcpServers (this
-                                            directory only). user writes top-level
-                                            mcpServers (every project). project
-                                            writes ./.mcp.json (check into the repo).
-                                            For headless flows (\`claude -p\` in
-                                            scripts, cron jobs, runners), prefer
-                                            --install-scope user — local-scope
-                                            entries don't propagate to claude -p
-                                            subprocesses; interactive sessions
-                                            from the install directory still see
-                                            local just fine.
-                                            --vault <name> targets a specific
-                                            vault and keys the entry as
-                                            parachute-vault-<name>.
-                                            --dry-run prints the write that would
-                                            happen (target file, entry key, URL)
-                                            without touching disk or hitting the
-                                            hub. Useful for probing.
+                                           --no-mirror creates a bare vault with no mirror config.
+  parachute vault rename <old> <new> [--yes] [--hub-origin <url>]
+                                           Rename a vault through the hub's identity cascade
+  parachute vault rm <name> [--yes] [--hub-origin <url>]
+                                           Remove a vault through the hub's identity cascade
+  parachute vault pack add <name|file|dir|URL> | list | rm <id> [--vault <name>]
+                                           Add a pack (a named starter pack, or a pack file, folder or URL),
+                                           list the added ones, or remove one
+  parachute vault channel attach|detach|list|sync
+                                           Manage Buzz channel-to-vault bindings (see \`vault channel list --help\`)
 
-  parachute-vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>]
-                                          [--env-vars]
-                                            Emit the JSON config consumed by
-                                            \`claude -p --mcp-config '<json>'\`.
-                                            Pattern:
-                                              claude -p --mcp-config \\
-                                                "$(parachute-vault mcp-config <name>)" \\
-                                                --strict-mcp-config ...
-                                            --token or PARACHUTE_VAULT_TOKEN env
-                                            supplies the bearer; both absent
-                                            exits 1 with a clear error.
-                                            --base-url overrides the auto-detected
-                                            origin (e.g. tailnet-exposed hubs).
-                                            --env-vars emits the template form
-                                            with \${PARACHUTE_HUB_URL} and
-                                            \${PARACHUTE_VAULT_TOKEN} placeholders
-                                            (safe to commit; expanded at runtime).
-
-Tokens (vault#282 Stage 2 — vault is a pure hub resource-server; it no longer
-mints its own tokens. Mint a hub-issued JWT with \`parachute-vault mcp-install\`
-or \`parachute auth mint-token --scope vault:<name>:<verb>\`. \`list\` / \`revoke\`
-below operate on any vestigial pre-0.5.0 rows for cleanup.):
-  parachute-vault tokens                          List vault-DB tokens (every vault)
-  parachute-vault tokens list --vault <name>      List tokens for one vault only
-  parachute-vault tokens revoke <token-id>        Revoke a vestigial token (default vault)
-
-OAuth — owner password + 2FA (LEGACY):
-  Vault's standalone OAuth consent page was retired in 0.4.x (workstream E).
-  OAuth runs on the hub now. These commands still write the legacy YAML
-  fields (hub's \`expose public\` posture-check reads them), but they
-  don't gate any consent flow inside vault. Set hub credentials with
-  \`parachute auth set-password\`.
-
-  parachute-vault set-password             Set/change owner password (legacy YAML field)
-  parachute-vault set-password --clear     Remove the owner password
-  parachute-vault 2fa status               Show 2FA state
-  parachute-vault 2fa enroll               Enable TOTP 2FA (QR + backup codes)
-  parachute-vault 2fa disable              Disable 2FA
-  parachute-vault 2fa backup-codes         Regenerate backup codes
-
-Config:
-  parachute-vault config                   Show current configuration
-  parachute-vault config set <key> <val>   Set a config value
-  parachute-vault config unset <key>       Remove a config value
-
-Backup:
-  parachute-vault backup                        One-shot backup to configured destinations
-  parachute-vault backup --schedule <freq>      hourly | daily | weekly | manual (macOS launchd)
-  parachute-vault backup status                 Show schedule, last run, destinations, next run
+Keys & MCP:
+  parachute keys list|new|revoke|approve   Manage access keys for your vaults
+  parachute setup mcp [--vault <name>] [--mint|--token <t>]
+                      [--scope vault:read|vault:write|vault:admin]
+                      [--install-scope local|user|project] [--dry-run]
+                                           Wire a vault's MCP endpoint into Claude Code
+                                           (--scope vault:admin IS mintable via --mint)
+  parachute vault mcp-config <vault-name> [--token <bearer>] [--base-url <url>] [--env-vars]
+                                           Emit JSON config for \`claude -p --mcp-config '<json>'\`
 
 Import/Export:
-  parachute-vault import <path>                       Import portable-md export OR legacy
-                                                       Obsidian vault (autodetected by
-                                                       presence of .parachute/vault.yaml)
-  parachute-vault import <path> --blow-away           DESTRUCTIVE: wipe target vault, replay
-                                                       (disaster recovery; confirms)
-  parachute-vault import <path> --dry-run             Preview import without writing
-  parachute-vault export <dir>                        Export vault as portable markdown
-                                                       (Obsidian/Logseq/Foam/Quartz-compatible)
-  parachute-vault export <dir> --since <iso>          Incremental: only notes updated_at >= ISO
-  parachute-vault export <dir> --watch                Stay alive; re-export on every write
-                                                       (poll every --interval seconds, default 5)
-  parachute-vault export <dir> --git-commit           After export, git add -A + commit in <dir>
-                                                       (combine with --watch for auto-history;
-                                                       template via --git-message-template;
-                                                       --git-push to push after commit)
+  parachute vault import <path> [--vault <name>] [--blow-away] [--include-shell] [--yes] [--dry-run]
+                                           Import a portable-md export dir OR legacy Obsidian vault
+                                           (for a .tar archive, use \`parachute restore <file> --as <name>\`)
+  parachute vault export <dir> [--vault <name>] [--since <iso>] [--format 1|2|3|4]
+                                           Export vault as portable markdown (Obsidian/Logseq/Foam/Quartz)
+  parachute vault export <dir> --watch     Stay alive; re-export on every write (--interval seconds)
+  parachute vault export <dir> --git-commit
+                                           After export, git add -A + commit in <dir> (--git-push to push)
+
+Backup & Restore:
+  parachute backup [now|status|list|verify|schedule]
+                                           Back up the whole home (every vault, its files, the hub), nightly
+  parachute restore [<snapshot>|<export.tar>] [--vault <name> --as <new>]
+                                           Restore a snapshot or import an export archive
 
 History:
-  parachute-vault history-import plan|prepare|apply|retire|cancel --vault <name>
-                                                       Import a local git archive into note history;
-                                                       plan/prepare: --selections <file> for audited duplicates;
-                                                       see UPGRADING.md for offline cutover and recovery.
-  parachute-vault history [--vault <name>]             Show the vault's git write history (the
-                                                       mirror is git-backed — one file per note,
-                                                       so git log IS a tamper-evident history)
-  parachute-vault history --note <path>                Scope to one note's history (git log --follow)
-  parachute-vault history --limit N                    Cap the number of commits (default 100)
-  parachute-vault history --note <path> --show <sha>   Print that note's content at a past revision
-  parachute-vault history --json                       Emit history as JSON
+  parachute vault history [--vault <name>] Show the vault's git write history
+  parachute vault history --note <path> [--limit N] [--show <sha>] [--json]
+                                           Inspect one note's revision history
+  parachute vault history-import plan|prepare|apply|retire|cancel --vault <name>
+                                           Import a local git archive into note history
 
 Schema maintenance:
-  parachute-vault schema prune [--vault <name>]       Drop orphaned indexed-field columns +
-                                                       indexes whose declaring tags no longer
-                                                       exist. Dry-run by default (--dry-run is an
-                                                       explicit alias) — prints the drop plan
-                                                       without changing anything.
-  parachute-vault schema prune --apply                Execute the prune (alias: --yes). Co-declared
-                                                       fields keep their column; a drop loses only
-                                                       the index (data lives in notes.metadata).
-  parachute-vault schema migrate-field <tag> <field>  Evolve a tag-schema field across existing
-    --transform <spec>                                 notes (rename:<key>, remap:<old>=<new>,
-                                                       set-default:<v>, to_string/to_int/to_number/
-                                                       to_boolean). Dry-run by default — prints the
-                                                       plan; pass --apply (or --yes) to write.
-                                                       Writes through strict enforcement (migrate
-                                                       bypass). See \`schema migrate-field --help\`.
+  parachute vault schema prune [--vault <name>] [--apply]
+                                           Drop orphaned indexed-field columns + indexes (dry-run by default)
+  parachute vault schema migrate-field <tag> <field> --transform <spec> [--apply]
+                                           Evolve a tag-schema field across existing notes
 
-Transcription (scribe-fold):
-  parachute-vault transcription install [--dry-run] [--model <id>] [--force] [--yes]
-                                           Install this host's tier-default LOCAL provider (probes
-                                           OS/arch + RAM, prints the pick + footprint, confirms):
-                                             macOS Apple Silicon 8GB+ → parakeet-mlx (Python venv, MLX)
-                                             Linux 4GB+               → onnx-asr (Python venv, int8 ONNX)
-                                             Linux ~2GB               → transcribe-cpp + small whisper GGUF
-                                             ~1GB / below floor       → remote steer (never forced)
-                                           Activation is honest: TRANSCRIPTION_PROVIDER flips only when
-                                           a runnable binary exists. Idempotent; --dry-run prints the
-                                           pick without downloading; --force re-downloads / bypasses the
-                                           RAM floor on an explicit --provider; --yes skips the confirm.
-  parachute-vault transcription install --provider <name>
-                                           Override the tier default. transcribe-cpp downloads the
-                                           runtime libs + a GGUF (--model overrides the RAM-tier pick:
-                                           whisper-tiny.en | whisper-small.en | parakeet-tdt-0.6b-v3;
-                                           builds transcribe-cli from source — needs a C++ compiler).
-                                           parakeet-mlx / onnx-asr install a Python venv under
-                                           ~/.parachute/transcription/venv (needs python3; apt-installs
-                                           python3/ffmpeg on Linux). scribe-http switches back to the
-                                           remote provider (no download).
-  parachute-vault transcription status     Show the configured provider, this host's tier default, and
-                                           per-provider install state.
-
-── Advanced / standalone ──────────────────────────────────────────────
-
-Direct daemon controls. For normal use, prefer the Parachute Hub wrappers
-— they add PID tracking, log rotation, and cross-service \`parachute status\`
-visibility. Use these when running vault without the hub or when debugging.
-
-  parachute-vault serve                    Run server in the foreground (no PID tracking).
-                                           Prefer \`parachute start vault\` for managed lifecycle.
-  parachute-vault status                   Vault-only daemon status.
-                                           Prefer \`parachute status\` for a cross-service view.
-  parachute-vault logs                     Stream server logs
-  parachute-vault restart                  Restart the daemon
-  parachute-vault stop                     Signal a graceful shutdown of the running server
-                                           (writes \`~/.parachute/vault/stop.signal\` — useful
-                                           when no signal channel is available, e.g. Docker
-                                           exec or unmanaged foreground runs).
+Setup & diagnostics:
+  parachute vault init [--vault-name <name>] [--configure-claude-code|--no-mcp]
+                       [--autostart|--no-autostart]
+                                           Set up the vault (idempotent)
+  parachute vault uninstall [--wipe] [--yes]
+                                           Remove the vault daemon registration (--wipe: data too)
+  parachute setup transcription            Install local transcription (whisper.cpp) and check it
+  parachute vault transcription status     Show the transcription engine and whether it's ready
+  parachute vault config [set <key> <val> | unset <key>]
+                                           The vault's own settings (vault/.env)
+  parachute vault url                      Print the vault's local server URL (for scripts)
+  parachute user list|password|2fa|pubkey add
+                                           Manage hub accounts and credentials
+  parachute config get|set|unset           Read or change settings in parachute.yaml
+  parachute status                         Show server and vault status
+  parachute doctor [--fix]                 Diagnose and repair safe issues
+  parachute serve                          Run Parachute in the foreground
+  parachute logs [-f]                      Print or tail the server log
+  parachute --version                      Print the installed version
 `);
 }

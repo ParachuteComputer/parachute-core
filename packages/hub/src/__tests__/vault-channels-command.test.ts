@@ -177,7 +177,7 @@ describe("attach-channel", () => {
       t.deps,
     );
     expect(code).toBe(1);
-    expect(t.sinks.errText()).toContain("rotate-operator");
+    expect(t.sinks.errText()).toContain("parachute user password");
   });
 
   test("missing --relay / --channel fails before any request", async () => {
@@ -416,6 +416,6 @@ describe("the subcommand set", () => {
     const t = deps([{ status: 200, body: {} }]);
     expect(await vaultChannels("attach-channel", ["--help"], t.deps)).toBe(0);
     expect(t.calls).toEqual([]);
-    expect(t.sinks.text()).toContain("attach-channel");
+    expect(t.sinks.text()).toContain("channel attach");
   });
 });

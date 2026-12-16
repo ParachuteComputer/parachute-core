@@ -326,11 +326,12 @@ describe("createScopeGuard — failure modes (HubJwtError.code)", () => {
     guard.resetJwksCache();
   });
 
-  test("expired token → code: expired", async () => {
+  test("expired token → code: expired with plain-English message (R2-P2-05)", async () => {
     const guard = makeGuard();
     const past = Math.floor(Date.now() / 1000) - 10;
     const token = await signJwt(kp, { iss: fixture.origin, expiresAtSeconds: past });
-    await expectError(guard.validateHubJwt(token), "expired");
+    const caught = await expectError(guard.validateHubJwt(token), "expired");
+    expect(caught.message).toBe("this token expired; sign in again, or make a new key with `parachute keys new`");
     guard.resetJwksCache();
   });
 

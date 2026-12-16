@@ -13,79 +13,9 @@ function fresh() {
 }
 const tool = (tools: ReturnType<typeof generateMcpTools>, name: string) => tools.find((t) => t.name === name)!;
 
-describe("every tag record gets a kind (an additive column, no schema number)", () => {
-  test("fields or parents or being a parent make a type; everything else is a tag; idempotent; same columns as fresh", async () => {
-    const { db, store } = fresh();
-    await store.upsertTagRecord("person", { fields: { email: { type: "string" } } });
-    await store.upsertTagRecord("event/meeting", { parent_names: ["event"] });
-    await store.upsertTagRecord("described", { description: "only a description" });
-    await store.createNote("x", { tags: ["pinned", "project/alder", "person", "event/meeting", "event"] });
-    // A file as a 0.7/0.8 vault leaves it: no kind column.
-    db.exec("ALTER TABLE tags DROP COLUMN kind");
-    initSchema(db);
-    initSchema(db);
-    expect(Object.fromEntries(tagKinds(db))).toEqual({
-      person: "type",
-      "event/meeting": "type",
-      event: "type", // named as a parent, with no fields of its own (its row came from tagging a note)
-      described: "tag",
-      pinned: "tag",
-      "project/alder": "tag", // a slash name stays a flat tag
-    });
-    const stored = db.prepare("SELECT name, kind FROM tags ORDER BY name").all() as { name: string; kind: string }[];
-    expect(stored.every((r) => r.kind === "type" || r.kind === "tag")).toBe(true);
-    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(SCHEMA_VERSION);
-    const cols = (d: Database) => (d.prepare("PRAGMA table_info(tags)").all() as { name: string }[]).map((c) => c.name);
-    // Same columns; the order differs, since the re-added kind lands after T-476's created_by/created_via.
-    expect(cols(db).sort()).toEqual(cols(fresh().db).sort());
-    // Membership is untouched.
-    expect((db.prepare("SELECT COUNT(*) AS n FROM note_tags").get() as { n: number }).n).toBe(5);
-    db.close();
-  });
-
-  // An open of a vault already current writes nothing (T-412's fast path, initSchema), so what an older program
-  // wrote in between is read by the rule (KIND_SQL) on every open, and recorded on the next full migration run.
-  const stampOneBack = (db: Database) => {
-    db.exec("DELETE FROM schema_version");
-    db.prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)").run(SCHEMA_VERSION - 1, "2026-01-01T00:00:00.000Z");
-  };
-
-  test("an older program that gives a recorded tag fields makes it read as a type on every open; a full run records it", async () => {
-    const { db, store } = fresh();
-    await store.createNote("x", { tags: ["label"] });
-    stampOneBack(db);
-    initSchema(db);
-    expect((db.prepare("SELECT kind FROM tags WHERE name = 'label'").get() as { kind: string }).kind).toBe("tag");
-    db.prepare(`UPDATE tags SET fields = '{"a":{"type":"string"}}' WHERE name = 'label'`).run(); // as a 0.8 vault would
-    expect(tagKinds(db).get("label")).toBe("type");
-    initSchema(db); // current: the fast path, no write
-    expect(tagKinds(db).get("label")).toBe("type");
-    stampOneBack(db);
-    initSchema(db);
-    expect((db.prepare("SELECT kind FROM tags WHERE name = 'label'").get() as { kind: string }).kind).toBe("type");
-    db.close();
-  });
-
-  test("the other way: the file keeps its schema number, and an older vault's own writes still work on it", async () => {
-    const { db, store } = fresh();
-    await store.upsertTagRecord("task", { fields: { state: { type: "string" } } });
-    expect((db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v).toBe(32);
-    // What a 0.7/0.8 vault writes: it names its columns and knows nothing of kind.
-    db.prepare("INSERT INTO tags (name, description, fields, relationships, parent_names, created_at, updated_at) VALUES ('older', NULL, '{\"a\":{\"type\":\"string\"}}', NULL, NULL, 'x', 'x')").run();
-    db.prepare("INSERT OR IGNORE INTO tags (name) VALUES ('label')").run();
-    expect(tagKinds(db).get("older")).toBe("type"); // read by the rule while unrecorded
-    initSchema(db); // an open of a current vault writes nothing; the rule still reads them right
-    expect(tagKinds(db).get("older")).toBe("type");
-    expect(tagKinds(db).get("label")).toBe("tag");
-    stampOneBack(db);
-    initSchema(db); // a full run records them
-    expect(db.prepare("SELECT name, kind FROM tags WHERE name IN ('older', 'label') ORDER BY name").all()).toEqual([
-      { name: "label", kind: "tag" },
-      { name: "older", kind: "type" },
-    ]);
-    db.close();
-  });
-
+// Schema 34 (T-643 §8.6) retired the `tags.kind` column and its read-time rule; how a 0.9.x vault's kinds become
+// `types` rows is pinned on a real schema-32 vault in schema34-migrate.test.ts.
+describe("the type report", () => {
   test("the dry-run report lists plain tags used like types, by count", async () => {
     const { db, store } = fresh();
     await store.upsertTagRecord("task", { fields: { state: { type: "string" } } });
@@ -101,12 +31,14 @@ describe("kind rules", () => {
     await store.upsertTagRecord("child", { parent_names: ["parent"] });
     await store.createNote("p", { tags: ["parent"] });
     await store.upsertTagRecord("parent", { description: "edited" });
-    expect((db.prepare("SELECT kind FROM tags WHERE name = 'parent'").get() as { kind: string | null }).kind).toBeNull();
+    // Schema 34: a parent is a type, stored in `types`; its records are its members there, never in `tags`.
+    expect(db.prepare("SELECT 1 FROM tags WHERE name = 'parent'").get()).toBeNull();
     expect(tagKinds(db).get("parent")).toBe("type");
-    await expect(store.upsertTagRecord("parent", { kind: "tag" })).rejects.toThrow(/another tag's parent/);
-    // Drop the child's parent: the parent reads as a tag again, the same on any vault.
+    expect((await store.getNote((await store.queryNotes({ tags: ["parent"] }))[0]!.id))?.types).toEqual(["parent"]);
+    await expect(store.upsertTagRecord("parent", { kind: "tag" })).rejects.toThrow(/another type's parent/);
+    // Drop the child's parent: the parent stays the type it became (schema 34: a kind no longer flips on a read).
     await store.upsertTagRecord("child", { parent_names: [] });
-    expect(tagKinds(db).get("parent")).toBe("tag");
+    expect(tagKinds(db).get("parent")).toBe("type");
     db.close();
   });
 
@@ -160,18 +92,28 @@ describe("kind rules", () => {
     await expect(tool(tools, "create-note").execute({ path: "X", content: "x", types: { add: ["person"] } })).rejects.toThrow(/types takes a list of names/);
     expect(tagKinds(db).has("[object Object]")).toBe(false);
     const q = tool(tools, "query-notes");
-    await expect(q.execute({ type: ["person", "org"], tag: "a" })).rejects.toThrow(/pass one type/);
-    await expect(q.execute({ type: "person", tag: ["a", "b"] })).rejects.toThrow(/tag_match/);
-    await q.execute({ type: "person", tag: ["a", "b"], tag_match: "all" });
+    // Schema 34: types are their own filter, so type and tag combine plainly: several types match any of them
+    // (`?type=a,b`), and the record must also meet the tag filter.
+    await store.createNote("p", { path: "P", tags: ["person", "a"] });
+    await store.createNote("o", { path: "O", tags: ["org", "a"] });
+    await store.createNote("p2", { path: "P2", tags: ["person", "b"] });
+    await store.createNote("o2", { path: "O2", tags: ["org"] });
+    const paths = (r: any) => (Array.isArray(r) ? r : r.notes).map((n: any) => n.path).sort();
+    expect(paths(await q.execute({ type: ["person", "org"], tag: "a" }))).toEqual(["O", "P"]);
+    expect(paths(await q.execute({ type: "person", tag: ["a", "b"] }))).toEqual(["P", "P2"]);
+    expect(paths(await q.execute({ type: "person", tag: ["a", "b"], tag_match: "all" }))).toEqual([]);
     db.close();
   });
 
-  test("naming a parent never writes the parent's record; it reads as a type", async () => {
+  test("naming a plain tag as a parent makes it a type, keeping its description and records", async () => {
     const { db, store } = fresh();
-    await store.upsertTagRecord("secret", { kind: "tag" });
+    await store.upsertTagRecord("secret", { kind: "tag", description: "kept" });
+    const n = await store.createNote("s", { tags: ["secret"] });
     await store.upsertTagRecord("work", { parent_names: ["secret"] });
-    expect((db.prepare("SELECT kind FROM tags WHERE name = 'secret'").get() as { kind: string }).kind).toBe("tag");
+    expect(db.prepare("SELECT 1 FROM tags WHERE name = 'secret'").get()).toBeNull();
     expect(tagKinds(db).get("secret")).toBe("type");
+    expect((await store.getTagRecord("secret"))?.description).toBe("kept");
+    expect((await store.getNote(n.id))?.types).toEqual(["secret"]);
     db.close();
   });
 

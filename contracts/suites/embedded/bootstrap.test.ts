@@ -42,18 +42,22 @@ describe("embedded/bootstrap", () => {
       const home = newHome("boot");
       const b = await bootstrap(home);
       checkFirstRun(home, b, { admin: "owner", vault: "default" });
+      const operatorToken = readFileSync(b.json.operator_token_file, "utf8");
       const e = await serveEmbedded(home);
       try {
-        const t = await mint(home, "vault:default:write");
-        const got = await readNotes(e.vault, "default", t.token);
-        must(got.status === 200, `vault default refused a fresh token: HTTP ${got.status} ${got.text}`);
-        // Prism's server then provisions vaults with the operator token bootstrap wrote before serve chose its
-        // port (prism apps/server/src/vault-provision.ts): that token must still be good to the running hub.
+        // Prism's server provisions vaults directly with the operator token bootstrap wrote before serve chose its
+        // port (prism apps/server/src/vault-provision.ts). This runs before `auth mint-token`, which can re-issue a
+        // loopback token on disk to serve's new port and so hide a hub that refuses bootstrap's token. The file check
+        // is only a guard that the token is still bootstrap's; `create prov --mint` is what tests the hub accepts it.
+        must(readFileSync(b.json.operator_token_file, "utf8") === operatorToken, "serve rewrote bootstrap's operator token");
         const p = await cli(home, ["create", "prov", "--mint", "--scope", "write", "--no-mirror", "--json"], { vault: true });
         const pj = json(p.stdout);
         must(p.code === 0 && typeof pj?.token === "string" && pj.token.split(".").length === 3, `provisioning with the operator token from before serve minted nothing: ${tail(String(pj?.token_guidance ?? p.stderr), 300)}`);
         const prov = await readNotes(e.vault, "prov", pj.token);
         must(prov.status === 200, `the provisioned vault refused its token: HTTP ${prov.status} ${prov.text}`);
+        const t = await mint(home, "vault:default:write");
+        const got = await readNotes(e.vault, "default", t.token);
+        must(got.status === 200, `vault default refused a fresh token: HTTP ${got.status} ${got.text}`);
       } finally {
         await e.stop();
       }

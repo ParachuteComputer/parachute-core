@@ -120,14 +120,12 @@ describe.skipIf(!is09)("the write stamp names the key", () => {
     const versions = (await reader.get(`/notes/${encodeURIComponent(id)}/versions`)).body.versions as any[];
     fp("keys/write-stamp.revision.via", String(versions[0]?.via).replace(name, "<name>"));
     expect(versions[0]?.via).toBe(`key:${name}`);
-    if (!lacks("revision-key-kind")) {
-      // ...and what kind of key it was (the keys table's owner kind).
-      fp("keys/write-stamp.revision.kind", versions[0]?.via_kind ?? null);
-      expect(versions[0]?.via_kind).toBe("app");
-    }
+    // ...and what kind of key it was (the keys table's owner kind).
+    fp("keys/write-stamp.revision.kind", versions[0]?.via_kind ?? null);
+    expect(versions[0]?.via_kind).toBe("app");
   });
 
-  test.skipIf(lacks("on-behalf-of"))("a key the owner let write on behalf of others stamps by <name>:<id>; a key without it is refused", async () => {
+  test("a key the owner let write on behalf of others stamps by <name>:<id>; a key without it is refused", async () => {
     const name = `portal-${runId("k").toLowerCase()}`.slice(0, 60);
     const mint = (n: string, onBehalf: boolean) =>
       safeFetch(`${d.issuer}/account/keys`, { method: "POST", headers: bearer(), body: JSON.stringify({ name: n, vault: d.vault, can: "write", ...(onBehalf ? { on_behalf_of: true } : {}) }) });

@@ -18,7 +18,7 @@
  *                                        is DERIVED FROM THE TOKEN, then the
  *                                        request re-dispatches through the same
  *                                        per-vault machinery (U1)
- *   /health                            — liveness ping, vault names leaked
+ *   /health                            — liveness ping; vault names and the backup's status
  *                                        only to authenticated callers
  *   /vaults/list                       — public vault-name discovery (can be
  *                                        disabled globally via config)
@@ -52,6 +52,7 @@
  * UX audit, 2026-05-25).
  */
 
+import { backupHealthForHttp } from "./backup-health.ts";
 import { countName, restRouteName, typesRouteName } from "./name-usage.ts";
 import { recordsRoute } from "../core/src/rest-records.ts";
 import { handleRecordsRest } from "./records-rest.ts";
@@ -77,6 +78,11 @@ import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOP
 import { getSharedEmbeddingProvider, getVaultStore } from "./vault-store.ts";
 import { resolveEmbeddingCapability } from "./embedding/capability.ts";
 import { handleScopedMcp } from "./mcp-http.ts";
+import { boxDocs } from "./mcp-tools.ts";
+import { createBoxDoorHost } from "./box-door-host.ts";
+import { handleApiBrief } from "../core/src/rest/api-brief.ts";
+import { json, setRestDocs } from "../core/src/rest/json.ts";
+import type { RestAuth } from "../core/src/rest/host.ts";
 import {
   defaultAdminSpaDistDir,
   isAdminSpaPath,
@@ -86,6 +92,7 @@ import {
 } from "./admin-spa.ts";
 import {
   handleNotes,
+  handleAppletCheck,
   handleTags,
   handleFindPath,
   handleVault,
@@ -97,12 +104,17 @@ import {
   handleHistoryCompact,
   handleDeletedNotes,
   handleWriters,
+  handleSkills,
+  ambiguityVisibilityFor,
   type TagScopeCtx,
   type WriteCtx,
 } from "./routes.ts";
 import { handleGrants } from "./grants-api.ts";
 import { handleTriggers } from "./triggers-api.ts";
-import { expandTokenTagScope, noteWithinTagScope, scopedStatsFilter, tagScopedVaultWideForbidden } from "./tag-scope.ts";
+import { expandTokenTagScope, noteVisibleWithSkillsPin, noteWithinTagScope, scopedCountFilterWithSkillsPin, scopedStatsFilter, tagScopedVaultWideForbidden } from "./tag-scope.ts";
+import { isShellClaimRequired } from "./hub-jwt.ts";
+import { isSkillTags, skillTypeNames } from "../core/src/skills.ts";
+import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
 import {
   handleProtectedResource,
   handleRootProtectedResource,
@@ -132,6 +144,7 @@ import {
 } from "./mirror-routes.ts";
 import { handleEmbeddingsGet, handleEmbeddingsPut } from "./embeddings-routes.ts";
 import {
+  buildTranscriptionSnapshot,
   handleTranscriptionGet,
   handleTranscriptionPut,
 } from "./transcription-routes.ts";
@@ -142,6 +155,10 @@ import { readLastExport, recordExport } from "./export-stamp.ts";
 import { handleTicketSpend } from "./attachment-tickets.ts";
 import { mayWriteSkills } from "../core/src/skills.ts";
 import { ON_BEHALF_HEADER, resolveBy } from "../core/src/write-stamp.ts";
+
+// REST errors name the same docs pages as MCP refusals and the brief: this box's docs setting (PARACHUTE_DOCS_URL,
+// docs.base_url, `off`).
+setRestDocs(boxDocs);
 
 /**
  * REST routes whose writes carry the write stamp: everything under /notes (and its /records twin), except
@@ -161,7 +178,7 @@ function stampsWriter(method: string, apiPath: string | null): boolean {
 export function restWriteStamp(req: Request, apiPath: string | null, auth: AuthResult): { by: string | null } | { refusal: Response } {
   const supplied = req.headers.get(ON_BEHALF_HEADER) ?? undefined;
   const r = resolveBy(supplied, auth.acts_for ?? null, auth.actor, "rest");
-  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: Response.json({ error: body.message, ...body }, { status }) });
+  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: json({ error: body.message, ...body }, status) });
   if ("refusal" in r) return refuse(r.refusal.status, { ...r.refusal });
   if (supplied !== undefined && !stampsWriter(req.method, apiPath)) {
     return refuse(400, {
@@ -274,7 +291,7 @@ async function dispatchScopedMcp(
  * abandons records nothing, and neither does a `?since=` pull (a piece of the vault, not a backup).
  * `?since=<iso>` and `?exported_at=<iso>` are the engine's, as on Parachute Cloud.
  */
-async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig, by: string | null): Promise<Response> {
+async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig, by: string | null, skillsPin?: string | null): Promise<Response> {
   const url = new URL(req.url);
   const since = url.searchParams.get("since") ?? undefined;
   const exportedAt = url.searchParams.get("exported_at") ?? undefined;
@@ -287,13 +304,31 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       { status: 429, headers: { "Retry-After": "5" } },
     );
   }
+  const baseOpts = {
+    vaultName: name,
+    ...(vaultConfig.description ? { vaultDescription: vaultConfig.description } : {}),
+    ...(since ? { since } : {}),
+    ...(exportedAt ? { exportedAt } : {}),
+  };
+  const excludeSkills = (n: Note) => isSkillTags(n.tags, skillTypeNames(store.db));
+  let skillsWithheld = Boolean(skillsPin && skillsHiddenForPin(store.db, skillsPin));
   let entries;
   try {
     ({ entries } = await collectExportEntries(
       store,
-      { vaultName: name, ...(vaultConfig.description ? { vaultDescription: vaultConfig.description } : {}), ...(since ? { since } : {}), ...(exportedAt ? { exportedAt } : {}) },
+      skillsWithheld ? { ...baseOpts, excludeNote: excludeSkills } : baseOpts,
       assetsDir(name),
     ));
+    // TOCTOU barrier (T-641 K2): if a skill edit landed while assembling an export for a pinned token,
+    // discard those entries and re-assemble with skills excluded so zero unapproved skill bytes escape.
+    if (!skillsWithheld && skillsPin && skillsHiddenForPin(store.db, skillsPin)) {
+      skillsWithheld = true;
+      ({ entries } = await collectExportEntries(
+        store,
+        { ...baseOpts, excludeNote: excludeSkills },
+        assetsDir(name),
+      ));
+    }
   } catch (err) {
     release();
     console.error(`[export ${name}] failed: ${(err as Error).message}`);
@@ -309,6 +344,7 @@ async function handleExport(req: Request, store: Store, vaultConfig: VaultConfig
       // Bun sends a streamed body chunked and drops this; a cut-off pull still fails for the client (the stream errors).
       "Content-Length": String(tarSize(entries)),
       "Cache-Control": "no-store",
+      ...(skillsWithheld ? { "X-Parachute-Skills-Withheld": "true" } : {}),
     },
   });
 }
@@ -333,10 +369,14 @@ async function viewAccess(
   if (!key) return { authenticated: false };
   const auth = await authenticateVaultRequest(req, vaultConfig);
   if ("error" in auth) return { authenticated: false };
-  if (!auth.scoped_tags) return { authenticated: true };
+  // A valid credential without read scope (e.g. `openid` or `vault:<name>:migrate`)
+  // has no read right on this vault and reads /view like an anonymous caller (G1).
+  if (!hasScopeForVault(auth.scopes, vaultConfig.name, "read")) return { authenticated: false };
+  if (!auth.scoped_tags && !auth.skills_pin) return { authenticated: true };
   const rawTags = auth.scoped_tags;
-  const allowed = await expandTokenTagScope(store, rawTags);
-  return { authenticated: true, visible: (note) => noteWithinTagScope(note, allowed, rawTags) };
+  const allowed = rawTags ? await expandTokenTagScope(store, rawTags) : null;
+  const skillsPin = auth.skills_pin ?? null;
+  return { authenticated: true, visible: (note) => noteVisibleWithSkillsPin(store.db, note, allowed, rawTags, skillsPin) };
 }
 
 /**
@@ -399,6 +439,25 @@ export function filterVaultListForBinding(
 ): string[] {
   if (vaultName === null) return names;
   return names.filter((name) => name === vaultName);
+}
+
+/**
+ * The live transcription state on the home's `/health` (P1-8: `parachute-vault transcription status` reads it, so a
+ * latched `engine_broken` isn't masked by a disk-only check). As with embeddings, anyone gets the state (and the engine
+ * name, which the CLI reads it by); an admin also gets the reason, which can name install paths and a crash's stderr.
+ * Box only (Cloud's door has no `/health`); it costs a few stats, as `transcription status` does.
+ */
+function transcriptionHealth(admin: boolean) {
+  let snap: ReturnType<typeof buildTranscriptionSnapshot>;
+  try {
+    snap = buildTranscriptionSnapshot();
+  } catch {
+    // A liveness probe never fails over the transcription engine's files: leave the block out.
+    return undefined;
+  }
+  const base = { status: snap.status, ready: snap.ready, active: snap.active, provider: snap.provider, error_code: snap.error_code };
+  if (admin) return { ...base, reason: snap.reason, fix_command: snap.fix_command, restart_required: snap.restart_required };
+  return { ...base, fix_command: snap.fix_command };
 }
 
 export async function route(
@@ -472,9 +531,14 @@ export async function route(
     const embeddings = { enabled, state };
     const auth = await authenticateGlobalRequest(req);
     if ("error" in auth) {
-      return Response.json({ status: "ok", embeddings });
+      return Response.json({ status: "ok", embeddings, transcription: transcriptionHealth(false) });
     }
-    return Response.json({ status: "ok", vaults: listVaults(), embeddings });
+    // The home's backup (T-700 F6, §5.5): its status and last run, for an admin (of any vault, as at
+    // /vault/<name>/api/health), never a reader. Never the folder's path.
+    const admin = auth.scopes.includes(SCOPE_ADMIN) || listVaults().some((v) => hasScopeForVault(auth.scopes, v, "admin"));
+    const backup = admin ? backupHealthForHttp() : null;
+    const transcription = transcriptionHealth(admin);
+    return Response.json({ status: "ok", vaults: listVaults(), embeddings, transcription, ...(backup ? { backup } : {}) });
   }
 
   // Public vault-name discovery. Lets unauthenticated clients (e.g. the
@@ -802,9 +866,9 @@ export async function route(
         { status: 403 },
       );
     }
-    // A scoped caller's stats count only the notes it can see (vault#766, T-419).
+    // A scoped or skills-pinned caller's stats count only the notes it can see (vault#766, T-419, T-641 K2).
     const stats = await store.getVaultStats(
-      scopedStatsFilter(store, await expandTokenTagScope(store, auth.scoped_tags)),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
     );
     return Response.json({
       name: vaultName,
@@ -840,7 +904,7 @@ export async function route(
     }
     const fresh = new URL(req.url).searchParams.get("fresh") === "1";
     const stats = await store.getVaultStats(
-      scopedStatsFilter(store, await expandTokenTagScope(store, auth.scoped_tags)),
+      scopedCountFilterWithSkillsPin(store, await expandTokenTagScope(store, auth.scoped_tags), auth.skills_pin),
     );
     return Response.json(buildUsageReport(vaultName, stats, { fresh }));
   }
@@ -1193,9 +1257,9 @@ export async function route(
   // GET /api/export: the whole vault as one tar. A read key (or better) or the export key may pull it; a tag-scoped
   // key may not (the export is the whole vault). Dispatched before the generic verb gate, which would ask for read.
   if (apiMatch[1] === "/export") {
-    if (req.method !== "GET") return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+    if (req.method !== "GET") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     if (!hasScopeForVault(auth.scopes, vaultName, "read") && !hasExportScopeForVault(auth.scopes, vaultName)) {
-      return Response.json(
+      return json(
         {
           error: "Forbidden",
           error_type: "insufficient_scope",
@@ -1203,11 +1267,80 @@ export async function route(
           required_scope: SCOPE_READ,
           granted_scopes: auth.scopes,
         },
-        { status: 403 },
+        403,
       );
     }
     if (auth.scoped_tags !== null) return tagScopedVaultWideForbidden(auth.scoped_tags);
-    return handleExport(req, store, vaultConfig, auth.via ?? auth.actor ?? null);
+    return handleExport(req, store, vaultConfig, auth.via ?? auth.actor ?? null, auth.skills_pin);
+  }
+  // GET /api (and /api/): self-describing HTTP API brief (T-797). Requires read scope (same as other vault reads);
+  // scope-filtered to the caller's access level and tag scope so nothing leaks.
+  if (apiMatch[1] === undefined || apiMatch[1] === "" || apiMatch[1] === "/") {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const res = json({ error: "Method not allowed", error_type: "method_not_allowed", hint: "use GET to read the HTTP API brief" }, 405);
+      res.headers.set("Allow", "GET, HEAD");
+      return res;
+    }
+    if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
+      return json(
+        {
+          error: "Forbidden",
+          error_type: "insufficient_scope",
+          message: `This endpoint requires the '${SCOPE_READ}' scope (or '${SCOPE_READ.replace("vault:", `vault:${vaultName}:`)}').`,
+          required_scope: SCOPE_READ,
+          granted_scopes: auth.scopes,
+        },
+        403,
+      );
+    }
+    const briefTagScope: TagScopeCtx = {
+      allowed: await expandTokenTagScope(store, auth.scoped_tags),
+      raw: auth.scoped_tags,
+      ...(auth.grant || auth.skills_pin ? { noHistory: true } : {}),
+      skillsPin: auth.skills_pin ?? null,
+    };
+    const restAuth: RestAuth = {
+      actor: auth.actor,
+      via: auth.via,
+      scopes: auth.scopes,
+      scopedTags: auth.scoped_tags,
+      skillsPin: auth.skills_pin ?? null,
+      admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
+      write: hasScopeForVault(auth.scopes, vaultName, "write"),
+      migrate: hasMigrateScopeForVault(auth.scopes, vaultName),
+      member: auth.member === true,
+      shell: auth.shell === true,
+      grant: Boolean(auth.grant),
+      person: auth.person ?? null,
+    };
+    const host = createBoxDoorHost(store, { vault: vaultName, vaultConfig });
+    return handleApiBrief(
+      req,
+      { store, host, tagScope: briefTagScope, writeCtx: { actor: auth.actor, via: auth.via }, auth: restAuth },
+      {
+        origin: getBaseUrl(req),
+        docs: boxDocs(),
+        description: servedDescription(vaultName, vaultConfig.description) ?? null,
+      },
+    );
+  }
+  // GET /api/skills (T-641 K2): atomic skills snapshot { rev, skills }. Read-level, refused for tag-limited keys
+  // and refused when permissions.skills_pin is "none" or does not match live rev.
+  if (apiMatch[1] === "/skills") {
+    if (req.method !== "GET") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
+      return json(
+        {
+          error: "Forbidden",
+          error_type: "insufficient_scope",
+          message: `This endpoint requires the '${SCOPE_READ}' scope (or '${SCOPE_READ.replace("vault:", `vault:${vaultName}:`)}').`,
+          required_scope: SCOPE_READ,
+          granted_scopes: auth.scopes,
+        },
+        403,
+      );
+    }
+    return handleSkills(req, store, auth);
   }
   // The record door over REST (SPEC §5.1): `/api/records…` runs as its `/api/notes…` twin and `/api/types…` as
   // `/api/tags…`, so every gate below (scopes, admin routes, tag scope) is the twin's, under the new name too, but one:
@@ -1251,10 +1384,10 @@ export async function route(
   // REST/MCP divergence the scope re-tier PR left as a known gap.
   if (apiMatch[1] === "/doctor") {
     if (req.method !== "GET") {
-      return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+      return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     }
     if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
-      return Response.json(
+      return json(
         {
           error: "Forbidden",
           error_type: "insufficient_scope",
@@ -1262,12 +1395,13 @@ export async function route(
           required_scope: SCOPE_READ,
           granted_scopes: auth.scopes,
         },
-        { status: 403 },
+        403,
       );
     }
     const doctorTagScope: TagScopeCtx = {
       allowed: await expandTokenTagScope(store, auth.scoped_tags),
       raw: auth.scoped_tags,
+      skillsPin: auth.skills_pin ?? null,
     };
     return handleDoctor(req, store, doctorTagScope);
   }
@@ -1283,8 +1417,9 @@ export async function route(
   // notes. Gate it on `read`, not `write`, so a read-scoped caller can
   // preview a schema tightening without holding a write credential.
   const apiSubpath = apiMatch[1] ?? "";
+  // `POST /applets/check` (T-721) is the same: a POST for its body (the code to check), and it writes nothing.
   const isReadOnlyPost =
-    req.method === "POST" && /^\/tags\/[^/]+\/conformance$/.test(apiSubpath);
+    req.method === "POST" && (/^\/tags\/[^/]+\/conformance$/.test(apiSubpath) || apiSubpath === "/applets/check");
   // Tag-schema/taxonomy mutation carve-out — mirrors the MCP-side
   // update-tag/delete-tag/rename-tag/merge-tags re-tier (write → admin):
   // these tools define a tag's SCHEMA or restructure the tag graph across
@@ -1303,7 +1438,7 @@ export async function route(
   const isTagSchemaMutation =
     ((req.method === "PUT" || req.method === "DELETE") && /^\/tags\/[^/]+$/.test(apiSubpath)) ||
     (req.method === "POST" &&
-      (apiSubpath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate)$/.test(apiSubpath)));
+      (apiSubpath === "/tags/merge" || /^\/tags\/[^/]+\/(rename|migrate|promote)$/.test(apiSubpath)));
   // Erasing note history is irreversible and requires admin (vault#524). So does a delete that erases it
   // (`?erase_history=`, T-412): any value but an absent or explicit false is gated here, and the handler refuses a
   // value it can't read. Listing deleted notes with history left takes write (T-476): write may already delete a note
@@ -1323,20 +1458,36 @@ export async function route(
     !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
   const requiredVerb = isReadOnlyPost ? "read" : typeWriteOnly ? "write" : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact) ? "admin" : isDeletedList ? "write" : verbForMethod(req.method);
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
+    // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
+    // an owner's write key may define a type and add fields there (typeWriteOnly above). `/api/tags/*` stays admin.
+    // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
+    const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
+      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
-      : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
-        ? SCOPE_ADMIN
-        : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
-    return Response.json(
+      : typeWriteShort
+        ? SCOPE_WRITE
+        : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
+          ? SCOPE_ADMIN
+          : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
+    const vaultScoped = requiredApiScope.replace("vault:", `vault:${vaultName}:`);
+    // M6: what to do next, in a script's terms (no "reconnect your AI app": this caller holds a key).
+    // Fixed words (the scope is in `message` and `required_scope`), so every door and vault answers alike.
+    const hint = requiredApiScope === SCOPE_ADMIN
+      ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
+      : typeWriteShort
+        ? "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin"
+        : `this needs a key with ${requiredApiScope.replace("vault:", "")} on this vault; ask the vault's owner for one`;
+    return json(
       {
         error: "Forbidden",
         error_type: "insufficient_scope",
-        message: `This endpoint requires the '${requiredApiScope}' scope (or '${requiredApiScope.replace("vault:", `vault:${vaultName}:`)}').`,
+        message: `This endpoint requires the '${requiredApiScope}' scope (or '${vaultScoped}').`,
         required_scope: requiredApiScope,
         granted_scopes: auth.scopes,
+        hint,
       },
-      { status: 403 },
+      403,
     );
   }
 
@@ -1351,8 +1502,11 @@ export async function route(
   const tagScope: TagScopeCtx = {
     allowed: await expandTokenTagScope(store, auth.scoped_tags),
     raw: auth.scoped_tags,
-    // a grant sees no version whose types weren't recorded (all of them, until versions carry types): routes.ts
-    ...(auth.grant ? { noHistory: true } : {}),
+    // a grant sees no version whose types weren't recorded (all of them, until versions carry types): routes.ts.
+    // Nor does a skills pin (T-641 K2): any version may hold skill text the member never read, a note's that was once
+    // a skill included, and versions don't say which.
+    ...(auth.grant || auth.skills_pin ? { noHistory: true } : {}),
+    skillsPin: auth.skills_pin ?? null,
   };
 
   // Write-attribution context (vault#298). `auth.actor` is the principal;
@@ -1370,6 +1524,10 @@ export async function route(
   // migration). Every bypassed write is logged. Orthogonal to read/write/admin
   // — an admin token does NOT bypass unless it also holds `migrate`.
   // The write stamp: `via` is the token's (a named key says `key:<name>`); `by` was settled above (`stamp`).
+  const isVaultAdmin = hasScopeForVault(auth.scopes, vaultName, "admin");
+  const isVaultScoped = !!(auth.scoped_tags && auth.scoped_tags.length > 0);
+  // A uniqueness refusal names the value's holder, so only records this key may read count (as on MCP).
+  const writeVisible = ambiguityVisibilityFor(store.db, tagScope);
   const writeCtx: WriteCtx = {
     actor: stamp.by,
     via: auth.via,
@@ -1377,7 +1535,19 @@ export async function route(
     ...(typeWriteOnly ? { typeWriteOnly: true } : {}),
     ...(auth.member ? { member: true } : {}),
     // T-476: only an admin key adds or changes a skill (core skills.ts), and never a member's.
-    maySkills: mayWriteSkills({ admin: hasScopeForVault(auth.scopes, vaultName, "admin"), scoped: !!(auth.scoped_tags && auth.scoped_tags.length > 0), member: auth.member }),
+    maySkills: mayWriteSkills({ admin: isVaultAdmin, scoped: isVaultScoped, member: auth.member }),
+    // Schema 34 (T-643 §6.2): store-level write-class standing.
+    standing: {
+      admin: isVaultAdmin,
+      scoped: isVaultScoped,
+      member: auth.member === true,
+      shell: auth.shell === true,
+      requireShellClaim: isShellClaimRequired(),
+      actor: stamp.by,
+      via: auth.via,
+      ...(auth.person ? { person: auth.person } : {}),
+      ...(writeVisible ? { isVisible: (n: Note) => writeVisible(n.id) } : {}),
+    },
   };
 
   if (apiPath.startsWith("/notes") && recordsDoor) {
@@ -1422,10 +1592,11 @@ export async function route(
   if (isDeletedList) return handleDeletedNotes(req, store, tagScope);
   if (req.method === "GET" && apiSubpath === "/writers") return handleWriters(req, store, tagScope);
   if (apiPath === "/find-path") return handleFindPath(req, store, tagScope);
+  if (apiPath === "/applets/check") return handleAppletCheck(req, store, tagScope);
   if (apiPath === "/vault") {
-    // PATCH /api/vault (T-419, audit L3-01). The description is the text every
+    // PATCH /api/vault (T-419, audit L3-01; T-573). The description is the text every
     // MCP `initialize` hands every AI connection, so editing it is curation and
-    // needs admin, the same rule as MCP `vault-info` (src/mcp-tools.ts). A body
+    // needs unscoped non-member admin, the same rule as MCP `update-vault` (src/mcp-tools.ts). A body
     // with only `config` stays at write: the Notes app connects with
     // read+write and PATCHes `{config:{audio_retention}}` from Settings and the
     // capture screen, so admin-only PATCH would break it for every Notes user.
@@ -1434,7 +1605,7 @@ export async function route(
     // it can't see).
     if (req.method === "PATCH" && tagScope.raw !== null) return tagScopedVaultWideForbidden(tagScope.raw);
     // handleVault parses the body (once, under its size cap) and refuses a
-    // description edit unless this is null (admin).
+    // description edit unless this is null (admin; a member token never carries admin, auth.ts).
     const descriptionForbidden = hasScopeForVault(auth.scopes, vaultName, "admin")
       ? null
       : (what?: string) => descriptionNeedsAdmin(vaultName, auth.scopes, what, auth.member === true);
@@ -1456,7 +1627,11 @@ export async function route(
   }
   if (apiPath === "/unresolved-wikilinks") return handleUnresolvedWikilinks(req, store, tagScope);
   if (apiPath.startsWith("/storage")) return handleStorage(req, apiPath.slice(8), vaultName, store, tagScope);
-  if (apiPath === "/health") return Response.json({ status: "ok", vault: vaultName, embeddings: await resolveEmbeddingCapability(getSharedEmbeddingProvider()) });
+  if (apiPath === "/health") {
+    // The home's backup (T-700 F6, §5.5): status and last run, for the vault's admins only, never the folder's path.
+    const backup = hasScopeForVault(auth.scopes, vaultName, "admin") ? backupHealthForHttp() : null;
+    return Response.json({ status: "ok", vault: vaultName, embeddings: await resolveEmbeddingCapability(getSharedEmbeddingProvider()), ...(backup ? { backup } : {}) });
+  }
 
   return Response.json({ error: "Not found" }, { status: 404 });
 }

@@ -23,7 +23,8 @@ import { readVaultConfig, readGlobalConfig, writeGlobalConfig, writeVaultConfig,
 import { existsSync, rmSync } from "fs";
 import { migrateVaultKeys } from "./token-store.ts";
 import { resolveFirstBootVaultName, reservedNameSquatWarnings } from "./vault-name.ts";
-import { beingMadeResponse, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler } from "./vault-store.ts";
+import { vaultUnavailableResponse, vaultDataMissing, VaultDataMissingError, VaultDataUnreadableError, vaultUnreadable, getVaultStore, getVaultNameForStore, getSharedEmbeddingProvider, closeAllStores, resetSharedEmbeddingProvider, evictVaultStore, vaultIdentity, setVaultReplacedHandler, openVaultStores, setNotificationWake } from "./vault-store.ts";
+import { startPushOutbox } from "./push-outbox.ts";
 import { EmbeddingWorker, registerEmbeddingHook } from "./embedding-worker.ts";
 import { startAttachmentTicketSweep, stopAttachmentTicketSweep } from "./attachment-tickets.ts";
 import { defaultHookRegistry } from "../core/src/hooks.ts";
@@ -32,26 +33,26 @@ import { clearLiveTriggers, loadVaultTriggers, unloadVaultTriggers } from "./tri
 import { route } from "./routing.ts";
 import { notesDeprecationHeaders } from "../core/src/rest-records.ts";
 import { startTranscriptionWorker, registerTranscriptionHook, type TranscriptionWorker } from "./transcription-worker.ts";
-import { setTranscriptionWorker } from "./transcription-registry.ts";
-import { assetsDir, MAX_REQUEST_BODY_BYTES } from "./routes.ts";
-import { resolveScribeAuthToken, ensureScribeBearer } from "./scribe-env.ts";
-import { getCachedScribeUrl } from "./scribe-discovery.ts";
-import { TranscribeCppProvider } from "./transcription/providers/transcribe-cpp.ts";
-import { ParakeetMlxProvider } from "./transcription/providers/parakeet-mlx.ts";
-import { OnnxAsrProvider } from "./transcription/providers/onnx-asr.ts";
 import {
+  setTranscriptionReadiness,
+  setTranscriptionReprobe,
+  setTranscriptionWorker,
+  type ReadinessSource,
+  type RuntimeTranscriptionReadiness,
+  type TranscriptionReprobeFn,
+  type TranscriptionReprobeResult,
+} from "./transcription-registry.ts";
+import { assetsDir, MAX_REQUEST_BODY_BYTES } from "./routes.ts";
+import { resolveTranscriptionToken } from "./scribe-env.ts";
+import { getCachedTranscriptionUrl } from "./scribe-discovery.ts";
+import {
+  resolveExplicitTranscriptionModel,
+  resolveTranscriptionCleanupConfig,
+  resolveTranscriptionEngine,
+  resolveTranscriptionHttpExtensions,
   resolveTranscriptionModelId,
-  resolveTranscriptionProviderName,
-  resolveTranscribeCppPaths,
-  transcribeCppInstalled,
-  resolveParakeetMlxBin,
-  resolveParakeetMlxModel,
-  resolveOnnxAsrBin,
-  resolveOnnxAsrModel,
-  parakeetMlxInstalled,
-  onnxAsrInstalled,
 } from "./transcription/select.ts";
-import { readEnvFile, setEnvVar } from "./config.ts";
+import { HttpTranscriptionProvider } from "./transcription/providers/http.ts";
 import { resolveBindHostname } from "./bind.ts";
 import { MirrorManager } from "./mirror-manager.ts";
 import {
@@ -73,13 +74,18 @@ import { join } from "node:path";
 import { TRANSCRIPTION_MODELS, findModel } from "./transcription/models.ts";
 import {
   candidateBinDirs,
+  checkBinaryArch,
+  engineFingerprint,
   managedModelDir,
   resolveCliBinary,
   resolveFfmpeg,
 } from "./transcription/resolve-binary.ts";
 import { WhisperCppProvider } from "./transcription/providers/whisper-cpp.ts";
+import crypto from "node:crypto";
 import { createSubscribeWsBinding, isWebSocketUpgrade } from "./ws-server.ts";
 import { warnLegacyGlobalApiKeys } from "./auth.ts";
+import { cancelTranscriptionScope, runInTranscriptionScope, type TranscriptionScope } from "./transcription/spawn.ts";
+import { validateHubJwt } from "./hub-jwt.ts";
 import pkg from "../package.json" with { type: "json" };
 
 // Register webhook triggers from global config. Replaces the old hardcoded
@@ -93,30 +99,7 @@ function registerConfiguredTriggers(): () => void {
   }
   const unregister = registerTriggers(defaultHookRegistry, config.triggers);
   console.log(`[triggers] registered ${config.triggers.length} trigger(s)`);
-
-  // Soft-deprecation warning: if the dedicated transcription worker is
-  // enabled AND a trigger points at what looks like the same scribe endpoint,
-  // both will process the same attachments. The trigger's `missing_metadata`
-  // guard keeps it idempotent once the worker marks `transcript` on the
-  // attachment, but the noise is worth flagging.
-  const probedScribeUrl = getCachedScribeUrl();
-  if (probedScribeUrl) {
-    const scribeHost = safeHost(probedScribeUrl);
-    for (const t of config.triggers) {
-      if (t.action.send !== "attachment") continue;
-      if (scribeHost && safeHost(t.action.webhook) === scribeHost) {
-        console.warn(
-          `[triggers] "${t.name}" points at scribe (${t.action.webhook}) and the dedicated worker is also enabled; ` +
-          `these may double-fire. Prefer the dedicated worker for /v1/audio/transcriptions and remove this trigger.`,
-        );
-      }
-    }
-  }
   return unregister;
-}
-
-function safeHost(url: string): string | null {
-  try { return new URL(url).host; } catch { return null; }
 }
 
 export interface StartVaultOptions {
@@ -147,6 +130,11 @@ export interface RunningVault {
   hostname: string;
   /** When the listener came up (ISO). */
   startedAt: string;
+  /**
+   * Immediately close live WebSockets authenticated by any of `jtis` (4401) and drop the vault's revocation cache
+   * (P1-7, in-process same-box revocation hook).
+   */
+  revokeTokens(jtis: readonly string[]): number;
   /**
    * Stop within `deadline` ms (default 5000): the listener first (requests in flight finish; whatever is still open at
    * 40% of the deadline is closed), then drain the mirror managers, hooks and workers until shortly before the
@@ -211,6 +199,14 @@ function loadTriggersFor(vaultName: string): number {
     console.error(`[triggers] failed to load runtime triggers for vault "${vaultName}":`, err);
     return 0;
   }
+}
+
+/**
+ * The vaults background work may open: not one whose vault.db is missing (T-700 P0-1) or damaged (R3-P1-15). A worker
+ * that met such a vault mid-loop threw out of its whole tick, and the vaults listed after it waited forever.
+ */
+function servableVaults(): string[] {
+  return listVaults().filter((n) => !vaultDataMissing(n) && vaultUnreadable(n) === null);
 }
 
 /** What start-up did for each vault, for one that appeared while the server runs. Failures are logged, never thrown. */
@@ -331,84 +327,262 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     })());
 
   try {
-    // Load .env before anything reads process.env — otherwise SCRIBE_URL and
-    // friends configured in ~/.parachute/vault/.env are invisible to the
-    // transcription-worker check and the trigger double-fire warning below.
+    // Load .env before anything reads process.env so transcription and auth
+    // settings in ~/.parachute/vault/.env are visible to startup checks.
     ensureConfigDirSync();
     loadEnvFile();
 
     undo.push(registerConfiguredTriggers());
 
-    /**
-     * Start the transcription worker if scribe is discoverable. Scribe URL
-     * resolution order (per `scribe-discovery.ts`): `SCRIBE_URL` env var, then
-     * `~/.parachute/services.json` `parachute-scribe` entry, then nothing.
-     *
-     * Bearer generation (vault#353): if neither `SCRIBE_AUTH_TOKEN` nor the
-     * legacy `SCRIBE_TOKEN` is set, generate a fresh 32-byte base64url bearer
-     * and persist it to vault's `.env` so subsequent restarts use the same
-     * value. Idempotent — calls after the first see the existing token. The
-     * operator (or hub install) is expected to mirror this bearer to scribe's
-     * `SCRIBE_AUTH_TOKEN`; without that mirror, scribe will reject the
-     * Authorization header on a 401 and transcription fails with a friendly
-     * error captured on the transcript note.
-     */
-    // Provider selection uses the shared resolver (local whisper-cpp by default
-    // without legacy remote discovery). Bind this identity when wiring the worker.
-    const providerName = resolveTranscriptionProviderName();
+    // Resolve the transcription engine (`local` | `http` | `off`, honoring
+    // `TRANSCRIPTION_ENGINE` and legacy `TRANSCRIPTION_PROVIDER`).
+    const providerName = resolveTranscriptionEngine();
 
     // Shared worker wiring: the event-driven `attachment:created` hot path + the
-    // REST-retry registry. Same for whichever provider the worker was built with.
-    const wireTranscriptionWorker = (worker: TranscriptionWorker): void => {
+    // REST-retry registry. Same for whichever engine the worker was built with.
+    const wireTranscriptionWorker = (
+      worker: TranscriptionWorker,
+      readiness?: ReadinessSource,
+      reprobe?: TranscriptionReprobeFn | null,
+    ): void => {
       undo.push(registerTranscriptionHook(
         defaultHookRegistry,
         worker,
         (store) => getVaultNameForStore(store as never),
       ));
-      setTranscriptionWorker(worker, providerName);
+      setTranscriptionWorker(worker, providerName, readiness, reprobe);
       undo.push(() => setTranscriptionWorker(null));
     };
 
-    // Fields the worker needs regardless of provider (queue/retention/context).
+    // Fields the worker needs regardless of engine (queue/retention/context/cleanup).
+    const cleanupConfig = resolveTranscriptionCleanupConfig();
+    if (!cleanupConfig && process.env.TRANSCRIPTION_CLEANUP_URL?.trim()) {
+      console.warn("[transcribe] TRANSCRIPTION_CLEANUP_URL is not an http(s) URL; transcript cleanup stays off");
+    }
     const commonWorkerOpts = {
-      vaultList: () => listVaults(),
+      vaultList: () => servableVaults(),
       getStore: (name: string) => getVaultStore(name),
       resolveAssetsDir: (vault: string) => assetsDir(vault),
       getAudioRetention: (vault: string) => readVaultConfig(vault)?.audio_retention ?? "keep",
       getContextPredicates: (vault: string) => readVaultConfig(vault)?.transcription?.context,
+      getTranscriptionDiarize: (vault: string) => readVaultConfig(vault)?.transcription?.diarize,
+      ...(cleanupConfig ? { cleanup: cleanupConfig } : {}),
     };
 
-    if (providerName === "whisper-cpp") {
-      // whisper.cpp's prebuilt CLIs — the local, no-Python path that actually
-      // ships binaries on both macOS (brew bottle) and Linux (release tarball).
-      // The model decides which CLI runs: parakeet-cli or whisper-cli.
-      //
+    if (providerName === "off") {
+      setTranscriptionReadiness({
+        status: "unavailable",
+        provider: "off",
+        code: "missing_provider",
+        reason: "Transcription is turned off (transcription.engine=off).",
+        fixCommand: "parachute config set transcription.engine local",
+      });
+      undo.push(() => setTranscriptionReadiness(null));
+      console.log("[transcribe] engine is off (transcription.engine=off)");
+    } else if (providerName === "local") {
+      // Local whisper.cpp CLIs (`parakeet-cli` / `whisper-cli`).
       // Binaries are resolved through the ladder in `resolve-binary.ts` rather
       // than PATH alone, because a launchd-supervised vault does not inherit a
-      // login shell's PATH — on a Mac, `brew install whisper-cpp` otherwise looks
-      // installed to the operator and invisible to us.
+      // login shell's PATH.
       const model = findModel(resolveTranscriptionModelId());
       if (!model) {
-        console.warn(
-          `[transcribe] TRANSCRIPTION_MODEL="${resolveTranscriptionModelId()}" is not a known model — ` +
-            `valid ids: ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`,
-        );
+        const msg =
+          `TRANSCRIPTION_MODEL="${resolveTranscriptionModelId()}" is not a known model — ` +
+          `valid ids: ${TRANSCRIPTION_MODELS.map((m) => m.id).join(", ")}`;
+        setTranscriptionReadiness({
+          status: "unavailable",
+          provider: "local",
+          code: "missing_provider",
+          reason: msg,
+          fixCommand: "parachute-vault transcription install",
+        });
+        undo.push(() => setTranscriptionReadiness(null));
+        console.warn(`[transcribe] ${msg}`);
       } else {
         const binPath = resolveCliBinary(model.engine);
         const modelPath = join(managedModelDir(), model.filename);
         const ffmpegPath = resolveFfmpeg();
-        if (binPath && existsSync(modelPath)) {
+        const archCheck = binPath ? checkBinaryArch(binPath) : null;
+
+        const makeLocalReadiness = (wp: WhisperCppProvider): (() => RuntimeTranscriptionReadiness) => () => {
+          const st = wp.getProbeState();
+          if (st.status === "starting") {
+            return {
+              status: "starting",
+              provider: "local",
+              reason: "local transcription engine is starting up (boot probe in progress)",
+            };
+          }
+          if (st.status === "engine_broken") {
+            return {
+              status: "engine_broken",
+              provider: "local",
+              reason: st.reason,
+              fixCommand: st.fixCommand,
+              fingerprint: st.fingerprint,
+            };
+          }
+          return { status: "ready", provider: "local" };
+        };
+
+        // A retry's re-probe runs a subprocess in the request; stop() kills it (P1-9).
+        const reprobeScope: TranscriptionScope = { cancelled: false };
+        undo.push(() => cancelTranscriptionScope(reprobeScope));
+
+        const makeProviderReprobe = (wp: WhisperCppProvider): TranscriptionReprobeFn => async () => {
+          const res = await runInTranscriptionScope(reprobeScope, () => wp.reprobeIfChanged());
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: "engine_broken",
+              reason: res.reason,
+              fixCommand: res.fixCommand,
+            };
+          }
+          const avail = await wp.available();
+          if (!avail.ok) {
+            return {
+              ok: false,
+              code: avail.code === "engine_broken" ? "engine_broken" : "missing_provider",
+              reason: avail.reason ?? "local transcription engine is not ready",
+              fixCommand: avail.fixCommand ?? "parachute setup transcription",
+            };
+          }
+          return { ok: true };
+        };
+
+        if (archCheck && !archCheck.ok) {
+          // Wrong-architecture or corrupt binary on disk: fail honestly at boot
+          // without ever spawning it or advertising readiness.
+          let latchedFingerprint = engineFingerprint(binPath, modelPath);
+          let latchedReason = archCheck.reason;
+          let latchedFix = archCheck.fixCommand;
+          setTranscriptionReadiness({
+            status: "engine_broken",
+            provider: "local",
+            reason: latchedReason,
+            fixCommand: latchedFix,
+            // The files as they were found broken; a status read compares
+            // against it to tell "still broken" from "changed since".
+            fingerprint: latchedFingerprint,
+          });
+          undo.push(() => setTranscriptionReadiness(null));
+          let reprobeInflight: Promise<TranscriptionReprobeResult> | null = null;
+          setTranscriptionReprobe(() => {
+            if (reprobeInflight) return reprobeInflight;
+            const run = (async (): Promise<TranscriptionReprobeResult> => {
+              const nextBin = resolveCliBinary(model.engine);
+              const currentFp = engineFingerprint(nextBin, modelPath);
+              if (currentFp === latchedFingerprint) {
+                return { ok: false, code: "engine_broken", reason: latchedReason, fixCommand: latchedFix };
+              }
+              // Taken away rather than replaced: nothing to probe, and not broken either. The latch stays on the old
+              // files, so the next retry after an install probes the new ones.
+              const haveModel = existsSync(modelPath);
+              if (!nextBin || !haveModel) {
+                return {
+                  ok: false,
+                  code: "missing_provider",
+                  reason: `Missing: ${[nextBin ? null : "the transcription engine binary", haveModel ? null : "the model"].filter(Boolean).join(" and ")}.`,
+                  fixCommand: "parachute-vault transcription install",
+                };
+              }
+              const nextFfmpeg = resolveFfmpeg();
+              const candidate = new WhisperCppProvider({
+                binPath: nextBin,
+                engine: model.engine,
+                modelId: model.id,
+                modelPath,
+                ffmpegPath: nextFfmpeg,
+                resolveBinPath: () => resolveCliBinary(model.engine),
+              });
+              const probeRes = await runInTranscriptionScope(reprobeScope, () => candidate.startBootProbe());
+              // Stopped while the probe ran (stop() killed it): latch nothing, start nothing; undo already ran.
+              if (stopping) {
+                return { ok: false, code: "missing_provider", reason: "Parachute is stopping." };
+              }
+              if (!probeRes.ok) {
+                latchedFingerprint = currentFp;
+                latchedReason = probeRes.reason;
+                latchedFix = probeRes.fixCommand;
+                setTranscriptionReadiness({
+                  status: "engine_broken",
+                  provider: "local",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                  fingerprint: latchedFingerprint,
+                });
+                return { ok: false, code: "engine_broken", reason: latchedReason, fixCommand: latchedFix };
+              }
+              const avail = await candidate.available();
+              if (stopping) {
+                return { ok: false, code: "missing_provider", reason: "Parachute is stopping." };
+              }
+              if (!avail.ok) {
+                // Latch these files too, so the next retry doesn't probe them again.
+                latchedFingerprint = currentFp;
+                latchedReason = avail.reason ?? "local transcription engine is not ready";
+                latchedFix = avail.fixCommand ?? "parachute setup transcription";
+                setTranscriptionReadiness({
+                  status: "engine_broken",
+                  provider: "local",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                  fingerprint: latchedFingerprint,
+                });
+                return {
+                  ok: false,
+                  code: avail.code === "engine_broken" ? "engine_broken" : "missing_provider",
+                  reason: latchedReason,
+                  fixCommand: latchedFix,
+                };
+              }
+              // Probe passed after operator replaced the binary/model on disk:
+              // stand up the worker live and clear `engine_broken`.
+              transcriptionWorker = startTranscriptionWorker({
+                ...commonWorkerOpts,
+                provider: candidate,
+              });
+              wireTranscriptionWorker(transcriptionWorker, makeLocalReadiness(candidate), makeProviderReprobe(candidate));
+              console.log(`[transcribe] retry re-probe passed → local ready (${model.label}, ${nextBin})`);
+              return { ok: true };
+            })().finally(() => {
+              reprobeInflight = null;
+            });
+            reprobeInflight = run;
+            return run;
+          });
+          undo.push(() => setTranscriptionReprobe(null));
+          console.warn(`[transcribe] engine_broken: ${archCheck.reason}`);
+        } else if (binPath && existsSync(modelPath)) {
+          const whisperProvider = new WhisperCppProvider({
+            binPath,
+            engine: model.engine,
+            modelId: model.id,
+            modelPath,
+            ffmpegPath,
+            resolveBinPath: () => resolveCliBinary(model.engine),
+          });
           transcriptionWorker = startTranscriptionWorker({
             ...commonWorkerOpts,
-            provider: new WhisperCppProvider({
-              binPath,
-              engine: model.engine,
-              modelPath,
-              ffmpegPath,
-            }),
+            provider: whisperProvider,
+            runBootProbe: true,
+            onBootProbeSettled: (res) => {
+              if (res.ok && res.unproven) {
+                console.warn(`[transcribe] boot probe inconclusive (${res.unproven}); local engine will be judged at first use`);
+              } else if (res.ok) {
+                console.log(`[transcribe] boot probe passed → local ready (${model.label}, ${binPath})`);
+              } else {
+                console.warn(`[transcribe] engine_broken (boot probe failed): ${res.reason}`);
+              }
+            },
           });
-          wireTranscriptionWorker(transcriptionWorker);
-          console.log(`[transcribe] worker started → whisper-cpp (${model.label}, ${binPath})`);
+          wireTranscriptionWorker(
+            transcriptionWorker,
+            makeLocalReadiness(whisperProvider),
+            makeProviderReprobe(whisperProvider),
+          );
+          console.log(`[transcribe] worker started → local (${model.label}, ${binPath}); running boot probe`);
           if (!ffmpegPath) {
             console.warn(
               "[transcribe] ffmpeg was not found — audio still has to be transcoded to 16 kHz mono " +
@@ -416,102 +590,62 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             );
           }
         } else {
-          // Say WHICH piece is missing and where we looked. "Not installed" with
-          // two possible meanings and different fixes for each is not actionable.
+          // Say WHICH piece is missing and where we looked.
           const missing = [
             binPath ? null : `the ${model.engine === "whisper" ? "whisper-cli" : "parakeet-cli"} binary`,
             existsSync(modelPath) ? null : `the model (${model.label}, ${model.sizeMb} MB)`,
           ].filter(Boolean);
+          const reason =
+            `transcription.engine=local but ${missing.join(" and ")} ` +
+            `${missing.length > 1 ? "are" : "is"} missing — run \`parachute-vault transcription install\`.`;
+          setTranscriptionReadiness({
+            status: "unavailable",
+            provider: "local",
+            code: "missing_provider",
+            reason,
+            fixCommand: "parachute-vault transcription install",
+          });
+          undo.push(() => setTranscriptionReadiness(null));
           console.warn(
-            `[transcribe] TRANSCRIPTION_PROVIDER=whisper-cpp but ${missing.join(" and ")} ` +
-              `${missing.length > 1 ? "are" : "is"} missing — run \`parachute-vault transcription install\`. ` +
+            `[transcribe] ${reason} ` +
               `Searched for binaries in: ${candidateBinDirs().slice(0, 4).join(", ")}…`,
           );
         }
       }
-    } else if (providerName === "transcribe-cpp") {
-      // Local, no-Python provider: subprocess a transcribe-cli. Only start the
-      // worker when a runnable CLI + model are actually present — otherwise every
-      // pending item would terminal-fail with `missing_provider`. (v0.1.1 ships a
-      // library, not a CLI, so this gate stays closed until TRANSCRIBE_CPP_BIN or a
-      // build-from-source CLI exists.) `transcribeCppInstalled` is a cheap
-      // existsSync check (no spawn), matching `available()`.
-      const tcPaths = resolveTranscribeCppPaths();
-      if (transcribeCppInstalled(tcPaths)) {
-        transcriptionWorker = startTranscriptionWorker({
-          ...commonWorkerOpts,
-          provider: new TranscribeCppProvider({ binPath: tcPaths.binPath, modelPath: tcPaths.modelPath }),
-        });
-        wireTranscriptionWorker(transcriptionWorker);
-        console.log(`[transcribe] worker started → transcribe-cpp (${tcPaths.modelPath})`);
-      } else {
-        console.log(
-          "[transcribe] TRANSCRIPTION_PROVIDER=transcribe-cpp but no runnable transcribe-cli + model installed — see `parachute-vault transcription status` (v0.1.1 ships a library, not a CLI; set TRANSCRIBE_CPP_BIN or build one)",
-        );
-      }
-    } else if (providerName === "parakeet-mlx" || providerName === "onnx-asr") {
-      // Python-based local providers (scribe-fold Phase 2b): subprocess the
-      // parakeet-mlx / onnx-asr CLI. Only start the worker when a runnable binary
-      // resolves (env override → managed venv → PATH) — otherwise every pending
-      // item would terminal-fail with `missing_provider`. Cheap existsSync check
-      // (no spawn), matching the providers' `available()`.
-      const installed = providerName === "parakeet-mlx" ? parakeetMlxInstalled() : onnxAsrInstalled();
-      if (installed) {
-        const provider =
-          providerName === "parakeet-mlx"
-            ? new ParakeetMlxProvider({
-                binPath: resolveParakeetMlxBin(),
-                model: resolveParakeetMlxModel(),
-              })
-            : new OnnxAsrProvider({ binPath: resolveOnnxAsrBin(), model: resolveOnnxAsrModel() });
-        transcriptionWorker = startTranscriptionWorker({ ...commonWorkerOpts, provider });
-        wireTranscriptionWorker(transcriptionWorker);
-        console.log(`[transcribe] worker started → ${providerName}`);
-      } else {
-        console.log(
-          `[transcribe] TRANSCRIPTION_PROVIDER=${providerName} but no runnable ${providerName} binary found — run \`parachute-vault transcription install\` (see \`transcription status\`)`,
-        );
-      }
     } else {
-      // Default scribe-http path — behavior-preserving (Phase 1). Start the worker
-      // if scribe is discoverable; otherwise transcription is a no-op.
-      //
-      // Scribe URL resolution order (per `scribe-discovery.ts`): `SCRIBE_URL` env
-      // var, then `~/.parachute/services.json` `parachute-scribe` entry, then none.
-      //
-      // Bearer generation (vault#353): if neither `SCRIBE_AUTH_TOKEN` nor the
-      // legacy `SCRIBE_TOKEN` is set, generate a fresh 32-byte base64url bearer
-      // and persist it to vault's `.env` so subsequent restarts use the same
-      // value. The operator (or hub install) mirrors this bearer to scribe.
-      const scribeUrl = getCachedScribeUrl();
-      if (scribeUrl) {
-        const { created, token } = ensureScribeBearer(readEnvFile, setEnvVar);
-        if (created) {
-          process.env.SCRIBE_AUTH_TOKEN = token;
-          console.log("[transcribe] generated SCRIBE_AUTH_TOKEN (32 bytes, base64url) — mirror this value into scribe's config");
-        }
+      // `http` engine — OpenAI-compatible HTTP transcription server.
+      // URL resolution: TRANSCRIPTION_URL → legacy SCRIBE_URL → services.json
+      // `parachute-scribe`. Token: TRANSCRIPTION_TOKEN → legacy SCRIBE_AUTH_TOKEN.
+      const httpUrl = getCachedTranscriptionUrl();
+      if (httpUrl) {
+        const httpProvider = new HttpTranscriptionProvider({
+          url: httpUrl,
+          token: resolveTranscriptionToken(),
+          model: resolveExplicitTranscriptionModel(),
+          httpExtensions: resolveTranscriptionHttpExtensions(),
+        });
         transcriptionWorker = startTranscriptionWorker({
           ...commonWorkerOpts,
-          scribeUrl,
-          scribeToken: resolveScribeAuthToken(),
+          provider: httpProvider,
         });
         wireTranscriptionWorker(transcriptionWorker);
-        console.log(`[transcribe] worker started → ${scribeUrl}`);
+        console.log(`[transcribe] worker started → http (${httpUrl})`);
       } else {
-        // vault#643: was a console.log reading "worker disabled", which states a
-        // fact about the worker and says nothing about the CONSEQUENCE. On a fresh
-        // box the provider resolves to `scribe-http` by default and nothing sets
-        // SCRIBE_URL, so this is the DEFAULT state — and audio silently never
-        // transcribes. Name the consequence, and warn rather than log, because the
-        // box is misconfigured for a feature that is on by default.
+        setTranscriptionReadiness({
+          status: "unavailable",
+          provider: "http",
+          code: "missing_provider",
+          reason:
+            `Engine "${providerName}" has no reachable backend (set transcription.url or TRANSCRIPTION_URL).`,
+          fixCommand: "parachute config set transcription.url <url>",
+        });
+        undo.push(() => setTranscriptionReadiness(null));
         console.warn(
-          "[transcribe] NO transcription provider is reachable — audio attachments " +
+          "[transcribe] NO transcription endpoint is configured — audio attachments " +
             "will be accepted but never transcribed. " +
-            `Provider resolved to "${providerName}". The standalone Scribe service is retired. ` +
-            "For explicit transcription, use `parachute-vault transcription install` and " +
-            "check `parachute-vault transcription status`. Automatic uploads require " +
-            "the selected worker to be active and ready. " +
-            "Set `auto_transcribe.enabled: false` to silence this if you don't want transcription.",
+            `Engine resolved to "${providerName}". Set transcription.url (or TRANSCRIPTION_URL), ` +
+            "switch to local transcription with `parachute-vault transcription install`, " +
+            "or set `transcription.engine: off` / `auto_transcribe.enabled: false`.",
         );
       }
     }
@@ -528,7 +662,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // backfill for pre-existing notes.
     embeddingWorker = new EmbeddingWorker({
       provider: getSharedEmbeddingProvider(),
-      vaultList: () => listVaults(),
+      vaultList: () => servableVaults(),
       getStore: (name: string) => getVaultStore(name),
     });
     undo.push(registerEmbeddingHook(defaultHookRegistry, embeddingWorker, (store) => getVaultNameForStore(store as never)));
@@ -575,23 +709,40 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // Every vault's database opens now, or the vault doesn't start (PLAN §2.2: a part that fails to start stops the
     // program, non-zero). Before this, a database that wouldn't open was logged below and served as 500s. A vault
     // paused for a history import stays closed, as the routes keep it.
-    for (const vaultName of listVaults()) {
+    // A registered vault whose vault.db is gone (T-700 P0-1) is the exception: it is never made again empty. The
+    // others start; it is served as 503 vault_data_missing, and `parachute status` and `doctor` name it.
+    const dataMissing = new Set(listVaults().filter(vaultDataMissing));
+    for (const vaultName of dataMissing) {
+      const e = new VaultDataMissingError(vaultName);
+      console.error(`[vault] ERROR: ${e.message} (${e.path})`);
+    }
+    // A vault.db that is there but damaged (R3-P1-15) is the other exception: one bad file must not take every
+    // healthy vault, the hub and MCP down with it. It is left as it is and served as 503 vault_data_unreadable,
+    // naming the restore; `parachute status` and `doctor` flag it too.
+    const unreadableAtBoot = new Set<string>();
+    const openVaults = () => listVaults().filter((n) => !dataMissing.has(n) && !unreadableAtBoot.has(n));
+    for (const vaultName of openVaults()) {
       try {
         getVaultStore(vaultName);
       } catch (err) {
         if (err instanceof VaultImportPausedError) continue;
+        if (err instanceof VaultDataUnreadableError) {
+          unreadableAtBoot.add(vaultName);
+          console.error(`[vault] ERROR: ${err.message}`);
+          continue;
+        }
         throw new Error(`vault "${vaultName}" could not open its database: ${(err as Error).message ?? err}`);
       }
     }
 
     // Migrate tag schemas from vault.yaml → DB for each vault.
     // Only inserts schemas that don't already exist in the DB (safe across restarts).
-    for (const vaultName of listVaults()) await migrateTagSchemasFor(vaultName);
+    for (const vaultName of openVaults()) await migrateTagSchemasFor(vaultName);
 
     // Migrate existing API keys from config.yaml → per-vault token tables (idempotent)
     {
       const globalCfg = readGlobalConfig();
-      for (const vaultName of listVaults()) migrateKeysFor(vaultName, globalCfg);
+      for (const vaultName of openVaults()) migrateKeysFor(vaultName, globalCfg);
     }
 
     // Load persisted runtime triggers for each vault and register them
@@ -602,7 +753,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // is isolated so one bad vault can't block the others.
     {
       let totalTriggers = 0;
-      for (const vaultName of listVaults()) totalTriggers += loadTriggersFor(vaultName);
+      for (const vaultName of openVaults()) totalTriggers += loadTriggersFor(vaultName);
       if (totalTriggers === 0) {
         console.log("[triggers] no persisted runtime triggers");
       }
@@ -678,8 +829,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
 
       // Stand up every vault whose per-vault config is enabled. Don't block
       // server startup on slow initial exports — kick each off in the background.
-      const vaults = listVaults();
-      if (vaults.length === 0) {
+      const vaults = openVaults();
+      if (listVaults().length === 0) {
         console.log("[mirror] no vaults yet — managers stand up when a vault is made");
       }
       startMirrorFor = (name) => {
@@ -726,13 +877,30 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
         const id = present.has(name) ? vaultIdentity(name) : null;
         if (present.has(name) && (id === null || known.get(name) === null || id === known.get(name))) {
           if (known.get(name) === null && id !== null) known.set(name, id);
+          // Its vault.db missing at boot and put back since: set it up as boot would have (triggers, mirror).
+          if (id !== null && dataMissing.delete(name)) void bootNewVault(name, startMirrorFor, () => known.has(name));
+          // Its vault.db damaged at boot and repaired in place since (the file changed): set it up as boot would have.
+          if (unreadableAtBoot.has(name) && vaultUnreadable(name) === null) {
+            // Opened now: still damaged, it is marked again (and stays here for the next change); else set it up.
+            let readable = true;
+            try { getVaultStore(name); } catch (err) { if (err instanceof VaultDataUnreadableError) readable = false; }
+            if (readable) {
+              unreadableAtBoot.delete(name);
+              void bootNewVault(name, startMirrorFor, () => known.has(name));
+            }
+          }
           continue;
         }
         known.delete(name);
+        dataMissing.delete(name); // gone: whatever comes under this name later is a new vault
+        unreadableAtBoot.delete(name);
         forgetVault(name, (n) => subscribeWs.closeVault(n));
       }
       for (const name of present) {
         if (known.has(name)) continue;
+        // Its vault.yaml written, its vault.db not yet (a `vault new` mid-way): set up at a later look, once it is.
+        if (vaultIdentity(name) === null) continue;
+        dataMissing.delete(name);
         known.set(name, vaultIdentity(name));
         void bootNewVault(name, startMirrorFor, () => known.has(name));
       }
@@ -741,6 +909,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     // triggers, mirror and sockets before the new store is handed out, then set the new vault up.
     setVaultReplacedHandler((name) => {
       known.delete(name);
+      dataMissing.delete(name);
+      unreadableAtBoot.delete(name);
       forgetVault(name, (n) => subscribeWs.closeVault(n));
       known.set(name, null);
       void Promise.resolve().then(() => {
@@ -750,6 +920,24 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
       });
     });
     undo.push(() => setVaultReplacedHandler(null));
+
+    // T-668 Phase 2.3: the notification outbox drain (push-outbox.ts) — woken by each notification write, and on a
+    // timer for what came due while the box was off; plus the hourly purge of expired notifications.
+    const pushOutbox = startPushOutbox({
+      openVaults: () => openVaultStores(),
+      getStore: (name) => {
+        try {
+          return getVaultStore(name);
+        } catch {
+          return null;
+        }
+      },
+    });
+    setNotificationWake((name) => pushOutbox.wake(name));
+    undo.push(() => {
+      setNotificationWake(null);
+      pushOutbox.stop();
+    });
     const syncTimer = setInterval(() => syncVaults(), VAULT_SYNC_MS);
     syncTimer.unref?.();
     undo.push(() => clearInterval(syncTimer));
@@ -794,7 +982,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           // `Mcp-Session-Id` is the streamable-HTTP MCP session the client echoes
           // back. (Claude Code is a CLI → no CORS → unaffected. The hub already
           // exposes WWW-Authenticate; this matches it on the resource server.)
-          "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link",
+          "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link, X-Parachute-Warnings",
         };
         // Every /api/notes answer, success or error, says the route is leaving (SPEC §5.1; gone at 1.0):
         // `Deprecation: true` and a `Link` to its /api/records successor (added to any Link the route set). A browser
@@ -812,6 +1000,56 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           return new Response(null, { status: 204, headers: corsHeaders });
         }
 
+        // Same-box immediate revocation push (P1-7): loopback-only, authenticated by VAULT_AUTH_TOKEN or a
+        // hub-signed JWT carrying `parachute:revocations:push`. Immediately closes every live WS authenticated by the
+        // revoked jti(s) and drops the vault's revocation cache without waiting for the periodic B2 sweep.
+        if (path === "/internal/revocations") {
+          if (req.method !== "POST") {
+            return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { allow: "POST" } });
+          }
+          const peer = server.requestIP(req)?.address ?? "";
+          if (peer !== "127.0.0.1" && peer !== "::1" && peer !== "::ffff:127.0.0.1") {
+            return Response.json({ error: "forbidden", message: "loopback only" }, { status: 403 });
+          }
+          const authHeader = req.headers.get("authorization");
+          const bearer = authHeader && /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+          if (!bearer) {
+            return Response.json({ error: "unauthorized" }, { status: 401 });
+          }
+          const envToken = process.env.VAULT_AUTH_TOKEN?.trim() ?? "";
+          let authorized = false;
+          if (envToken.length > 0) {
+            const a = Buffer.from(bearer, "utf8");
+            const b = Buffer.from(envToken, "utf8");
+            if (a.length === b.length && crypto.timingSafeEqual(a, b)) authorized = true;
+          }
+          if (!authorized) {
+            try {
+              const claims = await validateHubJwt(bearer);
+              // The hub's push-only scope (hub vault-revocation-push.ts REVOCATION_PUSH_SCOPE): good for this route only.
+              if (!claims.scopes.includes("parachute:revocations:push")) {
+                return Response.json({ error: "insufficient_scope" }, { status: 403 });
+              }
+              authorized = true;
+            } catch {
+              return Response.json({ error: "unauthorized" }, { status: 401 });
+            }
+          }
+          let body: unknown;
+          try {
+            body = await req.json();
+          } catch {
+            return Response.json({ error: "invalid_request", message: "body must be JSON" }, { status: 400 });
+          }
+          const rawJtis = (body && typeof body === "object" && "jtis" in body) ? (body as { jtis: unknown }).jtis : undefined;
+          if (!Array.isArray(rawJtis) || rawJtis.length > 1000) {
+            return Response.json({ error: "invalid_request", message: "jtis must be an array (max 1000)" }, { status: 400 });
+          }
+          const jtis = rawJtis.filter((j): j is string => typeof j === "string" && j.length > 0 && j.length <= 256);
+          const closed = subscribeWs.revokeTokens(jtis);
+          return Response.json({ ok: true, revoked: jtis.length, closed }, { status: 200 });
+        }
+
         // Refuse before WS upgrade and before any route can open/maintain a paused DB.
         const vaultSegment = /^\/vault\/([^/]+)/.exec(path)?.[1];
         const vaultsNow = vaultSegment ? listVaults() : null;
@@ -822,6 +1060,11 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
             if (!(err instanceof VaultImportPausedError)) throw err;
             return said(Response.json({ error_type: err.error_type, message: err.message }, { status: 503, headers: corsHeaders }));
           }
+          // Its database gone (T-700 P0-1): every door answers 503 naming it, before any route could make it again empty.
+          if (vaultDataMissing(vaultSegment)) return said(vaultUnavailableResponse(new VaultDataMissingError(vaultSegment), corsHeaders)!);
+          // Its database damaged (R3-P1-15): 503 naming the restore, until the file changes.
+          const damaged = vaultUnreadable(vaultSegment);
+          if (damaged) return said(vaultUnavailableResponse(damaged, corsHeaders)!);
         }
 
         // Live-query WebSocket upgrade — detected BEFORE the fetch pipeline because
@@ -853,8 +1096,8 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           if (err instanceof VaultImportPausedError || err instanceof MirrorRetiredError) {
             return said(Response.json({ error_type: err.error_type, message: err.message }, { status: err.status, headers: corsHeaders }));
           }
-          const beingMade = beingMadeResponse(err, corsHeaders);
-          if (beingMade) return said(beingMade);
+          const unavailable = vaultUnavailableResponse(err, corsHeaders);
+          if (unavailable) return said(unavailable);
           console.error(`[${req.method} ${path}]`, err);
           return said(Response.json(
             { error: "Internal server error" },
@@ -890,7 +1133,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
     }, STOP_POLL_MS);
     stopTimer.unref();
 
-    return { port: server.port ?? port, hostname, startedAt, stop };
+    return { port: server.port ?? port, hostname, startedAt, revokeTokens: subscribeWs.revokeTokens, stop };
   } catch (err) {
     await stop({ reason: "start failed" });
     throw err;

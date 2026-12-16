@@ -177,18 +177,22 @@ on it unchanged (46 pass, 0 fail, on the tarball and the npm install). What chan
   `revoke-token`, `version --json`, `parachute-vault create`) is unchanged. The new front door (`parachute help`,
   `setup --embedded`, `keys new`) maps onto the same code. On an embedded home the old names print no deprecation
   line and nothing is counted. `parachute changes --json` lists every old name and what replaced it.
-- **MCP: 11 tools, with the old names listed as aliases.** An admin key sees all 11, a write key 9 and a read key
+- **MCP: 11 tools, with seven old names listed as aliases** (the ones Prism's allowlists name; since T-700 K-8 every other old name is callable but unlisted). An admin key sees all 11, a write key 9 and a read key
   6. "Record" is the noun (Aaron, 11-07): `query-notes`, `create-note`, `update-note`, `delete-note` and `list-tags`
   become `query-records`, `create-record`, `update-record`, `delete-record` and `list-types`, which speak `body`
   (was `content`), `fields` (was `metadata`), `records` for a batch and `{id}` for an anchor, and give `tags` as
   plain labels next to `types`. `request-attachment-upload` and `-download` become `attachment-url` (its `note` is
   `record`); `find-path` becomes `query-records` with `path_between`; the tag tools become `manage-types`;
-  `manage-token` becomes `manage-keys`. Every old name is still in `tools/list` through 0.9 (its description starts
-  "Deprecated") and answers exactly as on 0.8, so your allowlists in `agent-profiles.ts` keep working; the old
-  names go at 1.0, and each use is counted in the home's `run/deprecations.json` meanwhile (not on an embedded
-  home). Add the record names and `attachment-url` when you move, and `manage-types` and `manage-keys` to the
-  admin-only list (`lib.mjs:19`) so that check still covers them. A write key's `tools/list` holds 17 entries, 9
-  tools and 8 aliases, in about 11k characters; on 0.8 the same key sees 11 tools in about 61k. Since T-476 a write
+  `manage-token` becomes `manage-keys`. Every old name answers exactly as on 0.8 until 1.0, and each use is counted
+  in the home's `run/deprecations.json` meanwhile (not on an embedded home). Since 0.9.1 (T-700 K-8) only the old
+  names your allowlists in `agent-profiles.ts` name stay in `tools/list` (`query-notes`, `create-note`,
+  `update-note`, `delete-note`, `list-tags`, `find-path`, `request-attachment-download`; each description starts
+  "Deprecated"), so your allowlists keep working; they leave the list once Prism names the record tools. The
+  admin-only old names (`update-tag`, `delete-tag`, `rename-tag`, `merge-tags`, `prune-schema`, `manage-token`) and
+  `request-attachment-upload` are no longer listed but still answer: your suite's "admin token sees the admin verbs"
+  turns from PASS to INFO. Add the record names and `attachment-url` when you move, and `manage-types` and
+  `manage-keys` to the admin-only list (`lib.mjs:19`) so that check still covers them. A write key's `tools/list` holds 19 entries,
+  12 tools and 7 old names; on 0.8 the same key sees 11 tools in about 61k characters. Since T-476 a write
   or admin key also sees `add-attachment`, which stores a small file sent in the call (0.8 has it too); add it to an
   allowlist if a Prism agent should store files.
 - **Types and tags.** A tag with fields or parents is a type. Notes gain `types` (the types among their tags) next

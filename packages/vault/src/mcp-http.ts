@@ -16,10 +16,9 @@
  */
 
 import { NOTE_TOOL_NAMES } from "../core/src/mcp-records.ts";
-import { recordErrorData } from "../core/src/mcp-surface.ts";
+import { callableTool, listedTools, recordErrorData, type McpCaller } from "../core/src/mcp-surface.ts";
+import { tagScopedToolRefusal } from "../core/src/mcp-scope.ts";
 import { toolAnnotations } from "../core/src/mcp-annotations.ts";
-import { writeMaySetVaultDescription } from "../core/src/type-write.ts";
-import { readVaultConfig } from "./config.ts";
 import { mcpCallResult } from "../core/src/mcp-result.ts";
 import { internalRefusal, refusalOfError, refusalResult, unknownToolRefusal, type McpRefusal } from "../core/src/mcp-refusal.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -29,30 +28,15 @@ import { APPLET_URI_PREFIX, MCP_APP_MIME, OPEN_PREFIX, appletUri, approvalKeys, 
 import { boxDocs, generateScopedMcpTools, getServerInstruction, scopedProjection } from "./mcp-tools.ts";
 import { handleModernMcp, isLegacyRequest } from "./mcp-modern.ts";
 import { vaultSkillSource } from "./mcp-skills.ts";
+import { skillsHiddenForPin } from "../core/src/skills-rev.ts";
+import { getVaultStore } from "./vault-store.ts";
 import type { AuthResult } from "./auth.ts";
 import type { McpToolDef } from "../core/src/mcp.ts";
 import { mcpToolErrorLine } from "../core/src/mcp-error-log.ts";
 import { withRefusalDocs, withWarningDocs, type DocsContext } from "../core/src/docs-tool.ts";
 import { declaresFilesExtension, schemaForClient } from "../core/src/attachment/inline.ts";
 import { hasScopeForVault } from "./scopes.ts";
-import type { VaultVerb } from "./scopes.ts";
 import { PARACHUTE_VERSION } from "../core/src/version.ts";
-
-/**
- * Required verb for an MCP tool. Reads `tool.requiredVerb` from the tool
- * metadata — every core tool stamps this (vault#376) so the filter is data,
- * not a side-table that can drift. The discovery + dispatch paths below
- * call this with the tool object so a future tool that forgets to stamp
- * falls into the default-deny branch.
- *
- * Default-deny: unknown tools require `write`. Keeps accidental reads of
- * a not-yet-mapped mutation tool from slipping past. (`admin` would be
- * safer-still but would refuse vault-info-style read tools to write-scope
- * callers; `write` is the right middle ground.)
- */
-function requiredVerbForTool(tool: { requiredVerb?: VaultVerb }): VaultVerb {
-  return tool.requiredVerb ?? "write";
-}
 
 /** A record tool's refusal in record words: the hints this door adds, and `record_id` for `note_id` (T-407). The
  *  message is already in record words (the record tool's errorOut). */
@@ -94,6 +78,7 @@ export async function handleScopedMcp(
       vaultName,
       projection: () => scopedProjection(vaultName, auth),
       queryRecords: tools.byName("query-records"),
+      ...(auth.skills_pin ? { isWithheld: () => skillsHiddenForPin(getVaultStore(vaultName).db, auth.skills_pin) } : {}),
     });
     return handleModernMcp(req, { serverName, instruction, tools, skills, views: view ? appletViews(tools, view, vaultName) : undefined }, parsedBody);
   }
@@ -196,22 +181,21 @@ export function toolSurface(
 } {
   const mcpTools = getTools();
 
-  // Filter the advertised tool list to what the caller's scopes actually
-  // permit for THIS vault. Callers without write don't see mutation tools at
-  // all — matches the prior behavior of the read/full permission model but
-  // now driven by per-vault scope inheritance. With manage-token (vault#376)
-  // requiring `admin`, callers without admin don't see it at all — the AI
-  // never knows it could mint child tokens, eliminating that escalation
-  // vector by listing.
-  const visibleTools = mcpTools.filter((t) =>
-    hasScopeForVault(auth.scopes, vaultName, requiredVerbForTool(t)),
-  );
+  // One list and one call rule for every door (core mcp-surface.ts, T-700 K-8): tools/list shows what this key may
+  // call on THIS vault, less the old names 1.0 removes; a call reaches what it may call, old names too. A caller
+  // without admin never sees or reaches manage-keys (vault#376: no minting child tokens), and a tag-scoped key reaches
+  // only the tools core mcp-scope.ts narrows (deny by default).
+  const tagScoped = auth.scoped_tags != null;
+  const caller: McpCaller = {
+    hasVerb: (verb) => hasScopeForVault(auth.scopes, vaultName, verb),
+    tagScoped,
+    member: auth.member === true,
+  };
+  const visibleTools = listedTools(mcpTools, caller);
+  const callable = (name: string) => callableTool(mcpTools, caller, name);
 
-  // The caller's level here: two tools reach further at a higher one (mcp-annotations.ts BY_LEVEL). Whether it may set
-  // the vault's description now (toolAnnotations' `describes`): never with a tag scope; a writer while there is none.
-  const tagScoped = (auth.scoped_tags?.length ?? 0) > 0;
+  // The caller's level here: `attachment-url` uploads for a writer and only downloads for a reader (mcp-annotations.ts BY_LEVEL).
   const level = hasScopeForVault(auth.scopes, vaultName, "admin") && !tagScoped ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
-  const describes = !tagScoped && (level === "admin" || (level === "write" && writeMaySetVaultDescription(readVaultConfig(vaultName)?.description, "a description", { member: auth.member === true })));
   // The level that decides what is listed (a tag-scoped admin sees manage-keys): what an unknown tool's refusal says
   // the caller has (T-476), so it never tells an admin to ask for admin.
   const listed = hasScopeForVault(auth.scopes, vaultName, "admin") ? "admin" : hasScopeForVault(auth.scopes, vaultName, "write") ? "write" : "read";
@@ -228,12 +212,16 @@ export function toolSurface(
     // `meta`: the request's `_meta` (T-476: a file argument is marked `x-mcp-file` only for a client that declared the
     // file-transfer extension).
     list: async (meta?: unknown) => [
-      ...visibleTools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
-        annotations: toolAnnotations(t.name, level, describes), // T-456: a client can tell a read from a change (mcp-annotations.ts)
-      })),
+      ...visibleTools.map((t) => {
+        const annotations = toolAnnotations(t.name, level); // T-456: a client can tell a read from a change (mcp-annotations.ts)
+        return {
+          name: t.name,
+          title: annotations.title,
+          description: t.description,
+          inputSchema: schemaForClient(t.inputSchema, declaresFilesExtension(meta)),
+          annotations,
+        };
+      }),
       ...(await approved()).map((a) => {
         const t = openTool(a, vaultName);
         return { name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: t.annotations, _meta: t._meta };
@@ -245,16 +233,23 @@ export function toolSurface(
     // T-476: every refusal carries `docs`, the page with its fix for this version (docs-tool.ts).
     call: async (request) => withRefusalDocs(await callTool(request), docs),
     applets: approved,
-    byName: (name) => visibleTools.find((t) => t.name === name),
+    byName: callable,
   };
 
   async function callTool(request: { params: { name: string; arguments?: Record<string, unknown> } }): Promise<any> {
     const { name, arguments: args } = request.params;
-    // Dispatch against the FILTERED tool list: a tool the caller can't see in `tools/list` can't be called either
-    // (vault#376), and the refusal is the same as for a tool that doesn't exist, so nothing leaks.
-    const tool = visibleTools.find((t) => t.name === name)
+    // A tool above this key's level (vault#376) is refused exactly as a tool that doesn't exist, so nothing
+    // leaks; one its level has but its tag scope doesn't cover (K-8) is refused as tag_scope_violation, below. An old name 1.0 removes is unlisted but still callable.
+    const tool = callable(name)
       ?? (name.startsWith(OPEN_PREFIX) ? (await approved()).map((a) => openTool(a, vaultName)).find((t) => t.name === name) : undefined);
-    if (!tool) return refusalResult(unknownToolRefusal(name, listed));
+    if (!tool) {
+      // A tool this key's level has but its tag scope doesn't cover is refused as tag scope, as manage-types'
+      // whole-vault actions are; the same key without the scope sees it listed, so naming the reason leaks nothing.
+      if (tagScoped && callableTool(mcpTools, { ...caller, tagScoped: false }, name)) {
+        return refusalResult(refusalOfError(tagScopedToolRefusal(name, auth.scoped_tags ?? []))!);
+      }
+      return refusalResult(unknownToolRefusal(name, listed));
+    }
     try {
       // `resultContent`, when a tool defines it, decides the content blocks (read-attachment's image, the note
       // aliases' nudge); mcpCallResult adds `structuredContent` where a client needs it (T-456), and answers a

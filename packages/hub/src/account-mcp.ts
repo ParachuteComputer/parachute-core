@@ -49,7 +49,7 @@ import { keyLevelOnVault, levelSatisfies } from "./key-level.ts";
 import type { KeyClaim } from "./keys.ts";
 import { inviteToVault, nameOnVault, openInvites, takeBackInvite } from "./share-invites.ts";
 import { getUserById, isHubAdmin, vaultVerbsForUserVault } from "./users.ts";
-import { sharedWith, wordsFor } from "./vault-words.ts";
+import { ownsShared, sharedWith, wordsFor } from "./vault-words.ts";
 
 /** Hub account sentinel — account ≡ box. */
 export const HUB_ACCOUNT_ID = "self";
@@ -144,14 +144,15 @@ export interface AccountToolContext {
   signToken?: (db: Database, opts: SignAccessTokenOpts) => Promise<{ token: string }>;
 }
 
-/** MCP tool annotations (T-456): what a tool does to the account, so a client can tell a read from a change. */
+/** MCP tool annotations (T-456, T-573): display title and what a tool does to the account, so a client can tell a read from a change. */
 export interface AccountToolAnnotations {
+  title: string;
   readOnlyHint: boolean;
   destructiveHint: boolean;
   idempotentHint: boolean;
   openWorldHint: boolean;
 }
-const READ_ONLY: AccountToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 
 export interface AccountMcpTool {
   name: string;
@@ -298,7 +299,9 @@ export function briefRows(ctx: AccountToolContext, coverage: Coverage = resolveC
   const rows = coverage.vaults.flatMap((v) => {
     const level = keyLevelOnVault(ctx.db, ctx.principal, v.name);
     if (level === null) return [];
-    return [{ name: v.name, level, ...sharedWith(ctx.db, ctx.principal.userId, v.name, now), for: words.get(v.name)?.for ?? null }];
+    const s = sharedWith(ctx.db, ctx.principal.userId, v.name, now);
+    // T-641: a shared vault is theirs only while nobody else there may write its skills (vault-words.ts ownsShared).
+    return [{ name: v.name, level, ...s, owned: !s.shared || ownsShared(ctx.db, ctx.principal.userId, v.name, now), for: words.get(v.name)?.for ?? null }];
   });
   const hint = [...words].find(([, w]) => w.main)?.[0] ?? null;
   const main = mainOf(rows, hint);
@@ -307,7 +310,7 @@ export function briefRows(ctx: AccountToolContext, coverage: Coverage = resolveC
 
 const listVaultsTool: AccountMcpTool = {
   name: "list-vaults",
-  annotations: READ_ONLY,
+  annotations: { title: "List vaults", ...READ_ONLY },
   description:
     "List the vaults this connection can reach: each one's name, URL and version, your level there (`level`), whether " +
     "other people read it (`shared`), which is the person's main vault (`main`), and their own line on what it is for " +
@@ -332,9 +335,12 @@ const listVaultsTool: AccountMcpTool = {
   },
 };
 
+/** The longest description `create-vault` takes (T-573). */
+const MAX_VAULT_DESCRIPTION = 10_000;
+
 const createVaultTool: AccountMcpTool = {
   name: "create-vault",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { title: "Create vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
     `${CREATE_VAULT_RULE} Creates a new vault on this hub. Returns the new vault's name and URL. ` +
     "Does not return a vault token — mint one out of band if you need a credential.",
@@ -344,6 +350,11 @@ const createVaultTool: AccountMcpTool = {
       name: {
         type: "string",
         description: "The vault name (lowercase letters, numbers, hyphens, and underscores).",
+      },
+      description: {
+        type: "string",
+        description: "Optional description for the new vault (included in AI connections' initialize instructions).",
+        maxLength: 10_000,
       },
     },
     required: ["name"],
@@ -356,11 +367,33 @@ const createVaultTool: AccountMcpTool = {
         "This connection was not granted permission to create vaults.",
       );
     }
+    let description: string | undefined;
+    if (args.description !== undefined) {
+      if (typeof args.description !== "string") {
+        throw new AccountToolError(
+          "invalid_description",
+          "description must be a string.",
+        );
+      }
+      const trimmed = args.description.trim();
+      // Every AI connection's instructions carry it, and it reaches the vault CLI as one argument: keep it short.
+      if (trimmed.length > MAX_VAULT_DESCRIPTION) {
+        throw new AccountToolError(
+          "invalid_description",
+          `description is ${trimmed.length} characters; at most ${MAX_VAULT_DESCRIPTION}.`,
+        );
+      }
+      if (trimmed.length > 0) {
+        description = trimmed;
+      }
+    }
     const rawName = typeof args.name === "string" ? args.name : "";
     const provisioned = await provisionVault(rawName, {
       db: ctx.db,
       issuer: ctx.issuer,
       manifestPath: ctx.manifestPath,
+      ...(getUserById(ctx.db, ctx.principal.userId) ? { ownerUserId: ctx.principal.userId } : {}),
+      ...(description !== undefined ? { description } : {}),
       ...(ctx.runCommand ? { runCommand: ctx.runCommand } : {}),
     });
     if (!provisioned.ok) {
@@ -379,7 +412,11 @@ const createVaultTool: AccountMcpTool = {
     if (!provisioned.created) {
       throw new AccountToolError("vault_taken", "That vault name is already taken.");
     }
-    return { name: provisioned.entry.name, url: provisioned.entry.url };
+    return {
+      name: provisioned.entry.name,
+      url: provisioned.entry.url,
+      ...(description !== undefined ? { description } : {}),
+    };
   },
 };
 
@@ -394,7 +431,7 @@ function throwGrant(err: unknown): never {
 
 const grantAccessTool: AccountMcpTool = {
   name: "grant-access",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // can lower a role already there
+  annotations: { title: "Grant vault access", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, // can lower a role already there
   description:
     "Give a Nostr pubkey access to one vault. Creates a key-only hub user if the " +
     "pubkey is not yet linked. Writes one user_vaults row — does not replace the " +
@@ -443,7 +480,7 @@ const grantAccessTool: AccountMcpTool = {
 
 const revokeAccessTool: AccountMcpTool = {
   name: "revoke-access",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  annotations: { title: "Revoke vault access", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   description:
     "Remove one vault grant from a Nostr pubkey. Their apps' tokens and consent for that vault " +
     "end at once. Leaves the hub user and any other vaults in place. Refuses the hub owner " +
@@ -473,7 +510,7 @@ const revokeAccessTool: AccountMcpTool = {
 
 const listAccessTool: AccountMcpTool = {
   name: "list-access",
-  annotations: READ_ONLY,
+  annotations: { title: "List vault access", ...READ_ONLY },
   description:
     "List pubkey → vault grants this connection can admin. Omit `vault` for every " +
     "such grant; pass it to filter to one vault. Password-only users without a " +
@@ -518,7 +555,7 @@ function needsTheirKey(ctx: AccountToolContext): void {
 
 const inviteToVaultTool: AccountMcpTool = {
   name: "invite-to-vault",
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { title: "Invite to vault", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   description:
     "Invite someone to one vault, by name. Answers a link that works once, for 7 days: whoever accepts it with their " +
     "own Nostr key becomes a member of the vault (read and write, never admin), named as you named them. The code " +
@@ -546,7 +583,7 @@ const inviteToVaultTool: AccountMcpTool = {
 
 const takeBackInviteTool: AccountMcpTool = {
   name: "take-back-invite",
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  annotations: { title: "Cancel vault invite", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   description: "Take back an invite to a vault nobody has accepted yet (its id is in list-access's `invites`).",
   inputSchema: {
     type: "object",

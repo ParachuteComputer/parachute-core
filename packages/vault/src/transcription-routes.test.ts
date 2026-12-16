@@ -12,7 +12,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildTranscriptionSnapshot, handleTranscriptionGet } from "./transcription-routes.ts";
+import {
+  buildTranscriptionSnapshot,
+  handleTranscriptionGet,
+  handleTranscriptionPut,
+} from "./transcription-routes.ts";
 
 const ORIG = { ...process.env };
 let home: string;
@@ -43,14 +47,25 @@ beforeEach(() => {
   // means nothing resolves unless a test puts it there.
   process.env.PATH = "";
   delete process.env.WHISPER_CPP_BIN_DIR;
+  delete process.env.TRANSCRIPTION_ENGINE;
   delete process.env.TRANSCRIPTION_PROVIDER;
+  delete process.env.TRANSCRIPTION_URL;
   delete process.env.SCRIBE_URL;
   delete process.env.TRANSCRIPTION_MODEL;
 });
 
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
-  for (const k of ["PARACHUTE_HOME", "PATH", "WHISPER_CPP_BIN_DIR", "TRANSCRIPTION_PROVIDER", "TRANSCRIPTION_MODEL", "SCRIBE_URL"]) {
+  for (const k of [
+    "PARACHUTE_HOME",
+    "PATH",
+    "WHISPER_CPP_BIN_DIR",
+    "TRANSCRIPTION_ENGINE",
+    "TRANSCRIPTION_PROVIDER",
+    "TRANSCRIPTION_MODEL",
+    "TRANSCRIPTION_URL",
+    "SCRIBE_URL",
+  ]) {
     if (ORIG[k] === undefined) delete process.env[k];
     else process.env[k] = ORIG[k];
   }
@@ -69,39 +84,40 @@ function installFfmpeg() {
   present.add(join(home, "ff", "ffmpeg"));
 }
 
-describe("snapshot — the default provider on a fresh box", () => {
-  test("nothing configured → whisper-cpp, and it reports what's missing", () => {
-    // The fresh-install state. This used to resolve to `scribe-http` with no
-    // scribe anywhere — a provider that could never run, which is how audio was
-    // accepted and silently never transcribed. The default is now the local
-    // provider, so "not ready" is a list of things `transcription install`
-    // fixes rather than a dead end.
+describe("snapshot — the default engine on a fresh box", () => {
+  test("nothing configured → local, and it reports what's missing", () => {
     const s = buildTranscriptionSnapshot(deps(false));
-    expect(s.provider).toBe("whisper-cpp");
+    expect(s.provider).toBe("local");
     expect(s.ready).toBe(false);
     expect(s.reason).toMatch(/parakeet-cli|model file|ffmpeg/);
     expect(s.fix_command).toBe("parachute-vault transcription install");
   });
 
-  test("a box with a reachable scribe still resolves to scribe-http", () => {
-    // The flip's safety property, asserted at the snapshot level: an operator
-    // running scribe today configured it by NOT setting TRANSCRIPTION_PROVIDER,
-    // so the flip must not move them off it.
+  test("a box with a legacy SCRIBE_URL still resolves to http", () => {
     process.env.SCRIBE_URL = "http://127.0.0.1:1943";
     const s = buildTranscriptionSnapshot(deps(true));
-    expect(s.provider).toBe("scribe-http");
-    // ...and with a worker live, it reports as working rather than as broken.
+    expect(s.provider).toBe("http");
     expect(s.ready).toBe(true);
   });
 
-  test("an explicitly-pinned scribe-http with nothing behind it still says why", () => {
+  test("an explicitly-pinned http (or legacy scribe-http) with nothing behind it still says why", () => {
     process.env.TRANSCRIPTION_PROVIDER = "scribe-http";
     const s = buildTranscriptionSnapshot(deps(false));
-    expect(s.provider).toBe("scribe-http");
+    expect(s.provider).toBe("http");
     expect(s.ready).toBe(false);
     expect(s.reason).toMatch(/no reachable backend/);
-    expect(s.reason).toMatch(/whisper-cpp/);
+    expect(s.reason).toMatch(/local/);
     expect(s.fix_command).toBeTruthy();
+  });
+
+  test("TRANSCRIPTION_ENGINE=off reports unavailable and not active", () => {
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    const s = buildTranscriptionSnapshot(deps(false));
+    expect(s.provider).toBe("off");
+    expect(s.ready).toBe(false);
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.reason).toContain("off");
   });
 });
 
@@ -214,5 +230,215 @@ describe("GET handler", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     const body = (await res.json()) as { ready: boolean };
     expect(typeof body.ready).toBe("boolean");
+  });
+});
+
+describe("snapshot — T-701 C1 header arch check & boot probe states", () => {
+  beforeEach(() => {
+    process.env.TRANSCRIPTION_PROVIDER = "whisper-cpp";
+    installBinary("parakeet-cli");
+    installModel("ggml-parakeet-tdt-0.6b-v3-q4_k.bin");
+    installFfmpeg();
+  });
+
+  test("wrong-arch binary reports status=engine_broken, ready=false, fix=parachute setup transcription", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(false),
+      checkBinaryArchImpl: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "parakeet-cli is built for linux/x86-64 (ELF), which does not match this linux/arm64 host — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("engine_broken");
+    expect(s.error_code).toBe("engine_broken");
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.reason).toContain("x86-64");
+    expect(s.fix_command).toBe("parachute setup transcription");
+  });
+
+  test("boot probe starting reports status=starting, ready=false, restart_required=false", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(true),
+      readiness: {
+        status: "starting",
+        provider: "whisper-cpp",
+        reason: "whisper-cpp is starting up (boot probe in progress)",
+      },
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("starting");
+    expect(s.error_code).toBeNull();
+    expect(s.active).toBe(true);
+    expect(s.restart_required).toBe(false);
+  });
+
+  test("failed boot probe reports status=engine_broken with repair hint", () => {
+    const s = buildTranscriptionSnapshot({
+      ...deps(true),
+      readiness: {
+        status: "engine_broken",
+        provider: "whisper-cpp",
+        reason: "parakeet-cli failed startup probe (exit 127): libggml.so missing — run `parachute setup transcription`",
+        fixCommand: "parachute setup transcription",
+      },
+    });
+    expect(s.ready).toBe(false);
+    expect(s.status).toBe("engine_broken");
+    expect(s.error_code).toBe("engine_broken");
+    expect(s.active).toBe(false);
+    expect(s.restart_required).toBe(false);
+    expect(s.fix_command).toBe("parachute setup transcription");
+  });
+
+  test("after a repair on disk, the broken engine reads as 'retry or restart to try it', not the old reason", () => {
+    const broken = {
+      status: "engine_broken" as const,
+      provider: "whisper-cpp",
+      reason: "parakeet-cli is built for linux/x86-64 (ELF) — run `parachute setup transcription`",
+      fixCommand: "parachute setup transcription",
+      fingerprint: "boot-files",
+    };
+    // Same files as at boot: still broken, old reason.
+    const still = buildTranscriptionSnapshot({ ...deps(false), readiness: broken, fingerprintImpl: () => "boot-files" });
+    expect(still.status).toBe("engine_broken");
+    expect(still.reason).toContain("x86-64");
+    expect(still.restart_required).toBe(false);
+
+    // The operator ran the repair: files changed, and they pass on their own.
+    const fixed = buildTranscriptionSnapshot({ ...deps(false), readiness: broken, fingerprintImpl: () => "new-files" });
+    expect(fixed.status).toBe("engine_broken");
+    // Not "ready": only a fresh start's probe can say the new files work.
+    expect(fixed.ready).toBe(false);
+    expect(fixed.active).toBe(false);
+    expect(fixed.restart_required).toBe(true);
+    expect(fixed.reason).toContain("Retry a failed transcription");
+    expect(fixed.reason).toContain("restart");
+    expect(fixed.fix_command).toBe("parachute restart");
+
+    // Files changed, but the binary on disk is still for another machine: a restart wouldn't help.
+    const stillWrong = buildTranscriptionSnapshot({
+      ...deps(false),
+      readiness: broken,
+      fingerprintImpl: () => "new-files",
+      checkBinaryArchImpl: () => ({
+        ok: false,
+        code: "engine_broken",
+        binaryFormat: "elf",
+        binaryArch: "linux/x86-64",
+        hostPlatform: "linux",
+        hostArch: "arm64",
+        reason: "built for linux/x86-64",
+        fixCommand: "parachute setup transcription",
+      }),
+    });
+    expect(stillWrong.status).toBe("engine_broken");
+    expect(stillWrong.restart_required).toBe(false);
+    expect(stillWrong.fix_command).toBe("parachute setup transcription");
+  });
+});
+
+describe("PUT /.parachute/transcription — removed providers fail cleanly, legacy aliases normalize", () => {
+  for (const removed of ["transcribe-cpp", "parakeet-mlx", "onnx-asr"]) {
+    test(`rejects removed provider "${removed}" with 400 naming supported engines`, async () => {
+      const res = await handleTranscriptionPut(
+        new Request("http://localhost/vault/default/.parachute/transcription", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: removed }),
+        }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; field: string; message: string };
+      expect(body.error).toBe("provider removed");
+      expect(body.field).toBe("provider");
+      expect(body.message).toContain(removed);
+      expect(body.message).toContain("local");
+      expect(body.message).toContain("http");
+    });
+  }
+
+  test("accepts legacy aliases (scribe-http → http, whisper-cpp → local) and canonical off", async () => {
+    for (const [input, expected] of [
+      ["scribe-http", "http"],
+      ["whisper-cpp", "local"],
+      ["off", "off"],
+    ] as const) {
+      const res = await handleTranscriptionPut(
+        new Request("http://localhost/vault/default/.parachute/transcription", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: input }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { provider: string };
+      expect(body.provider).toBe(expected);
+    }
+  });
+});
+
+describe("snapshot — long_audio capability flag (T-701 C5)", () => {
+  test("true when local or http is ready, false when off, unavailable, or engine_broken", () => {
+    // local unavailable (nothing installed) → long_audio: false
+    process.env.TRANSCRIPTION_ENGINE = "local";
+    const localMissing = buildTranscriptionSnapshot(deps(false));
+    expect(localMissing.ready).toBe(false);
+    expect(localMissing.long_audio).toBe(false);
+
+    // local ready → long_audio: true, diarize: false
+    installBinary("parakeet-cli");
+    installModel("ggml-parakeet-tdt-0.6b-v3-q4_k.bin");
+    installFfmpeg();
+    const localReady = buildTranscriptionSnapshot(deps(true));
+    expect(localReady.ready).toBe(true);
+    expect(localReady.long_audio).toBe(true);
+    expect(localReady.diarize).toBe(false);
+
+    // local engine_broken → long_audio: false
+    const localBroken = buildTranscriptionSnapshot({
+      ...deps(false),
+      readiness: {
+        status: "engine_broken",
+        provider: "local",
+        reason: "crashed",
+        fixCommand: "parachute setup transcription",
+      },
+    });
+    expect(localBroken.status).toBe("engine_broken");
+    expect(localBroken.long_audio).toBe(false);
+    expect(localBroken.diarize).toBe(false);
+
+    // http ready → long_audio: true, diarize: true (when http_extensions enabled), false when disabled
+    process.env.TRANSCRIPTION_ENGINE = "http";
+    process.env.TRANSCRIPTION_URL = "http://asr.test";
+    const httpReady = buildTranscriptionSnapshot(deps(true));
+    expect(httpReady.ready).toBe(true);
+    expect(httpReady.long_audio).toBe(true);
+    expect(httpReady.diarize).toBe(true);
+
+    process.env.TRANSCRIPTION_HTTP_EXTENSIONS = "false";
+    try {
+      const httpStrict = buildTranscriptionSnapshot(deps(true));
+      expect(httpStrict.ready).toBe(true);
+      expect(httpStrict.long_audio).toBe(true);
+      expect(httpStrict.diarize).toBe(false);
+    } finally {
+      delete process.env.TRANSCRIPTION_HTTP_EXTENSIONS;
+    }
+
+    // off → long_audio: false, diarize: false
+    process.env.TRANSCRIPTION_ENGINE = "off";
+    const offSnap = buildTranscriptionSnapshot(deps(false));
+    expect(offSnap.ready).toBe(false);
+    expect(offSnap.long_audio).toBe(false);
+    expect(offSnap.diarize).toBe(false);
   });
 });

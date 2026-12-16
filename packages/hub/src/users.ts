@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { removeVaultOwnersForUser } from "./vault-owners.ts";
 import { randomUUID } from "node:crypto";
 /**
  * User accounts for the hub. Single-user-mode by default — `createUser`
@@ -18,6 +19,7 @@ import { randomUUID } from "node:crypto";
  * to swap if a downstream integration needs the ULID prefix.
  */
 import { hash as argonHash, verify as argonVerify } from "@node-rs/argon2";
+import { emitTokensRevoked } from "./jwt-sign.ts";
 
 export interface User {
   id: string;
@@ -824,18 +826,26 @@ export function endVaultAuthorityBeyondRole(db: Database, userId: string, vaultN
   if (isHubAdmin(db, userId)) return;
   const beyond = (scopes: string) => scopesBeyondRole(db, userId, scopes.split(" ").filter((x) => x.length > 0), vaultName);
 
-  const revokeRow = db.prepare("UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL");
-  const revokeFamily = db.prepare("UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL");
+  const revokeRow = db.query<{ jti: string }, [string, string]>(
+    "UPDATE tokens SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL RETURNING jti",
+  );
+  const revokeFamilyRows = db.query<{ jti: string }, [string, string]>(
+    "UPDATE tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL RETURNING jti",
+  );
   const rows = db
     .query<{ jti: string; family_id: string | null; scopes: string }, [string]>(
       "SELECT jti, family_id, scopes FROM tokens WHERE user_id = ? AND revoked_at IS NULL",
     )
     .all(userId);
+  const revokedJtis: string[] = [];
   for (const row of rows) {
     if (beyond(row.scopes).length === 0) continue;
-    revokeRow.run(stamp, row.jti);
-    if (row.family_id) revokeFamily.run(stamp, row.family_id);
+    for (const r of revokeRow.all(stamp, row.jti)) revokedJtis.push(r.jti);
+    if (row.family_id) {
+      for (const r of revokeFamilyRows.all(stamp, row.family_id)) revokedJtis.push(r.jti);
+    }
   }
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
 
   const dropGrant = db.prepare("DELETE FROM grants WHERE user_id = ? AND client_id = ?");
   const narrowGrant = db.prepare("UPDATE grants SET scopes = ? WHERE user_id = ? AND client_id = ?");
@@ -974,6 +984,7 @@ export async function resetUserPassword(
   // delete race). The outer caller needs to know so its 200/{ok,user} response
   // isn't a lie when the user is gone. Reviewer fold on hub#427.
   let updated = false;
+  let revokedJtis: string[] = [];
   db.transaction(() => {
     const result = db
       .prepare(
@@ -985,10 +996,12 @@ export async function resetUserPassword(
     // Revoke still-active tokens. Audit trail stays on the user row —
     // we don't null `user_id` because the parent users row sticks
     // around (unlike `deleteUser` where the parent vanishes).
-    db.prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(
-      stamp,
-      userId,
-    );
+    revokedJtis = db
+      .query<{ jti: string }, [string, string]>(
+        "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+      )
+      .all(stamp, userId)
+      .map((r) => r.jti);
     // Item G — also kill active sessions in the same transaction. A token
     // revoke alone left a live session cookie valid; an admin reset must
     // force re-auth with the new password (the "old password leaked / stolen
@@ -996,7 +1009,48 @@ export async function resetUserPassword(
     // (same shape as deleteUser).
     db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
   })();
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
   return updated;
+}
+
+export interface DeleteUserOpts {
+  /**
+   * Full person-erasure mode (T-751): hard-delete all hub rows belonging to the
+   * person in one transaction (`keys`, expired `tokens`, `grant_generations`,
+   * `vault_words`, `share_invites`, invite `email`/`username` fields,
+   * `push_devices`, `push_mutes`, `user_pubkeys`, `pubkey_challenges`, and
+   * `attribution_proofs` unless `keepAttribution` is set). Unexpired revoked
+   * `tokens` rows stay as anonymous tombstones (see {@link scrubErasedPersonTokens}).
+   */
+  erase?: boolean;
+  /** When `erase` is true, preserve `attribution_proofs` rows for this subject. */
+  keepAttribution?: boolean;
+  now?: () => Date;
+}
+
+/**
+ * The token half of person erasure (T-751). Deletes the person's keys, deletes their token rows that have expired,
+ * and keeps each unexpired row only as an anonymous revocation tombstone: `jti`, `expires_at` and `revoked_at` stay,
+ * everything naming the person is cleared. A revoked row can't simply go: `validateAccessToken` refuses a jti whose row
+ * says revoked but accepts one with no row, and the revocation list vaults read is built from these rows, so deleting
+ * an unexpired row would make the person's token work again until it expired. Caller revokes live rows first.
+ */
+export function scrubErasedPersonTokens(db: Database, userId: string, nowIso: string): void {
+  db.prepare(
+    "DELETE FROM keys WHERE owner = ? OR jti IN (SELECT jti FROM tokens WHERE user_id = ? OR subject = ?)",
+  ).run(userId, userId, userId);
+  db.prepare("DELETE FROM tokens WHERE (user_id = ? OR subject = ?) AND expires_at <= ?").run(
+    userId,
+    userId,
+    nowIso,
+  );
+  db.prepare(
+    `UPDATE tokens SET user_id = NULL, subject = 'erased', subject_pubkey = NULL, refresh_token_hash = NULL,
+       family_id = NULL, rotated_to = NULL, permissions = NULL, revoked_by = NULL,
+       revoked_at = COALESCE(revoked_at, ?)
+     WHERE user_id = ? OR subject = ?`,
+  ).run(nowIso, userId, userId);
+  db.prepare("UPDATE tokens SET revoked_by = NULL WHERE revoked_by = ?").run(userId);
 }
 
 /**
@@ -1028,20 +1082,98 @@ export async function resetUserPassword(
  * Caller is responsible for the first-admin-undeletable check; this
  * helper enforces no policy beyond the schema hygiene.
  */
-export function deleteUser(db: Database, userId: string): boolean {
+export function deleteUser(db: Database, userId: string, opts: DeleteUserOpts = {}): boolean {
   const row = db.query<Row, [string]>("SELECT * FROM users WHERE id = ?").get(userId);
   if (!row) return false;
-  const now = new Date().toISOString();
+  const now = (opts.now?.() ?? new Date()).toISOString();
+  let revokedJtis: string[] = [];
   db.transaction(() => {
+    if (opts.erase) {
+      // Collect linked pubkeys before deleting user_pubkeys so we can clear any
+      // granted_by_pubkey references left on other users' user_vaults rows.
+      const pubkeys = db
+        .query<{ pubkey: string }, [string]>("SELECT pubkey FROM user_pubkeys WHERE user_id = ?")
+        .all(userId)
+        .map((r) => r.pubkey);
+
+      // 1. Revoke any still-live tokens first (for emitTokensRevoked after tx),
+      //    then drop their keys and strip the person from the token rows.
+      revokedJtis = db
+        .query<{ jti: string }, [string, string, string]>(
+          "UPDATE tokens SET revoked_at = ? WHERE (user_id = ? OR subject = ?) AND revoked_at IS NULL RETURNING jti",
+        )
+        .all(now, userId, userId)
+        .map((r) => r.jti);
+      scrubErasedPersonTokens(db, userId, now);
+
+      // 2. Drop sessions, grants, auth_codes, grant_generations, vault_words.
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM grants WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM auth_codes WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM grant_generations WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM vault_words WHERE user_id = ?").run(userId);
+
+      // 3. Drop share_invites this person created or redeemed.
+      db.prepare("DELETE FROM share_invites WHERE created_by = ? OR redeemed_user_id = ?").run(
+        userId,
+        userId,
+      );
+
+      // 4. Scrub email and username PII on invites naming or redeemed by this person.
+      db.prepare(
+        "UPDATE invites SET email = NULL, username = NULL, redeemed_user_id = NULL WHERE redeemed_user_id = ?",
+      ).run(userId);
+      db.prepare(
+        "UPDATE invites SET username = NULL WHERE username IS NOT NULL AND LOWER(username) = LOWER(?) AND (redeemed_user_id IS NULL OR redeemed_user_id = ?)",
+      ).run(row.username, userId);
+      if (row.email) {
+        db.prepare(
+          // Only invites still waiting: one another person redeemed is theirs now.
+          "UPDATE invites SET email = NULL WHERE email IS NOT NULL AND LOWER(email) = LOWER(?) AND redeemed_user_id IS NULL",
+        ).run(row.email);
+      }
+      db.prepare("UPDATE invites SET created_by = NULL WHERE created_by = ?").run(userId);
+
+      // 5. Drop push devices and mutes.
+      db.prepare("DELETE FROM push_devices WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM push_mutes WHERE user_id = ?").run(userId);
+      // Vaults they made: forgotten, so a kept vault is unowned now (T-751).
+      removeVaultOwnersForUser(db, userId);
+
+      // 6. Drop pubkey links, challenges, and (by default) attribution proofs.
+      db.prepare("DELETE FROM user_pubkeys WHERE user_id = ?").run(userId);
+      db.prepare("DELETE FROM pubkey_challenges WHERE user_id = ?").run(userId);
+      if (!opts.keepAttribution) {
+        db.prepare("DELETE FROM attribution_proofs WHERE subject = ?").run(userId);
+      }
+
+      // 7. Drop user_vaults memberships and scrub grantor references on other rows.
+      db.prepare("DELETE FROM user_vaults WHERE user_id = ?").run(userId);
+      db.prepare("UPDATE user_vaults SET granted_by_user_id = NULL WHERE granted_by_user_id = ?").run(
+        userId,
+      );
+      for (const pk of pubkeys) {
+        db.prepare("UPDATE user_vaults SET granted_by_pubkey = NULL WHERE granted_by_pubkey = ?").run(
+          pk,
+        );
+      }
+
+      // 8. Drop the users row itself.
+      db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+      return;
+    }
+
     // 1. Revoke + retain tokens for audit. Mark every un-revoked token
     //    revoked, then null out user_id on every token (revoked or
     //    not) so the FK doesn't block the users delete. Backfill
     //    `subject` with the username so the audit trail isn't anchored
     //    to a primary key that just vanished.
-    db.prepare("UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(
-      now,
-      userId,
-    );
+    revokedJtis = db
+      .query<{ jti: string }, [string, string]>(
+        "UPDATE tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL RETURNING jti",
+      )
+      .all(now, userId)
+      .map((r) => r.jti);
     db.prepare(
       "UPDATE tokens SET subject = COALESCE(subject, ?), user_id = NULL WHERE user_id = ?",
     ).run(row.username, userId);
@@ -1058,6 +1190,7 @@ export function deleteUser(db: Database, userId: string): boolean {
     // 3. Drop the user row itself. The no-FK attribution proof archive remains.
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   })();
+  if (revokedJtis.length > 0) emitTokensRevoked(db, revokedJtis);
   return true;
 }
 

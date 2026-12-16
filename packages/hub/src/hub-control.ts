@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { isEmbeddedHome } from "./embedded-home.ts";
+import { readHubInstanceFile } from "./hub-instance.ts";
 import { type AliveFn, clearPid, defaultAlive, readPid, runDir } from "./process-state.ts";
 
 /**
@@ -35,14 +36,124 @@ export function hubPortPath(configDir: string = CONFIG_DIR): string {
   return join(runDir(HUB_SVC, configDir), `${HUB_SVC}.port`);
 }
 
+const validPort = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n > 0 && n <= 65535;
+
 export function readHubPort(configDir: string = CONFIG_DIR): number | undefined {
   // An embedded home never reads hub/run/hub.port (v0.8 PLAN §3 "Issuer"); its ports are in run/ready.json.
   if (isEmbeddedHome(configDir)) return undefined;
   const p = hubPortPath(configDir);
   if (!existsSync(p)) return undefined;
-  const raw = readFileSync(p, "utf8").trim();
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : undefined;
+  const n = Number.parseInt(readFileSync(p, "utf8").trim(), 10);
+  return validPort(n) ? n : undefined;
+}
+
+/**
+ * Read the hub port from `run/ready.json` (written by `parachute serve --embedded` and any host-managed runner).
+ * Its `pid` must be present and alive, so a stale file from a hard-killed process is ignored.
+ */
+export function readReadyHubPort(
+  configDir: string = CONFIG_DIR,
+  alive: AliveFn = defaultAlive,
+): number | undefined {
+  const p = join(configDir, "run", "ready.json");
+  if (!existsSync(p)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(p, "utf8")) as { pid?: unknown; listen?: unknown };
+    // No live pid, no hub: a file without one can't be told from one a killed runner left.
+    if (typeof raw?.pid !== "number" || !(raw.pid > 0 && alive(raw.pid))) return undefined;
+    if (typeof raw?.listen !== "string") return undefined;
+    const m = /:(\d+)$/.exec(raw.listen.trim());
+    if (!m) return undefined;
+    const n = Number(m[1]);
+    return validPort(n) ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read `server.port` directly from `<configDir>/parachute.yaml` as a fallback when `PORT` was not already
+ * copied into the environment by the top-level CLI dispatcher. Returns undefined if absent or invalid.
+ */
+export function readParachuteYamlServerPort(configDir: string = CONFIG_DIR): number | undefined {
+  const p = join(configDir, "parachute.yaml");
+  if (!existsSync(p)) return undefined;
+  try {
+    const lines = readFileSync(p, "utf8").split(/\r?\n/);
+    let inServer = false;
+    let childIndent: string | undefined; // the indent of server's own keys; deeper lines belong to nested maps
+    for (const line of lines) {
+      if (/^\s*(?:#.*)?$/.test(line)) continue;
+      if (!/^\s/.test(line)) {
+        inServer = /^server:\s*(?:#.*)?$/.test(line);
+        childIndent = undefined;
+        continue;
+      }
+      if (!inServer) continue;
+      const indent = /^\s+/.exec(line)![0];
+      childIndent ??= indent;
+      if (indent !== childIndent) continue;
+      const m = /^\s+port:\s*(?:['"]?(\d+)['"]?)\s*(?:#.*)?$/.exec(line);
+      if (m) {
+        const n = Number(m[1]);
+        return validPort(n) ? n : undefined;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The port the hub is running on right now: `run/ready.json` while its pid lives, else `hub/run/hub.port`, else
+ * `hub-instance.json` while its pid lives (core's `parachute serve` runs the hub in its own process and never writes
+ * hub.port: T-700 P1-2). Undefined when nothing runs.
+ */
+export function runningHubPort(configDir: string = CONFIG_DIR, alive: AliveFn = defaultAlive): number | undefined {
+  const ready = readReadyHubPort(configDir, alive);
+  if (ready !== undefined) return ready;
+  const written = readHubPort(configDir);
+  if (written !== undefined || isEmbeddedHome(configDir)) return written;
+  const rec = readHubInstanceFile(configDir);
+  return rec && rec.pid > 0 && validPort(rec.port) && alive(rec.pid) ? rec.port : undefined;
+}
+
+/**
+ * The hub port CLI commands (`status`, `doctor`, `vault rename|rm|channel`, module-ops) talk to:
+ *   1. The running hub's recorded port ({@link runningHubPort}: `run/ready.json` → `hub/run/hub.port` → `hub-instance.json`)
+ *   2. `PORT` env var (beats `parachute.yaml`)
+ *   3. `server.port` in `parachute.yaml`
+ *   4. Canonical default (`1939`)
+ */
+export function hubPort(configDir: string = CONFIG_DIR, env: NodeJS.ProcessEnv = process.env): number {
+  const running = runningHubPort(configDir);
+  if (running !== undefined) return running;
+  const raw = env.PORT ?? "";
+  const envPort = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (validPort(envPort)) return envPort;
+  const yamlPort = readParachuteYamlServerPort(configDir);
+  if (yamlPort !== undefined) return yamlPort;
+  return HUB_DEFAULT_PORT;
+}
+
+/**
+ * The hub's port from recorded state only: the running hub's ({@link runningHubPort}), else `server.port` in
+ * `parachute.yaml`, else 1939. The port CLI commands send the operator bearer to and the port an operator token's
+ * `iss` names. Unlike {@link hubPort} it never reads an ambient `PORT`, which a shell may carry for an unrelated
+ * server: the bearer never goes there, and no token is minted for a port the hub never had (T-700 R2-P1-09).
+ */
+export function recordedHubPort(configDir: string = CONFIG_DIR): number {
+  return runningHubPort(configDir) ?? readParachuteYamlServerPort(configDir) ?? HUB_DEFAULT_PORT;
+}
+
+/**
+ * The loopback hub base URL every hub-calling CLI command sends its operator bearer to (`vault rename`, `vault rm`,
+ * `vault channel …`, module ops): {@link recordedHubPort}'s, so `run/ready.json` → `hub/run/hub.port` →
+ * `hub-instance.json` → `parachute.yaml`'s `server.port` → 1939.
+ */
+export function resolveHubBaseUrl(configDir: string = CONFIG_DIR): string {
+  return `http://127.0.0.1:${recordedHubPort(configDir)}`;
 }
 
 export function writeHubPort(port: number, configDir: string = CONFIG_DIR): void {

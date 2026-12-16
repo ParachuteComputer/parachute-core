@@ -229,8 +229,9 @@ describe("vault create — OAuth-first auth (vault#442)", () => {
     );
     expect(stdout).toContain("no token needed");
     // Scope-narrow opt-in pointer, never admin.
-    expect(stdout).toContain("parachute auth mint-token --scope vault:connectme:read");
+    expect(stdout).toContain("parachute keys new <name> --vault connectme --can read");
     expect(stdout).not.toContain("vault:connectme:admin");
+    expect(stdout).not.toContain("--can admin");
   });
 
   test("--scope admin is rejected from the create flow (admin never mintable here)", () => {
@@ -584,5 +585,26 @@ describe("vault create — default internal live mirror", () => {
     // mirror config, no surprise disk-doubling mirror repo.
     expect(existsSync(mirrorConfigPath(home, "legacy"))).toBe(false);
     expect(existsSync(mirrorRepoPath(home, "legacy"))).toBe(false);
+  });
+
+  test("create with --description persists the vault description in vault.yaml and --json output (T-573)", () => {
+    const { exitCode, stdout } = runCli(
+      ["create", "described", "--description", "  Field notes and reading list  ", "--json"],
+      { PARACHUTE_HOME: home },
+    );
+    expect(exitCode).toBe(0);
+    const payload = JSON.parse(stdout.trim());
+    expect(payload.name).toBe("described");
+    expect(payload.description).toBe("Field notes and reading list");
+    const yaml = readFileSync(payload.paths.vault_config, "utf-8");
+    expect(yaml).toContain("Field notes and reading list");
+  });
+
+  test("a --description that looks like a flag is the description, not the flag (T-573)", () => {
+    const { exitCode, stdout } = runCli(["create", "flaglike", "--description", "--mint", "--json"], { PARACHUTE_HOME: home });
+    expect(exitCode).toBe(0);
+    const payload = JSON.parse(stdout.trim());
+    expect(payload.description).toBe("--mint");
+    expect(payload.token_guidance).toContain("No token minted"); // read as `--mint`, it would try to mint one
   });
 });

@@ -26,7 +26,7 @@
  * the app's parts catalogue as one string), so the cloud door builds the same tool.
  */
 import { APPLET_PARTS } from "./applet-parts.generated.ts";
-import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet } from "./build-recipes.ts";
+import { APPLET_RECIPE, appletExamples, BUILD_TOPICS, CHANGE_THE_LOOK_RECIPE, DOCS_APPLET_LINKS, LIVE_PAGE_RECIPE, pageOrApplet, WEBSITE_RECIPE } from "./build-recipes.ts";
 
 /** The tool's shape: `McpToolDef` (mcp.ts) as far as this tool needs it, said here so this file imports nothing and
  *  a Worker that wants only the refusal half (Cloud's account door) doesn't pull the engine's SQLite types with it. */
@@ -227,6 +227,19 @@ export function withRefusalDocs<R extends Result>(result: R, ctx: DocsContext | 
   return { ...result, structuredContent: refusal, content: [{ type: "text", text: JSON.stringify(refusal, null, 2) }] };
 }
 
+/**
+ * A REST error body with `docs` added: the same `REFUSAL_DOCS` page {@link withRefusalDocs} gives the MCP refusal.
+ * Every existing field is kept. No `PERSON_STEPS` hint: those steps are for a person reconnecting an AI app, and a
+ * REST caller is usually a script holding a key. Unchanged when `data` has no `error_type`, already has `docs`, or
+ * the door has no docs (`origin` null).
+ */
+export function withRestErrorDocs(data: unknown, ctx: DocsContext | null | undefined): unknown {
+  if (!ctx?.origin || !data || typeof data !== "object" || Array.isArray(data)) return data;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.error_type !== "string" || "docs" in obj) return data;
+  return { ...obj, docs: docsPageUrl({ origin: ctx.origin, version: ctx.version }, refusalTopic(obj.error_type)) };
+}
+
 /** A tool's reply with `docs` on each warning whose `code` has a fix page (`unknown_tag`: a type that isn't there). */
 export function withWarningDocs(reply: unknown, ctx: DocsContext | null | undefined): unknown {
   if (!ctx?.origin || !reply || typeof reply !== "object" || Array.isArray(reply)) return reply;
@@ -408,9 +421,14 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
   // How to build a screen over a vault (T-476; Aaron, 11-28): the three texts of the `pages-and-applets` skill, whole,
   // for a client that can't read skills. The site's own pages answer first when it has them.
   [BUILD_TOPICS.choose]: {
-    title: "A page or an applet",
-    summary: "Two ways to give someone a screen over their records: a live page in the chat (an artifact) or an applet in the Parachute app. How to choose, and the recipe for each.",
-    body: pageOrApplet({ livePage: `\`docs {topic: "${BUILD_TOPICS.livePage}"}\``, applet: `\`docs {topic: "${BUILD_TOPICS.applet}"}\`` }),
+    title: "A page, an applet, or a website",
+    summary: "Three ways to give someone a screen over their records: a live page in the chat (an artifact), an applet in the Parachute app, or a standalone OAuth website. How to choose, and the recipe for each.",
+    body: pageOrApplet({
+      livePage: `\`docs {topic: "${BUILD_TOPICS.livePage}"}\``,
+      applet: `\`docs {topic: "${BUILD_TOPICS.applet}"}\``,
+      website: `\`docs {topic: "${BUILD_TOPICS.website}"}\``,
+      look: `\`docs {topic: "${BUILD_TOPICS.look}"}\``,
+    }),
   },
   [BUILD_TOPICS.livePage]: {
     title: "A live page on your vault",
@@ -433,6 +451,16 @@ export const OFFLINE_PAGES: Readonly<Record<string, { title: string; summary: st
     title: "Three applets to copy from",
     summary: "Whole applets the Parachute app runs as written: a list you add to and tick, a dashboard with a drawer, a form that logs records.",
     body: appletExamples(DOCS_APPLET_LINKS),
+  },
+  [BUILD_TOPICS.look]: {
+    title: "Change the look",
+    summary: "Restyle the Parachute app and every applet by updating Parachute/Theme (paper or ink, accent, corners, density, colors, fonts), or give a setup its own theme overlay.",
+    body: CHANGE_THE_LOOK_RECIPE,
+  },
+  [BUILD_TOPICS.website]: {
+    title: "Build a standalone website on a vault",
+    summary: "Connect an independent web app or static site to a person's Parachute vault over OAuth 2.1 + PKCE and the REST API, with @openparachute/surface-client or plain fetch.",
+    body: WEBSITE_RECIPE,
   },
   "build/scripts": { title: "Scripts and the REST API", summary: "Everything the MCP tools do is also plain HTTP, for a script, a cron job or your own app." },
   "run/cloud": { title: "Parachute Cloud", summary: "We run the server; your vaults are yours to export. Sign up with an email." },

@@ -721,6 +721,13 @@ function importResultFromStats(
       `Skipped file (id "${sd.id}", path=${sd.path ?? "—"}): ${sd.reason}`,
     );
   }
+  // T-700 F5: every built-in record not imported as it came is named too.
+  for (const sb of stats.skipped_builtins ?? []) {
+    warnings.push(`Skipped built-in record ${sb.path ?? sb.id} (${sb.kind}): ${sb.reason}`);
+  }
+  for (const h of stats.held_records ?? []) {
+    warnings.push(`Held record ${h.path ?? h.id} as parachute/held (was ${h.was.join(", ") || "untyped"}): ${h.why}`);
+  }
   const result: ImportResult = {
     notes_imported: stats.notes_created + stats.notes_updated,
     tags_imported: stats.schemas_restored,

@@ -83,8 +83,9 @@ describe("buildInitSummaryLines", () => {
     test("offers the scope-narrow opt-in mint for scripts (full vault:<name>:read, never admin)", () => {
       // Must be the three-segment named-resource form the hub mint-token model
       // requires — a bare `vault:read` would mint a malformed scope (vault#443).
-      expect(out).toContain("parachute auth mint-token --scope vault:default:read");
+      expect(out).toContain("parachute keys new <name> --vault default --can read");
       expect(out).not.toContain("vault:admin");
+      expect(out).not.toContain("--can admin");
     });
 
     test("does not print any token", () => {
@@ -102,7 +103,7 @@ describe("buildInitSummaryLines", () => {
         addToken: false,
         apiKey: undefined,
       }).join("\n");
-      expect(out2).toContain("parachute auth mint-token --scope vault:journal:read");
+      expect(out2).toContain("parachute keys new <name> --vault journal --can read");
       expect(out2).toContain("http://127.0.0.1:1940/vault/journal/mcp");
     });
   });

@@ -25,6 +25,7 @@
 
 import { appendFileSync } from "node:fs";
 import { userInfo } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
   DEFAULT_REAP_AGE_MS,
@@ -37,10 +38,30 @@ import {
   reapClient,
 } from "../clients.ts";
 import { CONFIG_DIR } from "../config.ts";
+import { findServiceByShort, shortNameForManifest } from "../service-spec.ts";
+import { readManifestLenient } from "../services-manifest.ts";
+import { isVaultEntry } from "../well-known.ts";
+import {
+  EraseAmbiguousTargetError,
+  EraseGuardError,
+  EraseInProgressError,
+  EraseInvalidVaultError,
+  EraseUserNotFoundError,
+  type EraseUserDeps,
+  buildErasePlan,
+  eraseUser,
+  formatErasePlan,
+  formatEraseReceipt,
+} from "../erase-user.ts";
 import { GrantError, parseGrantPubkey } from "../grant-access.ts";
 import { listGrantsForUser, revokeGrant } from "../grants.ts";
 import { HUB_SVC } from "../hub-control.ts";
-import { openHubDb } from "../hub-db.ts";
+import {
+  collectSameBoxVaultPorts,
+  notifyLocalVaultsOfRevocation,
+  signRevocationPushToken,
+} from "../vault-revocation-push.ts";
+import { openHubDb, hubDbPath } from "../hub-db.ts";
 import { resolveHubIssuer } from "../hub-issuer.ts";
 import { inferAudience } from "../jwt-audience.ts";
 import {
@@ -70,7 +91,7 @@ import { isNonRequestableScope } from "../scope-explanations.ts";
 import { rotateSigningKey } from "../signing-keys.ts";
 import { keyClaim, nextKeyName, onBehalfNameProblem, ownerOf } from "../keys.ts";
 import { generateTotpSecret, otpauthUrlFor, verifyTotpCode } from "../totp.ts";
-import { ENFORCED_PERMISSION_KEYS, scopedAdminProblem, unknownPermissionKeys } from "../permissions-claim.ts";
+import { ENFORCED_PERMISSION_KEYS, scopedAdminProblem, skillsPinProblem, unknownPermissionKeys } from "../permissions-claim.ts";
 import {
   clearEnrollment,
   getTotpState,
@@ -123,6 +144,7 @@ const HUB_LOCAL_SUBCOMMANDS = new Set([
   "reap-clients",
   "list-grants",
   "revoke-grant",
+  "erase-user",
 ]);
 
 export function authHelp(): string {
@@ -194,6 +216,10 @@ Usage:
   parachute auth revoke-grant <client_id> [--username <name>]
                                        Forget a granted scope-set so the next
                                        OAuth flow re-prompts for consent
+  parachute auth erase-user <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]
+                                       Permanently erase a person, their hub
+                                       rows, and their solely-owned vaults
+                                       (alias: \`parachute user erase\`)
 
 set-password and list-users are hub-local — they read/write
 ~/.parachute/hub.db. set-password is interactive by default (prompts for
@@ -245,7 +271,7 @@ operator can opt into without breaking anyone.
 
 mint-token issues a single scope-narrow JWT against the operator's
 identity, signed with the same key as OAuth-issued tokens. Pipeable:
-\`parachute auth mint-token --scope scribe:transcribe | pbcopy\`. The
+\`parachute auth mint-token --scope vault:default:read | pbcopy\`. The
 audience defaults via the same inference rule the OAuth flow uses
 (named \`vault:<name>:<verb>\` → \`vault.<name>\`, otherwise the first
 colon-prefixed scope's namespace, fallback \`hub\`). Lifetime defaults
@@ -270,18 +296,18 @@ notice. \`--ttl\` will be removed in a future release.
 beyond OAuth scope (e.g. \`--permissions '{"scoped_tags":["health"]}'\`
 limits the pass to notes tagged health or under it). Carried in the JWT
 as the \`permissions\` claim. Only the keys a vault enforces are accepted
-(scoped_tags, principal_pubkey); any other key is refused, so a pass is
+(scoped_tags, principal_pubkey, and skills_pin: "none" or a 64-hex skills
+revision from GET /api/skills); any other key is refused, so a pass is
 never silently wider than asked.
 
 Every mint writes a row to the hub's token registry (one source of
 truth for revocation, admin UI introspection). Requires a valid
-~/.parachute/operator.token (run \`parachute auth set-password\` or
-\`rotate-operator\` first).
+~/.parachute/operator.token (run \`parachute user password\` first).
 
 revoke-token flips \`revoked_at\` on a registry row by jti. The
 revocation list endpoint
 (\`/.well-known/parachute-revocation.json\`) picks the change up on
-its next 60s poll; resource servers (vault / scribe / agent) on
+its next 60s poll; resource servers (vault / surface) on
 scope-guard 0.2.0+ then reject the JWT. Idempotent: re-revoking an
 already-revoked jti prints the existing revoked_at and exits 0.
 Requires \`parachute:host:auth\` on the operator token (the \`auth\`
@@ -350,6 +376,16 @@ export interface AuthDeps {
    * `recordTokenMint` on `mint-token`. Production omits it.
    */
   afterSign?: (ctx: { token: string; jti: string; userId: string | null }) => void | Promise<void>;
+  /** Override `services.json` path (tests for `erase-user`). */
+  manifestPath?: string;
+  /** Override `connections.json` path (tests for `erase-user`). */
+  connectionsStorePath?: string;
+  /** Override backup directory lookup (tests for `erase-user`). */
+  backupDir?: string | null;
+  /** Test seam for vault removal command in `erase-user`. */
+  eraseRunCommand?: EraseUserDeps["runCommand"];
+  /** Test seam for crash/resume in `erase-user`. */
+  onEraseStepComplete?: EraseUserDeps["onStepComplete"];
 }
 
 function defaultRotateKey(): { kid: string; createdAt: string } {
@@ -617,7 +653,7 @@ async function runRotateOperator(args: readonly string[], deps: AuthDeps): Promi
     const owner = users[0];
     if (!owner) {
       console.error(
-        "no hub users yet — run `parachute auth set-password` to create the first one before issuing an operator token",
+        "no hub users yet — run `parachute user password` to create the first one before issuing an operator token",
       );
       return 1;
     }
@@ -933,7 +969,7 @@ function resolveTargetUser(
   }
   const users = listUsers(db);
   if (users.length === 0)
-    return { error: "no hub users yet — run `parachute auth set-password` first" };
+    return { error: "no hub users yet — run `parachute user password` first" };
   if (users.length > 1) {
     return {
       error: `multiple hub users exist; pass --username <name> to ${cmd} a specific user's grant`,
@@ -1239,6 +1275,19 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
     return 1;
   }
 
+  // T-797 L4: a vault scope has three parts (`vault:<name>:<verb>`). A longer one (`vault:work:write:tags=a,b`) used to
+  // mint, with `aud: "vault"`, a token every vault refuses; a tag scope goes in --permissions.
+  const malformedVault = scopes.filter((s) => s.startsWith("vault:") && s.split(":").length > 3);
+  if (malformedVault.length > 0) {
+    console.error(
+      `parachute auth mint-token: ${malformedVault.join(", ")} is not a scope: a vault scope is vault:<name>:<verb> (read, write, admin, export)`,
+    );
+    console.error(
+      `to hold the key to some tags, pass them as permissions: --scope "vault:<name>:read vault:<name>:write" --permissions '{"scoped_tags":["tag-a","tag-b"]}'`,
+    );
+    return 1;
+  }
+
   // Privilege-diffusion guard: mint paths cannot themselves mint tokens
   // carrying non-requestable scopes (parachute:host:admin, the host:*
   // narrow scopes, vault:<name>:admin). Holder of `parachute:host:auth`
@@ -1279,6 +1328,11 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
       const scopedAdmin = scopedAdminProblem(scopes, parsed);
       if (scopedAdmin !== null) {
         console.error(`parachute auth mint-token: ${scopedAdmin}`);
+        return 1;
+      }
+      const badSkillsPin = skillsPinProblem(parsed as Record<string, unknown>, scopes);
+      if (badSkillsPin !== null) {
+        console.error(`parachute auth mint-token: ${badSkillsPin}`);
         return 1;
       }
       permissions = JSON.stringify(parsed);
@@ -1331,7 +1385,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`parachute auth mint-token: operator token invalid — ${msg}`);
       console.error(
-        "run `parachute auth rotate-operator` to mint a fresh one, or check that the hub origin matches",
+        "run `parachute user password` to refresh it, or check that the hub origin matches",
       );
       return 1;
     }
@@ -1340,7 +1394,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
         "parachute auth mint-token: no operator token found at ~/.parachute/operator.token",
       );
       console.error(
-        "run `parachute auth set-password` (first run) or `parachute auth rotate-operator` to mint one",
+        "run `parachute user password` to create an admin and mint an operator credential",
       );
       return 1;
     }
@@ -1348,6 +1402,9 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
       console.error(
         `parachute auth mint-token: operator token within 7d of expiry — auto-rotated to ${used.rotated.expiresAt} (scope_set=${used.rotated.scopeSet})`,
       );
+    }
+    if (used.status.kind === "reissued") {
+      console.error(`parachute auth mint-token: operator token re-issued for ${issuer} (it named ${used.status.from}, an address this hub no longer answers on)`);
     }
     const operatorSub = used.payload.sub;
     if (typeof operatorSub !== "string" || operatorSub.length === 0) {
@@ -1374,7 +1431,7 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
     if (!tokenScope.includes("parachute:host:auth")) {
       console.error("parachute auth mint-token: operator token lacks parachute:host:auth scope");
       console.error(
-        "narrowed scope-sets without `auth` (install/start/expose/vault) can't mint follow-on tokens — run `parachute auth rotate-operator --scope-set auth` (or `admin`) for a token that can",
+        "narrowed scope-sets without `auth` (install/start/expose/vault) can't mint follow-on tokens — run `parachute user password` to refresh the operator credential with full admin scope",
       );
       return 1;
     }
@@ -1607,7 +1664,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`parachute auth revoke-token: operator token invalid — ${msg}`);
       console.error(
-        "run `parachute auth rotate-operator` to mint a fresh one, or check that the hub origin matches",
+        "run `parachute user password` to refresh it, or check that the hub origin matches",
       );
       return 1;
     }
@@ -1616,7 +1673,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
         "parachute auth revoke-token: no operator token found at ~/.parachute/operator.token",
       );
       console.error(
-        "run `parachute auth set-password` (first run) or `parachute auth rotate-operator` to mint one",
+        "run `parachute user password` to create an admin and mint an operator credential",
       );
       return 1;
     }
@@ -1624,6 +1681,9 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
       console.error(
         `parachute auth revoke-token: operator token within 7d of expiry — auto-rotated to ${used.rotated.expiresAt} (scope_set=${used.rotated.scopeSet})`,
       );
+    }
+    if (used.status.kind === "reissued") {
+      console.error(`parachute auth revoke-token: operator token re-issued for ${issuer} (it named ${used.status.from}, an address this hub no longer answers on)`);
     }
     // Scope gate: same as the HTTP /api/auth/revoke-token endpoint will use
     // (and the same as /api/auth/mint-token uses today). Mirrors the
@@ -1637,7 +1697,7 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
     if (!tokenScope.includes("parachute:host:auth")) {
       console.error("parachute auth revoke-token: operator token lacks parachute:host:auth scope");
       console.error(
-        "narrowed scope-sets without `auth` (install/start/expose/vault) can't revoke tokens — run `parachute auth rotate-operator --scope-set auth` (or `admin`) for a token that can",
+        "narrowed scope-sets without `auth` (install/start/expose/vault) can't revoke tokens — run `parachute user password` to refresh the operator credential with full admin scope",
       );
       return 1;
     }
@@ -1689,6 +1749,22 @@ async function runRevokeToken(args: readonly string[], deps: AuthDeps): Promise<
         `parachute auth revoke-token: jti ${jti} could not be revoked (race or concurrent change)`,
       );
       return 1;
+    }
+    // P1-7: immediately notify same-box vault(s) so any live WebSocket
+    // authenticated by this jti closes at once (<1 s) instead of waiting for
+    // the periodic B2 sweep. Best-effort: never fails the CLI revoke.
+    const sameBoxVaultPorts = collectSameBoxVaultPorts({
+      manifestPath: join(configDir, "services.json"),
+      configDir,
+    });
+    if (sameBoxVaultPorts.length > 0) {
+      await notifyLocalVaultsOfRevocation({
+        jtis: [jti],
+        ports: sameBoxVaultPorts,
+        // A push-only pass, not the operator token: with --break-glass the operator token may be the very jti just
+        // revoked, and the vault would refuse it.
+        getBearer: () => signRevocationPushToken(db, issuer),
+      });
     }
     // Use the canonical `tokenRowIdentity` helper rather than reading
     // userId/subject inline. The label is `identity=` (not `subject=`)
@@ -1764,7 +1840,7 @@ async function run2fa(args: readonly string[], deps: AuthDeps): Promise<number> 
         console.log(`  backup_codes:  ${state.backupCodes.length} remaining`);
       } else {
         console.log(`Two-factor authentication: OFF for "${target.username}".`);
-        console.log("Run `parachute auth 2fa enroll` to turn it on.");
+        console.log("Run `parachute user 2fa enroll` to turn it on.");
       }
       return 0;
     }
@@ -1939,7 +2015,7 @@ function runListUsers(deps: AuthDeps): number {
   try {
     const users = listUsers(db);
     if (users.length === 0) {
-      console.log("(no hub users yet — run `parachute auth set-password` to create the first one)");
+      console.log("(no hub users yet — run `parachute user password` to create the first one)");
       return 0;
     }
     console.log("USERNAME           ID                                    CREATED");
@@ -1949,6 +2025,217 @@ function runListUsers(deps: AuthDeps): number {
       console.log(`${username} ${id}  ${u.createdAt}`);
     }
     return 0;
+  } finally {
+    db.close();
+  }
+}
+
+interface EraseUserFlags {
+  target?: string;
+  dryRun: boolean;
+  yes: boolean;
+  alsoVaults: string[];
+  keepAttribution: boolean;
+  json: boolean;
+  help: boolean;
+  error?: string;
+}
+
+function parseEraseUserFlags(args: readonly string[]): EraseUserFlags {
+  let target: string | undefined;
+  let dryRun = false;
+  let yes = false;
+  const alsoVaults: string[] = [];
+  let keepAttribution = false;
+  let json = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--dry-run") {
+      dryRun = true;
+    } else if (a === "--yes" || a === "-y") {
+      yes = true;
+    } else if (a === "--keep-attribution") {
+      keepAttribution = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--also-vault") {
+      const v = args[++i];
+      if (!v) return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: "--also-vault requires a vault name" };
+      alsoVaults.push(v);
+    } else if (a.startsWith("--also-vault=")) {
+      const v = a.slice("--also-vault=".length);
+      if (!v) return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: "--also-vault requires a vault name" };
+      alsoVaults.push(v);
+    } else if (a.startsWith("-")) {
+      return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: `unknown flag "${a}"` };
+    } else if (!target) {
+      target = a;
+    } else {
+      return { target, dryRun, yes, alsoVaults, keepAttribution, json, help, error: `unexpected argument "${a}"` };
+    }
+  }
+  return { target, dryRun, yes, alsoVaults, keepAttribution, json, help };
+}
+
+function eraseUserUsage(): string {
+  return [
+    "usage: parachute user erase <username> [--dry-run] [--yes] [--also-vault <name>] [--keep-attribution] [--json]",
+    "",
+    "Permanently erase a person, their hub rows, and their solely-owned vaults.",
+    "Without --yes, prints the dry-run plan first (in a terminal, prompts you to type the username to confirm).",
+  ].join("\n");
+}
+
+async function runEraseUser(args: readonly string[], deps: AuthDeps): Promise<number> {
+  const flags = parseEraseUserFlags(args);
+  if (flags.help) {
+    console.log(eraseUserUsage());
+    return 0;
+  }
+  if (flags.error) {
+    console.error(`parachute user erase: ${flags.error}`);
+    console.error(eraseUserUsage());
+    return 1;
+  }
+  if (!flags.target) {
+    console.error("parachute user erase: missing <username>");
+    console.error(eraseUserUsage());
+    return 1;
+  }
+
+  const configDir = deps.configDir ?? CONFIG_DIR;
+  const dbPath = deps.dbPath ?? hubDbPath(configDir);
+  const manifestPath = deps.manifestPath ?? join(configDir, "services.json");
+  const connectionsStorePath = deps.connectionsStorePath ?? join(configDir, "connections.json");
+  const issuer = resolveHubIssuer(deps.hubOrigin, configDir);
+  const isInteractive = (deps.isInteractive ?? defaultIsInteractive)();
+  const readLine = deps.readLine ?? defaultReadLine;
+
+  // The same loopback origins the HTTP routes hand the vault cascade, so the CLI also tears down the agent's
+  // channel attachments and the vault's triggers instead of silently skipping them.
+  const agentEntry = findServiceByShort(readManifestLenient(manifestPath).services, "agent");
+  const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+  const resolveVaultOrigin = (vaultName: string): string | null => {
+    const mount = `/vault/${vaultName}`;
+    const entry = readManifestLenient(manifestPath).services.find(
+      (s) => isVaultEntry(s) && s.paths.some((p) => (p.replace(/\/+$/, "") || "/") === mount),
+    );
+    return entry ? `http://127.0.0.1:${entry.port}` : null;
+  };
+  const resolveModuleOrigin = (short: string): string | null => {
+    const entry = readManifestLenient(manifestPath).services.find(
+      (s) => (shortNameForManifest(s.name) ?? s.name) === short,
+    );
+    return entry ? `http://127.0.0.1:${entry.port}` : null;
+  };
+
+  const db = openHubDb(dbPath);
+  try {
+    const eraseDeps: EraseUserDeps = {
+      db,
+      issuer,
+      configDir,
+      manifestPath,
+      connectionsStorePath,
+      agentOrigin,
+      resolveVaultOrigin,
+      resolveModuleOrigin,
+      // This process isn't the hub, so nothing hears emitTokensRevoked: push the jtis to same-box vaults, as
+      // `parachute auth revoke-token` does, so a live socket of the person's closes now.
+      notifyRevoked: async (jtis) => {
+        const ports = collectSameBoxVaultPorts({ manifestPath, configDir });
+        if (ports.length === 0) return;
+        await notifyLocalVaultsOfRevocation({
+          jtis,
+          ports,
+          getBearer: () => signRevocationPushToken(db, issuer),
+        });
+      },
+      ...(deps.backupDir !== undefined ? { backupDir: deps.backupDir } : {}),
+      ...(deps.eraseRunCommand ? { runCommand: deps.eraseRunCommand } : {}),
+      ...(deps.onEraseStepComplete ? { onStepComplete: deps.onEraseStepComplete } : {}),
+    };
+
+    const plan = buildErasePlan(flags.target, eraseDeps, {
+      alsoVaults: flags.alsoVaults,
+      keepAttribution: flags.keepAttribution,
+    });
+
+    // Dry-run explicitly requested, OR non-interactive without --yes.
+    if (flags.dryRun || (!flags.yes && !isInteractive)) {
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, ...plan }, null, 2));
+      } else {
+        console.log(formatErasePlan(plan));
+        if (!flags.dryRun) {
+          console.error(
+            `\nDry run (non-interactive). Re-run with --yes to erase "${plan.user.username}".`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    // Interactive confirmation: show the plan and require typing the exact username.
+    if (!flags.yes && isInteractive) {
+      if (flags.json) {
+        console.error(formatErasePlan(plan));
+      } else {
+        console.log(formatErasePlan(plan));
+        console.log("");
+      }
+      const typed = (
+        await readLine(`Type "${plan.user.username}" to confirm permanent erasure: `)
+      ).trim();
+      if (typed !== plan.user.username) {
+        console.error("Aborted: username did not match.");
+        return 1;
+      }
+    }
+
+    let unixUser = "operator";
+    try {
+      unixUser = userInfo().username;
+    } catch {}
+
+    const receipt = await eraseUser(flags.target, eraseDeps, {
+      alsoVaults: flags.alsoVaults,
+      keepAttribution: flags.keepAttribution,
+      actorSub: `cli:${unixUser}`,
+    });
+
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: receipt.verified, ...receipt }, null, 2));
+    } else {
+      console.log(formatEraseReceipt(receipt));
+    }
+    return receipt.verified ? 0 : 1;
+  } catch (err) {
+    if (
+      err instanceof EraseUserNotFoundError ||
+      err instanceof EraseGuardError ||
+      err instanceof EraseInvalidVaultError ||
+      err instanceof EraseAmbiguousTargetError ||
+      err instanceof EraseInProgressError
+    ) {
+      if (flags.json) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            error: err instanceof EraseGuardError ? err.code : err.name,
+            message: err.message,
+          }),
+        );
+      } else {
+        console.error(`parachute user erase: ${err.message}`);
+      }
+      return 1;
+    }
+    throw err;
   } finally {
     db.close();
   }
@@ -2091,6 +2378,15 @@ export async function auth(args: readonly string[], deps: AuthDeps | Runner = {}
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`parachute auth revoke-grant: ${msg}`);
+        return 1;
+      }
+    }
+    if (sub === "erase-user") {
+      try {
+        return await runEraseUser(args.slice(1), normalized);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`parachute user erase: ${msg}`);
         return 1;
       }
     }

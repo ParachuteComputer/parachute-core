@@ -125,7 +125,7 @@ describe("resolveOperatorBearer", () => {
     }
     expect(err).toBeInstanceOf(NoOperatorTokenError);
     expect((err as Error).message).toContain("no operator token");
-    expect((err as Error).message).toContain("parachute auth rotate-operator");
+    expect((err as Error).message).toContain("parachute user password");
   });
 });
 

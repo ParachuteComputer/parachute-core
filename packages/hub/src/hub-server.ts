@@ -81,6 +81,12 @@
  *   /account/mcp                  (POST/DELETE/OPTIONS) → account-level MCP
  *                                                (NIP-98 or account:self:* /
  *                                                host:admin Bearer)
+ *   /account/push/*               (T-668 2.3, push-routes.ts) → a person's push devices and mutes:
+ *                                                key (GET), devices (GET/POST), devices/<id> (DELETE),
+ *                                                devices/<id>/test (POST), mutes (GET/PUT/DELETE)
+ *   /account/delete               (POST)       → erase the caller's own account and solely-owned vaults
+ *                                                ({confirm: <username>}; account:self:admin / host:admin Bearer, or
+ *                                                session cookie + CSRF; refused for the box's only admin; T-751)
  *   /account/keys                 (GET/POST)   → named app keys: list (with last use) / mint one vault
  *                                                at read|write, never admin (host:admin bearer, T-414)
  *   /account/keys/<name>          (DELETE)     → revoke an app key (refused at the hub's vault doors at once)
@@ -111,6 +117,8 @@
  *   # "CSRF-belted" = strict same-origin Origin check on cookie-authed
  *   # mutations (hub#632, boundary C1) — origin-check.ts
  *   # `assertSameOriginForCookieMutation` carries the canonical enumeration.
+ *   /internal/push/deliver        (POST)       → a vault on this box hands over a notification to push (this machine only;
+ *                                                the vault's HMAC credential; T-668 2.3, push-routes.ts)
  *   /api/me                       (GET)        → who-am-I (session+CSRF+two_factor_enabled or hasSession:false)
  *   /api/admin-lock               (GET)        → screen-lock status (cookie-gated; first-admin)
  *   /api/admin-lock/{set,change,remove,unlock,lock,heartbeat} (POST) → manage the optional admin idle PIN lock (cookie-gated; CSRF)
@@ -150,6 +158,9 @@
  *   /api/oauth/clients/<id>/approve (POST)     → flip a pending client to approved
  *   /api/users                    (GET + POST) → list / create user (host:admin)
  *   /api/users/vaults             (GET)        → vault-name list for assigned-vault picker (host:admin)
+ *   /api/users/<id>/erase         (POST)       → plan (dry_run) or run a person's erasure: account, solely-owned
+ *                                                vaults, every hub row naming them; {confirm: <username>} (host:admin;
+ *                                                before the per-id catch-all below; erase-user.ts, T-751)
  *   /api/users/<id>               (DELETE)     → hard-delete user + revoke tokens (host:admin)
  *   /api/users/<id>/reset-password (POST)      → admin-initiated password reset (host:admin)
  *   /api/users/<id>/promote-hub-admin (POST)   → promote a user to hub admin (host:admin)
@@ -268,6 +279,7 @@ import {
   type AccountApiDeps,
   handleAccountCapabilities,
   handleAccountCreateVault,
+  handleAccountDelete,
   handleAccountGetVaultCaps,
   handleAccountListVaults,
   handleAccountMintVaultToken,
@@ -357,6 +369,7 @@ import { handleApiTokens } from "./api-tokens.ts";
 import {
   handleCreateUser,
   handleDeleteUser,
+  handleEraseUser,
   handleListUsers,
   handleListVaults,
   handlePromoteHubAdmin,
@@ -371,6 +384,9 @@ import {
   injectChromeIntoResponse,
 } from "./chrome-strip.ts";
 import { CONFIG_DIR, SERVICES_MANIFEST_PATH } from "./config.ts";
+import { pushContact, pushNavigate } from "./push-deliver.ts";
+import { pushLoopbackKeyPath } from "./push-loopback.ts";
+import { handleInternalPushDeliver, routeAccountPush, type PushRoutesDeps } from "./push-routes.ts";
 import { applyCorsHeaders, corsPreflightResponse, isCorsAllowedRoute } from "./cors.ts";
 import { ensureCsrfToken } from "./csrf.ts";
 import { readExposeState } from "./expose-state.ts";
@@ -399,7 +415,17 @@ import { routeAccountKeys } from "./account-keys.ts";
 import { routeVaultGrants } from "./vault-grants.ts";
 import { routeVaultWords } from "./vault-words.ts";
 import { KEY_TOUCH_INTERVAL_MS, touchKey } from "./keys.ts";
-import { validateAccessToken } from "./jwt-sign.ts";
+import {
+  onTokensRevoked,
+  validateAccessToken,
+  withRevocationScope,
+} from "./jwt-sign.ts";
+import {
+  collectSameBoxVaultPorts,
+  notifyLocalVaultsOfRevocation,
+  signRevocationPushToken,
+} from "./vault-revocation-push.ts";
+import { resolveHubIssuer } from "./hub-issuer.ts";
 import { handleNostrLogin } from "./nostr-login.ts";
 import { isLegacyNotesPath, logNotesRedirect, maybeRedirectNotes } from "./notes-redirect.ts";
 import {
@@ -457,7 +483,11 @@ import { changesJson } from "../../cli/src/changes-json.ts";
 // The change map is fixed for the life of the process: serialise it once.
 const CHANGES_BODY = `${changesJson()}\n`;
 const CHANGES_LENGTH = String(new TextEncoder().encode(CHANGES_BODY).length);
-import { type WsBridgeData, createWsBridgeHandlers } from "./ws-bridge.ts";
+import {
+  type WsBridgeData,
+  createWsBridgeHandlers,
+  dialUpstreamForUpgrade,
+} from "./ws-bridge.ts";
 import { type WsConnectionTracker, defaultWsConnectionTracker } from "./ws-connection-caps.ts";
 
 export type { RequestLayer };
@@ -1067,7 +1097,7 @@ const VAULT_DOOR_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name",
-  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link, X-Parachute-Warnings",
 } as const;
 
 function revokedKeyResponse(): Response {
@@ -1465,6 +1495,12 @@ async function modulesAnswering(supervisor: Supervisor, manifestPath: string): P
 }
 
 export interface HubFetchDeps {
+  /**
+   * T-668 Phase 2.3 push sender (push-routes.ts): test seams. `loopbackKeyPath` defaults to
+   * `<CONFIG_DIR>/push-loopback.key`; `resolve`/`fetchImpl`/`trusted` default to DNS, fetch and
+   * PARACHUTE_TRUSTED_PUSH_HOSTS.
+   */
+  push?: Partial<Pick<PushRoutesDeps, "loopbackKeyPath" | "resolve" | "fetchImpl" | "trusted" | "now">>;
   /** Set by `serve --embedded` only. See {@link EmbeddedHubDeps}. */
   embedded?: EmbeddedHubDeps;
   /**
@@ -1611,6 +1647,18 @@ export interface HubFetchDeps {
    * fallback without a real global install.
    */
   resolveAppDist?: () => string | null;
+  /**
+   * In-process same-box revocation hook (P1-7): called synchronously when the
+   * hub revokes any token/session/grant so an in-process vault immediately
+   * closes matching live WebSockets without waiting for the periodic B2 sweep.
+   */
+  onTokensRevoked?: (jtis: readonly string[]) => void | Promise<void>;
+  /**
+   * Port of the in-process vault handled by `onTokensRevoked`, when running in
+   * the same process (`packages/cli/src/serve.ts`), so we don't also send a
+   * redundant loopback HTTP POST to the same vault.
+   */
+  inProcessVaultPort?: () => number | undefined;
 }
 
 /**
@@ -2298,9 +2346,10 @@ async function maybeUpgradeWebSocket(
     upstreamHeaders[key] = value;
   });
 
-  // Connection caps (hub#649) — the LAST gate, synchronous with the upgrade
-  // itself (everything between here and `server.upgrade` must stay
-  // await-free so the check can't race the commit). Last on purpose: the
+  // Connection caps (hub#649) — the LAST gate before the upstream dial and
+  // the upgrade. The slot is taken here, before the one await (the upstream
+  // dial), and released on every path that doesn't upgrade, so concurrent
+  // upgrades can't overshoot the cap while they dial. Last on purpose: the
   // earlier refusals keep their precise statuses (the 404 cloak stays
   // indistinguishable from not-installed even under cap pressure), and the
   // counters only ever hold slots for connections that would actually
@@ -2330,13 +2379,59 @@ async function maybeUpgradeWebSocket(
     };
   }
 
-  const upgraded = server.upgrade(req, {
-    data: { upstreamUrl, upstreamHeaders, releaseCap: acquired.release },
-  });
+  // Pre-dial the upstream BEFORE upgrading the client socket (P1-6). If the
+  // upstream refuses the upgrade with an HTTP 4xx/5xx (e.g. the vault's `400
+  // invalid_query` on `snapshot=bogus`, `401`, `403`, `404`), release the cap
+  // slot and return that exact HTTP status, headers, and body to the client
+  // instead of falsely replying `101` and closing `1011`.
+  let attempt: Awaited<ReturnType<typeof dialUpstreamForUpgrade>>;
+  try {
+    attempt = await dialUpstreamForUpgrade(upstreamUrl, upstreamHeaders);
+  } catch (err) {
+    acquired.release();
+    throw err;
+  }
+  if (attempt.kind === "refused") {
+    acquired.release();
+    return { kind: "response", response: attempt.response };
+  }
+  if (attempt.kind === "connect_error") {
+    // Upstream unreachable, hung past the dial timeout, or closed before open: say so before upgrading, rather than
+    // replying 101 and dialing it a second time from the bridge.
+    acquired.release();
+    return {
+      kind: "response",
+      response: new Response(
+        JSON.stringify({ error: "bad_gateway", error_description: "upstream websocket unavailable" }),
+        { status: 502, headers: { "content-type": "application/json" } },
+      ),
+    };
+  }
+
+  const preconnectedUpstream = attempt.preconnected;
+  let upgraded = false;
+  try {
+    upgraded = server.upgrade(req, {
+      data: {
+        upstreamUrl,
+        upstreamHeaders,
+        releaseCap: acquired.release,
+        preconnectedUpstream,
+      },
+    });
+  } catch {
+    // Treated as a refused upgrade below: the pre-dialed socket is closed and the slot released.
+  }
   if (upgraded) return { kind: "upgraded" };
   // No socket was created, so the bridge's close handler will never fire —
   // release the slot inline (the closure latches, so this can't double-count
-  // against a later close).
+  // against a later close) and close the pre-opened upstream socket.
+  preconnectedUpstream.detach();
+  try {
+    preconnectedUpstream.socket.close(1000, "");
+  } catch {
+    // best-effort teardown
+  }
   acquired.release();
   return {
     kind: "response",
@@ -2411,7 +2506,7 @@ export function hubFetch(
   deps?: HubFetchDeps,
 ): (req: Request, server?: PeerIpResolver) => Response | Promise<Response> {
   const hubHtmlPath = join(wellKnownDir, "hub.html");
-  const getDb = deps?.getDb;
+  const rawGetDb = deps?.getDb;
   const configuredIssuer = deps?.issuer;
   const manifestPath = deps?.manifestPath ?? SERVICES_MANIFEST_PATH;
   const gitRoot = deps?.gitRoot ?? join(CONFIG_DIR, "hub", "git");
@@ -2444,6 +2539,43 @@ export function hubFetch(
 
   const embedded = deps?.embedded;
   if (embedded) setEmbeddedVaultPort(embedded.vaultPort);
+
+  // P1-7: wire immediate same-box revocation push lazily onto each `db` handle
+  // the first time a route calls `getDb()` (so non-DB routes like OPTIONS or
+  // /health never touch `getDb`, and a reopened DB after `onDbError` wires
+  // automatically). Every token revocation written through `db` invokes any
+  // in-process vault hook and pushes `POST /internal/revocations` to every
+  // local upstream vault on loopback.
+  const wiredRevocationDbs = new WeakSet<Database>();
+  const ensureRevocationPushWired = (db: Database | undefined) => {
+    if (!db || wiredRevocationDbs.has(db)) return;
+    wiredRevocationDbs.add(db);
+    onTokensRevoked(db, async (jtis) => {
+      if (deps?.onTokensRevoked) {
+        await deps.onTokensRevoked(jtis);
+      }
+      const ports = collectSameBoxVaultPorts({
+        manifestPath,
+        embeddedVaultPort: embedded?.vaultPort,
+        excludePort: deps?.onTokensRevoked ? deps.inProcessVaultPort?.() : undefined,
+      });
+      if (ports.length === 0) return;
+      // The issuer the CLI's own mints carry (operator tokens), which the vaults on this box accept.
+      const pushIssuer = configuredIssuer ?? resolveHubIssuer(undefined, CONFIG_DIR);
+      await notifyLocalVaultsOfRevocation({
+        jtis,
+        ports,
+        getBearer: () => signRevocationPushToken(db, pushIssuer),
+      });
+    });
+  };
+  const getDb = rawGetDb
+    ? () => {
+        const db = rawGetDb();
+        ensureRevocationPushWired(db);
+        return db;
+      }
+    : undefined;
   const oauthDeps = (req: Request) => {
     // Embedded: the issuer serve decided, exactly (v0.8 PLAN §3 "Issuer").
     const issuer =
@@ -2473,6 +2605,21 @@ export function hubFetch(
         }).concat(embedded?.acceptedIssuers ?? []),
       // Only the refresh path reads this (a resource saved under an earlier setup, 10-29).
       knownIssuers: () => knownIssuers(getDb?.(), configuredIssuer, loadExposeHubOrigin),
+    };
+  };
+
+  const pushDeps = (req: Request, db: Database): PushRoutesDeps => {
+    const o = oauthDeps(req);
+    return {
+      db,
+      knownIssuers: o.hubBoundOrigins(),
+      contact: pushContact(o.issuer),
+      navigate: pushNavigate(o.issuer),
+      loopbackKeyPath: deps?.push?.loopbackKeyPath ?? pushLoopbackKeyPath(CONFIG_DIR),
+      ...(deps?.push?.resolve ? { resolve: deps.push.resolve } : {}),
+      ...(deps?.push?.fetchImpl ? { fetchImpl: deps.push.fetchImpl } : {}),
+      ...(deps?.push?.trusted ? { trusted: deps.push.trusted } : {}),
+      ...(deps?.push?.now ? { now: deps.push.now } : {}),
     };
   };
 
@@ -2545,7 +2692,8 @@ export function hubFetch(
         if (verdict.kind === "response") return verdict.response;
         // kind === "pass" — fall through to normal dispatch.
       }
-      return await dispatch();
+      // A request that revoked a token answers once its same-box pushes are done (P1-7); others never wait.
+      return await withRevocationScope(dispatch);
     } catch (err) {
       const klass = classifyDbError(err);
       if (klass === "other") throw err; // not a DB-handle failure — let it propagate
@@ -2764,6 +2912,11 @@ export function hubFetch(
         );
       }
 
+      // T-668 Phase 2.3: a vault on this box hands over a notification to push (this machine only, push-routes.ts).
+      if (pathname === "/internal/push/deliver") {
+        if (!getDb) return dbNotConfigured();
+        return handleInternalPushDeliver(req, peerAddr, pushDeps(req, getDb()));
+      }
       // Boot-readiness probe (hub#443). Used by the transient-state proxy
       // error page's inline poll script to detect when a still-booting
       // module has come up. Public + DB-free so it works during the pre-
@@ -4180,6 +4333,42 @@ export function hubFetch(
           });
         }
       }
+      // T-751 Step 6 — `/api/users/:id/erase` (resumable, verified person erasure).
+      // Routed BEFORE the per-id DELETE catch-all so `/erase` isn't mistaken for
+      // part of a user id. Same `host:admin` Bearer gate as the other /api/users surfaces.
+      {
+        const eraseMatch = pathname.match(/^\/api\/users\/([^/]+)\/erase$/);
+        if (eraseMatch) {
+          if (!getDb) return dbNotConfigured();
+          const id = decodeURIComponent(eraseMatch[1] ?? "");
+          if (!id) {
+            return new Response("not found", { status: 404 });
+          }
+          const services = readManifestLenient(manifestPath).services;
+          const agentEntry = findServiceByShort(services, "agent");
+          const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+          const resolveVaultOrigin = (vaultName: string): string | null => {
+            const match = findVaultUpstream(
+              readManifestLenient(manifestPath).services,
+              `/vault/${vaultName}`,
+            );
+            return match ? `http://127.0.0.1:${match.port}` : null;
+          };
+          return handleEraseUser(req, id, {
+            db: getDb(),
+            issuer: oauthDeps(req).issuer,
+            knownIssuers: oauthDeps(req).hubBoundOrigins(),
+            manifestPath,
+            configDir: dirname(manifestPath),
+            connectionsStorePath:
+              deps?.connectionsStorePath ?? join(dirname(manifestPath), "connections.json"),
+            agentOrigin,
+            resolveVaultOrigin,
+            resolveModuleOrigin: makeResolveModuleOrigin(manifestPath),
+            ...(deps?.deleteVaultRunCommand ? { runCommand: deps.deleteVaultRunCommand } : {}),
+          });
+        }
+      }
       if (pathname.startsWith("/api/users/")) {
         if (!getDb) return dbNotConfigured();
         const id = decodeURIComponent(pathname.slice("/api/users/".length));
@@ -4530,8 +4719,9 @@ export function hubFetch(
       }
       // The two bearer-only routes an app uses to manage who reaches a vault (account-keys.ts, vault-grants.ts) answer
       // any origin: they read no cookie, so a page elsewhere gains nothing a token-holder doesn't already have (the
-      // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin.
-      const bearerOnly = pathname === "/account/keys" || pathname.startsWith("/account/keys/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
+      // OAuth endpoints' reasoning, cors.ts), and the app reaches its hubs from its own origin. /account/delete is here
+      // for its bearer path; its cookie path gets no CORS headers (below) and checks same-origin and CSRF itself.
+      const bearerOnly = pathname === "/account/delete" || pathname === "/account/keys" || pathname.startsWith("/account/keys/") || pathname.startsWith("/account/push/") || /^\/account\/vaults\/[^/]+\/(?:statements(?:\/[^/]+)?|brief)$/.test(pathname);
       if (bearerOnly && req.method === "OPTIONS") return new Response(null, { status: 204, headers: BEARER_ONLY_CORS });
       const withBearerCors = (r: Response): Response => {
         if (!bearerOnly || req.headers.has("cookie")) return r;
@@ -4539,6 +4729,40 @@ export function hubFetch(
         for (const [k, v] of Object.entries(BEARER_ONLY_CORS)) h.set(k, v);
         return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
       };
+      // POST /account/delete — self-service person erasure on a multi-person box (T-751).
+      if (pathname === "/account/delete") {
+        if (!getDb) return dbNotConfigured();
+        const services = readManifestLenient(manifestPath).services;
+        const agentEntry = findServiceByShort(services, "agent");
+        const agentOrigin = agentEntry ? `http://127.0.0.1:${agentEntry.port}` : null;
+        const resolveVaultOrigin = (vaultName: string): string | null => {
+          const match = findVaultUpstream(
+            readManifestLenient(manifestPath).services,
+            `/vault/${vaultName}`,
+          );
+          return match ? `http://127.0.0.1:${match.port}` : null;
+        };
+        const res = await handleAccountDelete(req, {
+          db: getDb(),
+          issuer: oauthDeps(req).issuer,
+          knownIssuers: oauthDeps(req).hubBoundOrigins(),
+          manifestPath,
+          configDir: dirname(manifestPath),
+          connectionsStorePath:
+            deps?.connectionsStorePath ?? join(dirname(manifestPath), "connections.json"),
+          agentOrigin,
+          resolveVaultOrigin,
+          resolveModuleOrigin: makeResolveModuleOrigin(manifestPath),
+          ...(deps?.deleteVaultRunCommand ? { runCommand: deps.deleteVaultRunCommand } : {}),
+        });
+        return withBearerCors(res);
+      }
+      // /account/push/* — a person's push devices and mutes (T-668 Phase 2.3, push-routes.ts).
+      if (pathname.startsWith("/account/push/")) {
+        if (!getDb) return dbNotConfigured();
+        const handled = await routeAccountPush(req, pathname, pushDeps(req, getDb()));
+        if (handled) return withBearerCors(handled);
+      }
       // /account/keys — named app keys (0.9.1, T-414; account-keys.ts): mint, list (with last use), revoke.
       if (pathname === "/account/keys" || pathname.startsWith("/account/keys/")) {
         if (!getDb) return dbNotConfigured();

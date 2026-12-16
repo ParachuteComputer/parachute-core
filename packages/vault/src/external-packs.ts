@@ -200,7 +200,7 @@ export async function installPack(store: Store, dir: string, manifest: PackManif
       ].filter(Boolean);
       log.push(`${changed.length ? "DIFF" : "="} note ${note.path} (untouched${changed.length ? `; changed: ${changed.join(", ")}` : ""})`);
     } else {
-      await store.createNote(note.content, { path: note.path, tags: note.tags, metadata: note.metadata }); log.push(`+ note ${note.path}`);
+      await store.createNote(note.content, { path: note.path, tags: note.tags, metadata: note.metadata, skillAuthority: "owner-below-door" }); log.push(`+ note ${note.path}`);
     }
   }
   state.complete = true; save(dir, state);

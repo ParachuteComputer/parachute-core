@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cli, freePort, newHome } from "../candidate-lib.ts";
-import { must, operator, runId, services } from "../lib.ts";
+import { must, operator, putType, runId, services } from "../lib.ts";
 
 const s = services();
 const R = runId("rt").replace(/-/g, "");
@@ -51,12 +51,16 @@ const dbFile = (home: string, vault: string) => join(home, "vault", "data", vaul
 function digest(home: string, vault: string) {
   const db = new Database(dbFile(home, vault), { readonly: true });
   try {
+    const hasTypes = !!db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'record_types'").get();
     const rows = db.query("SELECT id, path, content, metadata, created_at, updated_at FROM notes WHERE path LIKE ?").all(`${R}/%`) as any[];
     const notes = rows.map((n) => {
-      const tags = (db.query("SELECT tag_name FROM note_tags WHERE note_id = ?").all(n.id) as any[]).map((t) => t.tag_name).sort();
+      // Schema 34 (T-643) keeps a record's types in record_types beside its plain tags in note_tags; read both.
+      const names = (db.query("SELECT tag_name AS name FROM note_tags WHERE note_id = ?").all(n.id) as any[]).map((t) => t.name);
+      if (hasTypes) names.push(...(db.query("SELECT type_name AS name FROM record_types WHERE note_id = ?").all(n.id) as any[]).map((t) => t.name));
+      const tags = names.sort();
       return JSON.stringify([n.id, n.path, n.content.replace(/\n+$/, ""), canon(JSON.parse(n.metadata)), tags, n.created_at, n.updated_at]);
     });
-    const tag = db.query("SELECT fields FROM tags WHERE name = ?").get(TYPE) as { fields: string } | null;
+    const tag = db.query(`SELECT fields FROM ${hasTypes ? "types" : "tags"} WHERE name = ?`).get(TYPE) as { fields: string } | null;
     const fields = JSON.stringify(canon(tag ? JSON.parse(tag.fields) : null));
     return { notes, fields, digest: sha(`${[...notes].sort().join("\n")}|${fields}`) };
   } finally {
@@ -78,14 +82,17 @@ async function restoreTarget(label: string): Promise<{ home: string; vault: stri
 
 describe("export, then import into a new vault", () => {
   let dir: string;
+  let v1: string;
   beforeAll(async () => {
     const op = operator();
-    const t = await op.put(`/tags/${TYPE}`, { fields: { status: { type: "string", enum: ENUM } } });
-    if (t.status >= 300) throw new Error(`setup: declaring the type gave ${t.status}`);
+    const t = await putType(op, TYPE, { fields: { status: { type: "string", enum: ENUM } } });
+    if (t.status >= 300) throw new Error(`setup: declaring the type gave ${t.status}: ${JSON.stringify(t.body)}`);
     const n = await op.post("/notes", { path, content: "made up", tags: [TYPE], metadata: METADATA });
     if (n.status !== 201) throw new Error(`setup: the note gave ${n.status}`);
     dir = join(SCRATCH, "export");
     await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    v1 = join(SCRATCH, "export-v1");
+    await run(s.home, ["export", v1, "--vault", s.vaultName, "--format", "1"]);
   });
 
   test("digests equal: every list item comes back the string it was", async () => {
@@ -99,19 +106,30 @@ describe("export, then import into a new vault", () => {
     expect(after.digest).toBe(before.digest);
   });
 
-  test("the export quotes them, so an importer from before the fix reads them right too", () => {
-    const text = readFileSync(join(dir, `${path}.md`), "utf8");
+  // An importer from before the fix reads format 1 only (formats 2 and 3 came later and read lists by YAML's rule),
+  // so the quoting is a format 1 promise: ask for format 1, as a box restoring onto an older program would.
+  test("a format 1 export quotes them, so an importer from before the fix reads them right too", async () => {
+    const text = readFileSync(join(v1, `${path}.md`), "utf8");
     expect(text).toContain("- 'https://example.org/a'");
     expect(text).toContain("- 'room:ops'");
     expect(text).toContain("- 'ends:'");
-    const schema = readFileSync(join(dir, ".parachute", "schemas", `${TYPE}.yaml`), "utf8");
+    const schema = readFileSync(join(v1, ".parachute", "schemas", `${TYPE}.yaml`), "utf8");
     expect(schema).toContain("- 'a:b'");
+    // Format 3 (the default since schema 34, T-643) files the type under .parachute/types/, and still quotes what
+    // YAML would misread.
+    expect(readFileSync(join(dir, ".parachute", "types", `${TYPE}.yaml`), "utf8")).toContain("- 'a:b'");
+    expect(readFileSync(join(dir, `${path}.md`), "utf8")).toContain("- 'ends:'");
   });
 
   test("only list items change: a scalar and an object item's value stay as they were", () => {
     const text = readFileSync(join(dir, `${path}.md`), "utf8");
-    expect(text).toContain("  scalar: https://example.org/s\n");
+    // Format 3 writes a record's fields flat at the top of the front matter (no `metadata:` block).
+    expect(text).toContain("\nscalar: https://example.org/s\n");
     expect(text).toContain("- address: mailto:sam@example.org\n");
+    // Format 1 keeps scalars and object item values unquoted too (T-395: quoting every colon rewrites git mirrors).
+    const textV1 = readFileSync(join(v1, `${path}.md`), "utf8");
+    expect(textV1).toContain("\n  scalar: https://example.org/s\n");
+    expect(textV1).toContain("- address: mailto:sam@example.org\n");
   });
 });
 
@@ -214,9 +232,10 @@ describe("keys that are not plain YAML words", () => {
     const dir = join(SCRATCH, "keys");
     await run(s.home, ["export", dir, "--vault", s.vaultName]);
     const text = readFileSync(join(dir, `${R}/keys.md`), "utf8");
-    expect(text).toContain("  'it''s': '[[X]]'\n");
-    expect(text).toContain("  '@at': plain\n");
-    expect(text).toContain("  plain_key: stays bare\n");
+    // Format 3: fields flat at the top level.
+    expect(text).toContain("\n'it''s': '[[X]]'\n");
+    expect(text).toContain("\n'@at': plain\n");
+    expect(text).toContain("\nplain_key: stays bare\n");
     const target = await restoreTarget("rt-keys");
     await run(target.home, ["import", dir, "--vault", target.vault, "--blow-away", "--yes"]);
     const db = new Database(dbFile(target.home, target.vault), { readonly: true });
@@ -241,5 +260,71 @@ describe("keys that are not plain YAML words", () => {
     const out = r.stdout + r.stderr;
     expect(out).toContain("bare.md");
     expect(out).toContain("@bare");
+  });
+});
+
+// R4-P0-03: a typed link's title in an export is its record's first line. One holding `]` (a wikilink, a markdown
+// link, a task box) was written as it stood, and the importer, which read a title only up to the first `]`, brought
+// the link back as a waiting link to the whole string: its record lost, its fields hung on nothing. The importer now
+// reads any title up to the closing `]]` (so exports already on disk restore) and the exporter writes titles without
+// brackets (so an importer from before the fix reads new exports). Through the box's own export and import.
+describe("a typed link to a record whose first line holds brackets or a bar", () => {
+  const FIRST = ["South field. Next to [[Other]].", "[md](https://example.com) notes", "- [ ] todo", "a | b"];
+  const base = `${R}/brk`;
+  let made: { plan: string; targets: string[] };
+  beforeAll(async () => {
+    const op = operator();
+    const targets: string[] = [];
+    for (const [i, first] of FIRST.entries()) {
+      const t = await op.post("/notes", { path: `${base}/t${i}`, content: `${first}\nMore made-up text.` });
+      if (t.status !== 201) throw new Error(`setup: a target gave ${t.status}`);
+      targets.push(t.body.id);
+    }
+    const plan = await op.post("/notes", { path: `${base}/plan`, content: "A made-up plan." });
+    if (plan.status !== 201) throw new Error(`setup: the plan gave ${plan.status}`);
+    const add = targets.map((target, i) => ({ target, relationship: "covers", metadata: { order: i, role: `r${i}` } }));
+    const l = await op.patch(`/notes/${plan.body.id}`, { links: { add }, if_updated_at: plan.body.updatedAt });
+    if (l.status !== 200) throw new Error(`setup: the links gave ${l.status}: ${JSON.stringify(l.body).slice(0, 300)}`);
+    made = { plan: plan.body.id, targets };
+  });
+
+  /** The plan's direct links in a vault's file: relationship, state, the record they reach, their fields. */
+  function links(home: string, vault: string) {
+    const db = new Database(dbFile(home, vault), { readonly: true });
+    try {
+      return (db.query("SELECT relationship, state, target_id, metadata FROM links WHERE source_id = ? AND via = 'direct' ORDER BY target_id").all(made.plan) as any[])
+        .map((r) => ({ relationship: r.relationship, state: r.state, target: r.target_id, fields: JSON.parse(r.metadata ?? "{}") }));
+    } finally {
+      db.close();
+    }
+  }
+  const expected = () => made.targets.map((target, i) => ({ relationship: "covers", state: "bound", target, fields: { order: i, role: `r${i}` } }))
+    .sort((a, b) => a.target.localeCompare(b.target));
+
+  test("export then import: every link comes back bound to its record, with its fields", async () => {
+    const dir = join(SCRATCH, "brackets");
+    await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    expect(links(s.home, s.vaultName)).toEqual(expected());
+    const target = await restoreTarget("rt-brk");
+    await run(target.home, ["import", dir, "--vault", target.vault, "--blow-away", "--yes"]);
+    expect(links(target.home, target.vault)).toEqual(expected());
+  });
+
+  test("an export already on disk, its titles written with brackets, restores every link to its record", async () => {
+    const dir = join(SCRATCH, "brackets-old");
+    await run(s.home, ["export", dir, "--vault", s.vaultName]);
+    const file = join(dir, `${base}/plan.md`);
+    let md = readFileSync(file, "utf8");
+    // Exactly what the exporter wrote before the fix: the record's first line as it stood.
+    for (const [i, first] of FIRST.entries()) {
+      const rx = new RegExp(`\\[\\[${`${base}/t${i}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|[^']*\\]\\]`);
+      expect(md, `t${i}`).toMatch(rx);
+      md = md.replace(rx, `[[${base}/t${i}|${first.replaceAll("'", "''")}]]`);
+    }
+    expect(md).toContain(`[[${base}/t0|South field. Next to [[Other]].]]`);
+    writeFileSync(file, md);
+    const target = await restoreTarget("rt-brk-old");
+    await run(target.home, ["import", dir, "--vault", target.vault, "--blow-away", "--yes"]);
+    expect(links(target.home, target.vault)).toEqual(expected());
   });
 });

@@ -33,6 +33,13 @@ export interface CompactState { note_id: string; versions: number; stored: numbe
 export function readCompactState(db: Database, noteId: string): CompactState | null {
   return db.prepare(COMPACT_STATE_AGGREGATE.replace("__FILTER__", "AND note_id=?")).get(noteId) as CompactState | null;
 }
+/** {@link readCompactState} for many notes in one query (doctor's bounded sample). Notes with no history are absent. */
+export function readCompactStates(db: Database, noteIds: string[]): Map<string, CompactState> {
+  if (noteIds.length === 0) return new Map();
+  const rows = db.prepare(COMPACT_STATE_AGGREGATE.replace("__FILTER__", "AND note_id IN (SELECT value FROM json_each(?))"))
+    .all(JSON.stringify(noteIds)) as CompactState[];
+  return new Map(rows.map((row) => [row.note_id, row]));
+}
 
 /**
  * Every note's hint row against what history says it should be (the full audit `scanCompactStateDrift` in doctor.ts

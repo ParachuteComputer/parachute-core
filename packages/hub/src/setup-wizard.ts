@@ -1326,7 +1326,7 @@ function renderMcpTile(vaultName: string, hubOrigin: string): string {
       grant. The per-vault URL is the narrower option. For headless
       clients that can't do the browser flow, mint a hub token at
       <a href="/admin/tokens"><code>/admin/tokens</code></a> (or with
-      <code>parachute auth mint-token</code>) and append
+      <code>parachute keys new &lt;name&gt; --vault &lt;vault&gt; --can read</code>) and append
       <code>--header "Authorization: Bearer &lt;token&gt;"</code>.</p>
   </div>`;
 }
@@ -2188,7 +2188,7 @@ function renderClaimAlreadyHappenedPage(): string {
       <p class="subtitle">If you're the legitimate operator, sign in at
         <a href="/login"><code>/login</code></a>. If you've lost the
         password, restart the hub (which mints a fresh token) and use
-        <code>parachute auth set-password</code> from a shell with
+        <code>parachute user password</code> from a shell with
         access to the hub's PARACHUTE_HOME.</p>
       <p><a class="btn btn-primary" href="/login">Go to sign-in</a></p>
     </div>`;
@@ -2962,13 +2962,7 @@ const INSTALL_TILE_PROPS: ReadonlyArray<{
   short: CuratedModuleShort;
   displayName: string;
   tagline: string;
-}> = [
-  {
-    short: "scribe",
-    displayName: "Scribe",
-    tagline: "Local audio transcription for vault recordings.",
-  },
-];
+}> = [];
 
 /**
  * Construct the install-tile state array for the done step. Reads the
@@ -3578,7 +3572,7 @@ const STYLES = `
     /* Install logs spit long lines (npm package names with paths, JSON
        dumps, stack traces). Without these constraints the <li> contents
        overflow the card horizontally — caught Aaron mid-install (hub#342):
-       clicking Install App / Install Scribe blew up the entire wizard
+       clicking a module install tile blew up the entire wizard
        layout, font size jumped, the page stretched off-screen. The
        triple of overflow-x:auto + white-space:pre-wrap + min-width:0
        keeps the log inside its container regardless of line length:
