@@ -383,7 +383,7 @@ describe("T-797 review: the smaller edges", () => {
     expect(r.body.did_you_mean).not.toBe("required");
     const nf = await call(w, "GET", "/records?sort=newest_first");
     expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
-    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc", nulls_last: undefined, constructor: undefined, desc_nulls_last: "desc", asc_nulls_first: "asc" };
+    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc", nulls_last: undefined, constructor: undefined, desc_nulls_last: "desc", asc_nulls_first: "asc", "-nulls_last": undefined, nulls_last_reverse: "desc", "-updated_at_nulls_last": "desc" };
     for (const [given, want] of Object.entries(guesses)) {
       const g = await call(w, "GET", `/records?sort=${encodeURIComponent(given)}`);
       expect(g.warnings.find((x) => x.param === "sort")?.did_you_mean, given).toBe(want);

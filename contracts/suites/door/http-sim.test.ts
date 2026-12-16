@@ -39,6 +39,11 @@ describe("the records door, called cold", () => {
     const sub = await api.get(`/types/sim/theme/effective`);
     expect(sub.status).toBe(404);
     expect(sub.body.did_you_mean).toBe("/api/types/sim%2Ftheme/effective");
+    // The hint names only a sub-route the request's method serves: a GET is never sent to a DELETE-only route.
+    const get = await api.get(`/records/${base}/Alex-Rivera/attachments/a1`);
+    expect(get.body.did_you_mean).toBe(`/api/records/${enc(base)}%2FAlex-Rivera%2Fattachments%2Fa1`);
+    const del = await api.del(`/records/${base}/Alex-Rivera/attachments/a1`);
+    expect(del.body.did_you_mean).toBe(`/api/records/${enc(base)}%2FAlex-Rivera/attachments/a1`);
   });
 
   test("a `sort` other than asc or desc is named in a warning with the nearer one; any case of desc sorts newest first", async () => {
@@ -47,6 +52,8 @@ describe("the records door, called cold", () => {
     const w = warnings(r.headers).find((x) => x.param === "sort");
     expect(w?.code).toBe("invalid_value");
     expect(w?.did_you_mean).toBe("desc");
+    const nulls = await api.get("/records?sort=desc_nulls_last&limit=1");
+    expect(warnings(nulls.headers).find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
     const base = runId("sim-sort");
     await api.post("/records", { path: `${base}/a`, body: "first" });
     await api.post("/records", { path: `${base}/b`, body: "second" });
