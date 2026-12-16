@@ -1452,15 +1452,23 @@ export class BunSqliteStore implements Store {
       standing: opts?.standing,
     });
     // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
-    let reshapedDeleted = shape(keptTypes);
-    try {
-      rules(reshapedDeleted);
-    } catch (e) {
-      // A built-in type's rules today that the old record breaks: it returns without its types, as before T-797.
-      if (keptTypes.length === 0) throw e;
-      reshapedDeleted = shape([]);
-      rules(reshapedDeleted);
+    const passes = (types: string[]) => {
+      try {
+        rules(shape(types));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let restoreTypes = keptTypes;
+    if (keptTypes.length > 0 && !passes(keptTypes)) {
+      // A built-in type's rules today that the old record breaks: that type stays off (the others come back); if
+      // the ones that pass alone still fail together, it returns without types, as before T-797.
+      restoreTypes = keptTypes.filter((t) => passes([t]));
+      if (restoreTypes.length === keptTypes.length || !passes(restoreTypes)) restoreTypes = [];
     }
+    const reshapedDeleted = shape(restoreTypes);
+    rules(reshapedDeleted);
     return this.transaction(() => {
       const note = noteOps.createNote(this.db, v.content!, {
         id, path: tomb.path ?? undefined, metadata: reshapedDeleted.fields,

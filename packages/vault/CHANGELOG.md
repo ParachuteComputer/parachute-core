@@ -21,16 +21,18 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
   paging, `%2F`, `X-Parachute-Warnings`); `GET /api/storage/:dir/:file`, `GET /api/history/deleted` and `near[depth]`
   are listed. `attachmentsInstructionBlock` never offers upload to a connection that can't write.
 - A path under `/api/records/` or `/api/types/` that matches no route because a name holds a `/` answers 404 with
-  `did_you_mean` (the `%2F` form) and a `?path=` / `?name=` hint.
-- `GET /api/records?sort=` other than `asc`/`desc` (any case) warns `invalid_value` with `did_you_mean`; it sorted
-  oldest-first in silence.
+  `did_you_mean` (the `%2F` form, a sub-route such as `/versions` or `/effective` kept after it) and a `?path=` /
+  `?name=` hint.
+- `GET /api/records?sort=` other than `asc`/`desc` (any case) warns `invalid_value` with `did_you_mean` (`newest` →
+  `desc`, `newest_last` or `least_recent` → `asc`); it sorted oldest-first in silence.
 - `POST /api/records` refuses an `if_exists` other than error, ignore, update, replace with 400 (`did_you_mean`:
   `skip` → `ignore`, `overwrite` → `replace`); the 409 `path_conflict` hint names `if_exists`. A matched
   `ignore`/`update` still answers 201 with `existed: true` (the door contract `client-ids` pins it).
 - Restoring a deleted record brings back its types and plain tags: the delete version's `links` list keeps them as
   one more entry (`via: "membership"`) that link readers, here and in older engines, pass over. A type deleted since
-  is left off with a `types_left_off` warning; a record deleted before this has none to give
-  (`restored_without_types`). A write key restoring a deleted skill is refused, as creating one is.
+  is left off, and so is a type whose rules today (its own or a parent's) the old fields break, or a skill the key may
+  not write: the record comes back with its other types and a `types_left_off` warning naming them. A record deleted
+  before this has none to give (`restored_without_types`).
 - `fields[status]=` (and `metadata[`, `filter[`, `where[`) on `GET /api/records` suggests `meta[status][eq]`; the
   `truncated` warning says to pass an empty `?cursor=` for `{records, next_cursor}`. The 409 `conflict` hint says
   `updatedAt`.

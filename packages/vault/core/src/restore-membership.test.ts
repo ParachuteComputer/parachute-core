@@ -51,3 +51,13 @@ it("a key that may not write skills gets a deleted skill back as a plain record,
   expect(back.types ?? []).not.toContain(SKILL_TYPE);
   expect(back.content).toBe("do the thing");
 });
+
+it("a built-in type whose rules the old record breaks stays off; the record's other types come back", async () => {
+  await store.upsertTagRecord("client", { kind: "type" });
+  const n = await store.createNote("made up", { path: "Clients/Robin", types: ["client"], ...own });
+  await store.deleteNote(n.id, own);
+  // As if the delete had kept a built-in type too: parachute/approval needs fields this record lacks, and carries no
+  // other type, so it can't come back; `client` can.
+  const back = await store.restoreNoteVersion(n.id, tombs(n.id)[0]!, { ...own, membership: { types: ["parachute/approval", "client"], tags: [] } });
+  expect(back.types).toEqual(["client"]);
+});

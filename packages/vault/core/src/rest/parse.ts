@@ -802,12 +802,22 @@ export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; wa
   if (raw === null || raw === "") return { sort: undefined };
   const v = raw.trim().toLowerCase();
   if (v === "asc" || v === "desc") return { sort: v };
-  // Whole words, newest first: `newest_first` is newest, `-updated_at` is descending, `updated_at` is neither (a field:
-  // the message points at order_by).
+  // Whole words: `newest_first` is newest, `newest_last` and `least_recent` are oldest, `-updated_at` is descending,
+  // `updated_at` is neither (a field: the message points at order_by).
   const words = v.split(/[^a-z]+/).filter(Boolean);
-  const NEWEST = new Set(["newest", "new", "newer", "latest", "recent", "desc", "descending", "last", "reverse"]);
-  const OLDEST = new Set(["oldest", "old", "older", "earliest", "asc", "ascending", "first", "chronological"]);
-  const near = v.startsWith("-") || words.some((w) => NEWEST.has(w)) ? "desc" : words.some((w) => OLDEST.has(w)) ? "asc" : undefined;
+  const DIRECTION: Record<string, "asc" | "desc"> = {
+    newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", reverse: "desc", down: "desc",
+    oldest: "asc", old: "asc", older: "asc", earliest: "asc", asc: "asc", ascending: "asc", chronological: "asc", up: "asc",
+  };
+  const flip = (d: "asc" | "desc") => (d === "asc" ? "desc" : "asc");
+  const at = words.findIndex((w) => w in DIRECTION);
+  let near: "asc" | "desc" | undefined;
+  if (at >= 0) {
+    near = DIRECTION[words[at]!]!;
+    if (words[at - 1] === "least") near = flip(near);
+    if (words.slice(at + 1).includes("last")) near = flip(near);
+  } else if (v.startsWith("-") || words.includes("last")) near = "desc";
+  else if (words.includes("first")) near = "asc";
   return {
     sort: undefined,
     warning: {

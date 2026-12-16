@@ -348,6 +348,25 @@ describe("T-797 M3 (review): a type whose rules today the old fields break", () 
     expect(back.body.tags).toEqual(["m3-kept"]);
     expect(back.body.warnings?.find((x: any) => x.code === "types_left_off")?.types).toEqual(["m3-strict"]);
   });
+
+  test("when a parent type's rule is what breaks, only the child is left off; its other types come back", async () => {
+    const w = await keys.write();
+    const admin = await mintJwt([`vault:${VAULT}:read`, `vault:${VAULT}:write`, `vault:${VAULT}:admin`]);
+    expect((await call(w, "PUT", "/types/m3p-parent", { fields: { focus: { type: "string" } } })).status).toBe(200);
+    const child = await call(w, "PUT", "/types/m3p-child", { parent_names: ["m3p-parent"], fields: { n: { type: "string" } } });
+    expect(child.status, JSON.stringify(child.body)).toBe(200);
+    expect((await call(w, "PUT", "/types/m3p-other", { fields: { m: { type: "string" } } })).status).toBe(200);
+    const made = await call(w, "POST", "/records", { path: "M3/Inherit", body: "made up", types: ["m3p-child", "m3p-other"] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect((await call(w, "DELETE", `/records/${made.body.id}`)).status).toBeLessThan(300);
+    const tightened = await call(admin, "PUT", "/types/m3p-parent", { fields: { owner: { type: "string", required: true, strict: true } } });
+    expect(tightened.status, JSON.stringify(tightened.body)).toBe(200);
+    const versions = await call(w, "GET", `/records/${made.body.id}/versions`);
+    const back = await call(w, "POST", `/records/${made.body.id}/restore`, { version_ix: versions.body.versions[0].version_ix });
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    expect(back.body.types).toEqual(["m3p-other"]);
+    expect(back.body.warnings?.find((x: any) => x.code === "types_left_off")?.types).toEqual(["m3p-child"]);
+  });
 });
 
 describe("T-797 review: the smaller edges", () => {
@@ -364,6 +383,11 @@ describe("T-797 review: the smaller edges", () => {
     expect(r.body.did_you_mean).not.toBe("required");
     const nf = await call(w, "GET", "/records?sort=newest_first");
     expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
+    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined };
+    for (const [given, want] of Object.entries(guesses)) {
+      const g = await call(w, "GET", `/records?sort=${encodeURIComponent(given)}`);
+      expect(g.warnings.find((x) => x.param === "sort")?.did_you_mean, given).toBe(want);
+    }
     const ua = await call(w, "GET", "/records?sort=updated_at");
     const uaw = ua.warnings.find((x) => x.param === "sort");
     expect(uaw?.did_you_mean).toBeUndefined();
@@ -378,6 +402,19 @@ describe("T-797 review: the smaller edges", () => {
     expect(wrongMethod.body.did_you_mean).toBeUndefined();
     const empty = await call(w, "GET", "/types/");
     expect(empty.body.did_you_mean).toBeUndefined();
+  });
+
+  test("a slashed name before a sub-route keeps the sub-route in the %2F form", async () => {
+    const w = await keys.write();
+    const type = await call(w, "GET", "/types/parachute/theme/effective");
+    expect(type.status).toBe(404);
+    expect(type.body.did_you_mean).toBe("/api/types/parachute%2Ftheme/effective");
+    expect((await call(w, "GET", "/types/parachute%2Ftheme/effective")).status).toBe(200);
+    const rec = await call(w, "GET", "/records/H3Meetings/Weekly/versions");
+    expect(rec.status).toBe(404);
+    expect(rec.body.did_you_mean).toBe("/api/records/H3Meetings%2FWeekly/versions");
+    const plain = await call(w, "GET", "/records/H3Meetings/Weekly");
+    expect(plain.body.did_you_mean).toBe("/api/records/H3Meetings%2FWeekly");
   });
 
   test("a tag-scoped read key changing a type is not told a write key would do", async () => {

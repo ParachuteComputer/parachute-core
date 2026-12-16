@@ -414,30 +414,41 @@ export function resolveForErase(
   }
 }
 
+/** The sub-route words after a record (`/records/<id>/versions`) and after a type (`/types/<name>/effective`). */
+export const RECORD_ROUTE_WORDS: ReadonlySet<string> = new Set(["attachments", "restore", "versions", "imports", "retry-transcription"]);
+export const TYPE_ROUTE_WORDS: ReadonlySet<string> = new Set(["effective", "conformance", "rename", "migrate", "promote"]);
+
 /**
  * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
- * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme`. The name goes in
- * one path segment with `/` sent as `%2F`, or in the query. Built from the request alone: it says nothing about
- * whether such a record or type exists.
+ * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme/effective`. The name
+ * goes in one path segment with `/` sent as `%2F` (a sub-route after it stays as it is), or in the query. Built from
+ * the request alone: it says nothing about whether such a record or type exists.
  */
 export function slashedNameNotFound(
   what: "record" | "type" | "tag",
   rest: string,
   queryParam: "path" | "name" | "tag",
+  routeWords: ReadonlySet<string>,
 ): Record<string, unknown> {
-  let name = rest;
+  let raw = rest;
   try {
-    name = decodeURIComponent(rest);
+    raw = decodeURIComponent(rest);
   } catch {
     // left as sent
   }
-  const encoded = name.split("/").map(encodeURIComponent).join("%2F");
+  const parts = raw.split("/").filter((p) => p !== "");
+  // `Clients/Alex/versions/3`: the name is what comes before the first route word past its first two segments.
+  const at = parts.findIndex((p, i) => i >= 2 && routeWords.has(p));
+  const nameParts = at >= 0 ? parts.slice(0, at) : parts;
+  const tail = at >= 0 ? `/${parts.slice(at).map(encodeURIComponent).join("/")}` : "";
+  const name = nameParts.join("/");
+  const encoded = nameParts.map(encodeURIComponent).join("%2F");
   const base = what === "record" ? "records" : what === "type" ? "types" : "tags";
   return {
     error: "Not found",
     error_type: "not_found",
-    message: `No route matches /${base}/${rest}. If "${name}" is a ${what === "record" ? "record's path" : `${what} name`}, send it as one path segment with each \`/\` as %2F, or in the query.`,
-    hint: `use /api/${base}/${encoded}, or /api/${base}?${queryParam}=${encodeURIComponent(name)}`,
-    did_you_mean: `/api/${base}/${encoded}`,
+    message: `No route matches /${base}/${rest}. If "${name}" is a ${what === "record" ? "record's path" : `${what} name`}, send it as one path segment with each \`/\` as %2F${tail ? "" : ", or in the query"}.`,
+    hint: tail ? `use /api/${base}/${encoded}${tail}` : `use /api/${base}/${encoded}, or /api/${base}?${queryParam}=${encodeURIComponent(name)}`,
+    did_you_mean: `/api/${base}/${encoded}${tail}`,
   };
 }

@@ -201,6 +201,7 @@ import {
   resolveNote,
   skillsAreHidden,
   slashedNameNotFound,
+  RECORD_ROUTE_WORDS,
   vis,
   type RestDb,
 } from "./helpers.js";
@@ -2755,25 +2756,34 @@ async function handleNotesInner(
           tags: restorePlain,
           fields: (version.metadata ?? {}) as Record<string, unknown>,
         });
-        let reshapedRestore = shapeFor(restoreTypes);
-        for (;;) {
+        const gateRestore = (shape: ReturnType<typeof shapeFor>) => gateStrictWrite(store, host, writeCtx, {
+          path: restorePath,
+          tags: [...new Set([...shape.types, ...shape.tags])],
+          metadata: shape.fields,
+          wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
+          wasTags: note?.tags,
+        }, tagScope);
+        const schemaRefusal = (types: string[]): any => {
           try {
-            gateStrictWrite(store, host, writeCtx, {
-              path: restorePath,
-              tags: [...new Set([...reshapedRestore.types, ...reshapedRestore.tags])],
-              metadata: reshapedRestore.fields,
-              wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
-              wasTags: note?.tags,
-            }, tagScope);
-            break;
+            gateRestore(shapeFor(types));
+            return null;
           } catch (e: any) {
-            if (!keptMembership || restoreTypes.length === 0 || e?.code !== "SCHEMA_VALIDATION") throw e;
-            // Leave off the types the violations name; when they name none of them (an inherited field), all of them.
-            const named = new Set(((e.violations ?? []) as { schema?: string }[]).map((v) => v.schema));
-            const keep = restoreTypes.filter((t) => !named.has(t));
-            restoreTypes = keep.length < restoreTypes.length ? keep : [];
-            reshapedRestore = shapeFor(restoreTypes);
+            if (!keptMembership || types.length === 0 || e?.code !== "SCHEMA_VALIDATION") throw e;
+            return e;
           }
+        };
+        let refusal = schemaRefusal(restoreTypes);
+        while (refusal) {
+          // Leave off the types the violations name. When they name none of them (a field a parent type sets), keep
+          // the types that pass alone, and if those still fail together, come back with none.
+          const named = new Set(((refusal.violations ?? []) as { schema?: string }[]).map((v) => v.schema));
+          let keep = restoreTypes.filter((t) => !named.has(t));
+          if (keep.length === restoreTypes.length) {
+            keep = restoreTypes.filter((t) => schemaRefusal([t]) === null);
+            if (keep.length === restoreTypes.length || schemaRefusal(keep) !== null) keep = [];
+          }
+          restoreTypes = keep;
+          refusal = schemaRefusal(restoreTypes);
         }
         const restoreWasSkill = note ? isSkillTags(note.tags, skillTypeNames(db)) : false;
         const { result: restored, skills_rev_after: restoreRevAfter } = await withSkillsPrecondition(db, restoreIfSkillsRev, restoreWasSkill, async () =>
@@ -2795,7 +2805,10 @@ async function handleNotesInner(
         }
         const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
         const restoredTypes = new Set(restored.types ?? []);
-        const leftOff = keptMembership ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !restoredTypes.has(t))])] : [];
+        // A kept type is back when the name it reshapes to is on the record (a pre-v34 version may rename it).
+        const leftOff = keptMembership
+          ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !shapeFor([t]).types.some((n) => restoredTypes.has(n)))])]
+          : [];
         const restoreWarnings = keptMembership && !keptMembership.kept
           ? [{
               code: "restored_without_types",
@@ -2831,13 +2844,7 @@ async function handleNotesInner(
 
   // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
   // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
-  if (sub !== "") {
-    // A sub-route's own word (`/versions`, `/restore` …) asked with a method it doesn't take is a plain 404.
-    if (/^\/(attachments|restore|versions|imports|retry-transcription|links|history)(\/|$)/.test(sub)) {
-      return json({ error: "Not found", error_type: "not_found" }, 404);
-    }
-    return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path"), 404);
-  }
+  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", RECORD_ROUTE_WORDS), 404);
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {
