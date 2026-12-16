@@ -951,8 +951,8 @@ export async function validateAccessToken(
   // check — they're not part of the OAuth grant lifecycle.
   const row = typeof payload.jti === "string" ? findTokenRowByJti(db, payload.jti) : null;
   if (row?.revokedAt) throw new Error("validateAccessToken: token has been revoked");
-  // A token with no row (the session-minted host-admin, module and account bearers, OAuth access tokens: short-lived,
-  // never written down) can't be revoked by its jti, so erasing its person left it working until it expired, up to
+  // A token with no row (the session-minted host-admin, module and account bearers: short-lived, never written down;
+  // an OAuth access token shares its refresh token's row) can't be revoked by its jti, so erasing its person left it working until it expired, up to
   // 10 minutes (T-592 S3-C1). When such a token's `sub` is a hub account id (createUser makes every one with
   // randomUUID) and that account is gone, it is dead. A token with a row is revoked there when its person goes (erase
   // step 1); a `sub` of another shape names a service or an operator, never a person, and is left alone. The users
