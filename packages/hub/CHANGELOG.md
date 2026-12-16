@@ -8,6 +8,8 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 
 ## [Unreleased]
 
+## [0.9.1-pre.2] - 2026-12-16
+
 ### Fixed (T-592: box erase, admin hardening)
 - `validateAccessToken` refuses a bearer with no `tokens` row whose `sub` is a hub account id that names no account,
   so every hub route does: an erased admin's host-admin, module or account bearer (10-minute life, never written
@@ -64,13 +66,20 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
   `PORT`, else 1939). `readHubPort`, which issuers are built from, is unchanged. `status` prints a `DATA MISSING` line,
   and exits 1, for a vault whose vault.db is gone (`vault-data-missing.ts`).
 
+### Added (T-573, after the 0.9.1-pre.1 tag)
+- Every tool on the account door has a title (T-573): `annotations.title` and the top-level `title` ("List vaults",
+  "Create vault", "Grant vault access", "Revoke vault access", "List vault access", "Invite to vault", "Cancel vault
+  invite"); a vault tool it lists keeps the vault's title.
+
+## [0.8.0 to 0.9.1-pre.1]
+
+Not rolled per release: the block below is what had accumulated in `Unreleased` by the 0.9.1-pre.1 tag. The root
+`CHANGELOG.md` says which release carried what.
+
 ### Security
 - No token is signed as both a member and an admin of one vault (T-576). `signAccessToken` throws `MemberAdminError` when the `member` claim it signs names a vault the scopes grant admin on (`vault:<name>:admin`, or a bare `vault:admin` on a token that names or pins that vault); the vault refuses such a token at authentication too. Member grants already cap at read and write (`vaultVerbsForRole`); a refresh of an older admin grant for someone since made a member answers `invalid_grant` (authorize again), not a 500.
 
 ### Changed
-- Every tool on the account door has a title (T-573): `annotations.title` and the top-level `title` ("List vaults",
-  "Create vault", "Grant vault access", "Revoke vault access", "List vault access", "Invite to vault", "Cancel vault
-  invite"); a vault tool it lists keeps the vault's title.
 - The account door lists `manage-types` to a write session, as the vault does since owner write evolves types (T-592).
   To keep a writer's list inside its 4,000-token budget, a write session is no longer shown the 0.8 alias names
   (`find-path`, `request-attachment-upload`, `request-attachment-download`; each has a 0.9 tool that does the same); a
