@@ -1517,3 +1517,38 @@ export function validateBuiltinRecord(
 
   return { violations, warnings };
 }
+
+/**
+ * Flatten the old wrapper on an incoming `parachute/theme` or `parachute/setup` write before merge and strict
+ * validation (T-798): older docs taught `fields.theme.*` on the theme and `fields.bundle.*` (with `id` for `slug`) on a
+ * setup. The wrapper's keys land at the top level, where explicit incoming top-level keys win. Only those two wrapper
+ * keys: both types take open top-level keys, so a setup's own `app` or `setup` object stays as written. This never
+ * runs `reshape()` on the merged record, so a key that differs from the stored one updates it instead of retyping the
+ * record as `parachute/held`. With `forMerge` (a merge-patch update) the wrapper key is set to `null`, so the merge
+ * also clears a wrapper an earlier, unflattened write left behind. Any other record is left as it is.
+ */
+export function flattenLegacyThemeWrite(
+  names: readonly string[] | undefined,
+  incoming: Record<string, unknown> | undefined,
+  opts?: { forMerge?: boolean },
+): Record<string, unknown> | undefined {
+  if (!incoming || !plain(incoming) || !names?.length) return incoming;
+  let b: BuiltinDef | null = null;
+  for (const raw of names) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim().replace(/^#/, "");
+    const type = typeOfLegacy(clean) ?? clean;
+    if (type === "parachute/theme" || type === "parachute/setup") {
+      b = builtinOf(type);
+      break;
+    }
+  }
+  if (!b) return incoming;
+  const key = b.type === "parachute/theme" ? "theme" : "bundle";
+  const { [key]: blob, ...rest } = incoming;
+  if (!plain(blob)) return incoming;
+  const out: Record<string, unknown> = { ...flatOf(b, blob), ...rest };
+  if (opts?.forMerge) out[key] = null;
+  else delete out[key];
+  return out;
+}

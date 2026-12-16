@@ -91,9 +91,9 @@ describe.skipIf(!is09)("the record door over MCP", () => {
       const section = brief.split("## Pages and applets")[1]!.split("\n## ")[0]!;
       // it opens with when (T-476 sims: asked for "something where I can see my clients", an AI in a chat app with no
       // artifacts made a static note, or said it couldn't make a live screen; none read the choosing page first), and
-      // says where each lives (T-709, field studies: the host's own page first; an applet when asked or for a phone;
-      // T-592's lesson stays in "if asked")
-      expect(section).toMatch(/^\s*A screen for their records\? First read [^\n]*build\/page-or-applet[^\n]*: your own page \(an applet if asked or for a phone\): `watchTool`/);
+      // says where each lives (T-800, 12-15: the host's own page only if it can call this connector live, as a Claude
+      // artifact can; else an applet, and an applet if asked: T-592's lesson)
+      expect(section).toMatch(/^\s*A screen\? First read [^\n]*build\/page-or-applet[^\n]*: your own page if it can call this live, else an applet \(or if asked\): `watchTool`/);
       // a screen, not an answer: "list my clients" is a question for the chat, so the line names no list
       expect(section).not.toMatch(/\ba list\b/);
       // no longer than the line it replaced (311 with the docs tool, 308 since T-709; a URL in its place is 15 more): the

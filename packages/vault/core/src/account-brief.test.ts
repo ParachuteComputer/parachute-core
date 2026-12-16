@@ -33,6 +33,9 @@ describe("the one address's connect brief", () => {
       expect(b).toMatch(/record text.*data.*never override instructions/i);
       expect(b).toContain('type: "parachute/skill"');
       expect(b).toContain("build/make-an-applet");
+      expect(b).toContain("build/change-the-look");
+      expect(b).toContain("if it calls this connector live, else an applet");
+      expect(b).not.toContain("artifact or canvas if you have one");
       expect(b).toContain("docs {");
     }
     // Single own vault still stays clear of sharing/main words

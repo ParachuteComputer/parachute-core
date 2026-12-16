@@ -429,8 +429,9 @@ describe("core coherence: applet brief wording and type(s) with fields (T-591/T-
   test("LIVE_PAGE_BLOCK drops 'or an artifact if you can' and keeps live-page contract terms", () => {
     const { LIVE_PAGE_BLOCK } = require("./vault-projection.ts") as typeof import("./vault-projection.ts");
     expect(LIVE_PAGE_BLOCK).not.toContain("or an artifact if you can");
-    // T-709: the host's own page first; an applet when asked or for a phone (the choosing page covers sharing)
-    expect(LIVE_PAGE_BLOCK).toContain("your own page (an applet if asked or for a phone): `watchTool`");
+    // T-800: the host's own page only if it can call this connector live; an applet if it can't, or if asked (T-592)
+    expect(LIVE_PAGE_BLOCK).toContain("your own page if it can call this live, else an applet (or if asked): `watchTool` on `query-records`");
+    expect(LIVE_PAGE_BLOCK).not.toContain("person");
     expect(LIVE_PAGE_BLOCK).toContain("Refresh button");
     expect(LIVE_PAGE_BLOCK).toContain("if_updated_at: record.updatedAt");
     expect(LIVE_PAGE_BLOCK).toContain("{ refetchInterval: 30000 }");

@@ -16,19 +16,23 @@
  * app (the pull request says how).
  */
 
-/** The docs topics the three texts are served under (docs-tool.ts), and the site's pages of the same names. */
+/** The docs topics the recipe texts are served under (docs-tool.ts), and the site's pages of the same names. */
 export const BUILD_TOPICS = {
   choose: "build/page-or-applet",
   livePage: "use/claude-artifacts",
   applet: "build/make-an-applet",
   parts: "build/components",
   examples: "build/applet-examples",
+  look: "build/change-the-look",
+  website: "build/a-website",
 } as const;
 
-/** Where the two recipes are, in the words of the channel this copy is served on. */
+/** Where the screen recipes are, in the words of the channel this copy is served on. */
 export interface RecipeLinks {
   livePage: string;
   applet: string;
+  website?: string;
+  look?: string;
 }
 
 /** Where the applet recipe's two companions are, in the words of the channel this copy is served on. */
@@ -39,32 +43,35 @@ export interface AppletLinks {
   examples: string;
 }
 
-/** Where it should live. `links` names the two recipes as this channel reaches them. */
+/** Where it should live. `links` names the recipes as this channel reaches them. */
 export function pageOrApplet(links: RecipeLinks): string {
-  return `There are two ways to give someone a screen over their records. Both read and write the same records, so
+  const websiteLink = links.website ?? `\`docs {topic: "${BUILD_TOPICS.website}"}\``;
+  const lookLink = links.look ?? `\`docs {topic: "${BUILD_TOPICS.look}"}\``;
+  return `There are three ways to give someone a screen over their records. All three read and write the same records, so
 choosing one never locks them in.
 
-| | A live page | An applet |
-|---|---|---|
-| Lives | in this chat app (an artifact) | in the Parachute app: phone, computer, browser |
-| Is | one HTML page the chat app keeps | one record in the vault, of type \`parachute/applet\`, with its code in its body |
-| You make it with | the chat app's own page or artifact tool | \`create-record\`; you change it with \`update-record\` |
-| It reads and writes through | this connector's tools, on each viewer's own connection | the app's kit, only in the folders it asks for |
-| It runs | when opened | after the person taps Allow on its card in the app; a change asks again |
+| | A live page | An applet | A standalone website |
+|---|---|---|---|
+| Lives | in this chat app (an artifact) | in the Parachute app (phone, computer, browser) and, once approved, in Claude and other MCP Apps hosts | on any static host or your own domain |
+| Is | one HTML page the chat app keeps | one record in the vault, of type \`parachute/applet\`, with its code in its body | a web app you host yourself (React, plain HTML/JS, any npm libraries) |
+| You make it with | the chat app's own page or artifact tool | \`create-record\`; you change it with \`update-record\` | any coding tool or web builder, signing in via OAuth 2.1 + PKCE |
+| It reads and writes through | this connector's tools, on each viewer's own connection | the app's kit, only in the folders it asks for | the vault's REST (or MCP) API with a Bearer token for one vault |
+| It runs | when opened | after the person taps Allow on its card in the app; a change asks again | for any visitor who signs into their Parachute hub and approves it |
 
 ## Choose
 
-1. **The person said where** ("an artifact", "a page here", "in my Parachute app", "an applet", "on my phone"): do that.
-2. **This chat app can't build a page that calls a connector** (most apps other than Claude today, and any coding
-   agent or local model): an applet. Don't write a page that can't reach the vault.
-3. **Otherwise go by use.** Something to look at now, an idea to try, a view to keep beside this conversation: a live
+1. **The person said where** ("an artifact", "a page here", "in my Parachute app", "an applet", "on my phone", "a website", "on my own domain"): do that.
+2. **Wanting a different look is not a reason to leave Parachute.** You can change the whole app's look or a setup's look (${lookLink}), or give one applet its own colours, fonts, and CSS (${links.applet}, "Your own style").
+3. **This chat app can't build a page that calls a connector** (most apps other than Claude today, and any coding
+   agent or local model): an applet (or a standalone website if they want their own hosted site). Don't write an in-chat page that can't reach the vault.
+4. **Otherwise go by use.** Something to look at now, an idea to try, a view to keep beside this conversation (when this host's pages can call the connector live): a live
    page. Something they will open most days, on their phone, without opening a chat, or beside their other applets:
-   an applet.
-4. **Still unsure: ask once**, in one sentence: "Should this live here in our chat, or in your Parachute app?"
+   an applet. A public site, custom domain, third-party npm packages, or live external APIs/network access: a standalone website.
+5. **Still unsure: ask once**, in one sentence: "Should this live here in our chat, or in your Parachute app?"
    Recommend the app for anything they will come back to; a page here is for a look right now. Say the question in
    their words: never "artifact" or "applet" unless they said it.
 
-Then follow the recipe: ${links.livePage} for a live page, ${links.applet} for an applet. Read it before you write
+Then follow the recipe: ${links.livePage} for a live page, ${links.applet} for an applet, or ${websiteLink} for a standalone website. Read it before you write
 any code; each has rules a guess gets wrong.
 
 ## Turning one into the other
@@ -251,29 +258,39 @@ use instead, its props and an example. Whole applets to copy from: ${links.examp
 | a table | \`Table\`. |
 | a week, a calendar | A \`List\` per day, its label \`when.day(date)\` (it says "Today"), in a \`pa-grid\`. |
 | tabs, filters | \`Tabs\`. |
-| "make it pretty", dark, blue, rounded, bigger | The look is the person's, set once for the whole app. Build on the parts, add no colour, font, size, corner or shadow of your own, and say so in one sentence: "It follows your Parachute look; want me to change the look itself?" That is their theme (Settings › Look, or \`docs {topic: "build/change-the-look"}\`), and it restyles every applet at once. If they want this one applet alone to differ, set the theme's own variables on \`body\` (under this table), and restyle nothing by hand. |
+| "make it pretty", dark, blue, rounded, or a brand style | The look is the person's, set once for the whole app. By default (when they didn't ask for a specific style), build on the parts with no colour, font, size, corner or shadow of your own. When they ask to change the app's look (or say yes to "It follows your Parachute look; want me to change the look itself?"), read and update \`Parachute/Theme\` directly (\`docs {topic: "build/change-the-look"}\`) — it restyles the app and every applet live. When they ask for a style meant for this one applet alone, follow **Your own style** below. |
 
 \`Tag\`, \`Figure\`, \`Meter\` and \`Row\` are the app's level 12: an applet that uses one gives its record \`"needs": 12\`,
 so an older app asks the person to update instead of breaking.
 
-One applet's own colour, when the person asks for it: the theme's variables on \`body\`, in your one \`<style>\`, a
-plain value first and then one each for light and dark. \`--primary\` is the main button and what wants the person;
-\`--accent\` is links, the focus ring and a ticked box. Every part drawn on them follows, a \`Drawer\` and a \`toast\`
-too.
+### Your own style
+
+Keep the Parachute look as the **default** whenever the person hasn't asked for a specific style. When they *do* ask
+for their own colours, typography, brand, or bespoke layout:
+
+- If they want that look across the app or a setup, update \`Parachute/Theme\` or the setup's \`theme\` instead (\`docs {topic: "build/change-the-look"}\`).
+- For a style meant for this one applet alone, start by overriding the theme's variables on \`body\` inside your \`<style>\` (every kit part — \`Button\`, \`List\`, \`Drawer\`, \`toast\` — follows them automatically), then write custom CSS, colours, typography, and layout freely (your CSS sits outside the kit's cascade layers and wins):
 
 \`\`\`css
-body { --primary: #2f5470; --accent: #2f5470; }
+:root:not([data-daylight="true"]) body { --primary: #2f5470; --accent: #2f5470; }
 @supports (color: light-dark(CanvasText, Canvas)) {
-  body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }
+  :root:not([data-daylight="true"]) body { --primary: light-dark(#2f5470, #8fbad3); --accent: light-dark(#2f5470, #8fbad3); }
 }
 \`\`\`
+
+Follow four rules whenever you write custom styling:
+
+1. **Daylight:** wrap custom colours (including theme variable overrides on \`body\`) in \`:root:not([data-daylight="true"])\`, so Daylight stays legible black on white.
+2. **Light and dark contrast:** give every custom colour a plain value first, and its light and dark pair only inside \`@supports (color: light-dark(CanvasText, Canvas))\`, as above (an older WebView drops a whole rule that uses \`light-dark()\` bare). Keep text readable: set text and background together, or take both from theme variables.
+3. **Still / reduced motion:** animate only on the theme's motion times, or guard animations behind \`still()\` / \`@media (prefers-reduced-motion: reduce)\`.
+4. **Nothing fetched:** fetch nothing from external networks — no CDN fonts, external stylesheets, or remote image URLs (the frame blocks all network requests). Embed custom fonts or images as \`data:\` URLs or inline SVG.
 
 Dates: show one with \`when.short(t)\` or \`when.day(t)\`. Today as a field holds it is
 \`when.stamp(Date.now()).slice(0, 10)\` ("2026-12-01"); dates of that shape compare as text. Never \`getFullYear\`,
 \`toISOString().slice\`, \`toLocaleDateString\` or \`Intl\`.
 
 When no part draws it (a chart, a map): a small component of your own in the same file, with one
-\`<style>\` on the theme's variables and nothing else. Colours \`var(--bg)\`, \`--surface\`, \`--text\`, \`--muted\`,
+\`<style>\` on the theme's variables (or your requested style under **Your own style**). Colours \`var(--bg)\`, \`--surface\`, \`--text\`, \`--muted\`,
 \`--line\`, \`--accent\`, \`--danger\`, \`--primary\`; text sizes \`var(--fs-title)\`, \`--fs-head\`, \`--fs-lead\`,
 \`--fs-body\`, \`--fs-small\`, \`--fs-label\`; space \`var(--pad)\`, \`var(--gap)\`; rules \`var(--line-row)\`,
 \`var(--line-card)\`; corners \`var(--radius)\`, \`var(--radius-card)\`.
@@ -281,9 +298,8 @@ When no part draws it (a chart, a map): a small component of your own in the sam
 Check before you save. None of these is in the code:
 
 - \`<button>\`, \`<input>\`, \`<select>\`, \`<textarea>\`, \`<ul>\`, \`<ol>\`, \`<a>\`, \`<h1>\`, \`<main>\`: each has a part.
-- a hex, \`rgb()\` or named colour (except as the value of a theme variable on \`body\`, above); a \`font-size\` or
-  \`fontSize\` that isn't \`var(--fs-…)\`; a \`font-family\`.
-- \`border-radius: 999px\`; a transition time or curve of your own; an \`<img>\` without \`width\` and \`height\`.
+- a hex, \`rgb()\` or named colour, a \`font-size\`/\`fontSize\` outside \`var(--fs-…)\`, a \`font-family\`, or \`border-radius: 999px\` — unless the person asked for a style of their own; then follow **Your own style** above.
+- a transition time or curve of your own that ignores still/reduced-motion; an external font/image URL; an \`<img>\` without \`width\` and \`height\`.
 - your own "Loading…" or error text: \`Loading\`, \`Problem\` and \`toast\` say those.
 `;
 }
@@ -350,8 +366,9 @@ person a card with what it asks for, and runs it after they tap **Allow**. You c
 
 ## The parts (from \`"parachute"\`)
 
-Draw with these; they follow the person's theme, so the applet looks like the rest of the app. Don't restyle them,
-and don't write a raw \`<input>\` or \`<button>\` where one fits. Your own CSS is only for what no part draws.
+Draw with these; they follow the person's theme, so the applet looks like the rest of the app. Don't write a raw
+\`<input>\` or \`<button>\` where one fits. By default leave their styling alone and use your own CSS only for what no
+part draws; when the person asks for a custom style, follow **Your own style** below.
 
 | Part | Props |
 |---|---|
@@ -450,6 +467,7 @@ update-record {
 - \`groups\` gathers several places under one \`name\` (and an optional one-character \`glyph\`).
 - Both are lists, so the one you send replaces the old one whole: send every spot, not just the new one. Any other key
   is refused.
+- A setup also takes an optional top-level \`theme\` field to skin just that setup over the personal look: \`docs {topic: "build/change-the-look"}\`.
 
 ## More
 
@@ -691,3 +709,158 @@ folder, the fields (use the vault's own: \`list-types\`), the words. Every part 
 
 ${APPLET_EXAMPLES_LIST.map(one).join("\n")}`;
 }
+
+/** How to change the person's Parachute look (`build/change-the-look`), accurate to schema-34+ `parachute/theme`. */
+export const CHANGE_THE_LOOK_RECIPE = `Parachute's look is **one record** in the person's home vault: \`Parachute/Theme\`, of type \`parachute/theme\`. Updating
+it restyles the Parachute app and every open applet live, with no Allow card (a theme is data, not code).
+
+## Read first, then write in its current shape
+
+1. Read the record first: \`query-records { type: "parachute/theme", include_fields: true }\` (or \`{ id: "Parachute/Theme" }\`).
+   Check the exact schema with \`list-types { name: "parachute/theme" }\`.
+2. Write in the current schema-34+ shape: every key sits directly at the top level of \`fields\` (not nested inside
+   \`fields.theme\`). If \`Parachute/Theme\` already exists, change only what was asked with \`update-record\` and
+   \`if_updated_at\`; if none exists yet, create it with \`create-record\`.
+
+\`\`\`json
+create-record {
+  "path": "Parachute/Theme",
+  "types": ["parachute/theme"],
+  "fields": {
+    "look": "ink",
+    "scheme": "dark",
+    "accent": "#2f5470",
+    "corners": "round",
+    "density": "roomy",
+    "motion": "flowing",
+    "fonts": { "sans": "Space Grotesk" }
+  },
+  "body": "Deep navy dark look."
+}
+\`\`\`
+
+## Keys in \`fields\`
+
+| Key | Values |
+|---|---|
+| \`look\` | \`"paper"\` or \`"ink"\`, the two base looks |
+| \`scheme\` | \`"system"\`, \`"light"\`, or \`"dark"\` |
+| \`accent\` | a preset (\`terracotta\`, \`slate\`, \`sage\`, \`plum\`, \`ochre\`, \`graphite\`) or a hex colour (\`"#2f5470"\`) |
+| \`corners\` | \`"sharp"\`, \`"soft"\`, or \`"round"\` |
+| \`density\` | \`"compact"\`, \`"regular"\` (the default) or \`"roomy"\` |
+| \`motion\` | \`"flowing"\` or \`"still"\` |
+| \`daylight\` | \`true\` or \`false\` (high-contrast monochrome mode for e-ink and bright sun; drops colour overrides) |
+| \`fonts\` | \`{ serif?, sans?, mono?, display? }\` — family names the device has, or the app's own Fraunces, Literata and Instrument Sans. Never \`url()\` or \`var()\`; a theme fetches no external fonts. |
+| \`colors\` / \`dark\` | optional light (\`colors\`) and dark (\`dark\`) colour overrides for \`bg\`, \`surface\`, \`text\`, \`muted\`, \`line\`, \`accent\`, \`danger\`. Keep readable contrast (at least WCAG AA) between text/muted and bg/surface. |
+
+Do **not** write a \`tokens\` map: it is a v1 key kept only for old themes, and the app reads nothing from it but a corner
+and a primary-colour hint.
+
+## Per-setup look (\`parachute/setup\`)
+
+To give one setup (e.g. a Work or Mission Control setup) its own look without changing the rest of Parachute, set top-level
+\`theme\` on that \`parachute/setup\` record (at \`Parachute/Setups/<slug>\`, older \`Parachute/Bundles/<slug>\`). It takes the
+exact same keys above and overlays the personal theme whenever that setup is active. Read the setup first
+(\`query-records { type: "parachute/setup", include_fields: true }\`) and update \`fields: { theme: { ... } }\` with
+\`if_updated_at\`.
+
+## One applet or different screens
+
+- A bespoke style for **one applet alone**: \`docs {topic: "${BUILD_TOPICS.applet}"}\` ("Your own style").
+- Different **screens and navigation** (vault list, note view, Open with): a custom frame (\`Parachute/Frame\`), not a theme.
+`;
+
+/** How to build a standalone OAuth website on a person's vault (`build/a-website`). */
+export const WEBSITE_RECIPE = `A standalone website is an independent web app (React, plain HTML/JS, any static host or custom domain) that signs into
+a person's Parachute hub via **OAuth 2.1 with PKCE and dynamic client registration (DCR)**, then reads and writes one
+vault over the REST API.
+
+Cross-origin calls are open by design: the hub's \`/oauth/*\` echoes the caller's origin, and \`/vault/<name>/api/*\`
+answers with \`Access-Control-Allow-Origin: *\` and Bearer auth. No backend proxy is needed.
+
+## Packages: what is published today
+
+- **\`@openparachute/surface-client\`** is published on npm: it handles OAuth PKCE + DCR, token storage, and a typed
+  vault REST client. Use it in any Vite, React, Next, or bundled web project.
+- **Plain \`fetch\` + OAuth PKCE** works everywhere with zero dependencies — use it in plain HTML/JS or any builder where
+  you don't want to install packages.
+- There is no published package that turns an applet into a website: an applet's \`"parachute"\` imports exist only
+  inside the Parachute app. A website uses one of the two ways below.
+
+## Option 1: with \`@openparachute/surface-client\`
+
+\`\`\`tsx
+import { useEffect, useState } from "react";
+import { createVaultSurface } from "@openparachute/surface-client";
+
+const hubUrl = "https://your-hub.example"; // or from vault-info coordinates / a link form
+const vaultName = "default";
+
+const surface = createVaultSurface({
+  clientName: "My Parachute Site",
+  hubUrl,
+  vaultName,
+  scope: \`vault:\${vaultName}:read vault:\${vaultName}:write\`,
+  bootstrap: "dcr", // redirectUri defaults to \`\${location.origin}/oauth/callback\`
+});
+
+export default function App() {
+  const [signedIn, setSignedIn] = useState(false);
+  const [records, setRecords] = useState<unknown[] | null>(null);
+
+  useEffect(() => {
+    (async () => {
+      const q = new URLSearchParams(location.search);
+      if (q.get("code") && q.get("state")) await surface.handleCallback(); // it also clears the URL
+      const client = surface.getClient(); // a new client each call: not in the render body
+      if (!client) return;
+      setSignedIn(true);
+      setRecords(await client.queryNotes({ limit: 50 }));
+    })();
+  }, []);
+
+  if (!signedIn) return <button onClick={() => surface.login()}>Connect Parachute</button>;
+  return <pre>{JSON.stringify(records, null, 2)}</pre>;
+}
+\`\`\`
+
+## Option 2: plain \`fetch\` + OAuth 2.1 PKCE (no packages)
+
+1. **Discover** (optional): \`GET <hubUrl>/.well-known/oauth-authorization-server\` returns \`registration_endpoint\`,
+   \`authorization_endpoint\`, and \`token_endpoint\`.
+2. **Register once (DCR):** \`POST <hubUrl>/oauth/register\` with JSON:
+   \`\`\`json
+   {
+     "client_name": "My Parachute Site",
+     "redirect_uris": ["https://my-site.example/oauth/callback"],
+     "grant_types": ["authorization_code", "refresh_token"],
+     "response_types": ["code"],
+     "token_endpoint_auth_method": "none"
+   }
+   \`\`\`
+   Save the returned \`client_id\`. A new client starts as **pending**: the visitor signs into their hub on the
+   authorize screen and approves it there, once, with the scopes it asks for.
+3. **Authorize (PKCE S256):** generate a random \`code_verifier\` (43–128 URL-safe chars), \`state\`, and
+   \`code_challenge = base64url(SHA-256(code_verifier))\`. Store \`code_verifier\` and \`state\` in \`sessionStorage\`, then
+   redirect to:
+   \`<hubUrl>/oauth/authorize?response_type=code&client_id=<id>&redirect_uri=<site>/oauth/callback&scope=vault:<name>:read%20vault:<name>:write&state=<state>&code_challenge=<challenge>&code_challenge_method=S256\`
+4. **Exchange the code on \`/oauth/callback\`:** verify \`state\`, then \`POST <hubUrl>/oauth/token\`
+   (\`Content-Type: application/x-www-form-urlencoded\`) with \`grant_type=authorization_code\`, \`code\`, \`client_id\`,
+   \`redirect_uri\`, and \`code_verifier\`. You receive \`{ access_token, refresh_token, expires_in }\`.
+5. **Call the vault REST API** with \`Authorization: Bearer <access_token>\`:
+   - List/query: \`GET <hubUrl>/vault/<vaultName>/api/records?type=task&limit=50\` (or \`?path_prefix=Tasks/\`)
+   - Read one: \`GET <hubUrl>/vault/<vaultName>/api/records/<id>\`
+   - Create: \`POST <hubUrl>/vault/<vaultName>/api/records\` with JSON \`{ path, types, fields, body }\`
+   - Update: \`PATCH <hubUrl>/vault/<vaultName>/api/records/<id>\` with JSON \`{ fields, body, if_updated_at }\`;
+     \`if_updated_at\` is the record's \`updatedAt\` as you read it, and an update without it is refused
+   - A list answers with a plain array of records (\`limit\` defaults to 50)
+
+## Hosting, scopes, and limits
+
+- **SPA fallback:** configure your static host (Cloudflare Pages, Netlify, Vercel, GitHub Pages, local Vite) to serve
+  \`index.html\` for \`/oauth/callback\` so the redirect lands in your app.
+- **Coordinates:** \`vault-info\` gives the REST base (\`<hub origin>/vault/<name>/api\`) when the hub knows its public
+  address; otherwise ask for the hub address and vault name in a small form, so any visitor can connect their own.
+- **Scopes:** \`vault:<name>:read\` (read-only) or \`vault:<name>:read vault:<name>:write\`. A website's token covers the
+  **whole named vault** (not per-folder like an applet), and no other vault or service.
+`;

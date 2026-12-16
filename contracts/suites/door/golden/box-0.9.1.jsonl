@@ -77,7 +77,7 @@
 {"key":"account-door/protected-resource.scopes","value":["account:vaults"]}
 {"key":"account-door/protected-resource.scopes_supported","value":["string"]}
 {"key":"account-door/read.capabilities","value":["tools"]}
-{"key":"account-door/read.instructions.hash","value":"4203f255d2c52802"}
+{"key":"account-door/read.instructions.hash","value":"d8c75a898c3c6fdd"}
 {"key":"account-door/read.instructions.sections","value":["intro","read-only","data-rule","skills-and-docs"]}
 {"key":"account-door/read.server.name","value":"parachute-account"}
 {"key":"account-door/read.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Attachment upload/download URL"}}
@@ -138,7 +138,7 @@
 {"key":"account-door/tools.read","value":["attachment-url","check-applet","docs","doctor","list-types","list-vaults","query-records","read-attachment","vault-info"]}
 {"key":"account-door/tools.write","value":["attachment-url","check-applet","create-record","delete-record","docs","doctor","list-types","list-vaults","manage-types","query-records","read-attachment","update-record","vault-info"]}
 {"key":"account-door/write.capabilities","value":["tools"]}
-{"key":"account-door/write.instructions.hash","value":"34f490d05a4f1c2e"}
+{"key":"account-door/write.instructions.hash","value":"6f6e7ecdca492cc7"}
 {"key":"account-door/write.instructions.sections","value":["intro","write-rule","data-rule","skills-and-docs","shape"]}
 {"key":"account-door/write.server.name","value":"parachute-account"}
 {"key":"account-door/write.tool.attachment-url.hints","value":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false,"title":"Attachment upload/download URL"}}
@@ -710,8 +710,8 @@
 {"key":"rest/vault.transcription","value":{"enabled":"boolean","state":"string"}}
 {"key":"search/hit.shape","value":{"byteSize":"number","createdAt":"string","createdBy":"string","createdVia":"string","displayTitle":"string","extension":"string","id":"string","lastUpdatedBy":"string","lastUpdatedVia":"string","metadata":{},"path":"string","preview":"string","score":"number","tags":[],"types":[],"updatedAt":"string"}}
 {"key":"search/odd-query","value":{"ok":true,"status":200}}
-{"key":"several/brief.one-read","value":"6f3feeb1e755f7b6"}
-{"key":"several/brief.own-two","value":"c77740edd003704a"}
+{"key":"several/brief.one-read","value":"b06bff7d7e7aa131"}
+{"key":"several/brief.own-two","value":"5b33c77da4779a9b"}
 {"key":"several/create-vault.says-the-rule","value":true}
 {"key":"several/list.row","value":{"for":"string","level":"string","main":"boolean","shared":"boolean"}}
 {"key":"several/words.put.keys","value":["for","main","shared","vault"]}
