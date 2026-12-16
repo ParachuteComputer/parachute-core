@@ -97,10 +97,11 @@ export function prereleasesOf(version: string, published: string[]): string[] {
 export const STABLE_NOTES = ["CHANGELOG.md", "RELEASING.md"];
 /** A release's own notes for people, `RELEASE-NOTES-X.Y.Z.md` at the root: notes too. */
 const RELEASE_NOTES = /^RELEASE-NOTES-\d+\.\d+\.\d+\.md$/;
-export const STABLE_VERSION_ONLY = ["package.json", "packages/cli/package.json", "packages/hub/package.json", "packages/vault/package.json", "bun.lock"];
+export const STABLE_VERSION_ONLY = ["package.json", "packages/cli/package.json", "packages/hub/package.json", "packages/vault/package.json", "packages/vault/core/package.json", "bun.lock"];
 
-/** The manifests besides the root's that carry core's version: the hub and the vault report theirs as what runs. */
-export const VERSION_MANIFESTS = ["packages/cli/package.json", "packages/hub/package.json", "packages/vault/package.json"];
+/** The manifests besides the root's that carry core's version: the hub and the vault report theirs as what runs, and
+ *  the vault's engine (packages/vault/core) reads its own, since a host may install core without the rest (T-592). */
+export const VERSION_MANIFESTS = ["packages/cli/package.json", "packages/hub/package.json", "packages/vault/package.json", "packages/vault/core/package.json"];
 
 /** The manifests that don't say `version`, each with what it says: published like that, a 0.8 box would report them. */
 export function manifestsOffVersion(version: string, readVersion: (path: string) => string | undefined): string[] {
