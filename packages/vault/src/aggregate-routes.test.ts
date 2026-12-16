@@ -264,6 +264,8 @@ describe("REST GET /notes — the filtered total's filter surface IS the list's 
 
   const CASES: [name: string, qs: string][] = [
     ["tag", "tag=task"],
+    ["type", "type=task"],
+    ["exclude_type", "exclude_type=task"],
     ["tag + tag_match=all", "tag=task&tag=work&tag_match=all"],
     ["exclude_tag", "exclude_tag=work"],
     ["has_tags=false", "has_tags=false"],

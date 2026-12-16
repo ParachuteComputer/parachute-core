@@ -98,7 +98,7 @@ export function refusalOfError(err: unknown): McpRefusal | null {
   if (e.code === "CONFLICT") {
     return refusal("conflict", message, {
       current_updated_at: e.current_updated_at ?? null, your_updated_at: e.expected_updated_at, path: e.note_path ?? null, note_id: e.note_id,
-      hint: "re-read the note (query-notes) and re-apply your change against its current updated_at, or pass force: true to overwrite",
+      hint: "re-read the note (query-notes) and re-apply your change against its current updatedAt (send it as if_updated_at), or pass force: true to overwrite",
     });
   }
   if (e.code === "BODY_CONFLICT") {

@@ -44,6 +44,9 @@ describe.skipIf(!is09)("check-applet: an applet checked as the app will run it",
 
       const refused = await c.refused("check-applet", { id: "Applets/x", body: GOOD });
       expect(refused?.error_type, JSON.stringify(refused)).toBe("invalid_request");
+      const missing = await c.refused("check-applet", { id: "Applets/no-such-applet-here" });
+      expect(missing?.error_type, JSON.stringify(missing)).toBe("not_found");
+      expect(missing?.message).toBe('Record not found: "Applets/no-such-applet-here"');
     } finally {
       await c.close();
     }
@@ -90,7 +93,9 @@ describe.skipIf(!is09)("check-applet: an applet checked as the app will run it",
     const refused = await reader.post("/applets/check", { code: GOOD });
     expect(refused.status).toBe(400);
     expect(refused.body.error_type).toBe("invalid_request");
-    expect((await reader.post("/applets/check", { id: "Applets/no-such-applet-here" })).status).toBe(404);
+    const missingRest = await reader.post("/applets/check", { id: "Applets/no-such-applet-here" });
+    expect(missingRest.status).toBe(404);
+    expect(missingRest.body.error).toBe('Record not found: "Applets/no-such-applet-here"');
   });
 
   // A check costs CPU on the door. Code past 400,000 characters is refused before the compiler runs, and code under

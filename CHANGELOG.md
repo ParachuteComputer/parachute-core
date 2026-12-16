@@ -6,6 +6,17 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: counts that honour `type`, and three small fixes (T-592; no schema change) [#PR]
+
+- **A `query-records` count now honours `type` and `exclude_type`.** It ignored them and counted every
+  record in the vault. A count that names no type, tag or path now leaves out hidden types (Parachute's own records,
+  such as applets), as the list and REST counts already did; pass `include_hidden: true` to count them.
+- **A tag-scoped key's `exclude_type` is scoped like `exclude_tags`**: an out-of-scope type excludes nothing (it
+  used to reveal which visible records carry it), and a comma list is scoped name by name.
+- **A built-in type reports each missing or wrong field once**, not twice.
+- **The MCP conflict hint names `updatedAt`** (sent as `if_updated_at`), as the REST one does.
+- **`check-applet` says "Record not found"** for a missing record, on MCP and REST.
+
 ## Unreleased: four fixes before 0.9 ships (T-592; no schema change) [#PR]
 
 - **Parachute Apps can attach files again.** Since the unknown-key refusal, attaching with a `metadata` object (as

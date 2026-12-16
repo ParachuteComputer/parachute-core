@@ -20,6 +20,7 @@ import {
   TransitionConflictError,
   enforceStrictWrite,
 } from "./mcp.js";
+import { addRecordTools } from "./mcp-records.js";
 import {
   loadSchemaConfig,
   validateNote,
@@ -529,5 +530,69 @@ describe("cookbook: content state machine (vault#299)", () => {
       Object.entries(whenIn).every(([f, op]) => matchesOperator(f, meta[f], op));
     expect(firesIn({ state: "produced" })).toBe(true);
     expect(firesIn({ state: "idea" })).toBe(false);
+  });
+});
+
+describe("built-in strict types report each violation once (T-592 F3)", () => {
+  it("create-record on parachute/applet missing contract and slug reports 2 violations, not 4", async () => {
+    const createRecord = addRecordTools(generateMcpTools(store)).find((t) => t.name === "create-record")!;
+    let err: SchemaValidationError | null = null;
+    try {
+      await createRecord.execute({
+        path: "Applets/Missing",
+        extension: "tsx",
+        types: ["parachute/applet"],
+        fields: { name: "Missing" },
+        body: "export default function A() { return null; }",
+      });
+    } catch (e) {
+      err = e as SchemaValidationError;
+    }
+    expect(err).toBeInstanceOf(SchemaValidationError);
+    expect(err!.violations).toHaveLength(2);
+    expect(err!.violations.map((v) => `${v.field}:${v.reason}`).sort()).toEqual([
+      "contract:missing_required",
+      "slug:missing_required",
+    ]);
+  });
+
+  it("built-in type_mismatch, enum_mismatch, user-added strict fields, and duplicate type tags report each violation once", async () => {
+    await store.upsertTagRecord("parachute/applet", {
+      fields: {
+        owner_team: { type: "string", required: true, strict: true },
+      },
+    });
+    let appletErr: SchemaValidationError | null = null;
+    try {
+      enforceStrictWrite(store, {
+        tags: ["parachute/applet", "parachute/applet"],
+        metadata: { contract: "not-an-int", slug: "demo", name: "Demo" },
+      });
+    } catch (e) {
+      appletErr = e as SchemaValidationError;
+    }
+    expect(appletErr).toBeInstanceOf(SchemaValidationError);
+    expect(appletErr!.violations.map((v) => `${v.field}:${v.reason}`).sort()).toEqual([
+      "contract:type_mismatch",
+      "owner_team:missing_required",
+    ]);
+
+    let notifErr: SchemaValidationError | null = null;
+    try {
+      enforceStrictWrite(store, {
+        tags: ["parachute/notification"],
+        metadata: { title: "Ping", priority: "urgent" },
+      });
+    } catch (e) {
+      notifErr = e as SchemaValidationError;
+    }
+    expect(notifErr).toBeInstanceOf(SchemaValidationError);
+    expect(notifErr!.violations).toHaveLength(1);
+    expect(notifErr!.violations[0]).toMatchObject({
+      field: "priority",
+      schema: "parachute/notification",
+      reason: "enum_mismatch",
+      strict: true,
+    });
   });
 });

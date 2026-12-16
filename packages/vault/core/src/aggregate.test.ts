@@ -26,6 +26,8 @@ import { Database } from "bun:sqlite";
 import { SqliteStore } from "./store.js";
 import { aggregateNotes } from "./notes.js";
 import { QueryError } from "./query-operators.js";
+import { generateMcpTools } from "./mcp.js";
+import { addRecordTools } from "./mcp-records.js";
 
 let db: Database;
 let store: SqliteStore;
@@ -379,5 +381,105 @@ describe("aggregateNotes — group_by folder under a folder (T-476 demo snag 6: 
       { group: "House", value: 1 },
       { group: "Notion", value: 4 },
     ]);
+  });
+});
+
+describe("MCP query-records aggregate — 0.9 filter parity (T-592 B1)", () => {
+  function recordTool(name: string) {
+    return addRecordTools(generateMcpTools(store)).find((t) => t.name === name)!;
+  }
+
+  beforeEach(async () => {
+    await store.upsertTagRecord("task", {
+      fields: {
+        status: { type: "string", indexed: true },
+        priority: { type: "string", indexed: true },
+      },
+    });
+    await store.upsertTagRecord("project", {
+      fields: { status: { type: "string", indexed: true } },
+    });
+    await store.upsertTagRecord("person", {
+      fields: { role: { type: "string" } },
+    });
+    await store.createNote("t1", { path: "Tasks/A", tags: ["task", "sprint"], metadata: { status: "todo", priority: "high" } });
+    await store.createNote("t2", { path: "Tasks/B", tags: ["task", "sprint"], metadata: { status: "doing", priority: "low" } });
+    await store.createNote("t3", { path: "Tasks/C", tags: ["task"], metadata: { status: "done", priority: "high" } });
+    await store.createNote("p1", { path: "Projects/X", tags: ["project"], metadata: { status: "active" } });
+    await store.createNote("u1", { path: "People/Ada", tags: ["person"], metadata: { role: "eng" } });
+    await store.createNote("u2", { path: "People/Ben", tags: ["person"], metadata: { role: "ops" } });
+  });
+
+  it("honors type filter in aggregate instead of counting every record in the vault", async () => {
+    const queryRecords = recordTool("query-records");
+    const rows = (await queryRecords.execute({
+      type: "task",
+      aggregate: { op: "count", group_by: "status" },
+    })) as { group: string | null; value: number }[];
+    expect(rows).toEqual([
+      { group: "doing", value: 1 },
+      { group: "done", value: 1 },
+      { group: "todo", value: 1 },
+    ]);
+  });
+
+  it("honors array type, exclude_type, and fields filters in aggregate", async () => {
+    const queryRecords = recordTool("query-records");
+
+    const multiType = (await queryRecords.execute({
+      type: ["task", "project"],
+      aggregate: { op: "count" },
+    })) as { group: string | null; value: number }[];
+    expect(multiType).toEqual([{ group: null, value: 4 }]);
+
+    const excluded = (await queryRecords.execute({
+      exclude_type: "person",
+      aggregate: { op: "count" },
+    })) as { group: string | null; value: number }[];
+    expect(excluded).toEqual([{ group: null, value: 4 }]);
+
+    const withFields = (await queryRecords.execute({
+      type: "task",
+      fields: { priority: "high" },
+      aggregate: { op: "count", group_by: "status" },
+    })) as { group: string | null; value: number }[];
+    expect(withFields).toEqual([
+      { group: "done", value: 1 },
+      { group: "todo", value: 1 },
+    ]);
+  });
+
+  it("excludes hidden built-in types on unnamed aggregate unless named or include_hidden: true", async () => {
+    await store.createNote("export default function A() { return null; }", {
+      path: "Applets/Demo",
+      extension: "tsx",
+      tags: ["parachute/applet"],
+      metadata: { contract: 2, slug: "demo", name: "Demo" },
+    });
+    const queryRecords = recordTool("query-records");
+
+    expect(await queryRecords.execute({ aggregate: { op: "count" } })).toEqual([{ group: null, value: 6 }]);
+    expect(await queryRecords.execute({ include_hidden: true, aggregate: { op: "count" } })).toEqual([{ group: null, value: 7 }]);
+    expect(await queryRecords.execute({ type: "parachute/applet", aggregate: { op: "count" } })).toEqual([{ group: null, value: 1 }]);
+  });
+
+  it("preserves legacy 0.8 tag, exclude_tags, and metadata filters in aggregate", async () => {
+    const queryNotes = recordTool("query-notes");
+
+    expect(
+      await queryNotes.execute({
+        tag: "task",
+        exclude_tags: "sprint",
+        aggregate: { op: "count", group_by: "status" },
+      }),
+    ).toEqual([{ group: "done", value: 1 }]);
+
+    expect(
+      await queryNotes.execute({
+        tag: "task",
+        metadata: { priority: "high" },
+        aggregate: { op: "count" },
+      }),
+    ).toEqual([{ group: null, value: 2 }]);
   });
 });

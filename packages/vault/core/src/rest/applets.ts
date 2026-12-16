@@ -35,7 +35,7 @@ export async function handleAppletCheck(req: Request, ctx: Pick<RestContext, "st
   try {
     const note = await resolveNote(store, check.ref, visible);
     if (!note || (scoped && !noteVisibleWithSkillsPin(db, note, tagScope.allowed, tagScope.raw, tagScope.skillsPin))) {
-      return json({ error: `Note not found: "${check.ref}"`, error_type: "not_found", note_id: check.ref }, 404);
+      return json({ error: `Record not found: "${check.ref}"`, error_type: "not_found", note_id: check.ref }, 404);
     }
     // The type is judged from the tags this key may see, so a check never tells one out of scope.
     const tagSeen = tagScope.raw === null ? undefined : (t: string) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw);

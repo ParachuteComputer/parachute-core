@@ -83,6 +83,7 @@ describe("one way to refuse", () => {
       // the record door speaks of records, and hands back what a writer needs to try again
       expect(stale.result.structuredContent.record_id).toBe(made.id);
       expect(stale.result.structuredContent.current_updated_at).toBeString();
+      expect(stale.result.structuredContent.hint).toContain("updatedAt");
       oneShape("blind-write", await call(url, w, "update-note", { id: path, content: "blind" }), "precondition_required");
       oneShape("missing-record", await call(url, w, "query-records", { id: `${path}-nope` }), "not_found");
       oneShape("missing-note", await call(url, w, "query-notes", { id: `${path}-nope` }), "not_found");

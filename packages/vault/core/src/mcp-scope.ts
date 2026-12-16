@@ -40,7 +40,7 @@ import { queryAsksForSkills, skillsHiddenForPin } from "./skills-rev.js";
 import { projectHistoryProvenance } from "./history-visibility.js";
 import { getNoteTags, getVaultMap, getVaultStats, groupsByTypeName } from "./notes.js";
 import { narrowLinkWarningsForVisibility } from "./wikilinks.js";
-import { mergeTypesIntoTags } from "./tag-kind.js";
+import { mergeTypesIntoTags, parseTypeListParam } from "./tag-kind.js";
 import { stripTagHash } from "./tag-hierarchy.js";
 import { TagFieldConflictError, ParentCycleError } from "./tag-schemas.js";
 import { IndexedFieldError } from "./indexed-fields.js";
@@ -325,13 +325,17 @@ export function applyTagScopeWrappers(tools: McpToolDef[], ctx: TagScopeContext)
    * excludes nothing — again exactly a nonexistent tag). Aliases mirror
    * core's `exclude_tags ?? excludeTags ?? exclude_tag` resolution order.
    */
-  const QUERY_TAG_PARAMS = ["tag", "type", "exclude_tags", "excludeTags", "exclude_tag"] as const;
+  const QUERY_TAG_PARAMS = ["tag", "type", "exclude_type", "exclude_tags", "excludeTags", "exclude_tag"] as const;
   const scopeQueryTagParams = (params: any, allowed: Set<string> | null): any => {
     if (!params || typeof params !== "object") return params;
     let next = params;
     for (const key of QUERY_TAG_PARAMS) {
       if (params[key] === undefined) continue;
-      const scoped = scopeQueryTagParam(params[key], allowed, rawTags);
+      // `type` / `exclude_type` take a comma list ("task,project"); scope each name, not the whole string.
+      const value = (key === "type" || key === "exclude_type") && typeof params[key] === "string" && params[key].includes(",")
+        ? parseTypeListParam(params[key])
+        : params[key];
+      const scoped = scopeQueryTagParam(value, allowed, rawTags);
       if (scoped === params[key]) continue;
       if (next === params) next = { ...params };
       next[key] = scoped;

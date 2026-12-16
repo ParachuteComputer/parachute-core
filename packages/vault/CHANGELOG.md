@@ -6,6 +6,17 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-592: aggregate filter parity and polish; no schema change, still schema 35)
+- MCP `query-records`/`query-notes` `aggregate` passes `types`, `excludeTypes` and `excludeHiddenTypes` into its
+  query (`core/src/mcp.ts`), as the list and REST `/api/notes?aggregate` do. It ignored `type`/`exclude_type`.
+  An unnamed aggregate now leaves out hidden types unless `include_hidden: true`.
+- `core/src/mcp-scope.ts` scopes `exclude_type` like `exclude_tags` (an out-of-scope type excluded visible records
+  carrying it, telling which did), and splits a comma list of `type`/`exclude_type` before scoping each name.
+- `enforceStrictWrite` drops `validateNoteAgainstSchemas`' violations on a built-in type's registry fields, which
+  `validateBuiltinRecord` reports, so each is reported once; `enum_mismatch` from the built-in check is kept.
+- The MCP `conflict` hint (`core/src/mcp-refusal.ts`) names `updatedAt` and `if_updated_at`.
+- `check-applet` and `POST /api/applets/check` answer `Record not found: "<ref>"` (was `Note not found`).
+
 ### Fixed (T-592: pre-beta P0s; no schema change, still schema 35)
 - `POST /api/notes/:id/attachments` and `/api/records/:id/attachments` take `metadata` again (on records, `fields`
   too): shipped Parachute Apps send `{ path, mimeType, …, metadata: { name, width, height, seconds } }`, which #303's
