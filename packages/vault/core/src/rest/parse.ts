@@ -805,7 +805,8 @@ export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; wa
   // Whole words: `newest_first` is newest; `newest_last`, `least_recent` and `newest_reverse` are oldest; `-updated_at`
   // is descending; `desc_last_modified` is descending (a `last` that isn't the final word is a field's); `updated_at`
   // and `nulls_last` are neither (a field or null ordering: the message points at order_by).
-  const words = v.split(/[^a-z]+/).filter(Boolean);
+  // `nulls_first` / `nulls_last` order nulls, not time: they say nothing of the direction.
+  const words = v.replace(/nulls[^a-z]*(?:first|last)/g, " ").split(/[^a-z]+/).filter(Boolean);
   const DIRECTION: Record<string, "asc" | "desc"> = {
     newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", down: "desc",
     oldest: "asc", old: "asc", older: "asc", earliest: "asc", asc: "asc", ascending: "asc", chronological: "asc", up: "asc",

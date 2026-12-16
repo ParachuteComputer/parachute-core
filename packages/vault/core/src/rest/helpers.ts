@@ -416,26 +416,36 @@ export function resolveForErase(
 
 /**
  * The sub-routes after a record (`/records/<id>/versions/3`) and after a type (`/types/<name>/effective`), by their
- * whole shape: a folder that happens to be called `imports` is part of a path, not a route.
+ * whole shape and by the method each serves: a folder that happens to be called `imports` is part of a path, and a
+ * hint never points a GET at a POST-only route.
  */
-export const RECORD_SUB_ROUTE = /^(?:versions(?:\/\d+)?|imports\/\d+|restore|attachments(?:\/[^/]+(?:\/transcript)?)?|retry-transcription)$/;
-/** The ones a GET reads (restore and retry-transcription are POST only). */
-export const RECORD_GET_SUB_ROUTE = /^(?:versions(?:\/\d+)?|imports\/\d+|attachments(?:\/[^/]+(?:\/transcript)?)?)$/;
-export const TYPE_SUB_ROUTE = /^(?:effective|conformance|rename|migrate|promote)$/;
-export const TYPE_GET_SUB_ROUTE = /^(?:effective|conformance)$/;
+const SUB_ROUTES: Record<"record" | "type", Record<string, RegExp>> = {
+  record: {
+    GET: /^(?:versions(?:\/\d+)?|imports\/\d+|attachments)$/,
+    POST: /^(?:restore|attachments|retry-transcription)$/,
+    DELETE: /^(?:versions|attachments\/[^/]+)$/,
+    PUT: /^attachments\/[^/]+\/transcript$/,
+  },
+  type: {
+    GET: /^effective$/,
+    POST: /^(?:conformance|rename|migrate|promote)$/,
+  },
+};
+const subRouteServes = (space: "record" | "type", method: string | null, tail: string): boolean =>
+  Object.entries(SUB_ROUTES[space]).some(([m, re]) => (method === null || m === method) && re.test(tail));
 
 /**
  * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
  * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme/effective`. The name
  * goes in one path segment with `/` sent as `%2F` (a sub-route after it stays as it is), or in the query. Built from
- * the request alone: it says nothing about whether such a record or type exists. `subRoute` is the sub-routes the
- * request's method serves. `null`: no slashed name here (a one-segment id and a sub-route), so a plain 404.
+ * the request alone: it says nothing about whether such a record or type exists. `null`: no slashed name here (a
+ * one-segment id and a sub-route), so a plain 404.
  */
 export function slashedNameNotFound(
   what: "record" | "type" | "tag",
   rest: string,
   queryParam: "path" | "name" | "tag",
-  subRoute: RegExp,
+  method: string,
 ): Record<string, unknown> | null {
   let raw = rest;
   try {
@@ -443,12 +453,14 @@ export function slashedNameNotFound(
   } catch {
     // left as sent
   }
+  const space = what === "record" ? "record" : "type";
+  const m = method === "HEAD" ? "GET" : method;
   const parts = raw.split("/").filter((p) => p !== "");
-  // `/records/<id>/versions/` (a trailing slash) is a one-segment id and its sub-route, not a slashed name.
-  if (parts.length < 2 || subRoute.test(parts.slice(1).join("/"))) return null;
+  // `/records/<id>/restore/` (a trailing slash, any method) is a one-segment id and its sub-route, not a slashed name.
+  if (parts.length < 2 || subRouteServes(space, null, parts.slice(1).join("/"))) return null;
   // `Clients/Alex/versions/3`: the name is what comes before the first tail, past its first two segments, that is a
-  // whole sub-route.
-  const at = parts.findIndex((_, i) => i >= 2 && subRoute.test(parts.slice(i).join("/")));
+  // whole sub-route this method serves.
+  const at = parts.findIndex((_, i) => i >= 2 && subRouteServes(space, m, parts.slice(i).join("/")));
   const nameParts = at >= 0 ? parts.slice(0, at) : parts;
   const tail = at >= 0 ? `/${parts.slice(at).map(encodeURIComponent).join("/")}` : "";
   const name = nameParts.join("/");

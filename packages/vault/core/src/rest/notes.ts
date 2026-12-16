@@ -201,8 +201,6 @@ import {
   resolveNote,
   skillsAreHidden,
   slashedNameNotFound,
-  RECORD_GET_SUB_ROUTE,
-  RECORD_SUB_ROUTE,
   vis,
   type RestDb,
 } from "./helpers.js";
@@ -2847,7 +2845,7 @@ async function handleNotesInner(
 
   // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
   // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
-  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", method === "GET" || method === "HEAD" ? RECORD_GET_SUB_ROUTE : RECORD_SUB_ROUTE) ?? { error: "Not found", error_type: "not_found" }, 404);
+  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path", method) ?? { error: "Not found", error_type: "not_found" }, 404);
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {

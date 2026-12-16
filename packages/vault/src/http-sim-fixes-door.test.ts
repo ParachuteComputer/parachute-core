@@ -383,7 +383,7 @@ describe("T-797 review: the smaller edges", () => {
     expect(r.body.did_you_mean).not.toBe("required");
     const nf = await call(w, "GET", "/records?sort=newest_first");
     expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
-    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc", nulls_last: undefined, constructor: undefined };
+    const guesses: Record<string, string | undefined> = { newest_last: "asc", oldest_last: "desc", least_recent: "asc", most_recent: "desc", up: "asc", down: "desc", "-updated_at": "desc", created_at: undefined, desc_last_modified: "desc", chronological_reverse: "desc", "-oldest": "desc", reverse: "desc", nulls_last: undefined, constructor: undefined, desc_nulls_last: "desc", asc_nulls_first: "asc" };
     for (const [given, want] of Object.entries(guesses)) {
       const g = await call(w, "GET", `/records?sort=${encodeURIComponent(given)}`);
       expect(g.warnings.find((x) => x.param === "sort")?.did_you_mean, given).toBe(want);
@@ -429,6 +429,13 @@ describe("T-797 review: the smaller edges", () => {
     expect((await call(w, "GET", "/records/H3Plans/migrate/2025")).body.did_you_mean).toBe("/api/records/H3Plans%2Fmigrate%2F2025");
     expect((await call(w, "GET", "/records/H3Ops/Runbooks/restore")).body.did_you_mean).toBe("/api/records/H3Ops%2FRunbooks%2Frestore");
     expect((await call(w, "GET", "/types/doc/attachments")).body.did_you_mean).toBe("/api/types/doc%2Fattachments");
+    // A hint names only a sub-route the request's method serves.
+    expect((await call(w, "GET", "/types/parachute/theme/conformance")).body.did_you_mean).toBe("/api/types/parachute%2Ftheme%2Fconformance");
+    expect((await call(w, "GET", "/records/H3Clients/Alex/attachments/abc")).body.did_you_mean).toBe("/api/records/H3Clients%2FAlex%2Fattachments%2Fabc");
+    expect((await call(w, "DELETE", "/records/H3Clients/Alex/attachments/abc")).body.did_you_mean).toBe("/api/records/H3Clients%2FAlex/attachments/abc");
+    expect((await call(w, "DELETE", "/records/H3Ops/Runbooks/restore")).body.did_you_mean).toBe("/api/records/H3Ops%2FRunbooks%2Frestore");
+    // A one-segment id with a POST-only route's word and a trailing slash is no slashed name, whatever the method.
+    expect((await call(w, "GET", "/records/H3abc/restore/")).body.did_you_mean).toBeUndefined();
   });
 
   test("a tag-scoped read key changing a type is not told a write key would do", async () => {
