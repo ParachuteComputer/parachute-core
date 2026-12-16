@@ -24,6 +24,15 @@
 import type { Database } from "bun:sqlite";
 import { transaction } from "./txn.js";
 
+/**
+ * The relationship name a body `[[wikilink]]` writes. Only the body sync (wikilinks.ts) creates it; a structured
+ * `links` entry naming it is refused (T-655 B5), so a wikilink row always has a `[[...]]` in the body behind it.
+ * It lives here, in a module that imports none of notes.ts, links.ts or wikilinks.ts, because those three import
+ * each other: read across that cycle at module load, it was undefined in a bundle (a NOT NULL failure on every
+ * `[[wikilink]]` write) and a ReferenceError under bun when notes.ts loaded first. links.ts re-exports it.
+ */
+export const WIKILINK_RELATIONSHIP = "wikilink";
+
 export const LINK_VIAS = ["body", "field", "direct"] as const;
 export const LINK_STATES = ["bound", "missing", "ambiguous", "orphaned", "external"] as const;
 export type LinkVia = (typeof LINK_VIAS)[number];

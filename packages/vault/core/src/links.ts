@@ -3,12 +3,11 @@ import type { Link, NoteSummary, HydratedLink } from "./types.js";
 import { getNoteTagsForNotes, getNoteTypesForNotes } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
 import { isExternalUri } from "./wikilinks.js";
+import { WIKILINK_RELATIONSHIP } from "./link-schema.js";
 
-/**
- * The relationship name a body `[[wikilink]]` writes. Only the body sync (wikilinks.ts) creates it; a structured
- * `links` entry naming it is refused (T-655 B5), so a wikilink row always has a `[[...]]` in the body behind it.
- */
-export const WIKILINK_RELATIONSHIP = "wikilink";
+/** The relationship name a body `[[wikilink]]` writes (defined in link-schema.ts, outside the notes/links/wikilinks
+ *  import cycle; re-exported here for the callers that import it from links). */
+export { WIKILINK_RELATIONSHIP };
 
 /** True when `relationship` is the reserved body-link name, in any case or with spaces around it (T-655 B5). */
 export function isReservedRelationship(relationship: unknown): boolean {
