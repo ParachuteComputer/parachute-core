@@ -33,8 +33,26 @@ import {
 } from "../type-write.js";
 import { filterProjectionByScope } from "../mcp-scope.js";
 import { buildVaultProjection, resolveTagInheritance } from "../vault-projection.js";
-import { json, parseJsonBody } from "./json.js";
+import { appendWarningsHeader, json, parseJsonBody } from "./json.js";
 import { parseBool, parseQuery } from "./parse.js";
+import {
+  BODY_ALIASES_MERGE_TAGS,
+  BODY_ALIASES_PUT_TYPE,
+  BODY_ALIASES_RENAME_TAG,
+  CHECKED_QUERY_REQUESTS,
+  collectUnknownQueryParamWarnings,
+  CONFORMANCE_TAG_BODY_KEYS,
+  MERGE_TAGS_BODY_KEYS,
+  MIGRATE_TAG_BODY_KEYS,
+  PUT_TYPE_BODY_KEYS,
+  QUERY_ALIASES_TAGS,
+  QUERY_ALIASES_TYPES,
+  RENAME_TAG_BODY_KEYS,
+  TAG_SINGLE_QUERY_PARAMS,
+  TAGS_LIST_QUERY_PARAMS,
+  TYPES_LIST_QUERY_PARAMS,
+  unknownBodyKeysRefusal,
+} from "./params.js";
 import {
   scrubIndexedFieldConflictError,
   scrubParentCycleError,
@@ -154,6 +172,11 @@ export async function handleTags(
 
   // GET /tags (or /types) — list all, or get single detail
   if (req.method === "GET" && subpath === "") {
+    const queryWarnings = CHECKED_QUERY_REQUESTS.has(req)
+      ? []
+      : collectUnknownQueryParamWarnings(url, isTypesSpace ? TYPES_LIST_QUERY_PARAMS : TAGS_LIST_QUERY_PARAMS, {
+          aliases: isTypesSpace ? QUERY_ALIASES_TYPES : QUERY_ALIASES_TAGS,
+        });
     const singleTag = parseQuery(url, "tag");
 
     if (singleTag) {
@@ -198,16 +221,16 @@ export async function handleTags(
         );
       }
       if (!isTypesSpace) {
-        return json({
+        return appendWarningsHeader(json({
           name: singleTag,
           count: found?.count ?? 0,
           description: record?.description ?? null,
           created_at: record?.created_at ?? null,
           updated_at: record?.updated_at ?? null,
-        });
+        }), queryWarnings);
       }
       const typeRec = record as tagSchemaOps.TagRecord | null;
-      return json({
+      return appendWarningsHeader(json({
         name: singleTag,
         origin: typeRec?.origin ?? (isBuiltinTypeName(singleTag) ? "builtin" : "user"),
         hidden: typeRec?.hidden ?? isBuiltinTypeName(singleTag),
@@ -219,7 +242,7 @@ export async function handleTags(
         parent_names: typeRec?.parent_names ?? null,
         created_at: typeRec?.created_at ?? null,
         updated_at: typeRec?.updated_at ?? null,
-      });
+      }), queryWarnings);
     }
 
     if (isTypesSpace) {
@@ -249,7 +272,7 @@ export async function handleTags(
         const records = new Map(
           (await store.listTagRecords()).map((r) => [r.tag, r] as const),
         );
-        return json(filtered.map((t) => {
+        return appendWarningsHeader(json(filtered.map((t) => {
           const r = records.get(t.name);
           return {
             ...t,
@@ -260,9 +283,9 @@ export async function handleTags(
             created_at: r?.created_at ?? null,
             updated_at: r?.updated_at ?? null,
           };
-        }));
+        })), queryWarnings);
       }
-      return json(filtered);
+      return appendWarningsHeader(json(filtered), queryWarnings);
     }
 
     // `/api/tags` returns plain tags only (Schema 34 §8.4).
@@ -271,7 +294,7 @@ export async function handleTags(
       ? await scrubTagCountsForPrivateTags(store, plainTags.filter((t) => tagScope.allowed!.has(t.name)), tagScope.allowed)
       : plainTags;
     const filtered = await scrubTagCountsForHiddenSkills(store, afterPrivate, tagScope.skillsPin, tagScope.allowed);
-    return json(filtered);
+    return appendWarningsHeader(json(filtered), queryWarnings);
   }
 
   // POST /tags/merge — atomic multi-source merge into a target tag.
@@ -281,7 +304,12 @@ export async function handleTags(
     const body = (await req.json().catch(() => null)) as
       | { sources?: unknown; target?: unknown; kind?: unknown; reverse?: unknown }
       | null;
-    if (!body) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    const unknownKey = unknownBodyKeysRefusal(body as Record<string, unknown>, MERGE_TAGS_BODY_KEYS, {
+      route: isTypesSpace ? "POST /api/types/merge" : "POST /api/tags/merge",
+      aliases: BODY_ALIASES_MERGE_TAGS,
+    });
+    if (unknownKey) return unknownKey;
     const sources = body.sources;
     const target = body.target;
     // T-655 D8: `kind: "relationship"` merges link relationships (direct links), vault-wide: an admin key that isn't
@@ -362,7 +390,12 @@ export async function handleTags(
     if (req.method !== "POST") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     const oldName = decodeURIComponent(renameMatch[1]!);
     const body = (await req.json().catch(() => null)) as { new_name?: unknown } | null;
-    if (!body) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    const unknownKey = unknownBodyKeysRefusal(body as Record<string, unknown>, RENAME_TAG_BODY_KEYS, {
+      route: isTypesSpace ? "POST /api/types/:name/rename" : "POST /api/tags/:name/rename",
+      aliases: BODY_ALIASES_RENAME_TAG,
+    });
+    if (unknownKey) return unknownKey;
     const newName = body.new_name;
     if (typeof newName !== "string" || newName.length === 0) {
       return json({ error: "new_name must be a non-empty string", error_type: "invalid_request", field: "new_name" }, 400);
@@ -424,6 +457,10 @@ export async function handleTags(
     if (tagScope.allowed) return tagScopeForbidden(tagScope.raw ?? []);
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    const unknownMigrateKey = unknownBodyKeysRefusal(body, MIGRATE_TAG_BODY_KEYS, {
+      route: isTypesSpace ? "POST /api/types/:name/migrate" : "POST /api/tags/:name/migrate",
+    });
+    if (unknownMigrateKey) return unknownMigrateKey;
     if (writeCtx.typeWriteOnly) {
       const typeWriter = { by: writeCtx.actor, via: writeCtx.via, member: writeCtx.member === true };
       const problem = writeMigrateProblem(store.db, mTag, body, typeWriter, tagScope.allowed !== null);
@@ -462,7 +499,11 @@ export async function handleTags(
     const body = (await req.json().catch(() => null)) as
       | { fields?: Record<string, unknown> | null }
       | null;
-    if (!body) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Invalid JSON body", error_type: "invalid_json" }, 400);
+    const unknownConfKey = unknownBodyKeysRefusal(body as Record<string, unknown>, CONFORMANCE_TAG_BODY_KEYS, {
+      route: isTypesSpace ? "POST /api/types/:name/conformance" : "POST /api/tags/:name/conformance",
+    });
+    if (unknownConfKey) return unknownConfKey;
     // The proposed fields the operator intends to save. Sanitized through the
     // same parse the resolver uses (drop non-object specs). Empty/absent →
     // nothing to enforce → zero violations.
@@ -515,6 +556,11 @@ export async function handleTags(
 
   // GET /tags/:name — single tag detail (full record)
   if (req.method === "GET") {
+    const singleQueryWarnings = CHECKED_QUERY_REQUESTS.has(req)
+      ? []
+      : collectUnknownQueryParamWarnings(url, TAG_SINGLE_QUERY_PARAMS, {
+          aliases: isTypesSpace ? QUERY_ALIASES_TYPES : QUERY_ALIASES_TAGS,
+        });
     if (tagScope.allowed && !tagScope.allowed.has(tagName)) {
       return json({ error: "Tag not found", error_type: "tag_not_found", tag: tagName }, 404);
     }
@@ -557,16 +603,16 @@ export async function handleTags(
       );
     }
     if (!isTypesSpace) {
-      return json({
+      return appendWarningsHeader(json({
         name: tagName,
         count: found?.count ?? 0,
         description: record?.description ?? null,
         created_at: record?.created_at ?? null,
         updated_at: record?.updated_at ?? null,
-      });
+      }), singleQueryWarnings);
     }
     const typeRec = record as tagSchemaOps.TagRecord | null;
-    return json({
+    return appendWarningsHeader(json({
       name: tagName,
       origin: typeRec?.origin ?? (isBuiltinTypeName(tagName) ? "builtin" : "user"),
       hidden: typeRec?.hidden ?? isBuiltinTypeName(tagName),
@@ -578,7 +624,7 @@ export async function handleTags(
       parent_names: typeRec?.parent_names ?? null,
       created_at: typeRec?.created_at ?? null,
       updated_at: typeRec?.updated_at ?? null,
-    });
+    }), singleQueryWarnings);
   }
 
   // PUT /tags/:name — upsert tag identity row. Body accepts any combination
@@ -598,6 +644,11 @@ export async function handleTags(
     }
     const parsedBody = await parseJsonBody(req);
     if (!parsedBody.ok) return parsedBody.response;
+    const unknownPutKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, PUT_TYPE_BODY_KEYS, {
+      route: isTypesSpace ? "PUT /api/types/:name" : "PUT /api/tags/:name",
+      aliases: BODY_ALIASES_PUT_TYPE,
+    });
+    if (unknownPutKey) return unknownPutKey;
     const body = parsedBody.body as {
       description?: string | null;
       fields?: Record<string, unknown> | null;
@@ -850,9 +901,9 @@ export async function handleTags(
       // no built-in) and `old_platform_name` were a 500 here (App #376); they are the caller's to fix, so 422.
       const kindType = (err as { error_type?: string })?.error_type;
       if (kindType === "tag_kind" || kindType === "reserved_namespace" || kindType === "old_platform_name") {
-        return Response.json(
+        return json(
           { error: (err as Error).message, error_type: kindType, field: (err as { field?: string }).field, ...((err as { hint?: string }).hint ? { hint: (err as { hint?: string }).hint } : {}) },
-          { status: 422 },
+          422,
         );
       }
       if (err instanceof IndexedFieldError) {

@@ -982,7 +982,7 @@ export async function startVault(opts: StartVaultOptions = {}): Promise<RunningV
           // `Mcp-Session-Id` is the streamable-HTTP MCP session the client echoes
           // back. (Claude Code is a CLI → no CORS → unaffected. The hub already
           // exposes WWW-Authenticate; this matches it on the resource server.)
-          "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link",
+          "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Deprecation, Link, X-Parachute-Warnings",
         };
         // Every /api/notes answer, success or error, says the route is leaving (SPEC §5.1; gone at 1.0):
         // `Deprecation: true` and a `Link` to its /api/records successor (added to any Link the route set). A browser

@@ -11,8 +11,15 @@ import { effectiveHybridAuto } from "../hybrid.js";
 import { getVaultMap } from "../notes.js";
 import { MEMBER_HINT, VAULT_DESCRIPTION_MEMBER } from "../type-write.js";
 import { isDiarizeHint } from "../transcription/segments.js";
-import { json, parseJsonBody } from "./json.js";
+import { json, jsonWithWarnings, parseJsonBody } from "./json.js";
 import { parseBool, parseQuery } from "./parse.js";
+import {
+  collectUnknownQueryParamWarnings,
+  PATCH_VAULT_BODY_KEYS,
+  QUERY_ALIASES_VAULT,
+  unknownBodyKeysRefusal,
+  VAULT_GET_QUERY_PARAMS,
+} from "./params.js";
 import { scopedCountFilterWithSkillsPin } from "./scope.js";
 import { skillsAreHidden } from "./helpers.js";
 import type {
@@ -145,12 +152,19 @@ export async function handleVault(
     if (skillsAreHidden(store.db, tagScope)) {
       result.skills_withheld = true;
     }
-    return json(result);
+    const queryWarnings = collectUnknownQueryParamWarnings(url, VAULT_GET_QUERY_PARAMS, {
+      aliases: QUERY_ALIASES_VAULT,
+    });
+    return jsonWithWarnings(result, queryWarnings);
   }
 
   if (req.method === "PATCH") {
     const parsedBody = await parseJsonBody(req);
     if (!parsedBody.ok) return parsedBody.response;
+    const unknownKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, PATCH_VAULT_BODY_KEYS, {
+      route: "PATCH /api/vault",
+    });
+    if (unknownKey) return unknownKey;
     const body = parsedBody.body as {
       description?: unknown;
       config?: {

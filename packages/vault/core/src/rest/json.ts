@@ -8,9 +8,58 @@
  */
 
 import type { QueryWarning } from "../query-warnings.js";
+import { DOCS_ORIGIN, withRestErrorDocs, type DocsContext } from "../docs-tool.js";
+import { PARACHUTE_VERSION } from "../version.js";
 
+/**
+ * Where REST error `docs` links point. A door registers its own (the box: `boxDocs()`, which honours
+ * PARACHUTE_DOCS_URL and the config's `docs.base_url`, `off` included), so REST errors, MCP refusals and the
+ * `GET /api` brief name the same pages. Unregistered: parachute.computer for this version.
+ */
+let restDocs: () => DocsContext | null = () => ({ origin: DOCS_ORIGIN, version: PARACHUTE_VERSION });
+
+export function setRestDocs(resolve: () => DocsContext | null): void {
+  restDocs = resolve;
+}
+
+/** The docs context REST errors use (see {@link setRestDocs}). */
+export function currentRestDocs(): DocsContext | null {
+  return restDocs();
+}
+
+/** A JSON answer; an error (status >= 400) with an `error_type` also carries `docs`, the page with its fix. */
 export function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
+  const payload = status >= 400 ? withRestErrorDocs(data, restDocs()) : data;
+  return Response.json(payload, { status });
+}
+
+/**
+ * Merge additional `QueryWarning`s into an existing `Response`'s `X-Parachute-Warnings` header
+ * (creating the header when absent, preserving any existing warnings when present).
+ * Returns `res` untouched when `warnings` is empty.
+ */
+export function appendWarningsHeader(res: Response, warnings: readonly QueryWarning[]): Response {
+  if (warnings.length === 0) return res;
+  let existing: unknown[] = [];
+  const raw = res.headers.get("X-Parachute-Warnings");
+  if (raw) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(raw));
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {
+      // Malformed header — replace cleanly rather than dropping new warnings.
+    }
+  }
+  const merged = [...existing, ...warnings];
+  const encoded = encodeURIComponent(JSON.stringify(merged));
+  try {
+    res.headers.set("X-Parachute-Warnings", encoded);
+    return res;
+  } catch {
+    const headers = new Headers(res.headers);
+    headers.set("X-Parachute-Warnings", encoded);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
 }
 
 

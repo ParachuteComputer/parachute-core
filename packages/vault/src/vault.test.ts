@@ -5903,7 +5903,12 @@ describe("HTTP tag-scope confidentiality (security review)", async () => {
       const hidden = await handleFindPath(req(), f.store, f.scope);
       expect(hidden.status).toBe(404);
       const before = await hidden.text(); f.leak(JSON.parse(before));
-      expect(JSON.parse(before)).toEqual({ error: 'Note not found: "Dup"', error_type: "not_found", note_id: "Dup" });
+      expect(JSON.parse(before)).toEqual({
+        error: 'Note not found: "Dup"',
+        error_type: "not_found",
+        note_id: "Dup",
+        docs: expect.stringMatching(/\/docs\/v\/\d+\.\d+\/fix\/not-found\/#not_found$/),
+      });
       await f.store.deleteNote(f.hidden.id);
       const absent = await handleFindPath(req(), f.store, f.scope);
       expect(absent.status).toBe(404); expect(await absent.text()).toBe(before);

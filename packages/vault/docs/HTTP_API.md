@@ -644,6 +644,16 @@ On REST, every error below arrives as the JSON response body at the listed HTTP 
 (below) with the same `error_type` and fields. Where a row lists two statuses, REST and MCP intentionally differ only
 in HTTP-status framing.
 
+A REST error body with an `error_type` also carries `docs`, the address of the page with its fix: the same page an
+MCP refusal names, from the same docs setting (`PARACHUTE_DOCS_URL`, `docs.base_url`; `off` leaves it out). T-797.
+
+**Unknown parameters (T-797).** On `GET` records, notes, types, tags, vault and find-path, a query parameter the route
+doesn't know still answers, with an `unknown_parameter` warning (`param`, `did_you_mean`) in `X-Parachute-Warnings`.
+On record and note create/update, attachments, restore, retry-transcription, type/tag `PUT`, merge, rename,
+migrate, conformance and `PATCH /api/vault`, an unknown JSON body key is refused: `400`, `error_type:
+"unknown_parameter"`, `field`, `message` with "Did you mean ...?", `hint`, `docs`. Keys starting with `_` pass on both.
+The accepted sets are in `core/src/rest/params.ts`.
+
 ### MCP refusals: one shape (T-476)
 
 Every refusal of a `tools/call`, on the vault door (`/vault/<name>/mcp`) and the account door (`/account/mcp`, `/mcp`),
@@ -996,6 +1006,13 @@ Current effective per-vault config values. Shape mirrors the schema.
   }
 }
 ```
+
+#### `GET /vault/{name}/api` — `vault:<name>:read` (T-797)
+The API describing itself to whoever holds a key: base URL, MCP URL, the auth header, the endpoints this key may
+call (a read key sees no write or admin routes, a write key no admin routes), the key rules, each error type's fix
+page, and the vault brief MCP hands out on connect. `text/markdown` by default; JSON (`vault`, `base_url`, `auth`,
+`endpoints`, `rules`, `errors`, `projection`, `brief`) with `Accept: application/json` or `?format=json`. No key:
+`401`, nothing else.
 
 ### Records (`/api/records`, `/api/types`) — from 0.9.1
 

@@ -256,7 +256,7 @@ export interface VaultConfig {
    * the global toggle, which itself defaults ON.
    *
    * This is what makes scribe's "link to vault X" genuinely per-vault —
-   * `PATCH /vault/X/api/vault {auto_transcribe:{enabled:true}}` flips only
+   * `PATCH /vault/X/api/vault {config:{auto_transcribe:{enabled:true}}}` flips only
    * vault X, never the whole server. URL + bearer are still resolved per-
    * process (services.json / SCRIBE_AUTH_TOKEN); only the on/off toggle is
    * per-vault.

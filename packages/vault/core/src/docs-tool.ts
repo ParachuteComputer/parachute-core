@@ -227,6 +227,19 @@ export function withRefusalDocs<R extends Result>(result: R, ctx: DocsContext | 
   return { ...result, structuredContent: refusal, content: [{ type: "text", text: JSON.stringify(refusal, null, 2) }] };
 }
 
+/**
+ * A REST error body with `docs` added: the same `REFUSAL_DOCS` page {@link withRefusalDocs} gives the MCP refusal.
+ * Every existing field is kept. No `PERSON_STEPS` hint: those steps are for a person reconnecting an AI app, and a
+ * REST caller is usually a script holding a key. Unchanged when `data` has no `error_type`, already has `docs`, or
+ * the door has no docs (`origin` null).
+ */
+export function withRestErrorDocs(data: unknown, ctx: DocsContext | null | undefined): unknown {
+  if (!ctx?.origin || !data || typeof data !== "object" || Array.isArray(data)) return data;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.error_type !== "string" || "docs" in obj) return data;
+  return { ...obj, docs: docsPageUrl({ origin: ctx.origin, version: ctx.version }, refusalTopic(obj.error_type)) };
+}
+
 /** A tool's reply with `docs` on each warning whose `code` has a fix page (`unknown_tag`: a type that isn't there). */
 export function withWarningDocs(reply: unknown, ctx: DocsContext | null | undefined): unknown {
   if (!ctx?.origin || !reply || typeof reply !== "object" || Array.isArray(reply)) return reply;

@@ -34,6 +34,7 @@ import { isSkillTypeName } from "../skills.js";
 import { BUILTINS, LEGACY_SCOPE_ALIASES, OLD_PLAIN_PLATFORM_NAMES } from "../builtin-types.js";
 import { noteHiddenBySkillsPin, skillsHiddenForPin, skillTypeNamesInUse } from "../skills-rev.js";
 import type { PrivateTagsHost } from "./host.js";
+import { json } from "./json.js";
 
 /** Underlying SQLite handle type derived from `Store` without importing `bun:sqlite`. */
 type ScopeDb = Store["db"];
@@ -853,14 +854,14 @@ export function scrubParentCycleError(
  * them at any verb. Same envelope as `tagScopeForbidden`.
  */
 export function tagScopedVaultWideForbidden(scoped_tags: string[]): Response {
-  return Response.json(
+  return json(
     {
       error: "Forbidden",
       error_type: "tag_scope_violation",
       message: `This token is restricted to tags: ${scoped_tags.join(", ")}. This endpoint acts on the whole vault and needs a token with no tag restriction.`,
       scoped_tags,
     },
-    { status: 403 },
+    403,
   );
 }
 
@@ -870,14 +871,14 @@ export function tagScopedVaultWideForbidden(scoped_tags: string[]): Response {
  * get a consistent error envelope.
  */
 export function tagScopeForbidden(scoped_tags: string[]): Response {
-  return Response.json(
+  return json(
     {
       error: "Forbidden",
       error_type: "tag_scope_violation",
       message: `This token is restricted to tags: ${scoped_tags.join(", ")}. The note (or write) is outside that scope.`,
       scoped_tags,
     },
-    { status: 403 },
+    403,
   );
 }
 

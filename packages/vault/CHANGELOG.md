@@ -6,6 +6,19 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Added (T-797: HTTP self-discovery; no schema change, still schema 35)
+- `GET`/`HEAD /vault/<name>/api` (and `/api/`): the HTTP API brief, `text/markdown` by default, JSON on
+  `Accept: application/json` or `?format=json` (`Vary: Accept`). Needs read; scope-filtered like MCP's tool list.
+  Built in `core/src/rest/api-brief.ts` from the vault projection and `projectionToMarkdown`.
+- REST errors with an `error_type` gain `docs` (`withRestErrorDocs`, the same `REFUSAL_DOCS` map MCP uses), from the
+  docs context a door registers with `setRestDocs` (the box: `boxDocs()`). A restore's 428 `precondition_required` gains a
+  `hint`.
+- Unknown query parameters on `GET` records/notes/types/tags/vault/find-path answer with an `unknown_parameter`
+  warning in `X-Parachute-Warnings` (`did_you_mean`); unknown JSON body keys on record/note create and update,
+  attachments, restore, retry-transcription, type/tag PUT, merge, rename, migrate, conformance and `PATCH /api/vault`
+  are refused `400 unknown_parameter` (`core/src/rest/params.ts`). `X-Parachute-Warnings` is in
+  `Access-Control-Expose-Headers` on the vault and the hub door.
+
 ### Fixed (T-292: tag-scope read leaks; no schema change, still schema 35)
 - `/vault/<name>/view/<idOrPath>` treats a valid credential without `vault:<name>:read` as anonymous (G1).
 - `order_by=link_count` under a tag scope or skills pin sorts by visible-only degree (`queryVisibleNotes`), matching

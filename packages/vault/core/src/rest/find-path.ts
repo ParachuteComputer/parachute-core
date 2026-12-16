@@ -8,8 +8,13 @@
 import type { Note } from "../types.js";
 import { getNoteTags } from "../notes.js";
 import * as linkOps from "../links.js";
-import { json } from "./json.js";
+import { json, jsonWithWarnings } from "./json.js";
 import { parseInt10, parseQuery } from "./parse.js";
+import {
+  collectUnknownQueryParamWarnings,
+  FIND_PATH_QUERY_PARAMS,
+  QUERY_ALIASES_FIND_PATH,
+} from "./params.js";
 import { buildNoteVisibility, noteVisibleWithSkillsPin } from "./scope.js";
 import { ambiguousPathResponse, NotFoundError, resolveNote } from "./helpers.js";
 import type { RestContext } from "./host.js";
@@ -56,16 +61,19 @@ export async function handleFindPath(
     const isTraversable = scoped
       ? (id: string) => noteVisibleWithSkillsPin(db, { id, tags: getNoteTags(db, id) } as Note, tagScope.allowed, tagScope.raw, tagScope.skillsPin)
       : undefined;
+    const queryWarnings = collectUnknownQueryParamWarnings(url, FIND_PATH_QUERY_PARAMS, {
+      aliases: QUERY_ALIASES_FIND_PATH,
+    });
     const result = linkOps.findPath(db, sourceNote.id, targetNote.id, { max_depth: maxDepth, ...(isTraversable ? { isTraversable } : {}) });
     if (result && scoped) {
       for (const id of result.path) {
         const hop = await store.getNote(id);
         if (!hop || !noteVisibleWithSkillsPin(db, hop, tagScope.allowed, tagScope.raw, tagScope.skillsPin)) {
-          return json(null);
+          return jsonWithWarnings(null, queryWarnings);
         }
       }
     }
-    return json(result);
+    return jsonWithWarnings(result, queryWarnings);
   } catch (e: any) {
     if (e instanceof NotFoundError) return json({ error: e.message, error_type: "not_found" }, 404);
     // vault#331 N1 — surface AmbiguousPathError from resolveNote as 409
