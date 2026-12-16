@@ -36,6 +36,7 @@ function makeCtx(opts?: {
   description?: string | null;
   level?: "read" | "write" | "admin";
   scopedTags?: string[] | null;
+  member?: boolean;
 }): { ctx: RestContext; cleanup: () => void } {
   const db = new Database(":memory:");
   const store = new SqliteStore(db);
@@ -58,6 +59,7 @@ function makeCtx(opts?: {
     scopedTags: opts?.scopedTags ?? null,
     admin: level === "admin",
     write: level === "write" || level === "admin",
+    ...(opts?.member ? { member: true } : {}),
   };
   const tagScope = opts?.scopedTags
     ? { allowed: new Set(opts.scopedTags), raw: opts.scopedTags }
@@ -200,19 +202,38 @@ describe("GET /api — self-describing HTTP API brief (T-797)", () => {
     }
   });
 
-  test("a key held to some tags isn't shown the routes that act on the whole vault", async () => {
-    const { ctx, cleanup } = makeCtx({ level: "write", scopedTags: ["work"] });
-    try {
-      const res = await handleApiBrief(new Request("https://my.parachute.computer/vault/trial/api?format=json"), ctx);
-      const routes = ((await res.json()) as any).endpoints.map((e: any) => `${e.method} ${e.path}`);
-      expect(routes).toContain("POST /api/records");
-      expect(routes).toContain("PATCH /api/records/:id");
-      expect(routes).not.toContain("PATCH /api/vault");
-      expect(routes).not.toContain("POST /api/types/:name/rename");
-      expect(routes).not.toContain("POST /api/types/merge");
-    } finally {
-      cleanup();
-    }
+  test("each key is shown the routes it may call: tag scope, member, admin", async () => {
+    const routesFor = async (opts: Parameters<typeof makeCtx>[0]) => {
+      const { ctx, cleanup } = makeCtx(opts);
+      try {
+        const res = await handleApiBrief(new Request("https://my.parachute.computer/vault/trial/api?format=json"), ctx);
+        return ((await res.json()) as any).endpoints.map((e: any) => `${e.method} ${e.path}`) as string[];
+      } finally {
+        cleanup();
+      }
+    };
+    const typeChanges = ["PUT /api/types/:name", "POST /api/types/:name/rename", "POST /api/types/merge", "DELETE /api/types/:name"];
+    const vaultWide = ["PATCH /api/vault", "POST /api/types/:name/migrate", "POST /api/types/:name/promote"];
+
+    // A write key held to some tags: records yes; no type change (writeTypeProblem refuses a scoped key), nothing vault-wide.
+    const scopedWrite = await routesFor({ level: "write", scopedTags: ["work"] });
+    expect(scopedWrite).toContain("POST /api/records");
+    expect(scopedWrite).toContain("PATCH /api/records/:id");
+    for (const r of [...typeChanges, ...vaultWide]) expect(scopedWrite).not.toContain(r);
+
+    // An admin key held to some tags may change types inside its tags, but not act on the whole vault.
+    const scopedAdmin = await routesFor({ level: "admin", scopedTags: ["work"] });
+    for (const r of typeChanges) expect(scopedAdmin).toContain(r);
+    for (const r of vaultWide) expect(scopedAdmin).not.toContain(r);
+
+    // A member's write key on someone else's vault: no type changes (type-write.ts allows them to the owner only).
+    const member = await routesFor({ level: "write", member: true });
+    expect(member).toContain("POST /api/records");
+    for (const r of typeChanges) expect(member).not.toContain(r);
+
+    // The owner's unscoped write key: all of it.
+    const owner = await routesFor({ level: "write" });
+    for (const r of [...typeChanges, ...vaultWide]) expect(owner).toContain(r);
   });
 
   test("tag-scoped key never sees out-of-scope types in GET /api brief", async () => {

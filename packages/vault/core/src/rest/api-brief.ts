@@ -39,6 +39,11 @@ export interface ApiEndpointEntry {
   params?: string[];
   /** Acts on the whole vault: a key held to some tags is refused it, so its brief leaves it out. */
   vaultWide?: true;
+  /**
+   * Changes a type. Below admin, only the vault owner's write key with no tag scope may (lossless changes, as
+   * `manage-types`; routing's `typeWriteOnly`): a member's or a tag-scoped write key is refused, so it isn't shown.
+   */
+  typeChange?: true;
 }
 
 /**
@@ -192,6 +197,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     scope: "write",
     mcp_tool: "manage-types",
     summary: "Define a new type or add fields (`{description?, fields?, parent_names?, relationships?}`).",
+    typeChange: true,
   },
   {
     method: "POST",
@@ -221,15 +227,15 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     scope: "write",
     mcp_tool: "manage-types",
     summary: "Rename a type vault-wide across all records (`{new_name}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
-    vaultWide: true,
+    typeChange: true,
   },
   {
     method: "POST",
     path: "/api/types/merge",
     scope: "write",
     mcp_tool: "manage-types",
-    summary: "Merge types (`{sources, target}`) or link relationships (`{kind: \"relationship\", sources, target}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
-    vaultWide: true,
+    summary: "Merge types (`{sources, target}`) or link relationships (`{kind: \"relationship\", sources, target}`; that form needs an admin key with no tag scope or skills pin). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
+    typeChange: true,
   },
   {
     method: "POST",
@@ -238,6 +244,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     mcp_tool: "manage-types",
     summary: "Migrate a field's values across all records of a type (`{field, transform, apply?}`). A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
     vaultWide: true,
+    typeChange: true,
   },
   {
     method: "POST",
@@ -246,6 +253,7 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     mcp_tool: "manage-types",
     summary: "Promote a plain tag to a schema-bearing type. A write key may make only lossless changes (as `manage-types`); the rest needs admin.",
     vaultWide: true,
+    typeChange: true,
   },
   {
     method: "DELETE",
@@ -253,19 +261,33 @@ const API_ENDPOINTS: readonly ApiEndpointEntry[] = [
     scope: "write",
     mcp_tool: "manage-types",
     summary: "Delete a type (`?detach=true` if another type lists it as a parent). A write key may delete only a type no record uses; the rest needs admin.",
-    vaultWide: true,
+    typeChange: true,
   },
 ];
 
 const VERB_RANK: Record<McpToolVerb, number> = { read: 0, write: 1, admin: 2 };
 
+/** Who is asking, as far as the endpoint list cares. */
+export interface BriefCaller {
+  level: McpToolVerb;
+  /** Held to some tags (`scoped_tags`). */
+  tagScoped?: boolean;
+  /** A member's key on someone else's vault. */
+  member?: boolean;
+}
+
 /**
- * The endpoints a key may call: `read` omits write and admin, `write` omits admin, and a key held to some tags
- * omits the routes that act on the whole vault (routing refuses them to it).
+ * The endpoints a key may call: `read` omits write and admin, `write` omits admin, a key held to some tags omits the
+ * routes that act on the whole vault, and below admin only the owner's unscoped write key is shown type changes.
  */
-export function endpointsForLevel(level: McpToolVerb, tagScoped = false): ApiEndpointEntry[] {
-  const rank = VERB_RANK[level];
-  return API_ENDPOINTS.filter((ep) => VERB_RANK[ep.scope] <= rank && !(tagScoped && ep.vaultWide));
+export function endpointsFor(c: BriefCaller): ApiEndpointEntry[] {
+  const rank = VERB_RANK[c.level];
+  return API_ENDPOINTS.filter(
+    (ep) =>
+      VERB_RANK[ep.scope] <= rank &&
+      !(c.tagScoped && ep.vaultWide) &&
+      !(ep.typeChange && c.level !== "admin" && (c.member || c.tagScoped)),
+  );
 }
 
 /** Determine whether the caller explicitly asked for JSON (`?format=json` or `Accept: application/json`). */
@@ -393,7 +415,7 @@ export async function handleApiBrief(
     docs: docsCtx.origin ? { origin: docsCtx.origin, version: docsCtx.version } : null,
   });
 
-  const endpoints = endpointsForLevel(level, tagScope.raw !== null);
+  const endpoints = endpointsFor({ level, tagScoped: tagScope.raw !== null, member: auth?.member === true });
   const docsOrigin = docsCtx.origin ? docsCtx.origin.replace(/\/+$/, "") : null;
   const scriptsDocsUrl = docsOrigin ? `${docsOrigin}/docs/build/scripts/` : null;
   const llmsTxtUrl = docsOrigin ? `${docsOrigin}/llms.txt` : null;
