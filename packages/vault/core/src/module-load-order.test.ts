@@ -11,7 +11,8 @@ import { join, relative } from "node:path";
 const DIR = import.meta.dir;
 
 function run(args: string[], cwd: string): { code: number; out: string } {
-  const p = Bun.spawnSync([process.execPath, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  // The live environment, so the preload's temp PARACHUTE_HOME reaches the child (packages/vault/CLAUDE.md).
+  const p = Bun.spawnSync([process.execPath, ...args], { cwd, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode ?? -1, out: p.stdout.toString() + p.stderr.toString() };
 }
 
@@ -97,7 +98,7 @@ describe("module load order (T-592 S1-F1)", () => {
     for (let i = 0; i < files.length; i += 8) {
       await Promise.all(
         files.slice(i, i + 8).map(async (f) => {
-          const p = Bun.spawn([process.execPath, "-e", `await import(${JSON.stringify(f)})`], { cwd: tmpdir(), stdout: "pipe", stderr: "pipe" });
+          const p = Bun.spawn([process.execPath, "-e", `await import(${JSON.stringify(f)})`], { cwd: tmpdir(), env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
           const [code, err] = await Promise.all([p.exited, new Response(p.stderr).text()]);
           if (code !== 0) failed.push(`${relative(DIR, f)}: ${err.split("\n").find((l) => /Error/.test(l)) ?? err.trim().slice(0, 200)}`);
         }),

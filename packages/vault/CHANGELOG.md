@@ -9,8 +9,7 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 ### Fixed (T-592: pre-beta P0s; no schema change, still schema 35)
 - `POST /api/notes/:id/attachments` and `/api/records/:id/attachments` take `metadata` again (on records, `fields`
   too): shipped Parachute Apps send `{ path, mimeType, …, metadata: { name, width, height, seconds } }`, which #303's
-  unknown-key refusal answered 400 (`field: "metadata"`). Core keeps none of it, as before; the refusal's accepted
-  list leaves it out (`ATTACH_NOTE_BODY_KEYS_SHOWN`).
+  unknown-key refusal answered 400 (`field: "metadata"`). Core keeps none of it, as before.
 - `WIKILINK_RELATIONSHIP` lives in `core/src/link-schema.ts` (re-exported from `links.ts`): `wikilinks.ts` read it
   from `links.ts` at module load across the notes → links → wikilinks cycle, a `ReferenceError` under bun and
   `undefined` in a bundle (`NOT NULL constraint failed: links.relationship`) when `notes.ts` loaded first.

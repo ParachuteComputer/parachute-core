@@ -14,12 +14,8 @@
  * handler can `throw` and the boundary translates straight to a Response.
  */
 import type { Database } from "bun:sqlite";
-import { findTokenRowByJti, validateAccessToken } from "./jwt-sign.ts";
+import { validateAccessToken } from "./jwt-sign.ts";
 import { authenticateNostrRequest, isNostrAuthorization } from "./nostr-http-auth.ts";
-import { getUserById } from "./users.ts";
-
-/** The shape of a hub account id (`users.id`, `crypto.randomUUID()` in createUser). */
-const HUB_USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface AdminAuthContext {
   /** JWT `sub` — the hub user id. */
@@ -170,16 +166,6 @@ export async function requireAuthenticated(
 
   const sub = typeof validated.payload.sub === "string" ? validated.payload.sub : null;
   if (!sub) throw new AdminAuthError(401, "token missing required `sub` claim");
-
-  // A token with no `tokens` row (the session-minted host-admin, module and account bearers, OAuth access tokens: all
-  // short-lived, never written down) can't be revoked by its jti, so erasing its person left it working until it
-  // expired, up to 10 minutes (T-592 S3-C1). When such a token's `sub` is a hub account id (createUser makes every one
-  // with randomUUID) and that account is gone, it is refused. A token with a row is revoked there when its person goes
-  // (erase step 1); a `sub` of another shape names a service or an operator, never a person, and is left alone.
-  const jti = typeof validated.payload.jti === "string" ? validated.payload.jti : null;
-  if (HUB_USER_ID_RE.test(sub) && !(jti && findTokenRowByJti(db, jti)) && !getUserById(db, sub)) {
-    throw new AdminAuthError(401, "invalid token: its account no longer exists");
-  }
 
   const scopeClaim = (validated.payload as { scope?: unknown }).scope;
   const scopes =

@@ -1329,6 +1329,11 @@ describe("T-592: an erased or locked admin can't act", () => {
       expect(refused).toBeInstanceOf(AdminAuthError);
       expect((refused as AdminAuthError).status).toBe(401);
       expect((await handleEraseUser(asBob(), alice.id, eraseDepsOf(f))).status).toBe(401);
+      // Every hub route that reads a bearer goes through validateAccessToken (POST /api/auth/mint-token,
+      // validateHostAdminToken's module routes, …), so the check lives there.
+      await expect(validateAccessToken(f.db, bobBearer, [ISSUER])).rejects.toThrow(
+        /no longer exists/,
+      );
       expect(getUserById(f.db, alice.id)).not.toBeNull();
     } finally {
       f.db.close();

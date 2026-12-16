@@ -285,12 +285,9 @@ export const ATTACH_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
   // Sent by shipped Parachute Apps (their outbox, applet vault deps and the applet kit's web side) with what they know
   // of the file (`{ name, width, height, seconds }`); core keeps none of it, as before #303, but must not refuse it, or
   // every attach those Apps queued is parked as refused for good (T-592 S5-1). The records twin's `fields` arrives
-  // here renamed to `metadata`. Left out of the accepted list a refusal shows (ATTACH_NOTE_BODY_KEYS_SHOWN).
+  // here renamed to `metadata`.
   "metadata",
 ]);
-
-/** The attach keys a refusal lists: every accepted one but `metadata`, which is taken and not kept. */
-export const ATTACH_NOTE_BODY_KEYS_SHOWN: readonly string[] = [...ATTACH_NOTE_BODY_KEYS].filter((k) => k !== "metadata");
 
 export const RETRY_TRANSCRIPTION_BODY_KEYS: ReadonlySet<string> = new Set([
   "attachment_id",

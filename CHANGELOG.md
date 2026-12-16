@@ -15,7 +15,7 @@ the wire-level detail.
   undefined when the notes module loaded first (a `NOT NULL` error on every wikilink write in a bundle).
 - **The vault engine (`packages/vault/core`) builds on its own.** It read its version from the vault's
   `package.json` above it; it now has the release's version in its own, and a release that misses it is refused.
-- **Erasing an admin ends their browser session's bearer at once**, instead of up to 10 minutes later, and an admin
+- **Erasing an admin ends their browser session's bearer at the hub at once**, instead of up to 10 minutes later, and an admin
   deleting their own account from a locked screen must unlock first.
 
 ## Unreleased: what an HTTP-only agent tripped on, fixed (T-797; no schema change) [#PR]

@@ -9,9 +9,10 @@ All notable changes to `@openparachute/hub` are documented here. The format foll
 ## [Unreleased]
 
 ### Fixed (T-592: box erase, admin hardening)
-- `requireAuthenticated` refuses (401) a bearer with no `tokens` row whose `sub` is a hub account id that names no
-  account: an erased admin's host-admin, module or account bearer (10-minute life, never written down) worked until
-  it expired. Rowed tokens are revoked at erase as before; a non-account `sub` (a service, an operator) is unchanged.
+- `validateAccessToken` refuses a bearer with no `tokens` row whose `sub` is a hub account id that names no account,
+  so every hub route does: an erased admin's host-admin, module or account bearer (10-minute life, never written
+  down) worked at the hub until it expired. Rowed tokens are revoked at erase as before; a non-account `sub` (a
+  service, an operator) is unchanged. Vault-audience bearers minted the same way still live out their TTL at the vault.
 - `POST /account/delete` from an admin's session cookie passes the admin screen-lock (`423 locked` until unlocked).
 
 ### Fixed (T-797 L4)
