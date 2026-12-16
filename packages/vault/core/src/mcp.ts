@@ -3597,6 +3597,7 @@ export function generateMcpTools(store: Store, opts?: GenerateMcpToolsOpts): Mcp
               error_type: "unknown_parameter",
               field: `fields.${unknownKey.field}.${unknownKey.key}`,
               hint: words.hint,
+              ...(unknownKey.did_you_mean ? { did_you_mean: unknownKey.did_you_mean } : {}),
             });
           }
         }

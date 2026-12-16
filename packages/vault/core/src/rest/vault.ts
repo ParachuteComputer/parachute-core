@@ -81,7 +81,7 @@ export function descriptionNeedsAdmin(
       required_scope: SCOPE_ADMIN,
       granted_scopes: grantedScopes,
       // T-797 M6: the next step, in a script's terms.
-      hint: `this needs an admin key for vault "${vaultName}" (${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}); ask the vault's owner for one, or to make the change`,
+      hint: "this needs an admin key for this vault; ask the vault's owner for one, or for the change",
     },
     403,
   );

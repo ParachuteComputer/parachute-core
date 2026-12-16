@@ -552,7 +552,13 @@ export async function handleTags(
   // Routes with tag name
   const nameMatch = subpath.match(/^\/([^/]+)$/);
   // T-797 H3: `/types/parachute/theme` is no route; a name with a `/` goes in one segment, as %2F.
-  if (!nameMatch) return json(slashedNameNotFound(isTypesSpace ? "type" : "tag", subpath.replace(/^\//, ""), isTypesSpace ? "name" : "tag"), 404);
+  if (!nameMatch) {
+    // Two names or more, and the last no sub-route's word (`/effective`, `/rename` … asked with another method).
+    const parts = subpath.split("/").filter(Boolean);
+    const routeWord = /^(effective|conformance|rename|migrate|promote|merge)$/.test(parts[parts.length - 1] ?? "");
+    if (parts.length < 2 || routeWord) return json({ error: "Not found", error_type: "not_found" }, 404);
+    return json(slashedNameNotFound(isTypesSpace ? "type" : "tag", parts.join("/"), isTypesSpace ? "name" : "tag"), 404);
+  }
   const tagName = decodeURIComponent(nameMatch[1]!);
 
   // GET /tags/:name — single tag detail (full record)

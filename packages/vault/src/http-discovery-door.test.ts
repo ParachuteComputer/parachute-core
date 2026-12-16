@@ -220,7 +220,7 @@ describe("Live vault HTTP server — T-797 discovery, error docs, CORS, and unkn
     expect(forbBody.error_type).toBe("insufficient_scope");
     expect(forbBody.required_scope).toBe("vault:write");
     // The MCP person-steps (reconnect your AI app, choose admin) are not for a script holding a key.
-    expect(forbBody.hint).toContain(`vault:${VAULT}:write`);
+    expect(forbBody.hint).toContain("write on this vault");
     expect(forbBody.hint).not.toMatch(/reconnect/i);
     expect(forbBody.docs).toMatch(/^https:\/\/parachute\.computer\/docs\/v\/\d+\.\d+\/fix\/needs-admin\/#what-the-refusal-says$/);
   });

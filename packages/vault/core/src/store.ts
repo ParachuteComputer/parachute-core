@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { anyTermsQuery, fuseRanks, HYBRID_POOL } from "./hybrid.js";
 import { HistoryPreconditionRequiredError } from "./history.js";
 import type { Store, Note, Link, Attachment, QueryOpts, QueryNotesPage, AggregateRow, SemanticSearchResult } from "./types.js";
-import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
+import { compactNote, compactVault, countNoteVersions, type CompactResult, type CompactSummary, captureVersion, historyTablesPresent, readPriorNoteRow, resolveHistoryPolicy, appendRestoreMarker, listVersions, getVersion, latestTombstone, eraseHistory, eraseNoteVersions, listDeletedNotes, sweepDeletedHistory, pruneNotificationHistory, deletedHistoryStats, HistoryNotFoundError, HistoryOverflowError, HistoryUnrecoverableError, DEFAULT_HISTORY_POLICY, VERSION_MAX_BYTES, type VersionRow, type HistoryPolicy, type HistoryOp } from "./history.js";
 import { initSchema } from "./schema.js";
 import { refreshCompactState } from "./history-compact-state.js";
 import * as noteOps from "./notes.js";
@@ -1394,7 +1394,7 @@ export class BunSqliteStore implements Store {
   compactNote(id: string) { return compactNote(this.db, id, this.historyPolicy); }
   compactHistory(opts?: { noteId?: string; budgetMs?: number | null; maxNotes?: number | null }) { return compactVault(this.db, this.historyPolicy, opts); }
   async deletedHistoryStats() { return deletedHistoryStats(this.db); }
-  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null }): Promise<Note> {
+  async restoreNoteVersion(id: string, versionIx: number, opts: { actor?: string | null; via?: string | null; if_updated_at?: string; skillAuthority: SkillAuthority; standing?: BuiltinWriteStanding; linkVisible?: (noteId: string) => boolean; linkScope?: string | null; membership?: { types: string[]; tags: string[] } }): Promise<Note> {
     const liveNote = noteOps.getNote(this.db, id);
     if (liveNote) {
       this.assertSkillAuthorityForNote(id, opts?.skillAuthority, "restore a version of a skill");
@@ -1429,28 +1429,38 @@ export class BunSqliteStore implements Store {
     if (opts.if_updated_at !== undefined) throw new noteOps.ConflictError(id, tomb.path, null, opts.if_updated_at);
     // T-797 M3: the types and plain tags its delete kept come back with it (a record deleted before they were kept has
     // none to give). A name that is no longer a type stays off: restoring must not make a type someone deleted.
-    const kept = restorableMembership(this.db, deletedMembership(this.db, id, tomb.version_ix));
-    if (!allowsSkillWrite(opts?.skillAuthority)) {
-      refuseSkillWrite({ tags: [...kept.types, ...kept.tags] }, false, skillTypeNames(this.db));
-    }
-    // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
-    const reshapedDeleted = reshape({
-      types: kept.types,
+    // The door may have chosen less (opts.membership: types whose rules the old fields break, left off).
+    const kept = opts.membership ?? restorableMembership(this.db, deletedMembership(this.db, id, tomb.version_ix));
+    // A skill type the caller may not write stays off: the record returns plain, as it did before types were kept.
+    const skillTypes = skillTypeNames(this.db);
+    const keptTypes = allowsSkillWrite(opts?.skillAuthority) ? kept.types : kept.types.filter((t) => !isSkillTags([t], skillTypes));
+    const shape = (types: string[]) => reshape({
+      types,
       tags: kept.tags,
       fields: v.metadata ?? {},
       path: tomb.path ?? null,
       extension: v.extension ?? null,
     });
-    this.assertBuiltinWriteRules({
+    const rules = (r: ReturnType<typeof shape>) => this.assertBuiltinWriteRules({
       op: "create",
       noteId: id,
-      nextTypes: reshapedDeleted.types,
-      nextPlainTags: reshapedDeleted.tags,
+      nextTypes: r.types,
+      nextPlainTags: r.tags,
       nextPath: tomb.path ?? null,
-      nextMetadata: reshapedDeleted.fields,
+      nextMetadata: r.fields,
       skillAuthority: opts?.skillAuthority,
       standing: opts?.standing,
     });
+    // Reshape pre-v34 deleted version if its path or metadata carries a legacy platform shape
+    let reshapedDeleted = shape(keptTypes);
+    try {
+      rules(reshapedDeleted);
+    } catch (e) {
+      // A built-in type's rules today that the old record breaks: it returns without its types, as before T-797.
+      if (keptTypes.length === 0) throw e;
+      reshapedDeleted = shape([]);
+      rules(reshapedDeleted);
+    }
     return this.transaction(() => {
       const note = noteOps.createNote(this.db, v.content!, {
         id, path: tomb.path ?? undefined, metadata: reshapedDeleted.fields,
@@ -1651,13 +1661,18 @@ export class BunSqliteStore implements Store {
     const ambiguityKeys = noteResolutionKeys(existing);
     if (opts?.captureHistory !== false) {
       const prior = readPriorNoteRow(this.db, id);
+      // The delete version this call captures, if it captures one (history off, or no history tables: none). Only that
+      // row is written: never an older delete's, whose saved links belong to an earlier life of the record.
+      const newestVersion = () => historyTablesPresent(this.db)
+        ? ((this.db.prepare("SELECT MAX(version_ix) AS ix FROM note_versions WHERE note_id = ?").get(id) as { ix: number | null } | null)?.ix ?? null)
+        : null;
+      const before = prior ? newestVersion() : null;
       if (prior) captureVersion(this.db, prior, { actor: opts?.actor ?? null, via: opts?.via ?? null, op: "delete", policy: this.historyPolicy });
+      const captured = prior ? newestVersion() : null;
       // T-797 M3: and its types and plain tags, as one more entry no link reader takes (wikilinks.ts SavedMembership).
-      if (prior) {
-        this.db.prepare(
-          `UPDATE note_versions SET links = ? WHERE note_id = ? AND op = 'delete'
-            AND version_ix = (SELECT MAX(version_ix) FROM note_versions WHERE note_id = ? AND op = 'delete')`,
-        ).run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id)]), id, id);
+      if (captured !== null && captured !== before) {
+        this.db.prepare("UPDATE note_versions SET links = ? WHERE note_id = ? AND version_ix = ? AND op = 'delete'")
+          .run(JSON.stringify([...savedLinks, snapshotMembership(this.db, id)]), id, captured);
       }
     }
     noteKeyName(this.db, opts?.via ?? null);

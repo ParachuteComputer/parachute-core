@@ -2738,23 +2738,43 @@ async function handleNotesInner(
         if (!version) return json({ error: "Not found", error_type: "not_found", ...(imported ? selector : {}) }, 404);
         // Schema 34 (T-643 §8.2): reshape a pre-v34 restored version before validating against current schemas.
         const restorePath = note ? note.path : latestTombstone(db, id)?.path;
-        // T-797 M3: a deleted record comes back with the types and plain tags its delete kept (store.ts).
+        // T-797 M3: a deleted record comes back with the types and plain tags its delete kept (store.ts), less what
+        // can't come back: a skill type the key may not write (it returns a plain record, as before), and a type whose
+        // rules today the old fields break (it returns without that type, as before, rather than not at all).
         const keptMembership = note ? null : restorableMembership(db, deletedMembership(db, id));
-        const reshapedRestore = reshape({
+        let restoreTypes = note?.types ?? keptMembership?.types ?? [];
+        const restorePlain = note?.tags ?? keptMembership?.tags ?? [];
+        if (keptMembership && writeCtx.maySkills !== true) {
+          const skillTypes = skillTypeNames(db);
+          restoreTypes = restoreTypes.filter((t) => !isSkillTags([t], skillTypes));
+        }
+        const shapeFor = (types: string[]) => reshape({
           path: restorePath ?? null,
           extension: note?.extension ?? "md",
-          types: note?.types ?? keptMembership?.types ?? [],
-          tags: note?.tags ?? keptMembership?.tags ?? [],
+          types,
+          tags: restorePlain,
           fields: (version.metadata ?? {}) as Record<string, unknown>,
         });
-        const restoredTags = [...new Set([...reshapedRestore.types, ...reshapedRestore.tags])];
-        gateStrictWrite(store, host, writeCtx, {
-          path: restorePath,
-          tags: restoredTags,
-          metadata: reshapedRestore.fields,
-          wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
-          wasTags: note?.tags,
-        }, tagScope);
+        let reshapedRestore = shapeFor(restoreTypes);
+        for (;;) {
+          try {
+            gateStrictWrite(store, host, writeCtx, {
+              path: restorePath,
+              tags: [...new Set([...reshapedRestore.types, ...reshapedRestore.tags])],
+              metadata: reshapedRestore.fields,
+              wasPublished: (note?.metadata as Record<string, unknown> | undefined)?.published === true,
+              wasTags: note?.tags,
+            }, tagScope);
+            break;
+          } catch (e: any) {
+            if (!keptMembership || restoreTypes.length === 0 || e?.code !== "SCHEMA_VALIDATION") throw e;
+            // Leave off the types the violations name; when they name none of them (an inherited field), all of them.
+            const named = new Set(((e.violations ?? []) as { schema?: string }[]).map((v) => v.schema));
+            const keep = restoreTypes.filter((t) => !named.has(t));
+            restoreTypes = keep.length < restoreTypes.length ? keep : [];
+            reshapedRestore = shapeFor(restoreTypes);
+          }
+        }
         const restoreWasSkill = note ? isSkillTags(note.tags, skillTypeNames(db)) : false;
         const { result: restored, skills_rev_after: restoreRevAfter } = await withSkillsPrecondition(db, restoreIfSkillsRev, restoreWasSkill, async () =>
           store.restoreNoteVersion(id, storageIndex, {
@@ -2763,6 +2783,7 @@ async function handleNotesInner(
             skillAuthority: callerSkillAuthority,
             standing: writeCtx.standing,
             ...linkOptFor(db, host, tagScope),
+            ...(keptMembership ? { membership: { types: restoreTypes, tags: restorePlain } } : {}),
           }),
         );
         let validated: any = attachValidationStatus(store, db, restored, buildNoteVisibility(db, tagScope.allowed, tagScope.raw, tagScope.skillsPin));
@@ -2773,17 +2794,19 @@ async function handleNotesInner(
           else validated = { ...validated, validation_status: vs };
         }
         const includeRestoreRev = restoreRevAfter !== undefined && !restoreHideSkills && (restoreIfSkillsRev !== undefined || restoreWasSkill || isSkillTags(restored.tags, skillTypeNames(db)));
+        const restoredTypes = new Set(restored.types ?? []);
+        const leftOff = keptMembership ? [...new Set([...keptMembership.left, ...keptMembership.types.filter((t) => !restoredTypes.has(t))])] : [];
         const restoreWarnings = keptMembership && !keptMembership.kept
           ? [{
               code: "restored_without_types",
               message: "This record was deleted before a delete kept its types and tags, so any it had are not back. Add them with PATCH /api/records/:id {\"types\": {\"add\": [...]}, \"tags\": {\"add\": [...]}}.",
             }]
-          : keptMembership && keptMembership.left.length > 0
+          : leftOff.length > 0
             ? [{
                 code: "types_left_off",
                 // Only names the restoring key could see: a scoped key can't restore a deleted record (above).
-                types: keptMembership.left,
-                message: `It had these types, which are no longer types, so they were left off: ${keptMembership.left.join(", ")}.`,
+                types: leftOff,
+                message: `It came back without these types: ${leftOff.join(", ")}. A type left off is one that is no longer a type, one whose rules today its old fields break, or a skill this key may not make; add it back with PATCH once the fields fit.`,
               }]
             : [];
         return Response.json(
@@ -2808,7 +2831,13 @@ async function handleNotesInner(
 
   // T-797 H3: `/notes/Clients/Alex-Rivera` splits at the first `/`, and `/Alex-Rivera` is no route. A path with a `/`
   // goes in one segment, `/` sent as %2F; the hint says so. Nothing is looked up, so it names no record.
-  if (sub !== "") return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path"), 404);
+  if (sub !== "") {
+    // A sub-route's own word (`/versions`, `/restore` …) asked with a method it doesn't take is a plain 404.
+    if (/^\/(attachments|restore|versions|imports|retry-transcription|links|history)(\/|$)/.test(sub)) {
+      return json({ error: "Not found", error_type: "not_found" }, 404);
+    }
+    return json(slashedNameNotFound("record", `${idMatch[1]}${sub}`, "path"), 404);
+  }
 
   // GET /notes/:idOrPath — single note
   if (method === "GET") {

@@ -802,9 +802,12 @@ export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; wa
   if (raw === null || raw === "") return { sort: undefined };
   const v = raw.trim().toLowerCase();
   if (v === "asc" || v === "desc") return { sort: v };
-  const newest = /new|late|recent|desc|down|^-|last/.test(v);
-  const oldest = /old|earl|asc|up|first/.test(v);
-  const near = newest && !oldest ? "desc" : oldest && !newest ? "asc" : undefined;
+  // Whole words, newest first: `newest_first` is newest, `-updated_at` is descending, `updated_at` is neither (a field:
+  // the message points at order_by).
+  const words = v.split(/[^a-z]+/).filter(Boolean);
+  const NEWEST = new Set(["newest", "new", "newer", "latest", "recent", "desc", "descending", "last", "reverse"]);
+  const OLDEST = new Set(["oldest", "old", "older", "earliest", "asc", "ascending", "first", "chronological"]);
+  const near = v.startsWith("-") || words.some((w) => NEWEST.has(w)) ? "desc" : words.some((w) => OLDEST.has(w)) ? "asc" : undefined;
   return {
     sort: undefined,
     warning: {

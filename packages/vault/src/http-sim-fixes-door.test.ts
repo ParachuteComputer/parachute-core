@@ -207,7 +207,7 @@ describe("T-797 H4 + M6: a read key's 403s name the scope it lacks and what to d
     expect(r.body.error_type).toBe("insufficient_scope");
     expect(r.body.required_scope).toBe("vault:write");
     expect(r.body.message).toContain(`vault:${VAULT}:write`);
-    expect(r.body.hint).toContain(`vault:${VAULT}:write`);
+    expect(r.body.hint).toContain("write key for this vault");
   });
 
   test("PUT /api/tags/:name stays admin (Prism pins it), and every scope 403 carries a hint without MCP's reconnect words", async () => {
@@ -328,6 +328,66 @@ describe("T-797 M3: restoring a deleted record", () => {
     expect(back.body.types).toEqual([]);
     expect(back.body.warnings?.[0]?.code).toBe("types_left_off");
     expect((await call(w, "GET", "/types/m3-gone")).status).toBe(404);
+  });
+});
+
+describe("T-797 M3 (review): a type whose rules today the old fields break", () => {
+  test("the record still comes back, without that type, and the warning names it", async () => {
+    const w = await keys.write();
+    const admin = await mintJwt([`vault:${VAULT}:read`, `vault:${VAULT}:write`, `vault:${VAULT}:admin`]);
+    expect((await call(w, "PUT", "/types/m3-strict", { fields: { focus: { type: "string" } } })).status).toBe(200);
+    const made = await call(w, "POST", "/records", { path: "M3/Strict", body: "made up", types: ["m3-strict"], tags: ["m3-kept"] });
+    expect((await call(w, "DELETE", `/records/${made.body.id}`)).status).toBeLessThan(300);
+    // Since the delete, the type gained a strict required field the old record lacks.
+    const tightened = await call(admin, "PUT", "/types/m3-strict", { fields: { owner: { type: "string", required: true, strict: true } } });
+    expect(tightened.status, JSON.stringify(tightened.body)).toBe(200);
+    const versions = await call(w, "GET", `/records/${made.body.id}/versions`);
+    const back = await call(w, "POST", `/records/${made.body.id}/restore`, { version_ix: versions.body.versions[0].version_ix });
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    expect(back.body.types).toEqual([]);
+    expect(back.body.tags).toEqual(["m3-kept"]);
+    expect(back.body.warnings?.find((x: any) => x.code === "types_left_off")?.types).toEqual(["m3-strict"]);
+  });
+});
+
+describe("T-797 review: the smaller edges", () => {
+  test("the brief's field-spec words name every key a field takes", async () => {
+    const { WRITABLE_FIELD_SPEC_KEYS } = await import("../core/src/tag-schemas.ts");
+    const { REST_SHAPES } = await import("../core/src/rest/api-brief.ts");
+    for (const k of WRITABLE_FIELD_SPEC_KEYS) expect(REST_SHAPES.type_fields, k).toContain(`\`${k}\``);
+  });
+
+  test("`optional` is not sent to `required`; `sort=newest_first` is desc and `sort=updated_at` gets no wrong guess", async () => {
+    const w = await keys.write();
+    const r = await call(w, "PUT", "/types/edge-opt", { fields: { nick: { type: "string", optional: true } } });
+    expect(r.status).toBe(400);
+    expect(r.body.did_you_mean).not.toBe("required");
+    const nf = await call(w, "GET", "/records?sort=newest_first");
+    expect(nf.warnings.find((x) => x.param === "sort")?.did_you_mean).toBe("desc");
+    const ua = await call(w, "GET", "/records?sort=updated_at");
+    const uaw = ua.warnings.find((x) => x.param === "sort");
+    expect(uaw?.did_you_mean).toBeUndefined();
+    expect(uaw?.message).toContain("order_by");
+  });
+
+  test("a sub-route's word with the wrong method, or an empty type name, gets no slash hint", async () => {
+    const w = await keys.write();
+    const made = await call(w, "POST", "/records", { path: "Edge/one", body: "x" });
+    const wrongMethod = await call(w, "DELETE", `/records/${made.body.id}/restore`);
+    expect(wrongMethod.status).toBeGreaterThanOrEqual(400);
+    expect(wrongMethod.body.did_you_mean).toBeUndefined();
+    const empty = await call(w, "GET", "/types/");
+    expect(empty.body.did_you_mean).toBeUndefined();
+  });
+
+  test("a tag-scoped read key changing a type is not told a write key would do", async () => {
+    const scoped = await new SignJWT({
+      sub: "owner-1", aud: `vault.${VAULT}`, scope: `vault:${VAULT}:read`, vault_scope: VAULT,
+      permissions: { scoped_tags: ["task"] }, jti: `jti-${Math.random().toString(36).slice(2)}`,
+    }).setProtectedHeader({ alg: "EdDSA", kid: KID }).setIssuer(hubOrigin).setIssuedAt().setExpirationTime("1h").sign(signingKey);
+    const r = await call(scoped, "PUT", "/types/task", { description: "x" });
+    expect(r.status).toBe(403);
+    expect(r.body.required_scope).toBe("vault:admin");
   });
 });
 

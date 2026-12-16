@@ -439,7 +439,6 @@ export const FIELD_SPEC_KEY_ALIASES: Readonly<Record<string, string>> = {
   list: "cardinality",
   is_array: "cardinality",
   index: "indexed",
-  optional: "required",
   default_value: "default",
   defaultValue: "default",
   desc: "description",
@@ -471,7 +470,7 @@ export function findUnknownFieldSpecKey(
     const prev = prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw) ? (prevRaw as Record<string, unknown>) : null;
     for (const key of Object.keys(spec)) {
       if (FIELD_SPEC_KEYS.has(key) || key.startsWith("_")) continue;
-      if (prev && Object.hasOwn(prev, key) && JSON.stringify(prev[key]) === JSON.stringify(spec[key])) continue;
+      if (prev && Object.hasOwn(prev, key) && stableJson(prev[key]) === stableJson(spec[key])) continue;
       const near = closestParam(key, FIELD_SPEC_KEYS, FIELD_SPEC_KEY_ALIASES);
       const aliased = FIELD_SPEC_KEY_ALIASES[key] === near;
       return {
@@ -492,9 +491,21 @@ export function findUnknownFieldSpecKey(
   return null;
 }
 
+/** JSON with object keys sorted, so a value sent back with its keys in another order still matches. */
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/** The keys a caller may write, as the brief and refusals list them (the built-ins' own `since`, `ask`, `gate` aside). */
+export const WRITABLE_FIELD_SPEC_KEYS: readonly string[] = [...FIELD_SPEC_KEYS].filter((k) => k !== "since" && k !== "ask" && k !== "gate");
+
 /** The words of an unknown field-spec key's refusal, the same on REST and MCP. */
 export function unknownFieldSpecKeyMessage(u: UnknownFieldSpecKey): { message: string; hint: string } {
-  const accepted = [...FIELD_SPEC_KEYS].filter((k) => k !== "since" && k !== "ask" && k !== "gate").join(", ");
+  const accepted = WRITABLE_FIELD_SPEC_KEYS.join(", ");
   const fix = u.did_you_mean ? ` Did you mean \`${u.did_you_mean}\`?` : "";
   const example =
     u.did_you_mean === "enum"
