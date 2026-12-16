@@ -264,7 +264,8 @@ export function vaultUnreadable(name: string): VaultDataUnreadableError | null {
 
 /**
  * Whether a registered vault (vault.yaml there) has lost its database (vault.db not there). A vault this process is
- * making (it wrote the first vault.yaml: `vault new`, first boot) hasn't: its database is made next.
+ * making (it wrote the first vault.yaml: first boot) hasn't: its database is made next. `vault new` makes the database
+ * first and writes vault.yaml last (T-601), so it never needs this.
  */
 export function vaultDataMissing(name: string): boolean {
   return existsSync(vaultConfigPath(name)) && !existsSync(vaultDbPath(name)) && !vaultMadeHere(name);
@@ -307,6 +308,9 @@ export function getVaultStore(name: string): SqliteStore {
     if (now !== null && now !== storeFile.get(name)) {
       evictVaultStore(name);
       replacedHandler?.(name);
+      // New database, no vault.yaml yet: `vault new` is still making it (it publishes vault.yaml last, T-601).
+      // Don't open it mid-initSchema.
+      if (!existsSync(vaultConfigPath(name))) throw new VaultBeingMadeError(name);
       store = undefined;
     } else if (now === null && existsSync(vaultConfigPath(name))) {
       // Settings file there, database not yet: a vault is being made over the old one. Never serve the old handle.
@@ -376,7 +380,7 @@ export function getVaultStore(name: string): SqliteStore {
       // Synchronous like the sweep: bounds are checked between notes, so one
       // note may overshoot. Cached opens do not repeat this maintenance pass.
       const summary = store.compactHistory();
-      if (summary.notes_scanned > 0 || summary.remaining_candidates > 0) console.log(`[vault] history compaction for ${name}: scanned ${summary.notes_scanned}, compacted ${summary.notes_compacted}, failed ${summary.notes_failed}, deltified ${summary.blobs_deltified}, ${summary.bytes_before}->${summary.bytes_after} bytes in ${summary.duration_ms}ms (stopped_by ${summary.stopped_by}, ${summary.remaining_candidates} candidate(s) remaining)`);
+      if (summary.notes_scanned > 0 || summary.remaining_candidates > 0) console.error(`[vault] history compaction for ${name}: scanned ${summary.notes_scanned}, compacted ${summary.notes_compacted}, failed ${summary.notes_failed}, deltified ${summary.blobs_deltified}, ${summary.bytes_before}->${summary.bytes_after} bytes in ${summary.duration_ms}ms (stopped_by ${summary.stopped_by}, ${summary.remaining_candidates} candidate(s) remaining)`);
     } catch (error) { console.warn(`[vault] history compaction failed for ${name}:`, error); }
 
   }

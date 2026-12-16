@@ -4247,16 +4247,12 @@ async function createVault(
   name: string,
   opts: CreateVaultOptions = {},
 ): Promise<VaultCredential> {
-  const config: VaultConfig = {
-    name,
-    api_keys: [],
-    created_at: new Date().toISOString(),
-    ...(opts.description !== undefined ? { description: opts.description } : {}),
-  };
-  writeVaultConfig(config);
-
-  // Touch the store so the vault's SQLite DB + schema are created. No token
-  // row is written — vault is a pure hub resource-server post-0.5.0.
+  // Touch the store FIRST so the vault's SQLite DB + schema are completely
+  // initialized before vault.yaml makes this vault visible to `listVaults()`
+  // and any live vault server watching `data/` (T-601). Otherwise a running
+  // server's hot-vault sync can open the brand-new DB concurrently and race
+  // `initSchema` / WAL setup. No token row is written — vault is a pure hub
+  // resource-server post-0.5.0.
   const seedStore = getVaultStore(name);
 
   // New vaults start empty (T-476: welcome lives in the app's empty state, docs
@@ -4303,6 +4299,17 @@ async function createVault(
       }
     }
   }
+
+  // Publish vault.yaml last (atomically via writeVaultConfig) so a running
+  // vault server discovers this vault only once its DB, schema, optional seed,
+  // and mirror setup are all complete.
+  const config: VaultConfig = {
+    name,
+    api_keys: [],
+    created_at: new Date().toISOString(),
+    ...(opts.description !== undefined ? { description: opts.description } : {}),
+  };
+  writeVaultConfig(config);
 
   // vault#442: default to per-user OAuth — do NOT auto-mint or bake in a
   // shared token. Only mint when the caller explicitly opted in (header-auth /
