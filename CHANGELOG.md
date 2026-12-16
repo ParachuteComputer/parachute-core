@@ -6,6 +6,18 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: four fixes before 0.9 ships (T-592; no schema change) [#PR]
+
+- **Parachute Apps can attach files again.** Since the unknown-key refusal, attaching with a `metadata` object (as
+  shipped Apps do) was a 400, and the App's outbox parked those uploads for good. `metadata` is accepted again (and
+  `fields` on `/api/records/:id/attachments`); a misspelt key is still refused.
+- **A `[[wikilink]]` write no longer fails in a bundled build.** An import cycle left the wikilink relationship
+  undefined when the notes module loaded first (a `NOT NULL` error on every wikilink write in a bundle).
+- **The vault engine (`packages/vault/core`) builds on its own.** It read its version from the vault's
+  `package.json` above it; it now has the release's version in its own, and a release that misses it is refused.
+- **Erasing an admin ends their browser session's bearer at the hub at once**, instead of up to 10 minutes later, and an admin
+  deleting their own account from a locked screen must unlock first.
+
 ## Unreleased: what an HTTP-only agent tripped on, fixed (T-797; no schema change) [#PR]
 
 - **A type's field takes only the keys it understands.** `PUT /api/types/:name` with `values`, `target` or `multiple`

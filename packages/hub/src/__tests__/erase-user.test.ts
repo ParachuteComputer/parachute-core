@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAccountCapabilities, handleAccountDelete } from "../account-api.ts";
+import { AdminAuthError, requireScope } from "../admin-auth.ts";
+import { _resetUnlockStateForTest, recordUnlock, setPin } from "../admin-lock.ts";
 import { HOST_ADMIN_SCOPE } from "../admin-vaults.ts";
 import { handleEraseUser } from "../api-users.ts";
 import { upsertChannelVault } from "../channel-vaults.ts";
@@ -1276,6 +1278,133 @@ describe("T-751 Step 6: box person erasure", () => {
     } finally {
       console.log = origLog;
       console.error = origErr;
+    }
+  });
+});
+
+// T-592 S3-C1, S3-C2: two holes the pre-beta audit found in #300's erase, for an admin.
+describe("T-592: an erased or locked admin can't act", () => {
+  const eraseDepsOf = (f: Fixture) => ({
+    db: f.db,
+    issuer: ISSUER,
+    configDir: f.homeDir,
+    manifestPath: f.manifestPath,
+    connectionsStorePath: f.connectionsPath,
+    backupDir: f.backupDir,
+    runCommand: f.runCommand,
+  });
+
+  test("S3-C1: an erased admin's host-admin bearer (no tokens row, 10-min life) is refused at once", async () => {
+    const f = makeFixture();
+    try {
+      const { alice, bob } = await seedFullUserArtifacts(f);
+      setUserVaults(f.db, bob.id, []);
+      setHubRoleAdmin(f.db, bob.id);
+      // What the admin SPA holds: minted from the session, never written to `tokens` (admin-host-admin-token.ts).
+      const bobBearer = (
+        await signAccessToken(f.db, {
+          sub: bob.id,
+          scopes: [HOST_ADMIN_SCOPE],
+          audience: "hub",
+          clientId: "parachute-hub-spa",
+          issuer: ISSUER,
+          ttlSeconds: 600,
+        })
+      ).token;
+      const asBob = () =>
+        new Request(`${ISSUER}/api/users/${alice.id}/erase`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bobBearer}`, "content-type": "application/json" },
+          body: JSON.stringify({ dry_run: true }),
+        });
+      expect((await requireScope(f.db, asBob(), HOST_ADMIN_SCOPE, [ISSUER])).sub).toBe(bob.id);
+      const before = await handleEraseUser(asBob(), alice.id, eraseDepsOf(f));
+      expect(before.status, await before.clone().text()).toBe(200);
+
+      const receipt = await eraseUser(bob.id, eraseDepsOf(f));
+      expect(receipt.verified).toBe(true);
+      expect(getUserById(f.db, bob.id)).toBeNull();
+
+      const refused = await requireScope(f.db, asBob(), HOST_ADMIN_SCOPE, [ISSUER]).catch((e) => e);
+      expect(refused).toBeInstanceOf(AdminAuthError);
+      expect((refused as AdminAuthError).status).toBe(401);
+      expect((await handleEraseUser(asBob(), alice.id, eraseDepsOf(f))).status).toBe(401);
+      // Every hub route that reads a bearer goes through validateAccessToken (POST /api/auth/mint-token,
+      // validateHostAdminToken's module routes, …), so the check lives there.
+      await expect(validateAccessToken(f.db, bobBearer, [ISSUER])).rejects.toThrow(
+        /no longer exists/,
+      );
+      expect(getUserById(f.db, alice.id)).not.toBeNull();
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("S3-C1: a token with a tokens row and a service subject (no user) still works", async () => {
+    const f = makeFixture();
+    try {
+      await seedFullUserArtifacts(f);
+      const signed = await signAccessToken(f.db, {
+        sub: "scribe",
+        scopes: [HOST_ADMIN_SCOPE],
+        audience: "hub",
+        clientId: "parachute-cli",
+        issuer: ISSUER,
+        ttlSeconds: 3600,
+      });
+      recordTokenMint(f.db, {
+        jti: signed.jti,
+        subject: "scribe",
+        clientId: "parachute-cli",
+        scopes: [HOST_ADMIN_SCOPE],
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        createdVia: "operator_mint",
+      });
+      const req = new Request(`${ISSUER}/api/users`, {
+        headers: { authorization: `Bearer ${signed.token}` },
+      });
+      expect((await requireScope(f.db, req, HOST_ADMIN_SCOPE, [ISSUER])).sub).toBe("scribe");
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("S3-C2: POST /account/delete from a locked admin session is refused 423; unlocked, it goes ahead", async () => {
+    const f = makeFixture();
+    try {
+      const { bob } = await seedFullUserArtifacts(f);
+      setUserVaults(f.db, bob.id, []);
+      setHubRoleAdmin(f.db, bob.id);
+      await setPin(f.db, "246810");
+      _resetUnlockStateForTest();
+      const session = createSession(f.db, { userId: bob.id });
+      const csrf = "csrf-bob-token";
+      const del = () =>
+        handleAccountDelete(
+          new Request(`${ISSUER}/account/delete`, {
+            method: "POST",
+            headers: {
+              origin: ISSUER,
+              cookie: `${SESSION_COOKIE_NAME}=${session.id}; ${CSRF_COOKIE_NAME}=${csrf}`,
+              "x-csrf-token": csrf,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ confirm: bob.username }),
+          }),
+          eraseDepsOf(f),
+        );
+      const locked = await del();
+      expect(locked.status).toBe(423);
+      expect(((await locked.json()) as { error: string }).error).toBe("locked");
+      expect(getUserById(f.db, bob.id)).not.toBeNull();
+
+      recordUnlock(session.id, 600);
+      const ok = await del();
+      expect(ok.status).toBe(200);
+      expect(getUserById(f.db, bob.id)).toBeNull();
+    } finally {
+      _resetUnlockStateForTest();
+      f.db.close();
     }
   });
 });

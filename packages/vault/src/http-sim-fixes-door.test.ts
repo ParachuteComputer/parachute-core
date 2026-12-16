@@ -510,3 +510,71 @@ describe("T-797 H2: GET /api speaks REST", () => {
     expect(j.shapes.create).toBeUndefined();
   });
 });
+
+// T-592 S5-1: #303 refused unknown body keys on POST …/attachments, and `metadata` was one. Shipped Parachute Apps
+// send it (the App's outbox, its applet vault deps and the applet kit's web side: `{ path, mimeType, original_name?,
+// transcribe?, transcription?, segment_index?, metadata: { name, width, height, seconds } }`), so every attach they
+// queued was parked as refused for good. `metadata` is accepted again, as before #303; the records twin takes it
+// under its record word `fields` too. A key nobody sends is still refused.
+describe("T-592 S5-1: the attach body a shipped Parachute App sends", () => {
+  async function uploaded(w: string, name: string, type: string): Promise<string> {
+    const form = new FormData();
+    form.set("file", new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], name, { type }));
+    const res = await fetch(api("/storage/upload"), { method: "POST", headers: { authorization: `Bearer ${w}` }, body: form });
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { path: string }).path;
+  }
+  const appBody = (path: string, mimeType: string) => ({
+    path,
+    mimeType,
+    original_name: "Owl sketch.png",
+    metadata: { name: "Owl sketch.png", width: 640, height: 480 },
+  });
+
+  for (const base of ["/notes", "/records"]) {
+    test(`POST /api${base}/:id/attachments takes the App's body, metadata and all`, async () => {
+      const w = await keys.write();
+      const rec = await call(w, "POST", "/records", { body: "has a sketch", path: `T592/app-attach${base.replace("/", "-")}` });
+      expect(rec.status).toBe(201);
+      const path = await uploaded(w, "Owl sketch.png", "image/png");
+      const att = await call(w, "POST", `${base}/${rec.body.id}/attachments`, appBody(path, "image/png"));
+      expect({ status: att.status, error: att.body?.error_type ?? null }).toEqual({ status: 201, error: null });
+      const listed = await call(w, "GET", `${base}/${rec.body.id}/attachments`);
+      const items = Array.isArray(listed.body) ? listed.body : listed.body.attachments;
+      expect(items.map((a: { path: string }) => a.path)).toEqual([path]);
+    });
+
+    test(`POST /api${base}/:id/attachments: a recording part, as the App's outbox sends it with metadata`, async () => {
+      const w = await keys.write();
+      const rec = await call(w, "POST", "/records", { body: "a voice note", path: `T592/app-part${base.replace("/", "-")}` });
+      const path = await uploaded(w, "voice.m4a", "audio/mp4");
+      const att = await call(w, "POST", `${base}/${rec.body.id}/attachments`, {
+        path,
+        mimeType: "audio/mp4",
+        transcribe: false,
+        segment_index: 0,
+        transcription: { diarize: "auto" },
+        metadata: { name: "voice.m4a", seconds: 12 },
+      });
+      expect({ status: att.status, error: att.body?.error_type ?? null, field: att.body?.field ?? null }).toEqual({ status: 201, error: null, field: null });
+    });
+
+    test(`POST /api${base}/:id/attachments still refuses a key no one sends, naming it`, async () => {
+      const w = await keys.write();
+      const rec = await call(w, "POST", "/records", { body: "typo", path: `T592/app-typo${base.replace("/", "-")}` });
+      const path = await uploaded(w, "a.png", "image/png");
+      const bad = await call(w, "POST", `${base}/${rec.body.id}/attachments`, { path, mimeType: "image/png", metdata: { name: "a.png" } });
+      expect({ status: bad.status, error: bad.body.error_type, field: bad.body.field }).toEqual({ status: 400, error: "unknown_parameter", field: "metdata" });
+      const listed = await call(w, "GET", `${base}/${rec.body.id}/attachments`);
+      expect(Array.isArray(listed.body) ? listed.body : listed.body.attachments).toEqual([]);
+    });
+  }
+
+  test("POST /api/records/:id/attachments takes the record word `fields` for the same object", async () => {
+    const w = await keys.write();
+    const rec = await call(w, "POST", "/records", { body: "fields word", path: "T592/app-attach-fields" });
+    const path = await uploaded(w, "b.png", "image/png");
+    const att = await call(w, "POST", `/records/${rec.body.id}/attachments`, { path, mimeType: "image/png", fields: { name: "b.png" } });
+    expect({ status: att.status, error: att.body?.error_type ?? null }).toEqual({ status: 201, error: null });
+  });
+});

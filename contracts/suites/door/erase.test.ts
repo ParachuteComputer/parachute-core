@@ -11,6 +11,8 @@
 //       leaves the shared vault, the lent vault and the second user completely intact
 //   - POST /account/delete (self-erase) with { keep_attribution: true, confirm: "<username>" } erases the user + the
 //     vault they made by invite while preserving attribution_proofs; a vault an admin made and lent them stays
+//   - T-592: an erased admin's admin-app bearer (/admin/host-admin-token) gets 401 at once, and a locked admin session
+//     gets 423 from POST /account/delete until the PIN is removed
 import { describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { accountToken, door, enc, rest, runId, safeFetch } from "./_door.ts";
@@ -524,6 +526,132 @@ describe.skipIf(!isBox09)("box person erasure (T-751)", () => {
           body: JSON.stringify({ confirm: v }),
         }).catch(() => {});
       }
+    }
+  });
+
+  // T-592: a made-up second admin, and its removal whatever happens (on a door kept between runs, a second admin left
+  // behind would break "the sole admin is refused" above). Clean-up is best effort and never hides a test's failure.
+  async function secondAdmin(tag: string, prefix: string) {
+    const name = `${prefix}_${tag}`;
+    const pw = `${prefix}-final-pass-5678`;
+    const adminHeaders = { authorization: `Bearer ${await accountToken()}`, "content-type": "application/json" };
+    const session = await redeemProvisioningInvite(adminHeaders, `${prefix}-${tag}`, name, pw);
+    const id = await userIdOf(adminHeaders, name);
+    const erase = () =>
+      safeFetch(`${d.issuer}/api/users/${enc(id)}/erase`, { method: "POST", headers: adminHeaders, body: JSON.stringify({ confirm: name }) });
+    /** Erases the account if it is still there. True when nothing is left; never throws, so a test's own failure
+     *  is what's reported. A test that passed asserts it. */
+    const cleanUp = async (): Promise<boolean> => {
+      try {
+        const res = await safeFetch(`${d.issuer}/api/users`, { headers: adminHeaders });
+        const users = res.ok ? ((await res.json()) as { users?: { id: string }[] }).users : undefined;
+        if (!users) {
+          console.warn(`[erase] clean-up: could not list users (${res.status}); ${name} may be left`);
+          return false;
+        }
+        if (!users.some((u) => u.id === id)) return true;
+        const gone = await erase();
+        if (gone.status !== 200) console.warn(`[erase] clean-up: erasing ${name} answered ${gone.status}`);
+        return gone.status === 200;
+      } catch (err) {
+        console.warn(`[erase] clean-up of ${name} failed: ${err}`);
+        return false;
+      }
+    };
+    try {
+      // An admin's vault access is unrestricted, so promotion wants no per-vault rows.
+      const cleared = await safeFetch(`${d.issuer}/api/users/${enc(id)}/vaults`, {
+        method: "PATCH",
+        headers: adminHeaders,
+        body: JSON.stringify({ assigned_vaults: [] }),
+      });
+      expect(cleared.status, await cleared.clone().text()).toBe(200);
+      const promoted = await safeFetch(`${d.issuer}/api/users/${enc(id)}/promote-hub-admin`, { method: "POST", headers: adminHeaders });
+      expect(promoted.status, await promoted.clone().text()).toBe(200);
+    } catch (err) {
+      await cleanUp();
+      throw err;
+    }
+    return { name, pw, id, session, erase, cleanUp };
+  }
+
+  // T-592 S3-C1: the admin app's bearer (GET /admin/host-admin-token: 10 minutes, never written to the token list)
+  // used to keep working after its admin was erased, until it expired. It dies with the account.
+  test("an erased admin's admin-app bearer is refused at once", async () => {
+    const carol = await secondAdmin(runId("ea").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "carol");
+    let passed = false;
+    try {
+      const minted = await safeFetch(`${d.issuer}/admin/host-admin-token`, { headers: { cookie: carol.session.cookie } });
+      expect(minted.status, await minted.clone().text()).toBe(200);
+      const bearer = ((await minted.json()) as { token: string }).token;
+      const asCarol = () => safeFetch(`${d.issuer}/api/users`, { headers: { authorization: `Bearer ${bearer}` } });
+      expect((await asCarol()).status).toBe(200);
+      const erased = await carol.erase();
+      expect(erased.status, await erased.clone().text()).toBe(200);
+      expect((await asCarol()).status).toBe(401);
+      passed = true;
+    } finally {
+      const cleaned = await carol.cleanUp();
+      if (passed) expect(cleaned, `${carol.name} was left on the door`).toBe(true);
+    }
+  });
+
+  // T-592 S3-C2: an admin's browser session deleting its own account passes the admin screen-lock, as every other
+  // admin act from the browser does. The owner's session sets a PIN; only the session that sets it is unlocked, so
+  // dave's session is locked. The owner's session removes the PIN again (it is box-wide), so the owner must sign in
+  // with a session here.
+  test.skipIf(d.signIn.how !== "cookie")("POST /account/delete from a locked admin session is refused 423 until the lock is gone", async () => {
+    const PIN = "246810";
+    const owner = d.signIn as { cookie: string; csrf: string };
+    const lock = (path: string, body: Record<string, unknown>) =>
+      safeFetch(`${d.issuer}/api/admin-lock${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: d.issuer, cookie: owner.cookie, "x-csrf-token": owner.csrf },
+        body: JSON.stringify({ ...body, __csrf: owner.csrf }),
+      });
+    // The PIN is box-wide and may be the operator's own: when one is set, this contract neither guesses nor removes it.
+    const status = await safeFetch(`${d.issuer}/api/admin-lock`, { headers: { cookie: owner.cookie } });
+    const statusText = await status.text();
+    expect(status.status, statusText).toBe(200);
+    expect(
+      (JSON.parse(statusText) as { configured?: boolean }).configured,
+      "an admin PIN is already set on this door (an operator's, or one a stopped run of this contract left: remove it in Settings); this contract sets its own",
+    ).toBe(false);
+
+    const dave = await secondAdmin(runId("el").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10), "dave");
+    const deleteAsDave = () =>
+      safeFetch(`${d.issuer}/account/delete`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: d.issuer, cookie: dave.session.cookie, "x-csrf-token": dave.session.csrf },
+        body: JSON.stringify({ confirm: dave.name, __csrf: dave.session.csrf }),
+      });
+    let passed = false;
+    try {
+      const set = await lock("/set", { pin: PIN });
+      expect(set.status, await set.clone().text()).toBe(201);
+      let locked = { status: 0, text: "" };
+      let removed = { status: 0, text: "" };
+      try {
+        const r = await deleteAsDave();
+        locked = { status: r.status, text: await r.text() };
+      } finally {
+        try {
+          const rm = await lock("/remove", { current_pin: PIN });
+          removed = { status: rm.status, text: await rm.text() };
+        } catch (err) {
+          removed = { status: 0, text: String(err) };
+        }
+        if (removed.status !== 200) console.warn(`[erase] removing this contract's PIN: ${removed.status} ${removed.text}`);
+      }
+      expect(locked.status, locked.text).toBe(423);
+      expect((JSON.parse(locked.text) as { error?: unknown }).error).toBe("locked");
+      expect(removed.status, `removing this contract's PIN: ${removed.text}`).toBe(200);
+      const gone = await deleteAsDave();
+      expect(gone.status, await gone.clone().text()).toBe(200);
+      passed = true;
+    } finally {
+      const cleaned = await dave.cleanUp();
+      if (passed) expect(cleaned, `${dave.name} was left on the door`).toBe(true);
     }
   });
 });

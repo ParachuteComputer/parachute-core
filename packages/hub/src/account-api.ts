@@ -54,6 +54,7 @@ import {
   adminAuthErrorResponse,
   extractBearerToken,
 } from "./admin-auth.ts";
+import { lockedResponse, requireUnlocked } from "./admin-lock.ts";
 import { HOST_ADMIN_SCOPE, provisionVault } from "./admin-vaults.ts";
 import { SERVICES_MANIFEST_PATH } from "./config.ts";
 import { CSRF_FIELD_NAME, verifyCsrfToken } from "./csrf.ts";
@@ -1073,6 +1074,11 @@ export async function handleAccountDelete(
       typeof rawObj[CSRF_FIELD_NAME] === "string" ? (rawObj[CSRF_FIELD_NAME] as string) : null;
     if (!verifyCsrfToken(req, headerCsrf ?? bodyCsrf)) {
       return json(403, { error: "csrf_failed", error_description: "missing or invalid CSRF token" });
+    }
+    // An admin's session erasing itself passes the admin screen-lock like every other admin act from the browser
+    // (T-592 S3-C2): a tab left open and locked must not be able to delete the account behind it.
+    if (isHubAdmin(deps.db, session.userId) && !requireUnlocked(deps.db, session.id).ok) {
+      return lockedResponse();
     }
     userId = session.userId;
     isCookie = true;

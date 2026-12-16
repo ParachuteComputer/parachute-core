@@ -949,12 +949,29 @@ export async function validateAccessToken(
   // dead even though its signature + expiry are still valid. Tokens that
   // never had a row (operator tokens, ad-hoc internal mints) bypass this
   // check — they're not part of the OAuth grant lifecycle.
-  if (typeof payload.jti === "string") {
-    const row = findTokenRowByJti(db, payload.jti);
-    if (row?.revokedAt) throw new Error("validateAccessToken: token has been revoked");
+  const row = typeof payload.jti === "string" ? findTokenRowByJti(db, payload.jti) : null;
+  if (row?.revokedAt) throw new Error("validateAccessToken: token has been revoked");
+  // A token with no row (the session-minted host-admin, module and account bearers: short-lived, never written
+  // down; an OAuth access token shares its refresh token's row) can't be revoked by its jti, so erasing its person
+  // left it working until it expired, up to 10 minutes (T-592 S3-C1). When such a token's `sub` is a hub account id
+  // (createUser makes every one with randomUUID) and that account is gone, it is dead. A token with a row is revoked
+  // there when its person goes (erase step 1); a `sub` of another shape names a service or an operator, never a
+  // person, and is left alone. The users table is read here directly: users.ts imports this module.
+  if (
+    !row &&
+    typeof payload.sub === "string" &&
+    HUB_USER_ID_RE.test(payload.sub) &&
+    !db
+      .query<{ one: number }, [string]>("SELECT 1 AS one FROM users WHERE id = ? LIMIT 1")
+      .get(payload.sub)
+  ) {
+    throw new Error("validateAccessToken: the token's account no longer exists");
   }
   return { payload, kid };
 }
+
+/** The shape of a hub account id (`users.id`, `crypto.randomUUID()` in users.ts createUser). */
+const HUB_USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Convenience for the `tokens` row matching a presented refresh token. Hash

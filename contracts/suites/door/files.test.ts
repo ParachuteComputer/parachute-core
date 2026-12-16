@@ -66,6 +66,40 @@ describe("files", () => {
     expect((await reader.get(`/notes/${note.body.id}/attachments`)).body).toHaveLength(1);
   });
 
+  // T-592 S5-1: shipped Parachute Apps attach with a `metadata` object beside the documented keys (their outbox, their
+  // applets' vault, the applet kit on the web). A door that refuses it parks every upload those Apps queued for good.
+  // The same body on the record door, where 0.9 has one; there the record word `fields` names the same object.
+  test("the attach body a shipped Parachute App sends is taken, metadata and all", async () => {
+    const is09 = door().release.startsWith("0.9");
+    for (const base of is09 ? ["/notes", "/records"] : ["/notes"]) {
+      const note = await api.post("/notes", { content: "an app's sketch", path: `${runId("files")}/app${base.slice(1)}` });
+      const pic = await upload(png(), "Owl sketch.png", "image/png");
+      const att = await api.post(`${base}/${note.body.id}/attachments`, {
+        path: pic.body.path,
+        mimeType: "image/png",
+        original_name: "Owl sketch.png",
+        metadata: { name: "Owl sketch.png", width: 640, height: 480 },
+      });
+      expect({ base, status: att.status, error: att.body?.error_type ?? null }).toEqual({ base, status: 201, error: null });
+      const sound = await upload(new Uint8Array(randomBytes(256)), "voice.m4a", "audio/mp4");
+      expect(sound.status, sound.text.slice(0, 200)).toBe(201);
+      const part = await api.post(`${base}/${note.body.id}/attachments`, {
+        path: sound.body.path,
+        mimeType: "audio/mp4",
+        transcribe: false,
+        segment_index: 0,
+        metadata: { name: "voice.m4a", seconds: 12 },
+      });
+      expect({ base, status: part.status, error: part.body?.error_type ?? null }).toEqual({ base, status: 201, error: null });
+      const listed = await reader.get(`/notes/${note.body.id}/attachments`);
+      expect((Array.isArray(listed.body) ? listed.body : listed.body.attachments).map((a: { path: string }) => a.path).sort()).toEqual([pic.body.path, sound.body.path].sort());
+      if (base === "/records") {
+        const viaFields = await api.post(`/records/${note.body.id}/attachments`, { path: pic.body.path, mimeType: "image/png", fields: { name: "Owl sketch.png" } });
+        expect({ status: viaFields.status, error: viaFields.body?.error_type ?? null }).toEqual({ status: 201, error: null });
+      }
+    }
+  });
+
   test("a file that could run in a browser is refused; no credential, no file", async () => {
     const svg = await upload(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"), "x.svg", "image/svg+xml");
     expect(svg.status).toBe(400);

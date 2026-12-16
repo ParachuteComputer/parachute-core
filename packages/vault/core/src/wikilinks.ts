@@ -1,12 +1,11 @@
 import { Database } from "bun:sqlite";
 import type { Note } from "./types.js";
-import * as linkOps from "./links.js";
 import { getNote, findNotesByTitle, findNotesByBasename, extractH1Title } from "./notes.js";
 import { chunkForInClause } from "./sql-in.js";
 import { pathTitle } from "./paths.js";
 import { transaction } from "./txn.js";
 import type { QueryWarning } from "./query-warnings.js";
-import { linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
+import { WIKILINK_RELATIONSHIP, linkTextKey, type LinkVia, type LinkState } from "./link-schema.js";
 
 // ---------------------------------------------------------------------------
 // Parser — extract [[wikilinks]] from markdown content
@@ -433,7 +432,9 @@ export function resolveWikilinkDetailed(db: Database, target: string): WikilinkR
 // The link rows (schema 35, T-655 Phase 2) — one `links` table, a state per row. See link-schema.ts.
 // ---------------------------------------------------------------------------
 
-const WIKILINK_REL = linkOps.WIKILINK_RELATIONSHIP;
+// From link-schema.ts, not links.ts: links.ts imports notes.ts, which imports this module, so a module-load read
+// through links.ts sees it uninitialised whenever notes.ts loads first.
+const WIKILINK_REL = WIKILINK_RELATIONSHIP;
 
 /** One row of the `links` table. Internal: `state`, `scope`, `was_id` and `bound_at` never reach a narrow key (D5). */
 export interface LinkRow {

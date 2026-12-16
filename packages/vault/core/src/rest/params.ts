@@ -282,6 +282,11 @@ export const ATTACH_NOTE_BODY_KEYS: ReadonlySet<string> = new Set([
   "height",
   "duration_ms",
   "if_skills_rev",
+  // Sent by shipped Parachute Apps (their outbox, applet vault deps and the applet kit's web side) with what they know
+  // of the file (`{ name, width, height, seconds }`); core keeps none of it, as before #303, but must not refuse it, or
+  // every attach those Apps queued is parked as refused for good (T-592 S5-1). The records twin's `fields` arrives
+  // here renamed to `metadata`.
+  "metadata",
 ]);
 
 export const RETRY_TRANSCRIPTION_BODY_KEYS: ReadonlySet<string> = new Set([
