@@ -6,12 +6,26 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: what an HTTP-only agent tripped on, fixed (T-797; no schema change) [#PR]
+
+- **A type's field takes only the keys it understands.** `PUT /api/types/:name` with `values`, `target` or `multiple`
+  in a field used to answer 200 and ignore them (so a `strict` list of values checked nothing); now it's a 400 naming
+  the key to use (`enum`, `target_types`, `cardinality`). Fixing such a field no longer asks for an admin key.
+- **`GET /api` speaks only HTTP.** No MCP tool names; it says how to declare fields, create, update, sort, page,
+  name a record or type with a `/` (`%2F`), and read `X-Parachute-Warnings`. A read key isn't told how to upload.
+- **Clearer refusals.** A read key changing a type is told it needs write (not admin); scope refusals say what to
+  do next; `/api/records/Folder/Name` answers 404 with the `%2F` form; a wrong `sort` or `fields[...]` filter warns
+  with the right one; a wrong `if_exists` is a 400 naming the four values.
+- **A restored record gets its types and tags back** (for records deleted from this version on).
+- `parachute auth mint-token` refuses a vault scope with a fourth part (`vault:<v>:write:tags=…`), which made a
+  token every vault refused; tags go in `--permissions '{"scoped_tags": [...]}'`.
+
 ## Unreleased: the HTTP API describes itself (T-797; no schema change) [#PR]
 
 - **`GET /vault/<name>/api` explains the API to whoever holds a key.** Markdown by default, JSON with
   `Accept: application/json` or `?format=json`. It gives the base URL, the auth header, the endpoints the key may
   call (a read key sees no write or admin routes), the key rules (`if_updated_at`, types vs tags, strict fields) and
-  the same vault brief MCP hands out. Without a key it is a plain 401.
+  the vault itself (its types and fields) in REST's words. Without a key it is a plain 401.
 - **REST errors carry `docs`**, the page with the fix, as MCP refusals do. It follows the box's docs setting
   (`PARACHUTE_DOCS_URL`, `docs.base_url`, `off`).
 - **A misspelt parameter is no longer dropped in silence.** On a `GET` (records, types, tags, vault) the request

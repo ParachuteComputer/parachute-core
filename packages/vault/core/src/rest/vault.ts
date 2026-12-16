@@ -80,6 +80,8 @@ export function descriptionNeedsAdmin(
       message: `Changing ${what} requires the '${SCOPE_ADMIN}' scope (or '${SCOPE_ADMIN.replace("vault:", `vault:${vaultName}:`)}').`,
       required_scope: SCOPE_ADMIN,
       granted_scopes: grantedScopes,
+      // T-797 M6: the next step, in a script's terms.
+      hint: "this needs an admin key for this vault; ask the vault's owner for one, or for the change",
     },
     403,
   );

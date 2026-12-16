@@ -1375,6 +1375,23 @@ describe("parachute auth mint-token", () => {
     }
   });
 
+  test("a vault scope with a fourth part is refused, pointing at --permissions (T-797 L4: it minted an unusable aud)", async () => {
+    const tmp = makeTmp();
+    try {
+      const deps: AuthDeps = { dbPath: tmp.dbPath, configDir: tmp.dir, isInteractive: () => false };
+      await captureOutput(() => auth(["set-password", "--password", "pw"], deps));
+      const { code, stdout, stderr } = await captureOutput(() =>
+        auth(["mint-token", "--scope", "vault:work:write:tags=client,session"], deps),
+      );
+      expect(code).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("vault:<name>:<verb>");
+      expect(stderr).toContain("scoped_tags");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
   test("no operator.token on disk is an actionable error", async () => {
     const tmp = makeTmp();
     try {

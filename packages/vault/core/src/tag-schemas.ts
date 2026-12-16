@@ -19,6 +19,7 @@ import { Database } from "bun:sqlite";
 import { mapFieldType, validateFieldName } from "./indexed-fields.js";
 import { loadTagHierarchy, findParentCycle } from "./tag-hierarchy.js";
 import { timestampToMs } from "./cursor.js";
+import { closestParam, editDistance } from "./mcp-short.js";
 import { isParent, kindError, type TagKind } from "./tag-kind.js";
 import {
   BuiltinTypeLockedError,
@@ -395,6 +396,130 @@ export function validateFieldDefault(field: string, spec: TagFieldSchema): TagFi
 export const VALID_FIELD_TYPES = ["string", "number", "integer", "boolean", "array", "object", "reference", "date", "json"] as const;
 
 export const MAX_STRUCTURED_FIELD_DEPTH = 3;
+
+/**
+ * Every key a field declaration may carry: {@link TagFieldSchema}'s, plus the built-ins' own (`since`, `ask`, `gate`;
+ * builtin-types.ts `StructuredFieldSpec`). A key outside this set was stored and then ignored (T-797 H1: `values`
+ * beside `strict: true` enforced nothing), so a write that brings one is refused by {@link findUnknownFieldSpecKey}.
+ */
+export const FIELD_SPEC_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "description",
+  "enum",
+  "indexed",
+  "strict",
+  "required",
+  "cardinality",
+  "many",
+  "fields",
+  "open",
+  "key",
+  "unique",
+  "default",
+  "target_types",
+  "target_tags",
+  "since",
+  "ask",
+  "gate",
+]);
+
+/** Words people and models reach for in a field declaration, and the key that means it. */
+export const FIELD_SPEC_KEY_ALIASES: Readonly<Record<string, string>> = {
+  values: "enum",
+  options: "enum",
+  choices: "enum",
+  allowed: "enum",
+  allowed_values: "enum",
+  target: "target_types",
+  targets: "target_types",
+  target_type: "target_types",
+  references: "target_types",
+  multiple: "cardinality",
+  multi: "cardinality",
+  list: "cardinality",
+  is_array: "cardinality",
+  index: "indexed",
+  default_value: "default",
+  defaultValue: "default",
+  desc: "description",
+  kind: "type",
+};
+
+export interface UnknownFieldSpecKey {
+  /** The field's name, dotted for a nested one (`address.city`). */
+  field: string;
+  key: string;
+  did_you_mean?: string;
+}
+
+/**
+ * The first key in `incoming`'s field declarations that no field takes (see {@link FIELD_SPEC_KEYS}), or null. A key
+ * already stored on the same field with the same value passes, so a schema saved before this check can be sent back
+ * as it was (a read-modify-write of the whole map); `_`-prefixed keys pass, as on every REST body. Nested `fields` are
+ * walked.
+ */
+export function findUnknownFieldSpecKey(
+  incoming: Record<string, unknown>,
+  existing?: Record<string, unknown> | null,
+  prefix = "",
+): UnknownFieldSpecKey | null {
+  for (const [name, raw] of Object.entries(incoming)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const spec = raw as Record<string, unknown>;
+    const prevRaw = existing?.[name];
+    const prev = prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw) ? (prevRaw as Record<string, unknown>) : null;
+    for (const key of Object.keys(spec)) {
+      if (FIELD_SPEC_KEYS.has(key) || key.startsWith("_")) continue;
+      if (prev && Object.hasOwn(prev, key) && stableJson(prev[key]) === stableJson(spec[key])) continue;
+      const near = closestParam(key, FIELD_SPEC_KEYS, FIELD_SPEC_KEY_ALIASES);
+      const aliased = FIELD_SPEC_KEY_ALIASES[key] === near;
+      return {
+        field: `${prefix}${name}`,
+        key,
+        // As REST's own suggestions (params.ts suggest): an alias always stands; a near name only when it is nearer
+        // than the key is long.
+        ...(near && (aliased || editDistance(key, near) < key.length) ? { did_you_mean: near } : {}),
+      };
+    }
+    const nested = spec.fields;
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const prevNested = prev?.fields && typeof prev.fields === "object" && !Array.isArray(prev.fields) ? (prev.fields as Record<string, unknown>) : null;
+      const found = findUnknownFieldSpecKey(nested as Record<string, unknown>, prevNested, `${prefix}${name}.`);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** JSON with object keys sorted, so a value sent back with its keys in another order still matches. */
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/** The keys a caller may write, as the brief and refusals list them (the built-ins' own `since`, `ask`, `gate` aside). */
+export const WRITABLE_FIELD_SPEC_KEYS: readonly string[] = [...FIELD_SPEC_KEYS].filter((k) => k !== "since" && k !== "ask" && k !== "gate");
+
+/** The words of an unknown field-spec key's refusal, the same on REST and MCP. */
+export function unknownFieldSpecKeyMessage(u: UnknownFieldSpecKey): { message: string; hint: string } {
+  const accepted = WRITABLE_FIELD_SPEC_KEYS.join(", ");
+  const fix = u.did_you_mean ? ` Did you mean \`${u.did_you_mean}\`?` : "";
+  const example =
+    u.did_you_mean === "enum"
+      ? ' e.g. {"type": "string", "enum": ["a", "b"]}'
+      : u.did_you_mean === "target_types"
+        ? ' e.g. {"type": "reference", "target_types": ["client"]}'
+        : u.did_you_mean === "cardinality"
+          ? ' e.g. {"type": "reference", "cardinality": "many"}'
+          : "";
+  return {
+    message: `A field declaration has no key \`${u.key}\` (field "${u.field}").${fix} A field takes: ${accepted}. Nothing was changed.`,
+    hint: u.did_you_mean ? `use ${u.did_you_mean}${example}` : `a field takes: ${accepted}`,
+  };
+}
 
 function validateStructuredSpecDepthAndTypes(
   fieldPath: string,

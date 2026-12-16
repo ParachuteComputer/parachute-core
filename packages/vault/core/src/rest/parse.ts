@@ -718,6 +718,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
   const offsetParsed = parseNonNegativeIntParam(url, "offset");
   if (offsetParsed.error) return { hasSearch, hasNear, hasCursor, error: offsetParsed.error };
   const pageLimit = clampListLimit(limitParsed.value);
+  const sortParsed = parseSortParam(url);
 
   const hasVisibilityFilter = tagScope.raw !== null || Boolean(tagScope.skillsPin);
   const pathVal = parseQuery(url, "path") ?? undefined;
@@ -775,7 +776,7 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     // ignored. The MCP `date_from` / `date_to` shorthand is a separate,
     // supported convenience and is unaffected.
     ...(bracket.dateFilter ? { dateFilter: bracket.dateFilter } : {}),
-    sort: (parseQuery(url, "sort") as "asc" | "desc") ?? undefined,
+    sort: sortParsed.sort,
     orderBy: parseQuery(url, "order_by") ?? undefined,
     limit: pageLimit.limit,
     offset: offsetParsed.value,
@@ -787,7 +788,57 @@ export function parseNotesQueryOpts(url: URL, tagScope: TagScopeCtx = NO_TAG_SCO
     hasSearch,
     hasNear,
     hasCursor,
-    limitWarnings: pageLimit.warnings,
+    limitWarnings: [...(pageLimit.warnings ?? []), ...(sortParsed.warning ? [sortParsed.warning] : [])],
+  };
+}
+
+/**
+ * `?sort=`: `asc` (oldest first, the default) or `desc` (newest first), in any case. Anything else used to sort
+ * oldest-first in silence (T-797 M1: `sort=newest` gave the oldest); now it still sorts by the default and says so in
+ * a `invalid_value` warning naming the two values and the nearer one.
+ */
+export function parseSortParam(url: URL): { sort: "asc" | "desc" | undefined; warning?: QueryWarning } {
+  const raw = parseQuery(url, "sort");
+  if (raw === null || raw === "") return { sort: undefined };
+  const v = raw.trim().toLowerCase();
+  if (v === "asc" || v === "desc") return { sort: v };
+  // Whole words: `newest_first` is newest; `newest_last`, `least_recent` and `newest_reverse` are oldest; `-updated_at`
+  // is descending; `desc_last_modified` is descending (a `last` that isn't the final word is a field's); `updated_at`
+  // is neither (a field: the message points at order_by). `nulls_first` / `nulls_last` order nulls, not time: they are
+  // taken out before the words are read. A leading `-` belongs to the word it is on (`-nulls_last` reverses nulls).
+  const lead = v.startsWith("-");
+  const body = lead ? v.slice(1) : v;
+  const NULLS = /(?:^|[^a-z])nulls[^a-z]*(?:first|last)(?![a-z])/g;
+  const words = body.replace(NULLS, " ").split(/[^a-z]+/).filter(Boolean);
+  const leadIsNulls = lead && /^nulls[^a-z]*(?:first|last)(?![a-z])/.test(body);
+  const DIRECTION: Record<string, "asc" | "desc"> = {
+    newest: "desc", new: "desc", newer: "desc", latest: "desc", recent: "desc", desc: "desc", descending: "desc", down: "desc",
+    oldest: "asc", old: "asc", older: "asc", earliest: "asc", asc: "asc", ascending: "asc", chronological: "asc", up: "asc",
+  };
+  const flip = (d: "asc" | "desc") => (d === "asc" ? "desc" : "asc");
+  const at = words.findIndex((w) => Object.hasOwn(DIRECTION, w));
+  const reversed = (lead && !leadIsNulls) || words.includes("reverse") || words.includes("reversed");
+  let near: "asc" | "desc" | undefined;
+  if (at >= 0) {
+    near = DIRECTION[words[at]!]!;
+    if (words[at - 1] === "least") near = flip(near);
+    if (at < words.length - 1 && words[words.length - 1] === "last") near = flip(near);
+    if (reversed) near = flip(near);
+  } else if (reversed || (words.length === 1 && words[0] === "last")) near = "desc";
+  else if (words.length === 1 && words[0] === "first") near = "asc";
+  return {
+    sort: undefined,
+    warning: {
+      code: "invalid_value",
+      param: "sort",
+      got: raw,
+      valid: ["asc", "desc"],
+      ...(near ? { did_you_mean: near } : {}),
+      message:
+        `\`sort=${raw}\` was ignored: sort takes \`asc\` (oldest first, the default) or \`desc\` (newest first).` +
+        (near ? ` Did you mean \`sort=${near}\`?` : "") +
+        " To order by a field, pass order_by=<field>.",
+    },
   };
 }
 

@@ -390,7 +390,7 @@ test("legacy deleted IDs resolve exact history and restore without exposing scop
   expect((await call("not-a-tombstone", "/versions")).status).toBe(404);
   expect((await call("not-a-tombstone", "/restore", "POST", { version_ix: 0 })).status).toBe(404);
 });
-test("P20 REST recreates untagged at the tombstone path and guards conflicts", async () => {
+test("P20 REST recreates at the tombstone path with the tags its delete kept (T-797 M3) and guards conflicts", async () => {
   const n = await fixture();
   await store.deleteNote(n.id);
   for (const [sub, method, body] of [
@@ -413,7 +413,7 @@ test("P20 REST recreates untagged at the tombstone path and guards conflicts", a
     id: n.id,
     path: "p",
     content: "zero",
-    tags: [],
+    tags: ["journal"],
     recreated: true,
     restored_from: 0,
   });

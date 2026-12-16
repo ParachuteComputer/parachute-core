@@ -654,6 +654,17 @@ migrate, conformance and `PATCH /api/vault`, an unknown JSON body key is refused
 "unknown_parameter"`, `field`, `message` with "Did you mean ...?", `hint`, `docs`. Keys starting with `_` pass on both.
 The accepted sets are in `core/src/rest/params.ts`.
 
+**What a cold HTTP caller tripped on (T-797).** A field declaration in `PUT /api/types/{name}` takes `type`,
+`description`, `enum`, `indexed`, `strict`, `required`, `cardinality` (or `many`), `fields`, `open`, `key`, `unique`,
+`default`, `target_types` (or `target_tags`); another key is refused `400 unknown_parameter` with `field:
+"fields.<f>.<key>"` and `did_you_mean` (`values` → `enum`, `target` → `target_types`, `multiple` → `cardinality`),
+unless the field already holds that key with that value. A read key asking for a type change on `/api/types` is told
+`required_scope: "vault:write"`. An `insufficient_scope` 403 carries a `hint`. A path under `/api/records/` or
+`/api/types/` that matches no route because a name holds a `/` answers `404` with `did_you_mean`, the `%2F` form.
+`sort` takes `asc` or `desc` (any case); another value sorts by the default with an `invalid_value` warning. `if_exists`
+takes `error`, `ignore`, `update`, `replace`; another value is `400 invalid_request` (`valid`, `did_you_mean`).
+`fields[x]=` on a record list warns with `did_you_mean: "meta[x][eq]"`.
+
 ### MCP refusals: one shape (T-476)
 
 Every refusal of a `tools/call`, on the vault door (`/vault/<name>/mcp`) and the account door (`/account/mcp`, `/mcp`),
@@ -1009,10 +1020,13 @@ Current effective per-vault config values. Shape mirrors the schema.
 
 #### `GET /vault/{name}/api` — `vault:<name>:read` (T-797)
 The API describing itself to whoever holds a key: base URL, MCP URL, the auth header, the endpoints this key may
-call (a read key sees no write or admin routes, a write key no admin routes), the key rules, each error type's fix
-page, and the vault brief MCP hands out on connect. `text/markdown` by default; JSON (`vault`, `base_url`, `auth`,
-`endpoints`, `rules`, `errors`, `projection`, `brief`) with `Accept: application/json` or `?format=json`. No key:
-`401`, nothing else.
+call (a read key sees no write or admin routes, a write key no admin routes), the key rules, the write and query
+shapes (a field declaration's keys, create with `if_exists`, update with `{add, remove}`, `sort`, cursor paging, `%2F`
+for a name with a `/`, how to read `X-Parachute-Warnings`), each error type's fix page, and the vault (its types and
+their fields) in REST's words; no MCP tool is named. `text/markdown` by default; JSON (`vault`, `base_url`, `auth`,
+`endpoints`, `rules`, `shapes`, `errors`, `projection` with REST `query_hints`, `brief`) with
+`Accept: application/json` or `?format=json`. A read key gets no write shapes and no upload route. No key: `401`,
+nothing else.
 
 ### Records (`/api/records`, `/api/types`) — from 0.9.1
 
@@ -1924,13 +1938,16 @@ across its captured rows and NULL on pre-v30 rows.
 
 Restore does not restore `path` on a live note: it restores content, metadata
 and extension without undoing a later move. Restore of a DELETED note
-re-creates it at the same id, at the tombstone's path, untagged, with
+re-creates it at the same id, at the tombstone's path, with the types and plain tags its delete kept (T-797; a
+record deleted before has none kept and gets a `restored_without_types` warning; a type deleted since, a type whose
+strict rules today (its own or a parent's) the old fields break, and a skill the key may not write are left off and
+named in a `types_left_off` warning, while its other types come back), with
 `created_at` restored from the captured original creation timestamp, and `updated_at` the
 restore's own time (T-476; it was the old `created_at`, so a reader asking what changed since never saw the note come
 back). Pre-v30 rows with a NULL timestamp fall back to the tombstone timestamp. A path collision is 409 `path_conflict`.
 Restore checks today's strict schemas using the current note's tags before
-writing; a rejected restore is 422 `schema_validation` and changes neither
-note nor history. The existing `vault:migrate` bypass applies and is logged.
+writing; on a live note a rejected restore is 422 `schema_validation` and changes neither
+note nor history (a deleted note is not refused for its types: those that fail are left off, above). The existing `vault:migrate` bypass applies and is logged.
 
 A `version_ix` is a stable bookmark **only within a lineage** (an erase
 restarts it at 0). Deleted-note history is readable only by an unscoped REST

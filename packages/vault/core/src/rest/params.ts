@@ -411,6 +411,20 @@ function suggest(key: string, accepted: ReadonlySet<string>, aliases?: Readonly<
 // Checkers
 // ---------------------------------------------------------------------------
 
+/** Bracket filters people write for `meta[field][op]` (T-797 M4: a 0.9 record has `fields`, so `fields[status]=`). */
+const META_BRACKET_ALIAS_RE = /^(?:fields?|metadata|filters?|where)\[([^\]]+)\](.*)$/;
+
+/**
+ * On a route that filters by fields (it takes `metadata`), `fields[status]=active` or `fields[n][gte]=3` is the
+ * bracket filter `meta[status][eq]` / `meta[n][gte]`: the suggestion keeps the field and the operator (`eq` when none).
+ */
+function metaBracketSuggestion(param: string, accepted: ReadonlySet<string>): string | undefined {
+  if (!accepted.has("metadata")) return undefined;
+  const m = META_BRACKET_ALIAS_RE.exec(param);
+  if (!m) return undefined;
+  return `meta[${m[1]}]${m[2] && /^\[[^\]]+\]/.test(m[2]) ? m[2] : "[eq]"}`;
+}
+
 /**
  * Collect warnings for any query parameter names not in `accepted` (or `patterns`).
  * Always allows `key` (box auth query param) and `_`-prefixed params.
@@ -445,7 +459,7 @@ export function collectUnknownQueryParamWarnings(
       suppressed++;
       continue;
     }
-    const suggestion = suggest(param, accepted, opts?.aliases);
+    const suggestion = metaBracketSuggestion(param, accepted) ?? suggest(param, accepted, opts?.aliases);
     warnings.push({
       code: "unknown_parameter",
       param,

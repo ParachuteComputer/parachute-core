@@ -1275,6 +1275,19 @@ async function runMintToken(args: readonly string[], deps: AuthDeps): Promise<nu
     return 1;
   }
 
+  // T-797 L4: a vault scope has three parts (`vault:<name>:<verb>`). A longer one (`vault:work:write:tags=a,b`) used to
+  // mint, with `aud: "vault"`, a token every vault refuses; a tag scope goes in --permissions.
+  const malformedVault = scopes.filter((s) => s.startsWith("vault:") && s.split(":").length > 3);
+  if (malformedVault.length > 0) {
+    console.error(
+      `parachute auth mint-token: ${malformedVault.join(", ")} is not a scope: a vault scope is vault:<name>:<verb> (read, write, admin, export)`,
+    );
+    console.error(
+      `to hold the key to some tags, pass them as permissions: --scope "vault:<name>:read vault:<name>:write" --permissions '{"scoped_tags":["tag-a","tag-b"]}'`,
+    );
+    return 1;
+  }
+
   // Privilege-diffusion guard: mint paths cannot themselves mint tokens
   // carrying non-requestable scopes (parachute:host:admin, the host:*
   // narrow scopes, vault:<name>:admin). Holder of `parachute:host:auth`

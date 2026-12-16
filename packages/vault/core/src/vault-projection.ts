@@ -318,7 +318,9 @@ function sqliteToUserType(t: string): string {
  * inside the connect-time brief's token budget — see
  * `projectionToMarkdown`'s doc comment.
  */
-export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; readEnabled?: boolean; ticketTool?: string; addEnabled?: boolean }): string {
+export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; readEnabled?: boolean; ticketTool?: string; addEnabled?: boolean; writes?: boolean }): string {
+  // T-797 H2: a connection that can't write is never told how to store a file.
+  const writes = opts.writes !== false;
   const sentences: string[] = [
     "`include_attachments: true` on `query-notes` lists a note's attachments.",
   ];
@@ -329,7 +331,7 @@ export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; rea
         : "`request-attachment-upload` / `request-attachment-download` give a one-use URL to PUT or GET the bytes, for a client that can reach this host.",
     );
   }
-  if (opts.addEnabled) {
+  if (opts.addEnabled && writes) {
     // T-476: the one way that needs no network beyond the MCP call itself. claude.ai's code sandbox can't reach a
     // vault's host (its egress proxy refuses it), so there a ticket URL always fails and this is the way.
     sentences.push(
@@ -341,7 +343,7 @@ export function attachmentsInstructionBlock(opts: { ticketsEnabled: boolean; rea
       "`read-attachment` reads one into the chat.",
     );
   }
-  if (!opts.ticketsEnabled) {
+  if (!opts.ticketsEnabled && writes) {
     sentences.push("Over REST: `POST {base}/storage/upload` (multipart `file`), then `POST {base}/notes/{id}/attachments` `{path, mimeType}`.");
   }
   return sentences.join(" ");
@@ -875,7 +877,7 @@ function renderBrief(args: BriefArgs, fit: number): string {
   lines.push("");
   lines.push("## Attachments");
   lines.push("");
-  lines.push(w(attachmentsInstructionBlock(args.attachments ?? { ticketsEnabled: false })));
+  lines.push(w(attachmentsInstructionBlock({ ...(args.attachments ?? { ticketsEnabled: false }), writes })));
 
   // T-476: a live page (a Claude artifact) calls this connector on every view, without the model. These are the
   // words a page needs to be right the first time: the reply's shape and the concurrency token as a record carries it.

@@ -178,7 +178,7 @@ export function conflictResponse(e: any): Response | null {
         path: e.note_path ?? null,
         note_id: e.note_id,
         message: e.message,
-        hint: "re-read the note (GET) and re-apply your change against its current `updated_at`, or pass `force: true` to overwrite",
+        hint: "re-read the note (GET) and re-apply your change against its current `updatedAt` (send it as `if_updated_at`), or pass `force: true` to overwrite",
         // Legacy fields — kept for the lens VaultConflictError shim and
         // any other pre-launch callers. Safe to drop post-launch.
         error: "conflict",
@@ -412,4 +412,65 @@ export function resolveForErase(
     }
     throw e;
   }
+}
+
+/**
+ * The sub-routes after a record (`/records/<id>/versions/3`) and after a type (`/types/<name>/effective`), by their
+ * whole shape and by the method each serves: a folder that happens to be called `imports` is part of a path, and a
+ * hint never points a GET at a POST-only route.
+ */
+const SUB_ROUTES: Record<"record" | "type", Record<string, RegExp>> = {
+  record: {
+    GET: /^(?:versions(?:\/\d+)?|imports\/\d+|attachments)$/,
+    POST: /^(?:restore|attachments|retry-transcription)$/,
+    DELETE: /^(?:versions|attachments\/[^/]+)$/,
+    PUT: /^attachments\/[^/]+\/transcript$/,
+  },
+  type: {
+    GET: /^effective$/,
+    POST: /^(?:conformance|rename|migrate|promote)$/,
+  },
+};
+const subRouteServes = (space: "record" | "type", method: string | null, tail: string): boolean =>
+  Object.entries(SUB_ROUTES[space]).some(([m, re]) => (method === null || m === method) && re.test(tail));
+
+/**
+ * The 404 for a path under `/records/`, `/notes/`, `/types/` or `/tags/` that matched no route because the name in it
+ * holds a `/` (T-797 H3): `GET /api/records/Clients/Alex-Rivera`, `GET /api/types/parachute/theme/effective`. The name
+ * goes in one path segment with `/` sent as `%2F` (a sub-route after it stays as it is), or in the query. Built from
+ * the request alone: it says nothing about whether such a record or type exists. `null`: no slashed name here (a
+ * one-segment id and a sub-route), so a plain 404.
+ */
+export function slashedNameNotFound(
+  what: "record" | "type" | "tag",
+  rest: string,
+  queryParam: "path" | "name" | "tag",
+  method: string,
+): Record<string, unknown> | null {
+  let raw = rest;
+  try {
+    raw = decodeURIComponent(rest);
+  } catch {
+    // left as sent
+  }
+  const space = what === "record" ? "record" : "type";
+  const m = method === "HEAD" ? "GET" : method;
+  const parts = raw.split("/").filter((p) => p !== "");
+  // `/records/<id>/restore/` (a trailing slash, any method) is a one-segment id and its sub-route, not a slashed name.
+  if (parts.length < 2 || subRouteServes(space, null, parts.slice(1).join("/"))) return null;
+  // `Clients/Alex/versions/3`: the name is what comes before the first tail, past its first two segments, that is a
+  // whole sub-route this method serves.
+  const at = parts.findIndex((_, i) => i >= 2 && subRouteServes(space, m, parts.slice(i).join("/")));
+  const nameParts = at >= 0 ? parts.slice(0, at) : parts;
+  const tail = at >= 0 ? `/${parts.slice(at).map(encodeURIComponent).join("/")}` : "";
+  const name = nameParts.join("/");
+  const encoded = nameParts.map(encodeURIComponent).join("%2F");
+  const base = what === "record" ? "records" : what === "type" ? "types" : "tags";
+  return {
+    error: "Not found",
+    error_type: "not_found",
+    message: `No route matches /${base}/${rest}. If "${name}" is a ${what === "record" ? "record's path" : `${what} name`}, send it as one path segment with each \`/\` as %2F${tail ? "" : ", or in the query"}.`,
+    hint: tail ? `use /api/${base}/${encoded}${tail}` : `use /api/${base}/${encoded}, or /api/${base}?${queryParam}=${encodeURIComponent(name)}`,
+    did_you_mean: `/api/${base}/${encoded}${tail}`,
+  };
 }

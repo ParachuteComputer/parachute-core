@@ -1598,3 +1598,44 @@ export function restoreSavedLinks(db: Database, sourceId: string, saved: SavedLi
 }
 
 const LINK_VIA_SET = new Set<string>(["body", "field", "direct"]);
+
+/**
+ * T-797 M3: what a deleted record was, besides its links: its types and plain tags, so a restore gives them back.
+ * Versions don't record them (no column, and none is added: no schema change), so the delete version's `links` list
+ * carries them as one more entry. Its `via` is no link's and it has no `written`, so every link reader passes over it
+ * ({@link restoreSavedLinks}'s guard, here and in engines from before).
+ */
+export interface SavedMembership {
+  via: "membership";
+  types: string[];
+  tags: string[];
+}
+
+/** The types and plain tags `noteId` carries now, as the entry its delete version keeps. */
+export function snapshotMembership(db: Database, noteId: string): SavedMembership {
+  const types = (db.prepare("SELECT type_name FROM record_types WHERE note_id = ? ORDER BY type_name").all(noteId) as { type_name: string }[]).map((r) => r.type_name);
+  const tags = (db.prepare("SELECT tag_name FROM note_tags WHERE note_id = ? ORDER BY tag_name").all(noteId) as { tag_name: string }[]).map((r) => r.tag_name);
+  return { via: "membership", types, tags };
+}
+
+/**
+ * The types and plain tags a deleted record's delete version kept (the latest delete, or the one at `versionIx`), or
+ * null when it kept none: deleted before they were kept, or with no history captured.
+ */
+export function deletedMembership(db: Database, noteId: string, versionIx?: number): { types: string[]; tags: string[] } | null {
+  const row = (versionIx === undefined
+    ? db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND op = 'delete' ORDER BY version_ix DESC LIMIT 1").get(noteId)
+    : db.prepare("SELECT links FROM note_versions WHERE note_id = ? AND version_ix = ?").get(noteId, versionIx)) as { links: string | null } | null;
+  if (!row?.links) return null;
+  let saved: unknown;
+  try {
+    saved = JSON.parse(row.links);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(saved)) return null;
+  const m = saved.find((s) => s && typeof s === "object" && (s as { via?: unknown }).via === "membership") as Partial<SavedMembership> | undefined;
+  if (!m) return null;
+  const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : []);
+  return { types: names(m.types), tags: names(m.tags) };
+}

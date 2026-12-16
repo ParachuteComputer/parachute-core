@@ -1458,18 +1458,34 @@ export async function route(
     !hasScopeForVault(auth.scopes, vaultName, "admin") && hasScopeForVault(auth.scopes, vaultName, "write");
   const requiredVerb = isReadOnlyPost ? "read" : typeWriteOnly ? "write" : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact) ? "admin" : isDeletedList ? "write" : verbForMethod(req.method);
   if (!hasScopeForVault(auth.scopes, vaultName, requiredVerb)) {
+    // T-797 H4: a key without write asking to change a type on the record door is a write short, not an admin short:
+    // an owner's write key may define a type and add fields there (typeWriteOnly above). `/api/tags/*` stays admin.
+    // Only for the owner's unscoped key: a member's or a tag-scoped write key may change no type (type-write.ts).
+    const typeWriteShort = !!recordsDoor && isTagSchemaMutation && !hasScopeForVault(auth.scopes, vaultName, "write") &&
+      auth.member !== true && !(auth.scoped_tags && auth.scoped_tags.length > 0);
     const requiredApiScope = isReadOnlyPost
       ? SCOPE_READ
-      : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
-        ? SCOPE_ADMIN
-        : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
+      : typeWriteShort
+        ? SCOPE_WRITE
+        : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
+          ? SCOPE_ADMIN
+          : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
+    const vaultScoped = requiredApiScope.replace("vault:", `vault:${vaultName}:`);
+    // M6: what to do next, in a script's terms (no "reconnect your AI app": this caller holds a key).
+    // Fixed words (the scope is in `message` and `required_scope`), so every door and vault answers alike.
+    const hint = requiredApiScope === SCOPE_ADMIN
+      ? "this needs an admin key for this vault; ask the vault's owner for one, or for the change"
+      : typeWriteShort
+        ? "this needs a write key for this vault: it may define a type and add fields; changing an existing field's rules needs admin"
+        : `this needs a key with ${requiredApiScope.replace("vault:", "")} on this vault; ask the vault's owner for one`;
     return json(
       {
         error: "Forbidden",
         error_type: "insufficient_scope",
-        message: `This endpoint requires the '${requiredApiScope}' scope (or '${requiredApiScope.replace("vault:", `vault:${vaultName}:`)}').`,
+        message: `This endpoint requires the '${requiredApiScope}' scope (or '${vaultScoped}').`,
         required_scope: requiredApiScope,
         granted_scopes: auth.scopes,
+        hint,
       },
       403,
     );

@@ -280,15 +280,28 @@ function findValuesOutsideEnum(db: Database, tag: string, field: string, allowed
 function fixedFieldProps(spec: Record<string, unknown>): Record<string, unknown> {
   // Both names of a reference's targets are evolvable (checked below as a lossy retype); T-678: `target_types`, the
   // documented one, used to land in `other` and made every such change admin-only.
-  const { type: _t, description: _d, enum: _e, target_tags: _tt, target_types: _ty, strict, required, indexed, default: dflt, cardinality, ...other } = spec;
+  // T-797 H1: only keys a field takes count. One it doesn't (`values`, stored before such keys were refused) bound
+  // nothing, so dropping it binds nothing either: it used to land in `other` and made fixing `values` → `enum` admin's.
+  // `many` is `cardinality: "many"` by another name (tag-schemas.ts).
+  const { strict, required, indexed, default: dflt, cardinality, many, fields, open, key, unique } = spec;
   return {
-    ...other,
     strict: strict === true,
     required: required === true,
     indexed: indexed === true,
     ...(dflt !== undefined ? { default: dflt } : {}),
-    cardinality: cardinality ?? "one",
+    cardinality: cardinality ?? (many === true ? "many" : "one"),
+    ...(fields !== undefined ? { fields } : {}),
+    ...(open !== undefined ? { open } : {}),
+    ...(key !== undefined ? { key } : {}),
+    ...(unique !== undefined ? { unique } : {}),
   };
+}
+
+/** The fixed props that differ between two specs, named as a caller writes them. */
+function changedFixedProps(prev: Record<string, unknown>, next: Record<string, unknown>): string[] {
+  const a = fixedFieldProps(prev);
+  const b = fixedFieldProps(next);
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => stable(a[k]) !== stable(b[k]));
 }
 
 /** A name the app or the vault keeps for itself (app-links.ts `reservedType`, plus `guide`): write changes none. */
@@ -442,10 +455,11 @@ export function writeTypeProblem(db: Database, name: string, change: TypeChange,
     if (next.type !== undefined && (typeof next.type !== "string" || !(VALID_FIELD_TYPES as readonly string[]).includes(next.type))) {
       return malformed(`Field "${field}" has invalid type ${JSON.stringify(next.type)}. Valid types: ${VALID_FIELD_TYPES.join(", ")}.`);
     }
-    if (stable(fixedFieldProps(prev)) !== stable(fixedFieldProps(next))) {
+    const changed = changedFixedProps(prev, next);
+    if (changed.length > 0) {
       return needs(
         `Changing the field "${field}" of "${name}"`,
-        `${alone} Changing strict, required, indexed, default, or cardinality on an existing field requires admin.`,
+        `${alone} Changing ${changed.join(", ")} on an existing field requires admin (strict, required, indexed, default, cardinality, fields, open, key and unique bind its records).`,
       );
     }
     const effectiveType = (next.type ?? prev.type) as SchemaField["type"];
