@@ -141,6 +141,7 @@ import {
 import { appendWarningsHeader, json, jsonWithWarnings, parseJsonBody, parseOptionalJsonBody } from "./json.js";
 import {
   ATTACH_NOTE_BODY_KEYS,
+  ATTACH_NOTE_BODY_KEYS_SHOWN,
   ATTACHMENTS_QUERY_PARAMS,
   BODY_ALIASES_ATTACH,
   BODY_ALIASES_CREATE_NOTE,
@@ -2235,6 +2236,7 @@ async function handleNotesInner(
       const unknownAttachKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, ATTACH_NOTE_BODY_KEYS, {
         route: "POST /api/notes/:id/attachments",
         aliases: BODY_ALIASES_ATTACH,
+        displayAccepted: ATTACH_NOTE_BODY_KEYS_SHOWN,
       });
       if (unknownAttachKey) return unknownAttachKey;
       const body = parsedBody.body as {
