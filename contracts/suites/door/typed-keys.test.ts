@@ -354,6 +354,27 @@ describe("who reaches the vault, and ending it", () => {
     expect(frames.length).toBe(before);
     const spent = await safeFetch(url, { method: ticket.method ?? "PUT", headers: { "content-type": "image/png" }, body: bytes });
     expect(spent.status).toBe(404);
+
+    // Ending a grant directly at the vault (DELETE /api/grants/:id, without hub jti revocation) closes its live socket too.
+    const key2 = await typedKey([w.R]);
+    const frames2: any[] = [];
+    let closed2 = false;
+    const ws2 = new WebSocket(`${vaultUrl().replace(/^http/, "ws")}/api/subscribe?tag=${enc(w.R)}`);
+    try {
+      const shut2 = new Promise<void>((resolve) => ws2.addEventListener("close", () => { closed2 = true; resolve(); }));
+      await new Promise<void>((resolve, reject) => { ws2.addEventListener("open", () => resolve()); ws2.addEventListener("error", () => reject(new Error("socket error"))); });
+      ws2.addEventListener("message", (e) => { try { frames2.push(JSON.parse(String(e.data))); } catch { frames2.push(e.data); } });
+      ws2.send(JSON.stringify({ type: "auth", token: key2.token }));
+      for (let i = 0; i < 50 && !frames2.length; i++) await Bun.sleep(100);
+      expect(frames2.length, "the second socket answered its subscription").toBeGreaterThan(0);
+      expect(closed2).toBe(false);
+      expect((await rest("admin").del(`/grants/${enc(key2.name)}`)).status).toBe(200);
+      await Promise.race([shut2, Bun.sleep(2500)]);
+      expect(closed2, "the socket closed when its grant ended directly at the vault").toBe(true);
+    } finally {
+      ws2.close();
+      await end(key2.name).catch(() => {});
+    }
   });
 
   // A door with no consent screen (the personal door's owner signs in with a key: `oauth-approval` in deliberate.json)
