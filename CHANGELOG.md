@@ -197,7 +197,7 @@ a skill or set a missing vault description, and a tag-scoped key again reaches w
   `start`/`stop`/`restart <module>` find the hub the same way. An operator token minted with `server.port` set now
   names that port as its issuer (it named 1939, which the hub refused). One minted earlier on a loopback address (such
   as 1939, before `server.port` or `PORT` moved the hub) is this hub's own, so its next use re-issues it for the
-  hub's address now, with the same scope [#PR]. One naming any other address fails, and says that
+  hub's address now, with the same scope [#310]. One naming any other address fails, and says that
   `parachute auth rotate-operator` makes a new one.
 - **`parachute backup status` says `degraded` and exits 1 while a vault's `vault.db` is missing**, with a `WARNING`
   line per vault and the `parachute restore` that brings it back. `doctor` gives that restore as the fix.
