@@ -158,7 +158,11 @@ test("P7/P10 deleted history is readable unscoped and indistinguishable from mis
   });
   expect(await call(n.id, "/versions", "GET", undefined, true)).toEqual({
     status: 404,
-    body: { error: "Not found", error_type: "not_found" },
+    body: {
+      error: "Not found",
+      error_type: "not_found",
+      docs: expect.stringMatching(/\/docs\/v\/\d+\.\d+\/fix\/not-found\/#not_found$/),
+    },
   });
 });
 test("P11 REST transition-only writes capture the old metadata", async () => {

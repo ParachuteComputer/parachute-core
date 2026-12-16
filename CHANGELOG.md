@@ -6,6 +6,20 @@ Each section says what changed since the one below it, for someone running Parac
 brackets. The hub's and the vault's own changelogs (`packages/hub/CHANGELOG.md`, `packages/vault/CHANGELOG.md`) carry
 the wire-level detail.
 
+## Unreleased: the HTTP API describes itself (T-797; no schema change) [#PR]
+
+- **`GET /vault/<name>/api` explains the API to whoever holds a key.** Markdown by default, JSON with
+  `Accept: application/json` or `?format=json`. It gives the base URL, the auth header, the endpoints the key may
+  call (a read key sees no write or admin routes), the key rules (`if_updated_at`, types vs tags, strict fields) and
+  the same vault brief MCP hands out. Without a key it is a plain 401.
+- **REST errors carry `docs`**, the page with the fix, as MCP refusals do. It follows the box's docs setting
+  (`PARACHUTE_DOCS_URL`, `docs.base_url`, `off`).
+- **A misspelt parameter is no longer dropped in silence.** On a `GET` (records, types, tags, vault) the request
+  still works and `X-Parachute-Warnings` names the parameter with "Did you mean ...?". On a record, type or vault
+  write, an unknown JSON key is refused: `400 unknown_parameter`, with `field`, `hint` and `docs`. **A client that
+  sends extra keys on writes (for example a whole record echoed back) must drop them.**
+- Browsers can read `X-Parachute-Warnings` (`Access-Control-Expose-Headers`).
+
 ## Unreleased: a narrow key learns nothing more about what it can't see (T-292; no schema change) [#PR]
 
 - **`/view` needs read.** A valid token without `vault:<name>:read` (only `openid`, or only `migrate`) reads `/view`

@@ -137,7 +137,29 @@ import {
   narrowLinkWarningsForVisibility,
   unresolvedLinkWarning,
 } from "../wikilinks.js";
-import { json, jsonWithWarnings, parseJsonBody, parseOptionalJsonBody } from "./json.js";
+import { appendWarningsHeader, json, jsonWithWarnings, parseJsonBody, parseOptionalJsonBody } from "./json.js";
+import {
+  ATTACH_NOTE_BODY_KEYS,
+  ATTACHMENTS_QUERY_PARAMS,
+  BODY_ALIASES_ATTACH,
+  BODY_ALIASES_CREATE_NOTE,
+  BODY_ALIASES_PATCH_NOTE,
+  CHECKED_BODY_REQUESTS,
+  CHECKED_QUERY_REQUESTS,
+  collectUnknownQueryParamWarnings,
+  CREATE_NOTE_ITEM_BODY_KEYS,
+  CREATE_NOTE_TOP_BODY_KEYS,
+  META_BRACKET_PARAM_RE,
+  NOTE_SINGLE_QUERY_PARAMS,
+  NOTES_COLLECTION_QUERY_PARAMS,
+  PATCH_NOTE_BODY_KEYS,
+  QUERY_ALIASES_NOTES,
+  REMOVED_DATE_QUERY_PARAMS,
+  RESTORE_NOTE_BODY_KEYS,
+  RETRY_TRANSCRIPTION_BODY_KEYS,
+  unknownBodyKeysRefusal,
+  VERSIONS_QUERY_PARAMS,
+} from "./params.js";
 import {
   collectRemovedParamWarnings,
   includeLinksQuery,
@@ -465,9 +487,9 @@ function foldRestTypes(
   } catch (err) {
     const et = (err as { error_type?: string })?.error_type;
     if (et !== "tag_kind" && et !== "old_platform_name" && et !== "reserved_namespace") throw err;
-    return Response.json(
+    return json(
       { error: (err as Error).message, error_type: et, field: (err as { field?: string }).field ?? "types", hint: (err as { hint?: string }).hint },
-      { status: 422 },
+      422,
     );
   }
 }
@@ -551,7 +573,27 @@ async function handleNotesBase(
   }
   try {
     const res0 = await handleNotesInner(req, subpath, ctx);
-    const res = await withNameWarnings(req, res0);
+    let res = await withNameWarnings(req, res0);
+    if (req.method === "GET" && res.status < 400 && !CHECKED_QUERY_REQUESTS.has(req)) {
+      const reqUrl = new URL(req.url);
+      let unknownWarnings: QueryWarning[] = [];
+      if (subpath === "") {
+        unknownWarnings = collectUnknownQueryParamWarnings(reqUrl, NOTES_COLLECTION_QUERY_PARAMS, {
+          patterns: [META_BRACKET_PARAM_RE],
+          aliases: QUERY_ALIASES_NOTES,
+          ignore: REMOVED_DATE_QUERY_PARAMS,
+        });
+      } else if (/^\/[^/]+$/.test(subpath)) {
+        unknownWarnings = collectUnknownQueryParamWarnings(reqUrl, NOTE_SINGLE_QUERY_PARAMS, {
+          aliases: QUERY_ALIASES_NOTES,
+        });
+      } else if (/^\/[^/]+\/versions$/.test(subpath)) {
+        unknownWarnings = collectUnknownQueryParamWarnings(reqUrl, VERSIONS_QUERY_PARAMS);
+      } else if (/^\/[^/]+\/attachments$/.test(subpath)) {
+        unknownWarnings = collectUnknownQueryParamWarnings(reqUrl, ATTACHMENTS_QUERY_PARAMS);
+      }
+      if (unknownWarnings.length > 0) res = appendWarningsHeader(res, unknownWarnings);
+    }
     const pending = PENDING_TYPES.get(req);
     if (!pending) return res;
     pending.release();
@@ -1570,6 +1612,27 @@ async function handleNotesInner(
     if (method === "POST") {
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
+      if (!CHECKED_BODY_REQUESTS.has(req)) {
+        const obj = parsedBody.body as Record<string, unknown>;
+        const unknownTop = unknownBodyKeysRefusal(obj, CREATE_NOTE_TOP_BODY_KEYS, {
+          route: "POST /api/notes",
+          aliases: BODY_ALIASES_CREATE_NOTE,
+        });
+        if (unknownTop) return unknownTop;
+        if (Array.isArray(obj.notes)) {
+          for (let i = 0; i < obj.notes.length; i++) {
+            const item = obj.notes[i];
+            if (item && typeof item === "object" && !Array.isArray(item)) {
+              const unknownItem = unknownBodyKeysRefusal(item as Record<string, unknown>, CREATE_NOTE_ITEM_BODY_KEYS, {
+                route: "POST /api/notes",
+                aliases: BODY_ALIASES_CREATE_NOTE,
+                fieldPrefix: `notes[${i}].`,
+              });
+              if (unknownItem) return unknownItem;
+            }
+          }
+        }
+      }
       const badShape = writeShapeRefusal(parsedBody.body, "create");
       if (badShape) return badShape;
       // T-318 §8a: `types` land in the one membership store with the tags.
@@ -2126,6 +2189,11 @@ async function handleNotesInner(
       }
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
+      const unknownAttachKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, ATTACH_NOTE_BODY_KEYS, {
+        route: "POST /api/notes/:id/attachments",
+        aliases: BODY_ALIASES_ATTACH,
+      });
+      if (unknownAttachKey) return unknownAttachKey;
       const body = parsedBody.body as {
         path: string;
         mimeType: string;
@@ -2480,6 +2548,10 @@ async function handleNotesInner(
     }
     const parsedBody = await parseOptionalJsonBody(req);
     if (!parsedBody.ok) return parsedBody.response;
+    const unknownRetryKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, RETRY_TRANSCRIPTION_BODY_KEYS, {
+      route: "POST /api/notes/:id/retry-transcription",
+    });
+    if (unknownRetryKey) return unknownRetryKey;
     const body = parsedBody.body as Record<string, unknown>;
     let attachmentId: string | undefined;
     if (body.attachment_id !== undefined) {
@@ -2600,6 +2672,10 @@ async function handleNotesInner(
     } else if (sub === "/restore" && method === "POST") {
       const parsed = await parseJsonBody(req);
       if (!parsed.ok) return parsed.response;
+      const unknownRestoreKey = unknownBodyKeysRefusal(parsed.body as Record<string, unknown>, RESTORE_NOTE_BODY_KEYS, {
+        route: "POST /api/notes/:id/restore",
+      });
+      if (unknownRestoreKey) return unknownRestoreKey;
       const body = parsed.body;
       if (body.if_updated_at !== undefined && !isValidIfUpdatedAt(body.if_updated_at)) return invalidIfUpdatedAtResponse();
       const rawRestoreIfSkillsRev = (body as any).if_skills_rev ?? url.searchParams.get("if_skills_rev") ?? undefined;
@@ -2767,12 +2843,19 @@ async function handleNotesInner(
       // shape parsed the body only after the not-found check.
       const parsedBody = await parseJsonBody(req);
       if (!parsedBody.ok) return parsedBody.response;
+      if (!CHECKED_BODY_REQUESTS.has(req)) {
+        const unknownPatchKey = unknownBodyKeysRefusal(parsedBody.body as Record<string, unknown>, PATCH_NOTE_BODY_KEYS, {
+          route: "PATCH /api/notes/:id",
+          aliases: BODY_ALIASES_PATCH_NOTE,
+        });
+        if (unknownPatchKey) return unknownPatchKey;
+      }
       const badPatchShape = writeShapeRefusal(parsedBody.body, "update");
       if (badPatchShape) return badPatchShape;
       // A tags array on PATCH is ignored on an existing note (and the if_missing create path takes {add} as well),
       // so types go with tags: {add, remove}, or alone, on every branch; mixing them is refused, never dropped.
       if ((parsedBody.body as any)?.types !== undefined && Array.isArray((parsedBody.body as any)?.tags)) {
-        return Response.json({ error: "send types with tags: {add, remove}, or alone", error_type: "tag_kind", field: "types", hint: "tags: {add: [...]}, types: {add: [...]}" }, { status: 400 });
+        return json({ error: "send types with tags: {add, remove}, or alone", error_type: "tag_kind", field: "types", hint: "tags: {add: [...]}, types: {add: [...]}" }, 400);
       }
       // The URL names the note.
       const folded = foldRestTypes(store.db, req, parsedBody.body, "update", tagScope.raw === null ? null : (t) => tagVisibleInScope(t, tagScope.allowed, tagScope.raw), true, writeCtx.member === true);

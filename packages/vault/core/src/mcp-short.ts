@@ -356,13 +356,30 @@ const NESTED: [string, string, string, string][] = [
   ["query-records", "lines", "end", "to"],
 ];
 
-function distance(a: string, b: string): number {
+export function editDistance(a: string, b: string): number {
   const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
   for (let j = 1; j <= b.length; j++) d[0]![j] = j;
   for (let i = 1; i <= a.length; i++)
     for (let j = 1; j <= b.length; j++)
       d[i]![j] = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
   return d[a.length]![b.length]!;
+}
+
+/**
+ * Suggest the closest accepted parameter name for an unknown `key`: an alias first, else a name within edit distance 2
+ * and shorter than the key itself, so a one- or two-letter key isn't matched to any short name (`x` is not `id`).
+ */
+export function closestParam(
+  key: string,
+  known: ReadonlySet<string>,
+  aliases?: Readonly<Record<string, string>>,
+): string | undefined {
+  const alias = aliases?.[key];
+  if (alias && known.has(alias)) return alias;
+  return [...known]
+    .map((k) => [k, editDistance(key, k)] as const)
+    .sort((a, b) => a[1] - b[1])
+    .find(([, d]) => d <= 2 && d < key.length)?.[0];
 }
 
 export interface ParamProblem {
@@ -414,8 +431,7 @@ export function unknownParams(
   const validList = refused ? ` Accepted parameters${action ? ` for action "${action}"` : ""}: ${accepted.join(", ")}.` : "";
   for (const key of Object.keys(params ?? {})) {
     if (known.has(key) || key === "vault" || key.startsWith("_")) continue;
-    const alias = PARAM_ALIASES[tool]?.[key];
-    const near = alias && known.has(alias) ? alias : [...known].map((k) => [k, distance(key, k)] as const).sort((a, b) => a[1] - b[1]).find(([, d]) => d <= 2)?.[0];
+    const near = closestParam(key, known, PARAM_ALIASES[tool]);
     const fix = near ? ` Did you mean \`${near}\`?` : "";
     out.push({
       message: `${tool} has no parameter \`${key}\`${refused ? "." : ", so it was ignored."}${fix}${validList} ${HELP(tool)}`,

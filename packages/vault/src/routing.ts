@@ -78,6 +78,11 @@ import { hasScopeForVault, hasMigrateScopeForVault, hasExportScopeForVault, SCOP
 import { getSharedEmbeddingProvider, getVaultStore } from "./vault-store.ts";
 import { resolveEmbeddingCapability } from "./embedding/capability.ts";
 import { handleScopedMcp } from "./mcp-http.ts";
+import { boxDocs } from "./mcp-tools.ts";
+import { createBoxDoorHost } from "./box-door-host.ts";
+import { handleApiBrief } from "../core/src/rest/api-brief.ts";
+import { json, setRestDocs } from "../core/src/rest/json.ts";
+import type { RestAuth } from "../core/src/rest/host.ts";
 import {
   defaultAdminSpaDistDir,
   isAdminSpaPath,
@@ -151,6 +156,10 @@ import { handleTicketSpend } from "./attachment-tickets.ts";
 import { mayWriteSkills } from "../core/src/skills.ts";
 import { ON_BEHALF_HEADER, resolveBy } from "../core/src/write-stamp.ts";
 
+// REST errors name the same docs pages as MCP refusals and the brief: this box's docs setting (PARACHUTE_DOCS_URL,
+// docs.base_url, `off`).
+setRestDocs(boxDocs);
+
 /**
  * REST routes whose writes carry the write stamp: everything under /notes (and its /records twin), except
  * attachments (an attachment row has no writer), and a tag rename (it rewrites notes). A supplied on-behalf-of on
@@ -169,7 +178,7 @@ function stampsWriter(method: string, apiPath: string | null): boolean {
 export function restWriteStamp(req: Request, apiPath: string | null, auth: AuthResult): { by: string | null } | { refusal: Response } {
   const supplied = req.headers.get(ON_BEHALF_HEADER) ?? undefined;
   const r = resolveBy(supplied, auth.acts_for ?? null, auth.actor, "rest");
-  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: Response.json({ error: body.message, ...body }, { status }) });
+  const refuse = (status: number, body: Record<string, unknown>) => ({ refusal: json({ error: body.message, ...body }, status) });
   if ("refusal" in r) return refuse(r.refusal.status, { ...r.refusal });
   if (supplied !== undefined && !stampsWriter(req.method, apiPath)) {
     return refuse(400, {
@@ -1248,9 +1257,9 @@ export async function route(
   // GET /api/export: the whole vault as one tar. A read key (or better) or the export key may pull it; a tag-scoped
   // key may not (the export is the whole vault). Dispatched before the generic verb gate, which would ask for read.
   if (apiMatch[1] === "/export") {
-    if (req.method !== "GET") return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+    if (req.method !== "GET") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     if (!hasScopeForVault(auth.scopes, vaultName, "read") && !hasExportScopeForVault(auth.scopes, vaultName)) {
-      return Response.json(
+      return json(
         {
           error: "Forbidden",
           error_type: "insufficient_scope",
@@ -1258,18 +1267,22 @@ export async function route(
           required_scope: SCOPE_READ,
           granted_scopes: auth.scopes,
         },
-        { status: 403 },
+        403,
       );
     }
     if (auth.scoped_tags !== null) return tagScopedVaultWideForbidden(auth.scoped_tags);
     return handleExport(req, store, vaultConfig, auth.via ?? auth.actor ?? null, auth.skills_pin);
   }
-  // GET /api/skills (T-641 K2): atomic skills snapshot { rev, skills }. Read-level, refused for tag-limited keys
-  // and refused when permissions.skills_pin is "none" or does not match live rev.
-  if (apiMatch[1] === "/skills") {
-    if (req.method !== "GET") return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+  // GET /api (and /api/): self-describing HTTP API brief (T-797). Requires read scope (same as other vault reads);
+  // scope-filtered to the caller's access level and tag scope so nothing leaks.
+  if (apiMatch[1] === undefined || apiMatch[1] === "" || apiMatch[1] === "/") {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const res = json({ error: "Method not allowed", error_type: "method_not_allowed", hint: "use GET to read the HTTP API brief" }, 405);
+      res.headers.set("Allow", "GET, HEAD");
+      return res;
+    }
     if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
-      return Response.json(
+      return json(
         {
           error: "Forbidden",
           error_type: "insufficient_scope",
@@ -1277,7 +1290,54 @@ export async function route(
           required_scope: SCOPE_READ,
           granted_scopes: auth.scopes,
         },
-        { status: 403 },
+        403,
+      );
+    }
+    const briefTagScope: TagScopeCtx = {
+      allowed: await expandTokenTagScope(store, auth.scoped_tags),
+      raw: auth.scoped_tags,
+      ...(auth.grant || auth.skills_pin ? { noHistory: true } : {}),
+      skillsPin: auth.skills_pin ?? null,
+    };
+    const restAuth: RestAuth = {
+      actor: auth.actor,
+      via: auth.via,
+      scopes: auth.scopes,
+      scopedTags: auth.scoped_tags,
+      skillsPin: auth.skills_pin ?? null,
+      admin: hasScopeForVault(auth.scopes, vaultName, "admin"),
+      write: hasScopeForVault(auth.scopes, vaultName, "write"),
+      migrate: hasMigrateScopeForVault(auth.scopes, vaultName),
+      member: auth.member === true,
+      shell: auth.shell === true,
+      grant: Boolean(auth.grant),
+      person: auth.person ?? null,
+    };
+    const host = createBoxDoorHost(store, { vault: vaultName, vaultConfig });
+    return handleApiBrief(
+      req,
+      { store, host, tagScope: briefTagScope, writeCtx: { actor: auth.actor, via: auth.via }, auth: restAuth },
+      {
+        origin: getBaseUrl(req),
+        docs: boxDocs(),
+        description: servedDescription(vaultName, vaultConfig.description) ?? null,
+      },
+    );
+  }
+  // GET /api/skills (T-641 K2): atomic skills snapshot { rev, skills }. Read-level, refused for tag-limited keys
+  // and refused when permissions.skills_pin is "none" or does not match live rev.
+  if (apiMatch[1] === "/skills") {
+    if (req.method !== "GET") return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
+    if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
+      return json(
+        {
+          error: "Forbidden",
+          error_type: "insufficient_scope",
+          message: `This endpoint requires the '${SCOPE_READ}' scope (or '${SCOPE_READ.replace("vault:", `vault:${vaultName}:`)}').`,
+          required_scope: SCOPE_READ,
+          granted_scopes: auth.scopes,
+        },
+        403,
       );
     }
     return handleSkills(req, store, auth);
@@ -1324,10 +1384,10 @@ export async function route(
   // REST/MCP divergence the scope re-tier PR left as a known gap.
   if (apiMatch[1] === "/doctor") {
     if (req.method !== "GET") {
-      return Response.json({ error: "Method not allowed", error_type: "method_not_allowed" }, { status: 405 });
+      return json({ error: "Method not allowed", error_type: "method_not_allowed" }, 405);
     }
     if (!hasScopeForVault(auth.scopes, vaultName, "read")) {
-      return Response.json(
+      return json(
         {
           error: "Forbidden",
           error_type: "insufficient_scope",
@@ -1335,7 +1395,7 @@ export async function route(
           required_scope: SCOPE_READ,
           granted_scopes: auth.scopes,
         },
-        { status: 403 },
+        403,
       );
     }
     const doctorTagScope: TagScopeCtx = {
@@ -1403,7 +1463,7 @@ export async function route(
       : (isTagSchemaMutation || isNoteHistoryErase || isHistoryCompact)
         ? SCOPE_ADMIN
         : isDeletedList ? SCOPE_WRITE : scopeForMethod(req.method);
-    return Response.json(
+    return json(
       {
         error: "Forbidden",
         error_type: "insufficient_scope",
@@ -1411,7 +1471,7 @@ export async function route(
         required_scope: requiredApiScope,
         granted_scopes: auth.scopes,
       },
-      { status: 403 },
+      403,
     );
   }
 
