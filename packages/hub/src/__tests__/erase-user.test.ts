@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleAccountCapabilities, handleAccountDelete } from "../account-api.ts";
-import { _resetUnlockStateForTest, recordUnlock, setPin } from "../admin-lock.ts";
 import { AdminAuthError, requireScope } from "../admin-auth.ts";
+import { _resetUnlockStateForTest, recordUnlock, setPin } from "../admin-lock.ts";
 import { HOST_ADMIN_SCOPE } from "../admin-vaults.ts";
 import { handleEraseUser } from "../api-users.ts";
 import { upsertChannelVault } from "../channel-vaults.ts";
@@ -1355,7 +1355,9 @@ describe("T-592: an erased or locked admin can't act", () => {
         expiresAt: new Date(Date.now() + 3600_000).toISOString(),
         createdVia: "operator_mint",
       });
-      const req = new Request(`${ISSUER}/api/users`, { headers: { authorization: `Bearer ${signed.token}` } });
+      const req = new Request(`${ISSUER}/api/users`, {
+        headers: { authorization: `Bearer ${signed.token}` },
+      });
       expect((await requireScope(f.db, req, HOST_ADMIN_SCOPE, [ISSUER])).sub).toBe("scribe");
     } finally {
       f.db.close();

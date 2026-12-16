@@ -6,6 +6,18 @@ This project loosely follows [Keep a Changelog](https://keepachangelog.com) and 
 
 ## [Unreleased]
 
+### Fixed (T-592: pre-beta P0s; no schema change, still schema 35)
+- `POST /api/notes/:id/attachments` and `/api/records/:id/attachments` take `metadata` again (on records, `fields`
+  too): shipped Parachute Apps send `{ path, mimeType, …, metadata: { name, width, height, seconds } }`, which #303's
+  unknown-key refusal answered 400 (`field: "metadata"`). Core keeps none of it, as before; the refusal's accepted
+  list leaves it out (`ATTACH_NOTE_BODY_KEYS_SHOWN`).
+- `WIKILINK_RELATIONSHIP` lives in `core/src/link-schema.ts` (re-exported from `links.ts`): `wikilinks.ts` read it
+  from `links.ts` at module load across the notes → links → wikilinks cycle, a `ReferenceError` under bun and
+  `undefined` in a bundle (`NOT NULL constraint failed: links.relationship`) when `notes.ts` loaded first.
+  `core/src/module-load-order.test.ts` loads every core module first on its own.
+- `core/src/version.ts` reads `core/package.json`, which now carries the release's version (it read
+  `../../package.json`, outside core, so core installed alone didn't build). `core/src/standalone-core.test.ts`.
+
 ### Fixed (T-797: what a cold HTTP-only agent tripped on; no schema change, still schema 35)
 - `PUT /api/types/:name` and MCP `update-tag` refuse a field-declaration key no field takes (`values`, `target`,
   `multiple`, …) with `400 unknown_parameter` (`field: "fields.<f>.<key>"`, `did_you_mean`: `enum`, `target_types`,
